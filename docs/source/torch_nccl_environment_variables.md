@@ -51,13 +51,17 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL_LOG_CPP_STACK_ON_UNCLEAN_SHUTDOWN``
   - **nccl-legacy only.** Whether to log C++ stack traces on unclean shutdown. Default: ``1``.
 * - ``TORCH_NCCL_COORD_CHECK_MILSEC``
-  - **nccl-legacy only.** Control the interval inside the monitoring thread to check the coordinated signal from other ranks, e.g. to dump the debugging information. Default value is 1000 ms.
+  - **All NCCL backends.** Control the interval to check the coordinated signal from other ranks, e.g. to dump the debugging information. ``nccl-legacy`` reads only this name; for ``nccl`` it is the alias of ``TORCH_FR_COORD_CHECK_MILSEC``. Default value is 1000 ms.
+* - ``TORCH_FR_COORD_CHECK_MILSEC``
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Interval in milliseconds at which each process polls the store for a flight recorder dump signal from another rank. No polling when ``TORCH_FR_DUMP_ON_TIMEOUT=0``. Falls back to ``TORCH_NCCL_COORD_CHECK_MILSEC``. Default: ``1000``.
 * - ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``
   - **All NCCL backends.** Control how much extra time we will wait for dumping the debugging info before we exit and throws timeout exception. ``nccl`` waits this long before aborting the process; its flight recorder dump reads ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC`` first. Default: ``15000``.
 * - ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC``
-  - **`nccl`, `nccl-lazy` and other hooked backends.** Time limit in milliseconds for a flight recorder dump on failure. Falls back to ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``. Default: ``15000``.
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Time limit in milliseconds for a flight recorder dump on failure, and for a re-arm to wait for an in-flight dump signal. Falls back to ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``. Default: ``15000``.
 * - ``TORCH_FR_DUMP_ON_TIMEOUT``
-  - **`nccl`, `nccl-lazy` and other hooked backends.** Whether to dump the flight recorder trace when a collective times out or fails. Falls back to ``TORCH_NCCL_DUMP_ON_TIMEOUT``. Default: ``1``.
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Whether to dump the flight recorder trace when a collective times out or fails, broadcast a dump signal to the other ranks, and dump on theirs. Falls back to ``TORCH_NCCL_DUMP_ON_TIMEOUT``. Default: ``1``.
+* - ``TORCH_FR_DUMP_ON_SIGTERM``
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Whether to dump the flight recorder trace when the process gets SIGTERM, as torchrun and ``torch.multiprocessing`` send the other workers when one fails, unless this process already dumped. The signal then takes its previous course. No effect when ``TORCH_FR_DUMP_ON_TIMEOUT=0``, on Windows, in a process that ignores SIGTERM, or once a SIGTERM handler is installed after the process group. The dump takes up to 5 s plus ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC``, which must stay within the launcher's grace period before SIGKILL (30 s). Default: ``1``.
 * - ``TORCH_NCCL_DUMP_ON_TIMEOUT``
   - **All NCCL backends.** Control whether dumping debug info on watchdog timeout or exception is detected. ``nccl-legacy`` reads only this name; for ``nccl`` it is the alias of ``TORCH_FR_DUMP_ON_TIMEOUT``. Has no effect if the trace buffer size is 0. Default: ``1``.
 * - ``TORCH_FR_BUFFER_SIZE``, ``TORCH_NCCL_TRACE_BUFFER_SIZE``

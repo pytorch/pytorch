@@ -2,7 +2,9 @@
 
 #include <c10/core/Event.h>
 #include <c10/util/Exception.h>
+#include <c10/util/Logging.h>
 #include <torch/csrc/distributed/c10d/FlightRecorder.hpp>
+#include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 
 #include <fmt/format.h>
 #include <chrono>
@@ -98,6 +100,18 @@ RegisterHandler frDumpFileHandler(
         return;
       }
 
+      // Keep FlightRecorderHook's dump of the failure: it has stack traces,
+      // this one does not.
+      if (::c10d::flightRecorderHookDumped()) {
+        res.setStatus(200);
+        res.setContent(
+            fmt::format(
+                "Flight Recorder dump for rank {} was already written at the failure; kept",
+                rank),
+            "text/plain");
+        return;
+      }
+
       // Single-flight guard per backend: a polling health check must not spawn
       // one worker per request, all writing the same file. Different backends
       // have different recorders and must be allowed to dump concurrently.
@@ -122,13 +136,20 @@ RegisterHandler frDumpFileHandler(
         }
         // std::launch::async so the future's destructor joins the worker
         // rather than leaking a detached thread.
+        // Checked again under the hook's dump lock.
         dumpFuture = std::async(std::launch::async, [rank, backend]() {
-          ::c10d::dump_fr_trace_file(
-              rank,
-              /*includeCollectives=*/true,
-              /*includeStackTraces=*/false,
-              /*onlyActive=*/false,
-              backend);
+          // By value: a write that runs over its bound outlives this call.
+          if (!::c10d::runUnlessFlightRecorderHookDumped([rank, backend]() {
+                ::c10d::dump_fr_trace_file(
+                    rank,
+                    /*includeCollectives=*/true,
+                    /*includeStackTraces=*/false,
+                    /*onlyActive=*/false,
+                    backend);
+              })) {
+            LOG(INFO) << "fr_dump_file: FlightRecorderHook dumped rank " << rank
+                      << " meanwhile; kept that dump";
+          }
         });
       }
 

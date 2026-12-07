@@ -8,13 +8,18 @@
 # backends like test_c10d_fault_tolerance.py.
 
 import json
+import multiprocessing
 import os
 import pickle
+import signal
+import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -27,7 +32,13 @@ if not dist.is_available():
 from torch._C._distributed_c10d import BarrierOptions, FlightRecorderHook, WorkResult
 from torch.distributed.distributed_c10d import _world
 from torch.testing._internal.common_distributed import MultiProcessTestCase
-from torch.testing._internal.common_utils import run_tests, TEST_CUDA, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TEST_CUDA,
+    TestCase,
+)
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 
@@ -1285,6 +1296,629 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
     )
 
 
+_DUMP_SIGNAL_KEY = "fr_hook_dump_signal"
+
+
+class _SignalStore(dist.Store):
+    """Store wrapper that counts dump signal polls and can fail them.
+
+    Every read of the signal starts with check([key]), so waiting on the
+    count is how a test knows the poller has seen a value, without sleeping.
+    """
+
+    # A detached poller can still call into a store after the test returns;
+    # keep every instance alive so that is not a pure virtual call.
+    _instances = []
+
+    def __init__(self, store):
+        super().__init__()
+        _SignalStore._instances.append(self)
+        self._store = store
+        self._cv = threading.Condition()
+        self.polls = 0
+        self.fail = False
+        self.poll_threads = []
+        # Signal reads and broadcasts from this thread wait for `release` once
+        # they have started.
+        self.block_thread = None
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+
+    def set(self, key, value):
+        self._store.set(key, value)
+
+    def get(self, key):
+        return self._store.get(key)
+
+    def _intercept(self):
+        if threading.get_ident() == self.block_thread:
+            self.blocked.set()
+            if not self.release.wait(60):
+                raise RuntimeError("store call was never released")
+        if self.fail:
+            raise RuntimeError("injected store failure")
+
+    def check(self, keys):
+        if keys != [_DUMP_SIGNAL_KEY]:
+            return self._store.check(keys)
+        try:
+            self._intercept()
+            return self._store.check(keys)
+        finally:
+            with self._cv:
+                self.polls += 1
+                self.poll_threads.append(threading.get_ident())
+                self._cv.notify_all()
+
+    def add(self, key, value):
+        if key == _DUMP_SIGNAL_KEY:
+            self._intercept()
+        return self._store.add(key, value)
+
+    def wait_polls(self, count, timeout=60.0):
+        with self._cv:
+            if not self._cv.wait_for(lambda: self.polls >= count, timeout):
+                raise AssertionError(f"poller made {self.polls} < {count} polls")
+
+    def settle(self):
+        # A poll that started before the caller's last store write may still
+        # read the old value. The second poll after it read the new value and
+        # acted on it before the third returns.
+        self.wait_polls(self.polls + 3)
+
+
+class _AbortableBackend(dist.BackendBase):
+    def __init__(self, rank, size):
+        super().__init__(rank, size)
+        self._options = dist.BackendBase.Options(
+            "fr_signal", timeout=timedelta(seconds=60)
+        )
+        self.abort_hooks = {}
+
+    @property
+    def supports_abort_hooks(self):
+        return True
+
+    @property
+    def options(self):
+        return self._options
+
+    def getBackendName(self):
+        return "fr_signal"
+
+    def register_abort_hook(self, hook_id, hook):
+        self.abort_hooks[hook_id] = hook
+
+    def unregister_abort_hook(self, hook_id):
+        del self.abort_hooks[hook_id]
+
+    def fire_abort_hooks(self):
+        for hook in list(self.abort_hooks.values()):
+            hook()
+
+
+class FlightRecorderHookDumpSignalTest(MultiProcessTestCase):
+    """Cross-rank dump signal: the abort hook broadcasts through the store and
+    every attached process dumps on it. Backend-agnostic: a Python backend
+    stands in for the backend running abort hooks."""
+
+    @property
+    def world_size(self):
+        return 2
+
+    def setUp(self):
+        super().setUp()
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "2000"
+        os.environ["TORCH_FR_COORD_CHECK_MILSEC"] = "10"
+        self.tempdir = tempfile.TemporaryDirectory()
+        os.environ["TORCH_FR_DUMP_TEMP_FILE"] = os.path.join(
+            self.tempdir.name, "trace_"
+        )
+        self._spawn_processes()
+
+    def tearDown(self):
+        os.environ.pop("TORCH_FR_DUMP_TEMP_FILE", None)
+        os.environ.pop("TORCH_FR_COORD_CHECK_MILSEC", None)
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _dump_file_name(self):
+        return os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(self.rank)
+
+    def _dumped(self):
+        return os.path.exists(self._dump_file_name())
+
+    def _attach(self, store, name="signal"):
+        backend = _AbortableBackend(self.rank, self.world_size)
+        pg = dist.ProcessGroup(store, self.rank, self.world_size)
+        pg._register_backend(
+            torch.device("cpu"), dist.ProcessGroup.BackendType.CUSTOM, backend
+        )
+        pg._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        pg._set_group_name(name)
+        pg._set_group_desc(name)
+        hook = FlightRecorderHook.attach(pg, list(range(self.world_size)))
+        return backend, hook
+
+    @staticmethod
+    def _signals(store):
+        # Bypasses the wrapper, so this is not counted as a poll. The key only
+        # exists after the first broadcast.
+        if not store._store.check([_DUMP_SIGNAL_KEY]):
+            return 0
+        return int(store._store.get(_DUMP_SIGNAL_KEY))
+
+    def test_abort_broadcasts_signal_and_dumps(self):
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+        backend.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        self.assertEqual(self._signals(store), 1)
+        # Stock ProcessGroupNCCL terminates the process on its own key.
+        self.assertFalse(store.check(["exception_dump"]))
+        # One broadcast per arming, however many failures follow.
+        backend.fire_abort_hooks()
+        self.assertEqual(self._signals(store), 1)
+        hook.remove()
+
+    def test_signal_goes_through_prefix_store(self):
+        # Groups get a PrefixStore; the signal must use the store under it,
+        # which every group shares.
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(dist.PrefixStore("pg/", store))
+        # The baseline read at attach() polled the unprefixed key.
+        self.assertGreater(store.polls, 0)
+        backend.fire_abort_hooks()
+        self.assertEqual(self._signals(store), 1)
+        hook.remove()
+
+    def test_failed_broadcast_is_retried(self):
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+        store.fail = True
+        backend.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        self.assertEqual(self._signals(store), 0)
+        store.fail = False
+        backend.fire_abort_hooks()
+        self.assertEqual(self._signals(store), 1)
+        hook.remove()
+
+    def test_peer_signalled_failure_is_not_signalled_again(self):
+        # A rank that dumped on a peer's signal and then detects the failure
+        # itself must not signal it again: peers that already rearmed would
+        # dump it twice.
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        backend.fire_abort_hooks()
+        self.assertEqual(self._signals(store), 1)
+        hook.remove()
+
+    def test_peer_signal_dumps_every_rank(self):
+        file_store = dist.FileStore(self.file_name, self.world_size)
+        store = _SignalStore(file_store)
+        backend, hook = self._attach(store)
+        # attach() takes the baseline before returning, so a signal sent once
+        # every rank attached reaches every rank.
+        file_store.set(f"attached{self.rank}", b"1")
+        if self.rank == 0:
+            file_store.wait([f"attached{r}" for r in range(self.world_size)])
+            backend.fire_abort_hooks()
+            self.assertTrue(self._dumped())
+            file_store.set("fired", b"1")
+        else:
+            file_store.wait(["fired"], timedelta(seconds=60))
+            store.settle()
+            self.assertTrue(self._dumped())
+        hook.remove()
+
+    def test_signal_before_attach_is_ignored(self):
+        # torchelastic reuses its store across restarts, so a signal from an
+        # earlier attempt, ours or stock's, must not make the next one dump.
+        store = _SignalStore(dist.HashStore())
+        store.add(_DUMP_SIGNAL_KEY, 3)
+        store.set("exception_dump", struct.pack("i", 1))
+        _, hook = self._attach(store)
+        store.settle()
+        self.assertFalse(self._dumped())
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        hook.remove()
+
+    def test_poller_survives_store_errors(self):
+        store = _SignalStore(dist.HashStore())
+        _, hook = self._attach(store)
+        store.fail = True
+        store.wait_polls(store.polls + 2)
+        store._store.add(_DUMP_SIGNAL_KEY, 1)
+        store.fail = False
+        store.settle()
+        self.assertTrue(self._dumped())
+        hook.remove()
+
+    def test_control_plane_dump_keeps_the_hook_dump(self):
+        # The debug server's health check asks for an on-demand dump, which
+        # skips stack traces. Once the hook has dumped the failure to the same
+        # file, that dump must not be replaced.
+        import requests
+
+        from torch._C._distributed_c10d import _WorkerServer
+
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+        backend.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        with open(self._dump_file_name(), "rb") as f:
+            before = f.read()
+        server = _WorkerServer("", 0)
+        self.addCleanup(server.shutdown)
+        res = requests.post(
+            f"http://localhost:{server.port}/handler/fr_dump_file"
+            f"?backend={backend.getBackendName()}",
+            timeout=60,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("already written at the failure; kept", res.text)
+        with open(self._dump_file_name(), "rb") as f:
+            self.assertEqual(f.read(), before)
+        hook.remove()
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_hung_control_plane_dump_does_not_hold_the_hook_dump(self):
+        # An on-demand dump whose write hangs -- a slow filesystem; here a FIFO
+        # nobody reads, so opening it blocks -- must not hold the failure's dump
+        # back past that dump's own bound.
+        import requests
+
+        from torch._C._distributed_c10d import _WorkerServer
+
+        os.mkfifo(self._dump_file_name())
+        env = {
+            "TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC": "1000",
+            "TORCH_INCLUDE_STACK_TRACE": "0",
+        }
+        with mock.patch.dict(os.environ, env):
+            store = _SignalStore(dist.HashStore())
+            backend, hook = self._attach(store)
+            server = _WorkerServer("", 0)
+            self.addCleanup(server.shutdown)
+            res = requests.post(
+                f"http://localhost:{server.port}/handler/fr_dump_file"
+                f"?backend={backend.getBackendName()}",
+                timeout=60,
+            )
+            self.assertIn("initiated", res.text)
+            # The reply comes before the write starts, and nothing shows that
+            # it has: give its worker time to take the lock and block.
+            time.sleep(0.5)
+            start = time.monotonic()
+            failure = threading.Thread(target=backend.fire_abort_hooks, daemon=True)
+            failure.start()
+            failure.join(30)
+            self.assertFalse(failure.is_alive(), "the failure's dump was held back")
+            self.assertLess(time.monotonic() - start, 10)
+        # Lets the writes parked on the FIFO finish (into the pipe's buffer).
+        reader = os.open(self._dump_file_name(), os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        hook.remove()
+
+    def test_failed_result_dumps_without_abort_hooks(self):
+        # gloo-like: no abort hooks, so a failed op result is the failure.
+        futs = []
+
+        class ResultWork(_NoResultWork):
+            def get_future_result(self):
+                futs.append(torch.futures.Future())
+                return futs[-1]
+
+        rank, world_size = self.rank, self.world_size
+
+        class RankedBackend(_NoResultBackend):
+            # The dump file is named after the backend's rank.
+            def __init__(self):
+                dist.BackendBase.__init__(self, rank, world_size)
+                self._new_work, self._name = ResultWork, "noabort"
+
+        store = _SignalStore(dist.HashStore())
+        backend = RankedBackend()
+        pg = dist.ProcessGroup(store, self.rank, self.world_size)
+        pg._register_backend(
+            torch.device("cpu"), dist.ProcessGroup.BackendType.CUSTOM, backend
+        )
+        pg._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        pg._set_group_name("noabort")
+        hook = FlightRecorderHook.attach(pg, list(range(self.world_size)))
+        pg.allreduce(torch.ones(8))
+        pg.allreduce(torch.ones(8))
+        futs[0].set_result(int(WorkResult.SUCCESS))
+        self.assertFalse(self._dumped())
+        futs[1].set_exception(RuntimeError("Connection closed by peer"))
+        self.assertTrue(self._dumped())
+        # This process only: the caller may catch the error and carry on, and
+        # signalling would use up every peer's dump.
+        self.assertEqual(self._signals(store), 0)
+        # Within the window, the same failure: no second dump, and a peer's
+        # signal is answered with the dump already on disk.
+        os.remove(self._dump_file_name())
+        pg.allreduce(torch.ones(8))
+        futs[2].set_exception(RuntimeError("Connection closed by peer"))
+        self.assertFalse(self._dumped())
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertFalse(self._dumped())
+        # After it, the caller carried on: a later failure dumps afresh, as
+        # the arming was not used up. The window closed at once rather than
+        # in 10 s.
+        FlightRecorderHook._set_local_dump_window_for_testing(0)
+        self.addCleanup(
+            FlightRecorderHook._set_local_dump_window_for_testing, 10 * 1000
+        )
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        hook.remove()
+
+    def test_failed_result_in_a_mixed_group(self):
+        # "cpu:gloo,cuda:nccl2": abort hooks are registered on the default
+        # backend only, so a failed op of the other one is reported by its
+        # result alone, and its own recorder is what holds the op.
+        futs = []
+
+        class ResultWork(_NoResultWork):
+            def get_future_result(self):
+                futs.append(torch.futures.Future())
+                return futs[-1]
+
+        rank, world_size = self.rank, self.world_size
+
+        class CpuBackend(_NoResultBackend):
+            def __init__(self):
+                dist.BackendBase.__init__(self, rank, world_size)
+                self._new_work, self._name = ResultWork, "mixed_cpu"
+
+        store = _SignalStore(dist.HashStore())
+        device_backend = _AbortableBackend(rank, world_size)
+        pg = dist.ProcessGroup(store, rank, world_size)
+        pg._register_backend(
+            torch.device("cpu"), dist.ProcessGroup.BackendType.GLOO, CpuBackend()
+        )
+        pg._register_backend(
+            torch.device("cuda"), dist.ProcessGroup.BackendType.CUSTOM, device_backend
+        )
+        pg._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        pg._set_group_name("mixed")
+        hook = FlightRecorderHook.attach(pg, list(range(world_size)))
+        self.assertTrue(device_backend.abort_hooks)
+        pg.allreduce(torch.ones(8))
+        futs[0].set_exception(RuntimeError("Connection closed by peer"))
+        self.assertTrue(self._dumped())
+        with open(self._dump_file_name(), "rb") as f:
+            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+        self.assertIn("mixed_cpu:all_reduce", names)
+        self.assertEqual(self._signals(store), 0)
+        hook.remove()
+
+    def test_failed_dump_is_not_reported_as_written(self):
+        # Recorder off: the dump writes nothing, so the control plane does not
+        # say "kept".
+        import requests
+
+        from torch._C._distributed_c10d import _WorkerServer
+
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "0"
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+        backend.fire_abort_hooks()
+        self.assertFalse(self._dumped())
+        server = _WorkerServer("", 0)
+        self.addCleanup(server.shutdown)
+        res = requests.post(
+            f"http://localhost:{server.port}/handler/fr_dump_file"
+            f"?backend={backend.getBackendName()}",
+            timeout=60,
+        )
+        self.assertNotIn("already written at the failure", res.text)
+        hook.remove()
+
+    def test_poller_shared_until_last_hook_removed(self):
+        # One poller per process. attach() takes the baseline on the calling
+        # thread only when it starts the poller, which shows whether it did.
+        store = _SignalStore(dist.HashStore())
+        main = threading.get_ident()
+
+        def attach_started_poller(name):
+            before = store.poll_threads.count(main)
+            _, hook = self._attach(store, name)
+            return hook, store.poll_threads.count(main) > before
+
+        first, started = attach_started_poller("first")
+        self.assertTrue(started)
+        second, started = attach_started_poller("second")
+        self.assertFalse(started)
+        first.remove()
+        third, started = attach_started_poller("third")
+        self.assertFalse(started)
+        # Still polling for the remaining hooks.
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        second.remove()
+        third.remove()
+        fourth, started = attach_started_poller("fourth")
+        self.assertTrue(started)
+        fourth.remove()
+
+    def test_rearm(self):
+        store = _SignalStore(dist.HashStore())
+        main = threading.get_ident()
+        backend, hook = self._attach(store)
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        os.remove(self._dump_file_name())
+
+        # One dump per arming.
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertFalse(self._dumped())
+
+        # rearm() ignores signals sent before it, and dumps on the next one.
+        # It reads the new baseline before returning.
+        before = store.poll_threads.count(main)
+        FlightRecorderHook._rearm()
+        self.assertEqual(store.poll_threads.count(main), before + 1)
+        store.settle()
+        self.assertFalse(self._dumped())
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+
+        # The abort hook broadcasts again too.
+        FlightRecorderHook._rearm()
+        signals = self._signals(store)
+        backend.fire_abort_hooks()
+        self.assertEqual(self._signals(store), signals + 1)
+        hook.remove()
+
+    def test_older_rearm_baseline_does_not_replace_newer(self):
+        # Groups reconfigure concurrently. A rearm() whose baseline read
+        # finishes after a later rearm()'s must not replace the newer baseline:
+        # the poller would drop every dump as decided against an old arming.
+        store = _SignalStore(dist.HashStore())
+        _, hook = self._attach(store)
+
+        def older_rearm():
+            store.block_thread = threading.get_ident()
+            FlightRecorderHook._rearm()
+
+        older = threading.Thread(target=older_rearm)
+        older.start()
+        self.assertTrue(store.blocked.wait(60))
+        FlightRecorderHook._rearm()
+        store.release.set()
+        older.join()
+
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        hook.remove()
+
+    def test_signal_during_rearm_is_dropped(self):
+        # A signal the poller reads after rearm() bumped the generation but
+        # before it took the new baseline was decided against the old one: it
+        # belongs to the failure just handled, so it must not dump.
+        store = _SignalStore(dist.HashStore())
+        _, hook = self._attach(store)
+
+        def rearm():
+            store.block_thread = threading.get_ident()
+            FlightRecorderHook._rearm()
+
+        rearming = threading.Thread(target=rearm)
+        rearming.start()
+        self.assertTrue(store.blocked.wait(60))
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertFalse(self._dumped())
+        store.release.set()
+        rearming.join()
+
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        hook.remove()
+
+    def test_own_broadcast_landing_after_rearm_is_ignored(self):
+        # rearm() waits for an in-flight broadcast, so it is part of the new
+        # baseline. Not deterministic: without the wait this fails most runs.
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+
+        def abort():
+            store.block_thread = threading.get_ident()
+            backend.fire_abort_hooks()
+
+        aborting = threading.Thread(target=abort)
+        aborting.start()
+        # The abort hook dumps before it broadcasts.
+        self.assertTrue(store.blocked.wait(60))
+        self.assertTrue(self._dumped())
+        os.remove(self._dump_file_name())
+        rearming = threading.Thread(target=FlightRecorderHook._rearm)
+        rearming.start()
+        store.release.set()
+        aborting.join()
+        rearming.join()
+        store.block_thread = None
+        self.assertEqual(self._signals(store), 1)
+
+        store.settle()
+        self.assertFalse(self._dumped())
+        backend.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        self.assertEqual(self._signals(store), 2)
+        hook.remove()
+
+    def test_rearm_of_other_backend_keeps_failed_one_disarmed(self):
+        # Groups reconfigure one at a time, and a failed nccl2 group runs its
+        # abort hooks on every watchdog tick until it does. Another group's
+        # rearm() must not turn that into a second dump and signal.
+        store = _SignalStore(dist.HashStore())
+        failed, failed_hook = self._attach(store, "failed")
+        other, other_hook = self._attach(store, "other")
+        failed.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        os.remove(self._dump_file_name())
+
+        FlightRecorderHook._rearm(other)
+        failed.fire_abort_hooks()
+        self.assertFalse(self._dumped())
+        self.assertEqual(self._signals(store), 1)
+        # The rearmed backend is armed.
+        other.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        self.assertEqual(self._signals(store), 2)
+        os.remove(self._dump_file_name())
+
+        # And so is the failed one, once rearmed itself.
+        FlightRecorderHook._rearm(failed)
+        failed.fire_abort_hooks()
+        self.assertTrue(self._dumped())
+        self.assertEqual(self._signals(store), 3)
+        failed_hook.remove()
+        other_hook.remove()
+
+    def test_dump_on_timeout_off(self):
+        os.environ["TORCH_FR_DUMP_ON_TIMEOUT"] = "0"
+        store = _SignalStore(dist.HashStore())
+        backend, hook = self._attach(store)
+        self.assertEqual(store.polls, 0)
+        backend.fire_abort_hooks()
+        self.assertFalse(self._dumped())
+        self.assertFalse(store.check([_DUMP_SIGNAL_KEY]))
+        hook.remove()
+
+    def test_malformed_env_fails_attach(self):
+        # attach() raises on a bad value rather than the poller or a rearm().
+        for var, value in (
+            ("TORCH_FR_COORD_CHECK_MILSEC", "x"),
+            ("TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC", "x"),
+            ("TORCH_INCLUDE_STACK_TRACE", "on"),
+            ("TORCH_INCLUDE_ONLY_ACTIVE", "on"),
+            ("TORCH_FR_DUMP_ON_SIGTERM", "on"),
+        ):
+            with self.subTest(var=var), mock.patch.dict(os.environ, {var: value}):
+                with self.assertRaisesRegex(RuntimeError, var):
+                    self._attach(_SignalStore(dist.HashStore()))
+
+
 class _NoResultWork(dist.Work):
     def wait(self, timeout=timedelta(0)):
         return True
@@ -1674,6 +2308,447 @@ class FlightRecorderHookDefaultNcclTest(MultiProcessTestCase):
             [e["profiling_name"] for e in self._entries("nccl2")[before:]],
             ["nccl2:all_reduce"],
         )
+
+
+class _SigtermBackend(_AbortableBackend):
+    def allreduce(self, tensors, opts):
+        return _NoResultWork()
+
+
+def _sigterm_child(mode, marker, events):
+    # Runs in a spawned process, which the test then sends SIGTERM. `events`:
+    # (ready, done); the child sets `ready` once it is set up.
+    ready, _ = events
+    if mode == "static_exit":
+        # A C exit handler registered before the hook's state exists runs
+        # after that state is destroyed, in the process's static destruction:
+        # it sends SIGTERM there.
+        import ctypes
+
+        kill, pid, sleep, sig = os.kill, os.getpid(), time.sleep, signal.SIGTERM
+
+        def at_c_exit(_):
+            kill(pid, sig)
+            sleep(30)  # the SIGTERM raised again ends the process
+
+        global _at_c_exit
+        _at_c_exit = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(at_c_exit)
+        # What atexit() registers with (glibc does not export atexit itself),
+        # in the same list as the static destructors.
+        ctypes.CDLL(None).__cxa_atexit(_at_c_exit, None, None)
+    if mode == "python_handler":
+
+        def handler(signum, frame):
+            with open(marker, "w") as f:
+                f.write("handled")
+            os._exit(3)
+
+        signal.signal(signal.SIGTERM, handler)
+    elif mode == "survives":
+        # A preemption handler: notes the SIGTERM, and training goes on.
+        survived = threading.Event()
+        signal.signal(signal.SIGTERM, lambda signum, frame: survived.set())
+    elif mode == "ignored":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if mode == "op_failure":
+        # No abort hooks: a failed op result is the failure (gloo).
+        fut = torch.futures.Future()
+
+        class FailingWork(_NoResultWork):
+            def get_future_result(self):
+                return fut
+
+        backend = _NoResultBackend(FailingWork, name="sigterm")
+    else:
+        backend = _SigtermBackend(0, 1)
+    store = dist.HashStore()
+    pg = dist.ProcessGroup(store, 0, 1)
+    pg._register_backend(
+        torch.device("cpu"), dist.ProcessGroup.BackendType.CUSTOM, backend
+    )
+    pg._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+    pg._set_group_name("sigterm")
+    if mode == "two_groups":
+        # A gloo-like group for coordination, attached before the device
+        # group and used after it: the device group is what is dumped.
+        coord = dist.ProcessGroup(dist.HashStore(), 0, 1)
+        coord._register_backend(
+            torch.device("cpu"),
+            dist.ProcessGroup.BackendType.CUSTOM,
+            _NoResultBackend(name="coord"),
+        )
+        coord._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        coord._set_group_name("coord")
+        coord_hook = FlightRecorderHook.attach(coord, [0])  # noqa: F841
+    hook = FlightRecorderHook.attach(pg, [0])
+    pg.allreduce(torch.ones(4))
+    if mode == "two_groups":
+        coord.allreduce(torch.ones(4))
+    if mode == "chained_after":
+        # A handler installed after attach() that chains to this one.
+        import faulthandler
+
+        faulthandler.register(signal.SIGTERM, file=sys.stderr, chain=True)
+    if mode == "aborted":
+        backend.fire_abort_hooks()
+    elif mode == "op_failure":
+        fut.set_exception(RuntimeError("Connection closed by peer"))
+    if mode == "fork":
+        pid = os.fork()
+        if pid == 0:
+            while True:
+                time.sleep(1)
+        with open(marker, "w") as f:
+            f.write(str(pid))
+        ready.set()
+        _, status = os.waitpid(pid, 0)
+        with open(marker + ".status", "w") as f:
+            f.write(str(status))
+        events[1].set()
+    if mode != "gil_held":
+        ready.set()
+    if mode == "exit":
+        # The interpreter shuts down right after SIGTERM, as on a rank whose
+        # collective failed because a peer was terminated first.
+        os.kill(os.getpid(), signal.SIGTERM)
+        return
+    if mode == "static_exit":
+        # Ends the process without finalizing the interpreter: the C exit
+        # handlers and static destructors run, and the one above sends SIGTERM.
+        import ctypes
+
+        ctypes.CDLL(None).exit(0)
+    if mode == "exit_during_dump":
+        # A peer's dump signal arrives as this process exits. The dump file is a
+        # FIFO the test reads only later, so the dump stays in progress.
+        import atexit
+
+        def signal_at_exit():
+            store.add(_DUMP_SIGNAL_KEY, 1)
+            with open(marker, "w") as f:
+                f.write("exiting")
+            # The poller (every 10 ms) takes the dump meanwhile, and stack
+            # traces need the GIL this sleep gives up. Nothing in Python shows
+            # that the dump has started.
+            time.sleep(1)
+
+        atexit.register(signal_at_exit)  # runs before the hook's exit wait
+        global _kept_alive
+        _kept_alive = (pg, hook)  # attached, and polling, until the exit
+        return
+    if mode == "gil_held":
+        # A thread stuck in a native call holding the GIL (ctypes.PyDLL), with
+        # SIGTERM blocked so its delivery cannot interrupt the call.
+        import ctypes
+
+        def hold_gil():
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            ready.set()
+            ctypes.PyDLL(None).sleep(120)
+
+        threading.Thread(target=hold_gil, daemon=True).start()
+    if mode == "survives":
+        survived.wait()
+        # The SIGTERM dump is written before the handler runs, with stack
+        # traces: the debug server's dump, which skips them, keeps it.
+        import requests
+
+        from torch._C._distributed_c10d import _WorkerServer
+
+        server = _WorkerServer("", 0)
+        res = requests.post(
+            f"http://localhost:{server.port}/handler/fr_dump_file"
+            f"?backend={backend.getBackendName()}",
+            timeout=60,
+        )
+        server.shutdown()
+        with open(marker + ".control_plane", "w") as f:
+            f.write(res.text)
+        # Keep the dump, then fail: the failure is dumped and signalled as if
+        # no SIGTERM had come.
+        os.rename(marker + ".dump0", marker + ".sigterm")
+        backend.fire_abort_hooks()
+        with open(marker, "w") as f:
+            f.write(str(store.add(_DUMP_SIGNAL_KEY, 0)))
+        events[1].set()
+    if mode == "shutdown":
+        # SIGTERM during interpreter shutdown, after the exit hooks ran: the
+        # dump takes no stack traces, as taking the GIL now would end the
+        # thread taking the dump.
+        class _AtShutdown:
+            # Module globals may already be gone when this runs.
+            def __init__(self):
+                self.kill, self.pid, self.sleep = os.kill, os.getpid(), time.sleep
+                self.sig = signal.SIGTERM
+
+            def __del__(self):
+                self.kill(self.pid, self.sig)
+                self.sleep(30)  # the SIGTERM raised after the dump ends it
+
+        global _at_shutdown
+        _at_shutdown = _AtShutdown()
+        return
+    # Attached until the process ends.
+    while hook is not None:
+        time.sleep(1)
+
+
+@unittest.skipIf(sys.platform == "win32", "SIGTERM dump is POSIX only")
+class FlightRecorderHookSigtermTest(TestCase):
+    """The dump on SIGTERM: what a launcher sends the other workers when one
+    fails. The process dumps unless it already has this arming, then exits as
+    SIGTERM would have made it."""
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.prefix = os.path.join(self.tempdir.name, "trace_")
+        self.dump = self.prefix + "0"
+        self.marker = os.path.join(self.tempdir.name, "marker")
+
+    def _start(self, mode, **env):
+        ctx = multiprocessing.get_context("spawn")
+        events = (ctx.Event(), ctx.Event())
+        env = {
+            "TORCH_FR_BUFFER_SIZE": "2000",
+            "TORCH_FR_DUMP_TEMP_FILE": self.prefix,
+            "TORCH_FR_COORD_CHECK_MILSEC": "10",
+            **env,
+        }
+        with mock.patch.dict(os.environ, env):
+            p = ctx.Process(target=_sigterm_child, args=(mode, self.marker, events))
+            p.start()
+        self.addCleanup(p.kill)
+        self.assertTrue(events[0].wait(120), "child never got ready")
+        return p, events
+
+    def _terminate(self, p):
+        start = time.monotonic()
+        os.kill(p.pid, signal.SIGTERM)
+        p.join(60)
+        self.assertFalse(p.is_alive(), "SIGTERM did not end the process")
+        return time.monotonic() - start
+
+    def test_dumps_then_exits_by_sigterm(self):
+        p, _ = self._start("default")
+        self.assertFalse(os.path.exists(self.dump))
+        elapsed = self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertLess(elapsed, 20)
+        with open(self.dump, "rb") as f:
+            trace = pickle.load(f)
+        names = [e["profiling_name"] for e in trace["entries"]]
+        self.assertIn("fr_signal:all_reduce", names)
+
+    def test_exit_waits_for_the_dump(self):
+        # The main thread ends the process right after SIGTERM. The exit waits
+        # for the dump, with stack traces, then the SIGTERM ends the process.
+        p, _ = self._start("exit")
+        p.join(60)
+        self.assertFalse(p.is_alive())
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        with open(self.dump, "rb") as f:
+            trace = pickle.load(f)
+        self.assertTrue(any(e.get("frames") for e in trace["entries"]))
+
+    def test_gil_held_dumps_without_stack_traces(self):
+        # Stack traces need the GIL, which a stuck thread never gives up: the
+        # attempt with them is abandoned after 5 s, the one without lands, and
+        # the process still ends by SIGTERM well inside a launcher's 30 s.
+        p, _ = self._start("gil_held")
+        elapsed = self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        # The bound itself is what is tested.
+        self.assertGreaterEqual(elapsed, 4.5)
+        self.assertLess(elapsed, 20)
+        with open(self.dump, "rb") as f:
+            trace = pickle.load(f)
+        names = [e["profiling_name"] for e in trace["entries"]]
+        self.assertIn("fr_signal:all_reduce", names)
+        self.assertFalse(any(e.get("frames") for e in trace["entries"]))
+
+    @parametrize("var", ["TORCH_FR_DUMP_ON_SIGTERM", "TORCH_FR_DUMP_ON_TIMEOUT"])
+    def test_off(self, var):
+        p, _ = self._start("default", **{var: "0"})
+        self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertFalse(os.path.exists(self.dump))
+
+    def test_previous_python_handler_runs_after_the_dump(self):
+        p, _ = self._start("python_handler")
+        self._terminate(p)
+        self.assertEqual(p.exitcode, 3)
+        self.assertTrue(os.path.exists(self.dump))
+        with open(self.marker) as f:
+            self.assertEqual(f.read(), "handled")
+
+    def test_ignored_sigterm_is_left_alone(self):
+        p, _ = self._start("ignored")
+        os.kill(p.pid, signal.SIGTERM)
+        # Nothing signals "still alive after SIGTERM": a bounded wait.
+        p.join(3)
+        self.assertTrue(p.is_alive())
+        self.assertFalse(os.path.exists(self.dump))
+
+    def test_forked_child_exits_without_dumping(self):
+        # A child forked without exec inherits the handler but not the thread
+        # that dumps: it must still end on SIGTERM, at once.
+        p, events = self._start("fork")
+        with open(self.marker) as f:
+            child = int(f.read())
+        os.kill(child, signal.SIGTERM)
+        self.assertTrue(events[1].wait(10), "forked child did not exit")
+        with open(self.marker + ".status") as f:
+            status = int(f.read())
+        self.assertTrue(os.WIFSIGNALED(status))
+        self.assertEqual(os.WTERMSIG(status), signal.SIGTERM)
+        self.assertFalse(os.path.exists(self.dump))
+        self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertTrue(os.path.exists(self.dump))
+
+    def test_dump_of_the_failure_is_not_replaced(self):
+        # SIGTERM must not overwrite the abort hook's dump. No stack traces:
+        # the child fires the abort hook with the GIL held.
+        p, _ = self._start("aborted", TORCH_INCLUDE_STACK_TRACE="0")
+        self.assertTrue(os.path.exists(self.dump))
+        os.remove(self.dump)
+        self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertFalse(os.path.exists(self.dump))
+
+    def test_recent_failed_op_dump_answers_sigterm(self):
+        # A failed op result dumped without stack traces moments ago; the
+        # process is likely exiting on that error. SIGTERM is answered with
+        # that dump rather than a new one in the interpreter's teardown.
+        p, _ = self._start("op_failure")
+        self.assertTrue(os.path.exists(self.dump))
+        os.remove(self.dump)
+        self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertFalse(os.path.exists(self.dump))
+
+    def _trace(self):
+        with open(self.dump, "rb") as f:
+            return pickle.load(f)
+
+    @staticmethod
+    def _sigterm_pending(pid):
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("ShdPnd:"):
+                    return bool(int(line.split()[1], 16) & (1 << (signal.SIGTERM - 1)))
+        return False
+
+    @unittest.skipIf(not sys.platform.startswith("linux"), "reads /proc")
+    def test_second_sigterm_waits_for_the_dump(self):
+        # Under SLURM, slurmstepd and then torchrun each send SIGTERM, within
+        # milliseconds. The second must not end the process half-way through
+        # the dump. With the GIL held, the dump takes over 5 s.
+        p, _ = self._start("gil_held")
+        start = time.monotonic()
+        os.kill(p.pid, signal.SIGTERM)
+        # Signals of one kind do not queue: a second sent while the first is
+        # still pending is the same signal. Send it once the first is taken,
+        # which only /proc shows: the child cannot run Python to say so.
+        deadline = time.monotonic() + 10
+        while self._sigterm_pending(p.pid):
+            self.assertLess(time.monotonic(), deadline, "SIGTERM never delivered")
+            time.sleep(0.01)
+        os.kill(p.pid, signal.SIGTERM)
+        p.join(60)
+        self.assertFalse(p.is_alive())
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertGreaterEqual(time.monotonic() - start, 4.5)
+        names = [e["profiling_name"] for e in self._trace()["entries"]]
+        self.assertIn("fr_signal:all_reduce", names)
+
+    def test_handler_installed_after_that_chains(self):
+        # faulthandler.register(chain=True) restores this handler and raises
+        # SIGTERM again; the signal raised after the dump must still end the
+        # process rather than come back here.
+        p, _ = self._start("chained_after")
+        elapsed = self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertLess(elapsed, 20)
+        self.assertTrue(os.path.exists(self.dump))
+
+    def test_survived_sigterm_leaves_the_arming(self):
+        # A previous handler let the process survive SIGTERM: a later failure
+        # is still dumped and signalled. No stack traces: the child fires the
+        # abort hook with the GIL held.
+        p, events = self._start(
+            "survives",
+            TORCH_FR_DUMP_TEMP_FILE=self.marker + ".dump",
+            TORCH_INCLUDE_STACK_TRACE="0",
+        )
+        os.kill(p.pid, signal.SIGTERM)
+        self.assertTrue(events[1].wait(60), "child did not fail after SIGTERM")
+        self.assertTrue(p.is_alive())
+        self.assertTrue(os.path.exists(self.marker + ".sigterm"))
+        self.assertTrue(os.path.exists(self.marker + ".dump0"))
+        with open(self.marker) as f:
+            self.assertEqual(int(f.read()), 1)
+        with open(self.marker + ".control_plane") as f:
+            self.assertIn("kept", f.read())
+
+    def test_sigterm_during_interpreter_shutdown(self):
+        # After the exit hooks, taking the GIL for stack traces would end the
+        # dumping thread and abort the process. The dump skips them.
+        p, _ = self._start("shutdown")
+        p.join(60)
+        self.assertFalse(p.is_alive())
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        trace = self._trace()
+        names = [e["profiling_name"] for e in trace["entries"]]
+        self.assertIn("fr_signal:all_reduce", names)
+        self.assertFalse(any(e.get("frames") for e in trace["entries"]))
+
+    def test_no_dump_during_static_destruction(self):
+        # SIGTERM while the process destroys its statics: a dump would read
+        # destroyed objects (the recorder registry among them). None is taken,
+        # and the process still ends by SIGTERM.
+        p, _ = self._start("static_exit")
+        p.join(60)
+        self.assertFalse(p.is_alive())
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        self.assertFalse(os.path.exists(self.dump))
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_exit_waits_for_a_dump_in_progress(self):
+        # A peer's signal is dumped as the process exits: the exit waits for
+        # that dump, with stack traces, as it does for a SIGTERM's.
+        os.mkfifo(self.dump)
+        p, _ = self._start(
+            "exit_during_dump", TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC="30000"
+        )
+        deadline = time.monotonic() + 60
+        while not os.path.exists(self.marker):
+            self.assertLess(time.monotonic(), deadline, "child never exited")
+            time.sleep(0.05)
+        # An exit that does not wait for the dump is over within this (the
+        # child's own wait is 1 s); one that waits is held by the FIFO.
+        p.join(3)
+        self.assertTrue(p.is_alive(), "the exit did not wait for the dump")
+        with open(self.dump, "rb") as f:
+            trace = pickle.load(f)
+        p.join(60)
+        self.assertEqual(p.exitcode, 0)
+        names = [e["profiling_name"] for e in trace["entries"]]
+        self.assertIn("fr_signal:all_reduce", names)
+        self.assertTrue(any(e.get("frames") for e in trace["entries"]))
+
+    def test_dumps_the_device_group_not_a_later_gloo_group(self):
+        p, _ = self._start("two_groups")
+        self._terminate(p)
+        self.assertEqual(p.exitcode, -signal.SIGTERM)
+        names = [e["profiling_name"] for e in self._trace()["entries"]]
+        self.assertIn("fr_signal:all_reduce", names)
+        self.assertNotIn("coord:all_reduce", names)
+
+
+instantiate_parametrized_tests(FlightRecorderHookSigtermTest)
 
 
 if __name__ == "__main__":
