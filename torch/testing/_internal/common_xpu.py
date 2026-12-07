@@ -4,7 +4,6 @@ import re
 
 import torch
 import torch.xpu
-
 from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     LazyVal,
