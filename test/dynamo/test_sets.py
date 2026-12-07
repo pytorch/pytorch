@@ -140,6 +140,34 @@ class CustomNewSetTests(_BaseSetTests):
 
 
 class MiscTests(torch._dynamo.test_case.TestCase):
+    def test_isdisjoint_ignores_unused_operand(self):
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, tail):
+            return x + int({x}.isdisjoint((x, tail)))
+
+        x = torch.ones(1)
+        for tail in (((), ()), object()):
+            self.assertEqual(fn(x, tail), x)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_union_ignores_operand_after_unhashable_item(self):
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, tail):
+            try:
+                {x}.union([[], tail])
+            except TypeError:
+                return x + 1
+            return x
+
+        x = torch.ones(1)
+        for tail in (((), ()), object()):
+            self.assertEqual(fn(x, tail), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_isdisjoint_with_generator(self):
         n = 0
 

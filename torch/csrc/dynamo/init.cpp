@@ -448,11 +448,14 @@ void _register_functions(PyObject* mod) {
           nullptr},
       PyMethodDef{
           "get_type_slots", PYC_FN(_get_type_slots), METH_FASTCALL, nullptr},
+      PyMethodDef{"dict_split_keys", THP_PyDict_SplitKeys, METH_O, nullptr},
       PyMethodDef{
           "get_type_tp_name",
           PYC_FN(_get_type_tp_name),
           METH_FASTCALL,
           nullptr},
+      PyMethodDef{
+          "dict_lookup_layout", THP_PyDict_LookupLayout, METH_O, nullptr},
       PyMethodDef{nullptr, nullptr, 0, nullptr},
   });
   PyModule_AddFunctions(mod, fns.data());
