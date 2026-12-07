@@ -531,6 +531,40 @@ def from_blocked(input, input_scales, blocksize) -> torch.Tensor:
 
     return output_scales
 
+
+def to_nvfp4(
+    data_hp: torch.Tensor,
+    precalculated_scale: torch.Tensor,
+    swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Reference NVFP4 quantization with a supplied per-plane decoding scale."""
+    shape = data_hp.shape
+    blocks = data_hp.float().reshape(*shape[:-1], shape[-1] // 16, 16)
+    reciprocal_outer = torch.where(
+        precalculated_scale == 0,
+        torch.zeros_like(precalculated_scale),
+        precalculated_scale.reciprocal(),
+    )
+    scales = (
+        ((blocks.abs().amax(-1) / 6) * reciprocal_outer)
+        .clamp(max=448)
+        .to(torch.float8_e4m3fn)
+    )
+    reciprocal = (reciprocal_outer / scales.float()).clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    reciprocal = torch.where(precalculated_scale == 0, 0.0, reciprocal)
+    values = blocks * reciprocal.unsqueeze(-1)
+    qdata = _float32_to_float4_e2m1fn_x2(values.reshape(shape))
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+        if data_hp.ndim != 2:
+            raise ValueError("swizzled NVFP4 reference requires a 2D input")
+        scales = to_blocked(scales).unsqueeze(0)
+    elif swizzle_type != SwizzleType.NO_SWIZZLE:
+        raise ValueError(f"unsupported NVFP4 swizzle type: {swizzle_type}")
+    return scales, qdata
+
+
 def from_blocked_format(
     qdata,
     scales_unswizzled,
