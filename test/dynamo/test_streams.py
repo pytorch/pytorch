@@ -3860,6 +3860,39 @@ instantiate_device_type_tests(
 
 @requires_cuda
 class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
+    def test_checkpoint_on_side_stream(self):
+        from torch.utils.checkpoint import checkpoint
+
+        stream = torch.cuda.Stream()
+
+        def fn(x, w1, w2):
+            a = torch.nn.functional.silu(x @ w1)
+            event = torch.cuda.Event()
+            event.record()
+            with torch.cuda.stream(stream):
+                stream.wait_event(event)
+                b = checkpoint(
+                    lambda u, w: torch.relu(u @ w) + u * 0.2, x, w2, use_reentrant=False
+                )
+                done = torch.cuda.Event()
+                done.record()
+            torch.cuda.current_stream().wait_event(done)
+            return a + b
+
+        inputs = [torch.randn(8, 16, device="cuda", requires_grad=True)]
+        inputs += [
+            torch.randn(16, 16, device="cuda", requires_grad=True) for _ in range(2)
+        ]
+        expected = fn(*inputs)
+        actual = torch.compile(fn)(*inputs)
+        self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
+        self.assertEqual(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
     def test_synchronize_indexless_device_resolves_current_device(self) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index
