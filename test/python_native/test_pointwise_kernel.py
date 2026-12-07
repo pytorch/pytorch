@@ -31,6 +31,19 @@ if TYPE_CHECKING:
 class TestPointwiseIndexing(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @parametrize("extra_tiles,allowed", ((0, True), (1, False)))
+    def test_row_first_grid_limit(self, extra_tiles: int, allowed: bool) -> None:
+        from torch._native.cutedsl.config import TMA_STAGES, TMA_TILE
+        from torch._native.ops.pointwise.layout import tma_layout
+
+        shape = (TMA_TILE, TMA_TILE * (TMA_STAGES * 65535 + extra_tiles))
+        layout = tma_layout(
+            ((torch.float32, shape, (1, TMA_TILE)),), shape, torch.bool, (shape[1], 1)
+        )
+        self.assertEqual(layout is not None, allowed)
+        if layout is not None:
+            self.assertTrue(layout.rows_first)
+
     @parametrize(
         "shape,strides,expected",
         (
@@ -95,6 +108,7 @@ class TestPointwiseKernel(TestCase):
                 [x, y],
                 (torch.float16,),
                 consts=(cutlass.Float32(1),),
+                load="direct",
             )
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
@@ -135,6 +149,7 @@ class TestPointwiseKernel(TestCase):
                 torch2cute[dtype],
                 inputs,
                 (dtype,),
+                load="direct",
             )
             self.assertEqual(actual, expected)
 
@@ -159,6 +174,7 @@ class TestPointwiseKernel(TestCase):
                 cutlass.Float32,
                 [x],
                 (x.dtype,),
+                load="direct",
             )
             self.assertEqual(actual, x * 2)
 
@@ -189,6 +205,7 @@ class TestPointwiseKernel(TestCase):
                 None,
                 None,
                 None,
+                load=None,
                 out_refs=outputs,
             )
 
@@ -476,6 +493,7 @@ class TestPointwiseKernel(TestCase):
             torch2cute[compute],
             (value,),
             (compute,),
+            load="direct",
             vec_bits=vec_bits,
         )
         with torch.backends.python_native.cutedsl.disabled():
@@ -512,6 +530,7 @@ class TestPointwiseKernel(TestCase):
                 [x],
                 (dtype,),
                 key=("specialization", change),
+                load="direct",
             )
             self.assertEqual(actual.dtype, dtype)
             self.assertEqual(actual, expected, atol=0, rtol=0)
@@ -552,6 +571,7 @@ class TestPointwiseKernel(TestCase):
                         (x.dtype,),
                         out=[out],
                         work_per_thread=work_per_thread,
+                        load="direct",
                     )
                     self.assertIs(actual, out)
                     self.assertEqual(out.stride(), strides)
@@ -585,6 +605,7 @@ class TestPointwiseKernel(TestCase):
             [x, scalar],
             (x.dtype,),
             consts=(ct(1),),
+            load="direct",
         )
         with torch.backends.python_native.cutedsl.disabled():
             self.assertEqual(actual, expected, atol=0, rtol=0)
@@ -721,6 +742,7 @@ class TestPointwiseKernel(TestCase):
             torch2cute[a.dtype],
             [a, b],
             (a.dtype,),
+            load="direct",
         )
         with torch.backends.python_native.cutedsl.disabled():
             self.assertEqual(actual, expected, atol=0, rtol=0)
@@ -758,6 +780,7 @@ class TestPointwiseKernel(TestCase):
             torch2cute[dtype],
             [x, y],
             (dtype,),
+            load="direct",
         )
         with torch.backends.python_native.cutedsl.disabled():
             self.assertEqual(actual, expected)
@@ -777,6 +800,7 @@ class TestPointwiseKernel(TestCase):
             "cpu_rank",
             "casts",
             "results",
+            "load",
         ),
     )
     def test_engine_rejects_invalid_operands_outputs(
@@ -812,6 +836,8 @@ class TestPointwiseKernel(TestCase):
             kwargs, message = {"input_casts": ()}, "input cast count"
         elif case == "results":
             kwargs, message = {"result_dtypes": ()}, "result dtype count"
+        elif case == "load":
+            kwargs, message = {"load": "TMA"}, "load mode"
         with self.assertRaisesRegex(ValueError, message):
             kernel.run(
                 ops.get_fn("_identity"),
