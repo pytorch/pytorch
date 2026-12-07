@@ -1,8 +1,9 @@
 # mypy: allow-untyped-defs
 import copy
+import functools
 import itertools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from typing import TYPE_CHECKING
 
 from torch.utils._ordered_set import OrderedSet
@@ -374,14 +375,21 @@ class CoordescTuner:
         func: Callable[["triton.Config"], float],
         best_config,
         best_timing,
+        *,
+        # pyrefly: ignore [missing-attribute]
+        precompile_configs: Callable[[list["triton.Config"]], None] | None = None,
     ):
         """
         Check all directions. We only do this once the regular coordinate
         descent tuning find no better choices any more.
         We only have a few tunable fields, so this should be fine.
+        `precompile_configs`, if given, gets the candidates before any is benchmarked.
         """
         improved = False
-        for candidate_config in self.get_all_tuning_directions(best_config):
+        candidate_configs = self.get_all_tuning_directions(best_config)
+        if precompile_configs is not None:
+            precompile_configs(candidate_configs)
+        for candidate_config in candidate_configs:
             cmp_res, candidate_timing = self.compare_config(
                 func, candidate_config, best_config, best_timing
             )
@@ -391,6 +399,30 @@ class CoordescTuner:
                 best_timing = candidate_timing
 
         return improved, best_config, best_timing
+
+    def _precompile_unbenchmarked(
+        self,
+        # pyrefly: ignore [missing-attribute]
+        precompile_configs: Callable[[list["triton.Config"]], None],
+        precompiled: OrderedSet[Hashable],
+        # pyrefly: ignore [missing-attribute]
+        configs: list["triton.Config"],
+    ) -> None:
+        """Pass `precompile_configs` the configs that `call_func` would compile and
+        that are not in `precompiled` yet, once each. Add them to `precompiled`.
+
+        Example (A has a timing):
+            configs [A, B, C, B], precompiled {C}
+            ->  precompile_configs([B]), precompiled {C, B}
+        """
+        batch = []
+        for config in configs:
+            key = triton_config_to_hashable(config)
+            if key not in precompiled and self.lookup_in_cache(config) is None:
+                precompiled.add(key)
+                batch.append(config)
+        if batch:
+            precompile_configs(batch)
 
     def compare_config(self, func, candidate_config, best_config, best_timing):
         """
@@ -448,10 +480,28 @@ class CoordescTuner:
         # pyrefly: ignore [missing-attribute]
         baseline_config: "triton.Config",
         baseline_timing: float | None = None,
+        *,
+        # pyrefly: ignore [missing-attribute]
+        precompile_configs: Callable[[list["triton.Config"]], None] | None = None,
     ) -> "triton.Config":  # pyrefly: ignore  # missing-attribute
         """
         Perform coordinate descent autotuning starting from a baseline configuration.
+
+        `precompile_configs`, if given, compiles a batch of configs in parallel and
+        returns when all are done, so that `func` only loads and benchmarks them.
+        `func` still sees the same configs in the same order. A batch holds the
+        neighbours of `best_config` on the fields left in the round, minus configs
+        with a timing or in an earlier batch:
+
+            round starts at B0:  batch = B0's neighbours on XBLOCK, R0_BLOCK, num_warps
+            XBLOCK gives B1:     batch = B1's neighbours on R0_BLOCK, num_warps
         """
+        precompile_unbenchmarked = None
+        if precompile_configs is not None:
+            precompile_unbenchmarked = functools.partial(
+                self._precompile_unbenchmarked, precompile_configs, OrderedSet()
+            )
+
         if baseline_timing is None:
             baseline_timing = self.call_func(func, baseline_config)
 
@@ -468,17 +518,36 @@ class CoordescTuner:
 
         while improved:
             improved = False
+            fields = self.tunable_fields
+            precompiled_around = None
 
             # Gauss-Seidel: walk one field at a time, applying any
             # improvement immediately so subsequent fields see the
             # updated working point.
-            for field in self.tunable_fields:
+            for field_index, field in enumerate(fields):
                 # Some kernels don't have R0_BLOCK / YBLOCK / Z0_BLOCK,
                 # so the field may be absent from ``best_config``.
                 # Filter here so ``get_neighbour_configs`` can assume
                 # the field is present.
                 if get_field(best_config, field) is None:
                     continue
+
+                if precompile_unbenchmarked is not None and (
+                    best_config is not precompiled_around
+                ):
+                    # Compile what the rest of the round may try from best_config.
+                    precompile_unbenchmarked(
+                        [
+                            neighbour
+                            for later_field in fields[field_index:]
+                            if get_field(best_config, later_field) is not None
+                            for neighbour in self.get_neighbour_configs(
+                                best_config, later_field
+                            )
+                        ],
+                    )
+                    precompiled_around = best_config
+
                 for candidate_config in self.get_neighbour_configs(best_config, field):
                     cmp_res, candidate_timing = self.compare_config(
                         func, candidate_config, best_config, best_timing
@@ -492,7 +561,10 @@ class CoordescTuner:
             ):
                 old_best_timing = best_timing
                 improved, best_config, best_timing = self.check_all_tuning_directions(
-                    func, best_config, best_timing
+                    func,
+                    best_config,
+                    best_timing,
+                    precompile_configs=precompile_unbenchmarked,
                 )
 
                 if improved:
