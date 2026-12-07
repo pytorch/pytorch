@@ -731,10 +731,9 @@ class ComboKernel(Kernel):
             # foreach kernels don't work with cooperative reductions
             override_cooperative_reduction=False,
             tiling_scores=tiling_scores,
+            override_index_dtype=override_index_dtype,
             optimization_hint_overrides=optimization_hint_overrides,
         )
-        if override_index_dtype is not None:
-            kwargs["override_index_dtype"] = override_index_dtype
         triton_kernel_cls.apply_feature_required_overrides(features, kwargs)
 
         return triton_kernel_cls(tiling, features=features, **kwargs)
