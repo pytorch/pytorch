@@ -10126,8 +10126,14 @@ class TritonScheduling(SIMDScheduling):
                     file_list.append(path)
                     continue
 
-                if src_codes is None:
-                    raise AssertionError("src_codes must not be None")
+                # Benchmark code (only_gen_src_code) is built as a single version: for
+                # a kernel that would get int32 and int64 versions, the int32 one,
+                # which the example's sizes launch.
+                if src_codes is None or len(src_codes) != 1:
+                    raise AssertionError(
+                        "expected one benchmark source, got "
+                        f"{None if src_codes is None else len(src_codes)}"
+                    )
                 (src_code,) = src_codes
                 src_code = src_code.replace(str(Placeholder.KERNEL_NAME), "triton_")
                 mod = PyCodeCache.load(src_code)
