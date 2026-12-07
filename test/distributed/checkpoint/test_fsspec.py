@@ -1161,7 +1161,12 @@ class TestFileSystem(TestCase):
                 )
 
 
-instantiate_device_type_tests(TestFSSpec, globals(), except_for=("cpu",), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFSSpec,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
