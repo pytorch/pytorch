@@ -1356,6 +1356,8 @@ class RegionCaptureTest(TestCase):
 class RegionContractTest(TestCase):
     """All captured calls of a region must be able to share one artifact."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     def _capture_two_calls(self, left_inputs, right_inputs):
         """Capture one shared region called with two input tuples."""
 
