@@ -16,7 +16,7 @@ from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
-from torch._inductor.scheduler import BaseScheduling, MixOrderReduction
+from torch._inductor.scheduler import BaseScheduling, MixOrderReduction, SchedulerNode
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
@@ -78,6 +78,24 @@ class _FixedMixOrderChoices(InductorChoices):
                 "fixed_config": FixedTritonConfig(self.fixed_config),
             }
         return kernel_kwargs
+
+
+class _SplitOuterReductionChoices(InductorChoices):
+    """Pin the split factor for outer reductions with numel outputs."""
+
+    def __init__(self, numel, split):
+        self.numel = numel
+        self.split = split
+
+    def reduction_split_factor(
+        self, device, reduction_numel_hint, numel_hint, inner_reduction
+    ):
+        return self.split if not inner_reduction and numel_hint == self.numel else 1
+
+
+def _small_ints(shape, dtype=torch.float):
+    # Their sums are exact in any order, so compiled results match eager ones.
+    return torch.randint(-4, 5, shape, device=GPU_TYPE, dtype=dtype)
 
 
 class SkipPatternTest(TestBase):
@@ -1715,6 +1733,120 @@ class MixOrderReductionTest(TestBase):
         self.assertTrue(same((ref, ref_args), (act, args), tol=1e-3))
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
+
+    def compile_with_outer_split(self, f, args, numel, split):
+        """Compile f and verify that mix-order sees the requested outer split."""
+        cancelled = []
+        cancel = SchedulerNode.cancel_reduction_split
+
+        def spy(node):
+            cancelled.append(MixOrderReduction.is_split_reduction(node))
+            return cancel(node)
+
+        with (
+            V.set_choices_handler(
+                _SplitOuterReductionChoices(numel, 32 if split else 1)
+            ),
+            mock.patch.object(SchedulerNode, "cancel_reduction_split", spy),
+        ):
+            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertTrue(cancelled)
+        self.assertEqual(cancelled, [split] * len(cancelled))
+        return act, code
+
+    @parametrize("split", (False, True))
+    @parametrize("permuted", (False, True))
+    def test_outer_reduction_of_permuted_view(self, permuted, split):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, dy):
+            t = x * dy
+            outer = t.permute(0, 2, 4, 1, 3) if permuted else t
+            return t.sum((1, 2, 3, 4)), outer.sum(0)
+
+        args = [_small_ints((16384, 4, 8, 2, 8)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 512, split)
+        self.assertEqual(act, f(*args))
+        if not permuted:
+            self.assertIn(".sum(dim=0).view(", code)
+            self.assertNotIn(".copy_(", code)
+
+    @parametrize("split", (False, True))
+    def test_outer_reduction_with_transposed_layout(self, split):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        dtype = torch.float
+        if GPU_TYPE == "cuda" and torch.cuda.is_bf16_supported(
+            including_emulation=False
+        ):
+            dtype = torch.bfloat16
+        w = _small_ints((16, 64), dtype)
+        x = _small_ints((16384, 16, 32), dtype)
+
+        def f(x):
+            return x.sum((1, 2)), x.transpose(1, 2).sum(0) @ w
+
+        act, code = self.compile_with_outer_split(f, (x,), 512, split)
+        self.assertEqual(act, f(x))
+        self.assertEqual(1, code.count("tl.load("))
+        self.assertIn(".as_strided(", code)
+        self.assertNotIn(".copy_(", code)
+
+    @inductor_config.patch({"comprehensive_padding": True, "pad_outputs": True})
+    def test_padded_outer_reduction_feeds_mm(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        w = _small_ints((1100, 8))
+
+        def f(x, dy):
+            t = x * dy
+            return t.sum((1, 2)), (t.sum(0) + 1) @ w
+
+        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
+        # more outputs; 2200 stays below that on the CI GPUs (L4 has 58 SMs).
+        args = [_small_ints((4096, 2, 1100)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 2200, True)
+        self.assertEqual(act, f(*args))
+        self.assertRegex(code, r"empty_strided_\w+\(\(2, 1100\), \(1120, 1\),")
+
+    def test_split_outer_reduction_input_overwritten(self):
+        # The in-place write adds a weak user of the first split stage.
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w, dy):
+            t = dy * x
+            row = (t * w).sum(-1, keepdim=True)
+            dx = dy * w - x * row
+            dy.copy_(dx)
+            return dx, t.sum(0)
+
+        x, dy = (_small_ints((16384, 512)) for _ in range(2))
+        w = _small_ints((512,))
+        expected = f(x, w, dy.clone())
+        act, _ = self.compile_with_outer_split(f, (x, w, dy), 512, True)
+        self.assertEqual(act, expected)
+        self.assertEqual(dy, expected[0])
+
+    @parametrize("split", (False, True))
+    @parametrize("dim", (0, -1))
+    def test_outer_reductions_into_cat(self, dim, split):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, y):
+            t = (x * y).transpose(1, 2)
+            u = (x + y).transpose(1, 2)
+            return t.sum((1, 2)) + u.sum((1, 2)), torch.cat([t.sum(0), u.sum(0)], dim)
+
+        args = [_small_ints((16384, 16, 32)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 512, split)
+        self.assertEqual(act, f(*args))
+        self.assertEqual(2, code.count(".copy_("))
 
     def run_with_split_origin_spy(self, f, args, numel, split):
         """Pin the split and record rejections of pairs (1 node) and joins (2)."""
