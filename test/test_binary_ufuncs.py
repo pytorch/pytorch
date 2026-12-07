@@ -2087,6 +2087,43 @@ class TestBinaryUfuncsDevice(TestCase):
         res = torch.add(a, b, alpha=1e5)
         self.assertTrue(torch.isinf(res).all())
 
+    @dtypes(torch.float16, torch.complex32)
+    def test_add_sub_large_alpha_finite_result(self, device, dtype):
+        # Passing alpha=1e5 (exceeding Half max 65504) with small operands yields a finite
+        # result (~10) when computed in opmath_t, whereas CPU previously raised checked_convert
+        # RuntimeError during Scalar conversion for both float16 and complex32.
+        val = complex(1e-4, 1e-4) if dtype.is_complex else 1e-4
+        alpha = 1e5
+
+        for n in [1, 33, 65]:
+            for strided in (False, True):
+                stride = 2 if strided else 1
+                x_buf = torch.zeros(n * stride, device=device, dtype=dtype)
+                y_buf = torch.full((n * stride,), val, device=device, dtype=dtype)
+                x, y = (x_buf[::2], y_buf[::2]) if strided else (x_buf, y_buf)
+
+                x_comp = x.cfloat() if dtype.is_complex else x.float()
+                y_comp = y.cfloat() if dtype.is_complex else y.float()
+
+                for fn, inplace_name, ref in (
+                    (torch.add, "add_", (x_comp + alpha * y_comp).to(dtype)),
+                    (torch.sub, "sub_", (x_comp - alpha * y_comp).to(dtype)),
+                ):
+                    self.assertTrue(torch.isfinite(ref).all())
+                    self.assertEqual(
+                        fn(x, y, alpha=alpha), ref, atol=0, rtol=0, exact_dtype=True
+                    )
+
+                    out_buf = torch.empty(n * stride, device=device, dtype=dtype)
+                    out = out_buf[::2] if strided else out_buf
+                    fn(x, y, alpha=alpha, out=out)
+                    self.assertEqual(out, ref, atol=0, rtol=0, exact_dtype=True)
+
+                    inp_buf = torch.zeros(n * stride, device=device, dtype=dtype)
+                    inp = inp_buf[::2] if strided else inp_buf
+                    getattr(inp, inplace_name)(y, alpha=alpha)
+                    self.assertEqual(inp, ref, atol=0, rtol=0, exact_dtype=True)
+
     @onlyAccelerator
     @dtypes(torch.bfloat16, torch.half, torch.float, torch.uint8, torch.int64)
     def test_vectorized_elementwise_block_boundaries(self, device, dtype):
