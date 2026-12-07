@@ -1773,7 +1773,7 @@ def native_group_norm_backward(
     torch._check(
         input.numel() == N * C * HxW,
         lambda: f"Expect input to have {N * C * HxW} elements",
-        
+    )
     torch._check(
         mean.shape == (N, group),
         lambda: f"Expect mean to have shape ({N}, {group}, but got {mean.shape}",
