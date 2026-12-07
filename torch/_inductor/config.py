@@ -2511,6 +2511,14 @@ class triton:
     # Synchronize after every kernel launch, to help pinpoint bugs
     debug_sync_kernel = False
 
+    # Extends CUDA graph kernel tracing with nn.Module FQN (fully qualified name)
+    # annotations on a best-effort basis. Requires cuda-python and CUDA >= 13.1.
+    # Covers fused pointwise/reduction, Triton template and extern kernels;
+    # combo/foreach, mix-order reduction and user-defined Triton kernels are
+    # left unannotated.
+    # Python wrapper only (not cpp_wrapper or fx_wrapper).
+    cudagraph_kernel_annotations: bool = False
+
     # Always load full blocks (rather than broadcasting inside the block)
     dense_indexing = False
 
@@ -2854,6 +2862,12 @@ class triton:
     mix_order_reduction_allow_multi_stages = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ALLOW_MULTI_STAGES", "1")
         == "1"
+    )
+
+    # Load values that repeat over runs of reduction elements once per run in
+    # mix-order kernels. See Note [Reduction run loads] in codegen/triton.py.
+    mix_order_reduction_run_loads = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_RUN_LOADS", "0") == "1"
     )
 
     # Fuse staged reduction pipelines, including block reductions and
