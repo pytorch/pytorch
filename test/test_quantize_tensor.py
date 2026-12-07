@@ -32,6 +32,10 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
     TestCase,
 )
+from torch.testing._internal.mxfp4_test_utils import (
+    assert_mxfp4_semantics,
+    make_mxfp4_semantic_cases,
+)
 from torch.testing._internal.mxfp8_test_utils import (
     assert_mxfp8_semantics,
     make_f32_to_e8m0_rceil_cases,
@@ -183,6 +187,11 @@ _MXFP_DTYPE_SQUARE = (
 _MXFP8_IMPLEMENTATIONS = (
     subtest(_quantize_mxfp_reference_nd, name="reference"),
     subtest(F.quantize_tensor, name="public", decorators=[skipIfNoCuteDSL]),
+)
+_MXFP4_IMPLEMENTATIONS = (
+    subtest(_quantize_mxfp_reference_nd, name="reference"),
+    subtest(F.quantize_tensor, name="public", decorators=[skipIfNoCuteDSL]),
+    subtest(F.quantize_tensor_dual, name="public_dual", decorators=[skipIfNoCuteDSL]),
 )
 _MXFP_KWARGS = {
     "dim": (-2, -1),
@@ -628,6 +637,42 @@ class TestMXFPReferenceNumerics(TestCase):
             qdata, scales = quantize_fn(cases.inputs, (-2, -1), False, False)
         assert_mxfp8_semantics(qdata, scales, cases)
 
+    @parametrize("quantize_fn", _MXFP4_IMPLEMENTATIONS)
+    @parametrize("transposed", (False, True))
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_mxfp4_corner_case_bytes(self, quantize_fn, transposed, dtype, device):
+        if (
+            quantize_fn is not _quantize_mxfp_reference_nd
+            and not PLATFORM_SUPPORTS_MXFP8_CAST
+        ):
+            self.skipTest("MXFP cast is not implemented on this platform")
+        cases = make_mxfp4_semantic_cases(dtype, device=device)
+        # Pad rows for dual quantization's 32-value blocks along both axes.
+        input = torch.ones((32, 64), dtype=dtype, device=device)
+        input[: len(cases.names)] = cases.inputs
+        source = input.t().contiguous() if transposed else input
+        dim = (-1, -2) if transposed else (-2, -1)
+        if quantize_fn is _quantize_mxfp_reference_nd:
+            qdata, scales = quantize_fn(
+                source, dim, False, True, qdata_dtype=torch.float4_e2m1fn_x2
+            )
+        else:
+            outputs = quantize_fn(
+                source,
+                **{**_MXFP_KWARGS, "dim": dim},
+                qdata_dtype=torch.float4_e2m1fn_x2,
+                swizzle_type=SwizzleType.SWIZZLE_32_4_4,
+            )
+            qdata, scales = outputs[:2]
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(scales.dtype, torch.float8_e8m0fnu)
+        if transposed:
+            qdata = qdata.t()
+        scales = from_blocked(input, scales.flatten(), 32)
+        assert_mxfp4_semantics(
+            qdata[: len(cases.names)], scales[: len(cases.names)], cases
+        )
+
     @parametrize("qdata_dtype", (torch.float8_e4m3fn, torch.float4_e2m1fn_x2))
     @parametrize(
         "swizzle_type",
@@ -772,38 +817,6 @@ class TestMXFPReferenceNumerics(TestCase):
         )
         self.assertEqual(qdata.view(torch.uint8), qdata_ref.view(torch.uint8))
         self.assertEqual(scales, scales_ref)
-
-    @parametrize("dual", (False, True))
-    @parametrize(
-        "value",
-        (
-            subtest(float("nan"), name="nan"),
-            subtest(float("inf"), name="inf"),
-            subtest(-float("inf"), name="neg_inf"),
-        ),
-    )
-    @skipIfNoCuteDSL
-    def test_mxfp4_nonfinite_blocks(self, dual, value, device):
-        if not PLATFORM_SUPPORTS_MXFP8_CAST:
-            self.skipTest("MXFP cast is not implemented on this platform")
-        input = torch.arange(-16, 16, dtype=torch.float32, device=device).repeat(32, 1)
-        input.fill_diagonal_(value)
-        fn = F.quantize_tensor_dual if dual else F.quantize_tensor
-        outputs = fn(
-            input,
-            **_MXFP_KWARGS,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            swizzle_type=SwizzleType.SWIZZLE_32_4_4,
-        )
-        for qdata, scales in zip(outputs[::2], outputs[1::2], strict=True):
-            self.assertEqual(
-                qdata.view(torch.uint8), torch.full_like(qdata.view(torch.uint8), 0x77)
-            )
-            logical = from_blocked(input, scales.flatten(), 32)
-            self.assertEqual(
-                logical.view(torch.uint8),
-                torch.full_like(logical.view(torch.uint8), 0xFF),
-            )
 
     @parametrize("input_dtype", (torch.float32, torch.bfloat16, torch.float16))
     @parametrize(
@@ -1698,32 +1711,25 @@ class TestMXFPReferenceNumerics(TestCase):
         for got, reference in zip(actual, expected, strict=True):
             self.assertEqual(got.view(torch.uint8), reference.view(torch.uint8))
 
-    @parametrize("qdata_dtype", (torch.float8_e4m3fn, torch.float4_e2m1fn_x2))
     @skipIfNoCuteDSL
-    def test_quantize_tensor_scaled_mm(self, qdata_dtype, device):
+    def test_quantize_tensor_scaled_mm_mxfp8(self, device):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("MXFP cast is not implemented on this platform")
         if TEST_WITH_ROCM or not PLATFORM_SUPPORTS_MX_GEMM:
             self.skipTest("requires NVIDIA MX GEMM with SWIZZLE_32_4_4 support")
-        if qdata_dtype == torch.float4_e2m1fn_x2 and (
-            IS_WINDOWS
-            or "USE_MSLK" not in torch.__config__.show()
-            or torch.cuda.get_device_capability(device)[0] != 10
-        ):
-            self.skipTest("MXFP4 scaled_mm requires MSLK on NVIDIA SM10x")
         mat_a = torch.randn((128, 256), dtype=torch.bfloat16, device=device)
         mat_b = torch.randn((256, 192), dtype=torch.bfloat16, device=device)
         swizzle = SwizzleType.SWIZZLE_32_4_4
         qa, sa = F.quantize_tensor(
             mat_a,
             **_MXFP_KWARGS,
-            qdata_dtype=qdata_dtype,
+            qdata_dtype=torch.float8_e4m3fn,
             swizzle_type=swizzle,
         )
         qb, sb = F.quantize_tensor(
             mat_b.t(),
             **_MXFP_KWARGS,
-            qdata_dtype=qdata_dtype,
+            qdata_dtype=torch.float8_e4m3fn,
             swizzle_type=swizzle,
         )
         out = F.scaled_mm(
@@ -1736,17 +1742,14 @@ class TestMXFPReferenceNumerics(TestCase):
             swizzle_a=swizzle,
             swizzle_b=swizzle,
         )
-        mx_format = {torch.float8_e4m3fn: "mxfp8", torch.float4_e2m1fn_x2: "mxfp4"}[
-            qdata_dtype
-        ]
         sa_ref, qa_ref = to_mxfp_reference(
             mat_a,
-            format=mx_format,
+            format="mxfp8",
             swizzle_type=swizzle,
         )
         sb_ref, qb_ref = to_mxfp_reference(
             mat_b.t().contiguous(),
-            format=mx_format,
+            format="mxfp8",
             swizzle_type=swizzle,
         )
         expected = F.scaled_mm(
@@ -1763,7 +1766,72 @@ class TestMXFPReferenceNumerics(TestCase):
         self.assertEqual(tuple(out.shape), (128, 192))
         self.assertGreater(
             compute_error(mat_a.float() @ mat_b.float(), out.float()).item(),
-            10.0 if qdata_dtype == torch.float4_e2m1fn_x2 else 15.0,
+            15.0,
+        )
+
+    @skipIfNoCuteDSL
+    def test_quantize_tensor_scaled_mm_mxfp4(self, device):
+        # Copy-pasted from the MXFP8 test instead of parametrized for simplicity.
+        if not PLATFORM_SUPPORTS_MXFP8_CAST:
+            self.skipTest("MXFP cast is not implemented on this platform")
+        if TEST_WITH_ROCM or not PLATFORM_SUPPORTS_MX_GEMM:
+            self.skipTest("requires NVIDIA MX GEMM with SWIZZLE_32_4_4 support")
+        if (
+            IS_WINDOWS
+            or "USE_MSLK" not in torch.__config__.show()
+            or torch.cuda.get_device_capability(device)[0] != 10
+        ):
+            self.skipTest("MXFP4 scaled_mm requires MSLK on NVIDIA SM10x")
+        mat_a = torch.randn((128, 256), dtype=torch.bfloat16, device=device)
+        mat_b = torch.randn((256, 192), dtype=torch.bfloat16, device=device)
+        swizzle = SwizzleType.SWIZZLE_32_4_4
+        qa, sa = F.quantize_tensor(
+            mat_a,
+            **_MXFP_KWARGS,
+            qdata_dtype=torch.float4_e2m1fn_x2,
+            swizzle_type=swizzle,
+        )
+        qb, sb = F.quantize_tensor(
+            mat_b.t(),
+            **_MXFP_KWARGS,
+            qdata_dtype=torch.float4_e2m1fn_x2,
+            swizzle_type=swizzle,
+        )
+        out = F.scaled_mm(
+            qa,
+            qb.t(),
+            sa,
+            F.ScalingType.BlockWise1x32,
+            sb,
+            F.ScalingType.BlockWise1x32,
+            swizzle_a=swizzle,
+            swizzle_b=swizzle,
+        )
+        sa_ref, qa_ref = to_mxfp_reference(
+            mat_a,
+            format="mxfp4",
+            swizzle_type=swizzle,
+        )
+        sb_ref, qb_ref = to_mxfp_reference(
+            mat_b.t().contiguous(),
+            format="mxfp4",
+            swizzle_type=swizzle,
+        )
+        expected = F.scaled_mm(
+            qa_ref,
+            qb_ref.t(),
+            sa_ref,
+            F.ScalingType.BlockWise1x32,
+            sb_ref,
+            F.ScalingType.BlockWise1x32,
+            swizzle_a=swizzle,
+            swizzle_b=swizzle,
+        )
+        self.assertEqual(out, expected)
+        self.assertEqual(tuple(out.shape), (128, 192))
+        self.assertGreater(
+            compute_error(mat_a.float() @ mat_b.float(), out.float()).item(),
+            10.0,
         )
 
     @parametrize("qdata_dtype,square", _MXFP_DTYPE_SQUARE)
@@ -1864,26 +1932,6 @@ class TestQuantizeTensorReference(TestCase):
         self.assertEqual(qdata.view(torch.uint8), expected)
         self.assertEqual(
             scales.view(torch.uint8), torch.tensor([[127]], dtype=torch.uint8)
-        )
-
-    @parametrize(
-        "value",
-        (
-            subtest(float("nan"), name="nan"),
-            subtest(float("inf"), name="inf"),
-            subtest(-float("inf"), name="neg_inf"),
-        ),
-    )
-    def test_mxfp4_reference_nonfinite_blocks(self, value):
-        input = torch.arange(-16, 16, dtype=torch.float32).reshape(1, 32)
-        input[0, 0] = value
-        scales, qdata = to_mxfp_reference(input, format="mxfp4")
-
-        self.assertEqual(
-            scales.view(torch.uint8), torch.tensor([[0xFF]], dtype=torch.uint8)
-        )
-        self.assertEqual(
-            qdata.view(torch.uint8), torch.full((1, 16), 0x77, dtype=torch.uint8)
         )
 
 
