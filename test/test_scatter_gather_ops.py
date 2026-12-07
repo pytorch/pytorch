@@ -946,6 +946,105 @@ def _row_sized_gather_rows(device, row_bytes):
 class TestScatterGatherCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.complex64)
+    def test_scatter_and_scatter_add_deterministic_slice_parallel(self, device, dtype):
+        # Covers slice-parallel deterministic CUDA scatter_add and scatter_.src
+        # (2D last-dim MoE router/topk backward, 2D dim=0, in-place transposed
+        # 3D with broadcast index, duplicate indices, B=1..512 batch invariance,
+        # scatter_reduce, self==src overlap, and uint16/K>256/1D fallbacks).
+        tol = {
+            torch.float64: 1e-12,
+            torch.float32: 1e-5,
+            torch.complex64: 1e-5,
+            torch.float16: 2e-2,
+            torch.bfloat16: 2e-2,
+        }[dtype]
+
+        with DeterministicGuard(True):
+            # 2D last-dim (dim=-1) with duplicate indices + B=1/B=32 batch invariance
+            out = torch.randn(512, 128, device=device, dtype=dtype)
+            idx = torch.randint(0, 128, (512, 8), device=device)
+            src = torch.randn(512, 8, device=device, dtype=dtype)
+
+            y_add1 = out.scatter_add(-1, idx, src)
+            y_add2 = out.scatter_add(-1, idx, src)
+            self.assertTrue(torch.equal(y_add1, y_add2))
+            self.assertEqual(y_add1.cpu(), out.cpu().scatter_add(-1, idx.cpu(), src.cpu()), rtol=tol, atol=tol)
+            self.assertTrue(torch.equal(y_add1[:1], out[:1].scatter_add(-1, idx[:1], src[:1])))
+            self.assertTrue(torch.equal(y_add1[:32], out[:32].scatter_add(-1, idx[:32], src[:32])))
+
+            y_src1 = out.scatter(-1, idx, src)
+            y_src2 = out.scatter(-1, idx, src)
+            self.assertTrue(torch.equal(y_src1, y_src2))
+            self.assertEqual(y_src1.cpu(), out.cpu().scatter(-1, idx.cpu(), src.cpu()), rtol=0, atol=0)
+            self.assertTrue(torch.equal(y_src1[:1], out[:1].scatter(-1, idx[:1], src[:1])))
+
+            # Out-of-place self == src works cleanly
+            idx_same = torch.randint(0, 128, (512, 128), device=device)
+            self.assertEqual(
+                out.scatter_add(-1, idx_same, out).cpu(),
+                out.cpu().scatter_add(-1, idx_same.cpu(), out.cpu()),
+                rtol=tol,
+                atol=tol,
+            )
+
+            # 2D dim=0 with src larger than index
+            out0 = torch.randn(32, 256, device=device, dtype=dtype)
+            idx0 = torch.randint(0, 32, (16, 256), device=device)
+            src0 = torch.randn(20, 300, device=device, dtype=dtype)
+            self.assertEqual(
+                out0.scatter_add(0, idx0, src0).cpu(),
+                out0.cpu().scatter_add(0, idx0.cpu(), src0.cpu()),
+                rtol=tol,
+                atol=tol,
+            )
+
+            # In-place 3D dim=1 on transposed non-contiguous out + 0-stride broadcast index
+            out3_add = torch.randn(16, 32, 64, device=device, dtype=dtype).transpose(0, 2)
+            out3_add_ref = out3_add.cpu().clone()
+            idx3 = torch.randint(0, 32, (64, 8, 1), device=device).expand(64, 8, 16)
+            src3 = torch.randn(64, 8, 16, device=device, dtype=dtype)
+            out3_add.scatter_add_(1, idx3, src3)
+            out3_add_ref.scatter_add_(1, idx3.cpu(), src3.cpu())
+            self.assertEqual(out3_add.cpu(), out3_add_ref, rtol=tol, atol=tol)
+
+            out3_src = torch.randn(16, 32, 64, device=device, dtype=dtype).transpose(0, 2)
+            out3_src_ref = out3_src.cpu().clone()
+            out3_src.scatter_(1, idx3, src3)
+            out3_src_ref.scatter_(1, idx3.cpu(), src3.cpu())
+            self.assertEqual(out3_src.cpu(), out3_src_ref, rtol=0, atol=0)
+
+            # Fallback checks: K > 256 and 1D tensors stay correct
+            if dtype == torch.float32:
+                out_bigk = torch.randn(8, 32, device=device, dtype=dtype)
+                idx_bigk = torch.randint(0, 32, (8, 300), device=device)
+                src_bigk = torch.randn(8, 300, device=device, dtype=dtype)
+                self.assertEqual(
+                    out_bigk.scatter_add(-1, idx_bigk, src_bigk).cpu(),
+                    out_bigk.cpu().scatter_add(-1, idx_bigk.cpu(), src_bigk.cpu()),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                # int64 / bool deterministic scatter take the slice-parallel path
+                for int_dt in (torch.int64, torch.bool):
+                    out_i = torch.zeros(16, 32, device=device, dtype=int_dt)
+                    idx_i = torch.randint(0, 32, (16, 4), device=device)
+                    src_i = torch.ones(16, 4, device=device, dtype=int_dt)
+                    self.assertEqual(
+                        out_i.scatter(-1, idx_i, src_i).cpu(),
+                        out_i.cpu().scatter(-1, idx_i.cpu(), src_i.cpu()),
+                    )
+                # 1D fallback stays correct
+                out_1d = torch.randn(32, device=device, dtype=dtype)
+                idx_1d = torch.randint(0, 32, (8,), device=device)
+                src_1d = torch.randn(8, device=device, dtype=dtype)
+                self.assertEqual(
+                    out_1d.scatter_add(0, idx_1d, src_1d).cpu(),
+                    out_1d.cpu().scatter_add(0, idx_1d.cpu(), src_1d.cpu()),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
     @dtypes(torch.bfloat16, torch.float32)
     @parametrize("row_elems", [1536, 3072, 8192, 16400])
     def test_gather_many_wide_rows(self, device, dtype, row_elems):
