@@ -543,6 +543,9 @@ class BaseUserFunctionVariable(VariableTracker):
     def is_compiler_disabled(self) -> bool:
         raise NotImplementedError
 
+    def is_forbidden(self) -> bool:
+        raise NotImplementedError
+
     def bind_args(
         self,
         parent: "InstructionTranslatorBase",
@@ -718,6 +721,9 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def is_compiler_disabled(self) -> bool:
         return inspect.getattr_static(self.fn, "_torchdynamo_disable", False)
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.fn)
 
     def get_name(self) -> str:
         # A function's __name__ is a writable attribute (e.g. set by
@@ -1341,6 +1347,10 @@ class TreeMapOnlyFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type:
         return FunctionType
 
+    def is_forbidden(self) -> bool:
+        # Forwards every call to map_fn; it has no function of its own.
+        return False
+
     def _matches_allowed_type(self, node: VariableTracker) -> bool:
         try:
             node_type = node.python_type()
@@ -1817,6 +1827,9 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
     def is_compiler_disabled(self) -> bool:
         return self.vt.is_compiler_disabled()
 
+    def is_forbidden(self) -> bool:
+        return self.vt.is_forbidden()
+
     def _build_inline_tracer(
         self,
         tx: "InstructionTranslatorBase",
@@ -1923,6 +1936,9 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def is_compiler_disabled(self) -> bool:
         return self.im_func.is_compiler_disabled()
 
+    def is_forbidden(self) -> bool:
+        return self.im_func.is_forbidden()
+
     def get_code(self) -> types.CodeType:
         return self.im_func.get_code()
 
@@ -1945,16 +1961,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
     def should_allow_nested_graph_breaks(self) -> bool:
         return self.im_func.should_allow_nested_graph_breaks()
-
-    @property
-    def fn(self) -> types.FunctionType:
-        # Call sites probe `vt.fn` to reach the underlying function (e.g. the
-        # skipped-function message in symbolic_convert); keep that working
-        # without duplicating im_func's state.
-        try:
-            return self.get_function()
-        except NotImplementedError as e:
-            raise AttributeError("fn") from e
 
     @property
     def is_constant(self) -> bool:
@@ -2577,6 +2583,10 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
 
     def is_compiler_disabled(self) -> bool:
         # Created during tracing, so torch.compiler.disable never marked it.
+        return False
+
+    def is_forbidden(self) -> bool:
+        # Created during tracing, so forbid_in_graph never marked it.
         return False
 
     def get_function(
@@ -3508,6 +3518,9 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
             self.get_function(), "_torchdynamo_disable", False
         )
 
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.get_function())
+
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -3702,6 +3715,9 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     def is_compiler_disabled(self) -> bool:
         return self.fn.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.fn.is_forbidden()
 
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
