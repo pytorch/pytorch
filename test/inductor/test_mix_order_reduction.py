@@ -1688,7 +1688,8 @@ class MixOrderReductionTest(TestBase):
 
 
 def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
-    # By default, one scale value per run of x_view[-1] columns.
+    """Scale x by one value per run and return its row and column sums."""
+    # By default, a run is x_view[-1] columns.
     scale_view = scale_view or (*x_view[:-1], 1)
     y = x.float().view(-1, *x_view) * scale.float().view(-1, *scale_view)
     y = y.view(x.shape)
@@ -1751,7 +1752,7 @@ class ReductionRunLoadTest(TestBase):
         self.assertNotRegex(code, r"tmp\d+ = tl\.arange\(")
 
     def test_index_forms(self):
-        # r0 // 512 and (r0 // 128) % 2
+        # The scale index uses r0 // 512 and (r0 // 128) % 2, so runs are 128 long.
         f = functools.partial(
             _run_scaled_sums, x_view=(2, 2, 2, 128), scale_view=(2, 1, 2, 1)
         )
@@ -1794,9 +1795,9 @@ class ReductionRunLoadTest(TestBase):
     @parametrize(
         "dtype,upcast,min_run",
         (
-            # Upcast to FP32 before the expansion.
+            # BF16 is upcast to FP32 before the expansion, so runs of 8 qualify.
             (torch.bfloat16, True, 8),
-            # Expanded in a type narrower than 32 bits.
+            # These are expanded in a type narrower than 32 bits and need runs of 16.
             (torch.bfloat16, False, 16),
             (torch.float16, False, 16),
             (torch.int8, True, 16),
@@ -1830,7 +1831,7 @@ class ReductionRunLoadTest(TestBase):
         self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
 
     def test_masked_row_keeps_gather(self):
-        # 768 = 6 * 128 columns in a 1024 block need the reduction mask
+        # A 768-wide row fills part of a 1024 block, so loads need the reduction mask.
         f = functools.partial(_run_scaled_sums, x_view=(6, 128))
         code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
         self.assert_gather(code, run=128)

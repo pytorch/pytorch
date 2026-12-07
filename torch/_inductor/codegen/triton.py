@@ -412,19 +412,20 @@ def _reduction_start_offset() -> sympy.Expr:
 # Note [Reduction run loads]
 # In a persistent mix-order kernel, a load like scale[x, r0 // 128] has the same
 # address for each run of 128 reduction elements. Instead of the full-width load
-# (the gather), we load one value per run and expand it to the gather's shape,
-# so consumers are unchanged. Masks and dependencies come from the original
-# IndexingOptions. Loads that indexing() already broadcast keep the gather.
+# (the gather), we load one value per run at the run index tl.arange(0, runs) and
+# expand it to the gather's shape, so consumers are unchanged. Masks and
+# dependencies come from the original IndexingOptions. Loads that indexing()
+# already broadcast keep the gather.
 #
 # Triton does not narrow these loads itself: it loads every lane and stages the
 # tile through shared memory (see triton-lang/triton#11530).
 #
-# Enabled from SM80 (A100, the oldest GPU measured). Limits were tuned on B200.
+# A100 (SM80) is the oldest GPU measured. The limits below were tuned on B200.
 _RUN_LOAD_MIN_CC = 80
-# Wider rows caused register spills and slowdowns.
+# Rows wider than this caused register spills and slowdowns.
 _RUN_LOAD_MAX_WIDTH = 8192
-# Minimum run length: 2 for 32-bit values, 8 for BF16/FP16 upcast to FP32, and
-# 16 for other types narrower than 32 bits, which are expanded in their own type.
+# The minimum run length is 2 for 32-bit or wider types, 8 for BF16/FP16 upcast to
+# FP32, and 16 for other narrower types, which are expanded in their own type.
 _RUN_LOAD_MIN_RUN = 2
 _RUN_LOAD_MIN_RUN_16BIT_FLOAT = 8
 _RUN_LOAD_MIN_RUN_NARROW = 16
@@ -441,14 +442,16 @@ def _run_load_min_run(dtype: torch.dtype) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class ReductionRunLoad:
+    """A run load reads one value per run at index_str into a load_shape block.
+    expand() repeats values run_length times to rebuild shape, the gather's shape."""
+
     index_str: str
     load_shape: Sequence[int | str]
     run_length: int
-    # shape of the original load, which expand() produces
     shape: Sequence[int | str]
 
     def expand(self, value: str) -> str:
-        """Repeat each loaded run value along the last dimension."""
+        """Repeat each loaded value run_length times along the last dimension."""
         runs_shape = ", ".join(map(str, [*self.load_shape, self.run_length]))
         new_axis = ", ".join([":"] * len(self.load_shape) + ["None"])
         return (
@@ -480,9 +483,9 @@ class IndexingOptions:
         return any(str(mask).startswith("tmp") for mask in self.mask_vars)
 
     def block_shape(self) -> Sequence[int | str]:
-        """Block shape of a tl.load at index_str."""
-        # Neither the mask (it may be constant) nor expand_shape (unset without
-        # dense indexing) is enough, so fall back to the index's variables.
+        """Return the block shape of tl.load(ptr + index_str)."""
+        # Without dense indexing, expand_shape is unset and a constant mask hides
+        # the shape, so infer it from the index's variables.
         return self.expand_shape or TritonSymbols.get_block_shape(self.index)
 
     def has_rmask(self) -> bool:
@@ -5255,7 +5258,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or config.triton.dense_indexing
         ):
             return False
-        # NVIDIA SM80+ only. XPU and ROCm keep the gather until measured.
+        # Run loads need NVIDIA SM80 or newer. XPU and ROCm are not measured yet.
         device = V.graph.current_device
         return (
             device is not None
@@ -5267,8 +5270,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _reduction_run_load(
         self, indexing: IndexingOptions, *, dtype: torch.dtype
     ) -> ReductionRunLoad | None:
-        """Return a run load for this load if it qualifies, else None. Emits the
-        run index into self.body only when it returns a run load."""
+        """Return a ReductionRunLoad for this load, or None if it keeps the gather.
+        Only a run load emits a run index into self.body."""
         index = indexing.index
         if (
             not self._run_loads_enabled()
@@ -5279,7 +5282,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or indexing.has_indirect()
         ):
             return None
-        # Expanding a row-invariant 16-bit load in the loop can slow the kernel.
+        # Expanding a 16-bit load whose address ignores the row slowed some kernels.
         is_16bit_float = dtype in (torch.bfloat16, torch.float16)
         if is_16bit_float and not index.free_symbols.intersection(
             self.range_trees[0].var_list
@@ -5287,7 +5290,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
         tree = self.range_trees[-1]
         numel = tree.numel
-        # A run index assumes r0_index == tl.arange(0, numel).
+        # The run index assumes r0_index is exactly tl.arange(0, numel).
         if (
             not isinstance(numel, sympy.Integer)
             or tree.has_custom_codegen_header()
@@ -5312,21 +5315,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ]
         if not divs:
             return None
-        # Runs tile the row, so run divides the row width and every divisor.
+        # Runs tile the row, so the run length divides the width and every divisor.
         run = math.gcd(width, *(int(e.args[1]) for e in divs))
         if run < _run_load_min_run(dtype):
             return None
         runs = width // run
-        # For d a positive multiple of run, (run*i + lane) // d == i // (d//run)
-        # throughout the run. This also preserves the quotient inside ModularIndexing.
+        # If d is a positive multiple of run, (run*i + lane) // d == i // (d//run)
+        # for every lane of run i. The same holds inside ModularIndexing.
         run_id = sympy.Dummy("run_id", integer=True, nonnegative=True)
         index = index.xreplace(
             {e: e.func(run_id, e.args[1] // run, *e.args[2:]) for e in divs}
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
-        # expand() only splits the last (reduction) dim, so the other dims must
-        # match the original load's shape.
+        # expand() splits only the last (reduction) dimension, so the other
+        # dimensions must match the gather's shape.
         ndim = self.triton_tensor_ndim()
         row_index = sympy.Add(*(s for s in index.free_symbols if s != run_id))
         lead_shape = [str(d) for d in TritonSymbols.get_block_shape(row_index)[:-1]]
@@ -9039,7 +9042,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.body.writeline(line)
 
     def index_dtype_suffix(self) -> str:
-        """Cast that brings an int32 ``tl.arange`` to the kernel's index dtype."""
+        """Return the suffix that casts an int32 tl.arange to the index dtype."""
         return f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
 
     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:

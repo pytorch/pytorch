@@ -1194,7 +1194,7 @@ def helper(x):
             options = IndexingOptions("", OrderedSet(), expand_str, True, index, shape)
             return kernel._reduction_run_load(options, dtype=torch.float32)
 
-        # The first setup is eligible; each other one changes a single condition.
+        # The first case is eligible. Each later case changes one condition.
         for change in (
             {},
             {"cc": 75},
@@ -1239,20 +1239,21 @@ def helper(x):
                     run = FloorDiv(r, 16)
                     loads = [
                         run_load(8 * x + run),
-                        # 48 does not divide the width; runs of gcd(128, 48)
+                        # 48 does not divide 128, so runs are gcd(128, 48) = 16 long.
                         run_load(8 * x + FloorDiv(r, 48)),
-                        # runs of 1, and a residual r0
+                        # ModularIndexing(r, 1, 8) gives runs of 1, below the minimum.
                         run_load(8 * x + run + ModularIndexing(r, 1, 8)),
+                        # A bare r0 term changes the address within a run.
                         run_load(8 * x + run + r),
-                        # an address indexing() already broadcast
+                        # indexing() already broadcast this address.
                         run_load(8 * x + run, expand_str="[XBLOCK, R0_BLOCK]"),
-                        # expand() cannot produce this shape; emits no index
+                        # expand() cannot rebuild this shape. No run index is emitted.
                         run_load(8 * x + FloorDiv(r, 32), shape=("1", "R0_BLOCK")),
                     ]
                 if change:
                     self.assertEqual(loads, [None] * 6)
                     continue
-                # One load lane per run of 16, at index tmp0 = arange(8).
+                # Both run loads read one lane per run of 16 at tmp0 = tl.arange(0, 8).
                 body = kernel.body.getvalue()
                 self.assertIn("tmp0 = tl.arange(0, 8)[None, :]", body)
                 self.assertNotIn("tl.arange(0, 4)", body)
