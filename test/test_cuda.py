@@ -11033,6 +11033,23 @@ class TestCachingHostAllocatorConfig(TestCase):
             stats = torch.cuda.host_memory_stats()
             self.assertEqual(stats["allocations.current"], 0)
 
+    def test_rounding_past_cache_limit_preserves_reuse(self):
+        size_bytes = 5 * 1024 * 1024
+
+        with caching_host_allocator_max_round_threshold_and_max_cached_size(6, 6):
+            baseline_bytes = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+            first = torch.empty(size_bytes, dtype=torch.uint8, pin_memory=True)
+            first_stats = torch.cuda.host_memory_stats()
+            del first
+            second = torch.empty(size_bytes, dtype=torch.uint8, pin_memory=True)
+            second_allocs = torch.cuda.host_memory_stats()["num_host_alloc"]
+            del second
+
+        self.assertEqual(
+            first_stats["allocated_bytes.current"] - baseline_bytes, size_bytes
+        )
+        self.assertEqual(second_allocs - first_stats["num_host_alloc"], 0)
+
     def test_unrounded_bucket_no_undersized_reuse(self):
         # Unrounded requests (above round_threshold) that are still cached
         # (below max_cached_size) share a Log2_64_Ceil bucket despite differing
