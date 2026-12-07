@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -14,23 +13,16 @@ from ...autows_utils import has_two_ctas, meta_ws_enabled
 from ...kernel.bmm import (
     BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS,
     blackwell_ws_persistent_tma_bmm_template,
-    bmm_template,
     is_blackwell_bmm_2cta_compatible,
 )
 from ...kernel_inputs import KernelInputs, MMKernelInputs
-from ...runtime.hints import DeviceProperties
-from ...runtime.runtime_utils import next_power_of_2
 from ...utils import can_use_tma, get_num_sms, has_free_symbols
-from ...virtualized import V
 from .base import TemplateConfigHeuristics
-from .triton import CUDAMMTemplateConfigHeuristic, mm_allow_tf32
+from .triton import mm_allow_tf32
 
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-
-
-log = logging.getLogger(__name__)
 
 
 @register_template_heuristic(
@@ -189,94 +181,3 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
             raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
         m, n, k = kernel_inputs.mnk_symbolic()
         return {"ALLOW_TF32": mm_allow_tf32(m, n, k, kernel_inputs.device_type)}
-
-
-# Size bounds for the small-matrix bmm config, measured on B200 (see PR #207890).
-# Each batch entry moves at most 12 KiB. Below 1 MiB in total, benchmarking cannot
-# reliably tell the template and cuBLAS apart.
-_SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
-_SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
-
-
-# Registered for op_name="bmm" so that only bmm gets the small-matrix config.
-@register_template_heuristic(
-    bmm_template.uid, "cuda", register=torch.version.hip is None, op_name="bmm"
-)
-class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
-    """
-    Under max-autotune, the stock CUDA configs. Otherwise, with
-    config.bmm_small_template, one config sized to small matrices such as
-    [B, 128, 16] @ [B, 16, 8], where cuBLAS reaches only a fraction of memory
-    bandwidth. Default-mode autotuning benchmarks it against aten.
-    """
-
-    def should_run(self, inputs: KernelInputs) -> bool:
-        return super().should_run(inputs) or config.bmm_small_template
-
-    def _get_template_configs_impl(
-        self,
-        kernel_inputs: KernelInputs,
-        op_name: str,
-        **kwargs: Any,
-    ) -> Generator[dict[str, Any], None, None]:
-        if super().should_run(kernel_inputs):
-            yield from super()._get_template_configs_impl(
-                kernel_inputs, op_name, **kwargs
-            )
-            return
-        if not isinstance(kernel_inputs, MMKernelInputs):
-            raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
-        # Deterministic mode does not benchmark, and batch invariance forbids picks
-        # that depend on the batch size.
-        if config.deterministic or config.batch_invariant:
-            return
-        cc = DeviceProperties.create(kernel_inputs.device()).cc
-        if cc != 100:
-            log.debug(
-                "bmm_small_template skipped, compute capability %s is not 10.0", cc
-            )
-            return
-        mat1, _ = kernel_inputs.mat1mat2()
-        dtype = mat1.get_dtype()
-        if (
-            dtype not in (torch.float16, torch.bfloat16)
-            or kernel_inputs.out_dtype() != dtype
-        ):
-            return
-        # M, N and K size the tile, so they must be static. The batch may be dynamic.
-        mnk = kernel_inputs.mnk_symbolic()
-        if has_free_symbols(mnk):
-            return
-        m, n, k = map(int, mnk)
-        if m == 0 or n == 0:
-            return
-        # K up to 64 when M <= 32 and N <= 64, else up to 32. With a wider tile
-        # (N > 64) or several tiles along M (M > 32), the template often measured
-        # slower than cuBLAS above K = 32.
-        entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
-        if (
-            k > (64 if m <= 32 and n <= 64 else 32)
-            or entry_bytes > _SMALL_BMM_MAX_ENTRY_BYTES
-        ):
-            return
-        # A dynamic batch is offered unless it is known to be small, because its
-        # size hint need not match the batches it runs at.
-        total_bytes = mat1.get_size()[0] * entry_bytes
-        if V.graph.sizevars.statically_known_lt(
-            total_bytes, _SMALL_BMM_MIN_TOTAL_BYTES
-        ):
-            return
-        # Tiles sized to the matrices, with one K block.
-        block_m = min(max(next_power_of_2(m), 16), 32)
-        block_n = min(max(next_power_of_2(n), 16), 128)
-        block_k = max(next_power_of_2(k), 16)
-        tile = self.triton_config(
-            num_stages=2,
-            num_warps=2 if block_m * block_n <= 512 else 4,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-        )
-        yield self._convert_config_to_template_kwargs(
-            tile, m, n, k, kernel_inputs.out_dtype()
-        )

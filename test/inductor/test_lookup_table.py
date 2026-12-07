@@ -1026,7 +1026,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
 
         add_preprocessing_fn(record)
         with patch(
-            "torch._inductor.heuristics.template.bmm.DeviceProperties",
+            "torch._inductor.heuristics.template.triton.DeviceProperties",
             **{"create.return_value.cc": 100},
         ):
             self.run_model(

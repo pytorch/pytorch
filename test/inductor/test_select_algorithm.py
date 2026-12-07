@@ -27,9 +27,17 @@ from torch._inductor.autotune_process import (
 )
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.common import KernelTemplate
-from torch._inductor.heuristics.template.bmm import CUDABMMTemplateConfigHeuristic
-from torch._inductor.heuristics.template.triton import GemmConfig
+from torch._inductor.heuristics.registry import (
+    _HEURISTIC_CACHE,
+    _HEURISTIC_REGISTRY,
+    register_template_heuristic,
+)
+from torch._inductor.heuristics.template.triton import (
+    CUDAMMTemplateConfigHeuristic,
+    GemmConfig,
+)
 from torch._inductor.ir import FixedLayout, ShapeAsConstantBuffer
+from torch._inductor.kernel.bmm import bmm_template
 from torch._inductor.kernel_inputs import KernelInputs
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_compat import Config as TritonConfig
@@ -2230,7 +2238,7 @@ class TestSmallBmmTemplate(TestCase):
 
     def _patch_cc(self, cc):
         return patch(
-            "torch._inductor.heuristics.template.bmm.DeviceProperties",
+            "torch._inductor.heuristics.template.triton.DeviceProperties",
             **{"create.return_value.cc": cc},
         )
 
@@ -2329,7 +2337,7 @@ class TestSmallBmmTemplate(TestCase):
         # Without the patch, the template is offered only on SM 10.0 GPUs.
         offered = torch.cuda.get_device_capability() == (10, 0)
         with patch(
-            "torch._inductor.heuristics.template.bmm.DeviceProperties",
+            "torch._inductor.heuristics.template.triton.DeviceProperties",
             DeviceProperties,
         ):
             self._check(offered, torch.bmm, *self._inputs(4096, 16, 128, 8))
@@ -2353,7 +2361,7 @@ class TestSmallBmmTemplate(TestCase):
         with (
             config.patch(max_autotune=max_autotune, bmm_small_template=flag),
             patch.object(
-                CUDABMMTemplateConfigHeuristic(),
+                CUDAMMTemplateConfigHeuristic(),
                 "mm_configs",
                 [GemmConfig(32, 32, 32, 2, 4)],
             ),
@@ -2369,6 +2377,29 @@ class TestSmallBmmTemplate(TestCase):
         # Under max-autotune, other templates can join.
         if not max_autotune:
             self.assertEqual(len(choices), 2, names)
+
+    @config.patch(max_autotune=True, bmm_small_template=False)
+    def test_heuristic_without_op_name(self):
+        # A heuristic registered for the bmm template without an op name applies
+        # to bmm.
+        names = []
+
+        def record(choices):
+            names.extend(c.name for c in choices)
+            return choices
+
+        select_algorithm.add_preprocessing_fn(record)
+        with patch.dict(_HEURISTIC_REGISTRY), patch.dict(_HEURISTIC_CACHE, clear=True):
+
+            @register_template_heuristic(bmm_template.uid, "cuda")
+            class OneConfig(CUDAMMTemplateConfigHeuristic):
+                def __init__(self):
+                    super().__init__()
+                    self.mm_configs = [GemmConfig(32, 32, 32, 2, 4)]
+
+            torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
+        stock = [n for n in names if re.fullmatch(r"triton_bmm_\d+", n)]
+        self.assertEqual(len(stock), 1, names)
 
 
 instantiate_parametrized_tests(TestSmallBmmTemplate)

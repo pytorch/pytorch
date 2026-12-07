@@ -786,7 +786,7 @@ bmm_shared_a: bool = Config(
 
 # Experimental. Outside max-autotune, also try one Triton bmm config for small
 # BF16/FP16 matrices and keep it when it benchmarks faster than aten (see
-# CUDABMMTemplateConfigHeuristic). Only on compute capability 10.0 (B200, GB200),
+# CUDAMMTemplateConfigHeuristic). Only on compute capability 10.0 (B200, GB200),
 # where it was tuned. Once benchmarks on more models and GPUs are in, it becomes
 # the default or is removed.
 bmm_small_template: bool = Config(
