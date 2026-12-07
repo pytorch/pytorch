@@ -12,7 +12,6 @@ The key classes are:
   - UserDefinedTupleVariable: For tuple subclasses
   - UserDefinedExceptionObjectVariable: For exception subclasses
   - FrozenDataClassVariable: Special handling of frozen dataclasses
-  - MutableMappingVariable: For collections.abc.MutableMapping subclasses
 
 Dynamo specializes to VariableTracker subclasses like FrozenDataClassVariable if available; if no
 subclass qualifies, it falls back to UserDefinedObjectVariable.
@@ -36,7 +35,7 @@ import types
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING, TypeVar
 from typing_extensions import is_typeddict
 
 import torch._dynamo.config
@@ -62,11 +61,13 @@ from ..exc import (
 )
 from ..graph_bytecode_inputs import get_external_object_by_index
 from ..guards import (
+    _set_copy_order,
     _slot_is_set,
     GuardBuilder,
     install_guard,
     install_not_in_instance_dict_guard,
     is_portable_function_guard,
+    strip_local_scope,
 )
 from ..source import (
     AttrSource,
@@ -76,6 +77,7 @@ from ..source import (
     GetItemSource,
     is_constant_source,
     RandomValueSource,
+    TypeDictSource,
     TypeMROSource,
     TypeSource,
     UnspecializedParamBufferSource,
@@ -141,22 +143,25 @@ from .constant import (
     IntConstantVariable,
     StrConstantVariable,
 )
-from .dicts import ConstDictVariable, OrderedDictVariable, pydict_check
+from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
-from .hashable import HashableTracker
+from .hashable import HashableTracker, ordered_key_iteration
 from .lists import DequeVariable, ListVariable, TupleVariable
 from .object_protocol import (
     _can_guard_lookup_hooks,
     _guard_getattribute,
+    _mro_entry_source,
     _resolve_descriptor_get,
     generic_is_true,
     guard_mro_absent,
     guard_slot_bindings,
     guardable_mro_source,
     is_nb_not_implemented,
+    mappingproxy_check_mapping,
     mro_attr_source,
     mro_lookup,
     pycallable_check,
+    pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -1669,7 +1674,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # Constant-folded constructors can consume mapping insertion order.
             for arg in [*args, *kwargs.values()]:
                 if isinstance(arg, variables.ConstDictVariable):
-                    arg.install_dict_order_guard(tx)
+                    name = strip_local_scope(arg.source.name) if arg.source else "dict"
+                    arg.install_dict_order_guard(
+                        tx,
+                        recompile_hint=(
+                            f"`Dynamo specialized on the result of the "
+                            f"`{self.value.__qualname__}(...)` call evaluated with `{name}`. "
+                            f"`{name}` must keep the same keys in the same order for that "
+                            "specialization to apply."
+                        ),
+                    )
             # constant fold
             result = VariableTracker.build(
                 tx,
@@ -1820,10 +1834,47 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
             rest_args = args[1:]
+            if isinstance(fn, variables.functions.FunctoolsPartialVariable):
+                inner_func, inner_args, inner_keywords = fn.native_fields or (
+                    fn.func,
+                    fn.args,
+                    fn.keywords,
+                )
+                if fn.dict_state_source is not None:
+                    # Guard the flatten decision both ways: the dict state is
+                    # None while the instance dict is unset, a dict once set.
+                    tx.output.current_tracer.traced_sources.add(fn.dict_state_source)
+                    install_guard(
+                        fn.dict_state_source.make_guard(GuardBuilder.TYPE_MATCH)
+                    )
+                # CPython fills an inner partial's functools.Placeholder slots
+                # (3.14+) with the outer args. Dynamo does not model that, so
+                # such partials are left wrapped.
+                placeholder = getattr(functools, "Placeholder", None)
+                if (
+                    fn.flattenable
+                    and not tx.output.side_effects.is_attribute_mutation(fn)
+                    and not (
+                        placeholder is not None
+                        and any(
+                            isinstance(v := arg.realize(), UserDefinedObjectVariable)
+                            and v.value is placeholder
+                            for arg in inner_args
+                        )
+                    )
+                ):
+                    # Like CPython's partial_new, merge a nested partial into
+                    # the new one instead of wrapping it.
+                    rest_args = inner_args + rest_args
+                    kwargs = {**inner_keywords, **kwargs}
+                    fn = inner_func
             # guards for the produced FunctoolsPartialVariable are installed in FunctoolsPartialVariable ctor from the
             # args and keywords
+            # A partial created while tracing has no instance dict unless
+            # setattr is traced on it, which the is_attribute_mutation check
+            # above sees, so it is not flattened.
             return variables.functions.FunctoolsPartialVariable(  # noqa: RVT001
-                fn, args=rest_args, keywords=kwargs
+                fn, args=rest_args, keywords=kwargs, flattenable=True
             )
         elif self.value is warnings.catch_warnings and not args:
             return variables.CatchWarningsCtxManagerVariable.create(tx, kwargs)
@@ -2202,12 +2253,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
-        elif self.value is types.MappingProxyType and len(args) == 1:
-            # types.MappingProxyType is a read-only proxy of the dict. If the
-            # original dict changes, the changes are reflected in proxy as well.
-            dict_arg = args[0]
-            if isinstance(dict_arg, ConstDictVariable):
-                return variables.MappingProxyVariable(dict_arg)
+        elif self.value is types.MappingProxyType and len(args) == 1 and not kwargs:
+            # mappingproxy_new: a read-only view of any mapping, so changes to
+            # the mapping show through the proxy.
+            # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_new)
+            mappingproxy_check_mapping(tx, args[0])
+            return variables.MappingProxyVariable(args[0])
         elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
@@ -4200,7 +4251,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     return VariableTracker.build(
                         tx, type_attr.__get__(self.value), source
                     )
-            return self.resolve_data_descriptor(tx, name, type_attr, source)
+            try:
+                return self.resolve_data_descriptor(tx, name, type_attr, source)
+            except ObservedAttributeError as exc:
+                if not call_getattr:
+                    raise
+                return self._getattr_after_error(tx, name, exc)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
         ordered = isinstance(self, UserDefinedOrderedDictVariable)
@@ -4234,7 +4290,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Step 4-5: Non-data descriptor or plain class attribute.
         if type_attr is not NO_SUCH_SUBOBJ:
-            return self.resolve_type_attr(tx, name, type_attr, source)
+            try:
+                return self.resolve_type_attr(tx, name, type_attr, source)
+            except ObservedAttributeError as exc:
+                if not call_getattr:
+                    raise
+                return self._getattr_after_error(tx, name, exc)
 
         # Step 5b: Dynamic fallback for attributes that exist on the live
         # object but aren't visible to the static MRO walk or instance
@@ -4269,17 +4330,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Step 6: __getattr__ fallback.
         result = self.call_getattr_fallback(tx, name) if call_getattr else None
         if result is not None:
-            if (
-                self.source
-                and self._object_has_getattribute
-                and isinstance(self, variables.UnspecializedNNModuleVariable)
-                and hasattr(self.value, "__dict__")
-                and name not in self.value.__dict__
-            ):
-                # A pending deletion in the traced code can reach here with the
-                # name still in the live dict; guarding absence then would fail
-                # on the frame it was created.
-                install_not_in_instance_dict_guard(self.source, name)
             return result
 
         # Step 7: AttributeError.
@@ -4320,9 +4370,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     self,
                     source=new_source,
                 ).call_function(tx, [VariableTracker.build(tx, name)], {})
-            except ObservedAttributeError:
-                # Pass through to __getattr__ if __getattribute__ fails
-                handle_observed_exception(tx)
+            except ObservedAttributeError as exc:
+                return self._getattr_after_error(tx, name, exc)
 
         return self.generic_getattr(tx, name, call_getattr=True)
 
@@ -4670,11 +4719,42 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         return None
 
+    def _getattr_after_error(
+        self, tx: "InstructionTranslatorBase", name: str, exc: ObservedAttributeError
+    ) -> VariableTracker:
+        result = self.call_getattr_fallback(tx, name, exc=exc)
+        if result is None:
+            raise exc
+        return result
+
     def call_getattr_fallback(
-        self, tx: "InstructionTranslatorBase", name: str
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        *,
+        exc: ObservedAttributeError | None = None,
     ) -> VariableTracker | None:
-        getattr_fn = self._check_for_getattr()
-        if isinstance(getattr_fn, types.FunctionType):
+        pending = None
+        effects = tx.output.side_effects
+        if any(
+            "__getattr__" in changes
+            for changes in effects.store_attr_mutations.values()
+        ):
+            cls = VariableTracker.build(
+                tx, self.value_type, self.cls_source, realize=True
+            )
+            if isinstance(cls, UserDefinedClassVariable) and (
+                owner := cls.pending_setattr_owner(tx, "__getattr__")
+            ):
+                if exc is not None:
+                    handle_observed_exception(tx)
+                pending = effects.load_attr(owner, "__getattr__")
+                if hasattr(pending.python_type(), "__get__"):
+                    pending = pending.tp_descr_get_impl(tx, self, cls)
+        getattr_fn = self._check_for_getattr() if pending is None else None
+        if exc is not None and getattr_fn is not None:
+            handle_observed_exception(tx)
+        if pending is not None or isinstance(getattr_fn, types.FunctionType):
             if not self._object_has_getattribute:
                 if self.cls_source is not None and not is_constant_source(
                     self.cls_source
@@ -4692,7 +4772,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     and name not in object.__getattribute__(self.value, "__dict__")
                 ):
                     install_not_in_instance_dict_guard(self.source, name)
-            if (
+            if pending is not None:
+                out = pending.call_function(tx, [ConstantVariable.create(name)], {})
+            elif (
                 getattr_fn is unpatched_nn_module_getattr
                 and isinstance(self, variables.UnspecializedNNModuleVariable)
                 and istype(self.value._parameters, dict)  # type: ignore[attr-defined]
@@ -4710,7 +4792,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 out = self.bind_class_function(
                     tx,
                     "__getattr__",
-                    getattr_fn,
+                    cast(types.FunctionType, getattr_fn),
                     method_source=new_source,
                     fn_source=new_source and AttrSource(new_source, "__func__"),
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
@@ -4726,6 +4808,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     out.set_nn_module_stack_source(  # type: ignore[attr-defined]
                         AttrSource(self.get_nn_module_stack_source(), name)  # type: ignore[attr-defined]
                     )
+            if (
+                self.source
+                and self._object_has_getattribute
+                and isinstance(self, variables.UnspecializedNNModuleVariable)
+                and hasattr(self.value, "__dict__")
+                and name not in self.value.__dict__
+            ):
+                # A pending deletion in the traced code can reach here with the
+                # name still in the live dict; guarding absence then would fail
+                # on the frame it was created.
+                install_not_in_instance_dict_guard(self.source, name)
             return out
 
         elif getattr_fn is not None:
@@ -4768,11 +4861,120 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Unknown C hashes are hashable but graph-break in tp_hash_impl.
         return type(self.value).__hash__ is not None
 
+    def hash_pending_slot(
+        self, tx: "InstructionTranslatorBase"
+    ) -> tuple[int, bool] | None:
+        effects = tx.output.side_effects
+        if not effects.store_attr_mutations:
+            return None
+        cls = self.python_type()
+        changed = False
+        source = None
+        for index, (base, namespace) in enumerate(iter_mro_static_dicts(cls)):
+            if base in effects and effects.has_pending_mutation_of_attr(
+                effects[base], "__hash__"
+            ):
+                if not changed and self.cls_source is not None:
+                    source = guardable_mro_source(self.cls_source)
+                    # Pin the MRO and classes skipped before the first pending write.
+                    mro_attr_source(tx, cls, source, "__hash__")
+                changed = True
+                method = effects.load_attr(effects[base], "__hash__", deleted_ok=True)
+                if isinstance(method, variables.DeletedVariable):
+                    continue
+                break
+            if "__hash__" in namespace:
+                if not changed:
+                    return None
+                slot_source = (
+                    DictGetItemSource(
+                        TypeDictSource(_mro_entry_source(cls, source, index)),
+                        "__hash__",
+                    )
+                    if source is not None
+                    else None
+                )
+                method = VariableTracker.build(tx, namespace["__hash__"], slot_source)
+                break
+            if source is not None:
+                namespace_source = TypeDictSource(_mro_entry_source(cls, source, index))
+                install_guard(
+                    namespace_source.make_guard(
+                        functools.partial(
+                            GuardBuilder.DICT_NOT_CONTAINS, key="__hash__"
+                        )
+                    )
+                )
+        else:
+            return None
+        if method.is_constant_none():
+            raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
+        if isinstance(method, variables.SkipFunctionVariable) and isinstance(
+            descriptor := method.value, types.WrapperDescriptorType
+        ):
+            from .builder import VariableBuilder
+
+            method = VariableBuilder.create_internal_wrapper_descriptor(
+                descriptor,
+                VariableTracker.build(tx, descriptor.__objclass__),
+                method.source,
+            )
+        if (
+            isinstance(method, variables.WrapperDescriptorVariable)
+            or method.python_type() is types.FunctionType
+        ):
+            result = method.call_function(tx, [self], {})
+        else:
+            if mro_lookup(method.python_type(), "__get__") is not NO_SUCH_SUBOBJ:
+                method = method.tp_descr_get_impl(tx, self, self._class_vt(tx))
+            result = method.call_function(tx, [], {})
+        return self._custom_hash_result(tx, result)
+
+    def _custom_hash_result(
+        self, tx: "InstructionTranslatorBase", result: VariableTracker
+    ) -> tuple[int, bool]:
+        from .constant import FakeIdVariable
+
+        if isinstance(result, FakeIdVariable):
+            return result.value, True
+        if isinstance(result, variables.SymNodeVariable):
+            return _normalize_custom_hash(int(result.evaluate_expr())), False
+        # CPython's slot_tp_hash validates PyLong_Check(res):
+        # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L9543-L9548
+        try:
+            result_type = result.python_type()
+        except NotImplementedError:
+            result_type = None
+        if result_type is not None and not issubclass(result_type, int):
+            raise_observed_exception(
+                TypeError,
+                tx,
+                args=[
+                    f"__hash__ method should return an integer, "
+                    f"not '{result_type.__name__}'"
+                ],
+            )
+        if not result.is_python_constant():
+            unimplemented(
+                gb_type="Non-constant __hash__ return",
+                context=f"tp_hash_impl {self}",
+                explanation=f"__hash__ returned a non-constant "
+                f"{type(result).__name__}.",
+                hints=[
+                    "Ensure that your custom __hash__ function returns an integer.",
+                    *graph_break_hints.USER_ERROR,
+                ],
+            )
+        return _normalize_custom_hash(result.as_python_constant()), False
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # Mirrors CPython's slot_tp_hash which looks up __hash__ via the MRO:
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L9521-L9565
         # __hash__ = None → PyObject_HashNotImplemented:
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L8066-L8085
+
+        if (pending := self.hash_pending_slot(tx)) is not None:
+            return pending
 
         if self.inherits_base_slot("__hash__"):
             # self is-a base VT (multiple inheritance); use its hash on self.
@@ -4794,40 +4996,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 method_var = self.resolve_type_attr(
                     tx, "__hash__", type_hash, source=None
                 )
-                result = method_var.call_function(tx, [], {})
-                from .constant import FakeIdVariable
-
-                if isinstance(result, FakeIdVariable):
-                    return result.value, True
-                if isinstance(result, variables.SymNodeVariable):
-                    return _normalize_custom_hash(int(result.evaluate_expr())), False
-                # CPython's slot_tp_hash validates PyLong_Check(res):
-                # https://github.com/python/cpython/blob/e76aa128fe/Objects/typeobject.c#L9543-L9548
-                try:
-                    result_type = result.python_type()
-                except NotImplementedError:
-                    result_type = None
-                if result_type is not None and not issubclass(result_type, int):
-                    raise_observed_exception(
-                        TypeError,
-                        tx,
-                        args=[
-                            f"__hash__ method should return an integer, "
-                            f"not '{result_type.__name__}'"
-                        ],
-                    )
-                if not result.is_python_constant():
-                    unimplemented(
-                        gb_type="Non-constant __hash__ return",
-                        context=f"tp_hash_impl {self}",
-                        explanation=f"__hash__ returned a non-constant "
-                        f"{type(result).__name__}.",
-                        hints=[
-                            "Ensure that your custom __hash__ function returns an integer.",
-                            *graph_break_hints.USER_ERROR,
-                        ],
-                    )
-                return _normalize_custom_hash(result.as_python_constant()), False
+                return self._custom_hash_result(
+                    tx, method_var.call_function(tx, [], {})
+                )
             try:
                 in_allowlist = type_hash in _safe_c_tp_hash_funcs()
             except TypeError:
@@ -5478,6 +5649,9 @@ class RemovableHandleVariable(VariableTracker):
         return RemovableHandleClass
 
 
+_DictKeyT = TypeVar("_DictKeyT", bound=VariableTracker | HashableTracker)
+
+
 class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
     """
     Represents user defined objects that are subclasses of dict.
@@ -5495,9 +5669,7 @@ class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
     def __init__(
         self,
         value: object,
-        items: dict[VariableTracker, VariableTracker]
-        | dict[HashableTracker, VariableTracker]
-        | None = None,
+        items: dict[_DictKeyT, VariableTracker] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(value, items=items if items is not None else {}, **kwargs)
@@ -5742,23 +5914,14 @@ class DefaultDictVariable(ConstDictVariable):
         reverse: bool = False,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L2356-L2395
-        # The C impl uses a naming convention of left/right for the two operands
-        # and swaps self/other depending on some conditions. For simplicity, we
-        # will suffix the var names with "_"
-
-        # new_defdict(self, left) calls type(self)(self.default_factory, left),
-        # then PyDict_Update(new, right). left/right are the original operands.
-        left, right = (other, self) if reverse else (self, other)
-        ret = issubclass(left.python_type(), collections.defaultdict)
-        self_, other_ = (left, right) if ret else (right, left)
-        if not isinstance(self_, DefaultDictVariable):
-            raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
-
-        if not pydict_check(other_):
+        if not pydict_check(other):
             return variables.ConstantVariable.create(NotImplemented)
 
-        cls = VariableTracker.build(tx, type).call_function(tx, [self_], {})
-        new = cls.call_function(tx, [self_.default_factory, left], {})
+        # The leftmost defaultdict supplies the constructor and factory.
+        left, right = (other, self) if reverse else (self, other)
+        owner = left if isinstance(left, DefaultDictVariable) else self
+        cls = VariableTracker.build(tx, type).call_function(tx, [owner], {})
+        new = cls.call_function(tx, [owner.default_factory, left], {})
         if not isinstance(new, ConstDictVariable):
             # PyDict_Update rejects a non-dict returned by the subclass constructor.
             raise_observed_exception(
@@ -5840,7 +6003,7 @@ class UserDefinedDefaultDictVariable(UserDefinedDictVariable, DefaultDictVariabl
         self,
         value: object,
         default_factory: VariableTracker | None = None,
-        items: dict[VariableTracker, VariableTracker] | None = None,
+        items: dict[_DictKeyT, VariableTracker] | None = None,
         **kwargs: Any,
     ) -> None:
         UserDefinedDictVariable.__init__(self, value, items=items, **kwargs)
@@ -5892,6 +6055,9 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
         value: object,
         items: Iterable[VariableTracker | HashableTracker] | None = None,
         init_args: list[VariableTracker] | None = None,
+        *,
+        input_members: list[VariableTracker] | None = None,
+        uses_stored_member_hashes: bool = False,
         **kwargs: Any,
     ) -> None:
         tx = kwargs.pop("tx", None)
@@ -5911,6 +6077,107 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
                 items = []
         super().__init__(value, items=items, init_args=init_args, **kwargs)
         self._base_methods = frozenset_methods
+        # Sourced members are already in the set. Iteration and length need no key lookup.
+        self.input_members = input_members
+        self.uses_stored_member_hashes = uses_stored_member_hashes
+        if input_members is not None:
+            del self.items
+            del self.original_items
+
+    @functools.cached_property
+    def items(  # pyrefly: ignore[bad-override]
+        self,
+    ) -> dict[HashableTracker, VariableTracker]:
+        if self.input_members is None:
+            raise AssertionError("expected saved frozenset members")
+        from .builder import _safe_ordered_dict_key
+
+        value = cast(frozenset[object], self.value)
+        safe = [
+            _safe_ordered_dict_key(member, allow_mutable_identity=False)
+            for member in frozenset.__iter__(value)
+        ]
+        if all(safe):
+            return FrozensetVariable(self.input_members, source=self.source).items
+        # The immutable table owns the original hashes, even if a member changes.
+        install_guard(self.make_guard(GuardBuilder.ID_MATCH))
+        self.uses_stored_member_hashes = True
+        hashes = torch._C._dynamo.guards.frozenset_member_hashes(value)
+        keys = [
+            HashableTracker(member.realize())
+            if safe_hash
+            else HashableTracker.from_stored_hash(member, stored)
+            for member, safe_hash, stored in zip(
+                self.input_members, safe, hashes, strict=True
+            )
+        ]
+        with ordered_key_iteration("identity"):
+            return FrozensetVariable(keys, source=self.source).items
+
+    def _can_use_dict_lookup(self, key: HashableTracker) -> bool:
+        if self.input_members is None:
+            return True
+        if self.uses_stored_member_hashes:
+            return False
+        vt = key.vt
+        if key._literal_value is not None or isinstance(
+            vt, variables.BoundBuiltinMethodVariable
+        ):
+            return True
+        if isinstance(vt, variables.TensorVariable):
+            return vt.python_type() is torch.Tensor
+        from .builder import _safe_ordered_dict_key
+
+        if isinstance(vt, (UserDefinedVariable, ConstantVariable)):
+            return _safe_ordered_dict_key(vt.value, allow_mutable_identity=False)
+        if isinstance(vt, variables.LazyVariableTracker) and not vt.is_realized():
+            return _safe_ordered_dict_key(vt.peek_value(), allow_mutable_identity=False)
+        return False
+
+    def _contains_key(self, key: HashableTracker) -> bool:
+        if self._can_use_dict_lookup(key):
+            return super()._contains_key(key)
+        # A dict-backed lookup can call colliding members in a different order.
+        # The immutable input fixes both the stored hashes and their slots.
+        install_guard(self.make_guard(GuardBuilder.ID_MATCH))
+        return self._table_contains(cast(frozenset[object], self.value), key)
+
+    def _copy_set(self) -> FrozensetVariable:
+        if self.input_members is None:
+            return self._new_set(self.items)
+        # CPython can compact a bulk copy even when the input table has no holes.
+        keys = tuple(self.items)
+        if len(keys) <= 1:
+            return self._new_set(keys)
+        order = _set_copy_order(self.value)
+        if order is None:
+            raise AssertionError("expected the immutable frozenset copy order")
+        if not self.uses_stored_member_hashes:
+            install_guard(
+                self.make_guard(
+                    functools.partial(GuardBuilder.SET_COPY_ORDER, order=order)
+                )
+            )
+        return self._new_set(keys[i] for i in order)
+
+    def install_set_contains_guard(
+        self, tx: "InstructionTranslatorBase", key: HashableTracker, contains: bool
+    ) -> None:
+        # Identity already guards the table. Repeating a lookup could call a member's __eq__.
+        if self._can_use_dict_lookup(key):
+            super().install_set_contains_guard(tx, key, contains)
+
+    @functools.cached_property
+    def original_items(  # pyrefly: ignore[bad-override]
+        self,
+    ) -> dict[HashableTracker, VariableTracker]:
+        # An existing frozenset stays immutable. Order guards can read its snapshot first.
+        return self.items.copy()
+
+    def clone(self, **kwargs: Any) -> VariableTracker:
+        if self.input_members is None:
+            kwargs.setdefault("items", self.items)
+        return super().clone(**kwargs)
 
     def tp_init_impl(
         self,
@@ -5925,7 +6192,10 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
         # A new frozenset built from a frozenset subclass is a plain frozenset in
         # CPython, not the subclass.  Also avoids SetVariable._new_set's
         # type(self)(items), which would misfire on this class's constructor.
-        return FrozensetVariable(list(items), mutation_type=ValueMutationNew())
+        # The operand already deduplicated these keys. Rebuilding the tracker must
+        # not compare colliding members again.
+        with ordered_key_iteration("identity"):
+            return FrozensetVariable(list(items), mutation_type=ValueMutationNew())
 
 
 class UserDefinedListVariable(UserDefinedObjectVariable, ListVariable):
@@ -6301,36 +6571,6 @@ class StructSequenceVariable(UserDefinedTupleVariable):
             tx,
             f"{self.tuple_cls.__module__}.{self.tuple_cls.__qualname__}({items})",
         )
-
-
-class MutableMappingVariable(UserDefinedObjectVariable):
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(value, **kwargs)
-
-    def _get(self, tx: "InstructionTranslatorBase") -> "VariableTracker | None":
-        # `.get` backed by the stdlib Mapping/dict implementation resolves to a
-        # traceable polyfill; anything else declines to the generic getattro.
-        if type(self.value).get in (  # type: ignore[attr-defined]
-            collections.abc.Mapping.get,
-            dict.get,
-        ):
-            from .builder import SourcelessBuilder
-
-            fn_vt = SourcelessBuilder.create_internal_user_function(
-                polyfills.mapping_get
-            )
-            return variables.UserMethodVariable(
-                fn_vt,
-                self,
-            )
-        return None
-
-    tp_getset = {"get": GetSet(_get, readonly_setter)}
-
-    def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self._maybe_get_baseclass_method("__len__") in dict_methods:
-            return VariableTracker.build(tx, len(self.value))  # type: ignore[bad-argument-type]
-        return super().mp_length_impl(tx)
 
 
 class SimpleNamespaceVariable(UserDefinedObjectVariable):
