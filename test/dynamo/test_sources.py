@@ -12,6 +12,7 @@ from torch._dynamo.source import (
     is_from_local_source,
     LocalSource,
     TypeDictSource,
+    TypeMROSource,
 )
 from torch._dynamo.testing import CompileCounter
 from torch.testing._internal.common_utils import HardwareClassification
@@ -187,6 +188,22 @@ class SourceTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x, box), x + 7)
         self.assertEqual(box.value, 7)
         self.assertEqual(counter.frame_count, 2)
+
+    def test_raw_and_visible_mro_guard_names(self):
+        class Meta(type):
+            __mro__ = ("shadow",)
+
+        class Child(metaclass=Meta):
+            pass
+
+        base = LocalSource("cls")
+        scope = {"L": {"cls": Child}}
+        visible = AttrSource(base, "__mro__")
+        raw = TypeMROSource(base)
+        # Guard managers use these expressions as cache keys.
+        self.assertNotEqual(visible.name, raw.name)
+        self.assertEqual(visible.get_value(scope, {}, {}), ("shadow",))
+        self.assertEqual(raw.get_value(scope, {}, {}), (Child, object))
 
     def test_type_dict_source_bypasses_metaclass_getattribute(self):
         class Meta(type):
