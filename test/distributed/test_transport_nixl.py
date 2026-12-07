@@ -29,6 +29,7 @@ from torch.distributed._transport import (
     StorageView,
     wait_all,
 )
+from torch.distributed._transport import _device, register_device_address
 from torch.distributed._transport.nixl import _transport as _nixl
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -51,6 +52,12 @@ class _RegistrationDescriptors:
     memory_type: str
 
 
+@dataclass(eq=False)
+class _RegionDescriptors:
+    entries: list[tuple[int, int, int, str]]
+    memory_type: str
+
+
 @dataclass
 class _Transfer:
     operation: str
@@ -70,6 +77,8 @@ class _AgentConfig:
 
 class _Agent:
     agents = {}
+    # Tensors by device address, for devices whose address is not data_ptr().
+    device_memory = {}
     plugins = ("UCX", "LIBFABRIC", "UCCL")
     transfer_state = "DONE"
 
@@ -93,16 +102,26 @@ class _Agent:
         return ["DRAM_SEG", "VRAM_SEG", "FILE_SEG", "OBJ_SEG", "BLK_SEG"]
 
     def _metadata(self, registrations):
-        entries = [
-            (
-                registration.tensor.data_ptr(),
-                registration.tensor.nbytes,
-                max(registration.tensor.get_device(), 0),
-                registration.memory_type,
+        entries = []
+        for registration in registrations:
+            if isinstance(registration, _RegionDescriptors):
+                entries.extend(
+                    (address, length, device_id, registration.memory_type)
+                    for address, length, device_id, _ in registration.entries
+                )
+                continue
+            entries.append(
+                (
+                    registration.tensor.data_ptr(),
+                    registration.tensor.nbytes,
+                    max(registration.tensor.get_device(), 0),
+                    registration.memory_type,
+                )
             )
-            for registration in registrations
-        ]
         return json.dumps((self.name, entries)).encode()
+
+    def get_reg_descs(self, entries, mem_type):
+        return _RegionDescriptors(list(entries), mem_type)
 
     def get_agent_metadata(self):
         return self._metadata(self.registrations)
@@ -123,8 +142,11 @@ class _Agent:
     def register_memory(self, tensor, *, backends):
         if backends != list(self.backends):
             raise AssertionError("unexpected registration backend")
-        memory_type = "DRAM" if tensor.device.type == "cpu" else "VRAM"
-        descs = _RegistrationDescriptors(tensor, memory_type)
+        if isinstance(tensor, _RegionDescriptors):
+            descs = tensor
+        else:
+            memory_type = "DRAM" if tensor.device.type == "cpu" else "VRAM"
+            descs = _RegistrationDescriptors(tensor, memory_type)
         self.registrations.append(descs)
         return descs
 
@@ -155,10 +177,17 @@ class _Agent:
 
     def _view(self, address, length):
         for registration in self.registrations:
-            tensor = registration.tensor
-            offset = address - tensor.data_ptr()
-            if 0 <= offset and offset + length <= tensor.nbytes:
-                return tensor.view(torch.uint8).flatten()[offset : offset + length]
+            if isinstance(registration, _RegionDescriptors):
+                ranges = [
+                    (start, self.device_memory[start])
+                    for start, _, _, _ in registration.entries
+                ]
+            else:
+                ranges = [(registration.tensor.data_ptr(), registration.tensor)]
+            for start, tensor in ranges:
+                offset = address - start
+                if 0 <= offset and offset + length <= tensor.nbytes:
+                    return tensor.view(torch.uint8).flatten()[offset : offset + length]
         raise RuntimeError("unknown local memory")
 
     def transfer(self, handle, notif_msg=b""):
@@ -231,6 +260,45 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         self.assertEqual(second.connect(first.bind()), 0)
         self.assertTrue(first._agent.config.enable_prog_thread)
         return first, second
+
+    def test_device_address_function(self):
+        # A device whose data_ptr() is not its runtime address registers an
+        # address function; registration and transfers then use that address.
+        offset = 1 << 40
+
+        def device_address(tensor):
+            address = tensor.data_ptr() + offset
+            _Agent.device_memory[address] = tensor
+            return address
+
+        self.addCleanup(_Agent.device_memory.clear)
+        self.addCleanup(_device._device_address_fns.pop, "cpu", None)
+        register_device_address("cpu", device_address)
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            register_device_address("cpu", lambda t: 0)
+        first, second = self.make_transport_pair()
+        tensor = torch.arange(8, dtype=torch.uint8)
+        with patch.object(
+            first._agent, "get_reg_descs", wraps=first._agent.get_reg_descs
+        ) as get_reg_descs:
+            source = first.register_memory(tensor)
+        get_reg_descs.assert_called_once_with(
+            [(tensor.data_ptr() + offset, 8, 0, "")], "DRAM"
+        )
+        self.assertEqual(source._registration.address, tensor.data_ptr() + offset)
+        self.assertEqual(source._registration.data_ptr, tensor.data_ptr())
+        target = torch.zeros(8, dtype=torch.uint8)
+        remote = second.register_memory(target).to_remote_buffer()
+        self.assertEqual(remote.address, target.data_ptr() + offset)
+        with patch.object(
+            first._agent, "get_xfer_descs", wraps=first._agent.get_xfer_descs
+        ) as get_xfer_descs:
+            self.assertEqual(first.write(source.to_view()[2:6], remote[1:5]), 0)
+        local_entries = get_xfer_descs.call_args_list[0].args[0]
+        remote_entries = get_xfer_descs.call_args_list[1].args[0]
+        self.assertEqual(local_entries, [(tensor.data_ptr() + offset + 2, 4, 0)])
+        self.assertEqual(remote_entries, [(remote.address + 1, 4, 0)])
+        self.assertEqual(target.tolist(), [0, 2, 3, 4, 5, 0, 0, 0])
 
     def registered_pair(self, tensor=None):
         first, second = self.make_transport_pair()

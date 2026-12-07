@@ -58,6 +58,10 @@ class _Registration:
     length: int
     device_id: int
     memory_type: str
+    # The tensor's data_ptr() at registration, to detect a resized or replaced
+    # storage. It differs from ``address`` on devices with a registered
+    # device address function.
+    data_ptr: int
     active: bool = True
 
     def ensure_active(self) -> None:

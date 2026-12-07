@@ -26,6 +26,7 @@ from .._api import (
     Transport,
     Work,
 )
+from .._device import _device_address_fn
 from .._work import _FutureWork, _validate_timeout, wait_all
 from ._memory import (
     _Registration,
@@ -365,15 +366,28 @@ class NIXLTransport(Transport):
         key = tensor.data_ptr(), length, str(tensor.device)
         if registration := self._registrations.get(key):
             return NIXLMemory(self, registration)
-        descs = agent.register_memory(tensor, backends=[self._plugin])
+        device_id = max(tensor.get_device(), 0)
+        memory_type = "DRAM" if tensor.device.type == "cpu" else "VRAM"
+        if (address_fn := _device_address_fn(tensor.device)) is None:
+            address = tensor.data_ptr()
+            descs = agent.register_memory(tensor, backends=[self._plugin])
+        else:
+            # NIXL describes a tensor by data_ptr(); this device's address
+            # differs, so register the range explicitly.
+            address = int(address_fn(tensor))
+            descs = agent.register_memory(
+                agent.get_reg_descs([(address, length, device_id, "")], memory_type),
+                backends=[self._plugin],
+            )
         registration = _Registration(
             tensor,
             tensor.untyped_storage(),
             descs,
-            tensor.data_ptr(),
+            address,
             length,
-            max(tensor.get_device(), 0),
-            "DRAM" if tensor.device.type == "cpu" else "VRAM",
+            device_id,
+            memory_type,
+            tensor.data_ptr(),
         )
         self._registrations[key] = registration
         _live_transports.add(self)
@@ -583,7 +597,7 @@ class NIXLTransport(Transport):
             raise TypeError("remote_buffer was not registered by a NIXL transport")
         registration = local_buffer._memory._registration
         registration.ensure_active()
-        if registration.tensor.data_ptr() != registration.address or (
+        if registration.tensor.data_ptr() != registration.data_ptr or (
             registration.tensor.numel() * registration.tensor.element_size()
             != registration.length
         ):
