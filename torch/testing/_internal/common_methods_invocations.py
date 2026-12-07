@@ -13652,7 +13652,8 @@ op_db: list[OpInfo] = [
            ],
            skips=(
                # Strides are not the same! Original strides were ((4, 2, 1),) and strides are now ((4, 1, 2),)
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', active_if=(not TEST_XPU)),
+               # XPU has no in-tree dispatch in native_functions.yaml, the CPU fallback makes test_out pass.
+               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', excluded_device_types=['xpu']),
                # torch._C._LinAlgError: linalg.cholesky: (Batch element 0): The factorization could not be completed
                # because the input is not positive-definite (the leading minor of order 2 is not positive-definite).
                DecorateInfo(
@@ -18592,7 +18593,8 @@ op_db: list[OpInfo] = [
            decorators=[skipCUDAIfNoCusolver, skipCPUIfNoLapack],
            skips=(
                # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', active_if=(not TEST_XPU)),
+               # XPU has no in-tree dispatch in native_functions.yaml, the CPU fallback makes test_out pass.
+               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', excluded_device_types=['xpu']),
                # Error: The operator 'aten::ormqr' is not currently implemented for the MPS device
                DecorateInfo(unittest.expectedFailure, 'TestCommon', device_type='mps'),
            )),
@@ -21031,7 +21033,8 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                                           torch.int32, torch.int64, torch.bfloat16),
            sample_inputs_func=sample_inputs_histc,
            supports_out=True,
-           supports_autograd=False),
+           supports_autograd=False,
+    ),
     OpInfo('bincount',
            dtypes=integral_types_and(),
            sample_inputs_func=sample_inputs_bincount,
@@ -25432,12 +25435,9 @@ python_ref_db = [
         validate_view_consistency=False,
         skips=(
             # RuntimeError: It appears that you're trying to get value out of a tracing tensor - erroring out!
+            # XPU: https://github.com/intel/torch-xpu-ops/issues/5848
             DecorateInfo(
                 unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor', device_type=("cuda", "xpu")
-            ),
-            # Same tracing tensor error on XPU: https://github.com/intel/torch-xpu-ops/issues/5848
-            DecorateInfo(
-                unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor', device_type="xpu"
             ),
         ),
     ),
