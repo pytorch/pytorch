@@ -1187,22 +1187,33 @@ def helper(x):
             type="cuda", index=0, multi_processor_count=1, cc=80, major=8, warp_size=32
         )
         eligible = dict(
-            cc=80, persistent=True, width=128, cooperative=False, dense_indexing=False
+            cc=80,
+            persistent=True,
+            width=128,
+            cooperative=False,
+            dense_indexing=False,
+            smem=232448,
         )
 
         def run_load(index, expand_str=None, shape=None):
             options = IndexingOptions("", OrderedSet(), expand_str, True, index, shape)
             return kernel._reduction_run_index(options, dtype=torch.float32)
 
-        # The first setup is eligible; each other one changes a single condition.
-        for change in (
-            {},
-            {"cc": 75},
-            {"persistent": False},
-            {"width": 96},
-            {"width": "symbolic"},
-            {"cooperative": True},
-            {"dense_indexing": True},
+        # The first three setups are eligible; each later one changes one condition.
+        for i, change in enumerate(
+            (
+                {},
+                {"width": 8192},
+                # Less shared memory per block than H100 and B200 (A100's).
+                {"smem": 166912, "width": 4096},
+                {"smem": 166912, "width": 8192},
+                {"cc": 75},
+                {"persistent": False},
+                {"width": 96},
+                {"width": "symbolic"},
+                {"cooperative": True},
+                {"dense_indexing": True},
+            )
         ):
             case = SimpleNamespace(**{**eligible, **change})
             symbolic = case.width == "symbolic"
@@ -1215,6 +1226,13 @@ def helper(x):
                     DeviceProperties, "create", return_value=props._replace(cc=case.cc)
                 ),
                 inductor_config.patch("triton.dense_indexing", case.dense_indexing),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(
+                        shared_memory_per_block_optin=case.smem
+                    ),
+                ),
             ):
                 kernel = TritonKernel(
                     {"x": xnumel, "r0_": rnumel},
@@ -1244,15 +1262,18 @@ def helper(x):
                         # expand() cannot produce this shape; emits no index
                         run_load(8 * x + FloorDiv(r, 32), shape=("1", "R0_BLOCK")),
                     ]
-                if change:
+                if i > 2:
                     self.assertEqual(loads, [None] * 6)
                     continue
-                # One load lane per run of 16, at index tmp0 = arange(8).
+                # One load lane per run of 16, at index tmp0 = arange(runs).
+                runs = case.width // 16
                 body = kernel.body.getvalue()
-                self.assertIn("tmp0 = tl.arange(0, 8)[None, :]", body)
-                self.assertNotIn("tl.arange(0, 4)", body)
+                self.assertIn(f"tmp0 = tl.arange(0, {runs})[None, :]", body)
+                self.assertNotIn(f"tl.arange(0, {runs // 2})", body)
                 expected = [
-                    ReductionRunLoad(index, ("XBLOCK", "8"), 16, ("XBLOCK", "R0_BLOCK"))
+                    ReductionRunLoad(
+                        index, ("XBLOCK", str(runs)), 16, ("XBLOCK", "R0_BLOCK")
+                    )
                     for index in ("tmp0 + 8*x0", "8*x0 + (tmp0 // 3)")
                 ]
                 self.assertEqual(loads, expected + [None] * 4)
