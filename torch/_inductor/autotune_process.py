@@ -1167,7 +1167,9 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         kpack: int = 0,  # ROCm specific gemm parameter
         workspace_size: int | None = None,  # size of workspace buffer in bytes
         workspace_zero_fill: bool = False,  # whether to zero-fill workspace
-        workspace_specs: Sequence[tuple[int, bool]] = (),  # (size_bytes, zero_fill) per workspace
+        workspace_specs: Sequence[
+            tuple[int, bool]
+        ] = (),  # (size_bytes, zero_fill) per workspace
     ) -> None:
         super().__init__(kernel_name, input_tensor_meta, output_tensor_meta, extra_args)
         self.module_path = module_path

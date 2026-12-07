@@ -3842,7 +3842,6 @@ class TritonTemplate(KernelTemplate):
                 **{k: kwargs[k] for k in CONV_TUNABLE_KEYS if k in kwargs},
             },
             mutated_inputs=mutated_inputs,
-            workspace_arg=workspace_arg,
             workspace_args=all_workspace_args,
             load_input_fusion_allowed_inputs=result.load_input_fusion_allowed_inputs,
             store_output_fusion_allowed_inputs=(
