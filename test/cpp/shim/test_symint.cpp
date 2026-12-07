@@ -200,7 +200,7 @@ TEST(TorchSymInt, GuardIntPreservesOwnership) {
       const auto refcount = node.use_count();
       if (refcount == 1) {
         // Do not decref a second time if the shim consumed our reference.
-        stable.release();
+        static_cast<void>(stable.release());
       }
       EXPECT_EQ(node->guards, 1);
       EXPECT_EQ(refcount, 2);

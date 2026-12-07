@@ -306,6 +306,11 @@ The above is relevant in two places:
     use `int64_t` for those slots, even if the values are always concrete.
     Ordinary `int` schema slots still use `int64_t`.
 
+    We do not check against this signature: an `int64_t` kernel for a `SymInt`
+    schema may appear to work with inline integers, but it will misread a
+    heap-backed value (for example, a symbolic value under `torch.compile`) and
+    leak its reference.
+
     `TORCH_TARGET_VERSION` defaults to the build version, so rebuilding with
     2.16 or later headers can require a signature change. Existing extension
     binaries and extensions that explicitly target an earlier version keep the
@@ -342,9 +347,13 @@ The above is relevant in two places:
     STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(opName, overloadName, stack));
     ```
 
-    This wrapper is the recommended API for calling to the dispatcher as it
-    supplies version metadata automatically. The following implementation details
-    are for those interested in using the underlying raw C shims.
+    When targeting PyTorch 2.16 or later, box `SymInt` inputs with
+    `from(torch::stable::SymInt(...))` and unbox `SymInt` returns with
+    `to<torch::stable::SymInt>(...)`. This applies even to concrete values and
+    includes list and optional elements.
+
+    This wrapper is the recommended API because it supplies version metadata
+    automatically. The following details are for users of the raw C shims.
 
     ````{dropdown} C entrypoints and ownership contract
 

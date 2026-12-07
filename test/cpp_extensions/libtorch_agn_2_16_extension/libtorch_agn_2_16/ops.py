@@ -146,6 +146,11 @@ def symint_guard_int(value: int | torch.SymInt) -> int:
     return torch.ops.libtorch_agn_2_16.symint_guard_int.default(value)
 
 
+@torch.library.register_fake("libtorch_agn_2_16::my_narrow_symint")
+def _my_narrow_symint_fake(t, dim, start, length):
+    return torch.narrow(t, dim, start, length).clone()
+
+
 def __getattr__(name):
     """Proxy for inherited ops from previous versions."""
     if name.startswith("_"):

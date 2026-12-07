@@ -21,8 +21,7 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 ///
 /// Use guard_int(__FILE__, __LINE__) to extract a concrete value explicitly.
 /// get() returns raw encoded bits borrowing the owned reference, not an integer
-/// value. release() accepts lvalues and returns an encoded word, unlike native
-/// c10::SymInt's rvalue-only node-pointer release().
+/// value. release() transfers ownership of the encoded word to the caller.
 ///
 /// Box with from(sym), not from(sym.get()): boxing borrowed bits as an integer
 /// does not acquire a reference. SymInt(other.get()) also interprets the word
@@ -31,70 +30,74 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 /// you.
 class SymInt {
  public:
-  // Constructs inline zero, with no reference to own.
+  /// Constructs inline zero, with no reference to own.
   SymInt() = default;
 
-  // Treats value as a numeric integer, not an encoded pointer word.
-  // Owns a new constant node below -2^62; otherwise stores the value inline.
+  /// Treats value as a numeric integer, not an encoded pointer word.
+  /// Owns a new constant node below -2^62; otherwise stores the value inline.
   /* implicit */ SymInt(int64_t value) : data_(value) {
     if (is_heap_allocated()) {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_from_int(value, &data_));
     }
   }
 
-  // Shares other's node, acquiring another reference if heap allocated.
+  /// Shares other's node, acquiring another reference if heap allocated.
   SymInt(const SymInt& other) : data_(other.data_) {
     if (is_heap_allocated()) {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_incref(data_));
     }
   }
 
-  // Transfers ownership without incref and leaves other as inline zero.
+  /// Transfers ownership without incref and leaves other as inline zero.
   SymInt(SymInt&& other) noexcept : data_(other.release()) {}
 
-  // Copies other, acquiring its reference and releasing the previous one.
+  /// Copies other, acquiring its reference and releasing the previous one.
   SymInt& operator=(const SymInt& other) {
     SymInt copy(other);
     std::swap(data_, copy.data_);
     return *this;
   }
 
-  // Transfers ownership from other, releasing any displaced reference.
+  /// Transfers ownership from other, releasing any displaced reference.
   SymInt& operator=(SymInt&& other) noexcept {
     SymInt moved(std::move(other));
     std::swap(data_, moved.data_);
     return *this;
   }
 
-  // Releases the owned reference, if any.
+  /// Releases the owned reference, if any.
   ~SymInt() {
     if (is_heap_allocated()) {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_decref(data_));
     }
   }
 
-  // Returns the concrete value, guarding a symbolic value if possible and
-  // throwing otherwise. Pass __FILE__ and __LINE__ for guard diagnostics.
+  /// Returns the concrete value, guarding a symbolic value if possible and
+  /// throwing otherwise. Pass `__FILE__` and `__LINE__` for guard diagnostics.
   int64_t guard_int(const char* file, int64_t line) const {
+    if (!is_heap_allocated()) {
+      return data_;
+    }
     int64_t value;
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_symint_guard_int(data_, file, line, &value));
     return value;
   }
 
-  // Borrows the word; copying it does not acquire another reference.
+  /// Borrows the word; copying it does not acquire another reference.
   int64_t get() const {
     return data_;
   }
 
-  // Transfers ownership to the returned word and resets this value to zero.
-  // No decref; the caller must adopt or decref the returned word.
-  int64_t release() {
+  /// Returns the encoded word and resets this value to zero.
+  /// If the word owns a heap reference, adopt it with reclaim() or release it
+  /// with torch_symint_decref(); discarding the word leaks that reference.
+  [[nodiscard]] int64_t release() {
     return std::exchange(data_, 0);
   }
 
-  // Adopts word without incref; the caller gives up its reference.
-  // Use the copy constructor to share another SymInt's reference.
+  /// Adopts word without incref; the caller gives up its reference.
+  /// Use the copy constructor to share another SymInt's reference.
   static SymInt reclaim(int64_t word) {
     SymInt result;
     result.data_ = word;

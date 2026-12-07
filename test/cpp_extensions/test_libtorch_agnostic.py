@@ -268,6 +268,28 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(libtorch_agnostic.ops.symint_guard_int(value), value)
 
     @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchDynamo("Checks the ShapeEnv guard recorded by the eager shim")
+    def test_symint_guard_int_backed(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+        import sympy
+
+        from torch._dynamo.source import LocalSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        source = LocalSource("size")
+        expr = shape_env.create_symbol(7, source)
+        size = shape_env.create_symintnode(expr, hint=7, source=source)
+        self.assertIsInstance(size, torch.SymInt)
+        guards_before = len(shape_env.guards)
+        self.assertEqual(libtorch_agnostic.ops.symint_guard_int(size), 7)
+        self.assertIn(
+            sympy.Eq(expr, 7),
+            [guard.expr for guard in shape_env.guards[guards_before:]],
+        )
+
+    @onlyCPU
     @skipIfTorchVersionLessThan(2, 14)
     @parametrize("target", [14, 16])
     @parametrize("value", [0, -1, -(2**62), -(2**62) - 1, -(2**63), 2**63 - 1])
@@ -286,7 +308,18 @@ class TestLibtorchAgnostic(TestCase):
     @skipIfTorchVersionLessThan(2, 14)
     @parametrize("target", [14, 16])
     @parametrize("case", ["select", "view"])
-    @parametrize("valid", [False, True])
+    @parametrize(
+        "valid",
+        [
+            subtest(
+                False,
+                decorators=[
+                    skipIfTorchDynamo("Checks the eager C++ error message")
+                ],
+            ),
+            True,
+        ],
+    )
     def test_symint_numeric_wrapper(self, device, target, case, valid):
         if target == 16:
             if _torchVersionLessThan(2, 16):
@@ -1402,9 +1435,6 @@ class TestLibtorchAgnostic(TestCase):
         expected = torch.narrow(t1, 0, 1, 2)
         self.assertEqual(out, expected)
 
-        # Only the 2.9 fixture registers the fake kernel used below.
-        if target != "2_9":
-            return
         torch.library.opcheck(op, (t1, 0, 1, 2))
 
         # Below is a real example to confirm recompilation doesn't happen
