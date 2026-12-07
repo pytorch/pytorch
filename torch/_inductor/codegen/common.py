@@ -589,7 +589,11 @@ def get_backend_features(
         device = torch.device(device_type)
     scheduling_ctor = get_scheduling_for_device(device_type)
     if not scheduling_ctor:
-        raise AssertionError(f"no scheduling registered for device {device_type}")
+        # A device without a scheduling, such as meta, generates no kernels:
+        # its lowerings, which ask for features (every reduction asks for
+        # LOGICAL_INDEX_ARGREDUCE), get none, as from is_triton(). A kernel on
+        # it still fails in Scheduler.create_backend.
+        return OrderedSet()
     scheduling = scheduling_ctor(None)
     features = OrderedSet(scheduling.get_backend_features(device))
     if device_type == "cuda":
