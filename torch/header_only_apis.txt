@@ -400,5 +400,6 @@ integer_range
 irange
 
 # torch/headeronly/cpu/vec/sve/vec_float.h
+VectorizedSveF32
 exp_u20_fast_path
 fexp_u20
