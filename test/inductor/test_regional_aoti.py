@@ -1356,8 +1356,7 @@ class RegionCaptureTest(TestCase):
 class RegionContractTest(TestCase):
     """All captured calls of a region must be able to share one artifact."""
 
-    # --- Contract rules ----------------------------------------------------
-    def _capture_two_calls(self, left_inputs, right_inputs, config=None):
+    def _capture_two_calls(self, left_inputs, right_inputs):
         """Capture one shared region called with two input tuples."""
 
         class Block(nn.Module):
@@ -1370,7 +1369,7 @@ class RegionContractTest(TestCase):
                 shared = Block()
                 self.left = shared
                 self.right = shared
-                regional_aoti.mark_region(shared, config=config)
+                regional_aoti.mark_region(shared)
 
             def forward(self):
                 self.left(*left_inputs)
@@ -1395,6 +1394,10 @@ class RegionContractTest(TestCase):
         self.assertIsNone(region.error)
         self.assertEqual(len(region.captured_calls), 2)
 
+    def test_sizes_and_constants_are_left_to_export(self):
+        region = self._capture_two_calls((torch.ones(2, 3), 3), (torch.ones(5, 3), 4))
+        self.assertIsNone(region.error)
+
     def test_fallback_keeps_captured_calls_and_is_reset_by_recapture(self):
         class Model(nn.Module):
             def __init__(self):
@@ -1409,9 +1412,9 @@ class RegionContractTest(TestCase):
         model = Model()
         (region,) = regional_aoti._find_marked_regions(model)
         regional_aoti.capture_region_inputs(
-            model, [region], (torch.ones(2), torch.ones(3))
+            model, [region], (torch.ones(2), torch.ones(2, dtype=torch.float64))
         )
-        self._assert_falls_back(region, "dimension 0 is 3")
+        self._assert_falls_back(region, "dtype is torch.float64")
         self.assertEqual(len(region.captured_calls), 2)
 
         regional_aoti.capture_region_inputs(
@@ -1429,28 +1432,27 @@ class RegionContractTest(TestCase):
             region, r"call 2 input args\[0\]\['x'\]: dtype is torch.float64"
         )
 
-    @parametrize(
-        "left,right",
-        [
-            (3, 4),
-            (1, 1.0),
-            (1, True),
-            ("a", "b"),
-            (None, 0),
-            (torch.float32, torch.int32),
-        ],
-    )
-    def test_non_tensor_value_or_type_change_is_rejected(self, left, right):
-        region = self._capture_two_calls((left,), (right,))
-        self._assert_falls_back(region, "specialized as constants")
+    def test_fallback_is_isolated_per_region(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Identity()
+                self.second = nn.Identity()
+                regional_aoti.mark_region(self.first)
+                regional_aoti.mark_region(self.second)
 
-    def test_torch_size_value_change_is_rejected(self):
-        region = self._capture_two_calls((torch.Size([2, 3]),), (torch.Size([3, 2]),))
-        self._assert_falls_back(region, "specialized as constants")
+            def forward(self, x):
+                self.first(x)
+                self.first(x.double())
+                return self.second(x)
 
-    def test_nan_constant_matches_itself(self):
-        region = self._capture_two_calls((float("nan"),), (float("nan"),))
-        self.assertIsNone(region.error)
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.ones(2),))
+
+        self._assert_falls_back(regions[0], "dtype")
+        self.assertIsNone(regions[1].status)
+        self.assertIsNone(regions[1].error)
 
     @parametrize(
         "left,right",
@@ -1465,12 +1467,29 @@ class RegionContractTest(TestCase):
         self._assert_falls_back(region, "argument pytree")
 
     def test_tensor_to_non_tensor_change_is_rejected(self):
-        region = self._capture_two_calls((torch.ones(1),), (None,))
+        region = self._capture_two_calls((torch.ones(1),), (1,))
         self._assert_falls_back(region, "changes between tensor and non-tensor")
 
-    def test_rank_change_is_rejected(self):
-        region = self._capture_two_calls((torch.ones(2),), (torch.ones(2, 1),))
-        self._assert_falls_back(region, "rank is 2; call 1 has 1")
+    @parametrize(
+        "change,pattern",
+        [
+            ("dtype", "dtype is torch.float64; call 1 has torch.float32"),
+            ("requires_grad", "requires_grad is True; call 1 has False"),
+            ("rank", "rank is 3; call 1 has 2"),
+            ("strides", r"strides \(1, 4\) do not match"),
+        ],
+        name_fn=lambda change, pattern: change,
+    )
+    def test_tensor_change_is_rejected(self, change, pattern):
+        x = torch.ones(4, 4)
+        changed = {
+            "dtype": x.double(),
+            "requires_grad": x.clone().requires_grad_(),
+            "rank": x.unsqueeze(0),
+            "strides": x.t(),
+        }[change]
+        region = self._capture_two_calls((x,), (changed,))
+        self._assert_falls_back(region, pattern)
 
     def test_repeated_tensor_in_every_call_is_accepted(self):
         x, y = torch.ones(2), torch.zeros(2)
@@ -1480,253 +1499,17 @@ class RegionContractTest(TestCase):
         self.assertIs(first[0][0], first[0][1])
         self.assertIs(second[0][0], second[0][1])
 
+    def test_repeated_tensor_pattern_change_is_rejected(self):
+        x = torch.ones(2)
+        region = self._capture_two_calls((x, x), (x, x.clone()))
+        self._assert_falls_back(region, "identity relationships")
+
     def test_disjoint_views_and_separate_tensors_share_a_contract(self):
         x = torch.arange(8.0)
         region = self._capture_two_calls(
             (x[:4], x[4:]), (torch.zeros(4), torch.ones(4))
         )
         self.assertIsNone(region.error)
-
-    # --- Tensors, constants and keyword order ------------------------------
-    def test_requires_grad_change_is_rejected(self):
-        class Block(nn.Module):
-            def forward(self, x):
-                return x + 1
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, x):
-                return self.left(x) + self.right(x.detach())
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(
-            model, regions, (torch.randn(2, 8, requires_grad=True),)
-        )
-
-        (region,) = regions
-        self.assertEqual(
-            (region.status, region.failure_stage),
-            (
-                regional_aoti.RegionStatus.FALLBACK,
-                regional_aoti.RegionFailureStage.CAPTURE,
-            ),
-        )
-        self.assertRegex(str(region.error), "requires_grad")
-
-    def test_specialized_float_preserves_signed_zero(self):
-        class ScaleRegion(nn.Module):
-            def forward(self, x, scale):
-                return x * scale
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = ScaleRegion()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, x):
-                return self.left(x, 0.0) + self.right(x, -0.0)
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(model, regions, (torch.ones(1),))
-
-        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
-        self.assertRegex(str(regions[0].error), "call 1 has 0.0")
-
-    def test_contract_validation_exception_is_isolated_per_region(self):
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.first = nn.Identity()
-                self.second = nn.Identity()
-                regional_aoti.mark_region(self.first)
-                regional_aoti.mark_region(self.second)
-
-            def forward(self, x):
-                self.first(x)
-                self.first(x[:1])
-                return self.second(x)
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(model, regions, (torch.ones(2),))
-
-        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
-        self.assertRegex(str(regions[0].error), "dimension 0")
-        self.assertIsNone(regions[1].error)
-
-    def test_dict_key_order_is_part_of_contract(self):
-        class Block(nn.Module):
-            def forward(self, values):
-                return torch.tensor(next(iter(values.values())))
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self):
-                return self.left({"first": 1, "second": 2}) + self.right(
-                    {"second": 2, "first": 1}
-                )
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(model, regions, ())
-
-        self.assertEqual(
-            (regions[0].status, regions[0].failure_stage),
-            (
-                regional_aoti.RegionStatus.FALLBACK,
-                regional_aoti.RegionFailureStage.CAPTURE,
-            ),
-        )
-        self.assertRegex(str(regions[0].error), "argument pytree")
-
-    def test_stride_mismatch_is_rejected(self):
-        class Block(nn.Module):
-            def forward(self, x):
-                return x.sum()
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, x):
-                return self.left(x) + self.right(x.t())
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(model, regions, (torch.randn(4, 4),))
-        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
-        self.assertRegex(str(regions[0].error), "stride")
-
-    @parametrize("shape", [(1, 4), (0, 4)])
-    def test_ambiguous_contiguous_stride_is_rejected(self, shape):
-        class Block(nn.Module):
-            def forward(self, x):
-                return x + x.stride(0)
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, x, y):
-                return self.left(x) + self.right(y)
-
-        x = torch.empty_strided(shape, (4, 1))
-        y = torch.empty_strided(shape, (17, 1))
-        self.assertTrue(x.is_contiguous())
-        self.assertTrue(y.is_contiguous())
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-
-        regional_aoti.capture_region_inputs(model, regions, (x, y))
-
-        (region,) = regions
-        self.assertEqual(
-            (region.status, region.failure_stage),
-            (
-                regional_aoti.RegionStatus.FALLBACK,
-                regional_aoti.RegionFailureStage.CAPTURE,
-            ),
-        )
-        self.assertRegex(str(region.error), "stride")
-
-    def test_tensor_alias_pattern_must_match_across_calls(self):
-        class Block(nn.Module):
-            def forward(self, x, y):
-                return x + y if x is y else x - y
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, x):
-                return self.left(x, x) + self.right(x, x.clone())
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(model, regions, (torch.randn(3, 8),))
-        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
-        self.assertRegex(str(regions[0].error), "identity relationships")
-
-    def test_variadic_kwargs_insertion_order_is_part_of_contract(self):
-        class Block(nn.Module):
-            def forward(self, **inputs):
-                return next(iter(inputs.values())).sum()
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, x, y):
-                return self.left(x=x, y=y) + self.right(y=y, x=x)
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(
-            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
-        )
-
-        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
-        self.assertRegex(str(regions[0].error), "argument pytree")
-
-    def test_positional_only_name_remains_variadic_keyword(self):
-        class Block(nn.Module):
-            def forward(self, value, /, **rest):
-                return value + next(iter(rest.values()))
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                shared = Block()
-                self.left = shared
-                self.right = shared
-                regional_aoti.mark_region(shared)
-
-            def forward(self, value, x, y):
-                return self.left(value, x=x, y=y) + self.right(value, y=y, x=x)
-
-        model = Model()
-        regions = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(
-            model,
-            regions,
-            (torch.ones(1), torch.ones(1), torch.ones(1)),
-        )
-
-        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
-        self.assertRegex(str(regions[0].error), "argument pytree")
 
     def test_keyword_order_at_the_call_site_is_accepted(self):
         class Block(nn.Module):
@@ -1747,7 +1530,7 @@ class RegionContractTest(TestCase):
         model = Model()
         (region,) = regional_aoti._find_marked_regions(model)
         regional_aoti.capture_region_inputs(
-            model, [region], (torch.ones(2), torch.ones(2))
+            model, [region], (torch.ones(2), torch.zeros(2, dtype=torch.float64))
         )
 
         self.assertIsNone(region.error)

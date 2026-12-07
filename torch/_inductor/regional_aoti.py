@@ -7,7 +7,6 @@ import copy
 import dataclasses
 import inspect
 import math
-import struct
 import typing
 from enum import Enum
 from typing import Any, NoReturn, overload, TYPE_CHECKING, TypeVar
@@ -760,15 +759,15 @@ def capture_region_inputs(
     NOT_REACHED.
 
     All captured calls of a region must be able to share one artifact, which
-    is compiled from the first call. Each later call must match it: the same
-    pytree structure (dict key order included; keyword arguments named in
-    ``forward`` are compared by name), the same tensors repeated at the same
-    positions, equal non-tensor values of the same exact type (floats compared
-    bit for bit), and for each tensor the same dtype, device, rank, stride
-    layout, ``requires_grad`` and sizes. On GPU, a later call must be 16-byte
-    aligned if the first is. A region that breaks this falls back (``status``
-    FALLBACK, ``failure_stage`` CAPTURE, ``error`` says which call and input
-    differ) without affecting other regions.
+    is compiled from the first call. Each later call must have the same pytree
+    structure (keyword arguments compared by name), the same tensors repeated
+    at the same positions, and for each tensor the same dtype, device,
+    ``requires_grad``, rank and layout (memory format, or exact strides); on
+    GPU it must be 16-byte aligned if the first call is. Sizes and non-tensor
+    values are left to ``torch.export``'s input guards when the region is
+    exported. A region that breaks this falls back (``status`` FALLBACK,
+    ``failure_stage`` CAPTURE, ``error`` says which call and input differ)
+    without affecting other regions.
 
     Input contract, checked on every region call (a violation raises
     ``AOTIRegionCaptureError`` naming the input):
@@ -874,21 +873,6 @@ def capture_region_inputs(
 # ---------------------------------------------------------------------------
 # Input contract across captured calls
 # ---------------------------------------------------------------------------
-def _contract_kwargs(module: nn.Module, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Order kwargs named in ``forward`` by name; keep ``**kwargs`` in call order."""
-    parameters = inspect.signature(module.forward).parameters
-    explicit_names = {
-        name
-        for name, parameter in parameters.items()
-        if parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
-    }
-    ordered = {name: kwargs[name] for name in sorted(kwargs) if name in explicit_names}
-    ordered.update(
-        (name, value) for name, value in kwargs.items() if name not in explicit_names
-    )
-    return ordered
-
-
 def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
     """``(path, leaf)`` pairs of ``(args, kwargs)`` in pytree flatten order."""
     pairs: list[tuple[str, Any]] = []
@@ -912,64 +896,8 @@ def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
     return pairs
 
 
-class _CallChecker:
-    """Checks one captured call against the first; errors name call and input."""
-
-    def __init__(self, region: RegionResult, call_index: int) -> None:
-        self.region = region
-        self.call_index = call_index
-
-    def fail(self, where: str, reason: str) -> NoReturn:
-        raise AOTIRegionCaptureError(
-            f"Region {self.region.fqn!r} call {self.call_index} input {where}: {reason}"
-        )
-
-    def check_tensor(
-        self,
-        where: str,
-        expected: torch.Tensor,
-        actual: torch.Tensor,
-    ) -> None:
-        for attr in ("dtype", "device", "requires_grad"):
-            if getattr(expected, attr) != getattr(actual, attr):
-                self.fail(
-                    where,
-                    f"{attr} is {getattr(actual, attr)}; call 1 has "
-                    f"{getattr(expected, attr)}",
-                )
-        if expected.dim() != actual.dim():
-            self.fail(where, f"rank is {actual.dim()}; call 1 has {expected.dim()}")
-        if _stride_contract(expected) != _stride_contract(actual) or (
-            _contiguous_stride_specializations(expected)
-            != _contiguous_stride_specializations(actual)
-        ):
-            self.fail(
-                where,
-                f"strides {actual.stride()} do not match the layout of call 1 "
-                f"(strides {expected.stride()})",
-            )
-        if (
-            is_gpu(actual.device.type)
-            and tensor_is_aligned(expected)
-            and not tensor_is_aligned(actual)
-        ):
-            self.fail(
-                where,
-                f"is not {GPU_ALIGN_BYTES}-byte aligned, but call 1 is "
-                "(the artifact may assume aligned inputs)",
-            )
-        for dim, (expected_size, actual_size) in enumerate(
-            zip(expected.shape, actual.shape)
-        ):
-            if actual_size != expected_size:
-                self.fail(
-                    where,
-                    f"dimension {dim} is {actual_size}; expected static size "
-                    f"{expected_size}",
-                )
-
-
-def _stride_contract(tensor: torch.Tensor) -> str | tuple[int, ...]:
+def _layout(tensor: torch.Tensor) -> str | tuple[int, ...]:
+    """Memory format of ``tensor``, or its exact strides if it has none."""
     if tensor.is_contiguous():
         return "contiguous"
     if tensor.dim() == 4 and tensor.is_contiguous(memory_format=torch.channels_last):
@@ -979,46 +907,31 @@ def _stride_contract(tensor: torch.Tensor) -> str | tuple[int, ...]:
     return tuple(tensor.stride())
 
 
-def _contiguous_stride_specializations(
-    tensor: torch.Tensor,
-) -> tuple[tuple[int, int], ...]:
-    """Strides of size-1 (or empty) dims that differ from the canonical layout.
-
-    ``is_contiguous`` ignores strides of size-1 dims, but export records them.
-    """
-    if tensor.is_contiguous():
-        order = tuple(reversed(range(tensor.dim())))
-    elif tensor.dim() == 4 and tensor.is_contiguous(memory_format=torch.channels_last):
-        order = (1, 3, 2, 0)
-    elif tensor.dim() == 5 and tensor.is_contiguous(
-        memory_format=torch.channels_last_3d
-    ):
-        order = (1, 4, 3, 2, 0)
-    else:
-        return ()
-
-    canonical = [0] * tensor.dim()
-    running = 1
-    for dim in order:
-        canonical[dim] = running
-        running *= max(tensor.shape[dim], 1)
-    preserve_all = tensor.numel() == 0
-    return tuple(
-        (dim, stride)
-        for dim, (size, stride, expected) in enumerate(
-            zip(tensor.shape, tensor.stride(), canonical, strict=True)
+def _tensor_mismatch(expected: torch.Tensor, actual: torch.Tensor) -> str | None:
+    """Why ``actual`` cannot use an artifact compiled for ``expected``, if it can't."""
+    for attr in ("dtype", "device", "requires_grad"):
+        if getattr(expected, attr) != getattr(actual, attr):
+            return (
+                f"{attr} is {getattr(actual, attr)}; call 1 has "
+                f"{getattr(expected, attr)}"
+            )
+    if expected.dim() != actual.dim():
+        return f"rank is {actual.dim()}; call 1 has {expected.dim()}"
+    if _layout(expected) != _layout(actual):
+        return (
+            f"strides {actual.stride()} do not match the layout of call 1 "
+            f"(strides {expected.stride()})"
         )
-        if (preserve_all or size <= 1) and stride != expected
-    )
-
-
-def _same_constant(expected, actual) -> bool:
-    if type(expected) is not type(actual):
-        return False
-    if type(expected) is float:
-        # Bit for bit, so 0.0 and -0.0 differ and a NaN matches itself.
-        return struct.pack("!d", expected) == struct.pack("!d", actual)
-    return expected == actual
+    if (
+        is_gpu(actual.device.type)
+        and tensor_is_aligned(expected)
+        and not tensor_is_aligned(actual)
+    ):
+        return (
+            f"is not {GPU_ALIGN_BYTES}-byte aligned, but call 1 is "
+            "(the artifact may assume aligned inputs)"
+        )
+    return None
 
 
 def _tensor_identity_pattern(leaves: list[Any]) -> tuple[int, ...]:
@@ -1032,40 +945,40 @@ def _tensor_identity_pattern(leaves: list[Any]) -> tuple[int, ...]:
 
 
 def _validate_captured_calls(region: RegionResult) -> None:
-    """Raise ``AOTIRegionCaptureError`` unless every captured call matches the first."""
-    first_args, first_kwargs = region.captured_calls[0]
-    first_contract_kwargs = _contract_kwargs(region.module, first_kwargs)
-    first_pairs = _leaves_with_paths(first_args, first_contract_kwargs)
-    first_leaves = [leaf for _, leaf in first_pairs]
-    _, first_spec = pytree.tree_flatten(
-        (first_args, first_contract_kwargs), is_leaf=_is_input_leaf
-    )
-    first_identities = _tensor_identity_pattern(first_leaves)
-    for call_index, (args, kwargs) in enumerate(region.captured_calls, 1):
-        contract_kwargs = _contract_kwargs(region.module, kwargs)
-        checker = _CallChecker(region, call_index)
-        leaves, spec = pytree.tree_flatten(
-            (args, contract_kwargs), is_leaf=_is_input_leaf
+    """Raise ``AOTIRegionCaptureError`` unless every captured call matches the first.
+
+    Sizes and non-tensor values are not compared: ``torch.export``'s input
+    guards check them when the region is exported.
+    """
+
+    def fail(call_index: int, reason: str) -> NoReturn:
+        raise AOTIRegionCaptureError(
+            f"Region {region.fqn!r} call {call_index} {reason}"
         )
+
+    def flatten(args, kwargs):
+        kwargs = dict(sorted(kwargs.items()))
+        _, spec = pytree.tree_flatten((args, kwargs), is_leaf=_is_input_leaf)
+        return spec, _leaves_with_paths(args, kwargs)
+
+    first_spec, first_pairs = flatten(*region.captured_calls[0])
+    first_identities = _tensor_identity_pattern([leaf for _, leaf in first_pairs])
+    for call_index, (args, kwargs) in enumerate(region.captured_calls[1:], 2):
+        spec, pairs = flatten(args, kwargs)
         if spec != first_spec:
-            raise AOTIRegionCaptureError(
-                f"Region {region.fqn!r} call {call_index} has a different argument "
-                "pytree (structure, container types or dict keys) from call 1"
-            )
-        for (where, expected), actual in zip(first_pairs, leaves, strict=True):
+            fail(call_index, "has a different argument pytree from call 1")
+        for (where, expected), (_, actual) in zip(first_pairs, pairs, strict=True):
             if isinstance(expected, torch.Tensor) != isinstance(actual, torch.Tensor):
-                checker.fail(where, "changes between tensor and non-tensor")
-            if isinstance(expected, torch.Tensor):
-                checker.check_tensor(where, expected, actual)
-            elif not _same_constant(expected, actual):
-                checker.fail(
-                    where,
-                    f"is {actual!r}; call 1 has {expected!r} (non-tensor inputs "
-                    "are specialized as constants)",
+                fail(
+                    call_index, f"input {where}: changes between tensor and non-tensor"
                 )
-        if _tensor_identity_pattern(leaves) != first_identities:
-            raise AOTIRegionCaptureError(
-                f"Region {region.fqn!r} call {call_index} has different tensor "
-                "identity relationships (which inputs are the same tensor) from "
-                "call 1"
+            if isinstance(expected, torch.Tensor):
+                reason = _tensor_mismatch(expected, actual)
+                if reason is not None:
+                    fail(call_index, f"input {where}: {reason}")
+        if _tensor_identity_pattern([leaf for _, leaf in pairs]) != first_identities:
+            fail(
+                call_index,
+                "has different tensor identity relationships (which inputs are "
+                "the same tensor) from call 1",
             )
