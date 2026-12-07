@@ -1464,6 +1464,16 @@
       ]
     }
   ],
+  "GB0381": [
+    {
+      "Gb_type": "OrderedDict keys changed during stored hash capture",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot match the captured keys to their stored hashes.",
+      "Hints": [
+        "Keep the input OrderedDict stable during tracing."
+      ]
+    }
+  ],
   "GB9193": [
     {
       "Gb_type": "Call to a time function",
@@ -2453,8 +2463,8 @@
   "GB6295": [
     {
       "Gb_type": "OrderedDict mutation with user-defined hash or equality",
-      "Context": "OrderedDict.move_to_end",
-      "Explanation": "Dynamo cannot replay input OrderedDict moves without repeating user hash or equality callbacks.",
+      "Context": "OrderedDict mutation replay",
+      "Explanation": "Dynamo cannot replay these OrderedDict edits without repeating user hash or equality callbacks.",
       "Hints": [
         "Construct the OrderedDict inside the compiled function."
       ]
@@ -2511,6 +2521,16 @@
       "Explanation": "Expected attribute to be one of {','.join(fields)} but got {name}",
       "Hints": [
         "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
+  "GB2697": [
+    {
+      "Gb_type": "Unsupported OrderedDict lookup layout",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot replay the input OrderedDict's key comparisons using its reconstructed lookup table.",
+      "Hints": [
+        "Construct the OrderedDict inside the compiled function."
       ]
     }
   ],
@@ -3412,15 +3432,6 @@
       "Context": "context",
       "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
       "Hints": [
-        "Pass the computed result as an input to the compiled function.",
-        "Pass the receiver and bind the method inside the compiled function."
-      ]
-    },
-    {
-      "Gb_type": "Operation requires stable Python identity",
-      "Context": "context",
-      "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
-      "Hints": [
         "Pass the computed result as an input to the compiled function."
       ]
     }
@@ -3519,6 +3530,34 @@
       "Explanation": "Dynamo could not create a proxy for an argument in the call to Tensor.{name}(). This usually means an unsupported type was passed as an argument to a tensor method.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5686": [
+    {
+      "Gb_type": "Unsupported split dictionary comparison layout",
+      "Context": "context",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "Unsupported split dictionary comparison layout",
+      "Context": "split dictionary comparison on an unsupported Python version",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB6624": [
+    {
+      "Gb_type": "Split dictionary mutation during comparison",
+      "Context": "split dictionary comparison after a deferred mutation",
+      "Explanation": "Dynamo cannot trace dictionary iteration that changes its keys.",
+      "Hints": [
+        "Avoid changing dictionary keys during iteration."
       ]
     }
   ],
@@ -5793,6 +5832,16 @@
       ]
     }
   ],
+  "GB5747": [
+    {
+      "Gb_type": "functools.partial instance dictionary",
+      "Context": "partial.__dict__",
+      "Explanation": "Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0291": [
     {
       "Gb_type": "logging.Logger method not supported for non-export cases",
@@ -7777,16 +7826,6 @@
       ]
     }
   ],
-  "GB1146": [
-    {
-      "Gb_type": "frozendict subclass methods",
-      "Context": "str(type(args[0]))",
-      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
-      "Hints": [
-        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
-      ]
-    }
-  ],
   "GB7038": [
     {
       "Gb_type": "Preexisting frozendict key with user-defined hash",
@@ -7804,6 +7843,46 @@
       "Explanation": "Reconstruction cannot preserve stored key hashes or a cached container hash involving user-defined hash functions.",
       "Hints": [
         "Keep this frozendict inside the compiled region."
+      ]
+    }
+  ],
+  "GB3813": [
+    {
+      "Gb_type": "Namedtuple with instance storage in frozendict graph argument",
+      "Context": "var.python_type_name()",
+      "Explanation": "Rebuilding this namedtuple from its fields would discard its instance dictionary.",
+      "Hints": [
+        "Pass a namedtuple without an instance dictionary or call the function eagerly."
+      ]
+    }
+  ],
+  "GB8419": [
+    {
+      "Gb_type": "Nested dictionary subclass in frozendict graph argument",
+      "Context": "frozendict proxy reconstruction",
+      "Explanation": "Rebuilding this mapping from its items would discard subclass state or replay key callbacks.",
+      "Hints": [
+        "Call the function with this mapping outside the compiled region."
+      ]
+    }
+  ],
+  "GB8745": [
+    {
+      "Gb_type": "Cyclic frozendict graph argument",
+      "Context": "frozendict proxy reconstruction",
+      "Explanation": "FX cannot represent a container that contains itself in an argument.",
+      "Hints": [
+        "Call the function with this cyclic argument outside the compiled region."
+      ]
+    }
+  ],
+  "GB2001": [
+    {
+      "Gb_type": "Tuple hash cache with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "Dynamo cannot preserve this tuple's cached hash without calling potentially side-effecting hash functions.",
+      "Hints": [
+        "Keep the tuple and its hash inside the compiled region."
       ]
     }
   ],
@@ -7837,15 +7916,55 @@
       ]
     }
   ],
+  "GB4143": [
+    {
+      "Gb_type": "Reverse dictionary iteration after key deletion",
+      "Context": "reverse iterator over input dictionary storage",
+      "Explanation": "Dynamo cannot preserve this iterator's position after a key deletion.",
+      "Hints": [
+        "Perform the dictionary mutation outside the compiled region."
+      ]
+    }
+  ],
+  "GB4561": [
+    {
+      "Gb_type": "Reconstructing a modified split dictionary copy",
+      "Context": "escaping shallow dictionary copy",
+      "Explanation": "Dynamo cannot reconstruct the shared keys after these dictionary writes.",
+      "Hints": [
+        "Copy the dictionary outside the compiled region."
+      ]
+    }
+  ],
   "GB9366": [
     {
       "Gb_type": "Unsupported OrderedDict instance state",
       "Context": "operation",
       "Explanation": "Dynamo cannot preserve the instance namespace for {operation} ({detail}).",
       "Hints": [
-        "Run the attribute lookup outside the compiled region.",
-        "For builtin behavior, call `OrderedDict.{operation}(mapping)`.",
+        "Run this OrderedDict operation outside the compiled region.",
+        "For builtin view or reverse iteration behavior, call `OrderedDict.{operation}(mapping)`.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2995": [
+    {
+      "Gb_type": "Set insertion order after untracked mutations",
+      "Context": "self.python_type_name()",
+      "Explanation": "Dynamo cannot reproduce the iteration order of this set after mutation.",
+      "Hints": [
+        "Iterate over the set before modifying it."
+      ]
+    }
+  ],
+  "GB6803": [
+    {
+      "Gb_type": "Process-dependent frozendict hash in a compiled artifact",
+      "Context": "specializing a frozendict hash",
+      "Explanation": "The hash can differ in the loading process. Embedding its value would change the result.",
+      "Hints": [
+        "Pass the computed hash as an input to the compiled function."
       ]
     }
   ]
