@@ -67,6 +67,7 @@ from torch._inductor.runtime.triton_heuristics import (
     _enforce_reduction_config_block_minimums,
     _find_names,
     _get_nd_pointwise_numels,
+    _maybe_filter_configs_for_tma_restrictions,
     _num_warps,
     _persistent_reduction_configs,
     _reduction_configs,
@@ -82,6 +83,7 @@ from torch._inductor.runtime.triton_heuristics import (
     GridExpr,
     GridND,
     make_matmul_triton_config,
+    pointwise,
     PrecomputedGrid,
     template,
     triton_config,
@@ -499,6 +501,39 @@ class TestTritonHeuristics(TestCase):
             {"y": 8, "x": 64, **reduction_hints}, 8, 4, budget
         )
         self.assertEqual(cfg.kwargs, {"XBLOCK": 8, "YBLOCK": 4, **expected})
+
+    def test_tma_filter_keeps_valid_first_config_once(self):
+        configs = [
+            triton.Config({"XBLOCK": 16}, num_warps=4),
+            triton.Config({"XBLOCK": 32}, num_warps=4),
+        ]
+
+        result = _maybe_filter_configs_for_tma_restrictions(
+            {"tma_min_block_sizes": {"XBLOCK": 16}}, configs
+        )
+
+        self.assertEqual(result, configs)
+
+    def test_tma_pointwise_config_uses_wide_two_warp_block(self):
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=1,
+            cc=90,
+            major=9,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        configs = pointwise(
+            {"x": 1024 * 1024},
+            triton_meta={"device": device},
+            inductor_meta={"tma_variant": True},
+            return_configs=True,
+        )
+
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
+        self.assertEqual(configs[0].num_warps, 2)
 
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
@@ -1532,8 +1567,8 @@ class TestTritonHeuristics(TestCase):
 
         get_device_capability() on ROCm reports the gfx major/minor, which
         neither orders by capability nor identifies the product line, so gating
-        on `>= (9, 5)` also matches gfx1030, gfx1100 and gfx1250 (MI450) and
-        hands them tables measured on gfx950.
+        on `>= (9, 5)` also matches gfx1030, gfx1100 and gfx1250/gfx1250-strict
+        (MI450) and hands them tables measured on gfx950.
         """
         from torch._inductor.heuristics.template.triton import ROCmConfigHeuristic
         from torch._inductor.utils import rocm_gfx_arch
@@ -1595,6 +1630,13 @@ class TestTritonHeuristics(TestCase):
                     else:
                         self.assertEqual(configs, [tuned], msg=arch)
                         self.assertNotEqual(configs, fallback, msg=arch)
+                # gfx1250-strict is absent from both registries too, so listing
+                # it in targets only repeats the fallback. The peer claim is
+                # that it returns the same configs as gfx1250.
+                self.assertEqual(
+                    configs_for("gfx1250-strict", get_configs),
+                    configs_for("gfx1250", get_configs),
+                )
 
     @unittest.skipIf(not torch.version.hip, "ROCm-specific MFMA config pruning")
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")

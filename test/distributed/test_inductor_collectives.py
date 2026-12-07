@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 import datetime
 import functools
+import time
 import unittest
 from collections import Counter
 from unittest import mock
@@ -1104,10 +1105,10 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             x = torch.ones(12800, 12800, device=self.device) + self.rank
             self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
 
-            # NOTE: We run for 10 iterations each, to ensure that the GPU execution is way behind CPU
-            # and that `y * y` on CPU side will be issued before `all_reduce(y)` on GPU side is done,
-            # thus guaranteeing that in the bad case `y * y` on GPU side will run in parallel with `all_reduce(y)`
-            # thus will produce the wrong result that fails the unit test.
+            # NOTE: The cases that use _run_loop_collective_wait run 10 iterations each, so that GPU execution
+            # falls well behind the CPU: if `wait_tensor()` did not wait, `y * y` would run in parallel with
+            # `all_reduce(y)` and the result would not match eager. The failure case at the end orders the ranks
+            # through the store instead and does not depend on this timing.
 
             def _run_loop_collective_wait(x, wait_fn, expected_registry_size):
                 for _ in range(10):
@@ -1153,12 +1154,27 @@ class TestCollectivesMultiProc(DynamoDistributedMultiProcTestCase):
             )
 
             # Failure Case: Issue comm in eager -> wait for comm in compile. Doesn't use the context manager.
-            _, _, out_compiled = _run_loop_collective_wait(
-                x, wait_fn=all_reduce_wait_compiled, expected_registry_size=0
-            )
             # In this case `.wait_tensor(y)` in compiled region will not be able to find the corresponding work object
             # to invoke the wait, thus the result will not match eager.
-            self.assertNotEqual(out_ref, out_compiled)
+            # The other ranks join the all_reduce only after rank 0's `y * y` has executed, so rank 0 reads the
+            # unreduced `y` regardless of CPU/GPU timing.
+            store = dist.distributed_c10d._get_default_store()
+            if self.rank != 0:
+                store.wait(["y_squared"])
+            work, y = all_reduce_non_functional_eager(x)
+            self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
+            out_compiled = all_reduce_wait_compiled(work, y)
+            if self.rank == 0:
+                y_squared = torch.Event(device=self.device)
+                y_squared.record()
+                # Bounded so that a wait_tensor() that does wait fails the assert below instead of deadlocking.
+                deadline = time.monotonic() + 30
+                while not y_squared.query() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                store.set("y_squared", "1")
+            work.wait()
+            if self.rank == 0:
+                self.assertNotEqual(out_ref, out_compiled)
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
@@ -3594,6 +3610,7 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
         from torch._inductor.scheduler import (
             BaseSchedulerNode,
             ExternKernelSchedulerNode,
+            GroupedSchedulerNode,
         )
 
         mock_node_1 = mock.create_autospec(ExternKernelSchedulerNode)
@@ -3602,39 +3619,37 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
 
         mock_node_2 = mock.create_autospec(ExternKernelSchedulerNode)
         mock_node_3 = mock.create_autospec(BaseSchedulerNode)
+        leaves = [mock_node_1, mock_node_2, mock_node_3]
+        estimates = [(0.125, 0.75, 0.5), (0.25, 0.375, 0.875)]
+        for index, leaf in enumerate(leaves):
+            leaf.get_name.return_value = f"op{index}"
+            leaf.override_estimated_runtime = None
+            leaf.get_estimated_runtime.return_value = estimates[self.rank][index]
 
-        if self.rank == 0:
-            mock_node_1.override_estimated_runtime = 0.1
-            mock_node_2.override_estimated_runtime = 0.3
-            mock_node_3.override_estimated_runtime = 0.5
-        else:
-            mock_node_1.override_estimated_runtime = 0.2
-            mock_node_2.override_estimated_runtime = 0.4
-            mock_node_3.override_estimated_runtime = 0.6
-
-        mock_node_1.get_estimated_runtime.side_effect = (
-            lambda: mock_node_1.override_estimated_runtime
-        )
-        mock_node_2.get_estimated_runtime.side_effect = (
-            lambda: mock_node_2.override_estimated_runtime
-        )
-        mock_node_3.get_estimated_runtime.side_effect = (
-            lambda: mock_node_3.override_estimated_runtime
-        )
+        nested_group = object.__new__(GroupedSchedulerNode)
+        nested_group.node = None
+        nested_group.snodes = [mock_node_2]
+        nested_group.temp_grouping = True
+        nested_group.override_estimated_runtime = 99.0
+        group = object.__new__(GroupedSchedulerNode)
+        group.node = None
+        group.snodes = [mock_node_1, nested_group]
+        group.temp_grouping = False
+        group.override_estimated_runtime = 99.0
 
         self._init_process_group()
-        from torch._inductor.comms import (
-            align_runtime_estimations_across_all_distributed_ranks,
-        )
-
-        align_runtime_estimations_across_all_distributed_ranks(
-            [mock_node_1, mock_node_2, mock_node_3]
-        )
-
-        # all nodes should be aligned across ranks (median)
-        self.assertEqual(mock_node_1.override_estimated_runtime, 0.1)
-        self.assertEqual(mock_node_2.override_estimated_runtime, 0.3)
-        self.assertEqual(mock_node_3.override_estimated_runtime, 0.5)
+        with comms.config.patch(estimate_op_runtime="default"):
+            self.assertTrue(
+                comms.align_runtime_estimations_across_all_distributed_ranks(
+                    [group, mock_node_3]
+                )
+            )
+            for leaf, expected in zip(leaves, (0.125, 0.375, 0.5)):
+                self.assertEqual(leaf.override_estimated_runtime, expected)
+                self.assertEqual(comms.estimate_op_runtime(leaf), expected)
+                leaf.get_estimated_runtime.assert_called_once_with()
+            self.assertEqual(comms.estimate_op_runtime(nested_group), 0.375)
+            self.assertEqual(comms.estimate_op_runtime(group), 0.5)
 
     @skip_if_lt_x_gpu(2)
     def test_all_gather_comm_analysis(self):
