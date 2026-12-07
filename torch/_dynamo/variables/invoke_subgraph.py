@@ -19,29 +19,42 @@ import torch
 import torch._dynamo.source as sources
 import torch._higher_order_ops
 from torch._dynamo import config, graph_break_hints, utils
+from torch._dynamo._guard_check_specs import (
+    extract_tensor_metadata,
+    GuardCheckSpec,
+    SKIP_GUARD,
+    UnsupportedGuardCheckSpec,
+)
 from torch._dynamo.exc import unimplemented
 from torch._dynamo.guards import (
     _receiver_alias_pattern,
-    extract_tensor_metadata,
     guard_mixed_scope_alias,
     GUARD_VALUE_DISPATCH,
     GuardBuilder,
-    GuardCheckSpec,
     install_guard,
     record_lexical_alias,
-    SKIP_GUARD,
-    UnsupportedGuardCheckSpec,
 )
 from torch._dynamo.source import SyntheticLocalSource, TensorPropertySource
 from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import ConstantVariable
+from torch._dynamo.variables.dicts import ConstDictVariable, OrderedDictVariable
 from torch._dynamo.variables.functions import UserFunctionVariable
 from torch._dynamo.variables.higher_order_ops import WrapHigherOrderVariable
-from torch._dynamo.variables.lists import ListVariable, TupleVariable
+from torch._dynamo.variables.lists import (
+    DequeVariable,
+    ListVariable,
+    SizeVariable,
+    SliceVariable,
+    TupleVariable,
+)
 from torch._dynamo.variables.nn_module import UnspecializedNNModuleVariable
+from torch._dynamo.variables.sets import FrozensetVariable, SetVariable
 from torch._dynamo.variables.tensor import SymNodeVariable, TensorVariable
-from torch._dynamo.variables.user_defined import UserDefinedObjectVariable
+from torch._dynamo.variables.user_defined import (
+    NamedTupleVariable,
+    UserDefinedObjectVariable,
+)
 from torch._guards import (
     ChainedSource,
     Guard,
@@ -209,12 +222,7 @@ class InputFingerprint(NamedTuple):
 def is_constant_like(
     vt: Any,
 ) -> TypeGuard[ConstantVariable | UserDefinedObjectVariable]:
-    """Whether a leaf VT is compared by value, via ``vt.value``.
-
-    Enum members are UserDefinedObjectVariable (not ConstantVariable) in
-    Dynamo, but they are immutable singletons, so value comparison is as
-    sound as it is for ConstantVariable.
-    """
+    """Whether a leaf's ``vt.value`` is a specialized constant or enum singleton."""
     if isinstance(vt, ConstantVariable):
         return True
     return isinstance(vt, UserDefinedObjectVariable) and isinstance(vt.value, enum.Enum)
@@ -291,6 +299,14 @@ def build_fingerprint_fast(fn_args_vt: Any) -> InputFingerprint:
     return InputFingerprint(flat_vts, arg_sources)
 
 
+_CONTAINER_CONTEXT = object()
+_CONTEXT_REFERENCE = object()
+
+
+def _flatten_registered_node(node: Any) -> Any:
+    return pytree.SUPPORTED_NODES[pytree._get_node_type(node)].flatten_fn(node)
+
+
 def build_fingerprint_with_pytree(
     tx: "InstructionTranslatorBase",
     fn_args_vt: Any,
@@ -303,10 +319,8 @@ def build_fingerprint_with_pytree(
     recursive tree_flatten dispatch around it. This is safe because node-type
     classification only depends on ``type()``, never on tensor values.
 
-    Note: skipping the traced registry dispatch also means we no longer
-    install guards on the pytree registry itself, for the plain-function
-    flatten_fn case (the non-FunctionType fallback below still traces the
-    full tree_flatten and so still installs them). That's fine either way:
+    Skipping the traced registry dispatch avoids guards on the pytree registry
+    for plain functions without captured state. This is safe because
     this fingerprint is built fresh from the live registry on every
     reuse-lookup (register_pytree_node isn't traceable, so the registry
     can't change mid-trace), and reuse is separately gated on treespec/tag
@@ -330,6 +344,111 @@ def build_fingerprint_with_pytree(
             # Always append (even None) to keep positional alignment with flat_vts.
             arg_sources.append(_argument_source(tag, vt))
 
+    context_nodes: dict[VariableTracker, int | None] = {}
+    published: set[VariableTracker] | None = None
+
+    def snapshot_context(vt: VariableTracker) -> Any:
+        nonlocal has_unknown, published
+        vt = vt.realize()
+        if type(vt) in (SliceVariable, SizeVariable):
+            # Their constant conversion constructs a new object, losing captured identity.
+            return vt
+        if type(vt) not in (
+            SetVariable,
+            FrozensetVariable,
+            ListVariable,
+            TupleVariable,
+            NamedTupleVariable,
+            DequeVariable,
+            ConstDictVariable,
+            OrderedDictVariable,
+        ):
+            return vt.as_python_constant()
+        if vt in context_nodes:
+            if context_nodes[vt] is None:
+                has_unknown = True
+            return _CONTEXT_REFERENCE, context_nodes[vt]
+        index = len(context_nodes)
+        context_nodes[vt] = None
+        contents = snapshot_container(vt)
+        context_nodes[vt] = index
+        if vt.source is not None:
+            return vt, contents
+        # A sourceless container can escape through a pending write to an input, global or cell.
+        # Its identity is observable by the unflattener, unlike a fresh flatten-only container.
+        if published is None:
+            published = set()
+            effects = tx.output.side_effects
+            owners = [
+                owner
+                for owner in effects.id_to_variable.values()
+                if owner.source is not None and effects.is_modified(owner)
+            ]
+            VariableTracker.visit(published.add, owners, side_effects=effects)
+        return (vt if vt in published else None), contents
+
+    def snapshot_container(vt: VariableTracker) -> Any:
+        nonlocal has_unknown
+        if type(vt) in (SetVariable, FrozensetVariable):
+            # Rebuilding a sparse set can change its iteration order.
+            items = tuple(snapshot_context(v) for v in vt.unpack_var_sequence(tx))
+            return _CONTAINER_CONTEXT, vt.python_type(), items
+        if type(vt) is ListVariable or type(vt) is TupleVariable:
+            return vt.python_type()([snapshot_context(v) for v in vt.items])
+        if type(vt) is NamedTupleVariable:
+            kind = vt.python_type()
+            if (
+                type(kind) is not type
+                or kind.__base__ is not tuple
+                or kind.__dictoffset__
+                or kind.__eq__ is not tuple.__eq__
+                or not pytree.is_namedtuple_class(kind)
+            ):
+                # A subclass can distinguish instances with identical fields.
+                return vt
+            return (
+                _CONTAINER_CONTEXT,
+                kind,
+                tuple(snapshot_context(v) for v in vt.items),
+            )
+        if type(vt) is DequeVariable:
+            return (
+                _CONTAINER_CONTEXT,
+                vt.python_type(),
+                vt.maxlen.as_python_constant(),
+                tuple(snapshot_context(v) for v in vt.items),
+            )
+        if type(vt) is ConstDictVariable or type(vt) is OrderedDictVariable:
+            vt.install_dict_order_guard(tx)
+            items = tuple(
+                (snapshot_context(k.vt), snapshot_context(v))
+                for k, v in vt.items.items()
+            )
+            attrs: dict[str, Any] = {}
+            if type(vt) is OrderedDictVariable:
+                # as_python_constant() only reconstructs the mapping entries.
+                tracked_attrs = tx.output.side_effects.store_attr_mutations.get(vt, {})
+                if vt.source is not None:
+                    src = sources.AttrSource(vt.source, "__dict__")
+                    state = tx.output.resolve_source_value(src)
+                    if tracked_attrs or any(
+                        type(k) is not str or not ConstantVariable.is_base_literal(v)
+                        for k, v in state.items()
+                    ):
+                        has_unknown = True
+                        return object()
+                    attrs_vt = VariableTracker.build(tx, state, src, realize=True)
+                    attrs_vt.install_dict_order_guard(tx)
+                    tracked_attrs = attrs_vt.keys_as_python_constant()
+                if not all(
+                    isinstance(v, ConstantVariable) for v in tracked_attrs.values()
+                ):
+                    has_unknown = True
+                    return object()
+                attrs = {k: v.as_python_constant() for k, v in tracked_attrs.items()}
+            return _CONTAINER_CONTEXT, vt.python_type(), items, attrs
+        raise AssertionError(f"unexpected context container {type(vt)}")
+
     def flatten(node_vt: VariableTracker) -> pytree.TreeSpec:
         nonlocal has_unknown
         try:
@@ -346,24 +465,34 @@ def build_fingerprint_with_pytree(
             return pytree.treespec_leaf()
 
         flatten_fn = pytree.SUPPORTED_NODES[node_type].flatten_fn
-        if not isinstance(flatten_fn, types.FunctionType):
-            # _make_inlined only supports plain Python functions (it always
-            # wraps its argument in a UserFunctionVariable). A flatten_fn
-            # registered as e.g. a functools.partial, bound method, or
-            # callable object can't go through it directly. Fall back to
-            # tracing the full recursive tree_flatten for this subtree, which
-            # dispatches calls generically and so handles any callable.
-            leaves_vt, treespec_vt = unpack_iterable(
-                tx, _make_inlined(tx, pytree.tree_flatten)(node_vt)
-            )
-            for leaf_vt in unpack_iterable(tx, leaves_vt):
-                add_leaf(leaf_vt)
-            return treespec_vt.as_python_constant()
+        if (
+            not isinstance(flatten_fn, types.FunctionType)
+            or flatten_fn.__closure__
+            or flatten_fn.__defaults__
+            or flatten_fn.__kwdefaults__
+        ):
+            # Tracing the registry lookup preserves sources for captured state and
+            # dispatches non-function callables through their ordinary call path.
+            flatten_fn = _flatten_registered_node
 
         children_vt, context_vt = unpack_iterable(
             tx, _make_inlined(tx, flatten_fn)(node_vt)
         )
-        context = context_vt.as_python_constant()
+        # The builtin flatteners allocate fresh lists for dictionary keys. Their
+        # elements can escape, but the key lists themselves have no external aliases.
+        if (
+            flatten_fn is pytree._dict_flatten
+            or flatten_fn is pytree._ordereddict_flatten
+        ):
+            context = None, snapshot_container(context_vt)
+        elif flatten_fn is pytree._defaultdict_flatten:
+            factory, keys = unpack_iterable(tx, context_vt)
+            context = (
+                None,
+                [snapshot_context(factory), (None, snapshot_container(keys))],
+            )
+        else:
+            context = snapshot_context(context_vt)
         child_specs = [flatten(child) for child in unpack_iterable(tx, children_vt)]
         return pytree.TreeSpec(node_type, context, child_specs)
 
@@ -633,7 +762,9 @@ def build_reuse_condition(
                     "subgraph_reuse: cannot build condition -- tensor input has no example_value"
                 )
                 return None
-            input_checks.append((InputTag.TENSOR, extract_tensor_metadata(example)))
+            input_checks.append(
+                (InputTag.TENSOR, (vt.python_type(), extract_tensor_metadata(example)))
+            )
         elif tag == InputTag.SYMNODE:
             if not isinstance(vt, SymNodeVariable):
                 raise AssertionError(
@@ -890,13 +1021,26 @@ class SubgraphReuseMatch:
         return True
 
 
+def _pytree_contexts_identical(a: Any, b: Any, /) -> bool:
+    if a is b:
+        return True
+    kind = type(a)
+    if kind is not type(b) or type(kind) is not type:
+        return False
+
+    # Unflatteners can observe scalar identity. Only recurse through the snapshot containers.
+    if kind not in (tuple, list, dict):
+        return False
+    return constants_identical(a, b, compare_children=_pytree_contexts_identical)
+
+
 def _treespecs_identical(a: pytree.TreeSpec, b: pytree.TreeSpec, /) -> bool:
     if a is b:
         return True
     return (
         a.__class__ is b.__class__
-        and str(a.type) == str(b.type)
-        and constants_identical(a.context, b.context)
+        and a.type is b.type
+        and _pytree_contexts_identical(a.context, b.context)
         and a.num_children == b.num_children
         and all(
             _treespecs_identical(a.child(i), b.child(i)) for i in range(a.num_children)
@@ -992,8 +1136,11 @@ def is_reusable(
                     i,
                 )
                 return False
+            cached_type, cached_meta = cast(tuple[type, tuple[Any, ...]], cached_val)
+            if cur_vt.python_type() is not cached_type:
+                return _reject_reuse("input %d tensor type mismatch", i)
             cur_meta = extract_tensor_metadata(example)
-            if cur_meta != cached_val:
+            if cur_meta != cached_meta:
                 hc_log.debug(
                     "subgraph_reuse: reuse failed -- input %d tensor metadata mismatch",
                     i,
@@ -1063,7 +1210,9 @@ def is_reusable(
             continue
         if bindings.setdefault(old, new) != new:
             return _reject_reuse("conflicting argument binding")
-        if new is None:
+        if new is not None and new != old:
+            match.source_replacement[old] = new
+        elif new is None:
             # Sizes and strides are already checked against the operand's fake tensor.
             missing = {old: None}
             for dep in condition.traced_sources:
@@ -1221,8 +1370,7 @@ def find_reuse_match(
     def evaluator(
         cond: "InvokeSubgraphReuseCondition", entry: InvokeSubgraphReuseEntry
     ) -> SubgraphReuseMatch | None:
-        sources = build_source_replacement(entry.arg_sources, fingerprint.arg_sources)
-        match = SubgraphReuseMatch(entry, sources, tx, cond)
+        match = SubgraphReuseMatch(entry, {}, tx, cond)
         return match if is_reusable(tx, cond, fingerprint, match) else None
 
     return invoke_subgraph_cache.find_reuse_entry(fn_code, _autocast_state(), evaluator)

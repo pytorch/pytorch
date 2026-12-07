@@ -16,12 +16,13 @@ from typing import Any, cast, Literal, overload, TYPE_CHECKING
 from typing_extensions import TypeIs
 
 import torch
-from torch._dynamo.source import GetItemSource
+from torch._dynamo.source import GetItemSource, NonSerializableSetGetItemSource
 
-from .. import graph_break_hints, variables
+from .. import config, graph_break_hints, variables
 from ..exc import raise_observed_exception, unimplemented, unimplemented_identity
-from ..utils import common_constant_types, np, unpack_iterable
+from ..utils import common_constant_types, is_identity_singleton, np, unpack_iterable
 from .base import (
+    AttributeMutationNew,
     GetSet,
     Member,
     Method,
@@ -237,14 +238,23 @@ class ConstantVariable(VariableTracker):
             items = [ConstantVariable.create(x) for x in value]
             return variables.SetVariable(items, **kwargs)  # type: ignore[arg-type]
         elif isinstance(value, frozenset):
-            items = [ConstantVariable.create(x) for x in value]
+            items = [
+                ConstantVariable.create(
+                    x, source=NonSerializableSetGetItemSource(source, i)
+                )
+                if source and type(x) in (tuple, frozenset)
+                else ConstantVariable.create(x)
+                for i, x in enumerate(value)
+            ]
             return variables.FrozensetVariable(items, **kwargs)  # type: ignore[arg-type]
         elif isinstance(value, slice):
             slice_args = (value.start, value.stop, value.step)
             slice_args_vars: list[VariableTracker] = [
                 ConstantVariable.create(arg) for arg in slice_args
             ]
-            return variables.SliceVariable(slice_args_vars, **kwargs)
+            return variables.SliceVariable(
+                slice_args_vars, original_value=value, **kwargs
+            )
         elif isinstance(value, (list, tuple)):
             items = []
             for i, x in enumerate(value):
@@ -259,8 +269,28 @@ class ConstantVariable(VariableTracker):
 
         return ConstantVariable(value, **kwargs)
 
-    def __init__(self, value: Any = None, **kwargs: Any) -> None:
+    @staticmethod
+    def create_bytecode_literal(value: object) -> VariableTracker:
+        if type(value) is tuple:
+            return variables.TupleVariable(
+                [ConstantVariable.create_bytecode_literal(item) for item in value],
+                bytecode_constant=value,
+            )
+        var = ConstantVariable.create(value)
+        if type(value) is frozenset and isinstance(var, variables.FrozensetVariable):
+            var.bytecode_frozenset = value
+        if isinstance(var, ConstantVariable):
+            var.is_bytecode_literal = True
+        return var
+
+    is_bytecode_literal: bool = False
+
+    def __init__(
+        self, value: Any = None, *, is_bytecode_literal: bool = False, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
+        if is_bytecode_literal:
+            self.is_bytecode_literal = True
         if not ConstantVariable.is_base_literal(value):
             raise AssertionError(
                 f"Cannot construct `ConstantVariable` for value of type {type(value)}.\n"
@@ -720,7 +750,15 @@ class FakeIdVariable(VariableTracker):
 
     def guard_as_python_constant(self) -> int:
         if self.kind is FakeValueKind.HASH:
-            unimplemented_identity("Conversion of compile-time-only hash value")
+            from ..symbolic_convert import InstructionTranslator
+
+            tx = InstructionTranslator.current_tx()
+            unimplemented_identity(
+                "Conversion of compile-time-only hash value",
+                cache_eager=not (
+                    tx.export or tx.output.package or config.caching_precompile
+                ),
+            )
         return self.value
 
     def is_python_constant(self) -> bool:
@@ -733,8 +771,7 @@ class FakeIdVariable(VariableTracker):
         return hash(self.value), True
 
     def tp_repr_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
-        if self.kind is FakeValueKind.HASH:
-            unimplemented_identity("Conversion of compile-time-only hash value")
+        self.guard_as_python_constant()
         return _IdStringVariable.from_id(self)
 
     def nb_bool_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
@@ -887,18 +924,35 @@ class _IdStringVariable(VariableTracker):
         "isdigit": Method(lambda self, tx, args, kwargs: ConstantVariable.create(True))
     }
 
+    def _identity_token(self) -> object:
+        obj = self.obj
+        if isinstance(obj, ConstantVariable) and (
+            obj.is_bytecode_literal or is_identity_singleton(obj.value)
+        ):
+            return obj.value
+        if type(obj) is variables.TupleVariable:
+            return obj.identity_token()
+        if isinstance(obj.mutation_type, (AttributeMutationNew, ValueMutationNew)):
+            return obj
+        unimplemented_identity(
+            "Comparing or hashing an ID string with unknown referent identity"
+        )
+
     def tp_richcompare_impl(
         self, tx: InstructionTranslatorBase, other: VariableTracker, op: str
     ) -> VariableTracker:
         if isinstance(other, _IdStringVariable) and op in ("__eq__", "__ne__"):
-            same = self.obj is other.obj
+            same = (
+                self.obj is other.obj
+                or self._identity_token() is other._identity_token()
+            )
             return ConstantVariable.create(same if op == "__eq__" else not same)
         unimplemented_identity(
             "Comparison with the decimal representation of an object identity"
         )
 
     def tp_hash_impl(self, tx: InstructionTranslatorBase) -> tuple[int, bool]:
-        return hash(str(id(self.obj))), True
+        return hash(str(id(self._identity_token()))), True
 
     def reconstruct(self, codegen: PyCodegen) -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "str"))
