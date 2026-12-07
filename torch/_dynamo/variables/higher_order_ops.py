@@ -6205,6 +6205,8 @@ class AutogradFunctionApplyVariable(VariableTracker):
             if i < num_grads:
                 new_node = new_graph.placeholder(f"grad_{fwd_output_nodes[i].name}")
             else:
+                if node is None:
+                    raise AssertionError(f"Expected a saved tensor at bwd input {i}")
                 new_node = new_graph.placeholder(f"intermediate_{node.name}")
             if node is not None:
                 new_node.meta = copy.copy(node.meta)
