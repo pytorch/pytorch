@@ -277,7 +277,8 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda* || "$BUILD_ENVIRONMENT" == *rocm* ]]; then
 elif [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   export PYTORCH_TESTING_DEVICE_ONLY_FOR="xpu"
   # setting PYTHON_TEST_EXTRA_OPTION
-  export PYTHON_TEST_EXTRA_OPTION="--xpu"
+  # XPU runners have no S3 write access
+  export PYTHON_TEST_EXTRA_OPTION="--xpu --no-upload-artifacts-while-running"
   # disable timeout due to shard not balance for xpu
   export NO_TEST_TIMEOUT=True
 elif [[ "$BUILD_ENVIRONMENT" == *pallas-tpu* ]]; then
