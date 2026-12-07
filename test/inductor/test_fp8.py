@@ -34,7 +34,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     skipCUDAIf,
     skipMPS,
-    skipXPUIf,
+    xfailOn,
 )
 from torch.testing._internal.common_quantized import (
     ceil_div,
@@ -334,7 +334,7 @@ class TestFP8Types(TestCase):
         not (HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON), "Requires CUDA/XPU + Triton"
     )
     @skipIfRocm
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6328")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6328")
     @onlyOn(("cuda", "xpu"))
     def test_cuda_fp8_cast_fallback_for_unsupported_triton_dtype(self, device):
         def fp8_cast(x, dtype):
@@ -2922,7 +2922,7 @@ class TestE8M0Log2PatternBitManip(TestCase):
         compiled_result = torch.compile(fn)(inp)
         self.assertEqual(compiled_result, eager_result)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6057")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_correct_for_values_one_ulp_above_power_of_two(self):
         """Values 1 ULP above a power of 2 must produce the correct (higher) exponent.
 
@@ -2953,7 +2953,7 @@ class TestE8M0Log2PatternBitManip(TestCase):
         compiled_result = torch.compile(fn)(inp)
         self.assertEqual(compiled_result, expected)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6057")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_regression_gh178045_encoding_correctness(self):
         """Regression for gh-178045: encoding must be correct for inputs near power-of-2.
 

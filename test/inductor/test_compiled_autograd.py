@@ -38,6 +38,7 @@ from torch.testing._internal.common_device_type import (
     ops,
     skipOps,
     xfail,
+    xfailOn,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -48,7 +49,6 @@ from torch.testing._internal.common_utils import (
     scoped_load_inline,
     skipIfCppFakeTensor,
     skipIfWindows,
-    skipIfXpu,
     TEST_WITH_ROCM,
 )
 from torch.testing._internal.hop_db import hop_db
@@ -3275,7 +3275,7 @@ main()
             compiler_fn=make_compiler_fn(fullgraph=False, dynamic=False),
         )
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5338")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5338")
     @requires_gpu_and_triton
     def test_cudagraphs_cpu_division(self):
         from torch._dynamo.testing import reduce_to_scalar_loss
@@ -3322,7 +3322,7 @@ main()
         # (no GPU devices to use cudagraphs with)
         self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5338")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5338")
     @requires_gpu_and_triton
     def test_cudagraphs_sdpa(self):
         query = torch.rand(
@@ -3345,7 +3345,7 @@ main()
             2 if inductor_config.cpp_wrapper else 0,
         )
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5338")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5338")
     @requires_gpu_and_triton
     def test_cudagraphs_cpu_scalar_used_in_python_custom_op(self):
         class MyFn(torch.autograd.Function):
@@ -3385,7 +3385,7 @@ main()
             counters["inductor"]["cudagraph_skips"], expected_cudagraph_skips
         )
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5338")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5338")
     @scoped_load_inline
     @requires_gpu_and_triton
     def test_cudagraphs_cpu_scalar_used_in_cpp_custom_op(self, load_inline):
