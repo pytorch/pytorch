@@ -592,13 +592,8 @@ class TestCuTeDSLPointwise(TestCase):
         target = transpose_copy._tiled_view(dst, spec, dtype.itemsize, source=False)
         fn(source, target, launch.stream())
         with _disabled():
-            expected = (
-                _storage_bytes(base)
-                .view(*shape, dtype.itemsize)
-                .transpose(*dims)
-                .contiguous()
-                .view(-1)
-            )
+            byte_view = _storage_bytes(base).view(*shape, dtype.itemsize)
+            expected = byte_view.transpose(*dims).contiguous().view(-1)
             self.assertEqual(_storage_bytes(dst), expected)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -608,13 +603,7 @@ class TestCuTeDSLPointwise(TestCase):
             dst.zero_()
             graph.replay()
             with _disabled():
-                expected = (
-                    _storage_bytes(base)
-                    .view(*shape, dtype.itemsize)
-                    .transpose(*dims)
-                    .contiguous()
-                    .view(-1)
-                )
+                expected = byte_view.transpose(*dims).contiguous().view(-1)
                 self.assertEqual(_storage_bytes(dst), expected)
 
     @parametrize("api", ("copy", "contiguous"))
@@ -1161,11 +1150,7 @@ class TestCuTeDSLPointwise(TestCase):
         if not allowed:
             self._assert_native_error(lambda: op(*inputs))
             return
-        with _disabled():
-            expected = op(*inputs)
-        actual = op(*inputs)
-        with _disabled():
-            self.assertEqual(actual, expected, atol=0, rtol=0)
+        self._assert_native_result(lambda: op(*inputs), atol=0, rtol=0)
 
     @parametrize("dtype", (torch.float32, torch.float64))
     @parametrize("coefficient", (1.0, 1e30))
