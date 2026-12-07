@@ -86,7 +86,6 @@ from .hashable import HashableTracker
 from .lazy import LazyVariableTracker
 from .object_protocol import (
     generic_getitem,
-    generic_is_true,
     mro_attr_source,
     mro_lookup,
     pysequence_contains,
@@ -125,7 +124,7 @@ def _build_hooks_dict(
         kind = _OrderedHookDictVariable if ordered else _HookDictVariable
         return kind(hooks, items=items, source=source)
     if lazy_ids:
-        if isinstance(hooks, collections.OrderedDict):
+        if cls is collections.OrderedDict:
             if flags:
                 return variables.NNModuleHookFlagsOrderedDictVariable(
                     items, source=source
@@ -134,7 +133,7 @@ def _build_hooks_dict(
         if flags:
             return variables.NNModuleHookFlagsDictVariable(items, source=source)  # noqa: RVT001
         return variables.NNModuleHooksDictVariable(items, source=source)  # noqa: RVT001
-    if isinstance(hooks, collections.OrderedDict):
+    if cls is collections.OrderedDict:
         return variables.OrderedDictVariable(items, source=source)
     return variables.ConstDictVariable(items, source=source)
 
@@ -576,6 +575,22 @@ class NNModuleVariable(VariableTracker):
                     from_exc=exc,
                 )
 
+        effects = tx.output.side_effects
+        if any(
+            "__getattr__" in changes
+            for changes in effects.store_attr_mutations.values()
+        ):
+            cls = VariableTracker.build(
+                tx, type(base), TypeSource(obj_source), realize=True
+            )
+            if isinstance(cls, variables.UserDefinedClassVariable) and (
+                owner := cls.pending_setattr_owner(tx, "__getattr__")
+            ):
+                fallback = effects.load_attr(owner, "__getattr__")
+                if hasattr(fallback.python_type(), "__get__"):
+                    fallback = fallback.tp_descr_get_impl(tx, self, cls)
+                return fallback.call_function(tx, [VariableTracker.build(tx, name)], {})
+
         getattr_fn = get_custom_getattr(base, ignore_nn_module_getattr=True)
         if getattr_fn is None:
             return None
@@ -639,7 +654,7 @@ class NNModuleVariable(VariableTracker):
             return self.get_dict_vt(tx)
 
         out = None
-        subobj = base_dict.get(name, NO_SUCH_SUBOBJ)
+        subobj = dict.get(base_dict, name, NO_SUCH_SUBOBJ)
         cls, cls_source = type(base), TypeSource(self.source)
         class_attr = mro_lookup(cls, name)
         if istype(class_attr, property):
@@ -656,6 +671,15 @@ class NNModuleVariable(VariableTracker):
             if attr_source is not None:
                 install_guard(attr_source.make_guard(GuardBuilder.TYPE_MATCH))
         if subobj is NO_SUCH_SUBOBJ:
+            # Module.__getattr__ implements registry lookup. An override can return
+            # a different value even for a registered parameter, buffer, or module.
+            if not istype(class_attr, property):
+                result = self._custom_getattr_fallback(
+                    base=base, tx=tx, name=name, obj_source=self.source
+                )
+                if result is not None:
+                    install_not_in_instance_dict_guard(self.source, name)
+                    return result
             for field in ("_parameters", "_buffers", "_modules"):
                 if field not in base_dict:
                     continue
@@ -689,14 +713,6 @@ class NNModuleVariable(VariableTracker):
                         source = DictGetItemSource(registry_source, name)
                     break
             else:
-                result = self._custom_getattr_fallback(
-                    base=base, tx=tx, name=name, obj_source=self.source
-                )
-                if result is not None:
-                    # __getattr__ only runs after the normal lookup misses, so a
-                    # later instance dict write would shadow what it returned.
-                    install_not_in_instance_dict_guard(self.source, name)
-                    return result
                 # if we can't find a __getattr__, we can't parse this, raise attribute error
                 raise_observed_exception(
                     AttributeError,
@@ -704,7 +720,7 @@ class NNModuleVariable(VariableTracker):
                     args=[f"'{type(base).__name__}' object has no attribute '{name}'"],
                 )
 
-        if object_member and name not in base_dict:
+        if object_member and not dict.__contains__(base_dict, name):
             # A registered entry is only visible while the instance dict lacks it.
             install_not_in_instance_dict_guard(self.source, name)
 
@@ -1577,7 +1593,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             if isinstance(forward_method, types.FunctionType):
                 globals_vt = tx.nn_modules_globals_vt
 
-                def _has_hooks(obj: VariableTracker, attr: str) -> bool:
+                def _may_have_hooks(obj: VariableTracker, attr: str) -> bool:
                     vt = (
                         self.tp_getattro_impl(tx, attr, _track_empty_hooks=False)
                         if obj is self
@@ -1588,20 +1604,19 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                         vt, UserDefinedObjectVariable
                     ):
                         return bool(vt.len())
-                    return generic_is_true(tx, vt).as_python_constant()
+                    # Only _call_impl should invoke user-defined truth methods.
+                    return True
 
                 has_hooks = any(
-                    _has_hooks(self, attr)
+                    _may_have_hooks(self, attr)
                     for attr in (
                         "_backward_hooks",
                         "_backward_pre_hooks",
                         "_forward_hooks",
-                        "_forward_hooks_with_kwargs",
                         "_forward_pre_hooks",
-                        "_forward_pre_hooks_with_kwargs",
                     )
                 ) or any(
-                    _has_hooks(globals_vt, attr)
+                    _may_have_hooks(globals_vt, attr)
                     for attr in (
                         "_global_backward_pre_hooks",
                         "_global_backward_hooks",

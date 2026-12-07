@@ -3722,6 +3722,12 @@ class SIMDScheduling(BaseScheduling):
             and not (node2.ancestors & node1.get_operation_names())
         ):
             raise AssertionError("node1 and node2 must not be ancestors of each other")
+        if scheduler.MixOrderReduction.has_dependent_outer_reduction(node2):
+            raise AssertionError(
+                "an outer reduction in node2 must not depend on another node of node2"
+            )
+        if scheduler.MixOrderReduction.has_mixed_split_origins(node2):
+            raise AssertionError("the reductions in node2 must not mix split origins")
 
         self._codegen_mix_order_reduction(node1, node2)
 
@@ -3892,7 +3898,7 @@ class SIMDScheduling(BaseScheduling):
 
         # The autotuning is skipped in deterministic mode
         if (
-            not torch._inductor.config.deterministic
+            not torch._inductor.config.deterministic_mode_enabled()
             and config.triton.mix_order_reduction_split_size is None
             and not kernel.fixed_config
             and (
@@ -4706,7 +4712,18 @@ class SIMDScheduling(BaseScheduling):
         else:
             coalesce_analysis = None
 
-        return self._codegen_nodes(nodes, group, coalesce_analysis)  # type: ignore[arg-type]
+        if torch._inductor.config.triton.cudagraph_kernel_annotations:
+            from torch._inductor.scheduler import get_fused_kernel_module_fqn
+
+            V.graph._current_kernel_module_fqn = get_fused_kernel_module_fqn(nodes)
+        else:
+            V.graph._current_kernel_module_fqn = None
+
+        try:
+            return self._codegen_nodes(nodes, group, coalesce_analysis)  # type: ignore[arg-type]
+        finally:
+            # Reset so non-simd kernels don't inherit a stale FQN.
+            V.graph._current_kernel_module_fqn = None
 
     def _kernel_features_from_nodes(
         self,
@@ -5906,7 +5923,7 @@ class SIMDScheduling(BaseScheduling):
                 deterministic_compile_time_fallback = (
                     per_subkernel_blocks
                     and config.combo_kernel_compile_time_autotune
-                    and config.deterministic
+                    and config.deterministic_mode_enabled()
                 )
                 if (
                     enable_autotune
