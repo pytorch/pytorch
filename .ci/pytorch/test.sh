@@ -957,38 +957,33 @@ test_inductor_distributed() {
   echo "Testing dynamo/test_streams multi_gpu"
   python test/run_test.py -i dynamo/test_streams -k "test_cuda_current_stream_other_device or test_cuda_current_stream_queries_distinct_objects" --verbose
   echo "Testing multi_gpu tests in test_torchinductor"
-  python test/run_test.py -i inductor/test_aot_inductor.py -k test_replicate_on_devices --verbose
-  python test/run_test.py -i inductor/test_aot_inductor.py -k test_on_gpu_device1 --verbose
-  python test/run_test.py -i inductor/test_aot_inductor.py -k test_non_default_gpu_device --verbose
-  python test/run_test.py -i inductor/test_aot_inductor.py -k test_load_package_multiple_gpus --verbose
-  python test/run_test.py -i inductor/test_aot_inductor.py -k test_aot_cudagraphs_rejects_uncapturable_models --verbose
-  python test/run_test.py -i inductor/test_aot_inductor.py -k test_aot_cudagraphs_rejects_multi_device_model --verbose
+  python test/run_test.py -i inductor/test_aot_inductor.py -k "test_replicate_on_devices or test_on_gpu_device1 or test_non_default_gpu_device or test_load_package_multiple_gpus or test_aot_cudagraphs_rejects_uncapturable_models or test_aot_cudagraphs_rejects_multi_device_model" --verbose
   # CUDA graph capture on a second GPU: the test_shim tests whose names end in
   # MultiGpu, which skip or check only device 0 on single-GPU runners.
   /usr/bin/env LD_LIBRARY_PATH="${TORCH_LIB_DIR}" "${BUILD_BIN_DIR}/test_shim" \
     --gtest_filter='*MultiGpu' \
     --gtest_output=xml:test/test-reports/cpp/test_shim_multi_gpu.xml
-  python test/run_test.py -i distributed/test_c10d_functional_native.py --verbose
-  python test/run_test.py -i distributed/tensor/test_dtensor_compile.py --verbose
-  python test/run_test.py -i distributed/tensor/parallel/test_micro_pipeline_tp.py --verbose
-  python test/run_test.py -i distributed/_composable/test_replicate_with_compiler.py --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_comm.py --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_training.py -k test_train_parity_multi_group --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_training.py -k test_train_parity_with_activation_checkpointing --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_training.py -k test_train_parity_hsdp --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_training.py -k test_train_parity_2d_transformer_checkpoint_resume --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_training.py -k test_gradient_accumulation --verbose
+  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_training.py -k "test_train_parity_multi_group or test_train_parity_with_activation_checkpointing or test_train_parity_hsdp or test_train_parity_2d_transformer_checkpoint_resume or test_gradient_accumulation" --verbose
   python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_state_dict.py -k test_dp_state_dict_save_load --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_frozen.py --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_mixed_precision.py -k test_compute_dtype --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_mixed_precision.py -k test_reduce_dtype --verbose
+  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_mixed_precision.py -k "test_compute_dtype or test_reduce_dtype" --verbose
   python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_clip_grad_norm_.py -k test_clip_grad_norm_2d --verbose
-  python test/run_test.py -i distributed/_composable/fsdp/test_fully_shard_compile.py --verbose
   python test/run_test.py -i distributed/fsdp/test_fsdp_tp_integration.py -k test_fsdp_tp_integration --verbose
 
   # this runs on both single-gpu and multi-gpu instance. It should be smart about skipping tests that aren't supported
   # with if required # gpus aren't available
-  python test/run_test.py --include distributed/test_dynamo_distributed distributed/test_inductor_collectives distributed/test_aten_comm_compute_reordering distributed/test_compute_comm_reordering --verbose
+  python test/run_test.py --include \
+    distributed/test_c10d_functional_native \
+    distributed/tensor/test_dtensor_compile \
+    distributed/tensor/parallel/test_micro_pipeline_tp \
+    distributed/_composable/test_replicate_with_compiler \
+    distributed/_composable/fsdp/test_fully_shard_comm \
+    distributed/_composable/fsdp/test_fully_shard_frozen \
+    distributed/_composable/fsdp/test_fully_shard_compile \
+    distributed/test_dynamo_distributed \
+    distributed/test_inductor_collectives \
+    distributed/test_aten_comm_compute_reordering \
+    distributed/test_compute_comm_reordering \
+    --verbose
   assert_git_not_dirty
 }
 
