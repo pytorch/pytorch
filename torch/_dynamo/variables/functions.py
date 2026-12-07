@@ -540,6 +540,9 @@ class BaseUserFunctionVariable(VariableTracker):
     def get_function(self) -> types.FunctionType:
         raise NotImplementedError
 
+    def is_compiler_disabled(self) -> bool:
+        raise NotImplementedError
+
     def bind_args(
         self,
         parent: "InstructionTranslatorBase",
@@ -712,6 +715,9 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def get_function(self) -> types.FunctionType:
         return self.fn
+
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(self.fn, "_torchdynamo_disable", False)
 
     def get_name(self) -> str:
         # A function's __name__ is a writable attribute (e.g. set by
@@ -1808,6 +1814,9 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
     def has_self(self) -> bool:
         return self.vt.has_self()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.vt.is_compiler_disabled()
+
     def _build_inline_tracer(
         self,
         tx: "InstructionTranslatorBase",
@@ -1911,6 +1920,9 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_function(self) -> types.FunctionType:
         return self.im_func.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.im_func.is_compiler_disabled()
+
     def get_code(self) -> types.CodeType:
         return self.im_func.get_code()
 
@@ -1939,7 +1951,10 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # Call sites probe `vt.fn` to reach the underlying function (e.g. the
         # skipped-function message in symbolic_convert); keep that working
         # without duplicating im_func's state.
-        return self.get_function()
+        try:
+            return self.get_function()
+        except NotImplementedError as e:
+            raise AttributeError("fn") from e
 
     @property
     def is_constant(self) -> bool:
@@ -2040,6 +2055,10 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # function/method wrapping code paths.
         from ..trace_rules import is_leaf_function, is_nonstrict_trace_callable
         from .builder import SourcelessBuilder
+
+        # A nested function matches none of the special cases below.
+        if isinstance(self.im_func, NestedUserFunctionVariable):
+            return super().call_function(tx, args, kwargs)
 
         func = self.get_function()
 
@@ -2544,6 +2563,21 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
 
     def python_type(self) -> type[types.FunctionType]:
         return types.FunctionType
+
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # func_descr_get, as in UserFunctionVariable.tp_descr_get_impl.
+        if obj is None:
+            return self
+        return UserMethodVariable(self, obj)
+
+    def is_compiler_disabled(self) -> bool:
+        # Created during tracing, so torch.compiler.disable never marked it.
+        return False
 
     def get_function(
         self,
@@ -3469,6 +3503,11 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self):
         return getattr(self.wrapper_obj, self.attr_to_trace)
 
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(
+            self.get_function(), "_torchdynamo_disable", False
+        )
+
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -3660,6 +3699,9 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     def get_function(self):
         return self.fn.get_function()
+
+    def is_compiler_disabled(self) -> bool:
+        return self.fn.is_compiler_disabled()
 
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
