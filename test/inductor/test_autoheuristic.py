@@ -10,7 +10,6 @@ from torch._inductor.autoheuristic.autoheuristic_utils import AHContext
 from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import get_gpu_shared_memory
-from torch.testing._internal.common_utils import skipIfXpu
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_A100, IS_H100
 
 
@@ -119,7 +118,6 @@ class AutoHeuristicTest(TestCase):
             self.assertEqual("5,b,2", lines[3].rstrip())
             self.assertEqual("5,c,3", lines[4].rstrip())
 
-    @skipIfXpu(msg="AutoHeuristic doesn't currently work on the XPU stack")
     @unittest.skipIf(not IS_A100, "heuristic only run on A100")
     @inductor_config.patch("autoheuristic_use.pad_mm", True)
     def test_autoheuristic_a100(self):
@@ -127,7 +125,6 @@ class AutoHeuristicTest(TestCase):
         # TODO (AlnisM): Find a way to check whether heuristic is used
         self.run_mm()
 
-    @skipIfXpu(msg="AutoHeuristic doesn't currently work on the XPU stack")
     @unittest.skipIf(not IS_H100, "heuristic only run on H100")
     @inductor_config.patch("autoheuristic_use.pad_mm", True)
     def test_autoheuristic_h100(self):
@@ -135,7 +132,6 @@ class AutoHeuristicTest(TestCase):
         # TODO (AlnisM): Find a way to check whether heuristic is used
         self.run_mm()
 
-    @skipIfXpu(msg="AutoHeuristic doesn't currently work on the XPU stack")
     @unittest.skipIf(not IS_H100 and not IS_A100, "heuristic only run on H100")
     @inductor_config.patch(deterministic=True)
     @inductor_config.patch("autoheuristic_use.pad_mm", True)

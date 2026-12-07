@@ -10,10 +10,10 @@ from torch._inductor.utils import run_and_get_code
 from torch._logging import warning_once
 from torch.nn.attention.flex_attention import flex_attention
 from torch.testing._internal.common_cuda import BF16X9_SUPPORTED
+from torch.testing._internal.common_device_type import xfailOn
 from torch.testing._internal.common_utils import (
     recover_orig_fp32_precision,
     run_tests,
-    skipIfXpu,
     TestCase,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE
@@ -74,7 +74,7 @@ class InductorWarningTests(TestCase):
         self.assertIn("FLOAT32_PRECISION : tl.constexpr = 'ieee'", source)
         self.assertNotIn("FLOAT32_PRECISION : tl.constexpr = 'tf32'", source)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5048")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5048")
     @unittest.skipIf(not _has_tf32(), "requires TF32")
     @recover_orig_fp32_precision
     @torch._inductor.config.patch(force_disable_caches=True)

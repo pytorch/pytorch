@@ -67,12 +67,12 @@ from torch.ops import aten
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    xfailOn,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
-    skipIfXpu,
     subtest,
     TestCase,
     xfailIfNoAcceleratorTriton,
@@ -814,7 +814,7 @@ class TestDeviceTflopsTritonFallback(TestCase):
         not torch.cuda.is_available() and not torch.xpu.is_available(),
         "skip if no device",
     )
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4853")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/4853")
     def test_get_device_tflops_triton_fallback_magnitude(self):
         # The Triton fallback feeds max_clock_rate() (MHz) into triton's tflops
         # helpers, which are dimensioned in kHz. Getting that wrong under-reports

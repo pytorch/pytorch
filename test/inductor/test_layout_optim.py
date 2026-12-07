@@ -47,10 +47,7 @@ class TestLayoutOptim(TestCase):
         for retry_no in range(tot_retry):
             try:
                 port = random.randint(10000, 60000)
-                if GPU_TYPE == "cuda":
-                    backend = "nccl"
-                elif GPU_TYPE == "xpu":
-                    backend = "ccl"
+                backend = dist.get_default_backend_for_device(GPU_TYPE)
                 dist.init_process_group(
                     backend=backend,
                     init_method=f"tcp://localhost:{port}",

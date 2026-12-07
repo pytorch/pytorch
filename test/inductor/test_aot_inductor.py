@@ -1158,7 +1158,6 @@ class AOTInductorTestsTemplate:
     @skip_if_device(
         lambda device: device not in ("cuda", "xpu"), "requires CUDA or XPU"
     )
-    @skip_if_device(lambda device: device == "xpu", "https://github.com/intel/torch-xpu-ops/issues/6317")  # fmt: skip
     @skipIfCachingAllocatorDisabled
     def test_failed_inactive_constant_folding_keeps_active_constants(self):
         if self.device not in ("cuda", "xpu"):
@@ -8187,7 +8186,7 @@ class AOTInductorTestsTemplate:
         # the logical view shapes and not the base buffers.
         #
         # A fused backend is required: without one SDPA decomposes to math and
-        # emits no extern shim. CPU always has one; XPU has no fp32 fused path.
+        # emits no extern shim. CPU always has one; accelerators are gated below.
         if self.device != "cpu" and not (
             PLATFORM_SUPPORTS_FLASH_ATTENTION or PLATFORM_SUPPORTS_MEM_EFF_ATTENTION
         ):

@@ -21887,11 +21887,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         for eg, cg in zip(eager_grads, compiled_grads, strict=True):
             self.assertEqual(eg, cg)
 
-    @skip_if_device(lambda device: device != "cuda", "CUDA OOM regression test")
+    @skip_if_device(
+        lambda device: device not in ("cuda", "xpu"), "accelerator OOM regression test"
+    )
     def test_efficient_zero_tensor_avoids_oom(self):
-        if self.device not in ("cuda", "xpu"):
-            raise unittest.SkipTest("accelerator OOM regression test")
-
         element_size = torch.empty((), dtype=torch.float32).element_size()
         numel = (
             torch.get_device_module(self.device)

@@ -35,9 +35,10 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    xfailOn,
 )
 from torch.testing._internal.common_dtype import floating_types
-from torch.testing._internal.common_utils import parametrize, skipIfXpu
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_gpu
 
 
@@ -538,7 +539,7 @@ class Random4xTest(TestCase):
 
 
 class MinimumMaximumTest(TestCase):
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6060")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6060")
     def test_elementwise_nan_and_signed_zero(self, device: str) -> None:
         a = torch.tensor(
             [
