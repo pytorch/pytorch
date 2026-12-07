@@ -20,11 +20,12 @@ def implicit_replication() -> Iterator[None]:
     .. warning:: This might possible lead to incorrect results if ``torch.Tensor`` s are not replicated
         in practice, please use it at your discretion.
     """
+    prev = DTensor._op_dispatcher._allow_implicit_replication
     try:
         DTensor._op_dispatcher._allow_implicit_replication = True
         yield
     finally:
-        DTensor._op_dispatcher._allow_implicit_replication = False
+        DTensor._op_dispatcher._allow_implicit_replication = prev
 
 
 # Set namespace for exposed private names

@@ -1,5 +1,6 @@
 # Owner(s): ["module: package/deploy"]
 
+import sys
 import unittest
 
 import torch
@@ -27,6 +28,17 @@ class TestAnalyze(PackageTestCase):
 
         self.assertNotIn("yaml", used_modules)
         self.assertIn("test_trace_dep", used_modules)
+
+    def test_trace_dependencies_restores_profiler(self):
+        def prof(frame, event, arg):
+            pass
+
+        sys.setprofile(prof)
+        try:
+            analyze.trace_dependencies(lambda x: x + 1, [(1,)])
+            self.assertIs(sys.getprofile(), prof)
+        finally:
+            sys.setprofile(None)
 
 
 if __name__ == "__main__":
