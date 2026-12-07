@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
     from torch._ops import OpOverload
-    from torch._subclasses import FakeTensorMode
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
     from torch.types import IntLikeType
 
     from .descriptors import AOTInput, AOTOutput
@@ -124,6 +124,9 @@ class OutputAliasInfo:
     # we compare the ViewMeta elements appropriately, i.e. their type and
     # the elements returned by the `as_tuple()` call.
     view_meta_sequence: ViewMetaSequence | None = None
+    # Suppress the backward edge for an input or intermediate view created under no_grad
+    # during an otherwise grad-enabled trace.
+    replay_under_no_grad: bool = False
 
 
 class MutationType(Enum):
@@ -532,7 +535,12 @@ class ViewAndMutationMeta:
     # raised
     deterministic: bool | None = None
 
-    # Keeps track of which input indices store parameters (which we will treat as static)
+    # Positions of the flat inputs that store parameters (which we will treat as
+    # static). On the metadata of the traced graph (whose inputs are unwrapped
+    # when there are tensor-subclass inputs), the positions also count the
+    # effect tokens while they are inputs: from graph capture until
+    # unlift_tokens, or for good if the tokens are kept. See
+    # Note [Side-Effectful Tokens in AOTAutograd].
     static_input_indices: list[int] = field(default_factory=list)
 
     # Input paths that held AsyncCollectiveTensors at compile time. A path is
@@ -1314,7 +1322,7 @@ class AOTState:
     # The fake tensor mode used during tracing.  This is useful for later
     # operations that need to create new fake tensors consistent with the
     # original trace.
-    fake_mode: FakeTensorMode
+    fake_mode: FakeTensorMode | CppFakeTensorMode
 
 
 FxValue = Tensor | int | SymInt | BackwardState | CustomClassBase
@@ -1574,7 +1582,7 @@ class JointWithDescriptors:
         self._aot_graph_capture.graph_module = value
 
     @property
-    def fake_mode(self) -> FakeTensorMode:
+    def fake_mode(self) -> FakeTensorMode | CppFakeTensorMode:
         return self._aot_state.fake_mode
 
     def cache_hash(self) -> str:

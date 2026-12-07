@@ -98,9 +98,12 @@ TORCH_META_FUNC(_softmax_backward_data)
     // one test in which the grad and input dtypes do not match for the CPU
     // implementation of this kernel and it is not true that the grad type is
     // float and the input dtype is half (see #63057).
+    // Only the CUDA kernels write a BFloat16 grad_input for a BFloat16 input
+    // and float grad. Other backends, such as MTIA, keep a float grad_input.
     if (grad.scalar_type() == ScalarType::Float &&
-        input_dtype == ScalarType::Half) {
-      grad_input_options = grad_input_options.dtype(ScalarType::Half);
+        (input_dtype == ScalarType::Half ||
+         (input_dtype == ScalarType::BFloat16 && grad.is_cuda()))) {
+      grad_input_options = grad_input_options.dtype(input_dtype);
     }
   }
 
@@ -130,9 +133,12 @@ TORCH_META_FUNC(_log_softmax_backward_data)
     // one test in which the grad and input dtypes do not match for the CPU
     // implementation of this kernel and it is not true that the grad type is
     // float and the input dtype is half (see #63057).
+    // Only the CUDA kernels write a BFloat16 grad_input for a BFloat16 input
+    // and float grad. Other backends, such as MTIA, keep a float grad_input.
     if (grad.scalar_type() == ScalarType::Float &&
-        input_dtype == ScalarType::Half) {
-      grad_input_options = grad_input_options.dtype(ScalarType::Half);
+        (input_dtype == ScalarType::Half ||
+         (input_dtype == ScalarType::BFloat16 && grad.is_cuda()))) {
+      grad_input_options = grad_input_options.dtype(input_dtype);
     }
   }
 
@@ -167,7 +173,7 @@ void host_softmax(
   for (const auto i : c10::irange(dim)) {
     outer_size *= input.size(i);
   }
-  for (int64_t i = dim + 1; i < input.dim(); ++i) {
+  for (const auto i : c10::irange(dim + 1, input.dim())) {
     inner_size *= input.size(i);
   }
   int64_t dim_stride = inner_size;
@@ -255,7 +261,7 @@ void host_softmax_backward(
   for (const auto i : c10::irange(dim)) {
     outer_size *= grad.size(i);
   }
-  for (int64_t i = dim + 1; i < grad.dim(); ++i) {
+  for (const auto i : c10::irange(dim + 1, grad.dim())) {
     inner_size *= grad.size(i);
   }
   int64_t dim_stride = inner_size;
@@ -409,7 +415,11 @@ TORCH_IMPL_FUNC(log_softmax_backward_cpu_out) (
 
 Tensor softmax(const Tensor& input_, const int64_t dim_, std::optional<ScalarType> dtype) {
   auto result = [&]() {
-    if ((input_.is_cuda() || input_.is_xpu()) && input_.scalar_type() == ScalarType::Half && dtype == ScalarType::Float){
+    // softmax_nested allocates its output in the input dtype, so it cannot
+    // take half_to_float.
+    if (dtype == ScalarType::Float && !input_.is_nested() &&
+        (((input_.is_cuda() || input_.is_xpu()) && input_.scalar_type() == ScalarType::Half) ||
+         (input_.is_cuda() && input_.scalar_type() == ScalarType::BFloat16))) {
         return at::_softmax(input_, dim_, true);
     } else {
         Tensor converted = dtype.has_value() ? input_.toType(dtype.value()) : input_;
@@ -463,7 +473,9 @@ Tensor special_softmax(const Tensor& input_, const int64_t dim_, std::optional<S
 
 Tensor log_softmax(const Tensor& input_, const int64_t dim_, std::optional<ScalarType> dtype) {
   auto result = [&]() {
-    if ((input_.is_cuda() || input_.is_xpu()) && input_.scalar_type() == ScalarType::Half && dtype == ScalarType::Float){
+    if (dtype == ScalarType::Float &&
+        (((input_.is_cuda() || input_.is_xpu()) && input_.scalar_type() == ScalarType::Half) ||
+         (input_.is_cuda() && input_.scalar_type() == ScalarType::BFloat16))) {
         return at::_log_softmax(input_, dim_, true);
     } else {
         Tensor converted = dtype.has_value()? input_.toType(dtype.value()) : input_;
