@@ -92,6 +92,8 @@ The following points outline the support and limitations for PyTorch with Intel 
 2. Both eager mode and `torch.compile` are supported. The feature `torch.compile` is also supported on Windows from PyTorch\* 2.7 with Intel GPU, refer to [How to use torch.compile on Windows CPU/XPU](https://pytorch.org/tutorials/unstable/inductor_windows.html).
 3. Data types such as FP32, BF16, FP16, and Automatic Mixed Precision (AMP) are all supported.
 
+For more details on using PyTorch with Intel GPUs, see the {ref}`xpu-guide`.
+
 ## Examples
 
 This section contains usage examples for both inference and training workflows.
