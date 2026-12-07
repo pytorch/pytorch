@@ -2377,6 +2377,11 @@ class TestSmallBmmTemplate(TestCase):
         # Under max-autotune, other templates can join.
         if not max_autotune:
             self.assertEqual(len(choices), 2, names)
+        # (BLOCK_M, BLOCK_K, BLOCK_N): the small-matrix tile, or the patched config
+        # scaled down to the matrices.
+        (template,) = [c for c in choices if c.name in stock]
+        tile = "(16, 16, 32)" if max_autotune else "(16, 16, 128)"
+        self.assertEqual(template.info_dict()["tile_shape"], tile)
 
     @config.patch(max_autotune=True, bmm_small_template=False)
     def test_heuristic_without_op_name(self):
