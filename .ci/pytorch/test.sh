@@ -701,7 +701,7 @@ test_python_smoke_b200() {
   # only where the CuTeDSL runtime does, so they are collected nowhere else.
   time env OPINFO_RESTRICT_TO_DSL=cutedsl python test/run_test.py --include test_ops -k "linear_cross_entropy or quantize_tensor" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   local pointwise_opinfo_filter
-  pointwise_opinfo_filter="$(python - <<'PY'
+  pointwise_opinfo_filter="$(cd test && python - <<'PY'
 from torch._native.ops.pointwise.table import POINTWISE_DEF_TABLE
 from torch.testing._internal.common_methods_invocations import op_db
 
