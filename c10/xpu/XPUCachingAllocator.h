@@ -2,6 +2,7 @@
 
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
+#include <c10/util/llvmMathExtras.h>
 #include <c10/xpu/XPUStream.h>
 
 namespace c10::xpu::XPUCachingAllocator {
@@ -15,6 +16,7 @@ class XPUAllocator : public DeviceAllocator {
  public:
   virtual void init(c10::DeviceIndex device_count) = 0;
   virtual void* raw_alloc(size_t size) = 0;
+  virtual void* raw_alloc_with_stream(size_t size, sycl::queue* queue) = 0;
   virtual void raw_delete(void* ptr) = 0;
   std::pair<size_t, size_t> getMemoryInfo(
       c10::DeviceIndex device_index) override {
@@ -52,8 +54,12 @@ class XPUAllocator : public DeviceAllocator {
         std::make_tuple(major, minor, patch) > std::make_tuple(1, 18, 40196);
     const double kDiscreteGpuUsableFraction = is_new_driver ? 0.98 : 0.95;
 #endif
-    const size_t free_adjust =
-        free + static_cast<size_t>((1 - kDiscreteGpuUsableFraction) * total);
+    // NEO page-aligns the advertised total (usable_fraction * KMD size):
+    // https://github.com/intel/compute-runtime/blob/034eda04584302c2be0e227d186e33a7eba0d034/shared/source/device/device_caps.cpp#L78
+    // Use 4096 here as the same with NEO's MemoryConstants::pageSize.
+    const size_t umd_total = c10::llvm::alignDown(
+        static_cast<uint64_t>(kDiscreteGpuUsableFraction * total), 4096);
+    const size_t free_adjust = free + (total - umd_total);
     TORCH_CHECK(
         free_adjust <= total, "Calculated free memory exceeds total memory.");
     return {free_adjust, total};
@@ -112,6 +118,11 @@ inline c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
 
 inline void* raw_alloc(size_t size) {
   return get()->raw_alloc(size);
+}
+
+// It is the user's responsibility to keep the referenced queue alive.
+inline void* raw_alloc_with_stream(size_t size, sycl::queue* queue) {
+  return get()->raw_alloc_with_stream(size, queue);
 }
 
 inline void raw_delete(void* ptr) {
