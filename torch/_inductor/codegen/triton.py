@@ -422,12 +422,8 @@ def _reduction_start_offset() -> sympy.Expr:
 #
 # Enabled from SM80, the oldest NVIDIA GPU measured (A100). Limits tuned on B200.
 _RUN_LOAD_MIN_CC = 80
-# Wider expanded tiles increased spills or slowed some kernels. With A100's and
-# L4's shared memory per block emulated, 8192-column GroupNorm was 5-8% slower,
-# so GPUs with less than H100's and B200's 227 KiB stop at 4096 columns.
+# Wider expanded tiles increased spills or slowed some kernels.
 _RUN_LOAD_MAX_WIDTH = 8192
-_RUN_LOAD_MAX_WIDTH_SMALL_SMEM = 4096
-_RUN_LOAD_FULL_WIDTH_MIN_SMEM = 227 * 1024
 # Shortest run worth loading once. Values expanded in a type narrower than 32
 # bits need longer runs; BF16 and FP16 upcast to FP32 need shorter ones.
 _RUN_LOAD_MIN_RUN = 2
@@ -5286,11 +5282,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or self._get_persistent_reduction_block(numel) != numel
         ):
             return None
-        if numel > _RUN_LOAD_MAX_WIDTH or (
-            numel > _RUN_LOAD_MAX_WIDTH_SMALL_SMEM
-            and torch.cuda.get_device_properties(device).shared_memory_per_block_optin
-            < _RUN_LOAD_FULL_WIDTH_MIN_SMEM
-        ):
+        if numel > _RUN_LOAD_MAX_WIDTH:
             return None
         root = tree.index_sym()
         index = sympy_subs(
