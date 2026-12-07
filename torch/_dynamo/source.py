@@ -391,33 +391,13 @@ class TypeDictSource(ChainedSource):
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
 
-    def get_value(
-        self,
-        globals: dict[str, Any],
-        locals: dict[str, Any],
-        cache: dict[Source, Any],
-        *,
-        on_error: Callable[[Source, Any, Exception], None] | None = None,
-    ) -> Any:
-        if self in cache:
-            return cache[self]
-        base = self.base.get_value(globals, locals, cache, on_error=on_error)
-        try:
-            value = dict(utils.get_type_dict_no_user_code(base))
-        except Exception as error:
-            if on_error is not None:
-                on_error(self, base, error)
-            raise
-        cache[self] = value
-        return value
-
     @property
     def _name_template(self) -> str:
         # type(ob).__dict__ can return a proxy of the dict. But in the C++
         # guard accessor, we use type->tp_dict which is a dict. So,
         # forcefully pass a dict object to ensure that the GuardManager
         # registers that it's working on a dict object.
-        return "dict({0}.__dict__)"
+        return "dict(type.__dict__['__dict__'].__get__({0}))"
 
 
 # The mapping wrapped by a types.MappingProxyType. Python exposes it only
@@ -436,6 +416,26 @@ class MappingProxyMappingSource(ChainedSource):
         return "__import__('gc').get_referents({0})[0]"
 
 
+# The native fields and instance dict state of a functools.partial. Read
+# through partial's own __reduce__ without creating the dict or calling hooks.
+@dataclass_with_cached_hash(frozen=True)
+class FunctoolsPartialStateSource(ChainedSource):
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        def load_reduce() -> None:
+            codegen.load_import_from("functools", "partial")
+            codegen.extend_output(codegen.create_load_attrs("__reduce__"))
+
+        codegen.add_push_null(load_reduce)
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+        codegen.append_output(codegen.create_load_const(2))
+        codegen.append_output(create_binary_subscr())
+
+    @property
+    def _name_template(self) -> str:
+        return "__import__('functools').partial.__reduce__({0})[2]"
+
+
 # Represents obj.__mro__ where object is type object
 @dataclass_with_cached_hash(frozen=True)
 class TypeMROSource(ChainedSource):
@@ -448,29 +448,9 @@ class TypeMROSource(ChainedSource):
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
 
-    def get_value(
-        self,
-        globals: dict[str, Any],
-        locals: dict[str, Any],
-        cache: dict[Source, Any],
-        *,
-        on_error: Callable[[Source, Any, Exception], None] | None = None,
-    ) -> Any:
-        if self in cache:
-            return cache[self]
-        base = self.base.get_value(globals, locals, cache, on_error=on_error)
-        try:
-            value = utils.get_type_mro_no_user_code(base)
-        except Exception as error:
-            if on_error is not None:
-                on_error(self, base, error)
-            raise
-        cache[self] = value
-        return value
-
     @property
     def _name_template(self) -> str:
-        return "{0}.__mro__"
+        return "type.__dict__['__mro__'].__get__({0})"
 
 
 @dataclass_with_cached_hash(frozen=True)
