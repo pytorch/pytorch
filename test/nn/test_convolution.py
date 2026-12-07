@@ -3808,7 +3808,10 @@ class TestConvolutionNNDevice(NNTestCase):
         c = nn.Conv2d(
             2, 2, kernel_size=3, stride=1, padding=1, groups=2, dtype=torch.half
         ).to(memory_format=torch.channels_last)
-        yref = c(x)
+        # fp32 reference: oneDNN fp16 conv fails for this size on AMX-FP16 CPUs (#208199)
+        yref = F.conv2d(
+            x.float(), c.weight.float(), c.bias.float(), padding=1, groups=2
+        ).half()
         y = c.to(device=device)(x.to(device=device))
         self.assertEqual(yref, y, atol=5e-3, rtol=1e-4)
         del y, yref
