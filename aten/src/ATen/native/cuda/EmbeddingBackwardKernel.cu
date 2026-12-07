@@ -297,12 +297,12 @@ using det_acc_t =
 __device__ __forceinline__ FloatFloat two_sum(float a, float b) {
   const float s = a + b;
   const float bb = s - a;
-  return {s, isfinite(s) ? (a - (s - bb)) + (b - bb) : 0.f};
+  return {s, ::isfinite(s) ? (a - (s - bb)) + (b - bb) : 0.f};
 }
 
 __device__ __forceinline__ FloatFloat fast_two_sum(float a, float b) {
   const float s = a + b;
-  return {s, isfinite(s) ? b - (s - a) : 0.f};
+  return {s, ::isfinite(s) ? b - (s - a) : 0.f};
 }
 
 __device__ __forceinline__ FloatFloat det_add(FloatFloat x, float y) {
@@ -319,7 +319,7 @@ __device__ __forceinline__ FloatFloat det_add(FloatFloat x, FloatFloat y) {
 
 __device__ __forceinline__ FloatFloat det_div(FloatFloat x, float y) {
   const float q = x.hi / y;
-  if (!isfinite(q)) {
+  if (!::isfinite(q)) {
     return {q, 0.f};
   }
   return fast_two_sum(q, (fmaf(-q, y, x.hi) + x.lo) / y);
