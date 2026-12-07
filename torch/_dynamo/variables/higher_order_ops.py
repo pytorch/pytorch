@@ -6095,10 +6095,10 @@ class AutogradFunctionApplyVariable(VariableTracker):
         #     .....
         #     return ((a, b, out), (a,))
         # bwd_graph():
-        #     %unused_0 : [num_users=0] = placeholder[target=unused_0]
-        #     %unused_1 : [num_users=0] = placeholder[target=unused_1]
-        #     %grad_b : [num_users=2] = placeholder[target=grad_b]
-        #     %a : [num_users=1] = placeholder[target=a]
+        #     %grad_a : [num_users=0] = placeholder[target=grad_a]
+        #     %grad_b : [num_users=0] = placeholder[target=grad_b]
+        #     %grad_out : [num_users=2] = placeholder[target=grad_out]
+        #     %intermediate_a : [num_users=1] = placeholder[target=intermediate_a]
         #     .....
         #     return (mul, mul_2)
         #
@@ -6112,8 +6112,9 @@ class AutogradFunctionApplyVariable(VariableTracker):
         #   2) The backward graph input signature is rewritten to:
         #           (*grads_for_existing_outputs, *saved_tensors)
         #      This ensures the counts and ordering match the new fwd_graph
-        #      output structure. Placeholders corresponding to tensors whose
-        #      gradients are unused (e.g., `a`, `b`) appear as `%unused_*`.
+        #      output structure. Each gradient is named grad_<fwd output> and
+        #      each saved tensor intermediate_<saved value>, so `%grad_a` and
+        #      `%grad_b` are the (unused) gradients for `a` and `b`.
         #
         # This alignment ensures that the synthesized autograd.Function follows
         # PyTorch’s forward/backward calling convention and that all required
@@ -6193,19 +6194,21 @@ class AutogradFunctionApplyVariable(VariableTracker):
         fwd_graph.output(new_fwd_graph_outputs)
         fwd_graph.lint()
 
-        # Now lets change the bwd graph.
+        # Now lets change the bwd graph. Name each placeholder after the fwd
+        # value it carries: grad_<fwd output> for the gradients and
+        # intermediate_<saved value> for the tensors saved for backward.
         new_graph = torch.fx.Graph()
         env = {}
 
-        count = itertools.count()
-
-        for node in rewired_bwd_graph_inputs:
-            if node is None:
-                new_node = new_graph.placeholder(f"unused_{next(count)}")
+        num_grads = len(fwd_graph_body_outputs)
+        for i, node in enumerate(rewired_bwd_graph_inputs):
+            if i < num_grads:
+                new_node = new_graph.placeholder(f"grad_{fwd_output_nodes[i].name}")
             else:
-                new_node = new_graph.placeholder(node.name)
+                new_node = new_graph.placeholder(f"intermediate_{node.name}")
+            if node is not None:
                 new_node.meta = copy.copy(node.meta)
-            env[node] = new_node
+                env[node] = new_node
 
         for node in bwd_graph.nodes:
             if node.op == "placeholder":
