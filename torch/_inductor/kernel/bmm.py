@@ -270,6 +270,10 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     if all(x.get_device().type == "cpu" for x in [mat1, mat2]):
         # decompose to small ops when memory bound
         if mat1.get_size()[1] == 1 or mat2.get_size()[2] == 1:
+            if out_dtype is not None:
+                # Multiply in out_dtype: bf16 products are exact in fp32, rounded in bf16.
+                mat1 = L.to_dtype(mat1, out_dtype)
+                mat2 = L.to_dtype(mat2, out_dtype)
             mat1 = L.unsqueeze(mat1, -1)
             mat2 = L.unsqueeze(mat2, 1)
             # L.sum_ promotes integers to int64 (mirroring torch.sum), but
@@ -362,8 +366,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     aten_handler: ExternKernelChoice = aten_bmm
     aten_extra_kwargs = {}
     if out_dtype:
-        if mat1.get_device().type not in ("cuda", "xpu"):
-            raise AssertionError("out_dtype is only supported for CUDA or XPU")
+        if mat1.get_device().type not in ("cpu", "cuda", "xpu"):
+            raise AssertionError("out_dtype is only supported for CPU, CUDA or XPU")
         aten_handler = aten_bmm_dtype
         aten_extra_kwargs = {"out_dtype": out_dtype}
 

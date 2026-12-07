@@ -231,3 +231,5 @@ torch_symint_maybe_as_int: TORCH_VERSION_2_16_0
 torch_transpose_type_conj_transpose: TORCH_VERSION_2_16_0
 torch_transpose_type_no_transpose: TORCH_VERSION_2_16_0
 torch_transpose_type_transpose: TORCH_VERSION_2_16_0
+aoti_torch_cpu_bmm_dtype_out: TORCH_VERSION_2_17_0
+aoti_torch_cpu_mm_dtype_out: TORCH_VERSION_2_17_0
