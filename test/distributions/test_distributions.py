@@ -5416,6 +5416,12 @@ class TestDistributionShapesDevice(DistributionsTestCase):
             dist.log_prob(self.tensor_sample_2).size(), torch.Size((3, 2, 3))
         )
 
+    def test_mixture_same_family_batch_rank_mismatch(self):
+        mixture = Categorical(torch.ones(1, 2))
+        components = Normal(torch.zeros(2), torch.ones(2))
+        with self.assertRaisesRegex(ValueError, "must have at most as many dimensions"):
+            MixtureSameFamily(mixture, components)
+
     def test_gamma_shape_scalar_params(self):
         gamma = Gamma(1, 1)
         self.assertEqual(gamma._batch_shape, torch.Size())
