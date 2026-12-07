@@ -1744,10 +1744,13 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         for value in (-1, 256, 2**64):
             with self.assertRaisesRegex(ValueError, "byte must be in range"):
                 b.remove(value)
-        self.assertRaises(TypeError, lambda: b.remove("e"))
-        self.assertRaises(TypeError, lambda: b.remove(b"e"))
-        self.assertRaises(TypeError, lambda: b.remove(1.0))
-        self.assertRaises(TypeError, lambda: b.remove())
+        for value in ("e", b"e", 1.0):
+            with self.assertRaisesRegex(
+                TypeError, "cannot be interpreted as an integer"
+            ):
+                b.remove(value)
+        with self.assertRaisesRegex(TypeError, "takes exactly one argument"):
+            b.remove()
         self.assertEqual(b, b"heo")
         b.remove(ord("o"))
         b.remove(ord("h"))
@@ -1769,7 +1772,8 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(it), [])
         b.clear()
         self.assertEqual(b, b"")
-        self.assertRaises(TypeError, lambda: b.clear(1))
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.clear(1)
         b.append(ord("p"))
         self.assertEqual(b, b"p")
 
@@ -1782,27 +1786,32 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         a, b = bytearray(b"abcb"), bytearray(b"xyz")
-        alias = b
         self.assertEqual(f(a, b, x), (3, 0, x + 1))
         self.assertEqual(a, b"acb")
         self.assertEqual(b, b"")
-        self.assertIs(alias, b)
 
     def test_remove_clear_unbound_subclass(self):
         class Sub(bytearray):
             pass
 
-        def f(value, x):
+        def remove(value, x):
             y = x + 1
             bytearray.remove(value, ord("b"))
-            rest = bytes(value)
-            bytearray.clear(value)
-            return rest, y
+            return y
 
+        def clear(value, x):
+            y = x + 1
+            bytearray.clear(value)
+            return y
+
+        # One method per frame: a graph break in one must not hide the other.
         x = torch.ones(1)
-        value, expected = Sub(b"abc"), Sub(b"abc")
-        self.assertEqual(torch.compile(f, backend="eager")(value, x), f(expected, x))
-        self.assertEqual(value, expected)
+        for f in (remove, clear):
+            value, expected = Sub(b"abc"), Sub(b"abc")
+            self.assertEqual(
+                torch.compile(f, backend="eager")(value, x), f(expected, x)
+            )
+            self.assertEqual(value, expected)
 
     def test_repr(self):
         @torch.compile(backend="eager")
