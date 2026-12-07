@@ -14469,11 +14469,12 @@ class BaseScheduling:  # noqa: docstring_linter
     ) -> bool:
         """
         Whether this backend's kernels take a mix-order pair of reductions (mixed
-        loop orders or row groups), given in the caller's order; either may be a fused node or already
-        part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
-        after its own checks pass, possibly several times for one pair, so it must
-        answer the same way each time and not mutate state. Nodes fused into the
-        pair later are vetted by FusedMixOrderReductions.can_fuse_with.
+        loop orders or row groups), given in the caller's order; either may be a
+        fused node or already part of a FusedMixOrderReductions.
+        MixOrderReduction.plan asks it last, after its own checks pass, possibly
+        several times for one pair, so it must answer the same way each time and
+        not mutate state. Nodes fused into the pair later are vetted by
+        FusedMixOrderReductions.can_fuse_with.
         """
         return True
 
