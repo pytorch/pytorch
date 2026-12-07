@@ -456,6 +456,13 @@ user_stack=None)
             self.assertIs(guards.check(), False)
             self.assertEqual(guards.reason(), "grad_mode ")
 
+    def test_global_state_reason_cudnn_enabled(self):
+        guard = GlobalStateGuard()
+        with torch.backends.cudnn.flags(enabled=not torch.backends.cudnn.enabled):
+            self.assertIs(guard.check(), False)
+            self.assertEqual(guard.reason(), "cudnn_enabled ")
+        self.assertIs(guard.check(), True)
+
     def test_global_state_reason_autocast_cache(self):
         # Test that autocast_cache_enabled is reported specifically
         old_cache = torch.is_autocast_cache_enabled()

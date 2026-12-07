@@ -773,6 +773,7 @@ struct GlobalStateGuard {
     _allow_bf16_reduce = ctx.allowBF16ReductionCuBLAS();
     _num_threads = at::get_num_threads();
     _default_dtype = at::get_default_dtype();
+    _cudnn_enabled = ctx.userEnabledCuDNN();
   }
 
   bool cudaMatmulPrecisionMatches(const at::Context& ctx) const {
@@ -799,7 +800,8 @@ struct GlobalStateGuard {
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
             _num_threads == at::get_num_threads()) &&
-        _default_dtype == at::get_default_dtype();
+        _default_dtype == at::get_default_dtype() &&
+        _cudnn_enabled == ctx.userEnabledCuDNN();
   }
 
   std::string reason() const {
@@ -826,6 +828,8 @@ struct GlobalStateGuard {
       os << "num_threads ";
     if (_default_dtype != at::get_default_dtype())
       os << "default_dtype ";
+    if (_cudnn_enabled != ctx.userEnabledCuDNN())
+      os << "cudnn_enabled ";
     return std::move(os).str();
   }
 
@@ -857,6 +861,7 @@ struct GlobalStateGuard {
         static_cast<int64_t>(json_t._allow_bf16_reduce);
     json_j["num_threads"] = json_t._num_threads;
     json_j["default_dtype"] = json_t._default_dtype.toScalarType();
+    json_j["cudnn_enabled"] = json_t._cudnn_enabled;
   }
 
   template <typename T>
@@ -886,6 +891,8 @@ struct GlobalStateGuard {
     json_t._num_threads = json_j.at("num_threads");
     json_t._default_dtype =
         caffe2::TypeMeta::fromScalarType(json_j.at("default_dtype"));
+    // Payloads serialized before this field existed assume the default.
+    json_t._cudnn_enabled = json_j.value("cudnn_enabled", true);
   }
 
   bool _grad_mode;
@@ -900,6 +907,9 @@ struct GlobalStateGuard {
   at::CuBLASReductionOption _allow_bf16_reduce;
   int _num_threads;
   caffe2::TypeMeta _default_dtype;
+  // Decompositions pick cuDNN-specific ops (e.g. RNN, batch norm) at trace
+  // time.
+  bool _cudnn_enabled;
   // TODO(jansel): we should guard on more state as inductor starts using it
 };
 

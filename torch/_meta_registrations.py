@@ -8066,15 +8066,17 @@ def _cudnn_rnn(
 
     num_directions = 2 if bidirectional else 1
     out_size = proj_size if proj_size != 0 else hidden_size
+    out_features = out_size * num_directions
     if is_input_packed:
-        out_shape = [batch_sizes_sum, out_size * num_directions]
-    else:
-        out_shape = (
-            [mini_batch, seq_length, out_size * num_directions]
-            if batch_first
-            else [seq_length, mini_batch, out_size * num_directions]
+        output = input.new_empty([batch_sizes_sum, out_features])
+    elif batch_first:
+        # The kernel computes time-first and returns output.transpose_(0, 1).
+        output = input.new_empty_strided(
+            [mini_batch, seq_length, out_features],
+            [out_features, mini_batch * out_features, 1],
         )
-    output = input.new_empty(out_shape)
+    else:
+        output = input.new_empty([seq_length, mini_batch, out_features])
 
     cell_shape = [num_layers * num_directions, mini_batch, hidden_size]
     if cx is None:
@@ -8087,6 +8089,22 @@ def _cudnn_rnn(
     # TODO: Query cudnnGetRNNTrainingReserveSize (expose to python)
     reserve_shape = 0 if train else 0
     reserve = input.new_empty(reserve_shape, dtype=torch.uint8)
+
+    if weight_buf is None:
+        # The kernel allocates a flat weight buffer whose size only cuDNN knows;
+        # the C++ meta for _cudnn_rnn_flatten_weight queries it.
+        num_weights = torch.ops.aten._cudnn_rnn_flatten_weight(
+            weight,
+            weight_stride0,
+            input.size(-1),
+            mode,
+            hidden_size,
+            proj_size,
+            num_layers,
+            batch_first,
+            bidirectional,
+        ).numel()
+        weight_buf = input.new_empty(num_weights)
 
     return output, hy, cy, reserve, weight_buf
 

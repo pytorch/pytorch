@@ -4141,9 +4141,14 @@ _CUDNN_RNN_RELU, _CUDNN_RNN_TANH, _CUDNN_LSTM, _CUDNN_GRU = range(4)
 
 
 def use_cudnn_rnn(input, hx, params, dropout, train):
-    # Inference only: the _cudnn_rnn meta reports an empty reserve buffer and
-    # _cudnn_rnn_backward has no meta, so the cuDNN backward can't be traced.
-    if torch.is_grad_enabled() and any(t.requires_grad for t in (input, *hx, *params)):
+    tensors = (input, *hx, *params)
+    # Inference only: _cudnn_rnn_backward has no meta, so the cuDNN backward
+    # can't be traced.
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return False
+    # Autocast's _cudnn_rnn kernel recasts to the autocast dtype (bypassing the
+    # dtype check below) and reflattens the weights through cuDNN.
+    if torch.is_autocast_enabled("cuda"):
         return False
     # cuDNN dropout draws from its own RNG state, which isn't modeled here.
     if train and dropout != 0:
@@ -4154,7 +4159,12 @@ def use_cudnn_rnn(input, hx, params, dropout, train):
     # Mirrors use_cudnn() in aten/src/ATen/native/RNN.cpp, minus the
     # cuDNN-version-dependent bfloat16 support.
     supported_dtype = input.dtype in (torch.float, torch.double, torch.half)
-    return supported_dtype and torch.cudnn_is_acceptable(input)
+    if not (supported_dtype and torch.cudnn_is_acceptable(input)):
+        return False
+    # _cudnn_rnn has no forward-AD formula. forward_ad's Python level isn't
+    # maintained while AOTAutograd replays dual levels, so look for tangents
+    # directly (covers torch.func.jvp). Checked last because it dispatches.
+    return all(torch._unpack_dual(t, 0).tangent is None for t in tensors)
 
 
 def cudnn_rnn(
