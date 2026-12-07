@@ -2643,9 +2643,6 @@ class NativeCachingAllocator : public XPUAllocator {
   }
 
   void copy_data(void* dest, const void* src, std::size_t count) const final {
-    if (count == 0) {
-      return;
-    }
     xpu::getCurrentXPUStream().queue().memcpy(dest, src, count);
   }
 

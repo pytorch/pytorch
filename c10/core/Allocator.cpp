@@ -10,7 +10,9 @@ namespace c10 {
 
 DataPtr Allocator::clone(const void* data, std::size_t n) {
   DataPtr new_data = allocate(n);
-  copy_data(new_data.mutable_get(), data, n);
+  if (n != 0) {
+    copy_data(new_data.mutable_get(), data, n);
+  }
   return new_data;
 }
 
