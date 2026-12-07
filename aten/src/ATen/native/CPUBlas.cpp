@@ -125,7 +125,7 @@ bool use_blas_gemm(
 }
 C10_DIAGNOSTIC_POP()
 
-#if defined(MKL_HAS_SBGEMM) || defined(MKL_HAS_SHGEMM)
+#if AT_MKL_ENABLED() && (defined(MKL_HAS_SBGEMM) || defined(MKL_HAS_SHGEMM))
 // Runs a bf16/f16 gemm on MKL, which only writes f32 C, through an f32 copy of C.
 // Returns false when the ATen kernel should handle the problem instead: tiny
 // problems (same bound as mkldnn_gemm, where MKL's call overhead dominates),
@@ -189,7 +189,7 @@ bool mkl_xf16_gemm(
   });
   return true;
 }
-#endif  // MKL_HAS_SBGEMM || MKL_HAS_SHGEMM
+#endif  // AT_MKL_ENABLED() && (MKL_HAS_SBGEMM || MKL_HAS_SHGEMM)
 
 #ifdef USE_FBGEMM
 fbgemm::matrix_op_t to_fbgemm(TransposeType trans) {
@@ -462,7 +462,7 @@ void gemm(
       return;
    }
 #endif
-#ifdef MKL_HAS_SBGEMM
+#if AT_MKL_ENABLED() && defined(MKL_HAS_SBGEMM)
    if (mkl_xf16_gemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) {
      return;
    }
@@ -528,7 +528,7 @@ void gemm(
       return;
    }
 #endif
-#ifdef MKL_HAS_SHGEMM
+#if AT_MKL_ENABLED() && defined(MKL_HAS_SHGEMM)
    if (mkl_xf16_gemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) {
      return;
    }
