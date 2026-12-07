@@ -71,6 +71,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
 from .decomposition import decompositions, get_decompositions
+from .dependencies import extract_read_writes, MemoryDep
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -2038,6 +2039,16 @@ def as_strided_copy(x, size, stride, storage_offset=None):
 
 
 def pointwise_cat(inputs, dim=0):
+    """Lower cat as one Pointwise: each element reads the input whose range holds it.
+
+    Example:
+
+        cat([a, b], dim), a has 4 elements along dim and b has 2:
+            element 1 -> a[1]        element 5 -> b[5 - 4] = b[1]
+
+    Each input is read under the mask of its range, then a chain of where picks one.
+    On Triton, size-1 inputs that make the same direct loads are read unmasked.
+    """
     # (inclusive, exclusive)
     inputs_ranges: list[tuple[sympy.Expr, sympy.Expr]] = []
     prev_end = 0
@@ -2047,11 +2058,35 @@ def pointwise_cat(inputs, dim=0):
 
     inputs_loaders = [inp.make_loader() for inp in inputs]
 
+    # A size-1 input (e.g. each input of torch.stack) has one valid index along
+    # dim, so it can be read there without a mask. If all inputs make the same
+    # direct loads, every element needs them: read unmasked, CSE shares them and
+    # their math. Triton only: other backends run only the selected masked body.
+    read_unmasked = is_triton(inputs[0]) and all(
+        V.graph.sizevars.statically_known_equals(inp.get_size()[dim], 1)
+        for inp in inputs
+    )
+    if read_unmasked:
+        # Trace every input on inputs[0]'s size, as inner_fn reads them, so sizes
+        # spelled differently (s // 2 and (s + 1) // 2) still give equal reads.
+        ranges = inputs[0].get_size()
+        with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+            first_reads = extract_read_writes(inputs_loaders[0], ranges).reads
+            # Only direct loads: a StarDep has no index, and a gather's index is
+            # named by trace order (tmp3), so equal reads may load other addresses.
+            read_unmasked = all(
+                isinstance(dep, MemoryDep) and not dep.is_indirect()
+                for dep in first_reads
+            ) and all(
+                extract_read_writes(loader, ranges).reads == first_reads
+                for loader in inputs_loaders[1:]
+            )
+
     def inner_fn(idx):
         idx_dim = ops.index_expr(idx[dim], torch.int64)
 
         masks = []
-        masked_loads = []
+        input_values = []
         for i in range(len(inputs)):
             start = (
                 ops.constant(0, torch.int64)
@@ -2072,13 +2107,18 @@ def pointwise_cat(inputs, dim=0):
             masks.append(mask)
             idx_load = list(idx)
 
+            if read_unmasked:
+                idx_load[dim] = sympy.S.Zero
+                input_values.append(inputs_loaders[i](idx_load))
+                continue
+
             # if we're concatting [4], [2]
             # when we index the second tensor for 5 we want to index 5 - 4
             # Use Identity to prevent expansion of index * stride to keep expression
             # in same int bitwidth as shape
             idx_load[dim] = Identity(idx_load[dim] - inputs_ranges[i][0])
 
-            masked_loads.append(
+            input_values.append(
                 ops.masked(
                     mask,
                     lambda: inputs_loaders[i](idx_load),
@@ -2086,11 +2126,11 @@ def pointwise_cat(inputs, dim=0):
                 ),
             )
 
-        next_val = masked_loads[-1]
+        next_val = input_values[-1]
         for i in range((len(inputs)) - 2, -1, -1):
             next_val = ops.where(
                 masks[i],
-                masked_loads[i],
+                input_values[i],
                 next_val,
             )
         return next_val
@@ -2637,6 +2677,12 @@ def cat(inputs, dim=0):
             count += op_count(V.graph.get_buffer(read))
 
         return count
+
+    # TODO: pointwise_cat runs every input's math at each output element; only
+    # stacks whose inputs read the same memory share it. For flux's 3-axis RoPE
+    # cat of cos/sin stacks, ConcatKernel runs each axis once: 2.1x faster at 16k
+    # positions on GB300, but its 3 kernels are 2.4x slower at 64 positions.
+    # Choosing between them needs a size-aware cost model.
 
     # as inputs increase, possibility for register spilling also increases.
     # Past a certain threshold we only fuse if the input kernels are simple.
