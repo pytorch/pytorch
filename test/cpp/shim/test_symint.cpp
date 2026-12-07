@@ -58,9 +58,12 @@ AOTITorchError register_integer_kernel(
       return torch_library_impl(handle, name, fn, TORCH_VERSION_2_14_0);
     case IntegerAPI::NewBuild:
       return torch_library_impl(handle, name, fn, TORCH_ABI_VERSION);
-    case IntegerAPI::LowerTarget:
+    case IntegerAPI::LowerTarget: {
+      const uint8_t modes[] = {TORCH_BOXED_CONCRETE, TORCH_BOXED_CONCRETE};
+      const TorchBoxedKernelDescriptor descriptor{fn, 1, 1, modes};
       return torch_library_impl_v2(
-          handle, name, fn, TORCH_ABI_VERSION, TORCH_VERSION_2_14_0);
+          handle, name, &descriptor, TORCH_ABI_VERSION, TORCH_VERSION_2_14_0);
+    }
   }
   return AOTI_TORCH_FAILURE;
 }
@@ -343,11 +346,13 @@ TEST(TorchSymInt, RegisteredOwnership) {
   auto fn = +[](StableIValue* stack, uint64_t, uint64_t) {
     stack[0] = from(to<SymInt>(stack[0]));
   };
+  const uint8_t modes[] = {TORCH_BOXED_SYMBOLIC, TORCH_BOXED_SYMBOLIC};
+  const TorchBoxedKernelDescriptor descriptor{fn, 1, 1, modes};
   ASSERT_EQ(
       torch_library_impl_v2(
           reinterpret_cast<TorchLibraryHandle>(&library),
           "identity",
-          fn,
+          &descriptor,
           TORCH_ABI_VERSION,
           TORCH_VERSION_2_16_0),
       AOTI_TORCH_SUCCESS);
@@ -379,11 +384,13 @@ TEST(TorchSymInt, RegisteredSharedListOwnership) {
     EXPECT_EQ(left[1].get(), 3);
     EXPECT_EQ(right[1].get(), 3);
   };
+  const uint8_t modes[] = {TORCH_BOXED_SYMBOLIC, TORCH_BOXED_SYMBOLIC};
+  const TorchBoxedKernelDescriptor descriptor{fn, 2, 0, modes};
   ASSERT_EQ(
       torch_library_impl_v2(
           reinterpret_cast<TorchLibraryHandle>(&library),
           "consume",
-          fn,
+          &descriptor,
           TORCH_ABI_VERSION,
           TORCH_VERSION_2_16_0),
       AOTI_TORCH_SUCCESS);
