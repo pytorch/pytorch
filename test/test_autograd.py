@@ -16506,10 +16506,9 @@ class TestMultithreadAutogradDevice(TestCase):
                     y = x * x
                     if len(model.device_ids) >= 2:
                         # DataParallel calls forward in separate threads without propagating TLS.
-                        if len(w) != 0:
-                            raise AssertionError(
-                                "saved tensor hooks propagated to a DataParallel replica"
-                            )
+                        _self.assertFalse(
+                            w, "saved tensor hooks propagated to a DataParallel replica"
+                        )
                     else:
                         _self.assertGreater(len(w), 0)
 
