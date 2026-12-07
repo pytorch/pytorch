@@ -1159,7 +1159,8 @@
 - name: mean(Tensor self, *, ScalarType? dtype=None) -> Tensor
   dispatch:
     Default:
-      self: grad.expand_symint(self.sym_sizes()) / self.sym_numel()
+      # Keep double backward finite for empty reductions.
+      self: (grad / self.sym_numel().max(1)).expand_symint(self.sym_sizes())
       result: auto_linear
     AutogradNestedTensor:
       # TODO: replace this with grad.expand_as(self) / self.sym_numel() when that is supported
@@ -1293,7 +1294,7 @@
 
 - name: native_layer_norm(Tensor input, SymInt[] normalized_shape, Tensor? weight, Tensor? bias, float eps) -> (Tensor, Tensor, Tensor)
   input, weight, bias: "grad.defined() ? native_layer_norm_backward_symint(grad, input, normalized_shape, result1, result2, weight, bias, grad_input_mask) : std::tuple<Tensor, Tensor, Tensor>()"
-  result0: layer_norm_jvp(input_p, input_t, weight_p, weight_t, bias_p, bias_t, result1, result2, normalized_shape)
+  result0: layer_norm_jvp(input_p, input_t, weight_p, weight_t, bias_p, bias_t, normalized_shape, eps)
 
 - name: native_layer_norm_backward(Tensor grad_out, Tensor input, SymInt[] normalized_shape, Tensor mean, Tensor rstd, Tensor? weight, Tensor? bias, bool[3] output_mask) -> (Tensor, Tensor, Tensor)
   input, weight, grad_out: layer_norm_double_backward(input, weight, grads[0], grads[1], grads[2], grad_out, mean, rstd, normalized_shape, grad_input_mask)
@@ -1396,6 +1397,33 @@
   mean: at::zeros_symint(mean.sym_sizes(), grad.options())
   std: at::zeros_symint(std.sym_sizes(), grad.options())
   result: zeros_like(mean_t)
+
+# Reparameterized gradients.
+- name: _philox_uniform.Tensor(Tensor self, Tensor key, Tensor low, Tensor high) -> Tensor
+  self: zeros_like(grad)
+  key: non_differentiable
+  low, high: philox_uniform_bounds_backward(grad, key, low.sym_sizes(), high.sym_sizes(), grad_input_mask)
+  result: philox_uniform_bounds_jvp(low_t, high_t, key, result)
+
+# Separate in-place entry: a forward formula derived from the out-of-place one
+# would never read self_t.
+- name: _philox_uniform_.Tensor(Tensor(a!) self, Tensor key, Tensor low, Tensor high) -> Tensor(a!)
+  self: zeros_like(grad)
+  key: non_differentiable
+  low, high: philox_uniform_bounds_backward(grad, key, low.sym_sizes(), high.sym_sizes(), grad_input_mask)
+  result: self_t.copy_(philox_uniform_bounds_jvp(low_t, high_t, key, result))
+
+- name: _philox_normal.Tensor(Tensor self, Tensor key, Tensor mean, Tensor std) -> Tensor
+  self: zeros_like(grad)
+  key: non_differentiable
+  mean, std: philox_normal_params_backward(grad, key, mean.sym_sizes(), std.sym_sizes(), grad_input_mask)
+  result: philox_normal_params_jvp(mean_t, std_t, key, result)
+
+- name: _philox_normal_.Tensor(Tensor(a!) self, Tensor key, Tensor mean, Tensor std) -> Tensor(a!)
+  self: zeros_like(grad)
+  key: non_differentiable
+  mean, std: philox_normal_params_backward(grad, key, mean.sym_sizes(), std.sym_sizes(), grad_input_mask)
+  result: self_t.copy_(philox_normal_params_jvp(mean_t, std_t, key, result))
 
 - name: linalg_householder_product(Tensor input, Tensor tau) -> Tensor
   input, tau: householder_product_backward(grad, result, input, tau)
@@ -2310,6 +2338,9 @@
 - name: _upsample_lanczos2d_aa(Tensor self, SymInt[2] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   self: _upsample_lanczos2d_aa_backward_symint(grad, output_size, self.sym_sizes(), align_corners, scales_h, scales_w)
   result: auto_linear
+
+- name: _upsample_inter_area2d(Tensor self, SymInt[2] output_size, float? scales_h=None, float? scales_w=None) -> Tensor
+  self: not_implemented("_upsample_inter_area2d")
 
 - name: upsample_trilinear3d(Tensor self, SymInt[3] output_size, bool align_corners, float? scales_d=None, float? scales_h=None, float? scales_w=None) -> Tensor
   self: upsample_trilinear3d_backward_symint(grad, output_size, self.sym_sizes(), align_corners, scales_d, scales_h, scales_w)
