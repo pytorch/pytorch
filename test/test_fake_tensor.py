@@ -1269,6 +1269,24 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertEqual(out.dim(), 3)
             self.assertEqual(out.size(1), 2)
 
+    def test_to_copy_keeps_symbolic_sizes(self):
+        # bmm's out_dtype meta converts its output with .to(), which runs the
+        # C++ _to_copy kernel; it must not specialize symbolic sizes.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            u0_expr = u0.node.expr
+            u1_expr = u1.node.expr
+            a = torch.empty(4, u0, 8, dtype=torch.float16, device="cpu")
+            b = torch.empty(4, 8, u1, dtype=torch.float16, device="cpu")
+            out = torch.bmm(a, b, torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out.size(1).node.expr, u0_expr)
+        self.assertEqual(out.size(2).node.expr, u1_expr)
+        self.assertNotIn(u0_expr, shape_env.replacements)
+        self.assertNotIn(u1_expr, shape_env.replacements)
+
     def test_batch_tensor(self):
         x = torch.rand((3, 4, 5))
         b = _add_batch_dim(x, 0, 0)
