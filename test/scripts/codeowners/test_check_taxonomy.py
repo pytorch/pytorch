@@ -187,8 +187,7 @@ class TestLintWiring(TestCase):
 
     def test_ownership_errors_fail_the_lint(self):
         codeowners = (
-            LINT_HEADER
-            + "# label: module: ci\n# owner: @alice\n/scripts/ @bob\n#\n"
+            LINT_HEADER + "# label: module: ci\n# owner: @alice\n/scripts/ @bob\n#\n"
         )
         returncode, stdout = run_lint(codeowners)
         self.assertEqual(returncode, 1, stdout)
@@ -202,8 +201,7 @@ class TestLintWiring(TestCase):
 
     def test_clean_file_passes(self):
         codeowners = (
-            LINT_HEADER
-            + "# label: module: ci\n# owner: @alice\n/scripts/ @alice\n#\n"
+            LINT_HEADER + "# label: module: ci\n# owner: @alice\n/scripts/ @alice\n#\n"
         )
         returncode, stdout = run_lint(codeowners)
         self.assertEqual(returncode, 0, stdout)

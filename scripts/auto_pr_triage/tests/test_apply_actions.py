@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -426,6 +423,10 @@ class ApplyMainTest(unittest.TestCase):
         self.assertNotIn("expected-head-sha", workflow)
         self.assertNotIn("expected-head-sha", action)
         self.assertIn(
+            "types: [opened, reopened, ready_for_review, synchronize, labeled]",
+            workflow,
+        )
+        self.assertIn(
             "  analyze:\n    if: >-\n      github.repository_owner == 'pytorch' &&",
             workflow,
         )
@@ -435,6 +436,20 @@ class ApplyMainTest(unittest.TestCase):
         self.assertNotIn("github.event.pull_request.base.ref", workflow)
         self.assertNotIn("expected-base-ref", action)
         self.assertIn("!github.event.pull_request.draft", workflow)
+        # Every lifecycle entry event runs; intake makes handled PRs a no-op.
+        self.assertIn(
+            "      (github.event.action != 'labeled' ||\n"
+            "       github.event.label.name == 'bot-retriage' ||\n"
+            "       github.event.label.name == 'open source')\n",
+            workflow,
+        )
+        self.assertIn(
+            "(github.event.action != 'labeled' || "
+            "github.event.label.name == 'bot-retriage' || "
+            "github.event.label.name == 'open source') && 'entry' || github.run_id",
+            workflow,
+        )
+        self.assertNotIn("READY_FOR_REVIEW_EVENT", workflow)
         for removed in (
             "action-basis",
             "analysis-complete",
@@ -480,14 +495,15 @@ class ApplyMainTest(unittest.TestCase):
             REPOSITORY_ROOT / ".github/workflows/auto-pr-triage.yml"
         ).read_text()
 
-        self.assertIn("    types: [opened, ready_for_review, synchronize]\n", workflow)
+        self.assertIn("synchronize", workflow)
+        # Entry events on one PR share a group and queue instead of cancelling.
         self.assertIn(
-            "  group: auto-pr-triage-${{ github.event.pull_request.number }}\n"
-            "  cancel-in-progress: false\n",
+            "  group: auto-pr-triage-${{ github.event.pull_request.number }}-",
             workflow,
         )
-        self.assertIn("      !github.event.pull_request.draft\n", workflow)
-        self.assertNotIn("open source", workflow)
+        self.assertIn("  cancel-in-progress: false\n", workflow)
+        self.assertIn("      !github.event.pull_request.draft &&\n", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

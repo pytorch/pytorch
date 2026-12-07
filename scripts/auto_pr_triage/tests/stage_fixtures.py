@@ -307,7 +307,11 @@ def make_ownership_result(
         llm_run_status=llm_run_status,
         codepath_owners={owner: ("torch/file.py",) for owner in codepath_owners},
         ownership_groups=(
-            {"core": OwnershipGroup(tuple(codepath_owners), ("torch/file.py",), "path_handles")}
+            {
+                "core": OwnershipGroup(
+                    tuple(codepath_owners), ("torch/file.py",), "path_handles"
+                )
+            }
             if codepath_owners
             else {}
         ),

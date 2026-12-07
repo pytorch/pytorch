@@ -1,10 +1,12 @@
 # Auto PR Triage
 
-Auto PR Triage runs on every non-draft pull request when it is opened, marked
-ready for review, or pushed to. Intake decides whether a pull request takes no
-action, is marked as missing an actionable issue, or is routed to reviewers;
-ownership analysis combines deterministic codepath rules with LLM-suggested
-semantic owners; planning turns both into one plan, which live mode applies. The code and its docstrings describe how each stage works. This
+Auto PR Triage runs on every non-draft pull request when it is opened,
+reopened, marked ready for review, or pushed to, and when `bot-retriage` is
+added. Intake decides whether a pull request takes no action, is marked as
+missing an actionable issue, or is routed to reviewers; ownership analysis
+combines deterministic codepath rules with LLM-suggested semantic owners;
+planning turns both into one plan, which live mode applies. The code and its
+docstrings describe how each stage works. This
 file keeps only what the code cannot show: goals, accepted tradeoffs, the
 reasons behind some rules, and operating notes.
 
@@ -45,10 +47,10 @@ It does not aim to:
 - **Plan once, then apply.** Analyze reads pull-request, ownership, and reviewer
   state once and plans the exact effects; apply only executes a validated plan.
 - **Plan against what already happened.** Each push runs again, and a run only
-  adds requests and labels, apart from removing `missing actionable issue` once
-  a PR meets policy. So a run never asks anyone who was ever requested on the PR
-  (a removed request stays removed), and never marks a triaged PR as missing an
-  actionable issue.
+  adds requests and labels, apart from removing the `missing actionable issue`
+  mark once a PR meets policy. So a run never asks anyone who was ever requested
+  on the PR (a removed request stays removed), and never marks a triaged PR as
+  missing an actionable issue.
 - **Leave uncertainty for people.** Missing information cannot mark a PR as
   missing an actionable issue, and incomplete routing is reported for human
   follow-up.
@@ -96,8 +98,9 @@ uncoordinated race-closing reads to apply.
 - Structural checks cannot prove the LLM's judgment correct: an LLM error or
   injection can omit a legitimate additional owner or suggest an unnecessary
   configured one. Live effects stay bounded to configured reviewers and the
-  bot's labels; the only label a plan can remove is `missing actionable issue`,
-  and only from an admitted PR; no plan can close a PR or post a comment.
+  bot's labels; the only labels a plan can remove are the mark's own
+  (`missing actionable issue`, with `triaged` and `bot-triaged`), and only from
+  an admitted PR; no plan can close a PR or post a comment.
 
 ## Why some rules are the way they are
 
@@ -111,14 +114,22 @@ uncoordinated race-closing reads to apply.
 - **Codepath and semantic owners are not handoff reviewers.** A path match can
   come from an incidental edit and says nothing about an uncovered concern. A
   team whose bypass intake matched does count, because it asked for these PRs.
+- **Every pull request is triaged; no label authorizes a run.** Opening,
+  reopening, marking ready, or pushing to a pull request starts a run, so anyone
+  who opens a pull request can start one. Each run makes at most one LLM call
+  and its effects stay bounded. Removing a label does not cancel a run that has
+  started.
 - **Every push runs again.** Ownership follows the diff, so a push that touches
   new files can need new owners. Runs on one PR never overlap, and each plans
   against the labels and reviewers the previous one left, so repeating a run
   changes nothing.
-- **Once a PR meets policy, `missing actionable issue` is removed.** The mark
-  answers the PR as it was, and an author who links an actionable issue later
-  gets reviewers like any admitted PR. The reverse never happens: a triaged PR
-  is not marked later, and a failure on any run still adds `bot-triage-error`.
+- **Once a PR meets policy, the mark is removed.** The mark answers the PR as
+  it was, and an author who links an actionable issue later gets reviewers like
+  any admitted PR. The mark also added `triaged` and `bot-triaged`; unless the
+  run triages the PR, those go too, so an admitted PR nobody was routed to
+  doesn't look triaged and can be marked again if it stops meeting policy. A
+  triaged PR is never marked later, and a failure on any run still adds
+  `bot-triage-error`.
 
 ## Codepath owners come from OWNERSHIP.yaml
 
@@ -143,17 +154,20 @@ not requested because reviewer state couldn't be read.
 
 - **Prerequisites.** The default branch needs the workflow and composite action,
   `OWNERSHIP.yaml`, the two files in `.github/auto-pr-triage/`, and the
-  `actionable`, `triaged`, `bot-triaged`, `bot-triage-error`, and `missing
-  actionable issue` labels. The workflow does not create labels.
+  `bot-retriage`, `actionable`, `triaged`, `bot-triaged`, `bot-triage-error`,
+  and `missing actionable issue` labels. The workflow does not create labels.
 - **Shadow mode** makes no changes, so every run plans as if earlier runs hadn't
   happened. Labels such as `bot-shadow-close` and `bot-shadow-triaged` from
   earlier shadow runs mean nothing to planning.
 - **Rerunning.** The next push runs Auto PR Triage again. To run it without a
-  push, rerun all jobs of the PR's latest run; rerunning only the apply job is
-  rejected because its plan may be stale. A rerun never marks a PR as missing an
-  actionable issue: only the first attempt of a run can, and a rerun leaves an
-  unadmitted PR for a human. `bot-triage-error` stays until someone removes it;
-  removing it isn't needed for the next run.
+  push, for example after the description gains an issue link, comment
+  `@pytorchbot triage` or add (or remove and re-add) `bot-retriage`; every
+  `bot-retriage` label event starts a new run. Rerunning all jobs of an earlier
+  run also works, but rerunning only the apply job is rejected because its plan
+  may be stale. A rerun of the same workflow run never marks a PR as missing an
+  actionable issue: only its first attempt can, and a rerun leaves an unadmitted
+  PR for a human. `bot-triage-error` stays until someone removes it; removing it
+  isn't needed for the next run.
 - **Opting out.** A PR labeled `no automated triage` is left as is: a run that
   starts while the label is present is a no-op, including codepath owner
   requests, and the PR stays in the manual triage queue. Adding the label

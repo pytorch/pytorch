@@ -337,7 +337,7 @@ class IntakeResult(_Record):
 
     Title and body are attacker-controlled; intake carries them so the ownership
     stage never reads the PR a second time. labels are the PR's labels when intake
-    read it, so planning can tell an earlier outcome from a first run.
+    read it, casefolded, so planning can tell an earlier outcome from a first run.
     """
 
     identity: PullRequestIdentity
@@ -809,7 +809,9 @@ class OwnershipResult(_Record):
         groups = self.ownership_groups.values()
         group_owners = {owner for group in groups for owner in group.owners}
         group_files = {file for group in groups for file in group.files}
-        codepath_files = {file for files in self.codepath_owners.values() for file in files}
+        codepath_files = {
+            file for files in self.codepath_owners.values() for file in files
+        }
         if group_owners != set(codepath) or group_files != codepath_files:
             raise ValueError("ownership groups do not match codepath owners")
 
@@ -950,8 +952,11 @@ DECISION_LABELS = {
 }
 # Why a reviewer is requested, in the order requests appear in a plan.
 REQUEST_REASONS = ("codepath_owner", "supporter", "actionable_labeler", "owner_roster")
-# The only label a plan may remove, once the PR it marked meets policy.
-REMOVABLE_LABELS = frozenset({MISSING_ACTIONABLE_ISSUE_LABEL})
+# The labels a plan may remove, once the PR it marked meets policy: the mark's
+# own labels, always including missing actionable issue itself.
+REMOVABLE_LABELS = frozenset(
+    {TRIAGED_LABEL, BOT_TRIAGED_LABEL, MISSING_ACTIONABLE_ISSUE_LABEL}
+)
 TRIAGE_DECISIONS = frozenset(
     {
         "kept_open",
@@ -1082,14 +1087,17 @@ class ActionPlan(_Record):
         # - Only this bot's own labels can be added: those above, triaged and
         #   bot-triaged for triage, and bot-triage-error for incomplete. No other
         #   label (e.g. ciflow/*) can be added.
-        # - The only label that can be removed is `missing actionable issue`, and
-        #   only from an admitted PR.
+        # - Only the mark's labels can be removed, only together with `missing
+        #   actionable issue`, only from an admitted PR, and never one the plan
+        #   also adds.
         # - Nothing can close a PR or post a comment: there is no action for it.
         # - Every requested user is justified by its request's reason: a codepath
         #   owner in the context, a verified supporter, or an actionable labeler.
         #   owner_roster users are checked against rosters by apply. Nobody is
         #   requested twice, no team is ever requested, and each request is
-        #   capped at MAX_REVIEW_REQUESTS.
+        #   capped at MAX_REVIEW_REQUESTS; a reason with more users spans several
+        #   full requests. Codepath owners are bounded by the context, which
+        #   holds at most MAX_CODEPATH_OWNERS.
         # The remaining checks (sorted logins, action order) keep the format canonical.
         super().__post_init__()
         context = self.context
@@ -1111,7 +1119,14 @@ class ActionPlan(_Record):
                 "action plan must request reviewers, add labels, then remove labels"
             )
         reasons = [request.reason for request in requests]
-        if reasons != sorted(set(reasons), key=REQUEST_REASONS.index):
+        # A reason's users may span several requests, each full but the last.
+        order = [REQUEST_REASONS.index(reason) for reason in reasons]
+        split_evenly = all(
+            len(earlier.users) == MAX_REVIEW_REQUESTS
+            for earlier, later in zip(requests, requests[1:])
+            if earlier.reason == later.reason
+        )
+        if order != sorted(order) or not split_evenly:
             raise RuntimeError(
                 "action plan reviewer requests are repeated or unordered"
             )
@@ -1135,8 +1150,14 @@ class ActionPlan(_Record):
         for action in removals:
             if not context.admitted or not action.labels:
                 raise RuntimeError("action plan removes a label from an unadmitted PR")
-            if not set(action.labels) <= REMOVABLE_LABELS:
+            removed = set(action.labels)
+            if (
+                not removed <= REMOVABLE_LABELS
+                or MISSING_ACTIONABLE_ISSUE_LABEL not in removed
+            ):
                 raise RuntimeError("action plan removes a label it may not remove")
+            if any(removed & set(added.labels) for added in label_actions):
+                raise RuntimeError("action plan adds and removes the same label")
 
         # Each reason's users must come from that reason's own source. Roster
         # membership for owner_roster is checked by apply, which loads rosters.
