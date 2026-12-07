@@ -109,6 +109,16 @@ class Stream {
     return stream_id;
   }
 
+  /**
+   * @brief Returns the borrowed stream handle owned by this wrapper.
+   *
+   * Minimum compatible runtime: PyTorch 2.9.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  StreamHandle get() const {
+    return stream_.get();
+  }
+
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
   /**
    * @brief Returns a borrowed native stream handle from the backend.
@@ -155,18 +165,32 @@ class Stream {
     return device().type();
   }
 
-  /// Returns the device index. Requires PyTorch 2.17 at build time and runtime.
+  /**
+   * @brief Returns the index of the device associated with this stream.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
   DeviceIndex device_index() const {
     return device().index();
   }
 
-  /// Compares device and stream ID. Requires PyTorch 2.17 at build time and
-  /// runtime.
+  /**
+   * @brief Returns true if both streams have the same device and stream ID.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
   bool operator==(const Stream& other) const {
     return device() == other.device() && id() == other.id();
   }
 
-  /// Requires PyTorch 2.17 at build time and runtime.
+  /**
+   * @brief Returns true if the streams differ in device or stream ID.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
   bool operator!=(const Stream& other) const {
     return !(*this == other);
   }

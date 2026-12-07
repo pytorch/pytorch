@@ -633,6 +633,11 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
  */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
+// Borrows stream and returns a separately owned handle to the same stream.
+// Release the returned handle with aoti_torch_delete_stream.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_new_stream_handle(StreamHandle stream, StreamHandle* ret_stream);
+
 // Borrows stream and writes its device type (aoti_torch_device_type_*()) and
 // index.
 AOTI_TORCH_EXPORT AOTITorchError torch_stream_get_device(

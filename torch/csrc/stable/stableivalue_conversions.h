@@ -1,6 +1,7 @@
 #pragma once
 
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
+#include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/device_struct.h>
 #include <torch/csrc/stable/device_type.h>
@@ -341,6 +342,22 @@ struct FromImpl<torch::stable::Generator> {
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+// Specialization for torch::stable::accelerator::Stream => StableIValue
+// Returns a new owning handle to the same underlying stream.
+template <>
+struct FromImpl<torch::stable::accelerator::Stream> {
+  static StableIValue call(
+      const torch::stable::accelerator::Stream& val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    StreamHandle handle = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_new_stream_handle(val.get(), &handle));
+    return torch::stable::detail::from(handle);
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 // =============================================================================
 // FROM CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
@@ -695,6 +712,22 @@ struct ToImpl<torch::stable::Generator> {
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+// Specialization for StableIValue => torch::stable::accelerator::Stream
+// The resulting accelerator::Stream steals ownership of the input's
+// underlying StreamHandle.
+template <>
+struct ToImpl<torch::stable::accelerator::Stream> {
+  static torch::stable::accelerator::Stream call(
+      StableIValue val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    return torch::stable::accelerator::Stream(
+        torch::stable::detail::to<StreamHandle>(val));
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 // =============================================================================
 // TO CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
