@@ -27,9 +27,14 @@ It consists of
 - torch/csrc/stable/library.h: Provides a stable version of TORCH_LIBRARY and similar macros.
 - torch/csrc/stable/tensor.h: Provides torch::stable::Tensor, a stable version of at::Tensor.
 - torch/csrc/stable/device.h: Provides torch::stable::Device, a stable version of c10::Device.
+- torch/csrc/stable/generator.h: Provides torch::stable::Generator, a stable version of at::Generator.
+- torch/csrc/stable/dispatcher.h: Provides `torch::stable::call_dispatcher` for version-aware dispatcher calls (available in 2.16+ headers).
 - torch/csrc/stable/ops.h: Provides a stable interface for calling ATen ops from `native_functions.yaml`.
+- torch/csrc/stable/cpublas.h: Provides stable C++ wrappers for CPU BLAS BRGEMM, GEMM dispatch, and packing capability checks.
 - torch/csrc/stable/accelerator.h: Provides a stable interface for device-generic objects and APIs
 (e.g. `getCurrentStream`, `DeviceGuard`).
+- torch/csrc/stable/inference_mode.h: Provides `torch::stable::InferenceMode` for managing inference mode on the current thread.
+- torch/csrc/stable/cpu.h: Provides `torch::stable::cpu::get_cpu_capability<T>(key)` for typed CPU capability lookups that return `std::nullopt` on a miss. Use `.value_or(fallback)` to supply a fallback.
 - torch/csrc/stable/pyobject.h: Provides conversions between Python objects and their `torch::stable` equivalents, such as `tensor_from_pyobject` / `tensor_to_pyobject` for a Python `torch.Tensor`. To access these APIs, you still need to only link `libtorch`, but `libtorch_python` must be loaded at runtime; see the Python interop shims section below.
 
 We are continuing to improve coverage in our `torch/csrc/stable` APIs. Please file an issue if you'd like to see support for particular APIs in your custom extension.
@@ -38,7 +43,7 @@ For complete API documentation of the stable operators, see the [Torch Stable AP
 
 (shim-overhead)=
 ```{note}
-Calling into libtorch through the stable wrappers and C shims comes with slight overhead compared to calling the equivalent `at::`/`c10::` APIs directly. Some ops in `torch/csrc/stable/ops.h` (e.g. `torch::stable::matmul`) go through [`torch_call_dispatcher`](stack-based-apis) internally, which adds extra overhead to each call from looking up the op by name and boxing and unboxing arguments and returns into their stable counterparts.
+Calling into libtorch through the stable wrappers and C shims comes with slight overhead compared to calling the equivalent `at::`/`c10::` APIs directly. Some ops in `torch/csrc/stable/ops.h` (e.g. `torch::stable::matmul`) go through [`torch::stable::call_dispatcher`](stack-based-apis) internally, while others use direct C shims. Dispatcher-backed calls add overhead from looking up the op by name and boxing and unboxing arguments and returns into their stable counterparts.
 ```
 
 ### Stable C headers
@@ -63,21 +68,53 @@ which will handle all the rough edges of the C API for the user.
 - `tensor_from_pyobject` / `tensor_to_pyobject`: `torch.Tensor` <-> `torch::stable::Tensor`
 - `dtype_from_pyobject` / `dtype_to_pyobject`: `torch.dtype` <-> `torch::headeronly::ScalarType`
 - `device_from_pyobject` / `device_to_pyobject`: `torch.device` <-> `torch::stable::Device`
+- `layout_from_pyobject` / `layout_to_pyobject`: `torch.layout` <-> `torch::headeronly::Layout`
+- `memory_format_from_pyobject` / `memory_format_to_pyobject`: `torch.memory_format` <-> `torch::headeronly::MemoryFormat`
+- `bool_from_pyobject` / `bool_to_pyobject`: `bool` (only `True` or `False`) <-> `bool`
+- `int64_from_pyobject` / `int64_to_pyobject`: `int` (not `bool`; values outside the `int64_t` range raise) <-> `int64_t`
+- `double_from_pyobject` / `double_to_pyobject`: `float` or `int` <-> `double`
+- `string_from_pyobject`: `str` (encoded as UTF-8) or `bytes` (as is) -> `std::string`
+- `string_to_pyobject`: `std::string_view` (decoded as UTF-8) -> `str`;
+  embedded NUL bytes are preserved in both directions
+- `generator_from_pyobject` / `generator_to_pyobject`: `torch.Generator`
+  <-> `torch::stable::Generator`, sharing the RNG state rather than copying it
 - `is_tensor_pyobject`: whether a Python object's actual type is `torch.Tensor`
   or a subclass; overridden `__class__` attributes are ignored, as in
   `tensor_from_pyobject`
 
-The dtype and device helpers translate through the stable enum mappings, which
-cover a subset of all dtypes and device types; converting a valid `torch.dtype`
-or `torch.device` outside that subset raises.
+`int64_from_pyobject` uses `THPUtils_checkLong` / `THPUtils_unpackLong`, and
+`double_from_pyobject` uses `THPUtils_checkDouble` / `THPUtils_unpackDouble`.
+NumPy scalar acceptance additionally depends on the runtime build's NumPy
+support and on the corresponding unpack operation succeeding.
+
+`from_pyobject<T>` / `to_pyobject` are generic forms of the
+conversions above, for any `T` they support, and compose them:
+`std::optional<T>` maps Python `None` to `std::nullopt` and converts any other
+object as `T`. A null `PyObject*` is an error, not `None`. `std::vector<T>` is
+read from a Python `list` or `tuple`, converting each element as `T` (other
+iterables and single values are rejected), and `std::vector<T>` or
+`torch::headeronly::HeaderOnlyArrayRef<T>` is written as a Python `list`. These
+nest, for example `std::optional<std::vector<std::optional<torch::stable::Tensor>>>`.
+
+The helpers above that translate through the stable enum mappings
+can only cover the subset of types that have stable encodings. E.g.,
+converting a valid `torch.dtype` or `torch.device` outside that subset
+would raise an error, while all `torch.layout` types are supported.
 
 Like the rest of the stable ABI, an extension using them can just link
 `libtorch`.
+
+The helpers report failures as C++ exceptions. When the failure comes from
+CPython itself (for example an `int` too large for a `double`), its Python
+exception is also left set, so a Python-facing function can propagate it by
+returning `NULL`; call `PyErr_Clear()` if you handle the C++ exception instead.
 
 Unlike the rest of the stable ABI, they require `libtorch_python` to be loaded at
 runtime and must be called with the GIL held. If you call them from a context that
 may run without the GIL (for example a boxed `STABLE_TORCH_LIBRARY` kernel),
 acquire it first.
+
+See the [C++ Python object interop reference](https://docs.pytorch.org/cppdocs/api/stable/python-interop.html) for detailed conversion contracts. <!-- @lint-ignore: added in #205955; awaiting the next nightly docs publication -->
 
 ### Performance overhead
 
@@ -195,7 +232,7 @@ rows. You can rely on this subset for proper ABI stability, meaning that you can
 
 For a limited set of use cases, we also implicitly support any literal type that is representable within 64 bits as StableIValues, as the default reinterpret_cast will succeed. (For example: c10::Device.) These types are currently ABI-stable on best effort but might break in the future and thus should be used for short term testing only.
 
-You can always work with StableIValue abstractions in your custom kernel for types such as c10::Device even if there is no standard defined representation of device in custom extensions by not introspecting into the StableIValue. For example, a custom operator can take as argument a StableIValue device and directly pass it through to an aten operator with `aoti_torch_call_dispatcher`.
+You can always work with StableIValue abstractions in your custom kernel for types such as c10::Device even if there is no standard defined representation of device in custom extensions by not introspecting into the StableIValue. For example, a custom operator can take as argument a StableIValue device and directly pass it through to an aten operator with `torch::stable::call_dispatcher`.
 
 
 1. type in custom extension: type used within the end user custom library.
@@ -260,19 +297,55 @@ The above is relevant in two places:
     }
     ```
 
-2. `torch_call_dispatcher`
-    This API allows you to call the PyTorch dispatcher from C/C++ code. It has the following signature:
+2. Calling the dispatcher
+    From C++, you may call the PyTorch dispatcher with
+    `torch::stable::call_dispatcher` (available in 2.16+ headers) from
+    `torch/csrc/stable/dispatcher.h`:
 
     ```cpp
-    torch_call_dispatcher(const char* opName, const char* overloadName, StableIValue* stack, uint64_t extension_build_version);
+    STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(opName, overloadName, stack));
     ```
 
-    `torch_call_dispatcher` will call the op overload defined by a given `opName`, `overloadName`, a stack of
-    StableIValues and the `TORCH_ABI_VERSION` of the user extension. This call will populate any return values of the
-    op into the stack in their StableIValue form, with `ret0` at index 0, `ret1` at index 1, and so on.
+    This wrapper is the recommended API for calling to the dispatcher as it
+    supplies version metadata automatically. The following implementation details
+    are for those interested in using the underlying raw C shims.
 
-    We caution against using this API to call functions that have been registered to the dispatcher by other extensions
-    unless the caller can guarantee that the signature they expect matches that which the custom extension has
+    ````{dropdown} C entrypoints and ownership contract
+
+    The C entrypoints are:
+
+    ```cpp
+    AOTITorchError torch_call_dispatcher_v2(
+        const char* opName, const char* overloadName, StableIValue* stack,
+        uint64_t extension_build_version, uint64_t extension_target_version);
+    AOTITorchError torch_call_dispatcher(
+        const char* opName, const char* overloadName, StableIValue* stack,
+        uint64_t extension_build_version);
+    AOTITorchError aoti_torch_call_dispatcher(
+        const char* opName, const char* overloadName, StableIValue* stack);
+    ```
+
+    `torch_call_dispatcher_v2` calls the op overload identified by `opName` and
+    `overloadName` with boxed arguments in schema order. It consumes owning input
+    values in `stack` and writes boxed returns starting at index 0; the caller
+    retains the stack allocation and owns the returned values.
+    Do not unbox, reuse, or free input values. On failure, partially consumed
+    inputs may leak.
+
+    `torch_call_dispatcher_v2` is the recommended C entrypoint (available when
+    targeting >= 2.16). `torch_call_dispatcher` and `aoti_torch_call_dispatcher`
+    remain available for older targets with the same stack ownership contract.
+    V2 adds `extension_target_version` after `extension_build_version` and thus is
+    recommended since tracking target version is also essential for versioning.
+    Pass `TORCH_ABI_VERSION` for build. When `TORCH_TARGET_VERSION` is defined,
+    pass it for target; otherwise pass `TORCH_ABI_VERSION` as the effective target.
+    Target version must be nonzero and <= build version.
+
+    ````
+
+    We caution against using this API to call functions that have been registered
+    to the dispatcher by other extensions unless the caller can guarantee that
+    the signature they expect matches that which the custom extension has
     registered.
 
 ### Versioning and Forward/Backward compatibility guarantees

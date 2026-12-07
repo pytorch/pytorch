@@ -8,8 +8,8 @@ from collections.abc import Callable, Iterator
 from functools import cached_property, wraps
 from itertools import chain
 from statistics import median
-from typing import Any, Concatenate
-from typing_extensions import ParamSpec, Self, TypeVar
+from typing import Any, Concatenate, Self
+from typing_extensions import ParamSpec, TypeVar
 
 import torch
 import torch._inductor.config as inductor_config
@@ -156,7 +156,7 @@ def may_distort_benchmarking_result(fn: Callable[..., Any]) -> Callable[..., Any
 
 
 def may_ban_benchmarking() -> None:
-    if torch._inductor.config.deterministic:
+    if torch._inductor.config.deterministic_mode_enabled():
         raise RuntimeError("""In the deterministic mode of Inductor, we will avoid those
         benchmarkings that would cause non-deterministic results. Only benchmarkings in the vetted
         scenarios are allowed. Examples include autotuning for triton configs of pointwise kernels.
@@ -225,6 +225,18 @@ class Benchmarker:
     A device-agnostic benchmarking utility for measuring the runtime of
     inductor generated callables.
     """
+
+    def __init__(self: Self) -> None:
+        # Depth is nonzero only while timing a captured graph's replay, so
+        # benchmark_gpu does not graph-capture the replay. Benchmarks nested in
+        # the warmup (e.g. a callable autotuning on first launch) still take the
+        # graph path. Thread-local because parallel tuning threads share the
+        # benchmarker.
+        self._cudagraph_benchmark_state = threading.local()
+
+    @property
+    def _in_cudagraph_benchmark(self: Self) -> bool:
+        return getattr(self._cudagraph_benchmark_state, "depth", 0) > 0
 
     def infer_device(self, *fn_args: Any, **fn_kwargs: Any) -> torch.device:
         inferred_device: torch.device | None = None
@@ -434,7 +446,12 @@ class Benchmarker:
         torch.cuda.synchronize()
 
         # grad clearing is captured in the graph, don't pass it through.
-        result = self.benchmark_gpu(cuda_graph.replay, **kwargs)
+        previous_depth = getattr(self._cudagraph_benchmark_state, "depth", 0)
+        self._cudagraph_benchmark_state.depth = previous_depth + 1
+        try:
+            result = self.benchmark_gpu(cuda_graph.replay, **kwargs)
+        finally:
+            self._cudagraph_benchmark_state.depth = previous_depth
         if isinstance(result, list):
             return [t / n_iters for t in result]  # type: ignore[return-value]
         return result / n_iters
@@ -601,14 +618,6 @@ class TritonBenchmarker(Benchmarker):
 
 
 class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
-    def __init__(self: Self) -> None:
-        super().__init__()
-        self._cudagraph_benchmark_state = threading.local()
-
-    @property
-    def _in_cudagraph_benchmark(self: Self) -> bool:
-        return getattr(self._cudagraph_benchmark_state, "depth", 0) > 0
-
     @cached_property
     def L2_cache_size(self: Self) -> int:
         """Get the L2 cache size, in bytes, of the current device."""
@@ -650,35 +659,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         self: Self, event_pairs: list[tuple[Any, Any]]
     ) -> float:
         """Get the minimum timing, in milliseconds, for a group of event pairs."""
-        return min(
-            [
-                start_event.elapsed_time(end_event)
-                for start_event, end_event in event_pairs
-            ]
-        )
-
-    @time_and_count
-    def benchmark_gpu_with_cuda_graph(
-        self: Self,
-        _callable: Callable[[], Any],
-        grad_to_none: list[torch.Tensor] | None = None,
-        cudagraph_unroll: int | None = None,
-        **kwargs: Any,
-    ) -> float:
-        # Prevent benchmark_gpu from re-entering this method
-        # when autotune_cudagraph_benchmarking is enabled.
-        previous_depth = getattr(self._cudagraph_benchmark_state, "depth", 0)
-        self._cudagraph_benchmark_state.depth = previous_depth + 1
-        try:
-            result = super().benchmark_gpu_with_cuda_graph(
-                _callable,
-                grad_to_none=grad_to_none,
-                cudagraph_unroll=cudagraph_unroll,
-                **kwargs,
-            )
-        finally:
-            self._cudagraph_benchmark_state.depth = previous_depth
-        return result
+        timings = [start.elapsed_time(end) for start, end in event_pairs]
+        if not (torch._utils.IS_WINDOWS and torch.version.hip):
+            return min(timings)
+        # HIP event timers on Windows can report non-positive elapsed times;
+        # drop them so a bogus sample cannot win an autotune ranking.
+        return min((t for t in timings if t > 0), default=float("inf"))
 
     @may_distort_benchmarking_result
     @time_and_count
@@ -763,9 +749,16 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         _callable()
         device_interface.synchronize()
 
+        # On XPU, zeroing a last-level-cache-sized buffer can finish before the
+        # host has launched `_callable`, leaking launch latency into the event
+        # timing. A larger flush buffer keeps the device busy longer.
+        # See https://github.com/pytorch/pytorch/issues/189144
+        buffer_size_bytes = self.get_device_cache_size(device_type)
+        if device_type == "xpu":
+            buffer_size_bytes = max(buffer_size_bytes, 64 * 1024 * 1024)
         # see https://github.com/triton-lang/triton/pull/840 for why `dtype=torch.int`
         buffer = torch.empty(
-            self.get_device_cache_size(device_type) // 4,
+            buffer_size_bytes // 4,
             dtype=torch.int,
             device=device_type,
         )
