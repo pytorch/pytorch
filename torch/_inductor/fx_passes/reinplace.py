@@ -36,7 +36,7 @@ from torch._inductor.lowering import (
 from torch._inductor.virtualized import V
 from torch._library.utils import get_layout_constraint_tag
 from torch._prims_common import is_contiguous_or_false
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import is_python_fake_tensor_mode
 from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     GuardOnDataDependentSymNode,
@@ -848,7 +848,7 @@ def reinplace_inplaceable_ops_core(
 
     fake_mode = (
         V.fake_mode
-        if isinstance(V.fake_mode, FakeTensorMode)
+        if is_python_fake_tensor_mode(V.fake_mode)
         else detect_fake_mode([n.meta.get("val") for n in graph.nodes])
     )
     if fake_mode is None:
@@ -1095,8 +1095,7 @@ def reinplace_inplaceable_ops_core(
             if storages is not None and separate_storages.isdisjoint(storages):
                 continue
             if any(
-                user.op == "output"
-                or user.target is torch.ops.higher_order.with_effects
+                user.target is torch.ops.higher_order.with_effects
                 or (
                     node_order[user] > restored_at
                     and writes_to_storages(user, separate_storages)
@@ -1273,7 +1272,7 @@ def reinplace_inplaceable_ops_core(
                 and user is not removable_copyback
                 and writes_to_storages(user, input_storages)
             )
-            check_caller_aliases = (
+            check_caller_input = (
                 is_tensor_result
                 or coalesced_results is not None
                 or overwrite_source_storage is not None
@@ -1281,7 +1280,7 @@ def reinplace_inplaceable_ops_core(
             ) and any(
                 alias.op in ("placeholder", "get_attr") for alias in input_aliases
             )
-            if not mutations and not check_caller_aliases:
+            if not mutations and not check_caller_input:
                 continue
             if result_storages is None:
                 return False
@@ -1292,8 +1291,7 @@ def reinplace_inplaceable_ops_core(
             if result_views is None:
                 return False
             restored_at = node_order[copy_node if copy_node is not None else node]
-            # Preserve caller-visible aliasing when reusing caller-owned storage.
-            if check_caller_aliases and result_can_change_input(
+            if check_caller_input and result_can_change_input(
                 result_views, result_storages, input_storages, restored_at
             ):
                 return False

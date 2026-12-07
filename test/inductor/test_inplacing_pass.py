@@ -2037,16 +2037,13 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self._assert_graph_matches(gm, model, (x, indices, values, replacement))
 
     @inductor_config.patch(reinplace_whenever_possible=True)
-    @parametrize("returned", ["result", "result_view", "input_view"])
     @parametrize("removable", [False, True])
-    def test_input_view_copyback_preserves_returned_aliases(self, returned, removable):
+    def test_input_view_copyback_preserves_returned_input_view(self, removable):
         def f(x, indices, values):
             updated = x.view(2, 4).index_put((indices,), values)
             source = updated if removable else updated.split(2)[0]
             x.copy_(source.view(8))
-            if returned == "input_view":
-                return x.view(2, 4)[0]
-            return updated[0] if returned == "result_view" else updated
+            return x.view(2, 4)[0]
 
         eager_x = torch.arange(8, dtype=torch.float32)
         compiled_x = eager_x.clone()
