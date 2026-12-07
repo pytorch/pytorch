@@ -30,15 +30,15 @@ comments.
 
 This is the everyday development case; to reduce impact on developers, apply
 the rules only to files not listed in
-`tools/linter/adapters/test_linter_allowlist.json`:
+`tools/linter/adapters/test_linter_allowlist.yaml`:
 
 - Conditions:
   - The PR also changes files outside `test/` or `torch/testing/`.
   - **Or** the PR title or description indicates that it is not a test-case
     refactoring.
-- Case 1: the changed file is in `tools/linter/adapters/test_linter_allowlist.json`
+- Case 1: the changed file is in `tools/linter/adapters/test_linter_allowlist.yaml`
   - Rules: none (not yet migrated; skip checking)
-- Case 2: the changed file is not in the `tools/linter/adapters/test_linter_allowlist.json`
+- Case 2: the changed file is not in the `tools/linter/adapters/test_linter_allowlist.yaml`
   - Rules:
     - Rule 1: One responsibility per test class
     - Rule 2: Correct `hw_classification` on every test class
@@ -46,7 +46,7 @@ the rules only to files not listed in
     - Rule 4: Requirements for `ACCELERATOR` classes
     - Rule 5: Requirements for `CPU`/`CUDA`/`MPS`/`XPU` classes
     - Rule 6: Preserve test coverage
-    - Rule 7: Requirements for `tools/linter/adapters/test_linter_allowlist.json`
+    - Rule 7: Requirements for `tools/linter/adapters/test_linter_allowlist.yaml`
   - Scope: the whole file, not just the modified parts
 
 Notes:
@@ -181,12 +181,14 @@ Modifying tests must not reduce their existing coverage without an explicit
 explanation. Any coverage reduction must be documented in the PR description
 with the reason for the change; an undocumented reduction is a finding.
 
-## Rule 7: Requirements for `tools/linter/adapters/test_linter_allowlist.json`
+## Rule 7: Requirements for `tools/linter/adapters/test_linter_allowlist.yaml`
 
-`tools/linter/adapters/test_linter_allowlist.json` is the list of test files
-that do not yet meet these rules. A test-refactoring PR should delete the
-corresponding entries from this file (advisory rather than mandatory,
-because one file may be refactored across several PRs).
+`tools/linter/adapters/test_linter_allowlist.yaml` lists the test files exempt
+from these rules in two sections: `refactor_required` (files that do not yet
+meet the rules) and `skip_refactoring` (files that will intentionally never be
+migrated). A test-refactoring PR should drop the corresponding entry from
+`refactor_required` (advisory rather than mandatory, because one file may be
+refactored across several PRs).
 
 ## Before approving
 
@@ -197,5 +199,5 @@ Be able to state:
    `hw_classification` matches;
 3. that each touched test class meets the requirements of its classification
    (Rule 3/4/5);
-4. whether and why `tools/linter/adapters/test_linter_allowlist.json`
+4. whether and why `tools/linter/adapters/test_linter_allowlist.yaml`
    changed.

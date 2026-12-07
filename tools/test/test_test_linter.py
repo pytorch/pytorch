@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import tempfile
@@ -11,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
 from tools.linter.adapters import test_linter
 from tools.linter.adapters.test_linter import (
     check_file,
@@ -66,8 +66,15 @@ class TestHwClassificationLinter(unittest.TestCase):
 
     # --- allowlist ---
 
+    def _load(self, content: str) -> test_linter.Allowlist:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test_linter_allowlist.yaml"
+            _write(path, textwrap.dedent(content))
+            with mock.patch.object(test_linter, "ALLOWLIST_PATH", path):
+                return test_linter._load_allowlist()
+
     def test_allowlisted_file_skipped(self) -> None:
-        """Files in the allowlist are skipped silently."""
+        """Files in either allowlist section are skipped silently."""
         src = """\
             from torch.testing._internal.common_utils import TestCase
             class TestFoo(TestCase):
@@ -78,11 +85,28 @@ class TestHwClassificationLinter(unittest.TestCase):
             test_file = root / "test_sample.py"
             _write(test_file, textwrap.dedent(src))
             rel_path = os.path.relpath(test_file, REPO_ROOT).replace("\\", "/")
-            test_linter._allowlist.add(rel_path)
-            try:
-                self.assertEqual(check_file(str(test_file)), [])
-            finally:
-                test_linter._allowlist.discard(rel_path)
+            for allowlist in (
+                test_linter.Allowlist(refactor_required=frozenset({rel_path})),
+                test_linter.Allowlist(skip_refactoring=frozenset({rel_path})),
+            ):
+                with mock.patch.object(test_linter, "_allowlist", allowlist):
+                    self.assertEqual(check_file(str(test_file)), [])
+
+    def test_load_allowlist_sections(self) -> None:
+        """Each section is parsed into its own set."""
+        allowlist = self._load(
+            """\
+            refactor_required:
+              - test/a_test.py
+            skip_refactoring:
+              - test/b_test.py
+            """
+        )
+        self.assertEqual(allowlist.refactor_required, frozenset({"test/a_test.py"}))
+        self.assertEqual(allowlist.skip_refactoring, frozenset({"test/b_test.py"}))
+        self.assertIn("test/a_test.py", allowlist)
+        self.assertIn("test/b_test.py", allowlist)
+        self.assertNotIn("test/c_test.py", allowlist)
 
     # --- missing / invalid hw_classification ---
 
@@ -670,11 +694,11 @@ class TestHwClassificationLinter(unittest.TestCase):
             )
 
     def test_regenerate_writes_only_failing_files(self) -> None:
-        """regenerate_allowlist rebuilds the file from actual lint results.
+        """regenerate_allowlist rebuilds refactor_required from actual results.
 
-        It clears the module-global _allowlist and writes ALLOWLIST_PATH, so
-        both are patched: otherwise the real allowlist file gets overwritten
-        and the global stays empty for the rest of the run.
+        It clears refactor_required and writes ALLOWLIST_PATH, so both are
+        patched: otherwise the real allowlist file gets overwritten and the
+        global stays stale for the rest of the run.
         """
         with tempfile.TemporaryDirectory(dir=str(REPO_ROOT / "test")) as td:
             root = Path(td)
@@ -693,22 +717,32 @@ class TestHwClassificationLinter(unittest.TestCase):
             )
             _write(failing, "class TestFailing:\n    def test_x(self): pass\n")
 
-            allowlist_path = root / "allowlist.json"
+            allowlist_path = root / "test_linter_allowlist.yaml"
             with (
                 mock.patch.object(test_linter, "ALLOWLIST_PATH", allowlist_path),
                 mock.patch.object(
                     test_linter, "_discover_files", return_value=[passing, failing]
                 ),
-                mock.patch.object(test_linter, "_allowlist", {"test/stale.py"}),
+                mock.patch.object(
+                    test_linter,
+                    "_allowlist",
+                    test_linter.Allowlist(
+                        refactor_required=frozenset({"test/stale.py"}),
+                        skip_refactoring=frozenset({"test/never.py"}),
+                    ),
+                ),
                 mock.patch("builtins.print"),
             ):
                 test_linter.regenerate_allowlist()
 
-            # The passing file is excluded, the failing one is listed, and the
-            # pre-existing stale entry is not carried over.
+            # The passing file is excluded, the failing one is listed, the stale
+            # entry is dropped, and the hand-maintained section survives.
             self.assertEqual(
-                json.loads(allowlist_path.read_text(encoding="utf-8")),
-                [failing.relative_to(REPO_ROOT).as_posix()],
+                yaml.safe_load(allowlist_path.read_text(encoding="utf-8")),
+                {
+                    "refactor_required": [failing.relative_to(REPO_ROOT).as_posix()],
+                    "skip_refactoring": ["test/never.py"],
+                },
             )
 
     def test_regenerate_rejects_filenames(self) -> None:
@@ -725,8 +759,8 @@ class TestHwClassificationLinter(unittest.TestCase):
     def test_expand_filenames_allowlist_arg(self) -> None:
         """Passing the allowlist file re-checks every test file, like no args."""
         with tempfile.TemporaryDirectory(dir=str(REPO_ROOT / "test")) as td:
-            allowlist_path = Path(td) / "allowlist.json"
-            allowlist_path.write_text("[]\n", encoding="utf-8")
+            allowlist_path = Path(td) / "test_linter_allowlist.yaml"
+            allowlist_path.write_text("refactor_required: []\n", encoding="utf-8")
             with mock.patch.object(test_linter, "ALLOWLIST_PATH", allowlist_path):
                 # Other arguments are irrelevant once the allowlist is passed.
                 expanded = test_linter._expand_filenames(
