@@ -1140,13 +1140,11 @@ std::string describe_grads(const variable_list& grads) {
 }
 } // namespace
 
-// If grad_outputs_description is not null, it receives the description of the
-// gradients passed to `func` (after pre-hooks), which are consumed by the call.
 static variable_list call_function(
     std::shared_ptr<GraphTask>& graph_task,
     Node* func,
     InputBuffer& inputBuffer,
-    std::string* grad_outputs_description) {
+    std::string& grad_outputs_description) {
   const bool previous_input_grad_buffer_exposed =
       std::exchange(input_grad_buffer_exposed, false);
   auto restore_input_grad_buffer_exposure =
@@ -1158,8 +1156,10 @@ static variable_list call_function(
   auto inputs =
       call_tensor_pre_hooks(fn, InputBuffer::variables(std::move(inputBuffer)));
   inputs = call_pre_hooks(fn, std::move(inputs));
-  if (grad_outputs_description != nullptr) {
-    *grad_outputs_description = describe_grads(inputs);
+  if (AnomalyMode::is_enabled() && AnomalyMode::should_check_nan() &&
+      fn.num_outputs() > 0) {
+    // The node consumes its inputs, so capture their metadata before the call.
+    grad_outputs_description = describe_grads(inputs);
   }
   if (!graph_task->keep_graph_) {
     fn.will_release_variables();
@@ -1313,14 +1313,8 @@ void Engine::evaluate_function(
   }
 
   std::string grad_outputs_description;
-  const bool check_nan =
-      AnomalyMode::is_enabled() && AnomalyMode::should_check_nan();
-  const bool describe_grad_outputs = check_nan && func->num_outputs() > 0;
-  auto outputs = call_function(
-      graph_task,
-      func,
-      inputs,
-      describe_grad_outputs ? &grad_outputs_description : nullptr);
+  auto outputs =
+      call_function(graph_task, func, inputs, grad_outputs_description);
 
   auto& fn = *func;
   if (!graph_task->keep_graph_) {
@@ -1338,7 +1332,8 @@ void Engine::evaluate_function(
     return;
   }
 
-  if (check_nan) {
+  // A backward function or hook can change anomaly mode while the node runs.
+  if (AnomalyMode::is_enabled() && AnomalyMode::should_check_nan()) {
     AutoGradMode grad_mode(false);
     for (const auto i : c10::irange(num_outputs)) {
       auto& output = outputs[i];
@@ -1350,7 +1345,8 @@ void Engine::evaluate_function(
           "' returned nan values in its ",
           i,
           "th output.\n  grad_outputs (inputs of the backward function): ",
-          grad_outputs_description,
+          grad_outputs_description.empty() ? "unavailable"
+                                           : grad_outputs_description.c_str(),
           "\n  grad_inputs (outputs of the backward function): ",
           describe_grads(outputs));
     }

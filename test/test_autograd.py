@@ -13390,6 +13390,35 @@ class TestAutogradForwardMode(TestCase):
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @skipIfTorchDynamo("tests anomaly checking in the eager autograd engine")
+    @parametrize("prehook", [True, False])
+    @parametrize("check_nan", [True, False])
+    def test_anomaly_check_nan_changed_by_hook(self, device, prehook, check_nan):
+        def set_check_nan(*grads):
+            torch.autograd.set_detect_anomaly(True, check_nan=check_nan)
+
+        with torch.autograd.set_detect_anomaly(True, check_nan=not check_nan):
+            inp = torch.ones(1, device=device, dtype=torch.float32, requires_grad=True)
+            out = inp * float("nan")
+            if prehook:
+                out.grad_fn.register_prehook(set_check_nan)
+            else:
+                out.grad_fn.register_hook(set_check_nan)
+
+            if check_nan:
+                grad = f"(shape=[1], dtype=Float, device={inp.device})"
+                incoming = f"[{grad}]" if prehook else "unavailable"
+                message = (
+                    "Function 'MulBackward0' returned nan values in its 0th output.\n"
+                    f"  grad_outputs (inputs of the backward function): {incoming}\n"
+                    f"  grad_inputs (outputs of the backward function): [{grad}"
+                )
+                with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    out.backward()
+            else:
+                out.backward()
+                self.assertEqual(inp.grad, torch.full_like(inp, float("nan")))
+
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
         x = torch.empty(shape, device=device, requires_grad=True)
