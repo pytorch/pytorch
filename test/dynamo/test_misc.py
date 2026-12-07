@@ -15034,6 +15034,16 @@ def ___make_guard_fn():
         self.assertEqual(fn_out, compiled_out)
         self.assertFalse(fn_out)
 
+    def test_staticmethod_dict_of_nested_fn(self):
+        def fn(x):
+            def f():
+                pass
+
+            return x + 1, staticmethod(f).__dict__
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_constant_hasattr_returns_bool(self):
         """Test that hasattr on constant values properly returns boolean ConstantVariable."""
 
