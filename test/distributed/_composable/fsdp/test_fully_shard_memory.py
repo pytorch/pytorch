@@ -383,13 +383,21 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 "reduce_dtype": [torch.float32, torch.bfloat16],
                 "mesh_name": list(meshes),
                 "padded": [False, True],
+                "all_reduce_hook": [False, True],
             },
             functools.partial(self._test_sharded_grads_on_current_stream, meshes),
         )
 
     def _test_sharded_grads_on_current_stream(
-        self, meshes, reduce_dtype: torch.dtype, mesh_name: str, padded: bool
+        self,
+        meshes,
+        reduce_dtype: torch.dtype,
+        mesh_name: str,
+        padded: bool,
+        all_reduce_hook: bool,
     ):
+        if all_reduce_hook and mesh_name == "fsdp":
+            return
         if padded:
             # Shard(1) pads the 15-column weights: the first group mixes padded
             # and unpadded gradients, and the last pads all of them
@@ -412,12 +420,35 @@ class TestFullyShardMemory(FSDPTestContinuous):
         for layer in model:
             fully_shard(layer, **fsdp_kwargs)
         fully_shard(model, **fsdp_kwargs)
+        if all_reduce_hook:
+            for layer in model:
+                layer.set_all_reduce_hook(lambda tensor: None)
         # Free segments of earlier subtests, whose streams may be reused
+        gc.collect()
         torch.cuda.empty_cache()
         # The second backward accumulates, so its reduce outputs and casts are
-        # temporaries
-        for _ in range(2):
+        # temporaries. With an all-reduce hook, the first backward skips the
+        # all-reduce and keeps the partial reduce output instead.
+        for requires_all_reduce in (not all_reduce_hook, True):
+            model.set_requires_all_reduce(requires_all_reduce)
             model(torch.randn(4, 15, device=device_type)).sum().backward()
+            if not requires_all_reduce:
+                # No state holds the partial reduce output, so it stays off
+                # the current stream
+                current_stream = torch.cuda.current_stream().cuda_stream
+                for group in (
+                    g
+                    for module in (*model, model)
+                    for g in module._get_fsdp_state()._fsdp_param_groups
+                ):
+                    self.assertIsNotNone(group._partial_reduce_output)
+                    ptr = group._partial_reduce_output.data_ptr()
+                    (segment,) = (
+                        s
+                        for s in torch.cuda.memory_snapshot()
+                        if 0 <= ptr - s["address"] < s["total_size"]
+                    )
+                    self.assertNotEqual(segment["stream"], current_stream)
         # The gradients come from current-stream blocks, so they can reuse
         # memory freed there, e.g. activations
         segments = torch.cuda.memory_snapshot()

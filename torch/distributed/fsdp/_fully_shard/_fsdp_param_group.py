@@ -223,6 +223,7 @@ class AllReduceState(NamedTuple):
     # sharded gradient buffers, see Note [Reduce buffers on the current stream].
     all_reduce_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # all-reduce event
+    allocation_stream: torch.Stream  # Owns the current-stream buffers
 
 
 class FSDPParamGroup:
@@ -917,10 +918,16 @@ class FSDPParamGroup:
                                 "Expected all_reduce_event to be set for non-CPU device"
                             )
                     self._all_reduce_state = AllReduceState(
-                        all_reduce_input, all_reduce_event
+                        all_reduce_input,
+                        all_reduce_event,
+                        self.device_handle.current_stream(),
                     )
 
     def finalize_backward(self):
+        # The stream that waits for the gradient reduction may differ from the
+        # one that owns the held buffers
+        if self._all_reduce_state is not None and self._post_reduce_event is not None:
+            self._all_reduce_state.allocation_stream.wait_event(self._post_reduce_event)
         self._post_reduce_event = None
         self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
