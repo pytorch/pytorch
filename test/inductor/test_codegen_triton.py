@@ -1257,9 +1257,10 @@ def helper(x):
                     self.assertEqual(kernel.body.getvalue(), setup)
                     continue
                 # Both run loads read one lane per run of 16 at tmp0 = tl.arange(0, 8).
-                body = kernel.body.getvalue()
-                self.assertIn("tmp0 = tl.arange(0, 8)[None, :]", body)
-                self.assertNotIn("tl.arange(0, 4)", body)
+                # The rejected loads emit nothing.
+                self.assertEqual(
+                    kernel.body.getvalue(), setup + "tmp0 = tl.arange(0, 8)[None, :]\n"
+                )
                 expected = [
                     ReductionRunLoad(index, ("XBLOCK", "8"), 16, ("XBLOCK", "R0_BLOCK"))
                     for index in ("tmp0 + 8*x0", "8*x0 + (tmp0 // 3)")
