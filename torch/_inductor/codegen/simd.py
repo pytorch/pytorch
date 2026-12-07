@@ -23,7 +23,6 @@ import torch._logging
 import torch.utils._pytree as pytree
 from torch._inductor import metrics
 from torch._inductor.ir import MultiTemplateBuffer
-from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
@@ -6158,10 +6157,14 @@ class SIMDScheduling(BaseScheduling):
             return tilings
 
         pointwise_ranges, reduction_ranges = node.get_ranges()
-        if (
-            len(pointwise_ranges) <= 1
-            and len(reduction_ranges) <= 1
-            or free_unbacked_symbols(pointwise_ranges + reduction_ranges)
+        if len(pointwise_ranges) <= 1 and len(reduction_ranges) <= 1:
+            return []
+
+        # Hint availability only gates profitability; it does not prove that
+        # a tiling is valid. Compatibility checks validate the symbolic ranges
+        # separately, so this hint check needs no guards.
+        if not V.graph.sizevars.all_unbacked_explicitly_hinted(
+            pointwise_ranges + reduction_ranges
         ):
             return []
 
