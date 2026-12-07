@@ -129,8 +129,6 @@ struct VecBoolType<float> {
   using type = SveVecBool<float>;
 };
 
-// vec_base.h exposes this specialization as
-// torch::headeronly::vec::Vectorized<float>.
 template <>
 class Vectorized<float> {
  private:
@@ -949,6 +947,12 @@ C10_HIDDEN Vectorized<float> inline fnmsub(
 
 } // namespace CPU_CAPABILITY
 } // namespace at::vec
+
+#if defined(CPU_CAPABILITY_SVE256)
+HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
+using VectorizedSveF32 = at::vec::Vectorized<float>;
+HIDDEN_NAMESPACE_END(torch, headeronly, vec)
+#endif
 
 #endif // defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
 
