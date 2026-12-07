@@ -115,6 +115,14 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 pexpr = PythonPrinter().doprint
 
 
+def _is_prefix_size_symbol(symbol: sympy.Symbol) -> bool:
+    if symbol_is_type(symbol, SymT.SIZE):
+        return True
+    if not symbol_is_type(symbol, SymT.UNBACKED_INT):
+        return False
+    return symbol in V.graph.input_symbols
+
+
 def get_max_tiles(default: int = 2) -> int:
     max_tiles = torch._inductor.config.triton.max_tiles
     return max_tiles if max_tiles is not None else default
@@ -411,9 +419,7 @@ class IterationRangesEntry(IterationRanges):
         for arg in self.expr.args[1:]:
             if not isinstance(arg, (sympy.Integer, sympy.Symbol)):
                 symbols = arg.free_symbols
-                if len(symbols) > 0 and all(
-                    symbol_is_type(s, SymT.SIZE) for s in symbols
-                ):
+                if len(symbols) > 0 and all(_is_prefix_size_symbol(s) for s in symbols):
                     precomputed_args.append(arg)
         return precomputed_args
 
@@ -1324,7 +1330,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 # so if everything goes fine, lower level replacements will come up empty
                 symbols = a.free_symbols
                 if len(symbols) > 0 and all(
-                    symbol_is_type(s, (SymT.SIZE, SymT.PRECOMPUTED_SIZE))
+                    _is_prefix_size_symbol(s)
+                    or symbol_is_type(s, SymT.PRECOMPUTED_SIZE)
                     for s in symbols
                 ):
                     sizevars = V.graph.sizevars

@@ -273,6 +273,85 @@ class TestUnbackedTiling(TestCase):
             self.assertFalse(CandidateTiling.is_good_size(rows))
         self.assertEqual(env.guards, [])
 
+    @parametrize("unbacked", (False, True))
+    def test_unbacked_floor_division_is_precomputed_without_guards(self, unbacked):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.utils._sympy.functions import FloorDiv
+
+        env, rows = self._shape_env(unbacked)
+        graph = self._graph_for_inputs(env, {"rows": rows})
+        sizevars = graph.sizevars
+        kernel = Mock(spec=SIMDKernel)
+        kernel.simplify_indexing = Mock(side_effect=lambda expr: expr)
+        kernel.codegen_indexing.side_effect = lambda expr: expr
+        kernel.active_range_trees.return_value = []
+        kernel._should_precompute_size_expr = SIMDKernel._should_precompute_size_expr
+        expr = FloorDiv(128 * rows + 28, 29)
+        with V.set_graph_handler(graph):
+            result = SIMDKernel.prepare_indexing(kernel, expr)
+        self.assertIn(result, sizevars.inv_precomputed_replacements)
+        self.assertEqual(sizevars.inv_precomputed_replacements[result], expr)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_late_unbacked_floor_division_is_not_newly_hoisted(self):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.utils._sympy.functions import FloorDiv
+
+        env, rows = self._shape_env(True)
+        kernel = Mock(spec=SIMDKernel)
+        kernel.simplify_indexing = Mock(side_effect=lambda expr: expr)
+        kernel.codegen_indexing.side_effect = lambda expr: expr
+        kernel.active_range_trees.return_value = []
+        kernel._should_precompute_size_expr = SIMDKernel._should_precompute_size_expr
+        expr = FloorDiv(128 * rows + 28, 29)
+        graph = self._graph_for_inputs(env, {})
+        sizevars = graph.sizevars
+        with V.set_graph_handler(graph):
+            result = SIMDKernel.prepare_indexing(kernel, expr)
+        self.assertEqual(result, expr)
+        self.assertEqual(sizevars.precomputed_replacements, {})
+        self.assertEqual(env.guards, [])
+
+    @parametrize("binding", ("symbol", "tensor", "stride", "late", "composite"))
+    def test_iteration_range_precomputes_only_input_bound_unbacked(self, binding):
+        from torch._inductor.codegen.simd import IterationRangesEntry
+
+        env, rows = self._shape_env(True)
+        tensor = ir.TensorBox.create(
+            ir.Buffer(
+                name="input",
+                layout=ir.FixedLayout(
+                    torch.device("cuda"), torch.float32, [rows, 64], [64, 1]
+                ),
+            )
+        )
+        inputs = {
+            "symbol": {"rows": rows},
+            "tensor": {"input": tensor},
+            "stride": {
+                "input": ir.TensorBox.create(
+                    ir.Buffer(
+                        name="stride_input",
+                        layout=ir.FixedLayout(
+                            torch.device("cpu"), torch.float32, [64, 64], [rows, 1]
+                        ),
+                    )
+                )
+            },
+            "late": {},
+            "composite": {"size": 2 * rows},
+        }[binding]
+        entry = Mock(spec=IterationRangesEntry)
+        entry.expr = FloorDiv(sympy.Symbol("i", integer=True), 2 * rows + 1)
+        with V.set_graph_handler(self._graph_for_inputs(env, inputs)):
+            result = IterationRangesEntry.precomputed_args(entry)
+        self.assertEqual(
+            result, [2 * rows + 1] if binding in ("symbol", "tensor", "stride") else []
+        )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
     @parametrize("output_kind", ("scalar", "unit", "proven", "hinted"))
     def test_reduction_reuse_requires_unit_output_ranges(self, output_kind):
         from torch._inductor.runtime.hints import ReductionHint
@@ -555,6 +634,19 @@ class TestUnbackedTiling(TestCase):
             )
         self.assertEqual(env.guards, [])
         self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def _graph_for_inputs(self, env, inputs):
+        from torch._inductor.graph import GraphLowering
+
+        graph = GraphLowering.__new__(GraphLowering)
+        graph.graph_inputs = inputs
+        graph.graph_inputs_original = {
+            name: value.data.data
+            for name, value in inputs.items()
+            if isinstance(value, ir.TensorBox)
+        }
+        graph.sizevars = SizeVarAllocator(env)
+        return graph
 
 
 class TestScheduler(TestCase):
