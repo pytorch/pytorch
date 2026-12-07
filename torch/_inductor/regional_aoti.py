@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 import torch.utils._pytree as pytree
 from torch._inductor.utils import GPU_ALIGN_BYTES, is_gpu, tensor_is_aligned
+from torch.export.dynamic_shapes import _tree_map_with_path
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.jit import ScriptModule
 from torch.utils._ordered_set import OrderedSet
@@ -67,6 +68,14 @@ class AOTIRegionDiscoveryError(AOTIRegionError):
 
 class AOTIRegionCaptureError(AOTIRegionError):
     """Raised when example execution cannot establish one region contract."""
+
+
+class AOTIRegionExportError(AOTIRegionError):
+    """Raised when a region cannot be exported from its captured calls."""
+
+
+class AOTIRegionCompileError(AOTIRegionError):
+    """Raised when AOTInductor fails to compile a region."""
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +205,7 @@ class RegionResult:
             ``FALLBACK`` when the captured calls cannot share one artifact.
         failure_stage: Why the region fell back, when ``status`` is ``FALLBACK``.
         error: Exception behind the fallback.
+        artifact_path: AOTInductor package compiled for the region.
         captured_calls: ``(args, kwargs)`` of every captured invocation.
     """
 
@@ -206,6 +216,7 @@ class RegionResult:
     status: RegionStatus | None = RegionStatus.NOT_REACHED
     failure_stage: RegionFailureStage | None = None
     error: Exception | None = dataclasses.field(default=None, repr=False)
+    artifact_path: str | None = None
     captured_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = dataclasses.field(
         default_factory=list, repr=False
     )
@@ -822,6 +833,7 @@ def capture_region_inputs(
         r.status = RegionStatus.NOT_REACHED
         r.failure_stage = None
         r.error = None
+        r.artifact_path = None
 
     states = {id(r.module): _region_state(r.module) for r in regions}
 
@@ -982,3 +994,144 @@ def _validate_captured_calls(region: RegionResult) -> None:
                 "has different tensor identity relationships (which inputs are "
                 "the same tensor) from call 1",
             )
+
+
+# ---------------------------------------------------------------------------
+# Export and compile
+# ---------------------------------------------------------------------------
+class _FunctionalRegion(nn.Module):
+    """Run a region with its parameters and buffers passed in as inputs.
+
+    Exporting this instead of the region makes the artifact take the region's
+    state at run time rather than embed a copy of it, and apply in-place
+    updates of that state to the module's own tensors. The region is held in a
+    list so it is not registered as a submodule, whose state export would lift
+    again.
+    """
+
+    def __init__(self, module: nn.Module) -> None:
+        super().__init__()
+        self._region = [module]
+
+    def forward(self, params, buffers, args, kwargs):
+        return torch.func.functional_call(
+            self._region[0], (params, buffers), tuple(args), dict(kwargs)
+        )
+
+
+def _bind_call(region: RegionResult, args, kwargs) -> inspect.BoundArguments:
+    """Bind one captured call to ``forward``, filling in default values."""
+    bound = inspect.signature(region.module.forward).bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound
+
+
+def _functional_inputs(
+    region: RegionResult, bound: inspect.BoundArguments
+) -> dict[str, Any]:
+    """Keyword inputs of ``_FunctionalRegion`` for one bound call."""
+    return {
+        "params": {n: p.detach() for n, p in region.module.named_parameters()},
+        "buffers": {n: b.detach() for n, b in region.module.named_buffers()},
+        "args": bound.args,
+        "kwargs": bound.kwargs,
+    }
+
+
+def _functional_dynamic_shapes(
+    region: RegionResult, bound: inspect.BoundArguments
+) -> dict[str, Any]:
+    """Lay ``RegionConfig.dynamic_shapes`` out for ``_FunctionalRegion``.
+
+    The config is keyed by ``forward`` argument name. Region state and inputs
+    without a spec are static.
+    """
+
+    def static(value):
+        # export takes a registered class's spec as a list over its children,
+        # and rejects a bare ``None`` for it.
+        return _tree_map_with_path(lambda *_: None, value)
+
+    user = dict(_thaw(region.config.dynamic_shapes) or {})
+    args_spec: list[Any] = []
+    kwargs_spec: dict[str, Any] = {}
+    for name, param in inspect.signature(region.module.forward).parameters.items():
+        value = bound.arguments[name]
+        spec = user.pop(name, None)
+        if spec is None:
+            spec = static(value)
+        if param.kind == param.VAR_POSITIONAL:
+            args_spec.extend(spec)
+        elif param.kind == param.VAR_KEYWORD:
+            kwargs_spec.update(spec)
+        elif param.kind == param.KEYWORD_ONLY:
+            kwargs_spec[name] = spec
+        else:
+            args_spec.append(spec)
+    if user:
+        raise AOTIRegionExportError(
+            f"Region {region.fqn!r} has dynamic_shapes for {sorted(user)!r}, "
+            "which are not arguments of its forward"
+        )
+    state = _functional_inputs(region, bound)
+    return {
+        "params": dict.fromkeys(state["params"]),
+        "buffers": dict.fromkeys(state["buffers"]),
+        "args": tuple(args_spec),
+        "kwargs": kwargs_spec,
+    }
+
+
+def _export_region(region: RegionResult) -> torch.export.ExportedProgram:
+    """Export a region from its first captured call.
+
+    Every other captured call is then checked against the exported program's
+    input guards, which cover sizes (static, or in a dynamic dimension's
+    range, with dimensions that share a ``Dim`` equal) and non-tensor values.
+    Raises ``AOTIRegionExportError`` if export fails or a captured call breaks
+    a guard.
+    """
+    first = _bind_call(region, *region.captured_calls[0])
+    try:
+        ep = torch.export.export(
+            _FunctionalRegion(region.module),
+            (),
+            _functional_inputs(region, first),
+            dynamic_shapes=_functional_dynamic_shapes(region, first),
+            strict=False,
+        )
+    except Exception as e:
+        raise AOTIRegionExportError(
+            f"Region {region.fqn!r} failed to export: {e}"
+        ) from e
+
+    for call_index, call in enumerate(region.captured_calls[1:], 2):
+        inputs = _functional_inputs(region, _bind_call(region, *call))
+        try:
+            _, spec = ep._get_flat_args_with_check((), inputs)
+            if spec != ep.call_spec.in_spec:
+                raise ValueError("the argument pytree differs from call 1")
+        except Exception as e:
+            raise AOTIRegionExportError(
+                f"Region {region.fqn!r} call {call_index} does not satisfy the "
+                f"exported program's input guards: {e}"
+            ) from e
+    return ep
+
+
+def _compile_region(
+    region: RegionResult, ep: torch.export.ExportedProgram, package_path: str
+) -> str:
+    """AOTI-compile ``ep`` into ``package_path`` and record it as the region's artifact."""
+    try:
+        path = torch._inductor.aoti_compile_and_package(
+            ep,
+            package_path=package_path,
+            inductor_configs=_thaw(region.config.inductor_configs),
+        )
+    except Exception as e:
+        raise AOTIRegionCompileError(
+            f"Region {region.fqn!r} failed to compile: {e}"
+        ) from e
+    region.artifact_path = path
+    return path
