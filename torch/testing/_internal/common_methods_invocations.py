@@ -725,6 +725,19 @@ def sample_inputs_equal(op, device, dtype, requires_grad, **kwargs):
             yield SampleInput(lhs, args=(lhs.clone().detach_(),))
 
 
+def error_inputs_equal(op_info, device, **kwargs):
+    if torch.device(device).type == "cpu":
+        return
+    # Shape mismatch and empty inputs must not short-circuit the device check,
+    # and 0-dim CPU tensors are not exempt from it (unlike in TensorIterator ops)
+    err_msg = "same device|not on the expected device"
+    for lhs_shape, rhs_shape in (((S,), (S,)), ((S,), (M,)), ((S, S), (S,)), ((0,), (0,)), ((), ())):
+        lhs = make_tensor(lhs_shape, device=device, dtype=torch.float32)
+        rhs = make_tensor(rhs_shape, device="cpu", dtype=torch.float32)
+        yield ErrorInput(SampleInput(lhs, args=(rhs,)), error_regex=err_msg)
+        yield ErrorInput(SampleInput(rhs, args=(lhs,)), error_regex=err_msg)
+
+
 def sample_inputs_jiterator(op, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
 
@@ -13967,6 +13980,7 @@ op_db: list[OpInfo] = [
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32, torch.int8, torch.bool),
            ref=lambda input, other: (input == other).all(),
            sample_inputs_func=sample_inputs_equal,
+           error_inputs_func=error_inputs_equal,
            supports_autograd=False,
            supports_tracing=False,
            ),

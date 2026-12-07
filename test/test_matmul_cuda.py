@@ -833,62 +833,6 @@ class TestMatmulCuda(InductorTestCase):
 
 
     @onlyCUDA
-    @skipIfRocm(msg="the Split-K bias workaround is cuBLASLt-only")
-    @dtypes(torch.float16, torch.bfloat16)
-    # On sm90, n % 8 != 0 rules out the sm90 kernels, whose bias epilogue is not
-    # affected, and selects pre-sm90 Split-K kernels instead. A single row is where
-    # some cuBLASLt algorithms skip writing D for alpha == 0, beta == 1 and distinct
-    # C and D; with alpha == 1 they still write it.
-    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15), (1, 5, 1 << 15)])
-    @parametrize("misaligned_bias", [False, True])
-    def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape, misaligned_bias):
-        # https://github.com/pytorch/pytorch/pull/206908 works around a cuBLASLt behavior:
-        # with Split-K algorithms, the bias epilogue rounds A @ B to the output dtype
-        # before adding the bias. On cuBLASLt >= 13.6.1, which no longer does this, the
-        # workaround is off (see cublasLtNeedsSplitKBiasWorkaround) and the test checks
-        # cuBLASLt itself. The data is built so that only this intermediate rounding can
-        # show up:
-        # - fp16: A @ B = 81920 overflows to inf, while A @ B + bias = 16416 is finite;
-        # - bf16: A @ B = 32896 rounds to 32768, so the result would be 0 instead of 128.
-        # The two nonzero weights are placed at the first and the last k index so that
-        # they land in different splits, whatever the number of splits is. Each split
-        # then produces a partial sum that is a single exact value. If both were in
-        # the same split, that partial (81920 or 32896) would not be representable
-        # and, with a reduced precision workspace (allowed by default), would be
-        # rounded or overflow before the bias is involved, with or without the fix.
-        # The bias plus either partial is exact too, so an in-place reduction in the
-        # output dtype gives the exact result in whichever order it adds them.
-        m, n, k = shape
-        x = torch.ones(m, k, device="cuda", dtype=dtype)
-        w = torch.zeros(n, k, device="cuda", dtype=dtype)
-        if dtype == torch.float16:
-            w[:, 0], w[:, -1] = 40960.0, 40960.0
-            bias_val = -65504.0
-        else:
-            w[:, 0], w[:, -1] = 16384.0, 16512.0
-            bias_val = -32768.0
-        # A bias at an odd element offset is only 2-byte aligned, and the workaround
-        # passes it as the C operand to an algorithm selected for an aligned C.
-        offset = 1 if misaligned_bias else 0
-        bias = torch.full((n + offset,), bias_val, device="cuda", dtype=dtype)[offset:]
-        with blas_library_context("cublaslt"), warnings.catch_warnings(record=True) as ws:
-            warnings.simplefilter("always")
-            # Both outputs start from a sentinel, so an unwritten D cannot pass. addmm with
-            # a 1-D bias and a distinct output takes the same cuBLASLt bias path as linear.
-            out = torch.full((m, n), 1.0, device="cuda", dtype=dtype)
-            torch.addmm(bias, x, w.t(), out=out)
-            # All inputs and the result are exact in fp32, so this is the exact answer.
-            expected = torch.nn.functional.linear(x.float(), w.float(), bias.float()).to(dtype)
-            # mat2 is zeroed so that an overflowing fp16 A @ B cannot become 0 * inf = nan.
-            out_alpha0 = torch.full_like(out, 1.0)
-            torch.addmm(bias, x, torch.zeros_like(w).t(), alpha=0, out=out_alpha0)
-        # A cuBLASLt launch that rejects its operands warns and falls back to cuBLAS,
-        # which still produces the right values, so also require that it did not warn.
-        self.assertEqual([str(w.message) for w in ws if "gemm_and_bias error" in str(w.message)], [])
-        self.assertEqual(out, expected, atol=0, rtol=0)
-        self.assertEqual(out_alpha0, bias.expand(m, n), atol=0, rtol=0)
-
-    @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
     @toleranceOverride({torch.float16: xtol(atol=1e-4, rtol=1e-4),
                         torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),

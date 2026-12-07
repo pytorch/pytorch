@@ -4416,12 +4416,30 @@ class SchedulerNode(BaseSchedulerNode):
         self._body = self._body.extract_pw_from_reduction()
         return self
 
+    def split_second_stage_buffer(self) -> ir.Buffer:
+        """Return the second-stage output of this split reduction's first stage.
+
+        Weak users, such as in-place writes to inputs, only impose ordering.
+        """
+        users = [user for user in self.get_outputs()[0].users if not user.is_weak]
+        if len(users) != 1:
+            raise AssertionError(
+                f"expected one user of split reduction {self.get_name()}, "
+                f"got {len(users)}"
+            )
+        second_stage = users[0].node
+        if not isinstance(second_stage, BaseSchedulerNode):
+            raise AssertionError("expected second_stage to be a BaseSchedulerNode")
+        return second_stage.get_outputs()[0].node
+
     def cancel_reduction_split(self) -> None:
         if not MixOrderReduction.is_split_reduction(self):
             return
         if not isinstance(self.node, ir.ComputedBuffer):
             raise AssertionError("expected self.node to be an ir.ComputedBuffer")
-        with self.node.with_original_inner_fn():
+        with self.node.with_original_inner_fn(
+            self.split_second_stage_buffer().get_layout()
+        ):
             self._compute_attrs()
 
     def expand_dimension_for_pointwise_node(
@@ -8182,9 +8200,17 @@ class Scheduler:
         nested = NestedReduction._is_dependent_reduction_pair(
             node1, node2
         ) and NestedReduction.can_fuse(node1, node2)
+        # Generic benchmark codegen cannot represent mix-order reductions either.
+        # TODO: benchmark mix-order fusions with their own codegen instead.
+        mix_order = (
+            isinstance(node1, FusedMixOrderReductions)
+            or isinstance(node2, FusedMixOrderReductions)
+            or MixOrderReduction.can_fuse(node1, node2)
+        )
         if (
             staged
             or nested
+            or mix_order
             or (
                 device is not None
                 and self.get_backend(device).has_sub_parent_epilogue(fused_nodes)

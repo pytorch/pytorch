@@ -70,6 +70,7 @@ from ..utils import (
     expr_fits_within_32bit,
     get_dtype_size,
     IndentedBuffer,
+    is_affine_indexing,
     Placeholder,
     prefix_is_reduction,
     sympy_index_symbol,
@@ -3731,6 +3732,37 @@ class SIMDScheduling(BaseScheduling):
 
         self._codegen_mix_order_reduction(node1, node2)
 
+    @staticmethod
+    def _mix_order_partial_layout(
+        node: scheduler.SchedulerNode,
+    ) -> tuple[Sequence[sympy.Expr], list[sympy.Expr], sympy.Expr]:
+        """Return loop sizes and store strides and offset relative to the output view.
+
+        Cancel any split first so the store targets the final output.
+        Read the store before extract_pw_from_reduction() replaces it.
+        """
+        if not isinstance(node.node, ir.ComputedBuffer):
+            raise AssertionError("expected node.node to be an ir.ComputedBuffer")
+        body = node._body
+        sizevars = V.graph.sizevars
+        index = sizevars.simplify_with_ranges(
+            body.get_write_expr(node.node.get_name()), body.var_ranges
+        )
+        # Not reachable, as the store index is affine by construction: a
+        # strided layout stores at offset + sum(index_i * stride_i), and up to
+        # here a reduction's loops are only permuted or merged; merging
+        # substitutes 0 for one index and the merged index for the other.
+        # Fusion's loop reindexing, which can add FloorDiv/ModularIndexing on
+        # Triton, rewrites pointwise nodes and never a reduction that reads
+        # along its reduction loops.
+        if not is_affine_indexing(index):
+            raise AssertionError(f"expected an affine store index, got {index}")
+        return (
+            body.sizes[0],
+            sizevars.stride_vars(index, body.iter_vars),
+            sizevars.offset_var(index, body.iter_vars),
+        )
+
     def _split_mix_order_reduction_epilogue(self, node):
         # TODO: do more validation here
         nodes = node.get_nodes()
@@ -3865,11 +3897,25 @@ class SIMDScheduling(BaseScheduling):
             node2
         )
 
+        # rename intermediate reduction output to final reduction
+        # output
+        is_split_reduction = bool(node2_reductions[0].node._split_size)
+        rename = {}
+        if is_split_reduction:
+            for subnode in node2_reductions:
+                bufname = subnode.get_outputs()[0].node.get_name()
+                rename[bufname] = subnode.split_second_stage_buffer().get_name()
+
         # Read before the loop below changes the groups of node2's reductions.
         fused_group = node2.group[1]
         converted_nodes = []
+        partial_layouts = {}
         for subnode in node2_reductions:
             subnode.cancel_reduction_split()
+            bufname = subnode.node.get_name()
+            partial_layouts[rename.get(bufname, bufname)] = (
+                self._mix_order_partial_layout(subnode)
+            )
             converted = subnode.extract_pw_from_reduction()
             converted.swap_pw_red_dimension()
             converted_nodes.append(converted)
@@ -3880,21 +3926,6 @@ class SIMDScheduling(BaseScheduling):
         kernel = self._create_kernel_for_mix_order_reduction(
             kernel_features, initial_split_size
         )
-
-        # rename intermediate reduction output to final reduction
-        # output
-        is_split_reduction = bool(node2_reductions[0].node._split_size)
-        rename = {}
-        if is_split_reduction:
-            for subnode in node2_reductions:
-                bufname = subnode.get_outputs()[0].node.get_name()
-                username = (
-                    subnode.get_outputs()[0]
-                    .users[0]
-                    .node.get_outputs()[0]
-                    .node.get_name()
-                )
-                rename[bufname] = username
 
         # The autotuning is skipped in deterministic mode
         if (
@@ -3937,7 +3968,7 @@ class SIMDScheduling(BaseScheduling):
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
                 self.scheduler.removed_ops.add(
-                    subnode.get_outputs()[0].users[0].node.get_name()
+                    subnode.split_second_stage_buffer().get_operation_name()
                 )
                 V.graph.removed_buffers.add(subnode.get_outputs()[0].node.get_name())
 
@@ -3967,7 +3998,12 @@ class SIMDScheduling(BaseScheduling):
                 f"len(kernel.saved_partial_accumulate), got "
                 f"{len(converted_nodes)} and {len(kernel.saved_partial_accumulate)}"
             )
-        nsplit = V.graph.wrapper_code.codegen_python_sizevar(
+        wrapper = V.graph.wrapper_code
+
+        def sizevar_list(exprs: Sequence[sympy.Expr]) -> str:
+            return f"[{', '.join(map(wrapper.codegen_python_sizevar, exprs))}]"
+
+        nsplit = wrapper.codegen_python_sizevar(
             (numel + kernel.rsplit_size - 1) // kernel.rsplit_size
         )
         for buffer_name, reduced in kernel.mix_order_partial_finishes(
@@ -3976,35 +4012,9 @@ class SIMDScheduling(BaseScheduling):
             buffer = V.graph.get_buffer(buffer_name)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(type(buffer))
-
-            # Restore the exact original shape via .view() to handle keepdim
-            # and multi-dimensional reductions correctly.
-            final_shape = [
-                V.graph.wrapper_code.codegen_python_sizevar(s)
-                for s in buffer.get_layout().size
-            ]
-            reduced += f".view([{', '.join(final_shape)}])"
-
             spec = buffer.get_output_spec()
-            if isinstance(spec, ir.NonOwningLayout):
-                # The buffer is a view into another buffer's storage (e.g. a
-                # cat destination). Rebinding the name would leave the
-                # underlying region never written; write through the view
-                # instead. copy_() also handles any dtype conversion from the
-                # torch.float workspace.
-                # See https://github.com/pytorch/pytorch/issues/193061
-                V.graph.wrapper_code.codegen_allocation(buffer)
-                V.graph.wrapper_code.writeline(f"{buffer_name}.copy_({reduced})")
-            elif type(spec) in (ir.FixedLayout, ir.FlexibleLayout):
-                # The workspace tensor is in torch.float, need a cast if the
-                # buffer is not.
-                if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
-                    reduced += f".to({buffer_dtype})"
-                V.graph.wrapper_code.writeline(f"{buffer_name} = {reduced}")
-                # mark the buffer as allocated, so we don't try to allocate
-                # it again when it's later used
-                V.graph.wrapper_code.allocated.add(buffer_name)
-            else:
+            owning = type(spec) in (ir.FixedLayout, ir.FlexibleLayout)
+            if not owning and not isinstance(spec, ir.NonOwningLayout):
                 # Rebinding the name silently drops the write for any spec
                 # that must be written through rather than bound (e.g.
                 # MutationLayoutSHOULDREMOVE, CommBufferLayout). Fail loudly
@@ -4013,6 +4023,44 @@ class SIMDScheduling(BaseScheduling):
                     f"unsupported mix-order reduction output spec "
                     f"{type(spec).__name__} for {buffer_name}"
                 )
+
+            # The partials are dense in the loop order of the outer reduction,
+            # which need not be the memory order of its buffer.
+            sizes, strides, offset = partial_layouts[buffer_name]
+            layout = buffer.get_layout()
+            in_memory_order = offset == 0 and ir.is_contiguous_strides_for_shape(
+                strides, sizes
+            )
+            if in_memory_order:
+                # The partials are in the buffer's memory order.
+                shape = sizevar_list(layout.size)
+                if layout.is_contiguous():
+                    reduced += f".view({shape})"
+                else:
+                    reduced += f".as_strided({shape}, {sizevar_list(layout.stride)})"
+                if owning:
+                    # The workspace tensor is in torch.float, need a cast if
+                    # the buffer is not.
+                    if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
+                        reduced += f".to({buffer_dtype})"
+                    wrapper.writeline(f"{buffer_name} = {reduced}")
+                    # mark the buffer as allocated, so we don't try to allocate
+                    # it again when it's later used
+                    wrapper.allocated.add(buffer_name)
+                    continue
+
+            # Write through the buffer, which may be a view into another
+            # buffer's storage (e.g. a cat destination, see
+            # https://github.com/pytorch/pytorch/issues/193061). copy_() also
+            # handles any dtype conversion from the torch.float workspace.
+            wrapper.codegen_allocation(buffer)
+            target = buffer_name
+            if not in_memory_order:
+                reduced += f".view({sizevar_list(sizes)})"
+                target = wrapper.codegen_reinterpret_view(
+                    buffer, list(sizes), list(strides), offset, wrapper.writeline
+                )
+            wrapper.writeline(f"{target}.copy_({reduced})")
 
         kernel.deallocate_workspaces()
 
