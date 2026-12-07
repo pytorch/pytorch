@@ -45,7 +45,6 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_quantization import skipIfNoDynamoSupport
 from torch.testing._internal.common_utils import (
     decorateIf,
-    expectedIfCppFakeTensor,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
@@ -3053,25 +3052,31 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor):
         self.assertEqual(result, result_exp)
 
     @parametrize("output", ["tensor", "none"])
-    def test_scan_xs_none_length_zero(self, output):
+    @parametrize("tracing_mode", [None, "fake", "symbolic"])
+    def test_scan_xs_none_length_zero(self, output, tracing_mode):
         if output == "tensor":
 
             def body(c, x):
                 return c, (c * 2).clone()
 
             init = torch.tensor([1.0, 2.0, 3.0])
-            carry, ys = scan(body, init, None, length=0)
-            self.assertEqual(carry, init)
-            self.assertEqual(ys.shape, torch.Size([0, 3]))
-            self.assertEqual(ys.dtype, init.dtype)
         else:
 
             def body(c, x):  # noqa: E306
                 return c + 1.0, None
 
             init = torch.tensor(0.0)
-            carry, ys = scan(body, init, None, length=0)
-            self.assertEqual(carry, init)
+
+        def fn(init):
+            return scan(body, init, None, length=0)
+
+        traced = make_fx(fn, tracing_mode=tracing_mode)(init) if tracing_mode else fn
+        carry, ys = traced(init)
+        self.assertEqual(carry, init)
+        if output == "tensor":
+            self.assertEqual(ys.shape, torch.Size([0, 3]))
+            self.assertEqual(ys.dtype, init.dtype)
+        else:
             self.assertIsNone(ys)
         expected = _fake_scan(body, init, None, length=0)
         self.assertEqual((carry, ys), expected)
@@ -11030,39 +11035,109 @@ def forward(self, s97 : torch.SymInt, L_a_ : torch.Tensor, L_b_ : torch.Tensor):
             functional_f(example_init, example_inputs)
 
     @skipIfTorchDynamo("don't test compile on compile")
-    def test_scan_joint_graph_keeps_node_meta(self):
+    @parametrize("use_vmap", [False, True])
+    def test_scan_joint_graph_keeps_node_meta(self, use_vmap):
         # Scan re-traces its body twice to build the joint graph that min-cut
         # partitions. An annotate() region set in the body must survive both.
+        # Under vmap, scan's batch rule hands the joint-graph builder a wrapper
+        # around the body graph, not the graph itself.
         from torch.fx.traceback import annotate
 
         def body(carry, x):
             with annotate({"region": "keep"}):
                 y = carry.sin()
-            return y * x, y.new_zeros(())
+                z = x + 1
+            return y * z, y.new_zeros(())
 
-        def f(init, xs):
-            return scan(body, init, xs)[0]
+        if use_vmap:
 
-        init = torch.randn(4, requires_grad=True)
-        xs = torch.randn(3, 4, requires_grad=True)
+            def f(init, xs):
+                return torch.func.vmap(
+                    lambda i, x: scan(body, i, x)[0], in_dims=(1, 2)
+                )(init, xs)
+
+            init = torch.randn(4, 2, requires_grad=True)
+            xs = torch.randn(3, 4, 2, requires_grad=True)
+        else:
+
+            def f(init, xs):
+                return scan(body, init, xs)[0]
+
+            init = torch.randn(4, requires_grad=True)
+            xs = torch.randn(3, 4, requires_grad=True)
+
         backend = AotEagerAndRecordGraphs()
         out = torch.compile(f, backend=backend, fullgraph=True)(init, xs)
-        self.assertEqual(out, f(init, xs))
+        init_e = init.detach().clone().requires_grad_()
+        xs_e = xs.detach().clone().requires_grad_()
+        out_e = f(init_e, xs_e)
+        self.assertEqual(out, out_e)
         out.sum().backward()
+        out_e.sum().backward()
+        self.assertEqual(init.grad, init_e.grad)
+        self.assertEqual(xs.grad, xs_e.grad)
 
-        # The forward and backward bodies are min-cut's output. The backward
-        # one recomputes the sin, and the copy must keep the region too.
+        # The forward and backward bodies are min-cut's output, and each holds
+        # an annotated node: min-cut recomputes the add in the backward body.
+        # Without vmap it recomputes the sin too; under vmap it saves the sin.
+        # Every copy must keep the region.
+        sin = torch.ops.aten.sin.default
         for gm in (*backend.fw_graphs, *backend.bw_graphs):
             (scan_node,) = gm.graph.find_nodes(
                 op="call_function", target=torch.ops.higher_order.scan
             )
             body_gm = getattr(gm, scan_node.args[0].target)
-            sins = body_gm.graph.find_nodes(
-                op="call_function", target=torch.ops.aten.sin.default
-            )
-            self.assertGreater(len(sins), 0)
-            for sin in sins:
-                self.assertEqual(sin.meta.get("custom"), {"region": "keep"})
+            nodes = [
+                n
+                for n in body_gm.graph.nodes
+                if n.target in (sin, torch.ops.aten.add.Tensor)
+            ]
+            self.assertGreater(len(nodes), 0)
+            if not use_vmap:
+                self.assertTrue(any(n.target == sin for n in nodes))
+            for n in nodes:
+                self.assertEqual(n.meta.get("custom"), {"region": "keep"})
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_associative_scan_keeps_node_meta_under_vmap(self):
+        # associative_scan's batch rule uses the same wrapper as scan's. An
+        # annotate() region in combine_fn must survive vmap + compile.
+        from torch.fx.traceback import annotate
+
+        def combine(a, b):
+            with annotate({"region": "keep"}):
+                s = a[0] + b[0]
+            return (s, a[1] + b[1])
+
+        def f(lhs, rhs):
+            return torch.func.vmap(
+                lambda l, r: associative_scan(combine, (l, r), dim=1)[0]
+            )(lhs, rhs)
+
+        lhs = torch.randn(8, 4, 5, requires_grad=True)
+        rhs = torch.randn(8, 4, 5, requires_grad=True)
+        backend = AotEagerAndRecordGraphs()
+        out = torch.compile(f, backend=backend, fullgraph=True)(lhs, rhs)
+        lhs_e = lhs.detach().clone().requires_grad_()
+        rhs_e = rhs.detach().clone().requires_grad_()
+        out_e = f(lhs_e, rhs_e)
+        self.assertEqual(out, out_e)
+        out.sum().backward()
+        out_e.sum().backward()
+        self.assertEqual(lhs.grad, lhs_e.grad)
+        self.assertEqual(rhs.grad, rhs_e.grad)
+
+        # The combine is inlined into the forward graph. Its only add is the
+        # annotated one (the unused second output is dropped), so every add
+        # there must keep the region. The backward graph's adds are gradient
+        # sums, not copies of the combine, so it is not checked.
+        (fw_gm,) = backend.fw_graphs
+        adds = fw_gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.add.Tensor
+        )
+        self.assertGreater(len(adds), 0)
+        for add in adds:
+            self.assertEqual(add.meta.get("custom"), {"region": "keep"})
 
     @skipIfTorchDynamo("don't test compile on compile")
     def test_hop_joint_graph_keeps_node_meta_of_plain_fn(self):
@@ -11132,6 +11207,52 @@ def forward(self, s97 : torch.SymInt, L_a_ : torch.Tensor, L_b_ : torch.Tensor):
         sin = torch.ops.aten.sin.default
         self.assertIn(sin, saved_by_forward_body(CheckpointPolicy.MUST_SAVE))
         self.assertNotIn(sin, saved_by_forward_body(CheckpointPolicy.PREFER_RECOMPUTE))
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_scan_recompute_tag_steers_partition_under_vmap(self):
+        # Same as test_scan_recompute_tag_steers_partition, under vmap. The
+        # batched forward body saves permuted copies, never the sin itself, so
+        # check the backward body: it recomputes the sin only when allowed.
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        def body(carry, x):
+            y = carry.sin()
+            return y.cos() * x, y.new_zeros(())
+
+        def f(init, xs):
+            return torch.func.vmap(lambda i, x: scan(body, i, x)[0], in_dims=(1, 2))(
+                init, xs
+            )
+
+        def sins_in_backward_body(policy):
+            torch._dynamo.reset()
+            record = AotEagerAndRecordGraphs()
+
+            def backend(gm, example_inputs):
+                # Tag the sin in Dynamo's body graph, before AOTAutograd runs.
+                for mod in gm.modules():
+                    if mod is not gm and isinstance(mod, torch.fx.GraphModule):
+                        for node in mod.graph.nodes:
+                            if node.target in (torch.sin, "sin"):
+                                node.meta["recompute"] = policy
+                return record(gm, example_inputs)
+
+            init = torch.randn(4, 2, requires_grad=True)
+            xs = torch.randn(3, 4, 2, requires_grad=True)
+            torch.compile(f, backend=backend, fullgraph=True)(init, xs).sum().backward()
+            (bw_gm,) = record.bw_graphs
+            (scan_node,) = bw_gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+            body_gm = getattr(bw_gm, scan_node.args[0].target)
+            return body_gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.sin.default
+            )
+
+        self.assertEqual(sins_in_backward_body(CheckpointPolicy.MUST_SAVE), [])
+        self.assertNotEqual(
+            sins_in_backward_body(CheckpointPolicy.PREFER_RECOMPUTE), []
+        )
 
     @skipIfTorchDynamo("don't test compile on compile")
     def test_scan_recompute_tag_on_complex_symint(self):
@@ -12158,56 +12279,7 @@ class GraphModule(torch.nn.Module):
 
             self.assertExpectedInline(
                 normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
-                expectedIfCppFakeTensor(
-                    """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
-        clone: "f32[3, 3]" = torch.ops.aten.clone.default(tangents_1, memory_format = torch.contiguous_format);  tangents_1 = None
-        zeros_like: "f32[3]" = torch.ops.aten.zeros_like.default(primals_3, pin_memory = False)
-        zeros_like_1: "f32[3, 3]" = torch.ops.aten.zeros_like.default(primals_2, pin_memory = False)
-        while_loop_cond_graph_1 = self.while_loop_cond_graph_1
-        while_loop_body_graph_1 = self.while_loop_body_graph_1
-        zeros: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
-        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = None
-        getitem_2: "f32[3, 3]" = while_loop[1]
-        getitem_3: "f32[3]" = while_loop[2]
-        getitem_4: "f32[3, 3]" = while_loop[3];  while_loop = None
-        return (getitem_2, getitem_4, getitem_3)
-
-    class while_loop_cond_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
-            sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0);  arg4_1 = None
-
-            lt: "b8[]" = torch.ops.aten.lt.Scalar(arg0_1, sym_size_int_1);  arg0_1 = sym_size_int_1 = None
-            return lt
-
-    class while_loop_body_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
-            sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0)
-
-            rsub: "i64[]" = torch.ops.aten.rsub.Scalar(arg0_1, sym_size_int_1);  sym_size_int_1 = None
-            sub: "i64[]" = torch.ops.aten.sub.Tensor(rsub, 1);  rsub = None
-            _local_scalar_dense: "Sym(u7)" = torch.ops.aten._local_scalar_dense.default(sub);  sub = None
-            select: "f32[3, 3]" = torch.ops.aten.select.int(arg4_1, 0, _local_scalar_dense);  arg4_1 = _local_scalar_dense = None
-            t: "f32[3, 3]" = torch.ops.aten.t.default(arg6_1);  arg6_1 = None
-            t_1: "f32[3, 3]" = torch.ops.aten.t.default(t);  t = None
-            mm: "f32[3, 3]" = torch.ops.aten.mm.default(arg1_1, t_1);  t_1 = None
-            t_2: "f32[3, 3]" = torch.ops.aten.t.default(arg1_1)
-            mm_1: "f32[3, 3]" = torch.ops.aten.mm.default(t_2, select);  t_2 = None
-            t_3: "f32[3, 3]" = torch.ops.aten.t.default(mm_1);  mm_1 = None
-            sum_1: "f32[1, 3]" = torch.ops.aten.sum.dim_IntList(arg1_1, [0], True)
-            view: "f32[3]" = torch.ops.aten.view.default(sum_1, [3]);  sum_1 = None
-            t_4: "f32[3, 3]" = torch.ops.aten.t.default(t_3);  t_3 = None
-            mul_3: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, select)
-            mul_4: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, select);  arg1_1 = select = None
-            add_6: "f32[3, 3]" = torch.ops.aten.add.Tensor(mm, mul_4);  mm = mul_4 = None
-            add_7: "f32[3, 3]" = torch.ops.aten.add.Tensor(add_6, mul_3);  add_6 = mul_3 = None
-            add_8: "i64[]" = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
-            add_9: "f32[3]" = torch.ops.aten.add.Tensor(view, arg2_1);  view = arg2_1 = None
-            add_10: "f32[3, 3]" = torch.ops.aten.add.Tensor(t_4, arg3_1);  t_4 = arg3_1 = None
-            return (add_8, add_7, add_9, add_10)
-""",
-                    """\
+                """\
 class GraphModule(torch.nn.Module):
     def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
         clone: "f32[3, 3]" = torch.ops.aten.clone.default(tangents_1, memory_format = torch.contiguous_format);  tangents_1 = None
@@ -12255,7 +12327,6 @@ class GraphModule(torch.nn.Module):
             add_6: "f32[3, 3]" = torch.ops.aten.add.Tensor(t_4, arg3_1);  t_4 = arg3_1 = None
             return (add_4, add_3, add_5, add_6)
 """,
-                ),
             )
 
     def test_input_output_alias(self):
