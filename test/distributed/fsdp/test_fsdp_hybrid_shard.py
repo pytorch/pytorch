@@ -557,10 +557,16 @@ class TestHSDPSyncModuleStates(FSDPTestMultiThread):
 
 
 instantiate_device_type_tests(
-    TestFSDPHybridShard, globals(), except_for=("cpu",), allow_xpu=True
+    TestFSDPHybridShard,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestHSDPSyncModuleStates, globals(), except_for=("cpu",), allow_xpu=True
+    TestHSDPSyncModuleStates,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 if __name__ == "__main__":
