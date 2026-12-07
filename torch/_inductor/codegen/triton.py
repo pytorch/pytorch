@@ -484,8 +484,8 @@ class IndexingOptions:
 
     def block_shape(self) -> Sequence[int | str]:
         """Return the block shape of tl.load(ptr + index_str)."""
-        # Without dense indexing, expand_shape is unset and a constant mask hides
-        # the shape, so infer it from the index's variables.
+        # Prefer the shape indexing() broadcast to. If it set none, infer the shape
+        # from the index's variables, since a constant mask can hide it.
         return self.expand_shape or TritonSymbols.get_block_shape(self.index)
 
     def has_rmask(self) -> bool:
