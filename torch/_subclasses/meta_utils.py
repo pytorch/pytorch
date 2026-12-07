@@ -50,7 +50,11 @@ if TYPE_CHECKING:
 
     from torch._C._functorch import CInterpreter
     from torch._guards import Source
-    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from torch._subclasses.fake_tensor import (
+        CppFakeTensorMode,
+        FakeTensor,
+        FakeTensorMode,
+    )
 
     # Import here to avoid cycle
     # Import the following modules during type checking to enable code intelligence features,
@@ -748,7 +752,7 @@ class MetaTensorDesc(Generic[_TensorT]):
 
     ctx: object | None = None  # is_traceable_wrapper_subclass
     type: type | None = None  # is_traceable_wrapper_subclass
-    fake_mode: FakeTensorMode | None = None
+    fake_mode: FakeTensorMode | CppFakeTensorMode | None = None
     view_func: ViewFunc[Any] | None = None
     # level looks serializable, but actually it is meaningless without
     # the functorch_stack below
@@ -827,14 +831,20 @@ class MetaTensorDesc(Generic[_TensorT]):
 # FakeTensor as src, we MUST NOT run the copy/clone operation.  A better way
 # to do this would be to not use no_dispatch and instead just disable fake
 # tensor mode only (allowing for subclass dispatch to occur)
+# A cpp fake is a plain torch.Tensor (not a subclass), so the type check alone
+# misses it; is_fake_tensor catches both Python and cpp fakes.
 def _safe_copy(dst: torch.Tensor, src: torch.Tensor | None) -> None:
-    if type(src) is not torch.Tensor:
+    from torch._subclasses.fake_tensor import is_fake_tensor
+
+    if type(src) is not torch.Tensor or is_fake_tensor(src):
         return
     dst.copy_(src)
 
 
 def _safe_clone(src: torch.Tensor) -> torch.Tensor | None:
-    if type(src) is not torch.Tensor:
+    from torch._subclasses.fake_tensor import is_fake_tensor
+
+    if type(src) is not torch.Tensor or is_fake_tensor(src):
         return None
     return src.clone()
 
@@ -911,7 +921,7 @@ def _grad_context_compatible(
 # meta storages. This class will hold weak references to cached tensors
 # and tensor storages.
 class MetaConverter(Generic[_TensorT]):
-    def __init__(self, *, copy_data: bool = False) -> None:
+    def __init__(self, *, copy_data: bool = False, cpp_fakes: bool = False) -> None:
         # Maps MetaStorageId to UntypedStorage
         self.storage_memo: weakref.WeakValueDictionary[
             MetaStorageId, torch.UntypedStorage
@@ -930,6 +940,7 @@ class MetaConverter(Generic[_TensorT]):
         # bearing: FakeTensor relies on real tensor being set to exactly this
         # value
         self.copy_data = copy_data
+        self.cpp_fakes = cpp_fakes
         self.describer = MetaTensorDescriber(copy_data=copy_data)
 
     def successful(self) -> bool:
@@ -1085,7 +1096,14 @@ class MetaConverter(Generic[_TensorT]):
         source: Source | None,
         symbolic_context: SymbolicContext | None,
     ) -> _TensorT:
-        from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_real_tensor
+        from torch._subclasses.fake_tensor import (
+            is_fake_tensor,
+            is_python_fake_tensor,
+            maybe_get_fake_mode,
+            maybe_get_real_tensor,
+            maybe_set_fake_device,
+            maybe_set_real_tensor,
+        )
 
         callback: _MetaTensorCallbackOptDevice[_TensorT] = functools.partial(
             callback_, device=t.device
@@ -1414,9 +1432,43 @@ class MetaConverter(Generic[_TensorT]):
                     not t.is_traceable_wrapper_subclass
                     and not is_traceable_wrapper_subclass(base)
                 ):
+                    # as_strided() can't change dtype, so convert the base first.
+                    # The view replay path below must not do this: the view func
+                    # (e.g. view_as_real) already replays the dtype change.
+                    def is_c_of_r(
+                        complex_dtype: torch.dtype, real_dtype: torch.dtype
+                    ) -> bool:
+                        return (
+                            utils.is_complex_dtype(complex_dtype)
+                            and utils.corresponding_real_dtype(complex_dtype)
+                            == real_dtype
+                        )
+
+                    # Native fallback conversion excludes Fake, but dtype conversion
+                    # and view replay (below) need fake dispatch to wrap their Meta outputs.
+                    with (
+                        torch._C._SetExcludeDispatchKeyGuard(
+                            torch._C.DispatchKey.Fake, False
+                        )
+                        if self.cpp_fakes
+                        else contextlib.nullcontext()
+                    ):
+                        if base.dtype == t.dtype:
+                            pass
+                        elif is_c_of_r(base.dtype, t.dtype):
+                            base = self._checked_cast_tensor_t(torch.view_as_real(base))
+                        elif is_c_of_r(t.dtype, base.dtype):
+                            base = self._checked_cast_tensor_t(
+                                torch.view_as_complex(base)
+                            )
+                        else:
+                            # This is not guaranteed to succeed.  If it fails, it
+                            # means there is another dtype-converting view function
+                            # that hasn't been handled here
+                            base = self._checked_cast_tensor_t(base.view(t.dtype))
+
                     # Dense -> Dense view case uses as_strided() to construct view relationship.
                     # TODO: Change this logic to use view replay for consistency?
-                    # It's likely there is no view func available.
                     with maybe_suppress():
                         return self._checked_cast_tensor_t(
                             base.as_strided(sizes, strides, storage_offset)
@@ -1534,13 +1586,20 @@ class MetaConverter(Generic[_TensorT]):
                     raise AssertionError("t.view_func must not be None for view replay")
                 # NB: we do NOT suppress guards here, we need to remove ephemeral
                 # sources
-                fake_t = t.view_func.apply(
-                    t,
-                    base,
-                    # pyrefly: ignore[bad-argument-type]
-                    symint_visitor_fn,
-                    tensor_visitor_fn,
-                )
+                with (
+                    torch._C._SetExcludeDispatchKeyGuard(
+                        torch._C.DispatchKey.Fake, False
+                    )
+                    if self.cpp_fakes
+                    else contextlib.nullcontext()
+                ):
+                    fake_t = t.view_func.apply(
+                        t,
+                        base,
+                        # pyrefly: ignore[bad-argument-type]
+                        symint_visitor_fn,
+                        tensor_visitor_fn,
+                    )
 
                 # Ensure the output has symbolic shapes according to the outer symbolic context.
                 # These checks should simplify out any symbols created for closed-over view func
@@ -1596,8 +1655,7 @@ class MetaConverter(Generic[_TensorT]):
                         with torch.no_grad(), no_dispatch():
                             if not is_fake_tensor(r):
                                 raise AssertionError("Expected r to be a FakeTensor")
-                            # pyrefly: ignore[missing-attribute]
-                            r.real_tensor = _safe_clone(t.data)
+                            maybe_set_real_tensor(r, _safe_clone(t.data))
                     if not safe_is_leaf(r):
                         raise AssertionError(
                             "the callback you passed in doesn't detach"
@@ -1672,8 +1730,7 @@ class MetaConverter(Generic[_TensorT]):
                         with torch.no_grad(), no_dispatch():
                             if not is_fake_tensor(r):
                                 raise AssertionError("Expected r to be a FakeTensor")
-                            # pyrefly: ignore[missing-attribute]
-                            r.real_tensor = _safe_clone(t.data)
+                            maybe_set_real_tensor(r, _safe_clone(t.data))
                     if not safe_is_leaf(r):
                         raise AssertionError(
                             "the callback you passed in doesn't detach"
@@ -1724,8 +1781,7 @@ class MetaConverter(Generic[_TensorT]):
                             real_tensor = torch.empty_strided(
                                 t.size, t.stride, dtype=t.dtype, device=t.device
                             )
-                            # pyrefly: ignore[missing-attribute]
-                            r.real_tensor = real_tensor
+                            maybe_set_real_tensor(r, real_tensor)
                             if t.data is None:
                                 raise AssertionError(
                                     "t.data must not be None when copy_data is True"
@@ -1851,17 +1907,18 @@ class MetaConverter(Generic[_TensorT]):
                             )
                             if self.copy_data:
                                 with torch.no_grad(), no_dispatch():
-                                    r.real_tensor = torch.empty_strided(  # type: ignore[attr-defined]
+                                    real_tensor = torch.empty_strided(
                                         t.size,
                                         t.stride,
                                         dtype=t.dtype,
                                         device=t.device,
                                     )
+                                    maybe_set_real_tensor(r, real_tensor)
                                     if t.data is None:
                                         raise AssertionError(
                                             "t.data must not be None when copy_data is True"
                                         )
-                                    _safe_copy(r.real_tensor, t.data)  # type: ignore[attr-defined]
+                                    _safe_copy(real_tensor, t.data)
                         # pyrefly: ignore [bad-return]
                         return r
 
@@ -1929,15 +1986,6 @@ class MetaConverter(Generic[_TensorT]):
                             base_symbolic_context,
                         )
 
-                    def is_c_of_r(
-                        complex_dtype: torch.dtype, real_dtype: torch.dtype
-                    ) -> bool:
-                        return (
-                            utils.is_complex_dtype(complex_dtype)
-                            and utils.corresponding_real_dtype(complex_dtype)
-                            == real_dtype
-                        )
-
                     # In some situations, MetaConverter may be called in a
                     # context where autograd is disabled.  For the _is_view
                     # assert to pass, we have to setup the autograd view
@@ -1950,20 +1998,6 @@ class MetaConverter(Generic[_TensorT]):
                         torch._C.DispatchKey.ADInplaceOrView, False
                     )
                     try:
-                        if base.dtype == t.dtype:
-                            pass
-                        elif is_c_of_r(base.dtype, t.dtype):
-                            base = self._checked_cast_tensor_t(torch.view_as_real(base))
-                        elif is_c_of_r(t.dtype, base.dtype):
-                            base = self._checked_cast_tensor_t(
-                                torch.view_as_complex(base)
-                            )
-                        else:
-                            # This is not guaranteed to succeed.  If it fails, it
-                            # means there is another dtype-converting view function
-                            # that hasn't been handled here
-                            base = self._checked_cast_tensor_t(base.view(t.dtype))
-
                         # This is very tricky.  Naively, you might expect this
                         # to hold:
                         #
@@ -2026,7 +2060,7 @@ class MetaConverter(Generic[_TensorT]):
                             torch._C.DispatchKey.ADInplaceOrView, old_exclude
                         )
 
-                    r.fake_device = t.device  # type: ignore[attr-defined]
+                    maybe_set_fake_device(r, t.device)
 
                 else:
                     is_leaf = t.is_leaf
@@ -2077,8 +2111,7 @@ class MetaConverter(Generic[_TensorT]):
                                 real_tensor = torch.empty_strided(
                                     t.size, t.stride, dtype=t.dtype, device=t.device
                                 )
-                                # pyrefly: ignore[missing-attribute]
-                                r.real_tensor = real_tensor
+                                maybe_set_real_tensor(r, real_tensor)
                                 _safe_copy(real_tensor, t.data)
 
                     if not safe_is_leaf(r):
@@ -2224,7 +2257,6 @@ class MetaConverter(Generic[_TensorT]):
                             )
                             from torch._subclasses.fake_tensor import (
                                 in_kernel_invocation_manager,
-                                maybe_get_fake_mode,
                             )
 
                             mb_fake_mode = maybe_get_fake_mode(r)
@@ -2309,9 +2341,11 @@ class MetaConverter(Generic[_TensorT]):
             # See Note: [Creating symbolic nested int]
             if t.nested_int is not None:
                 # pyrefly: ignore [unbound-name]
-                if not is_fake_tensor(r):
-                    raise AssertionError("Expected r to be a FakeTensor for nested int")
-                # pyrefly: ignore [unbound-name, missing-attribute]
+                if not is_python_fake_tensor(r):
+                    raise RuntimeError(
+                        "Symbolic nested ints require a Python FakeTensor"
+                    )
+                # pyrefly: ignore [unbound-name]
                 r.nested_int_memo = r.fake_mode.create_symbolic_nested_int(
                     nt_tensor_id=t.nested_int
                 )

@@ -2,6 +2,7 @@
 
 import sys
 import time
+import unittest
 from statistics import mean
 from unittest.mock import patch
 
@@ -9,11 +10,7 @@ import torch
 import torch.nn as nn
 from torch import distributed as dist, Event
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.testing._internal.common_device_type import (
-    Capability,
-    instantiate_device_type_tests,
-    requires_capabilities,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
@@ -22,8 +19,6 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
-    TEST_XPU,
-    xfailIf,
 )
 
 
@@ -40,23 +35,22 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 class Layer(nn.Module):
-    def __init__(self, compute_cycles, has_params: bool, device_type: str):
+    def __init__(self, compute_cycles, has_params: bool):
         super().__init__()
         self.sleep_cycles = compute_cycles
-        self.device_type = device_type
         self.optional_param = None
         if has_params:
             self.optional_param = nn.Parameter(torch.rand(1))
 
     def forward(self, x):
         # Get 2 events.
-        self.e1 = Event(enable_timing=True)
-        self.e2 = Event(enable_timing=True)
+        self.e1 = Event(device=x.device, enable_timing=True)
+        self.e2 = Event(device=x.device, enable_timing=True)
 
         # Record the fake forward compute time.
         self.e1.record()
         if self.sleep_cycles > 0:
-            device_sleep(self.device_type, self.sleep_cycles)
+            device_sleep(x.device.type, self.sleep_cycles)
         if self.optional_param is not None:
             x = x + self.optional_param  # force the param to be part of the graph
         self.e2.record()
@@ -67,31 +61,18 @@ class Layer(nn.Module):
         return self.e1.elapsed_time(self.e2)
 
 
-def _create_model(compute_cycles, has_params: bool, device):
-    device_type = torch.device(device).type
+def _create_model(device, compute_cycles, has_params: bool):
     # Use `limit_all_gathers=False` since the timing being tested relies on the
     # CPU running ahead of the GPU
     model = FSDP(
         nn.Sequential(
-            FSDP(
-                Layer(compute_cycles, has_params, device_type),
-                limit_all_gathers=False,
-            ),
-            FSDP(
-                Layer(compute_cycles, has_params, device_type),
-                limit_all_gathers=False,
-            ),
-            FSDP(
-                Layer(compute_cycles, has_params, device_type),
-                limit_all_gathers=False,
-            ),
-            FSDP(
-                Layer(compute_cycles, has_params, device_type),
-                limit_all_gathers=False,
-            ),
+            FSDP(Layer(compute_cycles, has_params), limit_all_gathers=False),
+            FSDP(Layer(compute_cycles, has_params), limit_all_gathers=False),
+            FSDP(Layer(compute_cycles, has_params), limit_all_gathers=False),
+            FSDP(Layer(compute_cycles, has_params), limit_all_gathers=False),
         ),
         limit_all_gathers=False,
-    ).to(device_type)
+    ).to(device)
     return model
 
 
@@ -114,12 +95,21 @@ class Min10:
 class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @classmethod
+    def setUpClass(cls):
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use the current accelerator ({accelerator}), "
+                f"but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
+
     @property
     def world_size(self):
         return 1
 
     def _dist_train(self, device):
-        device_type = torch.device(device).type
         rank = self.rank
         world_size = self.world_size
         # Save the original torch.distributed.all_gather_single function since we will
@@ -128,11 +118,11 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
 
         def run(compute_cycles, all_gather_cycles):
             has_params = all_gather_cycles > 0
-            model = _create_model(compute_cycles, has_params, device)
+            model = _create_model(device, compute_cycles, has_params)
 
             # Get the input and sets the input's requires_grad to True because
             # we have a fake compute in the forward pass.
-            batch = torch.rand(1).to(device_type)
+            batch = torch.rand(1).to(device)
             batch.requires_grad = True
 
             # Run one dummy iteration to trigger the execution order validation
@@ -149,8 +139,8 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
             gpu_total = Min10()
             for _ in range(20):
                 # Get two events for measuring the overall time.
-                e1 = Event(enable_timing=True)
-                e2 = Event(enable_timing=True)
+                e1 = Event(device=device, enable_timing=True)
+                e2 = Event(device=device, enable_timing=True)
 
                 cpu_start = time.process_time()
 
@@ -159,7 +149,7 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
                 def _delayed_all_gather(*args, **kwargs):
                     nonlocal all_gather_called
                     all_gather_called = True
-                    device_sleep(device_type, all_gather_cycles)
+                    device_sleep(device.type, all_gather_cycles)
                     if not orig_all_gather:
                         raise AssertionError("Expected orig_all_gather to be truthy")
                     return orig_all_gather(*args, **kwargs)
@@ -210,7 +200,7 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
                 "gpu_total": gpu_total.avg(),
             }
 
-        sleep_cycles = int(100 * get_cycles_per_ms(device_type))
+        sleep_cycles = int(100 * get_cycles_per_ms(device.type))
 
         e1 = run(0, 0)  # no compute, no all-gather
         e2 = run(0, sleep_cycles)  # no compute, only all-gather
@@ -265,13 +255,11 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
             both = e4["gpu_total"]
             self.assertTrue(compute_only + all_gather_only > 1.1 * both)
 
-    @requires_capabilities(Capability.distributed.backend, Capability.distributed.fsdp)
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/1504
     @skip_if_lt_x_gpu(2)
     def test_forward_overlap(self, device):
-        device_type = torch.device(device).type
-        if not hasattr(torch.get_device_module(device_type), "_sleep"):
-            self.skipTest(f"{device_type} does not support device sleep")
+        device = torch.device(torch.device(device).type, self.rank)
+        if not hasattr(torch.get_device_module(device), "_sleep"):
+            self.skipTest(f"{device.type} does not support device sleep")
         self._dist_train(device)
 
 
@@ -284,7 +272,7 @@ class TestForwardOverlapWorldSizeTwo(TestForwardOverlapWorldSizeOne):
 instantiate_device_type_tests(
     TestForwardOverlapWorldSizeOne,
     globals(),
-    except_for=("cpu",),
+    except_for=["cpu"],
     allow_xpu=True,
 )
 if __name__ == "__main__":
