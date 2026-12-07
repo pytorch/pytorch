@@ -1015,7 +1015,7 @@ def _check_no_differentiable_outputs_fast(
         for jvp in jvps:
             if jvp.numel() == 0:
                 continue
-            if (jvp - torch.zeros_like(jvp)).abs().max() > nondet_tol:
+            if jvp.abs().max() > nondet_tol:
                 raise GradcheckError(
                     "Numerical gradient for function expected to be zero"
                 )
@@ -2180,10 +2180,14 @@ def _gradcheck_helper(
 
 
 def _gradgradcheck_fwd_over_fwd(
-    func, inputs, eps, atol, rtol, check_grad_dtypes, fast_mode
+    func, inputs, *, eps=1e-6, atol=1e-5, rtol=1e-3, fast_mode=False
 ):
-    _check_inputs(inputs)
+    """Compare nested JVPs against finite differences of the first JVP."""
+    inputs = _as_tuple(inputs)
     input_indices, primals = _get_inp_tensors(inputs)
+    if any(primal.layout != torch.strided for primal in primals):
+        raise ValueError("Forward-over-forward AD requires strided tensor inputs.")
+    _check_inputs(inputs)
     g_cpu = torch.Generator(device="cpu")
     tangents = tuple(
         torch.empty_like(x, device="cpu").normal_(generator=g_cpu).to(x.device)
@@ -2209,7 +2213,14 @@ def _gradgradcheck_fwd_over_fwd(
         full_inputs = list(inputs)
         for i, arg in zip(input_indices, args):
             full_inputs[i] = arg
-        return tuple(filter(_is_float_or_complex_tensor, _as_tuple(func(*full_inputs))))
+        outputs = _as_tuple(func(*full_inputs))
+        if not all(isinstance(output, torch.Tensor) for output in outputs):
+            raise ValueError(
+                "Forward-over-forward AD expects a Tensor or a flat tuple/list of Tensors."
+            )
+        if any(output.layout != torch.strided for output in outputs):
+            raise ValueError("Forward-over-forward AD requires strided tensor outputs.")
+        return tuple(filter(_is_float_or_complex_tensor, outputs))
 
     def first_jvp(*args):
         args = tuple(
@@ -2259,9 +2270,10 @@ def _gradgradcheck_fwd_over_fwd(
             # Both levels must use torch.func.jvp: low-level dual levels cannot nest.
             analytical = torch.func.jvp(first_jvp, real_inputs, outer_tangents)[1]
             for j, (actual, expected) in enumerate(zip(analytical, numerical[i])):
-                if check_grad_dtypes and actual.dtype != outputs[j].dtype:
+                if actual.dtype != outputs[j].dtype:
                     raise GradcheckError(
-                        "Forward-over-forward AD gradient has dtype mismatch."
+                        f"Forward-over-forward AD: output {j} tangent dtype "
+                        f"{actual.dtype} does not match first JVP dtype {outputs[j].dtype}."
                     )
                 expected = expected if fast_mode else expected[k]
                 actual = actual.reshape(-1)
@@ -2269,6 +2281,11 @@ def _gradgradcheck_fwd_over_fwd(
                 if not _allclose_with_type_promotion(actual, expected, rtol, tolerance):
                     raise GradcheckError(
                         "Forward-over-forward AD: "
+                        + (
+                            ""
+                            if fast_mode
+                            else f"input element {k} (real coordinates for complex inputs): "
+                        )
                         + _get_notallclose_msg(
                             actual,
                             expected,
@@ -2298,7 +2315,6 @@ def gradgradcheck(
     check_batched_grad: bool = False,
     check_fwd_over_rev: bool = False,
     check_rev_over_rev: bool = True,
-    check_fwd_over_fwd: bool = False,
     fast_mode: bool = False,
     masked: bool = False,
 ) -> bool:
@@ -2308,9 +2324,7 @@ def gradgradcheck(
     ``requires_grad=True``.
 
     This function checks that backpropagating through the gradients computed
-    to the given :attr:`grad_outputs` are correct. With :attr:`check_fwd_over_fwd`,
-    it also checks forward derivatives of a JVP with a fixed random input tangent
-    against finite differences of that JVP.
+    to the given :attr:`grad_outputs` are correct.
 
     The check between numerical and analytical gradients uses :func:`~torch.allclose`.
 
@@ -2351,12 +2365,6 @@ def gradgradcheck(
             are supported and treated as zeros
         check_batched_grad (bool, optional): if True, check if we can compute
             batched gradients using prototype vmap support. Defaults to False.
-        check_fwd_over_fwd (bool, optional): if True, check forward-over-forward
-            derivatives using :func:`torch.func.jvp`. Only inputs with
-            ``requires_grad=True`` are differentiated. Complex inputs are checked
-            in both real and imaginary directions. This check does not use
-            :attr:`grad_outputs` and requires the function to support nested
-            :func:`torch.func.jvp`. Defaults to False.
         fast_mode (bool, optional): if True, run a faster implementation of gradgradcheck that
             no longer computes the entire jacobian.
         masked (bool, optional): if True, the gradients of unspecified elements of
@@ -2364,9 +2372,9 @@ def gradgradcheck(
     Returns:
         True if all differences satisfy allclose condition
     """
-    if not (check_fwd_over_rev or check_rev_over_rev or check_fwd_over_fwd):
+    if not (check_fwd_over_rev or check_rev_over_rev):
         raise AssertionError(
-            "Expected at least one of check_fwd_over_rev, check_rev_over_rev or check_fwd_over_fwd to be True"
+            "Expected at least one of check_fwd_over_rev or check_rev_over_rev to be True"
         )
     if check_undefined_grad and not check_rev_over_rev:
         raise AssertionError(
@@ -2380,18 +2388,6 @@ def gradgradcheck(
     # assert not (check_batched_forward_grad and not check_fwd_over_rev), (
     #     "Setting check_batched_forward_grad=True requires check_fwd_over_rev to be True")
     tupled_inputs = _as_tuple(inputs)
-
-    if check_fwd_over_fwd:
-        try:
-            _gradgradcheck_fwd_over_fwd(
-                func, tupled_inputs, eps, atol, rtol, check_grad_dtypes, fast_mode
-            )
-        except GradcheckError:
-            if raise_exception:
-                raise
-            return False
-        if not (check_fwd_over_rev or check_rev_over_rev):
-            return True
 
     if grad_outputs is None:
         # If grad_outputs is not specified, create random Tensors of the same shape, type, and device as the outputs

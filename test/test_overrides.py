@@ -349,13 +349,7 @@ def implements_tensor_like(torch_function):
 def generate_tensor_like_torch_implementations():
     untested_funcs = []
     testing_overrides = get_testing_overrides()
-    # test/test_cpp_api_parity.py monkeypatches torch.nn to have a new
-    # function sample_functional.  Depending on what order you run pytest
-    # collection, this may trigger the error here.  This is a hack to fix
-    # the problem.  A more proper fix is to make the "not tested" check
-    # a test on its own, and to make sure the monkeypatch is only installed
-    # for the span of the relevant test (and deleted afterwards)
-    testing_ignore = {"sample_functional", "autocast"}
+    testing_ignore = {"autocast"}
     for namespace, funcs in get_overridable_functions().items():
         for func in funcs:
             if func not in testing_overrides and func.__name__ not in testing_ignore:
@@ -900,6 +894,31 @@ class TestTorchFunctionOverride(TestCase):
         self.assertNotIn('size', called_functions,
                          "size should not be called - we should use getitem, not convert to advanced indexing")
 
+    def test_l1_loss_forwards_weight(self):
+        """Regression test for gh-205006"""
+        recorded = []
+
+        class A(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else kwargs
+                if func is torch.nn.functional.l1_loss:
+                    recorded.append(dict(kwargs))
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **kwargs)
+
+        inp = torch.rand(4, 4)
+        tgt = torch.rand(4, 4)
+        w = torch.rand(4, 4).as_subclass(A)
+        out = torch.nn.functional.l1_loss(inp, tgt, weight=w, reduction="mean")
+
+        self.assertTrue(recorded, "F.l1_loss did not dispatch through __torch_function__")
+        for kwargs in recorded:
+            self.assertIs(kwargs["weight"], w)
+        with torch._C.DisableTorchFunctionSubclass():
+            expected = torch.sum(torch.abs(inp - tgt) * w) / torch.sum(w)
+        self.assertEqual(out, expected)
+
 
 def generate_tensor_like_override_tests(cls):
     from torch.testing._internal.generated.annotated_fn_args import annotated_args
@@ -956,8 +975,6 @@ def generate_tensor_like_override_tests(cls):
                 return None
             elif arg_type == "ScalarType":
                 return torch.float32
-            elif arg_type == "c10::string_view":
-                return ""
             elif arg_type in ("std::string_view", "::std::string_view"):
                 return ""
             elif arg_type == "SymInt":
@@ -1168,6 +1185,7 @@ def wrap(v):
         return type(v)(wrap(vi) for vi in v)
 
     return Wrapper(v) if isinstance(v, torch.Tensor) else v
+
 
 class TestEinsumOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1468,6 +1486,20 @@ class TestTorchFunctionWarning(TestCase):
         result2 = torch.abs(b)
         self.assertEqual(result1, torch.tensor(99.0))
         self.assertEqual(result2, torch.tensor(99.0))
+
+class TestTestingOverrides(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_signatures_match_docs(self):
+        # See https://github.com/pytorch/pytorch/issues/81323
+        overrides = get_testing_overrides()
+        expected = {
+            torch.Tensor.size: "(self, dim=None)",
+            torch.Tensor.permute: "(self, *dims)",
+            torch.permute: "(input, dims)",
+        }
+        for func, signature in expected.items():
+            self.assertEqual(str(inspect.signature(overrides[func])), signature)
 
 class TestDisabledUserWarnings(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1995,6 +2027,12 @@ class TestTorchFunctionRedispatch(TestCase):
         call_log_str = '\n'.join(f"{entry[0]}" for entry in filtered)
         self.assertExpectedInline(call_log_str, """bar""")
 
+    def test_const_data_ptr(self):
+        x = torch.ones(1)
+        wrapped = RedispatchTensor(x)
+        self.assertEqual(wrapped.const_data_ptr(), x.const_data_ptr())
+        self.assertEqual(len(wrapped.call_log), 1)
+
     def test_skip_to_inner(self):
         call_log = []
         x = RedispatchTensor(torch.full((1,), 1), call_log=call_log)
@@ -2060,7 +2098,7 @@ TensorBase.add: (<class 'torch.testing._internal.common_subclass.RedispatchTenso
 class TestTorchFunctionRedispatchOpsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @ops(op_db)
+    @ops([op for op in op_db if not op.has_nondeterministic_output])
     @skipOps({
         # Disabled due to CI failures; see #190241
         skip("nn.functional.conv_transpose3d", dtypes=(torch.float16, torch.bfloat16, torch.complex32)),
@@ -2068,11 +2106,6 @@ class TestTorchFunctionRedispatchOpsDevice(TestCase):
         # see https://github.com/intel/torch-xpu-ops/issues/5049
         skip("__rmatmul__", device_type="xpu", dtypes=(torch.int8, torch.uint8)),
         skip("tensordot", device_type="xpu", dtypes=(torch.int8, torch.uint8)),
-        # Flaky numerical precision failure on XPU with float16;
-        # see https://github.com/intel/torch-xpu-ops/issues/5050
-        skip("nn.functional.linear_cross_entropy", device_type="xpu", dtypes=(torch.float16,)),
-        skip("nn.functional.linear_cross_entropy", "chunked", device_type="xpu", dtypes=(torch.float16,)),
-        skip("nn.functional.linear_cross_entropy", "chunked_none", device_type="xpu", dtypes=(torch.float16,)),
     })
     def test_redispatch(self, device, dtype, op):
         if op.has_nondeterministic_output:

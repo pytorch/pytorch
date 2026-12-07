@@ -21,7 +21,7 @@ from torch._functorch.vmap import (
     wrap_batched,
 )
 from torch._ops import HigherOrderOperator
-from torch.autograd.forward_ad import _set_fwd_grad_enabled, unpack_dual
+from torch.autograd.forward_ad import _set_fwd_grad_enabled
 
 
 if TYPE_CHECKING:
@@ -152,13 +152,8 @@ def generate_single_level_function(
 
     # jvp is only used if the transform is TransformType.Jvp
     def jvp(ctx: Any, *tangents: Any) -> Any:
-        # Only exclude the current level when differentiating the JVP rule.
-        saved_tensors = pytree.tree_map_only(
-            torch.Tensor, lambda x: unpack_dual(x).primal, ctx.saved_tensors
-        )
-        wrapped_ctx = CtxWithSavedTensors(ctx, saved_tensors)
-        with _set_fwd_grad_enabled(True):
-            return autograd_function.jvp(wrapped_ctx, *tangents)
+        result = autograd_function.jvp(ctx, *tangents)
+        return result
 
     # This is the sequence of magic words to dynamically generate a Subclass with
     # a given name. A Tensor's .grad_fn field has a class name that is the original
@@ -826,6 +821,7 @@ class AutogradFunctionApply(HigherOrderOperator):
         dirty_idx_set = set(dirty_idx)
         non_differentiable_idx = fwd_kwargs["non_differentiable_idx"]
         saved_for_backward_idx = fwd_kwargs["saved_for_backward_idx"]
+        output_grad_dtypes = fwd_kwargs.get("output_grad_dtypes")
 
         class ApplyTemplate(torch.autograd.Function):
             @staticmethod
@@ -867,6 +863,10 @@ class AutogradFunctionApply(HigherOrderOperator):
                     ctx.mark_non_differentiable(
                         *selected_outputs(non_differentiable_idx)
                     )
+
+                # If users call ctx.set_output_grad_dtype() in the original fwd function.
+                if output_grad_dtypes is not None:
+                    ctx.set_output_grad_dtype(*output_grad_dtypes)
 
             @staticmethod
             def backward(ctx: Any, *grad: Any) -> Any:

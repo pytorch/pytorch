@@ -82,6 +82,7 @@ class DecorateInfo:
         "cls_name",
         "test_name",
         "device_type",
+        "excluded_device_types",
         "dtypes",
         "active_if",
     ]
@@ -93,6 +94,7 @@ class DecorateInfo:
         test_name=None,
         *,
         device_type=None,
+        excluded_device_types=(),
         dtypes=None,
         active_if=True,
     ):
@@ -104,6 +106,7 @@ class DecorateInfo:
         self.cls_name = cls_name
         self.test_name = test_name
         self.device_type = device_type
+        self.excluded_device_types = excluded_device_types
         self.dtypes = dtypes
         self.active_if = active_if
 
@@ -127,6 +130,7 @@ class DecorateInfo:
             and (self.cls_name is None or self.cls_name == cls_name)
             and (self.test_name is None or self.test_name == test_name)
             and device_type_matched
+            and device_type not in self.excluded_device_types
             and (self.dtypes is None or dtype in self.dtypes)
             # Support callables over kwargs to determine if the decorator is active.
             and (
@@ -718,9 +722,6 @@ class OpInfo:
 
     # function to generate inputs that will throw errors
     error_inputs_func: Callable = None
-
-    # additional boundary samples for numerical derivative checks
-    derivative_inputs_func: Callable = None
 
     # function to generate sparse (coo, csr, csc, bsr, bsc) inputs that will throw errors
     error_inputs_sparse_func: Callable = None
@@ -1470,25 +1471,6 @@ def test_foo(self, device, dtype, op):
         return TrackedInputIter(
             iter(references),
             "reference input",
-            item_callback=self._sample_callback_fn(use_subtests, device),
-            set_seed=set_seed,
-            restrict_to_index=OPINFO_SAMPLE_INPUT_INDEX,
-        )
-
-    def derivative_inputs(self, device, dtype, requires_grad=False, **kwargs):
-        """Returns boundary samples used only by numerical derivative tests."""
-        set_seed = kwargs.pop("set_seed", True)
-        use_subtests = kwargs.pop("use_subtests", False)
-        samples = (
-            ()
-            if self.derivative_inputs_func is None
-            else self.derivative_inputs_func(
-                self, device, dtype, requires_grad, **kwargs
-            )
-        )
-        return TrackedInputIter(
-            iter(samples),
-            "derivative input",
             item_callback=self._sample_callback_fn(use_subtests, device),
             set_seed=set_seed,
             restrict_to_index=OPINFO_SAMPLE_INPUT_INDEX,
