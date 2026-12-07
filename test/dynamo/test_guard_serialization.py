@@ -6,6 +6,7 @@ import cmath
 import collections
 import copyreg
 import dataclasses
+import datetime
 import enum
 import functools
 import gc
@@ -1141,6 +1142,15 @@ class _MappingCallable:
         return type(self), (self.cfg,)
 
 
+class _ReductionItemReader:
+    def append(self, mapping):
+        self.mapping = mapping
+        self.payload = mapping["payload"][0]
+
+    def __setitem__(self, key, value):
+        self.append(value)
+
+
 class _SlottedMappingHolder:
     __slots__ = ("cfg", "loss")
 
@@ -1771,6 +1781,10 @@ if isinstance(_generic_class_getitem, types.ClassMethodDescriptorType):
     _RAW_DESCRIPTORS.append(_generic_class_getitem)
 
 
+class _FrozenSetSubclass(frozenset):
+    pass
+
+
 class _ODictSubclass(collections.OrderedDict):
     __slots__ = ("slot",)
 
@@ -1919,6 +1933,613 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         self.assertIs(saved["unused"]["key"], _Mode.FAST)
         self.assertIsInstance(saved["unused"]["lock"], _Missing)
 
+    @parametrize("mapping_first", [False, True])
+    @parametrize("carrier_type", [None, slice, dict])
+    def test_custom_reducer_keeps_external_dictionary(
+        self, mapping_first, carrier_type
+    ):
+        mapping = {"token": DictionaryToken(value=17)}
+        reader = _MappingCallable({"token": DictionaryToken(value=0)})
+        dictionaries = [mapping]
+        if carrier_type is dict:
+            carrier = {reader: None}
+            dictionaries.append(carrier)
+        else:
+            carrier = slice(reader) if carrier_type is slice else reader
+        scope = {"mapping": mapping, "carrier": carrier}
+        if not mapping_first:
+            scope = dict(reversed(scope.items()))
+        with mock.patch.object(
+            _MappingCallable, "__reduce__", return_value=(_MappingCallable, (mapping,))
+        ) as reduce:
+            saved = self._roundtrip_pruned(scope, dictionaries)
+        reduce.assert_called_once()
+        restored = saved["carrier"]
+        if carrier_type is dict:
+            restored = next(iter(restored))
+        elif carrier_type is slice:
+            restored = restored.stop
+        self.assertIs(restored.cfg, saved["mapping"])
+        self.assertEqual(restored(), 17)
+
+    @parametrize("mapping_first", [False, True])
+    @parametrize(
+        "carrier",
+        [
+            slice(17),
+            filter(None, ()),
+            range(17),
+            types.SimpleNamespace(),
+            datetime.date(2000, 1, 17),
+        ],
+    )
+    def test_registered_reducer_keeps_external_dictionary(self, mapping_first, carrier):
+        mapping = {"token": DictionaryToken(value=17)}
+        carrier_type = type(carrier)
+        calls = []
+
+        def reduce(obj):
+            calls.append(obj)
+            del copyreg.dispatch_table[carrier_type]
+            return _MappingCallable, (mapping,)
+
+        scope = {"mapping": mapping, "carrier": carrier}
+        if not mapping_first:
+            scope = dict(reversed(scope.items()))
+        with mock.patch.dict(copyreg.dispatch_table, {carrier_type: reduce}):
+            saved = self._roundtrip_pruned(scope, [mapping])
+        self.assertEqual(calls, [carrier])
+        self.assertIs(saved["carrier"].cfg, saved["mapping"])
+        self.assertEqual(saved["carrier"](), 17)
+
+    @parametrize("carrier_first", [False, True])
+    @parametrize("registered", [False, True])
+    def test_reducer_keeps_transitive_dictionary_dependencies(
+        self, carrier_first, registered
+    ):
+        cfg = {"token": DictionaryToken(value=17)}
+        reader = _MappingCallable({"token": DictionaryToken(value=0)})
+        outer = {"reader": reader}
+        cfg["outer"] = outer
+        carrier = _ReducesToACall()
+        scope = {"outer": outer, "cfg": cfg, "carrier": carrier}
+        if carrier_first:
+            scope = dict(reversed(scope.items()))
+
+        reduce_carrier = mock.Mock(return_value=(dict, (outer,)))
+        patch_carrier = (
+            mock.patch.dict(copyreg.dispatch_table, {type(carrier): reduce_carrier})
+            if registered
+            else mock.patch.object(type(carrier), "__reduce__", reduce_carrier)
+        )
+        with (
+            patch_carrier,
+            mock.patch.object(
+                _MappingCallable, "__reduce__", return_value=(_MappingCallable, (cfg,))
+            ) as reduce_reader,
+        ):
+            saved = self._roundtrip_pruned(scope, [outer, cfg])
+        reduce_carrier.assert_called_once()
+        reduce_reader.assert_called_once()
+        restored = saved["outer"]["reader"]
+        self.assertIs(saved["carrier"]["reader"], restored)
+        self.assertIs(restored.cfg, saved["cfg"])
+        self.assertIs(restored.cfg["outer"], saved["outer"])
+        self.assertEqual(restored(), 17)
+
+    @parametrize("reader_type", [_MappingCallable, _ReducedModule])
+    def test_only_serialized_attributes_use_registered_reducers(self, reader_type):
+        mapping = {"token": DictionaryToken(value=17)}
+        reader = reader_type({"token": DictionaryToken(value=0)})
+        reader.cfg = types.SimpleNamespace()
+        reader.discarded = range(4)
+        select = mock.Mock(return_value=(dict, (mapping,)))
+        discard = mock.Mock(
+            side_effect=AssertionError("discarded attribute was reduced")
+        )
+        with mock.patch.dict(
+            copyreg.dispatch_table, {types.SimpleNamespace: select, range: discard}
+        ):
+            saved = self._roundtrip_pruned(
+                {"mapping": mapping, "reader": reader}, [mapping]
+            )
+        select.assert_called_once_with(reader.cfg)
+        discard.assert_not_called()
+        self.assertIs(saved["reader"].cfg["token"], saved["mapping"]["token"])
+        self.assertEqual(saved["reader"].cfg["token"].value, 17)
+
+    def test_ignored_registered_reducers(self):
+        mapping = {"token": [17]}
+        carrier = itertools.count(2, 3)
+        scope = {"mapping": mapping, "counter": carrier, "fn": global_add}
+        reduce = mock.Mock(side_effect=AssertionError("unexpected registered reducer"))
+        reducers = dict.fromkeys(
+            (dict, list, type, types.FunctionType, type(carrier)), reduce
+        )
+        with mock.patch.dict(copyreg.dispatch_table, reducers):
+            saved = self._roundtrip_pruned(scope, [mapping])
+        reduce.assert_not_called()
+        self.assertEqual(next(saved["counter"]), 2)
+        self.assertIs(saved["fn"], global_add)
+
+    @parametrize("sequence", [list, tuple])
+    @parametrize("direction", [iter, reversed])
+    def test_iterator_keeps_reducer_dependencies_and_position(
+        self, sequence, direction
+    ):
+        mapping = {"token": DictionaryToken(value=17)}
+        reader = _MappingCallable(mapping)
+        carrier = direction(sequence((None, reader, None)))
+        self.assertIsNone(next(carrier))
+
+        scope = {"mapping": mapping, "carrier": carrier}
+        saved = self._roundtrip_pruned(scope, [mapping])
+        restored, tail = saved["carrier"]
+        self.assertIsNone(tail)
+        self.assertIs(restored.cfg, saved["mapping"])
+        self.assertEqual(restored(), 17)
+        self.assertIs(next(carrier), reader)
+
+    @parametrize("factory", [enumerate, zip, map, filter])
+    def test_wrapped_iterator_keeps_reducer_dependencies(self, factory):
+        mapping = {"token": DictionaryToken(value=17)}
+        reader = _MappingCallable(mapping)
+        source = iter((reader, reader))
+        if factory is map:
+            carrier = map(_MappingCallable.__call__, source)
+        elif factory is filter:
+            carrier = filter(None, source)
+        else:
+            carrier = factory(source)
+        next(carrier)
+        scope = {"mapping": mapping, "carrier": carrier}
+        saved = self._roundtrip_pruned(scope, [mapping])
+        result = next(saved["carrier"])
+        if factory is map:
+            self.assertEqual(result, 17)
+        else:
+            restored = result if factory is filter else result[-1]
+            self.assertIs(restored.cfg, saved["mapping"])
+            self.assertEqual(restored(), 17)
+        self.assertIsNone(next(saved["carrier"], None))
+        self.assertIs(next(source), reader)
+
+    @parametrize("sequence", [list, tuple])
+    @parametrize("position", ["active", "last", "stopped"])
+    def test_reverse_iterator_visits_only_its_pickled_sequence(
+        self, sequence, position
+    ):
+        value = UnpicklableDefault()
+        carrier = reversed(sequence([value]))
+        if position != "active":
+            self.assertIs(next(carrier), value)
+        if position == "stopped":
+            self.assertIsNone(next(carrier, None))
+
+        mapping = {"unused": object()}
+        scope = {"mapping": mapping, "carrier": carrier}
+        # Some Python versions retain the sequence until next() observes exhaustion.
+        if carrier.__reduce__()[1][0]:
+            with self.assertRaisesRegex(
+                RuntimeError, "unrelated default cannot pickle"
+            ):
+                self._roundtrip_pruned(scope, [mapping])
+        else:
+            saved = self._roundtrip_pruned(scope, [mapping])
+            self.assertEqual(list(saved["carrier"]), [])
+
+    def test_bound_reduction_callable_keeps_dictionary_values(self):
+        mapping = {"payload": [17]}
+        scope = {"mapping": mapping, "reader": _ReductionItemReader()}
+        with mock.patch.object(
+            _ReductionItemReader, "__reduce__", return_value=(mapping.copy, ())
+        ):
+            saved = self._roundtrip_pruned(scope, [mapping])
+        self.assertEqual(saved["reader"], mapping)
+        self.assertIs(saved["reader"]["payload"], saved["mapping"]["payload"])
+
+    @parametrize("mapping_first", [False, True])
+    @parametrize("slot", ["list", "dict"])
+    def test_reduction_items_keep_external_dictionary(self, slot, mapping_first):
+        mapping = {"payload": [17]}
+        reader = _ReductionItemReader()
+        scope = {"mapping": mapping, "reader": reader}
+        if not mapping_first:
+            scope = dict(reversed(scope.items()))
+        items = iter((mapping,) if slot == "list" else (("key", mapping),))
+        reduction = (_ReductionItemReader, (), None)
+        reduction += (items,) if slot == "list" else (None, items)
+        with mock.patch.object(
+            _ReductionItemReader, "__reduce__", return_value=reduction
+        ) as reduce:
+            saved = self._roundtrip_pruned(scope, [mapping])
+        reduce.assert_called_once()
+        self.assertIs(saved["reader"].mapping, saved["mapping"])
+        self.assertEqual(saved["reader"].payload, 17)
+        self.assertEqual(list(items), [])
+
+    @parametrize("container", [list, tuple, dict, OrderedDict])
+    def test_reduction_items_skip_consumed_entries(self, container):
+        mapping = {"payload": [17]}
+        discarded = range(4)
+        if container in (list, tuple):
+            items = iter(container((discarded, mapping)))
+            reduction = (_ReductionItemReader, (), None, items)
+        else:
+            items = iter(container(skipped=discarded, kept=mapping).items())
+            reduction = (_ReductionItemReader, (), None, None, items)
+        next(items)
+        reduce_discarded = mock.Mock(
+            side_effect=AssertionError("consumed item reduced")
+        )
+        with (
+            mock.patch.dict(copyreg.dispatch_table, {range: reduce_discarded}),
+            mock.patch.object(
+                _ReductionItemReader, "__reduce__", return_value=reduction
+            ),
+        ):
+            saved = self._roundtrip_pruned(
+                {"mapping": mapping, "reader": _ReductionItemReader()}, [mapping]
+            )
+        reduce_discarded.assert_not_called()
+        self.assertIs(saved["reader"].mapping, saved["mapping"])
+        self.assertEqual(saved["reader"].payload, 17)
+        self.assertIsNone(next(items, None))
+
+    def test_ordered_reduction_items_with_scalar_keys_are_portable(self):
+        mapping = {"payload": [17]}
+        items = iter(
+            OrderedDict(((None, range(4)), (2, mapping), ("last", mapping))).items()
+        )
+        next(items)
+        reduction = (dict, (), None, None, items)
+        with (
+            mock.patch.dict(
+                copyreg.dispatch_table, {range: mock.Mock(side_effect=AssertionError)}
+            ),
+            mock.patch.object(
+                _ReductionItemReader, "__reduce__", return_value=reduction
+            ),
+        ):
+            saved = self._roundtrip_pruned(
+                {"mapping": mapping, "reader": _ReductionItemReader()}, [mapping]
+            )
+        self.assertEqual(list(saved["reader"]), [2, "last"])
+        self.assertIs(saved["reader"][2], saved["mapping"])
+        self.assertIs(saved["reader"]["last"], saved["mapping"])
+        self.assertEqual(saved["mapping"]["payload"], [17])
+        self.assertEqual(list(items), [])
+
+    @parametrize("ordered", [False, True])
+    def test_item_callbacks_do_not_change_preceding_sibling(self, ordered):
+        def dump(prune):
+            observed = [2]
+            child = DictionaryToken()
+
+            def hash_key(obj):
+                observed[0] = 9
+                return object.__hash__(obj)
+
+            def reduce_child(obj):
+                observed[0] = 9
+                return int, (5,)
+
+            mapping = OrderedDict([(child, child)])
+            reader = _ReductionItemReader()
+            entries = iter(mapping.values()) if ordered else iter([child])
+            scope = {"observed": observed, "mapping": {}, "reader": reader}
+            with (
+                mock.patch.object(DictionaryToken, "__hash__", hash_key),
+                mock.patch.dict(
+                    copyreg.dispatch_table, {DictionaryToken: reduce_child}
+                ),
+                mock.patch.object(
+                    _ReductionItemReader,
+                    "__reduce__",
+                    return_value=(list, (), None, entries),
+                ),
+            ):
+                if not prune:
+                    return pickle.loads(pickle.dumps(scope))
+                return self._roundtrip_pruned(scope, [scope["mapping"]])
+
+        expected = dump(False)
+        self.assertEqual(expected["observed"], [2])
+        self.assertEqual(dump(True), expected)
+
+    @parametrize(
+        "holder_type", [list, collections.deque, DictionaryToken, _SlottedMappingHolder]
+    )
+    def test_reducer_cannot_silently_change_preceding_state(self, holder_type):
+        observed = holder_type()
+        if holder_type is list or holder_type is collections.deque:
+            observed.append(2)
+        else:
+            observed.cfg = 2
+        child = _ReducesToACall()
+        scope = {"observed": observed, "mapping": {}, "container": [child]}
+
+        def reduce_child(obj):
+            if holder_type is collections.deque:
+                observed.__init__([2], maxlen=3)
+            elif holder_type is list:
+                observed[0] = 9
+            else:
+                observed.cfg = 9
+            return int, (5,)
+
+        with mock.patch.dict(copyreg.dispatch_table, {type(child): reduce_child}):
+            saved = pickle.loads(pickle.dumps(scope))["observed"]
+            if holder_type is collections.deque:
+                self.assertIsNone(saved.maxlen)
+                observed.__init__([2])
+            elif holder_type is list:
+                self.assertEqual(saved, [2])
+                observed[0] = 2
+            else:
+                self.assertEqual(saved.cfg, 2)
+                observed.cfg = 2
+            with self.assertRaisesRegex(
+                PackageError, "changed previously visited guard state"
+            ):
+                self._roundtrip_pruned(scope, [scope["mapping"]], child)
+
+    @parametrize("registered", [False, True])
+    def test_reduction_items_and_state_follow_pickle_order(self, registered):
+        tokens = [DictionaryToken(n=i) for i in range(1, 5)]
+        calls = []
+
+        def reduce_token(token):
+            calls.append(token.n)
+            return int, (10 * token.n + len(calls),)
+
+        def reduce_carrier(obj):
+            return (
+                list,
+                ([tokens[0]],),
+                [tokens[3]],
+                iter(tokens[1:3]),
+                None,
+                list.extend,
+            )
+
+        carrier = _ReducesToACall()
+        scope = {"mapping": {"unused": object()}, "carrier": carrier}
+        reducers = {DictionaryToken: reduce_token}
+        if registered:
+            reducers[type(carrier)] = reduce_carrier
+        with (
+            mock.patch.dict(copyreg.dispatch_table, reducers),
+            mock.patch.object(type(carrier), "__reduce__", reduce_carrier),
+        ):
+            expected = pickle.loads(pickle.dumps(carrier))
+            calls.clear()
+            saved = self._roundtrip_pruned(scope, [scope["mapping"]])
+        self.assertEqual(expected, [11, 22, 33, 44])
+        self.assertEqual(saved["carrier"], expected)
+        self.assertEqual(calls, [1, 2, 3, 4])
+
+    @parametrize("container", [dict, OrderedDict, _ODictSubclass, list, tuple])
+    @parametrize("as_root", [False, True])
+    def test_nested_reduction_children_follow_pickle_order(self, container, as_root):
+        tokens = [DictionaryToken(n=i) for i in range(8)]
+        content = (
+            container(zip(tokens[1:5:2], tokens[2:5:2]))
+            if issubclass(container, dict)
+            else container(tokens[1:5])
+        )
+        if issubclass(container, OrderedDict):
+            content.move_to_end(tokens[1])
+        before, after = tokens[0], tokens[-1]
+        carrier = _ReducesToACall()
+        scope = {
+            "before": before,
+            "middle": content if as_root else carrier,
+            "after": after,
+        }
+        calls = []
+
+        def reduce_token(obj):
+            calls.append(obj.n)
+            return int, (obj.n * 10 + len(calls),)
+
+        with mock.patch.dict(
+            copyreg.dispatch_table,
+            {
+                DictionaryToken: reduce_token,
+                type(carrier): lambda obj: (container, (content,)),
+            },
+        ):
+            expected = pickle.loads(pickle.dumps(scope))
+            order = list(calls)
+            calls.clear()
+            track = container is dict or (
+                issubclass(container, OrderedDict) and as_root
+            )
+            dictionaries = [content] if track else [{}]
+            saved = self._roundtrip_pruned(scope, dictionaries, *tokens)
+        self.assertEqual(calls, order)
+        self.assertEqual(saved, expected)
+
+    def test_mapping_preserves_instance_dictionary_reducer(self):
+        holder = PlainDict()
+        holder.__dict__ = OrderedDict(value=1, unused=range(3))
+
+        def reduce_attrs(attrs):
+            return dict, ({"value": sum(attrs["unused"])},)
+
+        with mock.patch.dict(copyreg.dispatch_table, {OrderedDict: reduce_attrs}):
+            expected = pickle.loads(pickle.dumps(holder))
+            saved = self._roundtrip_pruned({"holder": holder}, [holder])["holder"]
+        self.assertEqual(expected.value, 3)
+        self.assertEqual(vars(saved), vars(expected))
+
+    @parametrize("cls", [OrderedDict, DictionaryToken])
+    def test_sibling_registers_reducer(self, cls):
+        first = cls(a=1, b=2)
+        last = cls(c=3)
+        if cls is OrderedDict:
+            first.move_to_end("a")
+        replace = mock.Mock(return_value=(int, (7,)))
+
+        def register(obj):
+            copyreg.pickle(cls, replace)
+            return int, (3,)
+
+        scope = {
+            "first": first,
+            "register": _ReducesToACall(),
+            "last": last,
+            "alias": first,
+        }
+        with mock.patch.dict(copyreg.dispatch_table, {_ReducesToACall: register}):
+            saved = self._roundtrip_pruned(
+                scope, [last] if cls is OrderedDict else [{}]
+            )
+        replace.assert_called_once_with(last)
+        self.assertIs(saved["first"], saved["alias"])
+        if cls is OrderedDict:
+            self.assertEqual(list(saved["first"].items()), list(first.items()))
+        else:
+            self.assertEqual(vars(saved["first"]), vars(first))
+        self.assertEqual(saved["last"], 7)
+
+    def test_bounded_deque_with_pruned_sibling(self):
+        queue = collections.deque([1, 2, 3], maxlen=2)
+        tail = iter(queue)
+        self.assertEqual(next(tail), 2)
+        unused = {"lock": threading.Lock()}
+        saved = self._roundtrip_pruned(
+            {"q": queue, "tail": tail, "unused": unused}, [unused]
+        )
+        self.assertEqual(saved["q"].maxlen, 2)
+        self.assertEqual(list(saved["q"]), [2, 3])
+        self.assertEqual(list(saved["tail"]), [3])
+        self.assertEqual(list(tail), [3])
+        self.assertIsInstance(saved["unused"]["lock"], _Missing)
+
+    @parametrize("as_arg", [False, True])
+    @parametrize("sequence", [list, collections.deque])
+    def test_reduction_item_iterator_alias_keeps_pickle_position(
+        self, as_arg, sequence
+    ):
+        carrier = _ReducesToACall()
+        scope = {"mapping": {}, "carrier": carrier}
+
+        def roundtrip(prune):
+            items = iter(sequence([1, 2, 3]))
+            next(items)
+            args = ([items],) if as_arg else ()
+            scope["alias"] = items
+            with mock.patch.object(
+                type(carrier), "__reduce__", return_value=(list, args, None, items)
+            ):
+                if prune:
+                    saved = self._roundtrip_pruned(scope, [scope["mapping"]])
+                else:
+                    saved = pickle.loads(pickle.dumps(scope))
+            if as_arg:
+                self.assertIs(saved["carrier"][0], saved["alias"])
+            return saved["carrier"][int(as_arg) :], list(saved["alias"])
+
+        self.assertEqual(roundtrip(True), roundtrip(False))
+
+    def test_reducer_saves_state_setter_before_state(self):
+        carrier = _ReducesToACall()
+        state = DictionaryToken()
+        setter = _MappingCallable({"token": DictionaryToken(value=0)})
+        calls = []
+
+        def reduce_setter(obj):
+            calls.append("setter")
+            return getattr, (list, "extend")
+
+        def reduce_state(obj):
+            calls.append("state")
+            return int, (len(calls),)
+
+        with mock.patch.dict(
+            copyreg.dispatch_table,
+            {
+                type(carrier): lambda _: (list, (), [state], None, None, setter),
+                type(setter): reduce_setter,
+                type(state): reduce_state,
+            },
+        ):
+            expected = pickle.loads(pickle.dumps(carrier))
+            calls.clear()
+            scope = {"mapping": {}, "carrier": carrier}
+            saved = self._roundtrip_pruned(scope, [scope["mapping"]])
+        self.assertEqual(calls, ["setter", "state"])
+        self.assertEqual(saved["carrier"], expected)
+
+    @parametrize("reverse", [False, True])
+    @parametrize("view", ["keys", "values", "items"])
+    def test_ordered_reduction_items_preserve_callback_order(self, reverse, view):
+        events = []
+
+        def hash_key(obj):
+            events.append(("hash", obj.n))
+            return obj.n
+
+        def reduce_token(obj):
+            events.append(("reduce", obj.n))
+            return int, (obj.n * 100 + len(events),)
+
+        def dump(prune):
+            entries = getattr(mapping, view)()
+            iterator = reversed(entries) if reverse else iter(entries)
+            next(iterator)
+            reduction = (
+                (dict, (), None, None, iterator)
+                if view == "items"
+                else (list, (), None, iterator)
+            )
+            events.clear()
+            with mock.patch.object(
+                _ReductionItemReader, "__reduce__", return_value=reduction
+            ):
+                reader = _ReductionItemReader()
+                if prune:
+                    scope = {"mapping": {}, "reader": reader}
+                    result = self._roundtrip_pruned(scope, [scope["mapping"]])["reader"]
+                else:
+                    result = pickle.loads(pickle.dumps(reader))
+            return result, list(events)
+
+        with (
+            mock.patch.object(DictionaryToken, "__hash__", hash_key),
+            mock.patch.dict(copyreg.dispatch_table, {DictionaryToken: reduce_token}),
+        ):
+            keys = [DictionaryToken(n=n) for n in range(4)]
+            mapping = OrderedDict((k, DictionaryToken(n=k.n + 10)) for k in keys)
+            mapping.move_to_end(keys[1])
+            expected = dump(False)
+            self.assertEqual(dump(True), expected)
+
+    def test_opaque_reduction_items_are_not_advanced_during_pruning(self):
+        mapping = {"payload": [17]}
+        reader = _ReductionItemReader()
+        visits = []
+
+        def items():
+            visits.append(mapping)
+            yield mapping
+
+        with mock.patch.object(
+            _ReductionItemReader,
+            "__reduce__",
+            side_effect=lambda: (type(reader), (), None, items()),
+        ):
+            self.assertEqual(pickle.loads(pickle.dumps(reader)).payload, 17)
+            self.assertEqual(visits, [mapping])
+            visits.clear()
+            with self.assertRaisesRegex(PackageError, "opaque pickle item iterator"):
+                self._roundtrip_pruned(
+                    {"mapping": mapping, "reader": reader}, [mapping]
+                )
+            self.assertEqual(visits, [])
+
     def test_by_value_function_keeps_constructor_mapping(self):
         mappings = [{"token": DictionaryToken(value=i)} for i in range(4)]
         helpers = [DictionaryToken(loss=_MappingCallable(cfg)) for cfg in mappings]
@@ -1990,20 +2611,16 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             self.assertEqual(restored.token.payload, ["required"])
 
     @parametrize("proxy_first", [False, True])
-    @parametrize("late", [False, True])
-    def test_mapping_proxy_constructor_order(self, proxy_first, late):
+    @parametrize("via_copyreg", [False, True])
+    def test_mapping_proxy_constructor_order(self, proxy_first, via_copyreg):
         token = DictionaryToken(payload=["required"])
         proxy = types.MappingProxyType({"consumer": _PayloadConsumer(token)})
-        pairs = (("proxy", _CopyregToItself() if late else proxy), ("token", token))
+        obj = _CopyregToItself() if via_copyreg else proxy
+        pairs = (("proxy", obj), ("token", token))
         scope = dict(pairs if proxy_first else reversed(pairs))
 
         reducers = {_CopyregToItself: lambda _: (dict, (proxy,))}
         with mock.patch.dict(copyreg.dispatch_table, reducers):
-            if late and not proxy_first:
-                path = r"DictionaryToken at L\['token'\] after its state was pruned"
-                with self.assertRaisesRegex(PackageError, path):
-                    self._roundtrip_pruned(scope, [])
-                return
             saved = self._roundtrip_pruned(scope, [])
         self.assertIs(saved["proxy"]["consumer"].token, saved["token"])
 
@@ -2021,7 +2638,8 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             self.assertRaises(RuntimeError, load_guards_state, buf.getvalue())
         lookup.assert_called_once_with("__setstate__")
 
-    def test_state_traversal_bypasses_user_attribute_lookup_and_equality(self):
+    @parametrize("annotate", [False, True])
+    def test_state_traversal_bypasses_user_lookup_and_equality(self, annotate):
         class Meta(type):
             def __eq__(cls, other):
                 raise AssertionError("Pickle protocol lookup must not compare classes")
@@ -2040,7 +2658,9 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         mapping, plain, key = mapping_type(), PlainDict(), Key()
         key.state = [{"saved": _Mode.FAST}]
         pickler = GuardsStatePickler({id(key): key}, {}, {}, {}, io.BytesIO())
-        annotation = {"view": (OrderedDict.fromkeys([key]).keys(),)}
+        annotation = (
+            {"view": (OrderedDict.fromkeys([key]).keys(),)} if annotate else None
+        )
         Key.__hash__.side_effect = AssertionError("rehash")
         with mock.patch.dict(copyreg.dispatch_table, {mapping_type: tuple}):
             pickler.prune_scopes({}, {}, [mapping, plain], annotation=annotation)
@@ -2120,14 +2740,18 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         roots = {"module": module, "payload": _CopyregToItself()}
         reducers = {_CopyregToItself: lambda _: (list, ([view],))}
         with mock.patch.dict(copyreg.dispatch_table, reducers):
-            with self.assertRaisesRegex(PackageError, f"requires {kind.__name__}"):
-                self._roundtrip_pruned(roots, [])
             payload_first = dict(reversed(roots.items()))
-            for scope, owners in ((payload_first, []), (roots, [module.hidden])):
+            for scope, owners in (
+                (roots, []),
+                (payload_first, []),
+                (roots, [module.hidden]),
+            ):
                 saved = self._roundtrip_pruned(scope, owners, *owners)
                 (restored,) = saved["payload"]
                 self.assertIs(gc.get_referents(restored)[0], saved["module"].hidden)
                 self.assertIs(type(restored), type(view))
+                saved["module"].hidden["new"] = 2
+                self.assertEqual(list(restored), ["a", "new"])
 
     def test_ordered_dict_unlinked_storage_uses_native_pickle(self):
         mapping = collections.OrderedDict(a=1)
@@ -3701,6 +4325,94 @@ class TestGuardSerialization(TestGuardSerializationBase):
         check = functools.partial(self._test_check_fn, *managers)
         check(inputs, True)
         return check
+
+    @parametrize("state_type", [dict, PlainDict, None])
+    def test_aot_object_state_preserves_reducer_order(self, state_type):
+        def fn(x, holder, mapping):
+            return x + 10 * holder.cfg.lr + holder.loss.lr + len(mapping)
+
+        calls = []
+
+        def reduce_phase(phase):
+            calls.append(phase.lr)
+            return _Phase, (phase.lr // 10 * 10 + len(calls),)
+
+        def reduce_attrs(attrs):
+            calls.append("attrs")
+            return dict, (), None, None, iter(attrs.items())
+
+        if state_type is None:
+            holder = _SlottedMappingHolder()
+        else:
+            holder = DictionaryToken()
+            holder.__dict__ = state_type()
+        values = (12, 23) if state_type is PlainDict else (11, 22)
+        holder.cfg, holder.loss = map(_Phase, values)
+        args = (torch.ones(1), holder, {})
+        with mock.patch.dict(
+            copyreg.dispatch_table, {_Phase: reduce_phase, PlainDict: reduce_attrs}
+        ):
+            saved = pickle.loads(pickle.dumps(holder))
+            self.assertEqual((saved.cfg.lr, saved.loss.lr), values)
+            expected_calls = calls.copy()
+            calls.clear()
+            model = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+                (args, {})
+            )
+            payload = type(model).serialize(model).serialized_data
+        self.assertEqual(calls, expected_calls)
+        loaded = torch.compiler.load_compiled_function(io.BytesIO(payload))
+        self.assertEqual(loaded(*args), fn(*args))
+        holder.cfg, holder.loss = (
+            _Phase(11),
+            _Phase(22) if state_type is PlainDict else _Phase(21),
+        )
+        with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
+            loaded(*args)
+
+    def test_aot_deque_keeps_reducer_selected_before_sibling(self):
+        def fn(x, queue, phase, mapping):
+            return x + queue[0] + len(queue) + phase.lr + len(mapping)
+
+        replace_queue = mock.Mock(return_value=(collections.deque, ([99],)))
+
+        def reduce_phase(phase):
+            copyreg.pickle(collections.deque, replace_queue)
+            return _Phase, (phase.lr,)
+
+        args = (torch.ones(1), collections.deque([1, 2], maxlen=4), _Phase(3), {})
+        with mock.patch.dict(copyreg.dispatch_table, {_Phase: reduce_phase}):
+            model = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+                (args, {})
+            )
+            payload = type(model).serialize(model).serialized_data
+        replace_queue.assert_not_called()
+        loaded = torch.compiler.load_compiled_function(io.BytesIO(payload))
+        self.assertEqual(loaded(*args), fn(*args))
+        with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
+            loaded(args[0], collections.deque([99]), *args[2:])
+
+    def test_aot_callback_cannot_change_preceding_ordered_dict_order(self):
+        def fn(x, prior, token):
+            return x + prior[next(iter(prior))] + token.lr
+
+        prior = OrderedDict(a=1, b=7)
+        token = _Phase(0)
+
+        def reduce_phase(phase):
+            prior.move_to_end("a")
+            return _Phase, (phase.lr,)
+
+        with mock.patch.dict(copyreg.dispatch_table, {_Phase: reduce_phase}):
+            saved, _ = pickle.loads(pickle.dumps((prior, token)))
+            self.assertEqual(list(saved), ["a", "b"])
+            prior.move_to_end("a", last=False)
+            with self.assertRaisesRegex(
+                PackageError, "changed previously visited guard state"
+            ):
+                torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+                    ((torch.ones(1), prior, token), {})
+                )
 
     @parametrize("proxy_first", [False, True])
     @parametrize("custom_copy", [False, True])
@@ -5425,22 +6137,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
         structure = ("TYPE_MATCH", "SEQUENCE_LENGTH")
         order = ("DICT_KEYS_MATCH", "ORDERED_DICT_ORDER_MATCH")
-        other = mapping_type(a=threading.Lock())
-        if mapping_type is OrderedDict:
-            other = _ODictCustomInit.fromkeys("ab", threading.Lock())
-            del other["constructor"]
-            other.move_to_end("a")
-        mode = GlobalTorchFunctionMode()
-        mode.views = (dict.keys(other), other.keys())
-        with mode if iterate else torch.fx.traceback.annotate({"views": mode.views}):
-            check = self._roundtrip_checks(structure + order, fn, inputs)
-        graph = load_guards_state(self._cached_guards_state).output_graph
-        modes = graph.torch_function_mode_stack
-        first, second = modes[-1].views if iterate else graph.fx_annotation["views"]
-        self.assertEqual(([*second], type(second)), ([*other], type(other.keys())))
-        owner = gc.get_referents(first)[0]
-        self.assertIs(owner, gc.get_referents(second)[0])
-        self.assertIs(type(owner), type(other))
+        check = self._roundtrip_checks(structure + order, fn, inputs)
         fresh = mapping_type(a=1, b=2)
         check({**inputs, "cfg": fresh.keys() if as_view else fresh}, True)
         saved = self._saved_scope["cfg"]
@@ -5449,8 +6146,33 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self.assertEqual(list(saved), ["a", "b"])
         self.assertIsInstance(saved["a"], _Missing)
         self.assertIsInstance(saved["b"], _Missing)
-        mapping["c"] = mapping.pop("b")
+        value = mapping.pop("b")
         check(inputs, False)
+        mapping["c"] = value
+        check(inputs, as_view and mapping_type in (dict, OrderedDict) and not iterate)
+
+    @parametrize("use_mode", [False, True])
+    @parametrize(
+        "mapping_type",
+        [dict, LockDict, _ODictCustomInit, functools.partial(defaultdict, list)],
+    )
+    def test_keys_views_in_mode_or_annotation(self, use_mode, mapping_type):
+        other = mapping_type()
+        other.update(a=threading.Lock(), b=1)
+        if isinstance(other, OrderedDict):
+            del other["constructor"]
+            other.move_to_end("a")
+        mode = GlobalTorchFunctionMode()
+        mode.views = (dict.keys(other), other.keys())
+        with mode if use_mode else torch.fx.traceback.annotate({"views": mode.views}):
+            self._test_serialization("TENSOR_MATCH", lambda x: x + 1, torch.ones(1))
+        graph = load_guards_state(self._cached_guards_state).output_graph
+        modes = graph.torch_function_mode_stack
+        first, second = modes[-1].views if use_mode else graph.fx_annotation["views"]
+        self.assertEqual(([*second], type(second)), ([*other], type(other.keys())))
+        owner = gc.get_referents(first)[0]
+        self.assertIs(owner, gc.get_referents(second)[0])
+        self.assertIs(type(owner), type(other))
 
     @parametrize(
         "mapping_type",
@@ -5959,6 +6681,21 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
         with torch._functorch.eager_transforms.grad_increment_nesting():
             self._test_check_fn(ref, loaded, {"x": x}, False)
+
+    def test_set_copy_order_after_round_trip(self):
+        def fn(x, keys):
+            return x + next(iter(keys.copy()))
+
+        x = torch.ones(1)
+        values = (38, 88, 444, 428, 17)
+        sparse, compact = _FrozenSetSubclass(values), _FrozenSetSubclass(set(values))
+        self.assertNotEqual(tuple(sparse), tuple(sparse.copy()))
+        self.assertEqual(tuple(compact), tuple(compact.copy()))
+        ref, loaded = self._test_serialization("SET_COPY_ORDER", fn, x, sparse)
+        self._test_check_fn(
+            ref, loaded, {"x": x, "keys": _FrozenSetSubclass(values)}, True
+        )
+        self._test_check_fn(ref, loaded, {"x": x, "keys": compact}, False)
 
     def test_duplicate_input(self):
         def fn(x, x_):
