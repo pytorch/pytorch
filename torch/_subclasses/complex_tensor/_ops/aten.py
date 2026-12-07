@@ -1403,14 +1403,14 @@ def _to_copy_out(
     memory_format: torch.memory_format | None = None,
     out: torch.Tensor | ComplexTensor,
 ) -> ComplexTensor | torch.Tensor:
-    return _to_copy_default(
-        self,
+    return aten._to_copy(
+        out,
         dtype=out.dtype,
         layout=out.layout,
         device=out.device,
         pin_memory=out.is_pinned(),
-        memory_format=memory_format,
         non_blocking=non_blocking,
+        memory_format=memory_format,
     )
 
 
