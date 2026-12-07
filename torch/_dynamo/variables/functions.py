@@ -2614,7 +2614,8 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 _nested_freevars(code) if len(_converting) == 1 else code.co_freevars
             )
             # Names the class body itself rebinds when it runs for real. Those
-            # stores bypass the tracer, so such cells are copied, not linked.
+            # stores bypass the tracer, so such cells are never linked: they
+            # are copied, or, if still empty, the class statement graph breaks.
             body_stores = {
                 inst.argval
                 for inst in dis.get_instructions(code)
@@ -2626,20 +2627,22 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 # the class is created, e.g. a method referring to the class
                 # itself, or rebound after it. Hand the real function a cell
                 # that stays linked to cell_var (see track_cell_alias), so its
-                # methods see later stores. Without an alias (a cell that
-                # existed before tracing, a value that may differ between
-                # calls, or after a restart), an empty cell makes the class
-                # statement graph break below: load_cell rejects a cell created
-                # during tracing, and the DeletedVariable of a pre-existing one
-                # fails to convert to a constant.
+                # methods see later stores. Without an alias (a cell the class
+                # body rebinds, a cell that existed before tracing, a value that
+                # may differ between calls, or after a restart), an empty cell
+                # makes the class statement graph break below: load_cell
+                # rejects a cell created during tracing, and the DeletedVariable
+                # of a pre-existing one fails to convert to a constant.
                 contents = (
                     cell_var._current_contents(tx) if allow_sourced_cells else None
                 )
-                if allow_sourced_cells and (
-                    contents is None
-                    or (
-                        (cell_var.linked_cell is not None or name in kept_names)
-                        and name not in body_stores
+                if (
+                    allow_sourced_cells
+                    and name not in body_stores
+                    and (
+                        contents is None
+                        or cell_var.linked_cell is not None
+                        or name in kept_names
                     )
                 ):
                     alias_cell = tx.output.side_effects.track_cell_alias(cell_var)

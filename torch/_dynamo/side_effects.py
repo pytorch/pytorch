@@ -702,6 +702,19 @@ class SideEffects:
         self.store_attr(cellvar, "cell_contents", value)
         if cellvar.linked_cell is not None:
             self.store_attr(cellvar.linked_cell, "cell_contents", value)
+            # Code that __build_class__ runs for real later in the trace (a
+            # class body, __init_subclass__) reads the real cell, so keep it
+            # current too.
+            real_cell = cellvar.alias_cell or cellvar.linked_cell.alias_cell
+            if real_cell is None:
+                raise AssertionError("linked cell without a real alias cell")
+            if isinstance(value, variables.DeletedVariable):
+                try:
+                    del real_cell.cell_contents
+                except ValueError:
+                    pass  # already empty
+            else:
+                real_cell.cell_contents = value.as_python_constant()
 
     def is_call_invariant(self, value: VariableTracker) -> bool:
         """Whether `value` can never differ between calls of the compiled
@@ -715,7 +728,11 @@ class SideEffects:
         tx = output_graph.current_tx
 
         def is_immutable_constant(v: VariableTracker) -> bool:
-            if isinstance(v, variables.ConstantVariable):
+            # Realize lazy constants so they are guarded on their value, not
+            # just their type. Subclasses of int, str, etc. are rejected: their
+            # guards match equal values of distinct objects.
+            v = v.realize()
+            if variables.ConstantVariable.is_constant_vt(v):
                 return True
             if type(v) in (variables.TupleVariable, variables.FrozensetVariable):
                 return all(map(is_immutable_constant, v.unpack_var_sequence(tx)))
@@ -743,7 +760,7 @@ class SideEffects:
         tx = output_graph.current_tx
         tx.speculation_log.graph_break_on_cell_alias = True
         raise CellAliasRestartAnalysis(
-            restart_reason="store of a mutable value to a class closure cell"
+            restart_reason="store of a value that may differ between calls to a class closure cell"
         )
 
     def load_cell(self, cellvar: VariableTracker) -> VariableTracker:
@@ -1103,9 +1120,11 @@ class SideEffects:
         real function, e.g. a method of a class built by `__build_class__`,
         possibly before the name it refers to is bound. The real cell is tracked as a
         pre-existing cell linked to `cellvar`: stores to either are mirrored
-        to the other, so inlined calls of the real function see the current
-        value, and the final value is written to the real cell after the graph
-        runs. Every function closing over `cellvar` gets the same real cell.
+        to the other and written to the real cell during tracing, so inlined
+        calls of the real function and code run for real later in the trace
+        (e.g. another class body) see the current value, and the final value
+        is written to the real cell after the graph runs. Every function
+        closing over `cellvar` gets the same real cell.
 
         The real cell is a global of the compiled code, as is the class built
         at trace time, so every call of the compiled code shares it. Stores

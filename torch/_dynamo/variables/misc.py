@@ -659,9 +659,9 @@ class CellVariable(VariableTracker):  # noqa: RVT001
     # root frame via this name (e.g., the name is in `co_cellvars/co_freevars`).
     local_name: str | None = None
 
-    # Set on both sides when a real cell had to be created for this cell before
-    # it was populated (see SideEffects.track_cell_alias). Stores to one are
-    # mirrored to the other.
+    # Set on both sides when a class built during tracing closes over this
+    # cell through a real cell (see SideEffects.track_cell_alias). Stores to
+    # one are mirrored to the other and to the real cell.
     linked_cell: "CellVariable | None" = None
 
     # Set only on the alias side: the real cell created by track_cell_alias.

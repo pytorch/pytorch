@@ -375,9 +375,10 @@ class SpeculationLog:
     # instead of tracing it. Set when we detect that such an intermediate
     # leaks as a graph output with requires_grad=True.
     graph_break_on_requires_grad_: bool = False
-    # If True, don't hand classes built by __build_class__ alias cells for
-    # names bound later, so the class statement graph breaks. Set when such a
-    # name is bound to a mutable value or its cell escapes the trace.
+    # If True, don't hand classes built by __build_class__ alias cells, so the
+    # class statement graph breaks. Set when such a cell is bound to a value
+    # that may differ between calls, is live across a graph break, or is held
+    # by a function that escapes the trace.
     graph_break_on_cell_alias: bool = False
     # If True, a class built by __build_class__ graph breaks instead of
     # getting a copy of a closure cell's contents. Set when such a cell is
