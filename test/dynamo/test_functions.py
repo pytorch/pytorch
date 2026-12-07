@@ -246,8 +246,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
     def _check_reuse(self, fn, inputs, *args, frames=2, **options):
         counter = torch._dynamo.testing.CompileCounter()
-        options.setdefault("fullgraph", True)
-        compiled = torch.compile(fn, backend=counter, **options)
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, **options)
         x = torch.ones(1)
         for value in inputs:
             self.assertEqual(compiled(x, value, *args), fn(x, value, *args))
@@ -733,6 +732,407 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.randn(4, 4)
         compiled_fn = torch.compile(module.partial_fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled_fn(x), module.partial_fn(x))
+
+    def test_functools_partial_nested_flattened(self):
+        # functools.partial(partial(f, *a, **k), ...) is flattened into a
+        # single partial of f, as in CPython's partial_new.
+        def fn(x):
+            p = functools.partial(functools.partial(capture_args, "asdf"), bar=True)
+            return p.func is capture_args, p.args, p.keywords, p(x)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(1), fn(1))
+        self.assertEqual(
+            opt_fn(1),
+            (True, ("asdf",), {"bar": True}, (("asdf", 1), {"bar": True})),
+        )
+
+    def test_functools_partial_nested_global_flattened(self):
+        def fn(x):
+            p = functools.partial(global_partial_capture_args, bar=True)
+            return p.func is capture_args, p.args, p.keywords, p(x)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(1), fn(1))
+        self.assertTrue(opt_fn(1)[0])
+        # Guarding must not create the inner partial's __dict__, which would
+        # stop eager from flattening it.
+        self.assertIsNone(global_partial_capture_args.__reduce__()[2][3])
+
+    def test_functools_partial_nested_with_attribute_not_flattened(self):
+        # A partial with an instance __dict__ is wrapped, not flattened.
+        def fn(inner, x):
+            p = functools.partial(inner, bar=True)
+            return p.func is inner, p.args, p.keywords, p(x.sin())
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.randn(3)
+        inner = functools.partial(capture_args, "asdf")
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertFalse(opt_fn(inner, x)[0])
+        self.assertEqual(cnt.frame_count, 1)
+
+        inner.attr = "spam"
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertTrue(opt_fn(inner, x)[0])
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_functools_partial_nested_with_attribute_then_without(self):
+        # The flatten decision is guarded both ways: code compiled for an inner
+        # partial with an instance dict is not reused for one without.
+        def fn(inner, x):
+            p = functools.partial(inner, bar=True)
+            return p.func is inner, p.args, p.keywords, p(x.sin())
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.randn(3)
+        inner = functools.partial(capture_args, "asdf")
+        inner.attr = "spam"
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertTrue(opt_fn(inner, x)[0])
+        self.assertEqual(cnt.frame_count, 1)
+
+        fresh = functools.partial(capture_args, "asdf")
+        self.assertEqual(opt_fn(fresh, x), fn(fresh, x))
+        self.assertFalse(opt_fn(fresh, x)[0])
+        self.assertEqual(cnt.frame_count, 2)
+
+        other = functools.partial(capture_args, "asdf")
+        other.attr = "eggs"
+        self.assertEqual(opt_fn(other, x), fn(other, x))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_functools_partial_nested_subclass_flattened(self):
+        # CPython also flattens a partial subclass instance without an instance
+        # dict; before 3.13 only if the subclass keeps partial's __call__.
+        class PartialSubclass(functools.partial):
+            pass
+
+        class PartialSubclassWithCall(functools.partial):
+            def __call__(self, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
+        class PartialSubclassWithReduce(functools.partial):
+            def __reduce__(self):
+                return (PartialSubclassWithReduce, (capture_args,))
+
+        def fn(inner, x):
+            p = functools.partial(inner, "b")
+            return p.func is capture_args, p.args, x.sin()
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        for cls in (
+            PartialSubclass,
+            PartialSubclassWithCall,
+            PartialSubclassWithReduce,
+        ):
+            inner = cls(capture_args, "a")
+            self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertTrue(opt_fn(PartialSubclass(capture_args, "a"), x)[0])
+
+    @unittest.skipIf(sys.version_info < (3, 14), "functools.Placeholder is 3.14+")
+    def test_functools_partial_nested_placeholder_not_flattened(self):
+        # CPython fills the inner partial's Placeholder slots with the outer
+        # args. Dynamo does not model Placeholder, so the inner partial is left
+        # wrapped instead of being merged into (Placeholder, 1, 2).
+        def fn(inner, x):
+            p = functools.partial(inner, 2)
+            return p.func is inner, p.args, x.sin()
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        inner = functools.partial(capture_args, functools.Placeholder, 1)
+        res = opt_fn(inner, torch.randn(3))
+        self.assertTrue(res[0])
+        self.assertEqual(res[1], (2,))
+
+    def test_functools_partial_nested_merge_order(self):
+        # Inner args come before outer args; outer keywords override inner ones.
+        def fn(x):
+            p = functools.partial(functools.partial(capture_args, "a"), "b")
+            q = functools.partial(functools.partial(capture_args, k=1), k=2)
+            return p.args, q.keywords, p(x), q(x)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(1), fn(1))
+        self.assertEqual(opt_fn(1)[:2], (("a", "b"), {"k": 2}))
+
+    def test_functools_partial_nested_flattened_returned(self):
+        # Reconstructing a flattened partial gives the same object shape as eager.
+        def fn(x):
+            return functools.partial(
+                functools.partial(capture_args, "a", k=1), "b", k=2
+            ), x.sin()
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        ref, _ = fn(x)
+        res, _ = opt_fn(x)
+        self.assertIs(ref.func, capture_args)
+        self.assertIs(res.func, capture_args)
+        self.assertEqual(res.args, ref.args)
+        self.assertEqual(res.keywords, ref.keywords)
+        self.assertEqual(res(1), ref(1))
+
+    def test_functools_partial_nested_instance_reduce_ignored(self):
+        # The dict state is read through partial's own __reduce__, so an
+        # instance __reduce__ (which itself creates the dict) cannot hide it.
+        def fn(inner, x):
+            p = functools.partial(inner)
+            return p.func is capture_args, p.args, x.sin()
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.randn(3)
+        inner = functools.partial(capture_args, "a")
+        saved = functools.partial.__reduce__(inner)
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertTrue(opt_fn(inner, x)[0])
+
+        inner.__reduce__ = lambda: saved
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertFalse(opt_fn(inner, x)[0])
+        self.assertEqual(cnt.frame_count, 2)
+
+    @parametrize(
+        "case",
+        [
+            "sourced_vars",
+            "sourced_dict",
+            "sourced_getattr",
+            "sourced_hasattr",
+            "created_vars",
+            "created_hasattr",
+        ],
+    )
+    def test_functools_partial_nested_vars_not_flattened(self, case):
+        created = case.startswith("created")
+        access = case.split("_")[1]
+
+        def fn(inner, x):
+            # Two ops establish a resumable checkpoint for LOAD_ATTR.
+            y = x.sin().cos()
+            if created:
+                inner = functools.partial(capture_args, "held", mode=1)
+            if access == "vars":
+                state = vars(inner)
+            elif access == "dict":
+                state = inner.__dict__
+            elif access == "getattr":
+                state = getattr(inner, "__dict__")  # noqa: B009
+            else:
+                state = hasattr(inner, "__dict__")
+            outer = functools.partial(inner, "outside", mode=2)
+            metadata = outer.func is inner, outer.args, outer.keywords
+            return inner, state, outer, metadata, y.cos()
+
+        calls = []
+
+        def backend(gm, inputs):
+            index = len(calls)
+            calls.append(0)
+
+            def run(*args):
+                calls[index] += 1
+                return gm.forward(*args)
+
+            return run
+
+        opt_fn = torch.compile(fn, backend=backend)
+        inner = None if created else functools.partial(capture_args, "held", mode=1)
+        x = torch.randn(3)
+        results = []
+        expected_call = (("held", "outside", "later"), {"mode": 2, "extra": 3})
+        for _ in range(2):
+            result = opt_fn(inner, x)
+            results.append(result)
+            actual_inner, state, outer = result[:3]
+            if not created:
+                self.assertIs(actual_inner, inner)
+            self.assertEqual(result[3], (True, ("outside",), {"mode": 2}))
+            self.assertIs(outer.func, actual_inner)
+            self.assertEqual(outer.args, ("outside",))
+            self.assertEqual(outer("later", extra=3), expected_call)
+            native_dict = functools.partial.__reduce__(actual_inner)[2][3]
+            self.assertEqual(native_dict, {})
+            if access == "hasattr":
+                self.assertTrue(state)
+            else:
+                self.assertIs(state, native_dict)
+        # LOAD_ATTR uses step-level fallback, leaving the tail eager.
+        self.assertEqual(calls, [2] if access == "dict" else [2, 2])
+        first_dict = functools.partial.__reduce__(results[0][0])[2][3]
+        second_dict = functools.partial.__reduce__(results[1][0])[2][3]
+        first_dict["marker"] = 3
+        self.assertEqual(second_dict, {} if created else {"marker": 3})
+        if access != "hasattr":
+            self.assertEqual(results[0][1], {"marker": 3})
+
+        strict_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        msg = "functools.partial instance dictionary"
+        with self.assertRaisesRegex(Unsupported, msg):
+            strict_fn(inner, x)
+
+    def test_functools_partial_nested_vars_survives_resume(self):
+        def fn(inner, x):
+            vars(inner)
+            y = x.sin()
+            torch._dynamo.graph_break()
+            outer = functools.partial(inner, "outside", mode=2)
+            return outer, outer.func is inner, outer.args, outer.keywords, y.cos()
+
+        calls = []
+
+        def backend(gm, inputs):
+            index = len(calls)
+            calls.append(0)
+
+            def run(*args):
+                calls[index] += 1
+                return gm.forward(*args)
+
+            return run
+
+        inner = functools.partial(capture_args, "held", mode=1)
+        self.assertIsNone(functools.partial.__reduce__(inner)[2][3])
+        opt_fn = torch.compile(fn, backend=backend)
+        x = torch.randn(3)
+        results = []
+        expected_call = (("held", "outside", "later"), {"mode": 2, "extra": 3})
+        for _ in range(2):
+            result = opt_fn(inner, x)
+            results.append(result)
+            self.assertEqual(result[1:4], (True, ("outside",), {"mode": 2}))
+            self.assertIs(result[0].func, inner)
+            self.assertEqual(result[0].args, ("outside",))
+            self.assertEqual(result[0]("later", extra=3), expected_call)
+            self.assertEqual(functools.partial.__reduce__(inner)[2][3], {})
+        self.assertEqual(calls, [2, 2])
+        self.assertIs(results[0][0].func, results[1][0].func)
+
+    def test_functools_partial_nested_subclass_func_property_not_flattened(self):
+        # CPython merges the native fields, not a subclass's func property.
+        # Dynamo models the property, so such a subclass is left wrapped, and
+        # the returned partial still calls the stored function.
+        def visible(*args, **kwargs):
+            return "visible"
+
+        class PartialWithFuncProperty(functools.partial):
+            @property
+            def func(self):
+                return visible
+
+        def fn(inner, x):
+            return functools.partial(inner, "b"), x.sin()
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        inner = PartialWithFuncProperty(capture_args, "a")
+        ref, _ = fn(inner, x)
+        res, _ = opt_fn(inner, x)
+        self.assertEqual(res(1), ref(1))
+
+    @parametrize("field", ("func", "args", "keywords"))
+    def test_functools_partial_nested_native_fields(self, field):
+        def stored(*args, **kwargs):
+            return "stored", args, kwargs
+
+        def changed(*args, **kwargs):
+            return "changed", args, kwargs
+
+        def visible(*args, **kwargs):
+            return "visible", args, kwargs
+
+        public = {
+            "func": visible,
+            "args": ("public",),
+            "keywords": {"native": "public", "shared": "public"},
+        }
+
+        class Partial(functools.partial):
+            def __getattribute__(self, name):
+                if name in public:
+                    return public[name]
+                return super().__getattribute__(name)
+
+            def __reduce__(self):
+                raise AssertionError("The subclass reducer must not run")
+
+        def fn(inner, x):
+            p = functools.partial(inner, "outside", shared="outside")
+            projections = inner.func is visible, inner.args, inner.keywords
+            assumptions = (
+                p.func is stored,
+                p.args[0] == "inside",
+                p.keywords["native"] == "before",
+                "added" in p.keywords,
+            )
+            # Use the merged values, so they are value-guarded instead of kept
+            # as lazy pass-through constants that never recompile.
+            return p, projections, assumptions, x.sin() + sum(assumptions)
+
+        graphs, runs, escaped = [], [], []
+
+        def backend(gm, inputs):
+            graphs.append(gm)
+
+            def execute(*args):
+                runs.append(1)
+                return gm.forward(*args)
+
+            return execute
+
+        inner = Partial(stored, "inside", native="before", shared="inside")
+        x = torch.ones(3)
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        stages = 3 if field == "keywords" else 2
+        for stage in range(stages):
+            if stage == 1:
+                func, args, keywords, _ = functools.partial.__reduce__(inner)[2]
+                if field == "func":
+                    new_state = changed, args, keywords, None
+                    functools.partial.__setstate__(inner, new_state)
+                elif field == "args":
+                    new_state = func, ("changed",), keywords, None
+                    functools.partial.__setstate__(inner, new_state)
+                else:
+                    keywords["native"] = "after"
+            elif stage == 2:
+                functools.partial.__reduce__(inner)[2][2]["added"] = "new"
+
+            for _ in range(2):
+                ref, ref_public, ref_assumptions, _ = fn(inner, x)
+                res, res_public, res_assumptions, _ = compiled(inner, x)
+                self.assertIs(res.func, ref.func)
+                self.assertEqual(res.args, ref.args)
+                self.assertEqual(res.keywords, ref.keywords)
+                self.assertEqual(res_public, ref_public)
+                self.assertEqual(res_assumptions, ref_assumptions)
+                if escaped:
+                    self.assertIsNot(res, escaped[-1][0])
+                escaped.append((res, ref()))
+                self.assertIsNone(functools.partial.__reduce__(inner)[2][3])
+            self.assertEqual((len(graphs), len(runs)), (stage + 1, 2 * (stage + 1)))
+
+        for partial, result in escaped:
+            self.assertEqual(partial(), result)
+
+    def test_functools_partial_traced_setattr_not_flattened(self):
+        # setattr creates the instance dict of a partial built while tracing,
+        # so like CPython the outer partial must wrap it, not flatten it.
+        def fn(x):
+            inner = functools.partial(capture_args, "a")
+            inner.attr = "spam"
+            p = functools.partial(inner, bar=True)
+            return (p.func is inner, p.func.attr, p.args, p.keywords), p(x.sin())
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        ref = fn(x)
+        self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
+        self.assertEqual(opt_fn(x), ref)
 
     @make_test
     def test_itertools_product(a, b):
@@ -3891,6 +4291,21 @@ partial_fn = functools.partial(fn, scale=2)
             case {"b": param}:
                 return x / param
 
+    # nn.GRU is traced as a DelayGraphBreakVariable, which has no python_type()
+    def test_match_mapping_and_sequence_graph_break(self):
+        def fn(m, x):
+            match m:
+                case {"a": _}:
+                    return x + 1
+                case [_, *_]:
+                    return x + 2
+                case _:
+                    return x - 1
+
+        gru = torch.nn.GRU(4, 4)
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
+
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
         class C:
@@ -4679,7 +5094,7 @@ partial_fn = functools.partial(fn, scale=2)
             "__ge__",
             "__le__",
             "__gt__",
-            "__dict__",
+            # __dict__ graph breaks: test_functools_partial_nested_vars_not_flattened
             "__getattribute__",
             "__setattr__",
             "__doc__",
@@ -7746,21 +8161,30 @@ class GraphModule(torch.nn.Module):
             methods.append([].count)
         self._check_method_bindings(fn, methods, capture, (1, 1, 2, 2, 3))
 
-    @config.patch(accumulated_recompile_limit=2)
-    def test_guarded_fallback_in_module_getattribute(self):
-        class Module(torch.nn.Module):
-            torchdynamo_force_dynamic = False
+    class FallbackModule(torch.nn.Module):
+        torchdynamo_force_dynamic = False
 
-            def __getattribute__(self, name):
-                if name == "offset":
-                    method = (1, 2).count
-                    return hash(method) == hash(method)
-                return super().__getattribute__(name)
+        def __getattribute__(self, name):
+            if name == "offset":
+                receiver = tuple(range(1, 3))
+                return hash(receiver.count) == hash(receiver.count)
+            return super().__getattribute__(name)
 
-            def forward(self, x, read_offset):
-                return x.sin() + (self.offset if read_offset else 1)
+        def forward(self, x, read_offset):
+            return x.sin() + (self.offset if read_offset else 2)
 
-        self._check_reuse(Module(), (True, True, False), frames=1, fullgraph=False)
+    @parametrize("cache,deltas", [(False, [0, 1, 0, 0]), (True, [1, 1, 1, 0])])
+    @config.patch(accumulated_recompile_limit=3, debug_force_nested_calls=False)
+    def test_guarded_fallback_in_module_getattribute(self, cache, deltas):
+        module, x = self.FallbackModule(), torch.ones(1)
+        with config.patch(caching_precompile=cache):
+            run = torch.compile(module, backend="eager")
+            attempts = []
+            for read in (True, True, False, True, True):
+                self.assertEqual(run(x, read), module(x, read))
+                attempts.append(counters["frames"]["total"])
+        self.assertEqual([b - a for a, b in itertools.pairwise(attempts)], deltas)
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
     def test_export_calls_instance_bound_builtin(self):
         class Model(torch.nn.Module):
@@ -7796,11 +8220,8 @@ class GraphModule(torch.nn.Module):
             return x + (len({left, right}) if as_key else left == right)
 
         literal = next(value for value in fn.__code__.co_consts if type(value) is tuple)
-        receivers = (None,) if inline else (literal, tuple(range(1, 3)), literal)
-        if inline and not as_key:
-            self._check_reuse(fn, receivers, frames=1)
-        else:
-            self._check_fallback(fn, receivers, "unstable receiver")
+        receivers = (None, None) if inline else (literal, tuple(range(1, 3)), literal)
+        self._check_reuse(fn, receivers, frames=1 if inline else 2)
 
     def test_bound_builtin_method_hash(self):
         receiver = [1, 1]
@@ -7871,6 +8292,8 @@ class GraphModule(torch.nn.Module):
         self.assertIsNot(literal, other)
         self._check_reuse(fn, (other, literal), literal)
         self._check_reuse(fn, (literal, other, 10002, literal), frames=3, dynamic=True)
+        key_count = lambda x, n: x + len({int.conjugate.__get__(n): 1})
+        self._check_reuse(key_count, (literal, 10002, literal), frames=2, dynamic=True)
 
     def test_prebound_method_key_ignores_receiver_contents(self):
         fn = lambda x, method: (x + len({method}), method.__name__)
@@ -8304,14 +8727,13 @@ class GraphModule(torch.nn.Module):
         cache = capture == "cache"  # synthetic nested wrappers cannot be packaged
         nested = config.debug_force_nested_calls and not cache
         with config.patch(caching_precompile=cache, debug_force_nested_calls=nested):
-            compiled = torch.compile(fn, backend=counter or "eager", fullgraph=True)
+            run = torch.compile(fn, backend=counter or "eager", fullgraph=True)
             if capture == "aot":
-                compiled = compiled.aot_compile(((x, methods[0]), {}))
-                for invalid in (None, methods[2]):
-                    self.assertFalse(compiled.guard_check(x, invalid))
+                run = run.aot_compile(((x, methods[0]), {}))
+                self.assertFalse(any(run.guard_check(x, v) for v in (None, methods[2])))
                 methods = methods[:2]
             for method, count in zip(methods, frames):
-                actual = compiled(x, method)
+                actual = run(x, method)
                 self.assertEqual(actual, fn(x, method))
                 wrapped = capture in ("dict", "set")
                 self.assertIs(next(iter(actual[-1])) if wrapped else actual[-1], method)
@@ -8334,6 +8756,10 @@ class GraphModule(torch.nn.Module):
         [
             format,
             bool,
+            lambda h: range(3).index(h % 3),
+            lambda h: sorted([2, 1], reverse=h % 2),
+            lambda h: [2, 1].sort(reverse=h % 2),
+            lambda h: collections.deque([2, 1]).rotate(h % 2),
             lambda h: [2, 1].pop(h % 2),
             lambda h: repr((local_id := id(object())) + h - local_id),
         ],
@@ -8366,6 +8792,133 @@ class GraphModule(torch.nn.Module):
 
         self._check_reuse(fn, inputs(), frames=3)
         self._check_fallback(fn, (True,), "Child.*pending class mutation: __format__")
+
+    @parametrize("name", ["strftime", "struct_time"])
+    @parametrize("reimport", [False, True])
+    def test_discarded_date_subclass_format(self, name, reimport):
+        class Day(datetime.date):
+            pass
+
+        def fn(x, day):
+            try:
+                format(day, "day=%Y")
+            except ValueError:
+                return x + 7
+            return x + 1
+
+        native = getattr(time, name)
+        calls = []
+
+        def changed(arg, *args):
+            if arg == "day=%Y" or (name == "struct_time" and arg[0] == 2000):
+                calls.append(arg)
+                raise ValueError(f"changed {name}")
+            return native(arg, *args)
+
+        day, x = Day(2000, 1, 1), torch.ones(1)
+        compiled, _ = self._check_reuse(fn, [day, day], frames=1)
+        module = time
+        if reimport:
+            module = types.ModuleType("time")
+            module.__dict__.update(vars(time))
+        reason = "custom time module" if reimport else f"custom time.{name}"
+        with patch.dict(sys.modules, time=module), patch.object(module, name, changed):
+            self.assertRaisesRegex(Unsupported, reason, compiled, x, day)
+            self.assertEqual(calls, [])
+            torch._dynamo.reset()
+            fallback = torch.compile(fn, backend="eager")
+            self.assertEqual(fallback(x, day), x + 7)
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(fallback(x, day), fn(x, day))
+
+    @parametrize("clear_key", [False, True])
+    def test_format_repr_clears_dict(self, clear_key):
+        class Field:
+            def __init__(self, name, mapping, calls, clear):
+                self.name, self.mapping, self.calls, self.clear = (
+                    name,
+                    mapping,
+                    calls,
+                    clear,
+                )
+
+            def __repr__(self):
+                self.calls.append(self.name)
+                if self.clear:
+                    self.mapping.clear()
+                return self.name
+
+        def fn(x, mapping, key, value):
+            if clear_key:
+                mapping[key] = value
+                mapping["next"] = 2
+            text = str.format("{1!r}", re.IGNORECASE, mapping)
+            return x + len(mapping), text
+
+        def run(fn):
+            mapping, calls = {}, []
+            key = Field("key", mapping, calls, clear_key)
+            value = Field("value", mapping, calls, not clear_key)
+            if not clear_key:
+                mapping["first"] = value
+                mapping["next"] = Field("skipped", mapping, calls, False)
+            return fn(torch.ones(1), mapping, key, value), calls, list(mapping)
+
+        text = "{key: value}" if clear_key else "{'first': value}"
+        calls = ["key", "value"] if clear_key else ["value"]
+        expected = (torch.ones(1), text), calls, []
+        self.assertEqual(run(fn), expected)
+        self.assertEqual(
+            run(torch.compile(fn, backend="eager", fullgraph=True)), expected
+        )
+
+    def test_format_repr_string_subclass(self):
+        class Text(str):
+            __slots__ = ()
+
+            def __format__(self, spec):
+                return Text("formatted")
+
+            def encode(self, *args):
+                raise AssertionError("ASCII conversion called encode")
+
+        class Field:
+            def __init__(self, text):
+                self.text = text
+
+            def __repr__(self):
+                return Text(self.text)
+
+        def fn(x, obj):
+            field = str.format("{1!a}", re.IGNORECASE, obj)
+            return (
+                x + 1,
+                str.format("{} {!r}", re.IGNORECASE, [obj]),
+                field,
+                type(field),
+            )
+
+        self._check_reuse(fn, [Field("ascii"), Field("café")], frames=2)
+
+    def test_format_empty_fields_preserve_final_string_subclass(self):
+        class Text(str):
+            __slots__ = ()
+
+            def __format__(self, spec):
+                return self
+
+            def __bool__(self):
+                raise AssertionError("format checked truthiness")
+
+        def fn(x, text):
+            single = str.format("{0}", text, re.IGNORECASE)
+            leading = str.format("{0}{1}", "", text, re.IGNORECASE)
+            trailing = str.format("{0}{1}", text, "", re.IGNORECASE)
+            return x + 1, tuple(
+                (type(s), s is text) for s in (single, leading, trailing)
+            )
+
+        self._check_reuse(fn, [Text("text"), Text("")])
 
     def test_format_enum_members_and_tensor_conversions(self):
         class Day(datetime.date):
@@ -8499,6 +9052,25 @@ class GraphModule(torch.nn.Module):
         if render is str.format:
             for base in (int, float, str):
                 self._check_reuse(fn, (type("Value", (base,), {})(),), frames=1)
+
+    @parametrize("format_hash", [False, True])
+    def test_method_hash_fallback_preserves_other_branch(self, format_hash):
+        def fn(x, escape):
+            result = None
+            if escape:
+                result = hash((1, 2).count)
+                if format_hash:
+                    result = repr(result)
+            return x + 1, result
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        self.assertEqual(compiled(x, True), fn(x, True))
+        before = counter.frame_count
+        for escape in (False, True, False):
+            self.assertEqual(compiled(x, escape), fn(x, escape))
+            self.assertEqual(counter.frame_count, before + 1)
 
     @parametrize("value", [CustomDictSubclass(a=1), time.time, {}.__setitem__])
     def test_bound_builtin_method_hash_cannot_escape(self, value):
@@ -8699,6 +9271,13 @@ def udf_mul2(x, y, z):
 
 def udf_add(x, y):
     return x + y
+
+
+def capture_args(*args, **kwargs):
+    return args, kwargs
+
+
+global_partial_capture_args = functools.partial(capture_args, "asdf")
 
 
 class SmallNN(torch.nn.Module):

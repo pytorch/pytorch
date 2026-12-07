@@ -768,6 +768,11 @@ struct GlobalStateGuard {
     _torch_function_all_disabled = at::impl::torch_function_all_disabled();
     _deterministic_algorithms = ctx.deterministicAlgorithms();
     _deterministic_algorithms_warn_only = ctx.deterministicAlgorithmsWarnOnly();
+    // Under an override, the global setter does not change the resolved
+    // setting, so a traced setter-then-getter is only valid for the same
+    // override state.
+    _deterministic_algorithms_override_set =
+        at::getDeterministicAlgorithmsOverride().has_value();
     _cuda_matmul_precision =
         ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
     _uses_legacy_allow_tf32 = false;
@@ -797,6 +802,8 @@ struct GlobalStateGuard {
             _deterministic_algorithms == ctx.deterministicAlgorithms() &&
             _deterministic_algorithms_warn_only ==
                 ctx.deterministicAlgorithmsWarnOnly() &&
+            _deterministic_algorithms_override_set ==
+                at::getDeterministicAlgorithmsOverride().has_value() &&
             cudaMatmulPrecisionMatches(ctx) &&
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
@@ -818,6 +825,9 @@ struct GlobalStateGuard {
     if (_deterministic_algorithms_warn_only !=
         ctx.deterministicAlgorithmsWarnOnly())
       os << "deterministic_algorithms_warn_only ";
+    if (_deterministic_algorithms_override_set !=
+        at::getDeterministicAlgorithmsOverride().has_value())
+      os << "deterministic_algorithms_override ";
     if (!cudaMatmulPrecisionMatches(ctx))
       os << "cuda_matmul_precision ";
     if (_allow_fp16_reduce != ctx.allowFP16ReductionCuBLAS())
@@ -840,6 +850,8 @@ struct GlobalStateGuard {
     json_j["deterministic_algorithms"] = json_t._deterministic_algorithms;
     json_j["deterministic_algorithms_warn_only"] =
         json_t._deterministic_algorithms_warn_only;
+    json_j["deterministic_algorithms_override_set"] =
+        json_t._deterministic_algorithms_override_set;
     if (json_t._uses_legacy_allow_tf32) {
       json_j["allow_tf32"] =
           json_t._cuda_matmul_precision == at::Float32Precision::TF32;
@@ -871,6 +883,9 @@ struct GlobalStateGuard {
     json_t._deterministic_algorithms = json_j.at("deterministic_algorithms");
     json_t._deterministic_algorithms_warn_only =
         json_j.at("deterministic_algorithms_warn_only");
+    json_t._deterministic_algorithms_override_set =
+        json_j.contains("deterministic_algorithms_override_set") &&
+        json_j.at("deterministic_algorithms_override_set").template get<bool>();
     if (json_j.contains("cuda_matmul_precision")) {
       json_t._cuda_matmul_precision = static_cast<at::Float32Precision>(
           static_cast<int64_t>(json_j.at("cuda_matmul_precision")));
@@ -896,6 +911,7 @@ struct GlobalStateGuard {
   bool _torch_function_all_disabled;
   bool _deterministic_algorithms;
   bool _deterministic_algorithms_warn_only;
+  bool _deterministic_algorithms_override_set;
   at::Float32Precision _cuda_matmul_precision;
   bool _uses_legacy_allow_tf32;
   at::CuBLASReductionOption _allow_fp16_reduce;
@@ -3284,11 +3300,7 @@ class RelationalGuard : public LeafGuard {
   // Reset per-check state after success, rejection, or an exception.
   virtual void reset_state() = 0;
 
-  // Stateful guards can opt into clone-local state without changing explicit
-  // filters.
-  virtual std::shared_ptr<RelationalGuard> clone(RootGuardManager* root) {
-    return nullptr;
-  }
+  virtual std::shared_ptr<RelationalGuard> clone(RootGuardManager* root) = 0;
 
   virtual const void* group_identity() const {
     return this;
@@ -3579,6 +3591,11 @@ class StorageOverlapPartitionChecker {
     }
   }
 
+  std::shared_ptr<StorageOverlapPartitionChecker> clone() const {
+    return std::make_shared<StorageOverlapPartitionChecker>(
+        _inputs.size(), _expected_partition, _expected_storage_groups);
+  }
+
   void add(PyObject* obj, size_t input_index) {
     TORCH_CHECK(input_index < _inputs.size());
     TORCH_CHECK(_inputs[input_index] == nullptr);
@@ -3815,6 +3832,12 @@ class STORAGE_OVERLAP_PARTITION : public RelationalGuard {
   void reset_state() final {
     _checker->reset(_input_index);
   }
+
+  const void* group_identity() const override {
+    return _checker.get();
+  }
+
+  std::shared_ptr<RelationalGuard> clone(RootGuardManager* root) override;
 
  private:
   size_t _input_index;
@@ -4663,9 +4686,7 @@ class GuardManager {
     for (const auto& guard : _leaf_guards) {
       auto cloned_guard = guard;
       if (auto relational = std::dynamic_pointer_cast<RelationalGuard>(guard)) {
-        if (auto copy = relational->clone(cloned_root)) {
-          cloned_guard = std::move(copy);
-        }
+        cloned_guard = relational->clone(cloned_root);
       }
       cloned_mgr->_leaf_guards.emplace_back(cloned_guard);
       if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(cloned_guard)) {
@@ -5443,7 +5464,7 @@ GuardAccessor::GuardAccessor(GuardManager* guard_manager, GuardAccessor* from)
  for GuardAccessor and GuardManagers. So, any state required for the accessors
  and managers is copied over using constructors and clone_visitor functions.
  Leaf guards normally share ownership with cloned managers. A relational guard
- may override clone() to keep its mutable state local to the cloned root; all
+ clones its mutable state for each new root. All
  participants of that guard share the same new state. The root's temporary
  construction map is cleared before the clone is returned.
 */
@@ -6214,6 +6235,17 @@ std::shared_ptr<RelationalGuard> STORAGE_OVERLAPPING::clone(
     return std::make_shared<STORAGE_OVERLAPPING>(
         root, _overlapping, checker, verbose_code_parts(), get_user_stack());
   });
+}
+
+std::shared_ptr<RelationalGuard> STORAGE_OVERLAP_PARTITION::clone(
+    RootGuardManager* root) {
+  return std::make_shared<STORAGE_OVERLAP_PARTITION>(
+      root,
+      _input_index,
+      root->clone_relational_state(
+          _checker.get(), [&] { return _checker->clone(); }),
+      verbose_code_parts(),
+      get_user_stack());
 }
 
 std::shared_ptr<RelationalGuard> SYMBOLIC_SHAPE_GUARD::clone(
@@ -8584,6 +8616,9 @@ void install_object_alias_pattern_guard(
   TORCH_CHECK(
       !managers.empty() && managers.size() == aliases.size(),
       "Alias guard managers and labels must be nonempty and have the same length");
+  TORCH_CHECK(
+      std::find(managers.begin(), managers.end(), nullptr) == managers.end(),
+      "Alias guard managers must not be None");
   auto* root = managers[0]->get_root();
   // Validate the complete pattern before attaching any participant.
   for (size_t i = 0; i < managers.size(); ++i) {
