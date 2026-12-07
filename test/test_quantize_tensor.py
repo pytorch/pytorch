@@ -196,10 +196,11 @@ _MXFP8_IMPLEMENTATIONS = (
     subtest(_quantize_mxfp_reference_nd, name="reference"),
     subtest(F.quantize_tensor, name="public", decorators=[skipIfNoCuteDSL]),
 )
+# Match MXFP8: semantic byte cases cover the reference and single API.
+# Dual has separate tests; mixing these case rows invalidates its reverse blocks.
 _MXFP4_IMPLEMENTATIONS = (
     subtest(_quantize_mxfp_reference_nd, name="reference"),
     subtest(F.quantize_tensor, name="public", decorators=[skipIfNoCuteDSL]),
-    subtest(F.quantize_tensor_dual, name="public_dual", decorators=[skipIfNoCuteDSL]),
 )
 _MXFP_KWARGS = {
     "dim": (-2, -1),
@@ -423,7 +424,7 @@ class TestMXFPReferenceNumerics(TestCase):
         ):
             self.skipTest("MXFP cast is not implemented on this platform")
         cases = make_mxfp4_semantic_cases(dtype, device=device)
-        # Pad rows for dual quantization's 32-value blocks along both axes.
+        # Pad to 32x32 for TMA shape requirements in both orientations.
         input = torch.ones((32, 32), dtype=dtype, device=device)
         input[: len(cases.names)] = cases.inputs
         source = input.t().contiguous() if transposed else input
@@ -433,19 +434,12 @@ class TestMXFPReferenceNumerics(TestCase):
                 source, dim, False, True, qdata_dtype=torch.float4_e2m1fn_x2
             )
         else:
-            outputs = quantize_fn(
+            qdata, scales = quantize_fn(
                 source,
                 **{**_MXFP_KWARGS, "dim": dim},
                 qdata_dtype=torch.float4_e2m1fn_x2,
                 swizzle_type=SwizzleType.SWIZZLE_32_4_4,
             )
-            qdata, scales = outputs[:2]
-            if quantize_fn is F.quantize_tensor_dual:
-                reference_reverse = _quantize_mxfp_reference_nd(
-                    source, dim[::-1], False, True, qdata_dtype=torch.float4_e2m1fn_x2
-                )
-                for actual, expected in zip(outputs[2:], reference_reverse, strict=True):
-                    _assert_bitwise_eq(actual, expected)
         self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
         self.assertEqual(scales.dtype, torch.float8_e8m0fnu)
         if transposed:
