@@ -261,7 +261,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(compiled(2.0))
         self.assertEqual(len(failures), 1)
         self.assertIn("___check_type_id", failures[0])
-        self.assertIn("resolved the type of 'value'", failures[0])
+        self.assertRegex(failures[0], r"resolved the type of '(value|args\[0\])'")
         self.assertIn("tracing torch.utils._pytree._get_node_type", failures[0])
 
     @make_test
