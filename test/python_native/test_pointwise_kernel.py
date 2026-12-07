@@ -288,15 +288,41 @@ class TestPointwiseKernel(TestCase):
     @skipIfNoCuteDSL
     @parametrize("api", ("copy_", "_to_copy"))
     @parametrize(
-        "source_dtype,target_dtype,value",
-        (
-            (torch.float64, torch.float16, 1 + 2**-11 + 2**-40),
-            (torch.float64, torch.bfloat16, 1 + 2**-8 + 2**-40),
-            (torch.int32, torch.bfloat16, 2**24 + 2**16 + 1),
-            (torch.int64, torch.bfloat16, 2**24 + 2**16 + 1),
-            (torch.uint32, torch.bfloat16, 2**24 + 2**16 + 1),
-            (torch.uint64, torch.bfloat16, 2**24 + 2**16 + 1),
-        ),
+        "source_dtype,target_dtype,values",
+        [
+            (
+                torch.float64,
+                dtype,
+                tuple(
+                    sign * (midpoint + delta)
+                    for midpoint, epsilon in (
+                        (1 + 2.0**-precision, 2.0**-40),
+                        (2.0**-subnormal, 2.0 ** (-subnormal - 36)),
+                    )
+                    for sign in (-1, 1)
+                    for delta in (-epsilon, 0, epsilon)
+                ),
+            )
+            for dtype, precision, subnormal in (
+                (torch.float16, 11, 25),
+                (torch.bfloat16, 8, 134),
+            )
+        ]
+        + [
+            (
+                torch.float64,
+                torch.float32,
+                tuple(
+                    sign * (1 + 2**-24 + delta)
+                    for sign in (-1, 1)
+                    for delta in (-(2**-50), 0, 2**-50)
+                ),
+            )
+        ]
+        + [
+            (dtype, torch.bfloat16, (2**24 + 2**16 + 1,))
+            for dtype in (torch.int32, torch.int64, torch.uint32, torch.uint64)
+        ],
     )
     def test_conversion_matches_aten_rounding(
         self,
@@ -304,12 +330,12 @@ class TestPointwiseKernel(TestCase):
         api: str,
         source_dtype: torch.dtype,
         target_dtype: torch.dtype,
-        value: float | int,
+        values: tuple[float | int, ...],
     ) -> None:
         from torch._native.ops.pointwise import overrides
 
         with torch.backends.python_native.cutedsl.disabled():
-            source = torch.tensor([value], device=device, dtype=source_dtype).repeat(32)
+            source = torch.tensor(values, device=device, dtype=source_dtype).repeat(32)
             expected = source.to(target_dtype)
         actual = (
             overrides._to_copy_impl(source, dtype=target_dtype)
@@ -318,7 +344,8 @@ class TestPointwiseKernel(TestCase):
                 torch.empty_like(source, dtype=target_dtype), source
             )
         )
-        self.assertEqual(actual, expected, atol=0, rtol=0)
+        with torch.backends.python_native.cutedsl.disabled():
+            self.assertEqual(actual.view(torch.int16), expected.view(torch.int16))
 
     @onlyCUDA
     @skipIfNoCuteDSL
