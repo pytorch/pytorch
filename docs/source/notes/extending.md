@@ -975,9 +975,9 @@ custom {class}`torch.autograd.Function`, are not dispatched to your subclass's
 ``__torch_function__``. Operations that the engine runs in C++ are never visible
 to ``__torch_function__``.
 
-A Tensor-like type that is not a subclass of {class}`torch.Tensor` is not
-affected. If it calls ``backward()`` on the plain tensor it wraps, no
-``__torch_function__`` call is involved, so dispatch stays enabled inside hooks.
+If a Tensor-like wrapper calls ``backward()`` on the plain tensor it wraps,
+``backward`` does not enter the default subclass handler. Operations on the
+wrapper inside a hook can still call its ``__torch_function__``.
 
 If your subclass needs to see the operations inside a hook, re-enable dispatch
 there with ``torch._C._EnableTorchFunction()``:
@@ -987,10 +987,11 @@ there with ``torch._C._EnableTorchFunction()``:
 
   def post_accum_hook(param):
       with torch._C._EnableTorchFunction():
-          param + LoggingTensor(torch.ones_like(param))
+          torch.add(param, 1)
 
-  x = LoggingTensor(torch.randn(3, requires_grad=True))
+  x = LoggingTensor(torch.randn(3)).requires_grad_()
   x.register_post_accumulate_grad_hook(post_accum_hook)
+  x.sum().backward()
 
 ```
 
