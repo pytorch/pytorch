@@ -286,6 +286,12 @@ class PkgTypingRecord(typing.NamedTuple):
     weight: int
 
 
+class PkgOuter:
+    class Inner(typing.NamedTuple):
+        value: typing.Any
+        weight: int
+
+
 class PkgRecordHolder:
     def __init__(self, cls):
         self.cls = cls
@@ -1512,7 +1518,17 @@ print(eval(f"bbmod.{name}.{path}") is code)
                 compiled_fn(PKG_SCALER, x)
         self.assertEqual(compiled_fn(PKG_SCALER, x), x.sin() * 3)
 
-    @parametrize("case", ["local_arg", "attr", "closure", "typing_namedtuple"])
+    @parametrize(
+        "case",
+        [
+            "local_arg",
+            "attr",
+            "closure",
+            "typing_namedtuple",
+            "nested",
+            "direct_new",
+        ],
+    )
     def test_install_seeds_unnamed_scope_for_non_global_namedtuple(self, case):
         # NamedTuple classes reached via a local argument, attribute, or closure
         # record an import-rooted source to cls.__new__.__globals__ so install()
@@ -1532,6 +1548,10 @@ print(eval(f"bbmod.{name}.{path}") is code)
             record = holder.cls(x.sin(), 2)
             return record.value * record.weight
 
+        def direct_new_fn(cls, x):
+            record = cls.__new__(cls, x.sin(), 2)
+            return record.value * record.weight
+
         if case == "local_arg":
             fn, record_cls, extra_args = local_arg_fn, PkgRecord, (PkgRecord,)
         elif case == "attr":
@@ -1542,12 +1562,20 @@ print(eval(f"bbmod.{name}.{path}") is code)
             )
         elif case == "closure":
             fn, record_cls, extra_args = make_closure_fn(PkgRecord), PkgRecord, ()
-        else:
+        elif case == "typing_namedtuple":
             fn, record_cls, extra_args = (
                 local_arg_fn,
                 PkgTypingRecord,
                 (PkgTypingRecord,),
             )
+        elif case == "nested":
+            fn, record_cls, extra_args = (
+                local_arg_fn,
+                PkgOuter.Inner,
+                (PkgOuter.Inner,),
+            )
+        else:
+            fn, record_cls, extra_args = direct_new_fn, PkgRecord, (PkgRecord,)
 
         ctx = DiskDynamoStore()
         x = torch.randn(4)
