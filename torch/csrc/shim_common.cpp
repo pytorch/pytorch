@@ -378,10 +378,53 @@ static c10::IValue to_ivalue(
   }
 }
 
+static uint8_t symbolic_wire_mode(c10::TypePtr type, uint64_t target) {
+  while (type->kind() == c10::TypeKind::OptionalType || type->kind() == c10::TypeKind::ListType) {
+    type = type->kind() == c10::TypeKind::OptionalType
+        ? type->castRaw<c10::OptionalType>()->getElementType()
+        : type->castRaw<c10::ListType>()->getElementType();
+  }
+  TORCH_CHECK(type->kind() != c10::TypeKind::SymFloatType && type->kind() != c10::TypeKind::SymBoolType,
+              "Owning symbolic float/bool wire codecs are not implemented");
+  return type->kind() == c10::TypeKind::SymIntType && target >= TORCH_VERSION_2_16_0;
+}
+static bool numeric_schema_type(c10::TypePtr type, uint64_t target) {
+  while (type->kind() == c10::TypeKind::OptionalType || type->kind() == c10::TypeKind::ListType) {
+    type = type->kind() == c10::TypeKind::OptionalType
+        ? type->castRaw<c10::OptionalType>()->getElementType()
+        : type->castRaw<c10::ListType>()->getElementType();
+  }
+  return type->kind() == c10::TypeKind::IntType || type->kind() == c10::TypeKind::FloatType ||
+      type->kind() == c10::TypeKind::BoolType ||
+      (type->kind() == c10::TypeKind::SymIntType && target < TORCH_VERSION_2_16_0);
+}
+// Guard tagged numeric inputs while every input still has native RAII ownership.
+static c10::IValue prepare_numeric_input(const c10::TypePtr& type, const c10::IValue& value) {
+  if (type->kind() == c10::TypeKind::OptionalType) {
+    return value.isNone() ? value : prepare_numeric_input(type->castRaw<c10::OptionalType>()->getElementType(), value);
+  }
+  if (type->kind() == c10::TypeKind::ListType) {
+    auto element_type = type->castRaw<c10::ListType>()->getElementType();
+    auto prepared = c10::impl::GenericList(element_type);
+    const auto values = value.toList();
+    prepared.reserve(values.size());
+    for (const auto& element : values) { prepared.push_back(prepare_numeric_input(element_type, element)); }
+    return c10::IValue(std::move(prepared));
+  }
+  switch (type->kind()) {
+    case c10::TypeKind::IntType:
+    case c10::TypeKind::SymIntType: return c10::IValue(value.toInt());
+    case c10::TypeKind::FloatType: return c10::IValue(value.toDouble());
+    case c10::TypeKind::BoolType: return c10::IValue(value.toBool());
+    default: TORCH_CHECK(false, "Expected a numeric scalar schema");
+  }
+}
+
+template <typename Callback>
 class StableIValueBoxedKernel : public c10::OperatorKernel {
  public:
   StableIValueBoxedKernel(
-      void (*fn)(StableIValue*, uint64_t, uint64_t),
+      Callback fn,
       uint64_t extension_build_version,
       uint64_t extension_target_version)
       : fn_(fn),
@@ -396,6 +439,22 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
     const auto num_returns = schema.returns().size();
     const auto num_arguments = schema.arguments().size();
 
+    std::vector<uint8_t> symbolic_wire;
+    std::vector<std::optional<c10::IValue>> prepared_inputs;
+    if constexpr (std::is_invocable_v<Callback, StableIValue*, uint64_t, uint64_t, const uint8_t*>) {
+      symbolic_wire.reserve(num_arguments + num_returns);
+      for (const auto& arg : schema.arguments()) { symbolic_wire.push_back(symbolic_wire_mode(arg.real_type(), extension_target_version_)); }
+      for (const auto& ret : schema.returns()) { symbolic_wire.push_back(symbolic_wire_mode(ret.real_type(), extension_target_version_)); }
+      prepared_inputs.resize(num_arguments);
+      const auto input_start = stack->size() - num_arguments;
+      for (const auto i : c10::irange(num_arguments)) {
+        const auto& type = schema.arguments()[i].real_type();
+        if (numeric_schema_type(type, extension_target_version_)) {
+          prepared_inputs[i] = prepare_numeric_input(type, stack->at(input_start + i));
+        }
+      }
+    }
+
     auto ministack =
         std::make_unique<StableIValue[]>(std::max(num_arguments, num_returns));
 
@@ -403,16 +462,21 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
       const auto ministack_idx = num_arguments - idx - 1;
       const c10::TypePtr& arg_type =
           schema.arguments()[ministack_idx].real_type();
+      auto value = torch::jit::pop(stack);
+      if constexpr (std::is_invocable_v<Callback, StableIValue*, uint64_t, uint64_t, const uint8_t*>) {
+        if (prepared_inputs[ministack_idx]) { value = std::move(*prepared_inputs[ministack_idx]); }
+      }
       ministack[ministack_idx] = from_ivalue(
-          arg_type,
-          torch::jit::pop(stack),
-          extension_build_version_,
-          extension_target_version_);
+          arg_type, value, extension_build_version_, extension_target_version_);
     }
 
     // boxed function is going to take a stack of StableIValues, cast them to
     // our schema values, and run the function and modify the StableIValue stack
-    fn_(ministack.get(), num_arguments, num_returns);
+    if constexpr (std::is_invocable_v<Callback, StableIValue*, uint64_t, uint64_t, const uint8_t*>) {
+      fn_(ministack.get(), num_arguments, num_returns, symbolic_wire.data());
+    } else {
+      fn_(ministack.get(), num_arguments, num_returns);
+    }
 
     // read the output from the end of the stack and wrap that back into
     // IValue from StableIValue
@@ -429,7 +493,7 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
   }
 
  private:
-  void (*fn_)(StableIValue*, uint64_t, uint64_t);
+  const Callback fn_;
   uint64_t extension_build_version_;
   // Zero denotes an original API without explicit target metadata.
   uint64_t extension_target_version_;
@@ -443,7 +507,7 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_library_impl(
     reinterpret_cast<torch::Library*>(self)->impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
-            std::make_unique<StableIValueBoxedKernel>(
+            std::make_unique<StableIValueBoxedKernel<decltype(fn)>>(
                 fn, TORCH_ABI_VERSION, 0)));
   });
 }
@@ -472,7 +536,7 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
     reinterpret_cast<torch::Library*>(self)->impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
-            std::make_unique<StableIValueBoxedKernel>(
+            std::make_unique<StableIValueBoxedKernel<decltype(fn)>>(
                 fn, extension_build_version, 0)));
   });
 }
@@ -480,15 +544,16 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
     TorchLibraryHandle self,
     const char* name,
-    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    void (*fn)(StableIValue*, uint64_t, uint64_t, const uint8_t*),
     uint64_t extension_build_version,
     uint64_t extension_target_version) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     check_target_version(extension_build_version, extension_target_version);
+    TORCH_CHECK(fn, "Null stable callback");
     reinterpret_cast<torch::Library*>(self)->impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
-            std::make_unique<StableIValueBoxedKernel>(
+            std::make_unique<StableIValueBoxedKernel<decltype(fn)>>(
                 fn, extension_build_version, extension_target_version)));
   });
 }
@@ -1367,6 +1432,17 @@ AOTITorchError torch_delete_stable_ivalue(StableIValue* value) {
 AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
       { *ret_word = symint_to_word(c10::SymInt(value)); });
+}
+
+AOTITorchError torch_symint_to_int(int64_t word, int64_t* ret_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret_value, "Null SymInt numeric output");
+    struct Loan {
+      c10::SymInt value;
+      ~Loan() { if (value.is_heap_allocated()) { std::move(value).release(); } }
+    } loan{c10::SymInt(c10::SymInt::UNCHECKED, word)};
+    *ret_value = loan.value.guard_int(__FILE__, __LINE__);
+  });
 }
 
 AOTITorchError torch_symint_incref(int64_t word) {

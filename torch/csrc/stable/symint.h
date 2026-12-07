@@ -19,9 +19,9 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 /// Minimum compatible version: PyTorch 2.16.
 /// Build time minimum version: PyTorch 2.16.
 ///
-/// Unlike c10::SymInt, this class has no numeric extraction or is_symbolic
-/// query. get() returns raw encoded bits borrowing the owned reference, not an
-/// integer value. release() accepts lvalues and returns an encoded word, unlike
+/// Unlike c10::SymInt, this class has no is_symbolic query. toInt() guards a
+/// hinted symbolic value and rejects an unbacked one. get() returns borrowed
+/// encoded bits, not an integer. release() accepts lvalues and returns an encoded word, unlike
 /// native c10::SymInt's rvalue-only node-pointer release().
 ///
 /// Box with from(sym), not from(sym.get()): boxing borrowed bits as an integer
@@ -71,6 +71,13 @@ class SymInt {
     if (is_heap_allocated()) {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_decref(data_));
     }
+  }
+
+  // Borrows this owner; a failed guard does not transfer/release its reference.
+  int64_t toInt() const {
+    int64_t value;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_to_int(data_, &value));
+    return value;
   }
 
   // Borrows the word; copying it does not acquire another reference.

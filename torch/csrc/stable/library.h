@@ -14,6 +14,7 @@
 // used to live here and so we need to expose them for backwards compatibility.
 #include <torch/csrc/stable/stableivalue_conversions.h>
 #include <torch/csrc/stable/version.h>
+#include <torch/csrc/stable/scalar_codec.h>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, detail)
 
@@ -63,9 +64,8 @@ class StableLibrary final {
   // corresponds to a limited, stable version of torch::library::impl()
   // Inputs:
   //   name: the name of the function to implement
-  //   fn: a boxed function with schema
-  //       (StableIValue* stack, uint64_t num_inputs, uint64_t num_outputs) ->
-  //       void
+  //   fn: boxed callback receiving stack and input/output counts. Targets
+  //       >= 2.16 additionally receive borrowed per-slot symbolic wire modes.
   // fn should follow the calling convention of our boxed kernels that convert
   // to IValues. fn will be called with a StableIValue* array of length
   // max(num_inputs, num_outputs), where the first num_inputs entries are
@@ -85,7 +85,11 @@ class StableLibrary final {
   // Select the C registration API by the minimum runtime target.
   StableLibrary& impl(
       const char* name,
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+      void (*fn)(StableIValue*, uint64_t, uint64_t, const uint8_t*)) {
+#else
       void (*fn)(StableIValue*, uint64_t, uint64_t)) {
+#endif
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
     STABLE_TORCH_ERROR_CODE_CHECK(torch_library_impl_v2(
         lib_, name, fn, TORCH_ABI_VERSION, TORCH_FEATURE_VERSION));
@@ -180,137 +184,95 @@ using unbox_type_t =
     typename UnboxType<std::remove_cv_t<std::remove_reference_t<T>>>::type;
 
 template <class... T, std::size_t... I>
+void validate_box_modes_impl([[maybe_unused]] const uint8_t* modes, std::index_sequence<I...>) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  STD_TORCH_CHECK(sizeof...(T) == 0 || modes, "Null symbolic wire modes");
+  (ScalarCodec<std::decay_t<T>>::validate(modes[I]), ...);
+#endif
+}
+template <class... T>
+void validate_box_modes(const uint8_t* modes) {
+  validate_box_modes_impl<T...>(modes, std::make_index_sequence<sizeof...(T)>());
+}
+
+template <class... T, std::size_t... I>
 std::tuple<T...> unbox_to_tuple_impl(
-    StableIValue* stack,
+    StableIValue* stack, [[maybe_unused]] const uint8_t* modes,
     std::index_sequence<I...> /*unused*/) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  validate_box_modes<T...>(modes);
+  // Adopt ALL canonical input owners before any projection can guard/throw.
+  std::tuple<typename ScalarCodec<T>::Owner...> owners{ScalarCodec<T>::decode(stack[I], modes[I])...};
+  return std::tuple<T...>{ScalarCodec<T>::project(std::move(std::get<I>(owners)))...};
+#else
   return std::make_tuple(to<T>(stack[I])...);
+#endif
 }
 
 template <class... T>
-std::tuple<T...> unbox_to_tuple(StableIValue* stack) {
-  return unbox_to_tuple_impl<T...>(
-      stack, std::make_index_sequence<sizeof...(T)>());
+std::tuple<T...> unbox_to_tuple(StableIValue* stack, const uint8_t* modes = nullptr) {
+  return unbox_to_tuple_impl<T...>(stack, modes, std::make_index_sequence<sizeof...(T)>());
 }
 
 template <class... T, std::size_t... I>
 void box_from_tuple_impl(
-    StableIValue* stack,
-    std::tuple<T...> vals,
+    StableIValue* stack, std::tuple<T...> vals,
+    [[maybe_unused]] const uint8_t* modes,
     std::index_sequence<I...> /*unused*/) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  validate_box_modes<T...>(modes);
+  // Project ALL returns before boxing ANY owner, including numeric guards.
+  // Keep declared backing storage alive while every owner is projected/boxed;
+  // a later returned view may alias an earlier vector in vals.
+  std::tuple<typename ScalarCodec<std::decay_t<T>>::Owner...> owners{
+      ScalarCodec<std::decay_t<T>>::output(std::get<I>(vals), modes[I])...};
+  ((stack[I] = ScalarCodec<std::decay_t<T>>::encode(std::move(std::get<I>(owners)))), ...);
+#else
   ((stack[I] = from<T>(std::get<I>(vals))), ...);
+#endif
 }
 
 template <class... T>
-void box_from_tuple(StableIValue* stack, std::tuple<T...> vals) {
-  box_from_tuple_impl<T...>(
-      stack, vals, std::make_index_sequence<sizeof...(T)>());
+void box_from_tuple(StableIValue* stack, std::tuple<T...> vals, const uint8_t* modes = nullptr) {
+  box_from_tuple_impl<T...>(stack, std::move(vals), modes, std::make_index_sequence<sizeof...(T)>());
 }
 
-template <
-    typename ReturnType,
-    typename ParameterTypeList,
-    typename FuncT,
-    FuncT* func>
+template <typename R>
+struct BoxedReturn {
+  using type = std::tuple<std::decay_t<R>>;
+  static type wrap(R value) { return type{std::forward<R>(value)}; }
+  static void validate(const uint8_t* modes) { validate_box_modes<std::decay_t<R>>(modes); }
+};
+template <typename... R>
+struct BoxedReturn<std::tuple<R...>> {
+  using type = std::tuple<std::decay_t<R>...>;
+  static type wrap(std::tuple<R...> value) { return type(std::move(value)); }
+  static void validate(const uint8_t* modes) { validate_box_modes<std::decay_t<R>...>(modes); }
+};
+template <> struct BoxedReturn<void> {
+  using type = std::tuple<>;
+  static void validate(const uint8_t*) {}
+};
+
+template <typename ReturnType, typename ParameterTypeList, typename FuncT, FuncT* func>
 struct boxer_impl {
-  static_assert(
-      torch::headeronly::guts::false_t<ReturnType>::value,
-      "Unsupported function schema for TORCH_BOX.");
+  static_assert(torch::headeronly::guts::false_t<ReturnType>::value, "Unsupported function schema for TORCH_BOX.");
 };
-
-// Multiple returns
-template <
-    typename... ReturnTypes,
-    typename... ParameterTypes,
-    typename FuncT,
-    FuncT* func>
-struct boxer_impl<
-    std::tuple<ReturnTypes...>,
-    torch::headeronly::guts::typelist::typelist<ParameterTypes...>,
-    FuncT,
-    func> {
-  static void boxed_fn(
-      StableIValue* stack,
-      uint64_t num_args,
-      uint64_t num_outputs) {
-    STD_TORCH_CHECK(
-        num_args == sizeof...(ParameterTypes),
-        "Registered schema has ",
-        num_args,
-        " args, but the kernel to box has ",
-        sizeof...(ParameterTypes));
-    STD_TORCH_CHECK(
-        num_outputs == sizeof...(ReturnTypes),
-        "Registered schema has ",
-        num_outputs,
-        " outputs, but the kernel to box has ",
-        sizeof...(ReturnTypes));
-    std::tuple<unbox_type_t<ParameterTypes>...> args =
-        unbox_to_tuple<unbox_type_t<ParameterTypes>...>(stack);
-    auto res = std::apply(func, args);
-    box_from_tuple<ReturnTypes...>(stack, res);
-  }
-};
-
-// Single return
-template <
-    typename ReturnType,
-    typename... ParameterTypes,
-    typename FuncT,
-    FuncT* func>
-struct boxer_impl<
-    ReturnType,
-    torch::headeronly::guts::typelist::typelist<ParameterTypes...>,
-    FuncT,
-    func> {
-  static void boxed_fn(
-      StableIValue* stack,
-      uint64_t num_args,
-      uint64_t num_outputs) {
-    STD_TORCH_CHECK(
-        num_args == sizeof...(ParameterTypes),
-        "Registered schema has ",
-        num_args,
-        " args, but the kernel to box has ",
-        sizeof...(ParameterTypes));
-    STD_TORCH_CHECK(
-        num_outputs == 1,
-        "Registered schema has ",
-        num_outputs,
-        " outputs, but the kernel to box has ",
-        1);
-    std::tuple<unbox_type_t<ParameterTypes>...> args =
-        unbox_to_tuple<unbox_type_t<ParameterTypes>...>(stack);
-    auto res = std::apply(func, args);
-    stack[0] = from<ReturnType>(res);
-  }
-};
-
-// No/void return
-template <typename... ParameterTypes, typename FuncT, FuncT* func>
-struct boxer_impl<
-    void,
-    torch::headeronly::guts::typelist::typelist<ParameterTypes...>,
-    FuncT,
-    func> {
-  static void boxed_fn(
-      StableIValue* stack,
-      uint64_t num_args,
-      uint64_t num_outputs) {
-    STD_TORCH_CHECK(
-        num_args == sizeof...(ParameterTypes),
-        "Registered schema has ",
-        num_args,
-        " args, but the kernel to box has ",
-        sizeof...(ParameterTypes));
-    STD_TORCH_CHECK(
-        num_outputs == 0,
-        "Registered schema has ",
-        num_outputs,
-        " outputs, but the kernel to box has ",
-        0);
-    std::tuple<unbox_type_t<ParameterTypes>...> args =
-        unbox_to_tuple<unbox_type_t<ParameterTypes>...>(stack);
-    std::apply(func, args);
+template <typename ReturnType, typename... ParameterTypes, typename FuncT, FuncT* func>
+struct boxer_impl<ReturnType, torch::headeronly::guts::typelist::typelist<ParameterTypes...>, FuncT, func> {
+  static void boxed_fn(StableIValue* stack, uint64_t num_args, uint64_t num_outputs,
+                       const uint8_t* symbolic_wire) {
+    using Return = BoxedReturn<ReturnType>;
+    STD_TORCH_CHECK(num_args == sizeof...(ParameterTypes), "Registered schema/kernel input count mismatch");
+    STD_TORCH_CHECK(num_outputs == std::tuple_size_v<typename Return::type>, "Registered schema/kernel output count mismatch");
+    const auto* output_modes = symbolic_wire ? symbolic_wire + num_args : nullptr;
+    Return::validate(output_modes);
+    auto args = unbox_to_tuple<unbox_type_t<ParameterTypes>...>(stack, symbolic_wire);
+    if constexpr (std::is_void_v<ReturnType>) { std::apply(func, args); }
+    else {
+      auto result = Return::wrap(std::apply(func, args));
+      box_from_tuple(stack, std::move(result), output_modes);
+    }
   }
 };
 
@@ -322,12 +284,18 @@ struct boxer {
   static void boxed_fn(
       StableIValue* stack,
       uint64_t num_args,
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+      uint64_t num_outputs,
+      const uint8_t* symbolic_wire) {
+#else
       uint64_t num_outputs) {
+    const uint8_t* symbolic_wire = nullptr;
+#endif
     boxer_impl<
         typename FunctionTraits::return_type,
         typename FunctionTraits::parameter_types,
         FuncT,
-        func>::boxed_fn(stack, num_args, num_outputs);
+        func>::boxed_fn(stack, num_args, num_outputs, symbolic_wire);
   }
 };
 
