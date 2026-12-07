@@ -9011,8 +9011,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if tree.prefix == "x" and self.mix_order_row_groups > 1:
             # each step of XBLOCK rows, G apart, is in bounds only if XBLOCK
             # (at most TRITON_MAX_MIX_ORDER_XBLOCK unless fixed) divides B
-            fixed = "XBLOCK" in (self.fixed_config or {})
-            xblock = max_block if fixed else TRITON_MAX_MIX_ORDER_XBLOCK
+            xblock = max_block if self.fixed_config else TRITON_MAX_MIX_ORDER_XBLOCK
             max_block = xblock * self.mix_order_row_groups
 
         # [Note: Constant mask optimisation]
