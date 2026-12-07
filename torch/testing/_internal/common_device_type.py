@@ -2653,6 +2653,17 @@ def expectedFailureXPU(fn):
     return expectedFailure("xpu")(fn)
 
 
+def _test_case_device_type(slf) -> str | None:
+    # Device-generic classes carry device_type; inductor-style TestCases carry a
+    # device string; the rest run on whatever accelerator is current.
+    for attr in ("device_type", "device"):
+        value = getattr(slf, attr, None)
+        if isinstance(value, str):
+            return torch.device(value).type
+    acc = torch.accelerator.current_accelerator()
+    return None if acc is None else acc.type
+
+
 def xfailOn(
     *device_types: str,
     msg: str = "",
@@ -2668,11 +2679,13 @@ def xfailOn(
 
     ``condition``, if given, receives the test's parameters (e.g. ``dtype``,
     ``op``, parametrized args) and narrows the xfail to the instances where it
-    returns True.
+    returns True. It requires the test class to be instantiated by
+    ``instantiate_device_type_tests`` or ``instantiate_parametrized_tests``;
+    without ``condition`` the decorator works on any TestCase.
 
     Example::
 
-        @xfailOn("xpu", "mps", msg="https://github.com/org/repo/issues/123")
+        @xfailOn("xpu", "mps", msg="<issue_url>")
         def test_foo(self, device): ...
 
 
@@ -2683,9 +2696,11 @@ def xfailOn(
 
     def expected_failure(fn):
         @wraps(fn)
-        def efail_fn(*args, **kwargs):
+        def efail_fn(slf, *args, **kwargs):
+            if _test_case_device_type(slf) not in device_types:
+                return fn(slf, *args, **kwargs)
             try:
-                fn(*args, **kwargs)
+                fn(slf, *args, **kwargs)
             except unittest.SkipTest:
                 raise
             except Exception as e:
@@ -2698,11 +2713,10 @@ def xfailOn(
 
         return efail_fn
 
-    return decorateIf(
-        expected_failure,
-        lambda params: torch.device(params["device"]).type in device_types
-        and (condition is None or condition(params)),
-    )
+    if condition is None:
+        return expected_failure
+
+    return decorateIf(expected_failure, condition)
 
 
 def expectedFailureMeta(fn):

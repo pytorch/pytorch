@@ -38,6 +38,7 @@ from torch.testing._internal.common_cuda import (
     tf32_on_and_off,
     with_tf32_off,
 )
+from torch.testing._internal.common_device_type import xfailOn
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     freeze_rng_state,
@@ -215,7 +216,7 @@ class CudaReproTests(TestCase):
         self.assertEqual(actual_mantissa, expected_mantissa, equal_nan=True)
         self.assertEqual(actual_exponent, expected_exponent)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6008")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6008")
     @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "requires CUDA/XPU")
     def test_frexp_subnormal(self):
         # https://github.com/pytorch/pytorch/issues/195007
@@ -2295,7 +2296,7 @@ class CudaReproTests(TestCase):
         actual = opt_fn(x)
         self.assertEqual(expected, actual)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6008")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6008")
     @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "requires CUDA/XPU")
     @torch._inductor.config.patch(emulate_precision_casts=True)
     def test_emulate_precision_casts_promoted_lowp_cuda(self):
@@ -3913,7 +3914,7 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
 
                 self.assertEqual(eager_div, compiled_div)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6040")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6040")
     @config.patch({"eager_numerics.division_rounding": False})
     @xfailIfROCm
     def test_truediv_base_not_bitwise_equivalent(self):
