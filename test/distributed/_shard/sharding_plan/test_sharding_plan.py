@@ -56,6 +56,17 @@ class ChunkAllShardingPlanner(ShardingPlanner):
 class TestShardingPlan(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def init_pg(self, backend="nccl"):
+        super().init_pg(backend=backend)
+        # ShardedTensorTestBase binds the current accelerator. Bind the
+        # device type of this variant instead so CUDA and PrivateUse1
+        # variants each select their own per-rank device on a mixed host.
+        device_type = getattr(self, "device_type", None)
+        if device_type == "privateuse1":
+            device_type = torch._C._get_privateuse1_backend_name()
+        if device_type is not None:
+            torch.get_device_module(device_type).set_device(self.rank)
+
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_sharding_plan_errors(self, device):
@@ -68,8 +79,8 @@ class TestShardingPlan(ShardedTensorTestBase):
             output_plan={"": rowwise_sharding_spec},
         )
 
-        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]], rank=self.rank).to(
-            device_type
+        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).to(
+            torch.device(device_type, self.rank)
         )
 
         with self.assertRaisesRegex(
@@ -113,8 +124,8 @@ class TestShardingPlan(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_custom_sharding_planner(self, device):
         device_type = torch.device(device).type
-        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]], rank=self.rank).to(
-            device_type
+        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).to(
+            torch.device(device_type, self.rank)
         )
         planner = ChunkAllShardingPlanner(
             device_count=TEST_GPU_NUM, device_type=device_type
@@ -133,7 +144,9 @@ class TestShardingPlan(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_shard_module_sub_process_group(self, device):
         device_type = torch.device(device).type
-        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]], rank=self.rank)
+        megatron_lm = SimpleMegatronLM([[17, 12], [12, 29]]).to(
+            torch.device(device_type, self.rank)
+        )
         colwise_sharding_spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -162,7 +175,7 @@ class TestShardingPlan(ShardedTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardingPlan, globals(), except_for="cpu", allow_xpu=True
+    TestShardingPlan, globals(), except_for=["cpu"], allow_xpu=True
 )
 
 
