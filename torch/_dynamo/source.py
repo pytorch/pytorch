@@ -21,7 +21,7 @@ import dataclasses
 import enum
 import functools
 from collections.abc import Callable
-from typing import Any, TYPE_CHECKING
+from typing import Any, Literal, TYPE_CHECKING
 
 from torch import device as device_type
 from torch._guards import (
@@ -354,6 +354,30 @@ class CellContentsSource(AttrSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class BuiltinMemberSource(ChainedSource):
+    """An explicit builtin field read, bypassing subclass attribute hooks."""
+
+    owner: type
+    member: str
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.load_import_from("builtins", self.owner.__name__)
+        codegen.append_output(codegen.create_load_attr("__dict__"))
+        codegen.append_output(codegen.create_load_const(self.member))
+        codegen.append_output(create_binary_subscr())
+        codegen.load_method("__get__")
+        codegen(self.base)
+        codegen.call_method(1)
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return (
+            f"__import__('builtins').{self.owner.__name__}.__dict__"
+            f"[{self.member!r}].__get__({{0}})"
+        )
+
+
+@dataclass_with_cached_hash(frozen=True)
 class GenericAttrSource(ChainedSource):
     member: str
 
@@ -394,33 +418,13 @@ class TypeDictSource(ChainedSource):
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
 
-    def get_value(
-        self,
-        globals: dict[str, Any],
-        locals: dict[str, Any],
-        cache: dict[Source, Any],
-        *,
-        on_error: Callable[[Source, Any, Exception], None] | None = None,
-    ) -> Any:
-        if self in cache:
-            return cache[self]
-        base = self.base.get_value(globals, locals, cache, on_error=on_error)
-        try:
-            value = dict(utils.get_type_dict_no_user_code(base))
-        except Exception as error:
-            if on_error is not None:
-                on_error(self, base, error)
-            raise
-        cache[self] = value
-        return value
-
     @property
     def _name_template(self) -> str:
         # type(ob).__dict__ can return a proxy of the dict. But in the C++
         # guard accessor, we use type->tp_dict which is a dict. So,
         # forcefully pass a dict object to ensure that the GuardManager
         # registers that it's working on a dict object.
-        return "dict({0}.__dict__)"
+        return "dict(type.__dict__['__dict__'].__get__({0}))"
 
 
 # The mapping wrapped by a types.MappingProxyType. Python exposes it only
@@ -439,6 +443,26 @@ class MappingProxyMappingSource(ChainedSource):
         return "__import__('gc').get_referents({0})[0]"
 
 
+# The native fields and instance dict state of a functools.partial. Read
+# through partial's own __reduce__ without creating the dict or calling hooks.
+@dataclass_with_cached_hash(frozen=True)
+class FunctoolsPartialStateSource(ChainedSource):
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        def load_reduce() -> None:
+            codegen.load_import_from("functools", "partial")
+            codegen.extend_output(codegen.create_load_attrs("__reduce__"))
+
+        codegen.add_push_null(load_reduce)
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+        codegen.append_output(codegen.create_load_const(2))
+        codegen.append_output(create_binary_subscr())
+
+    @property
+    def _name_template(self) -> str:
+        return "__import__('functools').partial.__reduce__({0})[2]"
+
+
 # Represents obj.__mro__ where object is type object
 @dataclass_with_cached_hash(frozen=True)
 class TypeMROSource(ChainedSource):
@@ -451,29 +475,9 @@ class TypeMROSource(ChainedSource):
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
 
-    def get_value(
-        self,
-        globals: dict[str, Any],
-        locals: dict[str, Any],
-        cache: dict[Source, Any],
-        *,
-        on_error: Callable[[Source, Any, Exception], None] | None = None,
-    ) -> Any:
-        if self in cache:
-            return cache[self]
-        base = self.base.get_value(globals, locals, cache, on_error=on_error)
-        try:
-            value = utils.get_type_mro_no_user_code(base)
-        except Exception as error:
-            if on_error is not None:
-                on_error(self, base, error)
-            raise
-        cache[self] = value
-        return value
-
     @property
     def _name_template(self) -> str:
-        return "{0}.__mro__"
+        return "type.__dict__['__mro__'].__get__({0})"
 
 
 @dataclass_with_cached_hash(frozen=True)
@@ -894,26 +898,28 @@ class GetItemSource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
-class DictKeysSource(ChainedSource):
+class DictViewSource(ChainedSource):
+    method: Literal["keys", "values"]
+
     # Codegen-only snapshot; this source must never be used for guards.
     def make_guard(self, fn: Callable[..., Any]) -> Guard:
-        raise NotImplementedError("DictKeysSource is codegen-only")
+        raise NotImplementedError("DictViewSource is codegen-only")
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "list"))
 
-        def load_keys() -> None:
+        def load_view() -> None:
             codegen.load_import_from("builtins", "dict")
-            codegen.append_output(codegen.create_load_attr("keys"))
+            codegen.append_output(codegen.create_load_attr(self.method))
 
-        codegen.add_push_null(load_keys)
+        codegen.add_push_null(load_view)
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
         codegen.extend_output(create_call_function(1, False))
 
     @functools.cached_property
     def _name_template(self) -> str:
-        return "list(dict.keys({0}))"
+        return f"list(dict.{self.method}({{0}}))"
 
 
 @dataclass_with_cached_hash(frozen=True)
@@ -923,7 +929,7 @@ class ConstDictKeySource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Share a storage-order snapshot across indices within each codegen pass.
         # A single index also snapshots all keys, trading O(n) work for shared reconstruction.
-        codegen(DictKeysSource(self.base))
+        codegen(DictViewSource(self.base, "keys"))
         codegen.append_output(codegen.create_load_const(self.index))
         codegen.append_output(create_binary_subscr())
 
@@ -934,6 +940,25 @@ class ConstDictKeySource(ChainedSource):
 
     def is_dict_key(self) -> bool:
         return True
+
+
+@dataclass_with_cached_hash(frozen=True)
+class ConstDictValueSource(ChainedSource):
+    """Read an entry by storage position without invoking its key's hash or equality."""
+
+    index: int
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen(DictViewSource(self.base, "values"))
+        codegen.append_output(codegen.create_load_const(self.index))
+        codegen.append_output(create_binary_subscr())
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return self._name_template.format(self.base.reconstruct_pycode(codegen))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return f"list(dict.values({{0}}))[{self.index}]"
 
 
 @dataclass_with_cached_hash(frozen=True)
@@ -1172,6 +1197,28 @@ class ListGetItemSource(GetItemSource):
             )
         else:
             return f"list.__getitem__({{0}}, {_esc_str(self.index, apply_repr=True)})"
+
+
+@dataclass_with_cached_hash(frozen=True)
+class TupleStorageItemSource(ChainedSource):
+    """Read tuple storage even when a namedtuple subclass overrides its accessors."""
+
+    index: int
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "tuple_getitem")
+        )
+        codegen(self.base)
+        codegen.append_output(codegen.create_load_const(self.index))
+        codegen.extend_output(create_call_function(2, False))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return f"tuple.__getitem__({{0}}, {self.index})"
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return self._name_template.format(self.base.reconstruct_pycode(codegen))
 
 
 @dataclass_with_cached_hash(frozen=True)

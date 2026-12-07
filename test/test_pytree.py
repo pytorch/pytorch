@@ -1978,6 +1978,39 @@ class TestFrozenDictPytree(TestCase):
         )
 
     @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
+    def test_optree_fallback_registration(self):
+        script = """
+import torch
+
+# An exact type that Optree does not recognize exercises the fallback registration.
+class FrozenMapping(frozendict):
+    pass
+
+torch._frozendict = FrozenMapping
+from torch.utils import _cxx_pytree as pytree
+
+tree = FrozenMapping(b=[1, 2], a=3)
+leaves, spec = pytree.tree_flatten(tree)
+if leaves != [1, 2, 3] or spec.paths() != [("b", 0), ("b", 1), ("a",)]:
+    raise RuntimeError("fallback lost insertion order or key paths")
+restored = pytree.tree_unflatten(leaves, spec)
+if type(restored) is not FrozenMapping or list(restored.items()) != list(tree.items()):
+    raise RuntimeError("fallback reconstructed the wrong mapping")
+class Child(FrozenMapping):
+    pass
+child = Child(a=1)
+if pytree.tree_leaves(child)[0] is not child:
+    raise RuntimeError("fallback expanded an unregistered subclass")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=os.path.dirname(os.path.realpath(__file__)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
     def test_optree_spec_polyfill(self):
         tree = builtins.frozendict(b=[1, 2], a=3)
         leaves, spec = cxx_pytree.tree_flatten(tree)

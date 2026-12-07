@@ -9,7 +9,7 @@ import re
 import unittest
 import unittest.mock as mock
 import warnings
-from collections import defaultdict, deque, OrderedDict
+from collections import defaultdict, deque, namedtuple, OrderedDict
 from dataclasses import dataclass
 from itertools import product
 from types import FunctionType, SimpleNamespace
@@ -3802,6 +3802,30 @@ class GraphModule(torch.nn.Module):
                 self.assertEqual(f(x, other), f_compile(x, other))
                 self.assertTrue(called)
 
+    @torch._functorch.config.patch("donated_buffer", True)
+    @requires_gpu_and_triton
+    def test_reused_subgraph_square_backward(self, device):
+        @nested_compile_region
+        def region(x, weight):
+            return x / torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-5) * weight
+
+        def fn(x, weight1, weight2):
+            return region(x, weight1).sum() + region(x, weight2).sum()
+
+        inputs = (
+            torch.randn(4, 8, device=device, requires_grad=True),
+            torch.randn(1, 8, device=device, requires_grad=True),
+            torch.randn(1, 8, device=device, requires_grad=True),
+        )
+        compiled_inputs = tuple(
+            value.detach().clone().requires_grad_(True) for value in inputs
+        )
+
+        fn(*inputs).backward()
+        torch.compile(fn, fullgraph=True)(*compiled_inputs).backward()
+
+        self.assertEqual(inputs[0].grad, compiled_inputs[0].grad)
+
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
 @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
@@ -3841,30 +3865,6 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
 
         res = opt_fn(q, k, v)
         res.sum().backward()
-
-    @torch._functorch.config.patch("donated_buffer", True)
-    @requires_cuda_and_triton
-    def test_reused_subgraph_square_backward(self):
-        @nested_compile_region
-        def region(x, weight):
-            return x / torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-5) * weight
-
-        def fn(x, weight1, weight2):
-            return region(x, weight1).sum() + region(x, weight2).sum()
-
-        inputs = (
-            torch.randn(4, 8, device="cuda", requires_grad=True),
-            torch.randn(1, 8, device="cuda", requires_grad=True),
-            torch.randn(1, 8, device="cuda", requires_grad=True),
-        )
-        compiled_inputs = tuple(
-            value.detach().clone().requires_grad_(True) for value in inputs
-        )
-
-        fn(*inputs).backward()
-        torch.compile(fn, fullgraph=True)(*compiled_inputs).backward()
-
-        self.assertEqual(inputs[0].grad, compiled_inputs[0].grad)
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
@@ -4164,6 +4164,24 @@ class TestInvokeSubgraphReuse(TestCase):
         x, y = torch.tensor(1.0), torch.tensor(10.0)
         x.grad, y.grad = torch.tensor(3.0), torch.tensor(7.0)
         self._reuse_runner(fn)(x, y, traces=2 if first or second else 1, frames=1)
+
+    @parametrize("first_parameter", [False, True])
+    @parametrize("second_parameter", [False, True])
+    def test_reused_region_tensor_operand_type(self, first_parameter, second_parameter):
+        @nested_compile_region
+        def region(t):
+            return t + (10 if isinstance(t, torch.nn.Parameter) else 1)
+
+        def fn(first, second):
+            return (
+                region(first if first_parameter else first.clone()),
+                region(second if second_parameter else second.clone()),
+            )
+
+        first = torch.nn.Parameter(torch.tensor(1.0), requires_grad=False)
+        second = torch.nn.Parameter(torch.tensor(2.0), requires_grad=False)
+        traces = 1 if first_parameter == second_parameter else 2
+        self._reuse_runner(fn)(first, second, traces=traces, frames=1)
 
     def test_reused_region_sourceless_storage_offset(self):
         region = nested_compile_region(lambda x: x + x.storage_offset())
@@ -5065,6 +5083,280 @@ class GraphModule(torch.nn.Module):
         if cls in pytree.SUPPORTED_NODES:
             pytree._deregister_pytree_node(cls)
 
+    def test_subgraph_reuse_pytree_classes_with_same_name(self):
+        def register_box():
+            @dataclass
+            class Box:
+                value: torch.Tensor
+
+            pytree.register_dataclass(Box)
+            self.addCleanup(self._cleanup_pytree_registration, Box)
+            return Box
+
+        left, right = register_box(), register_box()
+
+        @nested_compile_region
+        def region(x, box):
+            return x + (5 if type(box) is left else 8)
+
+        def fn(x, a, b):
+            return region(x, box=a), region(x, box=b), region(x, box=a)
+
+        x = torch.ones(1)
+        self._reuse_runner(fn)(x, left(x), right(x), traces=2)
+
+    @parametrize(
+        "context_kind", ["scalar", "nested", "namedtuple", "ordered_dict", "deque"]
+    )
+    def test_subgraph_reuse_pytree_context_type(self, context_kind):
+        Mode = namedtuple("Mode", ["value"])
+
+        @dataclass
+        class Box:
+            value: torch.Tensor
+            mode: bool | int
+
+        def flatten(box):
+            if context_kind == "scalar":
+                return [box.value], box.mode
+            if context_kind == "nested":
+                return [box.value], {"mode": [(box.mode,)]}
+            if context_kind == "namedtuple":
+                return [box.value], Mode(box.mode)
+            if context_kind == "ordered_dict":
+                return [box.value], OrderedDict(mode=box.mode)
+            return [box.value], deque([box.mode])
+
+        def unflatten(children, context):
+            if context_kind == "nested":
+                context = context["mode"][0][0]
+            elif context_kind == "ordered_dict":
+                context = context["mode"]
+            elif context_kind != "scalar":
+                context = context[0]
+            return Box(children[0], context)
+
+        pytree.register_pytree_node(Box, flatten, unflatten)
+        self.addCleanup(self._cleanup_pytree_registration, Box)
+
+        @nested_compile_region
+        def region(x, box):
+            return x + (5 if type(box.mode) is bool else 8) + box.value
+
+        def fn(x, a, b):
+            return region(x, box=a), region(x, box=b), region(x, box=a)
+
+        x = torch.ones(1)
+        self._reuse_runner(fn)(x, Box(x, True), Box(x, 1), traces=2)
+
+    @parametrize(
+        "context_kind",
+        [
+            "float",
+            "int",
+            "slice",
+            "size",
+            "namedtuple",
+            "namedtuple_subclass",
+            "ordered_dict_attrs",
+            "local_ordered_dict_attrs",
+        ],
+    )
+    def test_subgraph_reuse_pytree_context_instance_state(self, context_kind):
+        if context_kind == "float":
+            first, second = float("2.5"), float("2.5")
+        elif context_kind == "int":
+            first, second = int("12345678"), int("12345678")
+        elif context_kind == "slice":
+            first, second = slice(2, 3), slice(2, 3)
+        elif context_kind == "size":
+            first, second = torch.Size([2, 3]), torch.Size([2, 3])
+        elif context_kind == "namedtuple":
+            Mode = namedtuple("Mode", ["value"])
+            first, second = Mode(0), Mode(0)
+        elif context_kind == "namedtuple_subclass":
+
+            class Mode(namedtuple("ModeBase", ["value"])):
+                __slots__ = ()
+
+                def __eq__(self, other):
+                    return self is other
+
+            first, second = Mode(0), Mode(0)
+        else:
+            first, second = OrderedDict(), OrderedDict()
+            first.mode, second.mode = 2, 5
+
+        @dataclass
+        class Box:
+            value: torch.Tensor
+            mode: int
+
+        def flatten(box):
+            if context_kind == "local_ordered_dict_attrs":
+                mode = OrderedDict()
+                mode.mode = box.mode
+            else:
+                mode = first if box.mode == 2 else second
+            return [box.value], {"mode": mode}
+
+        def unflatten(children, context):
+            mode = context["mode"]
+            if context_kind.endswith("_attrs"):
+                return Box(children[0], mode.mode)
+            return Box(children[0], 2 if mode is first else 5)
+
+        pytree.register_pytree_node(Box, flatten, unflatten)
+        self.addCleanup(self._cleanup_pytree_registration, Box)
+
+        @nested_compile_region
+        def region(x, box):
+            return x + box.mode + box.value
+
+        def fn(x, a, b):
+            return region(x, box=a), region(x, box=b), region(x, box=a)
+
+        x = torch.ones(1)
+        self._reuse_runner(fn)(x, Box(x, 2), Box(x, 5), traces=2)
+
+    def test_subgraph_reuse_kwargs_skips_unrelated_mutations(self):
+        @nested_compile_region
+        def region(x):
+            return x.sin()
+
+        def fn(x, unrelated):
+            unrelated.append(1)
+            return region(x=region(x=x))
+
+        fingerprint = reuse.build_fingerprint_with_pytree
+        visit = reuse.VariableTracker.visit
+        walks = []
+
+        def observe(*args, **kwargs):
+            with mock.patch.object(reuse.VariableTracker, "visit", wraps=visit) as spy:
+                result = fingerprint(*args, **kwargs)
+            walks.extend(spy.call_args_list)
+            return result
+
+        with mock.patch.object(reuse, "build_fingerprint_with_pytree", observe):
+            self._reuse_runner(fn)(torch.ones(1), [], traces=1, frames=1)
+        for call in walks:
+            roots = call.args[1]
+            if isinstance(roots, list):
+                self.assertNotIn(
+                    source.LocalSource("unrelated", is_input=True),
+                    [getattr(root, "source", None) for root in roots],
+                )
+
+    @parametrize("rebind", [False, True])
+    def test_subgraph_reuse_published_pytree_context(self, rebind):
+        @dataclass
+        class Box:
+            value: torch.Tensor
+            mode: int
+
+        modes = {}
+
+        def flatten(box):
+            return [box.value], {"mode": modes[box.mode]}
+
+        def unflatten(children, context):
+            return Box(children[0], 2 if context["mode"] is modes[2] else 5)
+
+        pytree.register_pytree_node(Box, flatten, unflatten)
+        self.addCleanup(self._cleanup_pytree_registration, Box)
+
+        @nested_compile_region
+        def region(x, box):
+            return x + box.value + box.mode
+
+        def fn(x):
+            nonlocal modes
+            if rebind:
+                modes = {}
+            modes[2], modes[5] = [0], [0]
+            return (
+                region(x, box=Box(x, 2)),
+                region(x, box=Box(x, 5)),
+                region(x, box=Box(x, 2)),
+            )
+
+        self._reuse_runner(fn)(torch.ones(1), traces=2)
+
+    @parametrize("cyclic", [False, True])
+    def test_subgraph_reuse_pytree_context_aliases(self, cyclic):
+        @dataclass
+        class Box:
+            value: torch.Tensor
+            mode: int
+
+        def flatten(box):
+            left = [0]
+            right = left if box.mode == 2 else [0]
+            context = {"pair": (left, right)}
+            if cyclic:
+                context["self"] = context
+            return [box.value], context
+
+        def unflatten(children, context):
+            left, right = context["pair"]
+            return Box(children[0], 2 if left is right else 5)
+
+        pytree.register_pytree_node(Box, flatten, unflatten)
+        self.addCleanup(self._cleanup_pytree_registration, Box)
+
+        @nested_compile_region
+        def region(x, box):
+            return x + box.mode + box.value
+
+        def fn(x, a, b):
+            return region(x, box=a), region(x, box=b), region(x, box=a)
+
+        x = torch.ones(1)
+        self._reuse_runner(fn)(x, Box(x, 2), Box(x, 5), traces=3 if cyclic else 2)
+
+    @parametrize("context_kind", ["set", "frozenset", "sparse", "nested"])
+    def test_subgraph_reuse_pytree_set_context_order(self, context_kind):
+        if context_kind in ("sparse", "nested"):
+            a = set(range(100))
+            for key in tuple(a):
+                if key not in (1, 8):
+                    a.remove(key)
+            b = {1, 8}
+        else:
+            # -1 and -2 have the same hash, so insertion order breaks the tie.
+            set_type = set if context_kind == "set" else frozenset
+            a, b = set_type((-1, -2)), set_type((-2, -1))
+        first, second = next(iter(a)), next(iter(b))
+        self.assertNotEqual(first, second)
+
+        @dataclass
+        class Box:
+            value: torch.Tensor
+            mode: int
+
+        def flatten(box):
+            context = a if box.mode == first else b
+            return [box.value], (context,) if context_kind == "nested" else context
+
+        def unflatten(children, context):
+            if context_kind == "nested":
+                context = context[0]
+            return Box(children[0], next(iter(context)))
+
+        pytree.register_pytree_node(Box, flatten, unflatten)
+        self.addCleanup(self._cleanup_pytree_registration, Box)
+
+        @nested_compile_region
+        def region(x, box):
+            return x + box.mode + box.value
+
+        def fn(x, a, b):
+            return region(x, box=a), region(x, box=b), region(x, box=a)
+
+        x = torch.ones(1)
+        self._reuse_runner(fn)(x, Box(x, first), Box(x, second), traces=2)
+
     def test_subgraph_reuse_dataclass_pytree_arg(self):
         """Reuse must work for args that are registered pytree dataclasses.
 
@@ -5691,6 +5983,25 @@ class GraphModule(torch.nn.Module):
             res = torch.compile(fn2, backend="aot_eager", fullgraph=True)(x)
         self.assertEqual(res, fn2(x))
         self.assertEqual(count(), 2)
+
+    def test_subgraph_reuse_enum_identity_without_equality(self):
+        class Mode(enum.Enum):
+            FIRST = 1
+            SECOND = 2
+
+            def __eq__(self, other):
+                raise AssertionError("unexpected enum comparison")
+
+            __hash__ = enum.Enum.__hash__
+
+        @nested_compile_region
+        def region(x, mode):
+            return x + (5 if mode is Mode.FIRST else 8)
+
+        def fn(x, a, b):
+            return region(x, a), region(x, b), region(x, a)
+
+        self._reuse_runner(fn)(torch.ones(1), Mode.FIRST, Mode.SECOND, traces=2)
 
     def test_subgraph_reuse_constant_equal_but_different_type(self):
         """Constants that compare equal but differ in type must not be reused.
@@ -6888,8 +7199,10 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
     def test_reuse_hash_fn_tensor_shape(self):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
+        lookup = False
+
         def hash_fn(x):
-            return _shape_bucket(x.shape[0])
+            return _shape_bucket(x.shape[0]) if lookup else x.shape[0]
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
         def gn(x):
@@ -6910,6 +7223,7 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x4, x8a, x8b)
 
+        lookup = True
         session = precompile_capture(fn, backend="eager")
         with session as call, self._count_speculate_calls() as captured:
             self.assertEqual(call(x4, x8a, x8b), ref)

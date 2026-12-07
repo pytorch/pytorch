@@ -26,6 +26,7 @@ from ..source import (
     AttrSource,
     ConstDictKeySource,
     GetItemSource,
+    is_from_optimizer_source,
     is_from_skip_guard_source,
     Source,
     TypeSource,
@@ -352,9 +353,9 @@ def guard_key_collisions(
         tx = InstructionTranslator.current_tx()
     except AttributeError:
         return None
-    if not tx.output.builtin_method_keys.has_method_keys:
-        return None
     tracker = tx.output.builtin_method_keys
+    if not tracker.has_method_keys:
+        return None
     probe = collections[1] if len(collections) == 2 else ()
     probe_equalities = None
     if type(probe) is tuple and len(probe) == 1 and not probe[0].has_builtin_method:
@@ -464,6 +465,23 @@ class RawHash:
         return self.h
 
 
+def _pure_tuple_key_hash(value: object, memo: dict[int, int]) -> int | None:
+    if type(value) is int or type(value) is str:
+        return hash(value)
+    if type(value) is not tuple:
+        return None
+    if (cached := memo.get(id(value))) is not None:
+        return cached
+    children = []
+    for child in value:
+        child_hash = _pure_tuple_key_hash(child, memo)
+        if child_hash is None:
+            return None
+        children.append(RawHash(child_hash))
+    result = memo[id(value)] = hash(tuple(children))
+    return result
+
+
 class HashableTracker:
     """
     Class that wraps a VariableTracker and makes it hashable.
@@ -479,8 +497,18 @@ class HashableTracker:
     has_custom_equality: bool = False
     fixed_receiver_types: tuple[type, ...] = ()
     has_custom_metaclass_equality: bool = False
+    _literal_value: int | str | tuple[object, ...] | None = None
 
     _MISSING = object()
+
+    @classmethod
+    def from_stored_hash(
+        cls, vt: VariableTracker, stored_hash: int
+    ) -> "HashableTracker":
+        key = cls.__new__(cls)
+        key.vt = vt
+        key._hash, key._hash_is_identity = stored_hash, False
+        return key
 
     @classmethod
     def lazy_int_key(cls, vt: VariableTracker) -> "HashableTracker":
@@ -497,7 +525,20 @@ class HashableTracker:
         key._hash, key._hash_is_identity = hash(vt.peek_value()), False
         return key
 
-    def __init__(self, vt: VariableTracker) -> None:
+    def __init__(
+        self,
+        vt: VariableTracker,
+        *,
+        _pure_tuples: dict[int, tuple[object, "HashableTracker"]] | None = None,
+        _literal_key: tuple[tuple[object, ...], int] | None = None,
+    ) -> None:
+        if _literal_key is not None:
+            self.vt = vt
+            self._literal_value, self._hash = _literal_key
+            self._hash_is_identity = False
+            self._key_types = ()
+            return
+
         # We specialize SymNodes
         vt = specialize_symnode(vt)
 
@@ -571,13 +612,14 @@ class HashableTracker:
             type(vt.value) is int or type(vt.value) is str
         ):
             self._key_types = ()
+            self._literal_value = vt.value
             self._hash, self._hash_is_identity = hash(vt.value), False
             return
 
         # Compute hash via the tp_hash slot (generic_hash_impl).
         # For unhashable types, tp_hash_impl raises ObservedTypeError.
         from ..symbolic_convert import InstructionTranslator
-        from .object_protocol import generic_hash_impl
+        from .object_protocol import generic_hash_impl, mro_attr_source
 
         tx = InstructionTranslator.current_tx()
         if type(vt) is variables.CallMethodVariable:
@@ -601,6 +643,11 @@ class HashableTracker:
             kind = vt.python_type()
         except NotImplementedError:
             kind = None
+        if isinstance(vt, variables.UserDefinedTupleVariable):
+            if (pending := vt.hash_pending_slot(tx)) is not None:
+                self.has_custom_equality = True
+                self._hash, self._hash_is_identity = pending
+                return
         tuple_storage = isinstance(vt, variables.TupleVariable) and (
             kind is tuple
             or kind is not torch.Size
@@ -611,13 +658,53 @@ class HashableTracker:
                 or inspect.getattr_static(kind, "__getitem__") is tuple.__getitem__
             )
         )
+        if (
+            tuple_storage
+            and isinstance(vt, variables.UserDefinedTupleVariable)
+            and vt.cls_source is not None
+        ):
+            source = mro_attr_source(tx, vt.python_type(), vt.cls_source, "__hash__")
+            if source is not None:
+                install_guard(source.make_guard(GuardBuilder.FUNCTION_MATCH))
         if tuple_storage or (
             isinstance(vt, variables.FrozensetVariable)
             and vt.python_type() is frozenset
         ):
             if tuple_storage:
-                children = cast(variables.TupleVariable, vt).items
-                items = [HashableTracker(item) for item in children]
+                tup = cast(variables.TupleVariable, vt)
+                if sys.version_info >= (3, 14) and tup.source is not None:
+                    # Each nested exact tuple checks its own children. Expanding lazy tuple
+                    # subtrees here would defeat sharing before the key tracker sees them.
+                    tup.check_hash_cache(
+                        [
+                            item
+                            for item in tup.items
+                            if not (
+                                isinstance(item, variables.LazyVariableTracker)
+                                and not item.is_realized()
+                                and item.peek_type() is tuple
+                            )
+                        ]
+                    )
+                items = tup.cached_key_items
+                if items is None:
+                    if tup.cached_hash is not None:
+                        tup.check_hash_cache()
+                    if _pure_tuples is None:
+                        _pure_tuples = {}
+                    items = [
+                        self._tuple_child(item, _pure_tuples) for item in tup.items
+                    ]
+                    if (
+                        sys.version_info >= (3, 14)
+                        and tup.source is None
+                        and type(tup) is variables.TupleVariable
+                    ):
+                        tup.cached_key_items = items
+                if kind is tuple and all(
+                    item._literal_value is not None for item in items
+                ):
+                    self._literal_value = tuple(item._literal_value for item in items)
                 self._hash = hash(tuple(RawHash(item._hash) for item in items))
             else:
                 items = list(cast(variables.FrozensetVariable, vt).items)
@@ -653,6 +740,45 @@ class HashableTracker:
         ):
             self.has_custom_equality = True
         self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
+
+    def is_guarded_literal_tuple(self) -> bool:
+        # A lazy dictionary key can carry a literal hash before its children are guarded.
+        return (
+            self._literal_value is not None and type(self.vt) is variables.TupleVariable
+        )
+
+    @staticmethod
+    def _tuple_child(
+        item: VariableTracker, memo: dict[int, tuple[object, "HashableTracker"]]
+    ) -> "HashableTracker":
+        from ..guards import make_dupe_guard
+
+        token: object = item
+        if isinstance(item, variables.LazyVariableTracker):
+            if not item.is_realized() and item.peek_type() is tuple:
+                token = item.peek_value()
+            else:
+                token = item.unwrap()
+        if cached := memo.get(id(token)):
+            _, key = cached
+            if key.vt is item or key.vt.source == item.source:
+                return key
+            # Distinct input paths must still point to the same immutable tuple.
+            sources = (item.source, key.vt.source)
+            if all(
+                src
+                and not is_from_skip_guard_source(src)
+                and not is_from_optimizer_source(src)
+                for src in sources
+            ):
+                source = cast(Source, item.source)
+                if guard := make_dupe_guard(source, key.vt.source):
+                    install_guard(source.make_guard(guard))
+                    return key
+        key = HashableTracker(item, _pure_tuples=memo)
+        if key.is_guarded_literal_tuple():
+            memo[id(token)] = (token, key)
+        return key
 
     @functools.cached_property
     def _key_types(self) -> Iterable[tuple[type | None, Source | None]]:
@@ -747,15 +873,17 @@ class HashableTracker:
     def __hash__(self) -> int:
         if _ordered_key_iteration.get() != "trace":
             return self._hash
-        key = self.vt
-        if variables.ConstantVariable.is_constant_vt(key):
-            return self._hash
+        key = self.vt.unwrap()
         if (
-            isinstance(key, variables.LazyVariableTracker)
-            and not key.is_realized()
-            and key.peek_type() is int
+            variables.ConstantVariable.is_constant_vt(key)
+            or type(key) is variables.FrozensetVariable
         ):
-            return self._hash  # keep unobserved hook IDs lazy
+            return self._hash
+        if isinstance(key, variables.LazyVariableTracker):
+            kind = key.peek_type()
+            if kind is int or kind is frozenset:
+                # Keep hook IDs lazy. An exact frozenset already hashed its members.
+                return self._hash
         # odictiter hashes the key again to find its node. Calls made by
         # user callbacks have their own dictionary lookup semantics.
         with ordered_key_iteration(None):
@@ -805,6 +933,10 @@ class HashableTracker:
             return False
         if self.vt is other.vt:
             return True
+
+        # Comparing exact int/str/tuple keys does not observe a stored tuple's position.
+        if self._literal_value is not None and other._literal_value is not None:
+            return self._literal_value == other._literal_value
 
         self_constant = self._maybe_constant_torch_size(self.vt)
         other_constant = self._maybe_constant_torch_size(other.vt)

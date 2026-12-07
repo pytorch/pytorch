@@ -31,7 +31,7 @@ import sys
 import textwrap
 import traceback
 import weakref
-from collections.abc import Callable, Generator, MutableMapping
+from collections.abc import Callable, Generator
 from types import CellType, MemberDescriptorType, SimpleNamespace
 from typing import Any, NoReturn, TYPE_CHECKING
 
@@ -229,14 +229,26 @@ def _manual_ordered_dict_update(
     keys: tuple[Any, ...] | None,
     has_deleted_keys: bool,
     has_reordered_keys: bool,
+    storage_edits: tuple[tuple[str, Any], ...] | None,
 ) -> None:
     if keys is None:
         for key, value in items:
             collections.OrderedDict.__setitem__(target, key, value)
         return
-    # A pure reorder must not clear/reinsert the underlying dict entries.
+    # A caller's raw dict iterator retains its entry index across linked-order changes.
+    if storage_edits is not None:
+        final_values = {id(key): value for key, value in items}
+        for operation, key in storage_edits:
+            if operation == "insert":
+                collections.OrderedDict.__setitem__(
+                    target, key, final_values.get(id(key))
+                )
+            elif operation == "delete":
+                collections.OrderedDict.__delitem__(target, key)
+            else:
+                collections.OrderedDict.clear(target)
     previous = tuple(dict.items(target))
-    if (
+    if storage_edits is None and (
         has_deleted_keys
         or len(previous) != len(items)
         or any(old_key is not key for (old_key, _), (key, _) in zip(previous, items))
@@ -351,6 +363,7 @@ class SideEffects:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
         self.raw_ordered_write: _RawOrderedDictWrite | None = None
+        self.ordered_deletions: dict[VariableTracker, list[VariableTracker]] = {}
         self.id_to_variable = id_to_variable or {}
         self.store_attr_mutations = store_attr_mutations or {}
         self.attr_mutation_kinds = attr_mutation_kinds or {}
@@ -489,6 +502,7 @@ class SideEffects:
             self.id_to_variable == other.id_to_variable
             and self.store_attr_mutations == other.store_attr_mutations
             and self.attr_mutation_kinds == other.attr_mutation_kinds
+            and self.ordered_deletions == other.ordered_deletions
             and self.save_for_backward == other.save_for_backward
             and self.tensor_hooks == other.tensor_hooks
         )
@@ -510,6 +524,8 @@ class SideEffects:
             return "store_attr_mutations: unknown diff"
         elif self.attr_mutation_kinds != other.attr_mutation_kinds:
             return "attr_mutation_kinds: unknown diff"
+        elif self.ordered_deletions != other.ordered_deletions:
+            return "ordered_deletions: different deletion replay"
         elif self.save_for_backward != other.save_for_backward:
             return "save_for_backward"
         elif self.tensor_hooks != other.tensor_hooks:
@@ -542,6 +558,9 @@ class SideEffects:
             tensor_hooks=self.tensor_hooks,
         )
         result.raw_ordered_write = self.raw_ordered_write
+        result.ordered_deletions = {
+            var: list(keys) for var, keys in self.ordered_deletions.items()
+        }
         return result
 
     def __contains__(self, item: object) -> bool:
@@ -994,8 +1013,6 @@ class SideEffects:
             variable_cls = variables.UserDefinedListVariable
         elif issubclass(user_cls, collections.deque):
             variable_cls = variables.UserDefinedDequeVariable
-        elif issubclass(user_cls, MutableMapping):
-            variable_cls = variables.MutableMappingVariable
         elif is_frozen_dataclass(user_cls):
             variable_cls = FrozenDataClassVariable
         elif issubclass(user_cls, BaseException):
@@ -1313,9 +1330,18 @@ class SideEffects:
             var, previous_call, len(tx.output.root_tracer._used_names)
         )
 
-    def mutation(self, var: VariableTracker, *, dict_contents: bool = True) -> None:
+    def mutation(
+        self,
+        var: VariableTracker,
+        *,
+        dict_contents: bool = True,
+        ordered_deletion: VariableTracker | None = None,
+    ) -> None:
         if var in self.ignore_mutation_on_these_variables:
             return
+
+        if type(var) is variables.ConstDictVariable and var.split_copy is not None:
+            var.split_copy = (var.split_copy[0], True)
 
         if self.raw_ordered_write is not None:
             output = self.output_graph_weakref()
@@ -1333,6 +1359,12 @@ class SideEffects:
         # Capture user stack for this mutation
         self._capture_user_stack(var)
 
+        if ordered_deletion is not None and (
+            var in self.ordered_deletions or not self.is_modified(var)
+        ):
+            self.ordered_deletions.setdefault(var, []).append(ordered_deletion)
+        elif self.ordered_deletions:
+            self.ordered_deletions.pop(var, None)
         if isinstance(var.mutation_type, ValueMutationExisting):
             var.mutation_type.is_modified = True
         if var.source is not None:
@@ -1720,7 +1752,7 @@ class SideEffects:
         if (
             write.previous_call is not None
             or cg.tx.export
-            or raw.has_deleted_keys
+            or raw.key_deletions
             or self.store_attr_mutations
             or self.tensor_hooks
             or self.save_for_backward
@@ -1844,6 +1876,7 @@ class SideEffects:
     def clear(self) -> None:
         self.keepalive.clear()
         self.id_to_variable.clear()
+        self.ordered_deletions.clear()
 
 
 @register_side_effect_replay_handler(
@@ -1968,24 +2001,65 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
         if isinstance(var, variables.OrderedDictVariable):
             _codegen_ordered_dict_mutation(ctx)
             return
+        clear = var.should_reconstruct_all
+        if (
+            clear
+            and type(var) is variables.ConstDictVariable
+            and not var.key_deletions
+            and not any(op == "clear" for op, _, _ in var.storage_edits or ())
+            and all(_is_atomic_dict_value(k.vt) for k in var.items)
+        ):
+            # Updating in place preserves an instance dictionary's shared key table.
+            clear = False
+
+        if (
+            clear
+            and type(var) is variables.ConstDictVariable
+            and var.storage_edits
+            and all(_is_atomic_dict_value(key) for key in var.original_items)
+            and all(
+                key is None or _is_atomic_dict_value(key)
+                for _, key, _ in var.storage_edits
+            )
+        ):
+            # Preserve shared keys and the values visible to finalizers during replay.
+            var.install_dict_order_guard(cg.tx)
+            for operation, key, value in reversed(var.storage_edits):
+                if key is None:
+                    cg(var.source)
+                    cg.load_method(operation)
+                    ctx.suffixes.append(
+                        [*create_call_method(0), create_instruction("POP_TOP")]
+                    )
+                else:
+                    if value is not None:
+                        cg(value)
+                    cg(var.source)
+                    cg(key)
+                    opcode = "STORE_SUBSCR" if value is not None else "DELETE_SUBSCR"
+                    ctx.suffixes.append([create_instruction(opcode)])
+            ctx.log(var)
+            return
+
         cg(var.source)  # type: ignore[attr-defined]
         cg.load_method("update")
-        cg(var, allow_cache=False)  # Don't codegen via source
-
-        if var.should_reconstruct_all:
+        if (
+            type(var) is variables.SetVariable
+            and var.source is not None
+            and var.insertion_history is not None
+            and not var.dict_seed_size
+            and len(var.items) == len(var.original_items) + len(var.insertion_history)
+            and all(_is_atomic_dict_value(key.vt) for key in var.items)
+        ):
+            # A bulk set update can resize the table even when most keys already exist.
+            cg(variables.TupleVariable([key.vt for key in var.insertion_history]))
+            clear = False
+        else:
+            cg(var, allow_cache=False)  # Don't codegen via source
+        ctx.suffixes.append([*create_call_method(1), create_instruction("POP_TOP")])
+        if clear:
             cg(var.source)  # type: ignore[attr-defined]
             cg.load_method("clear")
-
-        ctx.suffixes.append(
-            [
-                *create_call_method(1),  # update
-                create_instruction("POP_TOP"),
-            ]
-        )
-
-        if var.should_reconstruct_all:
-            # clear will appear before "update" as the suffixes are applied in
-            # reverse order.
             ctx.suffixes.append(
                 [
                     *create_call_method(0),  # clear
@@ -2060,11 +2134,36 @@ def _codegen_ordered_dict_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.OrderedDictVariable):
         raise AssertionError(type(var))
+    if deletions := ctx.side_effects.ordered_deletions.get(var):
+        var.install_dict_keys_match_guard()
+        for key in reversed(deletions):
+            cg(var.source)
+            cg(key)
+            ctx.suffixes.append([create_instruction("DELETE_SUBSCR")])
+        ctx.log(var)
+        return
+    if (
+        len(var.original_items) == 1
+        and not var.items
+        and var.storage_edits
+        and len(var.storage_edits) == 1
+        and var.storage_edits[0][0] == "delete"
+    ):
+        # popitem uses the stored hash. The sole key cannot collide with another
+        # entry, so replay does not repeat the traced hash or equality callbacks.
+        var.install_dict_order_guard(cg.tx)
+        cg.load_import_from("collections", "OrderedDict")
+        cg.load_method("popitem")
+        cg(var.source)
+        ctx.suffixes.append([*create_call_method(1), create_instruction("POP_TOP")])
+        ctx.log(var)
+        return
     rebuild = var.should_reconstruct_all
     existing = isinstance(
         var.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
     )
-    if rebuild and existing and var.source:
+    clears_input = bool(var.storage_edits and var.storage_edits[0][0] == "clear")
+    if rebuild and existing and var.source and not clears_input:
         # Even an empty result must not discard untracked input keys during replay.
         var.install_dict_keys_match_guard()
         if var.items:
@@ -2109,9 +2208,26 @@ def _codegen_ordered_dict_mutation(ctx: SideEffectReplayContext) -> None:
             cg.append_output(create_build_tuple(len(var.items)))
         else:
             cg(constant.create(None))
-        cg(constant.create(var.has_deleted_keys))
+        cg(constant.create(bool(var.key_deletions)))
         cg(constant.create(var.has_reordered_keys))
-        suffix = [*create_call_function(5, False), create_instruction("POP_TOP")]
+        if rebuild and var.storage_edits:
+            # A leading clear drops every original key without hashing or comparing it.
+            original_keys = () if clears_input else var.original_items
+            var.check_replay_keys(
+                cg.tx,
+                (
+                    *original_keys,
+                    *(key for _, key, _ in var.storage_edits if key is not None),
+                ),
+            )
+            for operation, key, _ in var.storage_edits:
+                cg(constant.create(operation))
+                cg(key if key is not None else constant.create(None))
+                cg.append_output(create_build_tuple(2))
+            cg.append_output(create_build_tuple(len(var.storage_edits)))
+        else:
+            cg(constant.create(None))
+        suffix = [*create_call_function(6, False), create_instruction("POP_TOP")]
     ctx.suffixes.append(suffix)
     ctx.log(var)
 

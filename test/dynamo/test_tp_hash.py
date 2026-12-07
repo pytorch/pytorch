@@ -928,7 +928,9 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(x, range(3))
 
     @decorateIf(
-        unittest.expectedFailure, lambda params: params["receiver"] == "bytes_subclass"
+        unittest.expectedFailure,
+        lambda params: params["receiver"] == "bytes_subclass"
+        and params["catch_type_error"],
     )
     @parametrize("receiver", ["object", "bytes_subclass"])
     @parametrize("catch_type_error", [False, True])
