@@ -20,20 +20,28 @@ import operator
 import types
 from collections.abc import Iterable, Iterator
 from typing import Any, cast, TYPE_CHECKING
-from typing_extensions import TypeIs
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
-from ..exc import raise_observed_exception, raise_type_error
-from ..guards import GuardBuilder, install_guard
-from ..source import is_constant_source, is_from_local_source
+from ..exc import raise_observed_exception, raise_type_error, unimplemented_identity
+from ..guards import _set_copy_order, GuardBuilder, install_guard, strip_local_scope
+from ..source import (
+    ConstDictKeySource,
+    is_constant_source,
+    is_from_local_source,
+    NonSerializableSetGetItemSource,
+    Source,
+    TypeSource,
+)
 from ..utils import (
     _item_debug_repr,
     check_constant_args,
     check_positional,
     cmp_name_to_op_mapping,
+    get_type_mro_no_user_code,
     istype,
     lazily_unpack,
     no_keywords,
@@ -45,13 +53,21 @@ from ..utils import (
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import (
+    _guard_key_equalities,
     guard_key_collisions,
     HashableTracker,
     invalidate_key_summary,
     is_hashable,
+    ordered_key_iteration,
     store_item,
 )
-from .object_protocol import repr_guard
+from .object_protocol import (
+    mro_attr_source,
+    mro_lookup,
+    pyanyset_check,
+    pyset_check,
+    repr_guard,
+)
 
 
 if TYPE_CHECKING:
@@ -63,20 +79,6 @@ if TYPE_CHECKING:
 # see steps outlined for ConstDictVariable
 
 
-def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    return issubclass(obj.python_type(), (set, frozenset))
-
-
-def pyanyset_checkexact(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L28-L29
-    return obj.python_type() in (set, frozenset)
-
-
-def pyset_check(obj: VariableTracker) -> TypeIs["SetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L36-L38
-    return issubclass(obj.python_type(), set)
-
-
 def set_copy(obj: "BaseSetVariable") -> "BaseSetVariable":
     """Mirrors CPython's internal `set_copy` (Objects/setobject.c).
 
@@ -85,20 +87,33 @@ def set_copy(obj: "BaseSetVariable") -> "BaseSetVariable":
     for exact frozenset (`frozenset_copy`).  Use this for binary-op scratch
     storage so mutations don't bleed into the input.
     """
-    return obj._new_set(obj.items.keys())  # type: ignore[missing-attribute]
+    if isinstance(obj, FrozensetVariable) and obj.copy_source:
+        # A second bulk copy retains its already compact slots without comparing keys.
+        with ordered_key_iteration("identity"):
+            return obj._new_set(obj.items)
+    return obj._copy_set()
+
+
+def _atomic_set_member(kind: type) -> bool:
+    return any(kind is t for t in (int, str, bytes, bool, float, complex, type(None)))
 
 
 def _contains_builtin_method(value: object) -> bool:
     from .builder import bound_builtin_method_descriptor
 
     pending = [value]
+    seen: set[int] = set()
     while pending:
         value = pending.pop()
         kind = type(value)
-        if issubclass(kind, tuple):
-            pending.extend(tuple.__iter__(cast(tuple[object, ...], value)))
-        elif issubclass(kind, frozenset):
-            pending.extend(frozenset.__iter__(cast(frozenset[object], value)))
+        if issubclass(kind, (tuple, frozenset)):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if issubclass(kind, tuple):
+                pending.extend(tuple.__iter__(cast(tuple[object, ...], value)))
+            else:
+                pending.extend(frozenset.__iter__(cast(frozenset[object], value)))
         elif bound_builtin_method_descriptor(value) is not None:
             return True
     return False
@@ -143,7 +158,14 @@ class BaseSetVariable(VariableTracker):
                 return VariableTracker.build(tx, f"{name}(...)")
             if not self.items:
                 return VariableTracker.build(tx, f"{name}()")
-            items = ", ".join(tracked_repr(tx, item.vt) for item in self.set_items)
+            keys = (
+                tuple(self.items)
+                if self.copy_source
+                or isinstance(self, FrozensetVariable)
+                and self.union_operands
+                else self.set_items
+            )
+            items = ", ".join(tracked_repr(tx, item.vt) for item in keys)
         if self.python_type() is set:
             return VariableTracker.build(tx, f"{{{items}}}")
         return VariableTracker.build(tx, f"{name}({{{items}}})")
@@ -151,6 +173,8 @@ class BaseSetVariable(VariableTracker):
     def __init__(
         self,
         items: Iterable[VariableTracker | HashableTracker],
+        *,
+        copy_source: "Source | None" = None,
         **kwargs: Any,
     ) -> None:
         # .clone() passes these arguments in kwargs but they're recreated below
@@ -181,6 +205,7 @@ class BaseSetVariable(VariableTracker):
         self.should_reconstruct_all = (
             not is_from_local_source(self.source) if self.source else True
         )
+        self.copy_source = copy_source
         self.original_items = dict.fromkeys(
             hashable_items, BaseSetVariable._default_value()
         )
@@ -227,7 +252,7 @@ class BaseSetVariable(VariableTracker):
         if not is_hashable(vt):
             return False
         key = self._hashable_key(vt)
-        return key in self.items
+        return self._contains_key(key)
 
     def has_new_items(self) -> bool:
         return self.should_reconstruct_all or any(
@@ -311,7 +336,16 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys to `set.isdisjoint()`; "
+                    "to match python, dynamo must trace until the first key match. "
+                    "To match potential generator side effects, the key order replay "
+                    "must exactly match. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             storage = other.materialize_keys()
             guard_key_collisions(self.items, storage)
@@ -330,7 +364,17 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys as a set-operation operand "
+                    "during tracing. Reloading the old elements cannot discover a "
+                    "new key, so the operand must be rebuilt when the key set "
+                    "changes. The order check is conservative for a mathematical "
+                    "set result. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             keys = list(other.materialize_keys())
         else:
@@ -343,6 +387,12 @@ class BaseSetVariable(VariableTracker):
         # OrderedSet). list() preserves insertion order, which matters for
         # OrderedSet.
         return type(self)(list(items), mutation_type=ValueMutationNew())
+
+    def _copy_set(self) -> "BaseSetVariable":
+        return self._new_set(self.items)
+
+    def _contains_key(self, key: HashableTracker) -> bool:
+        return key in self.items
 
     def sq_contains_impl(
         self, tx: "InstructionTranslatorBase", item: VariableTracker
@@ -360,7 +410,7 @@ class BaseSetVariable(VariableTracker):
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
         key = self._hashable_key(item)
-        contains = key in self.items
+        contains = self._contains_key(key)
         self.install_set_contains_guard(tx, key, contains)
         return VariableTracker.build(tx, contains)
 
@@ -371,6 +421,13 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> "VariableTracker | None":
+        py_type = self.python_type()
+        if (
+            (py_type is not set and py_type is not frozenset)
+            or any(key.has_builtin_method for key in self.items)
+            or not self.is_python_constant()
+        ):
+            return None
         seen: set[int] = set()
         pending = [*args, *kwargs.values()]
         while pending:
@@ -394,18 +451,7 @@ class BaseSetVariable(VariableTracker):
             if isinstance(value, variables.BaseListVariable) and id(value) not in seen:
                 seen.add(id(value))
                 pending.extend(value.items)
-        # is_python_constant() rejects cycles but allows shared subcontainers.
-        # Constant, exact-builtin fast path: materialize and call the real
-        # method. Set/dict operands take the slow VT path below so their keys
-        # are not re-hashed (CPython's do-not-rehash-dict-keys fast path);
-        # OrderedSet is excluded because its methods are pure Python, so there
-        # is no C fast path to mirror.
-        if (
-            not any(key.has_builtin_method for key in self.items)
-            and check_constant_args([self, *args], kwargs)
-            and self.python_type() in (set, frozenset)
-        ):
-            py_type = self.python_type()
+        if check_constant_args(args, kwargs):
             return self._fast_set_method(tx, getattr(py_type, name), args, kwargs)
         return None
 
@@ -415,9 +461,7 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        fast = self._try_fast_set_method(tx, "isdisjoint", args, kwargs)
-        if fast is not None:
-            return fast
+        # Materializing the operand would guard the suffix after the first match.
         for key in self._iter_operand_keys(tx, args[0]):
             if key in self.items:
                 return ConstantVariable.create(False)
@@ -456,6 +500,13 @@ class BaseSetVariable(VariableTracker):
         fast = self._try_fast_set_method(tx, "union", args, kwargs)
         if fast is not None:
             return fast
+        if isinstance(self, FrozensetVariable) and self._tracks_frozen_table():
+            no_keywords(tx, "frozenset.union", kwargs)
+            if not args:
+                return BaseSetVariable.copy(self, tx, [], {})
+            return self._merge_frozen(tx, args)
+        if not args and not kwargs and pyanyset_check(self):
+            return BaseSetVariable.copy(self, tx, args, kwargs)
         out_items = dict(self.items)
         for other in args:
             for key in self._operand_keys(tx, other):
@@ -523,7 +574,14 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return set_copy(self)
+        if isinstance(self, FrozensetVariable) and self.union_operands:
+            return self._merge_frozen(tx, [])
+        result = set_copy(self)
+        if isinstance(self, FrozensetVariable) and (
+            self.copy_source or self.input_members is not None
+        ):
+            result.copy_source = self.copy_source or self.source
+        return result
 
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
@@ -549,9 +607,11 @@ class BaseSetVariable(VariableTracker):
         if not pyanyset_check(self_) or not pyanyset_check(other_):
             return ConstantVariable.create(NotImplemented)
 
+        if self_ is other_ or not other_.items:  # type: ignore[missing-attribute]
+            return BaseSetVariable.copy(self_, tx, [], {})
+        if isinstance(self_, FrozensetVariable) and self_._tracks_frozen_table():
+            return self_._merge_frozen(tx, [other_])
         result = set_copy(self_)
-        if self_ is other_:
-            return result
         result._update_items(other_.items)  # type: ignore[missing-attribute]
         return result
 
@@ -604,7 +664,7 @@ class BaseSetVariable(VariableTracker):
         return BaseSetVariable.symmetric_difference(self_, tx, [other_], {})
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return VariableTracker.build(tx, len(self.set_items))
+        return VariableTracker.build(tx, len(self.items))
 
     def tp_richcompare_impl(
         self,
@@ -1269,6 +1329,272 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
 class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
     # PyFrozenSet_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/setobject.c#L2526
     _cpython_type = frozenset
+    input_members: list[VariableTracker] | None = None
+    union_table: frozenset[object] | None = None
+    union_operands: tuple[VariableTracker, ...] | None = None
+
+    union_traced_comparisons: bool = False
+    union_compared_members: tuple[VariableTracker, ...] = ()
+
+    @staticmethod
+    def _check_union_member_mutations(
+        tx: "InstructionTranslatorBase", members: Iterable[VariableTracker]
+    ) -> None:
+        side_effects = tx.output.side_effects
+        if not side_effects.store_attr_mutations:
+            return
+        for member in members:
+            if side_effects.has_pending_mutation_of_attr(member, "__class__") or any(
+                isinstance(obj, variables.UserDefinedClassVariable)
+                and any(name in attrs for name in ("__eq__", "__hash__", "__bases__"))
+                and any(
+                    obj.value is base
+                    for base in get_type_mro_no_user_code(member.python_type())
+                )
+                for obj, attrs in side_effects.store_attr_mutations.items()
+            ):
+                unimplemented_identity(
+                    "frozenset union member equality changed during tracing"
+                )
+
+    def _tracks_frozen_table(self) -> bool:
+        return (
+            self.input_members is not None
+            or self.copy_source is not None
+            or self.union_operands is not None
+        )
+
+    def _concrete_table(self, tx: "InstructionTranslatorBase") -> frozenset[object]:
+        if self.union_table is not None:
+            return self.union_table
+        source = self.copy_source or self.source
+        if source is None:
+            if self.items:
+                unimplemented_identity("frozenset union needs a sourced operand table")
+            return frozenset()
+        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+        value = cast(frozenset[object], tx.output.resolve_source_value(source))
+        return frozenset.__or__(value, frozenset()) if self.copy_source else value
+
+    def _contains_key(self, key: HashableTracker) -> bool:
+        if self.copy_source is None and self.union_table is None:
+            return super()._contains_key(key)
+        from ..symbolic_convert import InstructionTranslator
+
+        return self._table_contains(
+            self._concrete_table(InstructionTranslator.current_tx()), key
+        )
+
+    def _table_contains(self, table: frozenset[object], key: HashableTracker) -> bool:
+        keys = tuple(self.items)
+        if not keys:
+            return False
+        if (
+            key.vt.source
+            and key._literal_value is None
+            and not isinstance(key.vt, variables.TensorVariable)
+        ):
+            # A graph traced on a miss must not bypass the identity shortcut on a later hit.
+            install_guard(key.vt.make_guard(GuardBuilder.ID_MATCH))
+        lookup_hash = hash(key)
+        if key._hash_is_identity:
+            vt = key.vt
+            if (
+                isinstance(vt, variables.UserDefinedObjectVariable)
+                and vt.source
+                and mro_lookup(type(vt.value), "__hash__") is object.__hash__
+            ):
+                install_guard(vt.make_guard(GuardBuilder.ID_MATCH))
+            else:
+                unimplemented_identity(
+                    "frozenset membership depends on the runtime probe hash"
+                )
+        indices = torch._C._dynamo.guards.frozenset_probe_indices(table, lookup_hash)
+        return any(keys[i] == key for i in indices)
+
+    @staticmethod
+    def _union_member_value(
+        tx: "InstructionTranslatorBase",
+        vt: VariableTracker,
+        deferred_members: list[VariableTracker],
+    ) -> object:
+        if ConstantVariable.is_constant_vt(vt) and _atomic_set_member(type(vt.value)):
+            return vt.guard_as_python_constant()
+        if isinstance(vt, variables.UserDefinedObjectVariable) and vt.source:
+            kind = type(vt.value)
+            source = TypeSource(vt.source)
+            if (
+                mro_lookup(kind, "__hash__") is object.__hash__
+                and mro_lookup(kind, "__eq__") is object.__eq__
+            ):
+                slot = mro_attr_source(tx, kind, source, "__hash__")
+                if slot is not None:
+                    install_guard(vt.make_guard(GuardBuilder.ID_MATCH))
+                    install_guard(slot.make_guard(GuardBuilder.FUNCTION_MATCH))
+                    _guard_key_equalities(tx, [(source, kind)])
+                    deferred_members.append(vt)
+                    return vt.value
+        unimplemented_identity("frozenset union needs stored hashes for this operand")
+
+    def _merge_frozen(
+        self, tx: "InstructionTranslatorBase", others: list[VariableTracker]
+    ) -> "FrozensetVariable":
+        table = self._concrete_table(tx)
+        native: list[Iterable[object]] = []
+        operands: list[VariableTracker] = [self]
+        known = {
+            (id(obj), key._hash): (type(obj), key)
+            for obj, key in zip(frozenset.__iter__(table), self.items, strict=True)
+        }
+        hashes = {key._hash for key in self.items}
+        common: set[int] = set()
+        deferred_members: list[VariableTracker] = []
+        traced = self.union_traced_comparisons
+        for other in others:
+            if other is self:
+                continue
+            if isinstance(other, FrozensetVariable) and (
+                other.source or other._tracks_frozen_table()
+            ):
+                rhs = other._concrete_table(tx)
+                incoming = list(other.items)
+                members = list(frozenset.__iter__(rhs))
+                native.append(rhs)
+                operands.append(other)
+            else:
+                incoming = self._operand_keys(tx, other)
+                if not incoming:
+                    continue
+                members = [
+                    self._union_member_value(tx, key.vt.realize(), deferred_members)
+                    for key in incoming
+                ]
+                if pyanyset_check(other):
+                    if other.source and not tx.output.side_effects.is_modified(other):
+                        value = tx.output.resolve_source_value(other.source)
+                        if not isinstance(value, set):
+                            unimplemented_identity(
+                                "frozenset union needs the original set operand layout"
+                            )
+                        for index, obj in enumerate(set.__iter__(value)):
+                            install_guard(
+                                NonSerializableSetGetItemSource(
+                                    other.source, index
+                                ).make_guard(
+                                    GuardBuilder.CONSTANT_MATCH
+                                    if _atomic_set_member(type(obj))
+                                    else GuardBuilder.ID_MATCH
+                                )
+                            )
+                        if not hashes:
+                            install_guard(
+                                other.make_guard(
+                                    functools.partial(
+                                        GuardBuilder.SET_COPY_ORDER,
+                                        order=_set_copy_order(value),
+                                    )
+                                )
+                            )
+                        raw = value
+                        operands.append(other)
+                    elif len(incoming) > 1 and not (
+                        isinstance(other, (SetVariable, FrozensetVariable))
+                        and len(other.original_items) == len(incoming)
+                        and all(a is b for a, b in zip(other.original_items, incoming))
+                        and len({key._hash & 7 for key in incoming}) == len(incoming)
+                    ):
+                        # A bulk update or deletion can leave a different table from sequential additions.
+                        unimplemented_identity(
+                            "frozenset union needs the original set operand layout"
+                        )
+                    else:
+                        raw = set(members)
+                        # The validated layout can be rebuilt even if the local set changes later.
+                        operands.append(SetVariable(incoming))
+                    native.append(raw)
+                else:
+                    from .dicts import ConstDictVariable
+
+                    if (
+                        isinstance(other, ConstDictVariable)
+                        and other.python_type() is dict
+                    ):
+                        native.append(dict.fromkeys(members))
+                        operands.append(
+                            variables.ConstDictVariable(
+                                dict.fromkeys(incoming, self._default_value())
+                            )
+                        )
+                    else:
+                        native.append(tuple(members))
+                        operands.append(
+                            variables.TupleVariable([key.vt for key in incoming])
+                        )
+            if not members:
+                continue
+            added = {key._hash for key in incoming}
+            intra_callbacks = (
+                hashes
+                and len(added) < len(incoming)
+                and hashes.isdisjoint(added)
+                and isinstance(other, FrozensetVariable)
+                and any(
+                    not _atomic_set_member(type(obj))
+                    and mro_lookup(type(obj), "__eq__") is not object.__eq__
+                    for obj in members
+                )
+            )
+            if intra_callbacks:
+                # Both bulk paths presize a nonempty target and insert in source order.
+                # Use traced keys for comparisons between entries of this operand.
+                with ordered_key_iteration("identity"):
+                    native[-1] = dict.fromkeys(incoming)
+                members = list(incoming)
+                hashes.update(added)
+                traced = True
+            elif hashes:
+                # set_merge checks incoming members against earlier entries from the same operand.
+                for key in incoming:
+                    if key._hash in hashes:
+                        common.add(key._hash)
+                    hashes.add(key._hash)
+            else:
+                # A bulk update into an empty table uses CPython's clean insertion path.
+                hashes.update(key._hash for key in incoming)
+            for obj, key in zip(members, incoming, strict=True):
+                known.setdefault((id(obj), key._hash), (type(obj), key))
+        if not native and not self.union_operands:
+            return cast(FrozensetVariable, BaseSetVariable.copy(self, tx, [], {}))
+        compared = deferred_members
+        for kind, key in known.values():
+            if key._hash not in common or _atomic_set_member(kind):
+                continue
+            if mro_lookup(kind, "__eq__") is not object.__eq__ or not key.vt.source:
+                unimplemented_identity(
+                    "frozenset union with callback-sensitive member comparisons"
+                )
+            compared.append(key.vt.realize())
+            _guard_key_equalities(tx, [(TypeSource(key.vt.source), kind)])
+        self._check_union_member_mutations(tx, compared)
+        # Merge once: copying the intermediate result can compact the table between operands.
+        merged = frozenset.union(table, *native)
+        with ordered_key_iteration("identity"):
+            stored = torch._C._dynamo.guards.frozenset_member_hashes(merged)
+            result = FrozensetVariable(
+                [known[id(obj), h][1] for obj, h in zip(merged, stored, strict=True)],
+                mutation_type=ValueMutationNew(),
+            )
+        result.union_table, result.union_operands = merged, tuple(operands)
+        result.union_compared_members = tuple(compared)
+        result.union_traced_comparisons = traced
+        return result
+
+    def is_python_constant(self) -> bool:
+        return (
+            not self.union_operands
+            and self.copy_source is None
+            and super().is_python_constant()
+        )
 
     def debug_repr(self) -> str:
         if not self.items:
@@ -1313,7 +1639,35 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.union_operands:
+            if self.union_traced_comparisons:
+                unimplemented_identity(
+                    "reconstructing this frozenset union would repeat member comparisons"
+                )
+            side_effects = codegen.tx.output.side_effects
+            if any(
+                side_effects.is_modified(arg) and isinstance(arg, SetVariable)
+                for arg in self.union_operands
+            ):
+                unimplemented_identity(
+                    "frozenset union operand changed before reconstruction"
+                )
+            self._check_union_member_mutations(codegen.tx, self.union_compared_members)
+
+            def load_union() -> None:
+                codegen.load_import_from("builtins", "frozenset")
+                codegen.load_attr("union")
+
+            codegen.add_push_null(load_union)
+            codegen.foreach(self.union_operands)
+            codegen.extend_output(create_call_function(len(self.union_operands), False))
+            return
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "frozenset"))
+        if self.copy_source:
+            # Bulk copying the original table preserves its stored hashes and identities.
+            codegen(self.copy_source)
+            codegen.extend_output(create_call_function(1, False))
+            return
         codegen.foreach([x.vt for x in self.set_items])
         codegen.extend_output(
             [
@@ -1338,6 +1692,8 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if not args and not kwargs and self._tracks_frozen_table():
+            return BaseSetVariable.copy(self, tx, [], {})
         r = BaseSetVariable.difference(self, tx, args, kwargs)
         return FrozensetVariable(r.items)  # type: ignore[attr-defined]
 
@@ -1382,12 +1738,46 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
     def is_hashable(self) -> bool:
         return True
 
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.input_members is not None:
+            from .iter import SetIterator
+
+            if self.source and not is_constant_source(self.source):
+                tx.output.guard_on_key_order.add(self.source)
+            return SetIterator.from_stored_members(self.input_members, self)
+        return super().tp_iter_impl(tx)
+
+    def unpack_var_sequence(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        if self.input_members is not None:
+            return self.input_members.copy()
+        return super().unpack_var_sequence(tx)
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.input_members is not None:
+            return VariableTracker.build(tx, len(self.input_members))
+        return super().sq_length_impl(tx)
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # frozenset is hashable, unlike set (SetVariable.tp_hash_impl raises TypeError).
         # CPython frozenset_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/setobject.c#L769
         from .hashable import RawHash
         from .object_protocol import generic_hash_impl
 
+        if isinstance(self, variables.UserDefinedFrozensetVariable) and isinstance(
+            self.source, ConstDictKeySource
+        ):
+            from .object_protocol import mro_attr_source
+
+            if self.cls_source is not None:
+                slot = mro_attr_source(
+                    tx, self.python_type(), self.cls_source, "__hash__"
+                )
+                if slot is not None:
+                    install_guard(slot.make_guard(GuardBuilder.FUNCTION_MATCH))
+            install_guard(self.make_guard(GuardBuilder.ID_MATCH))
+            return frozenset.__hash__(cast(frozenset[Any], self.value)), False
         if self.is_python_constant() and not any(
             key.has_builtin_method or key._hash_is_identity for key in self.items
         ):

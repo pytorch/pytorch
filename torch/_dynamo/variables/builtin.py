@@ -42,6 +42,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
+from torch._C._dynamo.guards import dict_version
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
@@ -49,7 +50,7 @@ from .. import graph_break_hints, polyfills, variables
 from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
+    ObservedException,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -59,9 +60,15 @@ from ..exc import (
     UserError,
     UserErrorType,
 )
-from ..guards import _method_identity_guards_filtered, GuardBuilder, install_guard
+from ..guards import (
+    _method_identity_guards_filtered,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from ..source import (
     AttrSource,
+    DictGetItemSource,
     GetItemSource,
     GlobalSource,
     is_constant_source,
@@ -104,12 +111,7 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable, FakeIdVariable
-from .dicts import (
-    ConstDictVariable,
-    DictItemsVariable,
-    DictKeysVariable,
-    pydict_checkexact,
-)
+from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
 from .misc import CellVariable, NullVariable, StringFormatVariable
 from .object_protocol import (
@@ -136,7 +138,9 @@ from .object_protocol import (
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
+    pyanyset_checkexact,
     pycallable_check,
+    pydict_checkexact,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
@@ -165,7 +169,7 @@ from .object_protocol import (
     type_init,
     vt_identity_compare,
 )
-from .sets import FrozensetVariable, pyanyset_checkexact, SetVariable
+from .sets import FrozensetVariable, SetVariable
 from .tensor import (
     FakeItemVariable,
     supported_comparison_ops,
@@ -842,6 +846,7 @@ def _uses_custom_classinfo_check(
 
 
 _STR_SLOTS = ("__str__", "__repr__")
+_STRUCT_TIME_TYPE = type(time.gmtime(0))
 _FORMAT_BASES = {id(b.__format__): b for b in (int, float, str, object, datetime.date)}
 _FORMAT_SLOTS = ("__format__", *_STR_SLOTS)
 _FORMAT_ATOM_IDS = {id(t) for t in (str, int, float, bool, torch.Tensor, torch.Size)}
@@ -2589,18 +2594,20 @@ class BuiltinVariable(TypeVariable):
         if type_implements_sq_length(obj_type) or type_implements_mp_length(obj_type):
             try:
                 return generic_size(tx, obj)
-            except ObservedTypeError:
-                # CPython clears the TypeError and falls back to __length_hint__.
-                # ObservedTypeError is only produced for TypeError itself, not for
-                # subclasses; those are rare enough to revisit if they show up.
+            except ObservedException:
+                error = tx.exn_vt_stack.get_raised_exception()
+                if not issubclass(error.python_type(), TypeError):
+                    raise
                 handle_observed_exception(tx)
 
         if getattr(obj_type, "__length_hint__", None) is None:
             return default
         try:
             hint = obj.call_method(tx, "__length_hint__", [], {})
-        except ObservedTypeError:
-            # Ditto: a TypeError from __length_hint__ selects the default.
+        except ObservedException:
+            error = tx.exn_vt_stack.get_raised_exception()
+            if not issubclass(error.python_type(), TypeError):
+                raise
             handle_observed_exception(tx)
             return default
 
@@ -3091,6 +3098,34 @@ class BuiltinVariable(TypeVariable):
             ],
         )
 
+    def _check_time_strftime(self, tx, value):
+        # datetime imports time at the point of use. An import_source alias
+        # would keep pointing to the old module if sys.modules["time"] changes.
+        module_source = DictGetItemSource(
+            AttrSource(tx.import_source("sys"), "modules"), "time"
+        )
+        effects = tx.output.side_effects
+        if sys.modules.get("time") is not time or (
+            sys.modules in effects and effects.is_modified(effects[sys.modules])
+        ):
+            self.unsupported_format(value, "custom time module")
+        install_guard(module_source.make_guard(GuardBuilder.MODULE_MATCH))
+        module = VariableTracker.build(tx, time, module_source)
+        if issubclass(value.python_type(), datetime.date):
+            # date and datetime build their timetuple through the time module.
+            struct_time = generic_getattr(tx, module, "struct_time")
+            if struct_time.get_real_python_backed_value() is not _STRUCT_TIME_TYPE:
+                self.unsupported_format(value, "custom time.struct_time")
+        target = generic_getattr(tx, module, "strftime")
+        fn = target.get_real_python_backed_value()
+        if (
+            fn is not time.strftime
+            or type(fn) is not types.BuiltinFunctionType
+            or fn.__self__ is not time
+            or fn.__name__ != "strftime"
+        ):
+            self.unsupported_format(value, "custom time.strftime")
+
     def _format_object(self, tx, value, spec, guarded, nonempty):
         lookup = value.lookup_class_mro_attr
         reject = functools.partial(self.unsupported_format, value)
@@ -3134,6 +3169,10 @@ class BuiltinVariable(TypeVariable):
                 if value.lookup_instance_dict(tx, name) is not None:
                     reject(f"instance overrides {name}")
                 value.get_source_by_walking_mro(tx, name)
+            self._check_time_strftime(tx, value)
+            if text is None:
+                reject("cannot validate a dynamic date format spec")
+            self._format_call(tx, format, value.value, text)
         else:
             reject("cannot defer a formatting callback")
         return StringFormatVariable.create(tx, "{0:{1}}", [value, spec], {})
@@ -3144,6 +3183,32 @@ class BuiltinVariable(TypeVariable):
             return fn(*args)
         except (ValueError, TypeError, IndexError, KeyError) as exc:
             raise_observed_exception(type(exc), tx, args=list(exc.args))
+
+    @staticmethod
+    def _format_piece(text):
+        # Unicode writers append a rendered string without calling its subclass hooks.
+        if isinstance(text, UserDefinedObjectVariable):
+            return ConstantVariable.create(
+                str.__str__(typing.cast(str, text.as_python_constant()))
+            )
+        return text
+
+    def _format_dict_items(self, value):
+        storage = value.items
+        size = len(storage)
+        version = dict_version(storage)
+        for key, item in storage.items():
+            # CPython retains both objects before either repr callback runs.
+            yield key.vt
+            yield item
+            if not storage:
+                break
+            # PyDict_Next resumes at a physical slot. After keys change, that
+            # slot can differ between a sourced dictionary and its tracker.
+            if len(storage) != size or (
+                value.should_reconstruct_all and dict_version(storage) != version
+            ):
+                self.unsupported_format(value, "dictionary mutated during repr")
 
     def _format_field(self, tx, value, spec=None, *, conv=None, nonempty=False):
         value = value.realize()
@@ -3178,16 +3243,7 @@ class BuiltinVariable(TypeVariable):
                 return self._format_object(tx, value, spec, guarded, nonempty)
             if spec is not None and (spec_text := spec.guard_as_python_constant()):
                 if typ in (datetime.date, datetime.time, datetime.datetime):
-                    module = VariableTracker.build(tx, time, tx.import_source("time"))
-                    target = generic_getattr(tx, module, "strftime")
-                    fn = target.get_real_python_backed_value()
-                    if (
-                        fn is not time.strftime
-                        or type(fn) is not types.BuiltinFunctionType
-                        or fn.__self__ is not time
-                        or fn.__name__ != "strftime"
-                    ):
-                        self.unsupported_format(value, "custom time.strftime")
+                    self._check_time_strftime(tx, value)
                 if typ is decimal.Decimal and spec_text.endswith("N"):
                     self.unsupported_format(value, "deprecated Decimal format spec")
                 # Validate before later fields or mutations, even if the result is discarded.
@@ -3203,14 +3259,16 @@ class BuiltinVariable(TypeVariable):
                 elif type(value) is ConstDictVariable:
                     value.install_dict_order_guard(tx)
                     opening, closing, entry = "{{", "}}", "{}: {}"
-                    seq = (item for k, v in seq.items() for item in (k.vt, v))
+                    seq = self._format_dict_items(value)
                 if recursive:
                     return const(opening[0] + "..." + closing[-1])
                 convert = "a" if conv == "a" else "r"
                 items = [self._format_field(tx, v, conv=convert) for v in seq]
             count = len(items) // 2 if type(value) is ConstDictVariable else len(items)
             template = opening + ", ".join([entry] * count) + closing
-            return render(tx, template, items, {})
+            return render(
+                tx, template, [self._format_piece(item) for item in items], {}
+            )
         elif isinstance(value, variables.GetAttrVariable):
             obj = value.obj
             descriptors = (types.FunctionType, types.MethodDescriptorType)
@@ -3230,6 +3288,12 @@ class BuiltinVariable(TypeVariable):
                 self.unsupported_format(value, "cannot defer a formatting callback")
         text = (generic_str if conv in (None, "s") else generic_repr)(tx, value)
         if conv == "a":
+            if isinstance(text, UserDefinedObjectVariable):
+                raw = self._format_piece(text)
+                # PyObject_ASCII returns the original repr when it is already ASCII.
+                if raw.as_python_constant().isascii():
+                    return text
+                text = raw
             codec = [const("ascii"), const("backslashreplace")]
             encoded = text.call_method(tx, "encode", codec, {})
             return encoded.call_method(tx, "decode", [], {})
@@ -3251,7 +3315,8 @@ class BuiltinVariable(TypeVariable):
                 raise_value_error(tx, "Max string recursion exceeded")
             parts: list[VariableTracker] = []
             for literal, name, spec, conv in parsed(_string.formatter_parser(template)):
-                parts.append(const(literal))
+                if literal:
+                    parts.append(const(literal))
                 if name is None:
                     continue
                 key, path = call(_string.formatter_field_name_split, name)
@@ -3279,7 +3344,27 @@ class BuiltinVariable(TypeVariable):
                 fmt = expand(spec, depth - 1) if "{" in spec else const(spec)
                 nonempty = bool(spec) and not spec.startswith("{")
                 parts.append(self._format_field(tx, field, fmt, nonempty=nonempty))
-            return render(tx, "{}" * len(parts), parts, {})
+            if not parts:
+                return const("")
+            last = parts[-1]
+            if len(parts) == 1 and not isinstance(last, UserDefinedObjectVariable):
+                return last
+            pieces = [self._format_piece(part) for part in parts]
+            if (
+                isinstance(last, UserDefinedObjectVariable)
+                and pieces[-1].as_python_constant()
+            ):
+                # CPython's writer returns a nonempty final field unchanged if its buffer is empty.
+                prefix = pieces[:-1]
+                if not any(
+                    p.is_python_constant() and p.as_python_constant() for p in prefix
+                ):
+                    if not all(p.is_python_constant() for p in prefix):
+                        self.unsupported_format(
+                            last, "str subclass result depends on a dynamic prefix"
+                        )
+                    return last
+            return render(tx, "{}" * len(pieces), pieces, {})
 
         return expand(template, 2)
 
@@ -3332,7 +3417,8 @@ class BuiltinVariable(TypeVariable):
 
         from .builder import SourcelessBuilder
 
-        return SourcelessBuilder.create_internal_fake_id(id(arg), obj=arg)
+        token = arg.identity_token() if type(arg) is TupleVariable else arg
+        return SourcelessBuilder.create_internal_fake_id(id(token), obj=arg)
 
     def call_deepcopy(
         self, tx: "InstructionTranslatorBase", x: VariableTracker
@@ -3819,6 +3905,11 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             if not fold_constant:
                 return self._call_getattr(tx, args, kwargs)
         except Unsupported:
+            # Do not retry a dict read on a fresh constant partial.
+            if isinstance(args[0], variables.FunctoolsPartialVariable) and args[
+                1
+            ].is_constant_match("__dict__"):
+                raise
             # Replicate the constant-fold fallback from BuiltinVariable._make_handler:
             # if all args are python constants, evaluate getattr() directly rather
             # than propagating a graph break from tp_getattro_impl.
@@ -4340,15 +4431,8 @@ class TupleBuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if name == "__new__" and len(args) == 2 and not kwargs:
-            if isinstance(args[0], TupleBuiltinVariable):
-                init_args = unpack_iterable(tx, args[1])
-                return variables.TupleVariable(
-                    init_args, mutation_type=ValueMutationNew()
-                )
-            return tx.output.side_effects.track_new_user_defined_object(
-                self, args[0], args[1:], tx=tx
-            )
+        if name == "__new__":
+            return self.tp_new_impl(tx, args, kwargs)
         return super().call_method(tx, name, args, kwargs)
 
 
@@ -4414,7 +4498,17 @@ class FrozenSetBuiltinVariable(TypeVariable):
         # instead of re-hashing, mirroring CPython's set_update_internal fast
         # path (do-not-rehash-dict-keys).
         if isinstance(args[0], variables.ConstDictVariable):
-            args[0].install_dict_order_guard(tx)
+            name = strip_local_scope(args[0].source.name) if args[0].source else "dict"
+            args[0].install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`frozenset({name})` reused `{name}`'s cached key hashes while tracing, "
+                    "matching CPython's dict-to-set fast path. The traced snapshot cannot "
+                    "discover a newly added key, and it guards insertion order because the "
+                    "resulting frozenset's concrete iteration order can depend on it. Keep the "
+                    "key set and order stable to avoid this recompile."
+                ),
+            )
             items = list(args[0].materialize_keys())
         elif isinstance(
             args[0],
