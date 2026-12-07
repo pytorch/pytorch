@@ -775,6 +775,8 @@ class TestCuTeDSLPointwise(TestCase):
             (torch.float32, -3e38, 3e38, 9, 9),
             (torch.float16, 1.0, 0.0, 2**24 + 2, 3),
             (torch.float32, 1.0, 0.0, 2**24 + 2, 3),
+            (torch.float16, -(1 + 2**-11 + 2**-40), 1 + 2**-11 + 2**-40, 3, 3),
+            (torch.bfloat16, -(1 + 2**-8 + 2**-40), 1 + 2**-8 + 2**-40, 3, 3),
         ),
     )
     def test_linspace_endpoint_precision(
@@ -824,7 +826,16 @@ class TestCuTeDSLPointwise(TestCase):
 
     @parametrize(
         "layout",
-        ("unaligned", "transposed", "strided", "scalar", "double"),
+        (
+            "unaligned",
+            "transposed",
+            "strided",
+            "scalar",
+            "double",
+            "float16",
+            "bfloat16",
+            "bfloat16_int",
+        ),
     )
     def test_nullary_fill_values_across_layouts(self, device: str, layout: str) -> None:
         factories = {
@@ -833,9 +844,19 @@ class TestCuTeDSLPointwise(TestCase):
             "strided": lambda: torch.empty(2048, device=device)[::2],
             "scalar": lambda: torch.empty((), device=device),
             "double": lambda: torch.empty(8, device=device, dtype=torch.float64),
+            "float16": lambda: torch.empty(64, device=device, dtype=torch.float16),
+            "bfloat16": lambda: torch.empty(64, device=device, dtype=torch.bfloat16),
+            "bfloat16_int": lambda: torch.empty(
+                64, device=device, dtype=torch.bfloat16
+            ),
         }
         out = factories[layout]()
-        value = 1e20 if layout == "double" else 2.5
+        value = {
+            "double": 1e20,
+            "float16": 1 + 2**-11 + 2**-40,
+            "bfloat16": 1 + 2**-8 + 2**-40,
+            "bfloat16_int": (1 << 62) + (1 << 54) + (1 << 30),
+        }.get(layout, 2.5)
         strides = out.stride()
         with _disabled():
             expected = torch.empty_like(out).fill_(value)
