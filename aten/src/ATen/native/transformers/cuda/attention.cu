@@ -1905,11 +1905,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
                                                 max_seqlen_k,
                                                 seqstart_q.has_value());
     const int64_t max_grid = sdp::rocm_max_grid_yz();
-    const int64_t num_heads_kv = key.size(2);
     TORCH_CHECK(!seqstart_q.has_value() || (lse_batch_size <= max_grid && num_heads <= max_grid),
-                "Efficient attention on this GPU does not support more than ", max_grid,
-                " sequences or heads with seqstart_q. Got ", lse_batch_size, " sequences, ",
-                num_heads, " heads");
+                "Efficient attention on gfx12+ supports at most ", max_grid,
+                " sequences or heads for variable-length (e.g. nested) inputs. Got ", lse_batch_size,
+                " sequences, ", num_heads, " heads. Use dense inputs or SDPBackend.MATH instead.");
     // Only the launch grid is chunked; outputs are written in place through views.
     sdp::aotriton_adapter::for_each_grid_chunk(
         B, num_heads, num_heads_kv, max_grid, max_grid,
@@ -2259,7 +2258,7 @@ at::Tensor& _fill_mem_eff_dropout_mask_(
       batch_sz, n_heads, n_heads, max_grid, max_grid,
       [&](const sdp::aotriton_adapter::GridChunk& c) {
         AT_CUDA_CHECK(debug_simulate_encoded_softmax(
-            mk_output_aotensor(self.slice(0, c.b0, c.b1).slice(1, c.h0, c.h1), "r"),
+            mk_output_aotensor(c.query_heads(self), "r"),
             dropout_p,
             mk_aoscalartensor(seed_t),
             mk_aoscalartensor(offset_t),

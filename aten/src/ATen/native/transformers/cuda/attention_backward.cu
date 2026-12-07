@@ -750,12 +750,11 @@ _efficient_attention_backward(
     opts.deterministic = deterministic;
     const int64_t max_grid = sdp::rocm_max_grid_yz();
     TORCH_CHECK(!cu_seqlens_q.has_value() || (lse_batch_size <= max_grid && nH <= max_grid),
-                "Efficient attention backward on this GPU does not support more than ", max_grid,
-                " sequences or heads with cu_seqlens_q. Got ", lse_batch_size, " sequences, ",
-                nH, " heads");
+                "Efficient attention backward on gfx12+ supports at most ", max_grid,
+                " sequences or heads for variable-length (e.g. nested) inputs. Got ", lse_batch_size,
+                " sequences, ", nH, " heads. Use dense inputs or SDPBackend.MATH instead.");
     // Match forward's chunks so each chunk replays the forward's dropout RNG.
     at::Tensor dk_acc, dv_acc;
-    const int64_t group = nH / nHkv;
     sdp::aotriton_adapter::for_each_grid_chunk(
         B, nH, nHkv, max_grid, max_grid,
         [&](const sdp::aotriton_adapter::GridChunk& c) {
@@ -766,7 +765,7 @@ _efficient_attention_backward(
           }
           // A GQA group larger than the grid limit spans several chunks, but
           // AOTriton writes (not accumulates) dK/dV, so sum the partial results.
-          const bool split_group = c.h1 - c.h0 < group;
+          const bool split_group = c.h1 - c.h0 < c.group;
           at::Tensor dk_c = c.kv_heads(dk_t), dv_c = c.kv_heads(dv_t);
           at::Tensor dk_out = split_group ? at::empty_like(dk_c) : dk_c;
           at::Tensor dv_out = split_group ? at::empty_like(dv_c) : dv_c;
@@ -796,14 +795,14 @@ _efficient_attention_backward(
           AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
               params, aotriton::v3::flash::attn_bwd_params::kVersion, stream, &opts));
           if (split_group) {
-            if (c.h0 % group == 0) {
+            if (c.h0 % c.group == 0) {
               dk_acc = dk_out.to(at::kFloat);
               dv_acc = dv_out.to(at::kFloat);
             } else {
               dk_acc.add_(dk_out);
               dv_acc.add_(dv_out);
             }
-            if (c.h1 % group == 0) {
+            if (c.h1 % c.group == 0) {
               dk_c.copy_(dk_acc);
               dv_c.copy_(dv_acc);
             }

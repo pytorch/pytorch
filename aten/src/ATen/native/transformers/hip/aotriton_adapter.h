@@ -285,9 +285,10 @@ void mem_eff_apply_window(Params& params,
 }
 
 // One launch's share of an attention problem: batches [b0, b1), query heads
-// [h0, h1), and the KV heads [kv0, kv1) those query heads read.
+// [h0, h1), and the KV heads [kv0, kv1) those query heads read. group is the
+// number of query heads per KV head.
 struct GridChunk {
-  int64_t b0, b1, h0, h1, kv0, kv1;
+  int64_t b0, b1, h0, h1, kv0, kv1, group;
   // Covers the whole problem, so the caller can launch with unsliced tensors.
   bool full;
 
@@ -312,7 +313,7 @@ void for_each_grid_chunk(int64_t batch, int64_t num_heads, int64_t num_heads_kv,
   const int64_t group = num_heads_kv > 0 ? num_heads / num_heads_kv : 1;
   auto call = [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
     const bool full = b0 == 0 && b1 == batch && h0 == 0 && h1 == num_heads;
-    fn(GridChunk{b0, b1, h0, h1, h0 / group, (h1 - 1) / group + 1, full});
+    fn(GridChunk{b0, b1, h0, h1, h0 / group, (h1 - 1) / group + 1, group, full});
   };
   if (num_heads <= max_heads) {
     for (int64_t b0 = 0, b1 = 0; b0 < batch; b0 = b1) {
