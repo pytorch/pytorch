@@ -761,7 +761,7 @@ kernel void reduction_innermost_chunk(
     device TO* output [[buffer(1)]],
     constant uint4& sizes [[buffer(2)]], // [rows, row_len, lanes, segs]
     constant float& param [[buffer(3)]],
-    // [dim_stride, inner_stride, outer_stride, vec4 loads allowed]
+    // [dim_stride, inner_stride, outer_stride, unused]
     constant uint4& strides [[buffer(4)]],
     device TO* mean [[buffer(5)]],
     uint tptg [[threads_per_threadgroup]],
@@ -791,12 +791,13 @@ kernel void reduction_innermost_chunk(
   for (uint j = 0; j < 4; j++) {
     acc[j] = OP::identity();
   }
-  // The host allows quads only for the short-row lane counts (up to 10% for
-  // 2-byte dtypes; at 32 lanes per row, split-K and combine passes, chained
-  // scalar loads measure equal or ahead), a single segment per row and
-  // element-4 aligned row starts (row stride and view offset), so the decision
-  // is simdgroup-uniform.
-  const bool quads_ok = strides.w != 0;
+  // Quads only pay off for the short-row lane counts (up to 10% for 2-byte
+  // dtypes); at 32 lanes per row (split-K, combine passes) chained scalar
+  // loads measure equal or ahead. A single segment per row with an
+  // element-4 aligned row stride gives every row the same alignment, so the
+  // decision is simdgroup-uniform.
+  const bool quads_ok = lanes_per_row < c10::metal::simdgroup_size &&
+      segs_per_row == 1 && (strides.z & 3u) == 0;
   uint k = chunk_quads<OP>(
       input,
       row_base,

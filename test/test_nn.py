@@ -6469,12 +6469,12 @@ class TestNNDeviceType(NNTestCase):
 
     @onlyAccelerator
     @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.int32)
-    @parametrize_test("shape", [(256, 1000), (4096, 63), (8, 8192), (64, 4096)])
+    @parametrize_test("shape", [(256, 1000), (4096, 63), (4096, 62), (8, 8192), (64, 4096)])
     def test_reduction_innermost_strided_rows(self, device, dtype, shape):
         # Rows are contiguous but not adjacent and the gaps hold NaN (127 for ints), so a kernel that walks
         # rows n apart instead of stride(0) apart reads poison. On MPS the shapes reach the innermost, chunk (with
-        # and without vec4 loads), split-K and argmax split-K kernels; integer values keep every float32 sum
-        # exact, and half results round the same way on both sides.
+        # vec4 loads at a row stride of 136, without at 134), argmax split-K and generic kernels; integer values
+        # keep every float32 sum exact, and half results round the same way on both sides.
         m, n = shape
         x = torch.full((2 * m, n + 5), torch.nan if dtype.is_floating_point else 127, dtype=dtype, device=device)
         x[::2, 1:n + 4] = torch.randint(-3, 4, (m, n + 3), device=device).to(dtype)

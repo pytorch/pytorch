@@ -398,7 +398,14 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
     } else if (num_reduced == 1) {
       // Innermost dim of a view with contiguous rows that are not adjacent, e.g. x[::2] or x[:, :k]
       if (auto layout = outer_reduction_layout(input, reduced_dim); layout && layout->strides[0] == 1) {
-        return select_inner_reduction(*layout, is_arg, input.numel());
+        auto inner = select_inner_reduction(*layout, is_arg, input.numel());
+        // reduction_generic gives each row a threadgroup of up to 1024 threads, which measures faster than splitting
+        // few long rows into segments, and for arg reductions than fewer than 64 rows of 1K to 16K elements
+        const auto rows = layout->outer_size, row_len = layout->dim_size;
+        const bool generic_faster = is_arg ? rows < 64 && row_len >= 1024 && row_len < 16384 : inner.num_segments > 1;
+        if (!generic_faster) {
+          return inner;
+        }
       }
     } else if (input.is_contiguous() && reduced_dims_adjacent) {
       return select_reduction_plan(
@@ -565,11 +572,7 @@ static void encode_reduction(MPSStream* stream,
         mtl_setArgs<6>(encoder, layout.strides);
       } else if (plan.kernel == ReductionKernel::InnermostChunk) {
         const std::array<uint32_t, 4> sizes{layout.outer_size, layout.dim_size, plan.lanes, plan.num_segments};
-        // vec4 loads need every row start 4-element aligned, including the offset of the view itself
-        auto strides = layout.strides;
-        strides[3] = plan.lanes < c10::metal::simdgroup_size && plan.num_segments == 1 &&
-            ((strides[2] | input.storage_offset()) & 3) == 0;
-        mtl_setArgs(encoder, input, output, sizes, op.param, strides);
+        mtl_setArgs(encoder, input, output, sizes, op.param, layout.strides);
       } else {
         const std::array<uint32_t, 2> sizes{layout.outer_size, layout.dim_size};
         mtl_setArgs(encoder, input, output, sizes, op.param, layout.strides);
