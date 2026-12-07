@@ -1214,7 +1214,12 @@ def helper(x):
                 patch.object(
                     DeviceProperties, "create", return_value=props._replace(cc=case.cc)
                 ),
-                inductor_config.patch("triton.dense_indexing", case.dense_indexing),
+                inductor_config.patch(
+                    {
+                        "triton.dense_indexing": case.dense_indexing,
+                        "triton.mix_order_reduction_run_loads": True,
+                    }
+                ),
             ):
                 kernel = TritonKernel(
                     {"x": xnumel, "r0_": rnumel},

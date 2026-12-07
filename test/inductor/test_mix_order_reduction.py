@@ -1700,6 +1700,7 @@ def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
         "triton.cooperative_reductions": False,
         "triton.force_cooperative_reductions": False,
         "triton.mix_order_reduction": True,
+        "triton.mix_order_reduction_run_loads": True,
         "force_disable_caches": True,
     }
 )
