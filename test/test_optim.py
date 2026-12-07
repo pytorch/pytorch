@@ -1762,18 +1762,6 @@ class TestOptimRenewed(TestCase):
                 without_param_names(optimizer_c.state_dict())["param_groups"][-1],
             )
 
-    @parametrize("optim_cls", [torch.optim.Adam, torch.optim.AdamW])
-    def test_adam_load_state_dict_step_device(self, device, optim_cls):
-        param = torch.ones(1, device=device)
-        opt = optim_cls([param])
-        param.grad = torch.ones_like(param)
-        opt.step()
-        step = torch.tensor(3.0, dtype=torch.float32 if param.is_mps else torch.float64)
-        for src, dst in ((device, "cpu"), ("meta", "meta")):
-            opt.state[param]["step"] = step.to(src)
-            opt.load_state_dict(opt.state_dict())
-            self.assertEqual(opt.state[param]["step"], step.to(dst), exact_device=True)
-
     @skipMPS
     @parametrize("fused", [False, True])
     @parametrize("preserve_dtype", [None, False, True])
@@ -2727,6 +2715,14 @@ class TestOptimRenewed(TestCase):
             with patch.object(module, module_name) as mocked_foreach_impl:
                 optim.step()
                 self.assertTrue(mocked_foreach_impl.called)
+
+            if optim_cls is AdamW and inpt.is_cuda and not TEST_WITH_TORCHDYNAMO:
+                saved = optim.state_dict()
+                for state in saved["state"].values():
+                    state["step"] = state["step"].to(device)
+                optim.load_state_dict(saved)
+                with patch.object(torch.Tensor, "item", side_effect=AssertionError):
+                    optim.step()
 
     @optims(optim_db, dtypes=[torch.float32])
     def test_non_empty_state(self, device, dtype, optim_info):
