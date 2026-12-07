@@ -639,6 +639,28 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         elif reduction_hint == ReductionHint.INNER and rnumel >= 256:
             if rnumel > 1024 or xnumel // 8 < 128 or inductor_meta.get("RSPLIT_SIZE"):
                 configs = configs[:1]
+
+                loads_and_red = inductor_meta.get("num_load", 0) + inductor_meta.get(
+                    "num_reduction", 0
+                )
+                if (
+                    triton_meta["device"].cc == 103  # B300/GB300
+                    and 1024 < rnumel <= 2048
+                    and loads_and_red < 10
+                    and not inductor_meta.get("RSPLIT_SIZE")
+                ):
+                    # 16 elements per thread, which sm_103 needs to reach HBM bandwidth
+                    # (see sm103_config in get_configs). The default config runs 8 warps.
+                    configs.append(
+                        triton_config_reduction(
+                            size_hints,
+                            1,
+                            rnumel,
+                            num_warps=4,
+                            reduction_hint=reduction_hint,
+                            warp_size=warp_size,
+                        )
+                    )
             else:
                 configs = self._persistent_inner_config(
                     size_hints,
