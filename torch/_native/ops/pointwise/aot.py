@@ -17,12 +17,7 @@ _CFG = load_by_path(
 _META = load_by_path(
     "pointwise_export_metadata", str(Path(__file__).with_name("export_metadata.py"))
 )
-_DTYPES = {
-    "float16": "at::kHalf",
-    "bfloat16": "at::kBFloat16",
-    "float32": "at::kFloat",
-    "float64": "at::kDouble",
-}
+_DTYPES = _CFG.POINTWISE_AOT_DTYPES
 _UNSTRUCTURED = {"abs", "deg2rad", "rad2deg", "angle", "rsub.Tensor"}
 
 
@@ -45,7 +40,7 @@ class Arithmetic(NativeCoverage):
         self.EXACT: bool = op == "round"
 
     def _presets(self, dtype: str) -> tuple[tuple[int, int, int], ...]:
-        bits = 64 if dtype == "float64" else 32 if dtype == "float32" else 16
+        bits = _DTYPES[dtype][1] * 8
         return _CFG.pointwise_presets(
             self.ATEN_OP, max(bits, 32), bits, self.nin, dtype=dtype
         )
@@ -81,7 +76,6 @@ class Arithmetic(NativeCoverage):
                 grid.append(
                     dict(
                         common,
-                        dtype=["float16", "bfloat16", "float32"],
                         layout="tma",
                         work_per_thread=1,
                         vec_bits=128,
@@ -134,7 +128,7 @@ inline PointwiseAotMatch pointwise_aot_match(
     if (n % (m.vec_bits / bits) == 0) m.layout = 1;
     return m;
   }}
-  if (ref.scalar_type() == at::kDouble || ref.dim() != 2 || (out ? !out->is_contiguous() : ref.stride(1) != 1)) return m;
+  if (ref.dim() != 2 || (out ? !out->is_contiguous() : ref.stride(1) != 1)) return m;
   if (out) for (const auto* t : ins) if (out->is_alias_of(*t)) return m;
   const auto rows = ref.size(0), cols = ref.size(1), width = ref.element_size();
 {shapes}
@@ -173,17 +167,17 @@ inline PointwiseAotMatch pointwise_aot_match(
         inputs = ", ".join("&" + n for n in self._argument_names("Tensor"))
         presets = ", ".join(
             f"{{{ctype}, {n}, {e}, {b}}}"
-            for dtype, ctype in _DTYPES.items()
+            for dtype, (ctype, _) in _DTYPES.items()
             for n, e, b in self._presets(dtype)
         )
         return f"pointwise_aot_match({{{inputs}}}, {out}, _naot_props, {{{presets}}})"
 
     def _checks(self) -> str:
         name = self._argument_names("Tensor")[0]
-        types = " || ".join(f"{name}.scalar_type() == {v}" for v in _DTYPES.values())
+        types = " || ".join(f"{name}.scalar_type() == {v}" for v, _ in _DTYPES.values())
         check = f"if (!({types})) return false;\n"
         for scalar in self._argument_names("Scalar"):
-            check += f"if ({scalar}.isComplex() || !std::isfinite({scalar}.to<double>()) || ({self._argument_names('Tensor')[0]}.scalar_type() != at::kDouble && std::abs({scalar}.to<double>()) > std::numeric_limits<float>::max())) return false;\n"
+            check += f"if ({scalar}.isComplex() || !std::isfinite({scalar}.to<double>()) || std::abs({scalar}.to<double>()) > std::numeric_limits<float>::max()) return false;\n"
             if self.ATEN_OP in ("add.Tensor", "sub.Tensor", "rsub.Tensor"):
                 check += f"if ({scalar}.isBoolean()) return false;\n"
         return check
@@ -201,7 +195,7 @@ inline PointwiseAotMatch pointwise_aot_match(
         )
 
     def cpp_dispatch(self, spec: dict[str, Any]) -> str:
-        dtype = f"{self._argument_names('Tensor')[0]}.scalar_type() == {_DTYPES[spec['dtype']]}"
+        dtype = f"{self._argument_names('Tensor')[0]}.scalar_type() == {_DTYPES[spec['dtype']][0]}"
         layout = (
             f"match.layout == 1 && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
             if spec["layout"] == "dense"
@@ -213,13 +207,7 @@ inline PointwiseAotMatch pointwise_aot_match(
         names = self._argument_names("Tensor")
         args = names + [names[0]] * (3 - len(names))
         if spec["layout"] == "dense":
-            vector = spec["vec_bits"] // (
-                64
-                if spec["dtype"] == "float64"
-                else 32
-                if spec["dtype"] == "float32"
-                else 16
-            )
+            vector = spec["vec_bits"] // (_DTYPES[spec["dtype"]][1] * 8)
             input_views = [f"input{k}" for k in range(len(names))]
             views = "".join(
                 f"auto input{k} = {name}.as_strided({{{names[0]}.numel() / {vector}, {vector}}}, {{{vector}, 1}});\n"
@@ -235,8 +223,7 @@ inline PointwiseAotMatch pointwise_aot_match(
         else:
             views = ""
             tensors = args + ["out.view({1, out.size(0), out.size(1)})"]
-        scalar_type = "double" if spec["dtype"] == "float64" else "float"
-        scalars = [f"{s}.to<{scalar_type}>()" for s in self._argument_names("Scalar")]
+        scalars = [f"{s}.to<float>()" for s in self._argument_names("Scalar")]
         scalars += ["1.0f"] * (1 - len(scalars))
         prelude = ""
         result = ""

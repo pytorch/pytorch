@@ -1,5 +1,6 @@
 # Shared with declarations loaded before torch is built.
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
+POINTWISE_AOT_DTYPES = {"float32": ("at::kFloat", 4), "bfloat16": ("at::kBFloat16", 2)}
 POINTWISE_HOST_CACHE_LIMIT = 256
 POINTWISE_REFERENCE_LANES = 148 * 2048
 POINTWISE_DENSE_MIN = 8 * 1024 * 1024

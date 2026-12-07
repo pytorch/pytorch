@@ -19,11 +19,9 @@ from torch.testing._internal.common_utils import (
 
 
 def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
-    from python_native.test_pointwise_cutedsl import (
-        _packed_transpose_reference,
-        _quantized_storage_bytes,
-        _storage_bytes,
-    )
+    from python_native.test_pointwise_cutedsl import _storage_bytes
+
+    from torch._native import aot_manifest
 
     check = TestCase()
     disabled = torch.backends.python_native.cutedsl.disabled
@@ -55,7 +53,7 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
                 else:
                     y = torch.randn(x.shape, device=device)
             else:
-                size = 4 * 1024**2 if case.endswith("_large") else 4096
+                size = 8 * 1024**2 if case.endswith("_large") else 4096
                 x = torch.randn(size, device=device, dtype=dtype)
                 y = torch.randn_like(x)
             target = torch.full(x.shape, -127.0, device=device, dtype=dtype)
@@ -70,8 +68,11 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
                 x = base.transpose(1, 2)
             elif case == "copy_payload":
                 x = torch.randn(2, 7, 11, 13, device=device).transpose(0, 1)
-            elif case == "copy_complex":
-                x = torch.randn(35, 31, device=device, dtype=torch.complex128).t()
+            elif case in ("copy_float16", "copy_bfloat16", "copy_complex"):
+                dtype_name = "complex128" if case == "copy_complex" else case[5:]
+                x = torch.randn(
+                    35, 31, device=device, dtype=getattr(torch, dtype_name)
+                ).t()
             else:
                 raise ValueError(case)
             target = torch.full(x.shape, 7, device=device, dtype=x.dtype)
@@ -80,27 +81,16 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
             def fn() -> torch.Tensor:
                 return target.copy_(x)
 
-        elif case.startswith("packed"):
-            pack = int(case[-1])
-            dtype = torch.quint4x2 if pack == 2 else torch.quint2x4
-            base = torch._empty_affine_quantized(
-                (3, 5), scale=0.125, zero_point=3, dtype=dtype, device=device
-            )
-            _quantized_storage_bytes(base).random_(256)
-            x = base.t()
-            target = torch._empty_affine_quantized(
-                x.shape, scale=0.125, zero_point=3, dtype=dtype, device=device
-            )
-            _quantized_storage_bytes(target).fill_(0xA5)
-            expected = _packed_transpose_reference(base, (0, 1), 8 // pack, pack)
-            mask = (1 << ((target.numel() % pack) * (8 // pack))) - 1
-            expected[-1] = (expected[-1] & mask) | (0xA5 & (255 ^ mask))
-
-            def fn() -> torch.Tensor:
-                return target.copy_(x)
-
         else:
             raise ValueError(case)
+    copy = case.startswith("copy")
+    covered = aot_manifest.covers(
+        "copy_" if copy else "add.Tensor",
+        "CUDA",
+        (target, x) if copy else (x, y),
+        {} if copy else {"alpha": 0.375, "out": target},
+    )
+    check.assertEqual(covered, x.dtype in (torch.float32, torch.bfloat16))
     if without_dsl:
         from importlib.abc import MetaPathFinder
 
@@ -120,17 +110,25 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
     torch.cuda.synchronize()
     with disabled():
         check.assertIs(actual, target)
-        if case.startswith("packed"):
-            check.assertEqual(_quantized_storage_bytes(actual), expected)
-            check.assertEqual(actual.q_scale(), x.q_scale())
-            check.assertEqual(actual.q_zero_point(), x.q_zero_point())
-        else:
-            check.assertEqual(actual, expected)
+        check.assertEqual(actual, expected)
         if case.startswith("copy"):
             check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
 
 
 def _fallback(case: str, device: str) -> None:
+    if case.startswith("dense") or case in ("copy_float16", "copy_complex"):
+        _probe(case, device)
+        return
+    if case.startswith("packed"):
+        from python_native.test_pointwise_cutedsl import TestCuTeDSLPointwiseCUDA
+
+        dtype = torch.quint4x2 if case == "packed2" else torch.quint2x4
+        x = torch._empty_affine_quantized(
+            (3, 5), scale=0.125, zero_point=3, dtype=dtype, device=device
+        ).t()
+        target = torch.empty_like(x, memory_format=torch.contiguous_format)
+        TestCuTeDSLPointwiseCUDA()._assert_native_error(lambda: target.copy_(x))
+        return
     if case in ("copy_uint1", "copy_int1"):
         from python_native.test_pointwise_cutedsl import TestCuTeDSLPointwiseCUDA
 
@@ -238,10 +236,9 @@ class TestPointwiseAot(TestCase):
         [
             (case, False)
             for case in (
-                "dense_float16",
                 "dense_bfloat16",
+                "dense_bfloat16_large",
                 "dense_float32",
-                "dense_float64_large",
                 "tma_arithmetic",
                 "tma_arithmetic_square",
                 "tma_arithmetic_both",
@@ -249,17 +246,15 @@ class TestPointwiseAot(TestCase):
                 "tma_arithmetic_specialized",
                 "copy_tma",
                 "copy_payload",
-                "copy_complex",
-                "packed2",
-                "packed4",
+                "copy_bfloat16",
             )
         ]
-        + [("copy_payload", True), ("packed4", True)],
+        + [("copy_payload", True)],
     )
     def test_values_and_aliases(
         self, device: str, case: str, without_dsl: bool
     ) -> None:
-        op = "copy_" if case.startswith(("copy", "packed")) else "add.Tensor"
+        op = "copy_" if case.startswith("copy") else "add.Tensor"
         self._require_coverage(op, device)
         self._run_probe(
             "_probe", case, device, jit_enabled=without_dsl, without_dsl=without_dsl
@@ -276,6 +271,12 @@ class TestPointwiseAot(TestCase):
         [
             ("_fallback", case, op)
             for case, op in (
+                ("dense_float16", "add.Tensor"),
+                ("dense_float64_large", "add.Tensor"),
+                ("copy_complex", "copy_"),
+                ("copy_float16", "copy_"),
+                ("packed2", "copy_"),
+                ("packed4", "copy_"),
                 ("broadcast", "add.Tensor"),
                 ("mixed_dtype", "add.Tensor"),
                 ("copy_cast", "copy_"),

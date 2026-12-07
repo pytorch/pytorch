@@ -26,8 +26,6 @@ class _Arithmetic:
         self.op: _ElementwiseVec | ElementwiseTma = op
         self.scalar_type: NumericType = scalar_type
 
-
-class _Arithmetic32(_Arithmetic):
     @cute.jit
     def __call__(
         self,
@@ -36,21 +34,6 @@ class _Arithmetic32(_Arithmetic):
         x2: cute.Tensor,
         y: cute.Tensor,
         c0: cutlass.Float32,
-        stream: cuda.CUstream,
-    ) -> None:
-        op = self.op
-        op([x0, x1, x2][: op.nin], [y], (self.scalar_type(c0),)[: op.nconsts], stream)
-
-
-class _Arithmetic64(_Arithmetic):
-    @cute.jit
-    def __call__(
-        self,
-        x0: cute.Tensor,
-        x1: cute.Tensor,
-        x2: cute.Tensor,
-        y: cute.Tensor,
-        c0: cutlass.Float64,
         stream: cuda.CUstream,
     ) -> None:
         op = self.op
@@ -128,9 +111,7 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
         tag = f"t{spec['transpose']}" + (f"_s{shape}" if shape else "")
     prefix = spec["op"].replace(".", "_")
     scalar_type = torch2cute[signature.arguments[row.nin]] if row.scalars else compute
-    fn = (_Arithmetic64 if compute is cutlass.Float64 else _Arithmetic32)(
-        op, scalar_type
-    )
+    fn = _Arithmetic(op, scalar_type)
     return export_args(
         fn,
         *tensors,
@@ -140,10 +121,6 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 class _RuntimeCopy:
-    def __init__(self, normalize: bool, pack: int = 1) -> None:
-        self.normalize: bool = normalize
-        self.pack: int = pack
-
     @cute.jit
     def __call__(
         self,
@@ -157,7 +134,7 @@ class _RuntimeCopy:
         stream: cuda.CUstream,
     ) -> None:
         geometry = (b, middle, a, inner, numel)
-        flat_copy(src, dst, geometry, 8 // self.pack, self.pack, self.normalize).launch(
+        flat_copy(src, dst, geometry, 8, 1, False).launch(
             grid=[
                 cute.ceil_div(cute.size(dst), FLAT_THREADS * FLAT_ELEMENTS_PER_THREAD),
                 1,
@@ -173,21 +150,21 @@ def _build_copy(spec: dict[str, Any]) -> dict[str, Any]:
 
     if spec["layout"] not in Copy.LAYOUTS:
         raise ValueError(f"unknown transpose AOT layout: {spec['layout']}")
-    width, lanes = spec["word"], spec["lanes"]
+    width = spec["word"]
     dtype = _CUTE_WORD[width]
-    if spec["layout"] in ("payload", "packed"):
+    if spec["layout"] == "payload":
         tensors = [
             launch.fake_compact(dtype, (launch.sym(),), align=width) for _ in range(2)
         ]
-        op = _RuntimeCopy(spec["normalize"], spec["pack"])
+        op = _RuntimeCopy()
     else:
         op, tensors = tiled_kernel(
             width,
-            lanes,
-            spec["normalize"],
+            1,
+            False,
             spec["full"],
             spec["layout"] == "vector",
             tma=spec["layout"] == "tma",
         )
-    prefix = f"transpose_{spec['layout']}_w{width}_l{spec['lanes']}_n{int(spec['normalize'])}_f{int(spec['full'])}_p{spec['pack']}"
+    prefix = f"transpose_{spec['layout']}_w{width}_f{int(spec['full'])}"
     return export_args(op, *tensors, prefix=prefix, read_only=("src",))
