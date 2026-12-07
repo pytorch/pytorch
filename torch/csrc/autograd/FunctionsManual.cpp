@@ -1137,10 +1137,15 @@ Tensor logsumexp_backward(
   //
   // softmax is fused over the last dim. Its backward has no legacy vmap
   // batching rule, so when this gradient will itself be differentiated,
-  // normalize exp(self - result) by its sum instead.
+  // normalize exp(self - result) by its sum instead. On CPU the softmax kernel
+  // is slower than that formula for rows narrower than about 64 elements in
+  // float32 and 128 in other dtypes.
+  const int64_t min_cpu_softmax_width =
+      self.scalar_type() == at::kFloat ? 64 : 128;
   if (!at::GradMode::is_enabled() && self.dim() > 0 && dim.size() == 1 &&
       at::maybe_wrap_dim(dim[0], self.dim()) == self.dim() - 1 &&
-      !self.is_complex() && !at::isTensorSubclassLike(self)) {
+      !self.is_complex() && !at::isTensorSubclassLike(self) &&
+      (!self.is_cpu() || self.sym_size(-1) >= min_cpu_softmax_width)) {
     return at::_softmax(self, self.dim() - 1, /*half_to_float=*/false) *
         (grad * result.isfinite());
   }

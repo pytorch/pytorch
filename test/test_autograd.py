@@ -14512,9 +14512,15 @@ class TestAutogradDeviceType(TestCase):
             torch.float: -1e4,
             torch.double: 1e16,
         }[dtype]
-        x = torch.full((3, 2), offset, device=device, dtype=dtype, requires_grad=True)
-        for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
-            self.assertEqual(grad, torch.full_like(x, 0.5))
+        # On CPU, narrow rows take the formula and wide rows the fused softmax.
+        for width in (2, 256):
+            x = torch.full(
+                (3, width), offset, device=device, dtype=dtype, requires_grad=True
+            )
+            for grad in self._logsumexp_grads(
+                lambda x: torch.logsumexp(x, dim=1).sum(), x
+            ):
+                self.assertEqual(grad, torch.full_like(x, 1 / width))
 
         y = torch.full(
             (2, 3, 4), offset, device=device, dtype=dtype, requires_grad=True
@@ -14541,6 +14547,20 @@ class TestAutogradDeviceType(TestCase):
         )
         for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
             self.assertEqual(grad, expected, equal_nan=True)
+
+        # Padding each row with -inf to a width that takes the fused softmax on
+        # CPU leaves the gradient unchanged, and the padding gets 0 in the slice
+        # with a finite result.
+        wide = torch.full((4, 256), -inf, device=device, dtype=dtype)
+        wide[:, :3] = x.detach()
+        wide.requires_grad_()
+        wide_expected = torch.full_like(wide, nan)
+        wide_expected[:, :3] = expected
+        wide_expected[1, 3:] = 0
+        for grad in self._logsumexp_grads(
+            lambda x: torch.logsumexp(x, dim=1).sum(), wide
+        ):
+            self.assertEqual(grad, wide_expected, equal_nan=True)
 
         y = x.detach().unsqueeze(1).repeat(1, 2, 1).requires_grad_()
         expected[1] /= 2
