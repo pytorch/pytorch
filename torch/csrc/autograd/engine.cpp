@@ -1271,6 +1271,10 @@ void Engine::evaluate_function(
           graph_task->leaf_streams.emplace(*opt_parent_stream);
         }
       }
+    } else if (fn_info.needed_for_hooks_ && opt_parent_stream) {
+      // The retained gradient must be visible on the caller's stream.
+      std::lock_guard<std::mutex> lock(graph_task->mutex_);
+      graph_task->leaf_streams.emplace(*opt_parent_stream);
     }
     if (!fn_info.needed_) {
       // Skip execution if we don't need to execute the function.
@@ -1902,22 +1906,18 @@ void GraphTask::init_to_execute(
     // (0) `is_needed` above corresponds to `exec_info_[fn].needed_`
     Node* output = output_edge.function.get();
     auto& info = exec_info_[output];
-    if (accumulate_grad && dynamic_cast<AccumulateGrad*>(output)) {
-      // if called through `.backward()` we directly set `needed_` for the
-      // AccumulateGrad outputs to true, since they must run to accumulate
-      info.needed_ = true;
+    if (accumulate_grad) {
+      // Leaf inputs accumulate in AccumulateGrad. A non-leaf input only
+      // needs its tensor hooks unless another requested gradient needs the
+      // node.
+      info.needed_ = dynamic_cast<AccumulateGrad*>(output) != nullptr;
+      info.needed_for_hooks_ = !info.needed_;
     } else {
-      // otherwise we set exec_info[fn].captures_ instead. This covers `.grad()`
-      // and `.backward(inputs=...)` with a non-leaf input, whose .grad is
-      // populated by a tensor pre-hook so the node itself does not need to run.
-      // In terms of populating the rest of exec_info though, you can basically
-      // think of this as the same as setting `needed_` is true directly.
       if (!info.captures_) {
         info.captures_ = std::make_unique<std::vector<ExecInfo::Capture>>();
       }
-      info.captures_->emplace_back(output_edge.input_nr, output_idx);
+      info.captures_->emplace_back(output_edge.input_nr, output_idx++);
     }
-    ++output_idx;
   }
   captured_vars_.resize(output_idx);
 

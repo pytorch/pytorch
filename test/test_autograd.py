@@ -13392,6 +13392,27 @@ class TestAutogradForwardMode(TestCase):
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @skipIfTorchDynamo(
+        "callbacks don't fire when backward runs under compiled autograd"
+    )
+    def test_backward_releases_nonleaf_input_gradient(self, device):
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        released = []
+
+        def track_gradient(grad):
+            grad = grad.clone()
+            ref = StorageWeakRef(grad.untyped_storage())
+            torch.autograd.graph.queue_callback(lambda: released.append(ref.expired()))
+            return grad
+
+        x = torch.ones(3, device=device, requires_grad=True)
+        y = x.sin()
+        y.register_hook(track_gradient)
+        (y * 2).sum().backward(inputs=[y])
+        self.assertEqual(y.grad, torch.full_like(y, 2))
+        self.assertEqual(released, [True])
+
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
         x = torch.empty(shape, device=device, requires_grad=True)
