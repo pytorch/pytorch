@@ -704,6 +704,8 @@ class SizeVarAllocator:
             return False
 
         def is_integer_quotient(quotient: sympy.Basic) -> bool:
+            # SymPy can report integer=True for expressions with fractional
+            # coefficients. Do not let that certify a half-multiple as divisible.
             return quotient.is_integer is True and all(
                 coefficient.q == 1 for coefficient in quotient.atoms(sympy.Rational)
             )
@@ -712,28 +714,40 @@ class SizeVarAllocator:
         if is_integer_quotient(quotient):
             return True
 
-        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
-            covers = gcd != 1 and (
+        def gcd_matches_denominator(gcd: sympy.Basic) -> bool:
+            # Check only whether the nontrivial GCD equals denominator or its
+            # negation. Polynomial GCD may normalize H=2048-u to -H.
+            return gcd != 1 and (
                 gcd == denominator
                 or gcd == -denominator
                 or self.simplify(gcd - denominator) == 0
                 or self.simplify(gcd + denominator) == 0
             )
-            if not covers:
+
+        def proves_integer_multiple(gcd: sympy.Basic) -> bool:
+            # 1. Check whether the GCD equals denominator or -denominator.
+            # 2. Prove that numerator / denominator is integer.
+            # Together, these prove numerator = k * denominator for an integer k,
+            # not numerator == denominator. Matching the GCD alone is insufficient
+            # because polynomial GCD can also match for a half-multiple like H/2.
+            if not gcd_matches_denominator(gcd):
                 return False
+            # A sum of integer multiples is an integer multiple. Check each term
+            # cheaply before considering polynomial cancellation of the whole sum.
             if all(
                 is_integer_quotient(term / denominator)
                 for term in sympy.Add.make_args(numerator)
             ):
                 return True
+            # Avoid expensive cancellation for unresolved sums with many terms.
             if _is_wide_add(numerator) or _is_wide_add(denominator):
                 return False
             return is_integer_quotient(sympy.cancel(quotient))
 
         try:
-            if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
+            if proves_integer_multiple(simple_floordiv_gcd(numerator, denominator)):
                 return True
-            if gcd_covers_denominator(safe_gcd(numerator, denominator)):
+            if proves_integer_multiple(safe_gcd(numerator, denominator)):
                 return True
         except sympy.PolynomialError:
             pass

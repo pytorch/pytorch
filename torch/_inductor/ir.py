@@ -5347,6 +5347,12 @@ class Layout(OutputSpec):
             return True
         if sizevars.statically_known_multiple_of(left, right):
             quotient = FloorDiv(left, right)
+            # Stronger divisibility proofs must not imply stronger ordering facts.
+            # For left=256*u0 and right=256, divisibility holds even when u0=0,
+            # but left >= right does not. Require a positive quotient unless it
+            # equals a dimension of this same tensor. Then u0=0 makes it empty,
+            # where stride ordering is irrelevant: there are no elements to access.
+            # Every nonempty instance has u0>=1, so left >= right holds.
             if sizevars.statically_known_gt(quotient, 0) or any(
                 sizevars.statically_known_equals(quotient, size)
                 for size in layout_sizes
