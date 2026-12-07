@@ -191,23 +191,23 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         return {"ALLOW_TF32": mm_allow_tf32(m, n, k, kernel_inputs.device_type)}
 
 
-# Bounds for offering the small-matrix bmm config, measured on B200 (benchmarks in
-# PR #207890): at most 12 KiB per batch entry, and not when statically known to move
-# under 1 MiB in total, where benchmarks cannot tell the kernels apart.
+# Size bounds for the small-matrix bmm config, measured on B200 (see PR #207890).
+# Each batch entry moves at most 12 KiB. Below 1 MiB in total, benchmarking cannot
+# reliably tell the template and cuBLAS apart.
 _SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
 _SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
 
 
-# Its own registration for bmm, so that only bmm gets the small-matrix config.
+# Registered for op_name="bmm" so that only bmm gets the small-matrix config.
 @register_template_heuristic(
     bmm_template.uid, "cuda", register=torch.version.hip is None, op_name="bmm"
 )
 class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
     """
-    The stock CUDA configs under max-autotune. Otherwise, with
+    Under max-autotune, the stock CUDA configs. Otherwise, with
     config.bmm_small_template, one config sized to small matrices such as
-    [B, 128, 16] @ [B, 16, 8], where cuBLAS reaches a fraction of memory
-    bandwidth, autotuned against aten.
+    [B, 128, 16] @ [B, 16, 8], where cuBLAS reaches only a fraction of memory
+    bandwidth. Default-mode autotuning benchmarks it against aten.
     """
 
     def should_run(self, inputs: KernelInputs) -> bool:
@@ -232,7 +232,9 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
             return
         cc = DeviceProperties.create(kernel_inputs.device()).cc
         if cc != 100:
-            log.debug("bmm_small_template is tuned on SM 10.0 only; skipping cc %s", cc)
+            log.debug(
+                "bmm_small_template skipped, compute capability %s is not 10.0", cc
+            )
             return
         mat1, _ = kernel_inputs.mat1mat2()
         dtype = mat1.get_dtype()
@@ -241,27 +243,30 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
             or kernel_inputs.out_dtype() != dtype
         ):
             return
-        # M, N and K size the tile and must be static; the batch may be dynamic.
+        # M, N and K size the tile, so they must be static. The batch may be dynamic.
         mnk = kernel_inputs.mnk_symbolic()
         if has_free_symbols(mnk):
             return
         m, n, k = map(int, mnk)
         if m == 0 or n == 0:
             return
-        # K up to 64 when M <= 32 and N <= 64 (one tile of at most 32 x 64), else up
-        # to 32: with a wider tile (N > 64) or several tiles along M (M > 32), the
-        # template often measured slower than cuBLAS above K = 32. A dynamic batch
-        # is offered unless its range is known to be small: its size hint need not
-        # reflect the batches it runs at.
+        # K up to 64 when M <= 32 and N <= 64, else up to 32. With a wider tile
+        # (N > 64) or several tiles along M (M > 32), the template often measured
+        # slower than cuBLAS above K = 32.
         entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
         if (
             k > (64 if m <= 32 and n <= 64 else 32)
             or entry_bytes > _SMALL_BMM_MAX_ENTRY_BYTES
-            or V.graph.sizevars.statically_known_lt(
-                mat1.get_size()[0] * entry_bytes, _SMALL_BMM_MIN_TOTAL_BYTES
-            )
         ):
             return
+        # A dynamic batch is offered unless it is known to be small, because its
+        # size hint need not match the batches it runs at.
+        total_bytes = mat1.get_size()[0] * entry_bytes
+        if V.graph.sizevars.statically_known_lt(
+            total_bytes, _SMALL_BMM_MIN_TOTAL_BYTES
+        ):
+            return
+        # Tiles sized to the matrices, with one K block.
         block_m = min(max(next_power_of_2(m), 16), 32)
         block_n = min(max(next_power_of_2(n), 16), 128)
         block_k = max(next_power_of_2(k), 16)

@@ -426,7 +426,7 @@ class InductorChoices:
             ]:
                 # TODO: deprecate this by migrating users to the new behavior
                 return True
-            # Templates need a fixed layout; only extern choices may keep a
+            # Templates need a fixed layout. Only extern choices can keep a
             # flexible one.
             return any(
                 not isinstance(ktc.template, ExternKernelChoice)

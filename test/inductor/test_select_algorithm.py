@@ -2203,7 +2203,8 @@ class TestSmallBmmTemplate(TestCase):
         if not is_big_gpu():
             return self.skipTest("Need a big GPU for Triton templates")
         self.enterContext(inductor_config.patch(bmm_small_template=True))
-        # Offered only on SM 10.0; exercise it on any CUDA GPU.
+        # The template is offered only on SM 10.0. Patch the check so these
+        # tests run on any CUDA GPU.
         self.enterContext(self._patch_cc(100))
         # Record whether the template is offered, and select it when it is.
         self.offered = []
@@ -2234,6 +2235,7 @@ class TestSmallBmmTemplate(TestCase):
         )
 
     def _check(self, offered, fn, *args):
+        # Compare with eager, and check that the template is offered and used.
         out, code = run_and_get_code(torch.compile(fn), *args)
         self.assertEqual(out, fn(*args))
         self.assertEqual(self.offered, [offered])
@@ -2295,8 +2297,8 @@ class TestSmallBmmTemplate(TestCase):
 
     @parametrize("unbacked", (False, True))
     def test_dynamic_batch(self, unbacked):
-        # Offered when first compiled small; one kernel serves every batch size,
-        # including one above the 65535 limit of a launch dimension.
+        # The first compile sees batch 3 and still offers the template. One kernel
+        # then serves every batch size, including one above the 65535 grid limit.
         mark = (
             torch._dynamo.decorators.mark_unbacked
             if unbacked
@@ -2324,7 +2326,7 @@ class TestSmallBmmTemplate(TestCase):
         self.assertIn("triton_tem_fused_bmm_mul", code)
 
     def test_real_device_check(self):
-        # Without the SM 10.0 patch, offered exactly on SM 10.0 GPUs.
+        # Without the patch, the template is offered only on SM 10.0 GPUs.
         offered = torch.cuda.get_device_capability() == (10, 0)
         with patch(
             "torch._inductor.heuristics.template.bmm.DeviceProperties",
@@ -2338,8 +2340,8 @@ class TestSmallBmmTemplate(TestCase):
 
     @parametrize("max_autotune,flag", ((False, True), (True, True), (True, False)))
     def test_choices(self, max_autotune, flag):
-        # aten and the small-matrix config, or under max-autotune aten and the
-        # heuristic's stock configs (one, patched), with the flag on or off.
+        # Default mode offers aten and the small-matrix config. Max-autotune offers
+        # aten and the stock configs (patched to one), with the flag on or off.
         seen = []
 
         def record(choices):
@@ -2359,13 +2361,13 @@ class TestSmallBmmTemplate(TestCase):
             torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
         (choices,) = seen
         names = [c.name for c in choices]
+        stock = [n for n in names if re.fullmatch(r"triton_bmm_\d+", n)]
+        self.assertEqual(len(stock), 1, names)
         self.assertTrue(
             any(isinstance(c, select_algorithm.ExternKernelCaller) for c in choices)
         )
-        self.assertEqual(
-            sum(bool(re.fullmatch(r"triton_bmm_\d+", n)) for n in names), 1
-        )
-        if not max_autotune:  # other templates may join under max-autotune
+        # Under max-autotune, other templates can join.
+        if not max_autotune:
             self.assertEqual(len(choices), 2, names)
 
 

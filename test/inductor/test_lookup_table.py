@@ -1014,15 +1014,17 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
     @parametrize("aten_entry", [False, True])
     @fresh_cache()
     def test_bmm_small_template_with_aten_entry(self, aten_entry):
-        """An aten-only entry keeps aten; with no entry the template is offered"""
+        """An aten-only entry offers only aten. No entry also offers the template."""
         tensors = self.create_tensors("bmm", b=4096, m=16, n=128, k=8)
         entry = {"template_id": torch._inductor.kernel.bmm.aten_bmm.uid}
         self.setup_lookup_table("bmm", tensors, [entry] if aten_entry else [])
         seen = []
-        add_preprocessing_fn(
-            lambda choices: seen.append(sorted(type(c).__name__ for c in choices))
-            or choices
-        )
+
+        def record(choices):
+            seen.append(sorted(type(c).__name__ for c in choices))
+            return choices
+
+        add_preprocessing_fn(record)
         with patch(
             "torch._inductor.heuristics.template.bmm.DeviceProperties",
             **{"create.return_value.cc": 100},
@@ -1036,8 +1038,10 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
                     "max_autotune_gemm": False,
                 },
             )
-        triton = [] if aten_entry else ["TritonTemplateCaller"]
-        self.assertEqual(seen, [["ExternKernelCaller"] + triton])
+        expected = ["ExternKernelCaller"]
+        if not aten_entry:
+            expected.append("TritonTemplateCaller")
+        self.assertEqual(seen, [expected])
 
     @fresh_cache()
     def test_bias_addmm_lookup_table_entry(self):
