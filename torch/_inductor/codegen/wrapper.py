@@ -4688,7 +4688,7 @@ class PythonWrapperCodegen(CodeGen):
                     )
                     add_expr_input(
                         name,
-                        f"torch.cuda.default_generators[{gen_idx}].graphsafe_get_state()",
+                        f"torch.{value.device.type}.default_generators[{gen_idx}].graphsafe_get_state()",
                     )
                 elif isinstance(value, ir.OpaqueObjectState):
                     output.writeline(f"{name} = None")

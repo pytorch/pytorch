@@ -1540,6 +1540,94 @@ class TestSortAndSelectCUDA(TestCase):
                         else:
                             self.assertEqual(idx.cpu(), expected_idx, msg=msg)
 
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_topk_short_slices(self, device, dtype):
+        # Many short slices (on gfx1250 the wave select for k <= 16). Values include
+        # ties, -0.0 next to +0.0, NaN and denormals. Slices of up to 256 elements take the warp sort
+        # on ROCm 7.0 and later: GTOp/LTOp order (-0.0 == +0.0, NaN above everything), sorted output.
+        # Elsewhere the radix select: radix-key order (+0.0 above -0.0), gather order.
+        def check(actual, expected, msg):
+            self.assertEqual(actual, expected, atol=0, rtol=0, equal_nan=True, msg=msg)
+
+        def radix_key(x):
+            bits = 32 if x.dtype == torch.float32 else 16
+            mask = (1 << bits) - 1
+            int_dtype = torch.int32 if bits == 32 else torch.int16
+            b = x.view(int_dtype).to(torch.int64) & mask
+            sign = b >> (bits - 1)
+            key = torch.where(sign == 1, b ^ mask, b ^ (1 << (bits - 1)))
+            return torch.where(torch.isnan(x), mask, key), mask
+
+        # Around the gfx1250 wave select's gates: 512 slices, slices of 4096 elements, the
+        # largest k for slices of up to 64, 128 and 256 elements, and the slice count that
+        # slices above 256 elements need for k > 8.
+        shapes = [(1000, 64), (1000, 65), (1000, 128), (1000, 129), (4097, 256)]
+        shapes += [(777, 300), (2304, 300), (4097, 512), (512, 4096), (511, 2048)]
+        shapes += [(600, 4097), (9, 2000)]
+        kinds = ("randn", "ties", "zeros_nan", "signed_zeros", "denormals")
+        hip = torch.version.hip
+        hip_version = tuple(int(v) for v in hip.split(".")[:2]) if hip else (0, 0)
+        for (rows, cols), kind in product(shapes, kinds):
+            warp_sort = hip_version >= (7, 0) and cols <= 256
+            if kind == "denormals" and warp_sort:
+                # GTOp/LTOp compare floats, which the build may flush to zero.
+                continue
+            if kind == "randn":
+                x = torch.randn(rows, cols, device=device, dtype=dtype)
+            elif kind == "denormals":
+                tiny = torch.finfo(dtype).tiny / 4
+                ints = torch.randint(-3, 4, (rows, cols)).double()
+                x = (ints * tiny).to(dtype).to(device)
+            elif kind == "signed_zeros":
+                # -1.0, -0.0 and +0.0, so that the k-th value of the largest is a zero.
+                x = torch.randint(-1, 1, (rows, cols), device=device).to(dtype)
+                flip = (x == 0) & (torch.rand(rows, cols, device=device) < 0.5)
+                x = torch.where(flip, -x, x)
+            else:
+                x = torch.randint(-2, 3, (rows, cols), device=device).to(dtype)
+                if kind == "zeros_nan":
+                    x = torch.where(torch.rand(rows, cols, device=device) < 0.5, -x, x)
+                    if not warp_sort:
+                        x[torch.rand(rows, cols, device=device) < 0.05] = nan
+            for largest in (True, False):
+                if kind == "signed_zeros" and not largest:
+                    # +1.0, -0.0 and +0.0: the k-th value of the smallest is a zero.
+                    x = -x
+                x_cpu = x.cpu()
+                key, mask = radix_key(x_cpu)
+                if warp_sort:
+                    zero_key = radix_key(torch.zeros_like(x_cpu))[0]
+                    key = torch.where(x_cpu == 0, zero_key, key)
+                if not largest:
+                    key = mask - key
+                pos = torch.arange(cols)
+                sort_key = key * (cols + 1) + (cols - pos)
+                ranked_all = torch.argsort(sort_key, dim=1, descending=True)
+                for k in (1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 20, 50):
+                    ranked = ranked_all[:, :k]
+                    if warp_sort:
+                        expected_idx = ranked
+                    else:
+                        sel_key = key.gather(1, ranked)
+                        tie = sel_key == sel_key[:, -1:]
+                        tie_key = tie.to(torch.int64) * (cols + 1) + ranked
+                        expected_idx = ranked.gather(1, torch.argsort(tie_key, dim=1))
+                    for sorted_, transposed in product((False, True), (False, True)):
+                        msg = f"{rows=} {cols=} {kind=} {k=} {largest=} {sorted_=} {transposed=}"
+                        kw = dict(largest=largest, sorted=sorted_)
+                        if transposed:
+                            values, idx = torch.topk(x.t().contiguous(), k, dim=0, **kw)
+                            values, idx = values.t(), idx.t()
+                        else:
+                            values, idx = torch.topk(x, k, **kw)
+                        check(values, x.gather(1, idx), msg)
+                        if sorted_:
+                            actual = idx.cpu().sort().values
+                            expected = expected_idx.sort().values
+                            self.assertEqual(actual, expected, msg=msg)
+                        else:
+                            self.assertEqual(idx.cpu(), expected_idx, msg=msg)
+
     @dtypes(torch.bfloat16, torch.float16, torch.float32)
     def test_topk_deterministic_ties(self, device, dtype):
         # Single-block topk on ROCm once ordered tied values by warp arrival (#196177).

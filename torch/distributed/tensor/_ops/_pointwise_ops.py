@@ -3,6 +3,7 @@ from collections.abc import Callable
 
 import torch
 from torch._ops import OpOverload
+from torch._prims_common import is_integer_dtype
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor._op_schema import ArgsType, KwargsType, RuntimeSchemaInfo
 from torch.distributed.tensor._ops.single_dim_strategy import (
@@ -109,6 +110,20 @@ def _is_exact_avg_dtype(dtype: torch.dtype) -> bool:
     return dtype.is_floating_point or dtype.is_complex
 
 
+def _is_max_min_commutes_with_cast(
+    src_dtype: torch.dtype, dst_dtype: torch.dtype
+) -> bool:
+    """Check whether casting commutes with max/min reduction.
+    cast(max(a, b)) == max(cast(a), cast(b))
+    """
+    if src_dtype == dst_dtype:
+        return True
+    if not (is_integer_dtype(src_dtype) and is_integer_dtype(dst_dtype)):
+        return False
+    src, dst = torch.iinfo(src_dtype), torch.iinfo(dst_dtype)
+    return dst.min <= src.min and src.max <= dst.max
+
+
 def _register_single_dim_pointwise(
     op: OpOverload,
     partial_extra_rules: list[list[Placement]] | None = None,
@@ -143,6 +158,27 @@ def _register_single_dim_pointwise(
                     for p, m in zip(s[num_outputs:], tensor_args)
                 )
             ]
+        dst = (
+            args[0]
+            if op in (aten.copy_.default, prims.copy_to.default)
+            else kwargs.get("out")
+        )
+        if isinstance(dst, TensorMeta):
+            metas = [arg for arg in args if isinstance(arg, TensorMeta)]
+            for i, row in enumerate(strategies):
+                out = row[0]
+                if not isinstance(out, Partial) or out.reduce_op not in ("max", "min"):
+                    continue
+
+                # Reduce before cast that does not commute with max / min.
+                row = row.copy()
+                for j, meta in enumerate(metas, start=1):
+                    p = row[j]
+                    if isinstance(p, Partial) and not _is_max_min_commutes_with_cast(
+                        meta.dtype, dst.dtype
+                    ):
+                        row[j] = Replicate()
+                strategies[i] = row
         kw_names = [k for k, v in kwargs.items() if isinstance(v, TensorMeta)]
         if not kw_names:
             return strategies

@@ -242,6 +242,55 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertNotIn(dead, set(graph.nodes))
         graph.lint()
 
+    @parametrize(
+        "sync_name,sync_args",
+        [
+            ("wait_stream", (2, 1)),
+            ("wait_stream", (2, 3)),
+            ("synchronize_stream", (1,)),
+            ("synchronize_device", ("cuda", 0)),
+            ("synchronize_event", (0,)),
+        ],
+        name_fn=lambda sync_name, sync_args: "_".join(
+            map(str, (sync_name, *sync_args[:2]))
+        ),
+    )
+    def test_control_deps_passthrough_across_syncs(self, sync_name, sync_args) -> None:
+        # The record_event passes mean through and rewires out to its
+        # passthrough after the later sync's deps were collected. out must
+        # still be ordered after the later sync, including a wait_stream(2, 3)
+        # that doesn't involve the record_event's stream.
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        mean = graph.call_function(torch.ops.aten.sin.default, (inp,))
+        mean.meta["val"] = torch.ones(2)
+        set_stream(mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        # Nothing runs on stream 3, so this stays unwrapped.
+        graph.call_function(torch.ops.streams.record_event.default, (1, 3))
+        graph.call_function(getattr(torch.ops.streams, sync_name).default, sync_args)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = mean.meta["val"]
+        set_stream(out, 2)
+        graph.output(out)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(record_ctrl.args[2:], (mean,))
+        self.assertIs(out.args[0].args[0], later_ctrl)
+
     def test_registered_device_stream_event_in_graph_classes(self):
         class TestStream(torch.Stream):
             pass

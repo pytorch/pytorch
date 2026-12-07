@@ -774,6 +774,30 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     stream_sync_deps: dict[int | None, list[Node]] = {}
     visited: set[Node] = set()
     found_sync = False
+    # Maps a value to the passthrough that replaced it at the latest sync that
+    # threaded it. The forward deps were collected before any wrapping, but an
+    # earlier sync rewires their consumers to its passthrough, so a later sync
+    # has to thread that passthrough to stay ordered before the consumers.
+    latest_version: dict[Node, Node] = {}
+
+    def _record_replacements(replacements: dict[Node, Node]) -> None:
+        _update_event_passthroughs(event_to_passthrough, replacements)
+        latest_version.update(replacements)
+
+    def _forward_deps(
+        deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
+    ) -> list[Node]:
+        # Keep the original too: consumers the earlier sync didn't rewire
+        # still use it.
+        deps: list[Node] = []
+        for dep in deps_by_sync.get(sync_node, ()):
+            deps.append(dep)
+            latest = dep
+            while latest in latest_version:
+                latest = latest_version[latest]
+            if latest is not dep:
+                deps.append(latest)
+        return deps
 
     # Walk the node linked-list manually so we can mutate the graph
     # (wrapping sync nodes inserts/erases nodes) without losing our place.
@@ -795,7 +819,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         stream_to_nodes, stream_sync_deps, bwd=is_bwd_node(node)
                     )
                     existing_deps = set(all_stream_deps)
-                    for dep in full_barrier_forward_deps.get(node, ()):
+                    for dep in _forward_deps(full_barrier_forward_deps, node):
                         if dep not in existing_deps:
                             all_stream_deps.append(dep)
                             existing_deps.add(dep)
@@ -804,7 +828,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         ctrl_node_sync, replacements = _wrap_sync_node(
                             gm, node, all_stream_deps, visited
                         )
-                        _update_event_passthroughs(event_to_passthrough, replacements)
+                        _record_replacements(replacements)
                         passthrough_sync = list(replacements.values())
                     else:
                         ctrl_node_sync = None
@@ -849,7 +873,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     # forward ordering constraint (waiting-stream work must
                     # come after wait_stream).
                     existing_deps = set(deps_before_sync)
-                    for dep in stream_sync_forward_deps.get(node, ()):
+                    for dep in _forward_deps(stream_sync_forward_deps, node):
                         if dep not in existing_deps:
                             deps_before_sync.append(dep)
                             existing_deps.add(dep)
@@ -858,7 +882,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         ctrl_node_ws, replacements = _wrap_sync_node(
                             gm, node, deps_before_sync, visited
                         )
-                        _update_event_passthroughs(event_to_passthrough, replacements)
+                        _record_replacements(replacements)
                         passthrough_ws = list(replacements.values())
                     else:
                         ctrl_node_ws = None
@@ -902,13 +926,13 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     )
                     deps_before_sync = [
                         *all_stream_deps,
-                        *full_barrier_forward_deps.get(node, ()),
+                        *_forward_deps(full_barrier_forward_deps, node),
                     ]
                 else:
                     sync_stream = node.args[1]  # type: ignore[assignment]
                     deps_before_sync = list(stream_to_nodes.get(sync_stream, ()))
                     partition_scoped_deps = (
-                        list(stream_sync_forward_deps.get(node, ()))
+                        _forward_deps(stream_sync_forward_deps, node)
                         if node.target is torch.ops.streams.wait_event.default
                         and event_index not in event_to_anchor
                         else []
@@ -982,7 +1006,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         else None,
                     )
                     # Keep recorded event data on its latest SSA version.
-                    _update_event_passthroughs(event_to_passthrough, replacements)
+                    _record_replacements(replacements)
                     passthrough = list(replacements.values())
                 else:
                     ctrl_node = None

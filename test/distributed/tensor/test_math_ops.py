@@ -568,6 +568,40 @@ class DTensorBoolReduction2DMeshTest(_DTensorBoolReductionTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
 
+class DTensorLogsumexpTest(DTensorContinuousTestBase):
+    world_size = 2
+
+    @with_comms
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    @parametrize(
+        "shape,dim,shard_dim,out_dim",
+        [
+            subtest(((3, 4), 0, 1, 0), name="even"),
+            subtest(((3, 5), 0, 1, 0), name="uneven"),
+            subtest(((3, 1), 0, 1, 0), name="empty_shard"),
+            subtest(((3, 5), -2, 1, 0), name="negative_dim"),
+            subtest(((2, 3, 5), (0, 1), 2, 0), name="multiple_dims"),
+            subtest(((2, 3, 5), 1, 2, 1), name="middle_dim"),
+        ],
+    )
+    @parametrize("keepdim", [False, True])
+    @parametrize("positional", [False, True])
+    def test_keepdim(self, device, shape, dim, shard_dim, out_dim, keepdim, positional):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        inp = torch.randn(shape, device=mesh.device_type, requires_grad=True)
+        dt = distribute_tensor(inp, mesh, [Shard(shard_dim)])
+        expected = torch.logsumexp(inp, dim, keepdim)
+        if positional:
+            result = torch.logsumexp(dt, dim, keepdim)
+        else:
+            result = torch.logsumexp(dt, dim=dim, keepdim=keepdim)
+        self.assertEqual(result.placements, (Shard(shard_dim if keepdim else out_dim),))
+        self.assertEqual(result.full_tensor(), expected)
+        expected.sum().backward()
+        result.sum().backward()
+        self.assertEqual(dt.grad.full_tensor(), inp.grad)
+
+
 class DistMathOpsTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
 
@@ -768,6 +802,40 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             out = getattr(dtensor, op_str)(dim=[])
             self.assertEqual(out.placements, (Shard(0),))
             self.assertEqual(out.full_tensor(), getattr(tensor, op_str)(dim=[]))
+
+    @with_comms
+    @parametrize(
+        "op,dtype",
+        [(op, torch.float32) for op in ("amax", "amin", "sum", "prod", "var")]
+        + [
+            (op, dtype)
+            for op in ("amax", "amin", "prod")
+            for dtype in (torch.int32, torch.bool)
+        ]
+        + [("var", torch.complex64)],
+    )
+    def test_prims_empty_dims_matches_eager(self, op, dtype):
+        mesh = self.build_device_mesh()
+        tensor = torch.arange(40, device=self.device_type).reshape(8, 5).to(dtype)
+        dtensor = distribute_tensor(tensor, mesh, [Shard(0)])
+        prim = getattr(torch.ops.prims, op).default
+        expected = prim(tensor, [])
+        with CommDebugMode() as comm:
+            result = prim(dtensor, [])
+        self.assertEqual(comm.get_total_counts(), 1 if op == "var" else 0)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(result.shape, expected.shape)
+        self.assertEqual(result.dtype, expected.dtype)
+        if op == "prod":
+            self.assertEqual(result.placements, (Shard(0),))
+            self.assertEqual(result.to_local().shape, dtensor.to_local().shape)
+        elif op == "var":
+            self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.to_local().shape, ())
+        else:
+            reduce_op = {"amax": "max", "amin": "min", "sum": "sum"}[op]
+            self.assertEqual(result.placements, (Partial(reduce_op),))
+            self.assertEqual(result.to_local().shape, ())
 
     @with_comms
     def test_prims_amax_amin(self):
@@ -3702,6 +3770,7 @@ class TestPointwiseLossRegistration(TestCase):
 
 instantiate_device_type_tests(DTensorBoolReductionTest, globals())
 instantiate_device_type_tests(DTensorBoolReduction2DMeshTest, globals())
+instantiate_device_type_tests(DTensorLogsumexpTest, globals())
 instantiate_parametrized_tests(DistMathOpsTest)
 DistMathOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMathOpsTest, base_class=LocalDTensorContinuousTestBase
