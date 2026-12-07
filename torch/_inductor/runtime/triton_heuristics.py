@@ -4214,7 +4214,10 @@ def _enforce_pointwise_config_xblock_range(
     for original in configs:
         cfg = copy.deepcopy(original)
         xblock = cfg.kwargs.get("XBLOCK")
-        if xblock is not None:
+        # The element-count-preserving YBLOCK redistribution below only
+        # accounts for two pointwise tiles (x, y); a third (Z0_BLOCK) tile
+        # would also need rebalancing, so leave such kernels unclamped.
+        if xblock is not None and "Z0_BLOCK" not in cfg.kwargs:
             new_xblock = max(xblock, min_xblock or 1)
             new_xblock = min(new_xblock, max_xblock or new_xblock)
             cfg.kwargs["XBLOCK"] = new_xblock
@@ -4222,10 +4225,16 @@ def _enforce_pointwise_config_xblock_range(
             if (yblock := cfg.kwargs.get("YBLOCK")) is not None:
                 new_yblock = max(1, min(yblock * xblock // new_xblock, max_yblock))
                 cfg.kwargs["YBLOCK"] = new_yblock
-                # A block capped by the y size hint needs fewer warps.
+                # A block capped by the y size hint needs fewer warps, but
+                # mirror triton_config's own floor (see its PR #97950 comment).
                 shrink = (xblock * yblock) // (new_xblock * new_yblock)
                 if shrink > 1:
-                    cfg.num_warps = max(1, cfg.num_warps // shrink)
+                    min_warps = (
+                        4
+                        if new_xblock * new_yblock >= 128 and not torch.version.hip
+                        else 1
+                    )
+                    cfg.num_warps = max(min_warps, cfg.num_warps // shrink)
         adjusted_configs.append(cfg)
     return unique_configs(adjusted_configs)
 
@@ -5044,6 +5053,7 @@ def _handle_combo_kernel_per_subkernel_blocks(
         _update_combo_kernel_kwargs(
             combined_kwargs, cfg.kwargs, i, skip_rblock, block_arg_names
         )
+        max_xblock_i = inductor_meta_i.get("max_xblock")
         for key in cfg.kwargs:
             if skip_rblock and key.startswith("R") and "BLOCK" in key:
                 continue
@@ -5056,6 +5066,11 @@ def _handle_combo_kernel_per_subkernel_blocks(
                 combo_coordesc_field_limits[combined_key] = min(
                     get_max_block(prefix, TRITON_MAX_BLOCK),
                     size_hints_i[prefix],
+                )
+            if key == "XBLOCK" and max_xblock_i is not None:
+                combo_coordesc_field_limits[combined_key] = min(
+                    combo_coordesc_field_limits.get(combined_key, max_xblock_i),
+                    max_xblock_i,
                 )
             if key in min_block_sizes_i:
                 combo_coordesc_field_minimums[combined_key] = min_block_sizes_i[key]
@@ -5288,6 +5303,18 @@ def pointwise(
         tile_hint=tile_hint,
         inductor_meta=inductor_meta,
     )
+    if inductor_meta.get("max_xblock") is not None and not (
+        inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_pointwise")
+    ):
+        # A config whose tile already exceeds bs gets clamped down to one that
+        # duplicates a smaller candidate once max_xblock applies, so drop it
+        # up front instead of paying its compile+autotune cost for nothing.
+        oversized_dropped = [
+            c
+            for c in configs
+            if (c.kwargs.get("XBLOCK") or 1) * (c.kwargs.get("YBLOCK") or 1) <= bs
+        ]
+        configs = oversized_dropped or configs
     configs = _enforce_pointwise_config_xblock_range(configs, size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
