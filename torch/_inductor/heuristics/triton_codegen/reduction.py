@@ -754,8 +754,13 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             # Narrow rows over row groups also try unpipelined 2-warp steps of 8
             # or 16 rows, even without max_autotune, as no config won on all
             # such shapes; larger tiles rarely won and could spill.
+            max_tile_elements = 2048
             for row_block in (8, 16):
-                if rsplit_size % row_block == 0 and row_block * rnumel_hint <= 2048:
+                if (
+                    row_block <= TRITON_MAX_MIX_ORDER_XBLOCK
+                    and rsplit_size % row_block == 0
+                    and row_block * rnumel_hint <= max_tile_elements
+                ):
                     newc = copy.deepcopy(new_configs[0])
                     newc.kwargs["XBLOCK"] = row_block  # type: ignore[union-attr]
                     newc.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]

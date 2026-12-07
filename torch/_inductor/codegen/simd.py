@@ -49,6 +49,7 @@ from ..optimize_indexing import (
 from ..runtime.coordinate_descent_tuner import CoordescTuner
 from ..runtime.hints import DeviceProperties, InductorMeta
 from ..runtime.runtime_utils import (
+    ceildiv,
     green_text,
     last_power_of_2,
     next_power_of_2,
@@ -3886,12 +3887,16 @@ class SIMDScheduling(BaseScheduling):
     @staticmethod
     def _mix_order_split_size(numel_hint: int, num_sm: int, row_groups: int) -> int:
         """Rows per split of numel_hint rows: about 8 programs per SM, in [16, 128]."""
-        split_size = max(last_power_of_2(numel_hint // (num_sm * 8)), 16)
+        programs_per_sm, min_split, max_split, max_group_splits = 8, 16, 128, 128
+        split_size = max(
+            last_power_of_2(numel_hint // (num_sm * programs_per_sm)), min_split
+        )
         if row_groups > 1:
             # the host's sum over many splits per group is slow: keep at most 128
             rows_per_group = numel_hint // row_groups
-            split_size = max(split_size, next_power_of_2((rows_per_group + 127) // 128))
-        return min(split_size, 128)
+            group_split = next_power_of_2(ceildiv(rows_per_group, max_group_splits))
+            split_size = max(split_size, group_split)
+        return min(split_size, max_split)
 
     def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int = 1):
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)

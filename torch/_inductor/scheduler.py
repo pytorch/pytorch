@@ -583,12 +583,15 @@ class MixOrderReduction:
         from .codegen.simd import SIMDKernel
 
         tiles = (sympy.Integer(row_groups), ncol)
-        return all(
-            (body := cls.unsplit_body(snode)) is not None
-            and SIMDKernel.is_compatible(tiles, (body.sizes[0], ()))
-            for snode in node.get_nodes()
-            if snode.is_reduction()
-        )
+        for snode in node.get_nodes():
+            if not snode.is_reduction():
+                continue
+            body = cls.unsplit_body(snode)
+            if body is None:
+                return False
+            if not SIMDKernel.is_compatible(tiles, (body.sizes[0], ())):
+                return False
+        return True
 
     @classmethod
     def reduction_loads(cls, snode: BaseSchedulerNode) -> list[MemoryDep] | None:
@@ -696,13 +699,11 @@ class MixOrderReduction:
     @classmethod
     def _can_fuse_mixed_order(
         cls,
-        node1: BaseSchedulerNode,
-        node2: BaseSchedulerNode,
         row_node: BaseSchedulerNode,
         outer_node: BaseSchedulerNode,
         common_reads: list[str],
     ) -> bool:
-        """Whether node1 and node2, reductions in mixed order, fuse."""
+        """Return whether row_node and outer_node, reductions in mixed order, fuse."""
         if not cls._within_size_thresholds(row_node):
             return False
 
@@ -712,7 +713,8 @@ class MixOrderReduction:
         if cls.get_numel_rnumel(row_node) == cls.get_numel_rnumel(
             outer_node
         ) and not any(
-            cls.is_contiguous_load(buf, node1) != cls.is_contiguous_load(buf, node2)
+            cls.is_contiguous_load(buf, row_node)
+            != cls.is_contiguous_load(buf, outer_node)
             for buf in common_reads
         ):
             return False
@@ -800,14 +802,10 @@ class MixOrderReduction:
         ):
             return None
 
+        row_groups: int | None = None
         if mixed:
-            row_groups: int | None = (
-                1
-                if cls._can_fuse_mixed_order(
-                    node1, node2, contiguous_node, other_node, common_reads
-                )
-                else None
-            )
+            if cls._can_fuse_mixed_order(contiguous_node, other_node, common_reads):
+                row_groups = 1
         else:
             row_groups = cls._fusible_row_groups(
                 contiguous_node, other_node, common_reads
@@ -5316,16 +5314,19 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         if node1 is self.node1:
             if not MixOrderReduction.is_contiguous_node(node2):
                 return False
-        elif not MixOrderReduction.supports_noncontiguous_reductions(node2):
-            return False
-        elif MixOrderReduction.has_mixed_split_origins(node1, node2):
-            return False
-        # a node joining a row-group pair takes the pair's checks: tiles here,
-        # reads below (get_row_groups)
-        elif self.row_groups > 1 and not MixOrderReduction.tiles_as_row_groups(
-            node2, self.row_groups, MixOrderReduction.get_numel_rnumel(self.node1)[1]
-        ):
-            return False
+        else:
+            if not MixOrderReduction.supports_noncontiguous_reductions(node2):
+                return False
+            if MixOrderReduction.has_mixed_split_origins(node1, node2):
+                return False
+            # a node joining a row-group pair takes the pair's checks: tiles here,
+            # reads below (get_row_groups)
+            if self.row_groups > 1 and not MixOrderReduction.tiles_as_row_groups(
+                node2,
+                self.row_groups,
+                MixOrderReduction.get_numel_rnumel(self.node1)[1],
+            ):
+                return False
 
         def _get_ancestors(nodes: tuple[BaseSchedulerNode, ...]) -> OrderedSet[str]:
             out = OrderedSet()
@@ -5343,11 +5344,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             ):
                 return False
             if self.row_groups > 1:
-                row_nodes, outer_nodes = (
-                    ((node1, node2), other_nodes)
-                    if node1 is self.node1
-                    else (other_nodes, (node1, node2))
-                )
+                if node1 is self.node1:
+                    row_nodes, outer_nodes = (node1, node2), other_nodes
+                else:
+                    row_nodes, outer_nodes = other_nodes, (node1, node2)
                 if not MixOrderReduction.reads_as_row_groups(row_nodes, outer_nodes):
                     return False
 
