@@ -214,8 +214,11 @@ def _get_op_name(op) -> str:
 
 
 # Functional collectives are asynchronous: their outputs, and the inputs of wait_tensor(s),
-# are in flight, and out/recv buffer inputs are uninitialized. Only wait outputs are final.
+# are in flight, and out/recv buffer inputs are uninitialized. Only the ops below produce
+# final outputs. Hashing the AsyncCollectiveTensor returned by _wrap_tensor_autograd waits
+# first, so a collective that is later waited on implicitly is still hashed.
 _FUNCTIONAL_COLLECTIVE_NAMESPACES = ("_c10d_functional", "_c10d_functional_autograd")
+_FINAL_OUTPUT_COLLECTIVE_OPS = ("wait_tensor", "wait_tensors", "_wrap_tensor_autograd")
 
 
 def _is_functional_collective(func) -> bool:
@@ -225,10 +228,8 @@ def _is_functional_collective(func) -> bool:
     )
 
 
-def _is_wait_op(func) -> bool:
-    # Lazy lookup: this module is imported during `import torch`, when the op may not be registered yet.
-    funcol = torch.ops._c10d_functional
-    return func in (funcol.wait_tensor.default, funcol.wait_tensors.default)
+def _has_final_collective_output(func) -> bool:
+    return func._opname in _FINAL_OUTPUT_COLLECTIVE_OPS
 
 
 def _run_hook(hook, *args):

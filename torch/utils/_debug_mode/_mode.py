@@ -59,8 +59,8 @@ from torch.utils._debug_mode._calls import (
 from torch.utils._debug_mode._utils import (
     _compute_rel_diff,
     _get_user_stack_trace,
+    _has_final_collective_output,
     _is_functional_collective,
-    _is_wait_op,
     _run_dispatch_hooks,
     _run_dispatch_pre_log_hooks,
     _stringify_dtensor_spec,
@@ -747,8 +747,10 @@ class DebugMode(TorchDispatchMode):
         any in-place mutations.
 
         Among functional collectives (_c10d_functional, _c10d_functional_autograd), only the outputs of
-        wait_tensor(s) are hashed. All other inputs and outputs are skipped, since they are in flight
-        or uninitialized (out/recv buffers) until the wait.
+        wait_tensor(s) and _wrap_tensor_autograd are hashed (the latter waits before hashing). All other
+        outputs are skipped, since they are in flight until the wait. All inputs are skipped, which also
+        drops the send-side inputs that are already final, to keep a single rule: the rest are in flight
+        (wait inputs) or uninitialized (out/recv buffers).
         """
 
         def hash_fn_option(hash_type):
@@ -797,7 +799,9 @@ class DebugMode(TorchDispatchMode):
             if "empty" in str(func) or "profiler" in str(func):
                 return None
 
-            if _is_functional_collective(func) and not _is_wait_op(func):
+            if _is_functional_collective(func) and not _has_final_collective_output(
+                func
+            ):
                 return None
 
             out = {}
