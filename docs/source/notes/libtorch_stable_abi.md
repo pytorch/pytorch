@@ -28,6 +28,7 @@ It consists of
 - torch/csrc/stable/tensor.h: Provides torch::stable::Tensor, a stable version of at::Tensor.
 - torch/csrc/stable/device.h: Provides torch::stable::Device, a stable version of c10::Device.
 - torch/csrc/stable/generator.h: Provides torch::stable::Generator, a stable version of at::Generator.
+- torch/csrc/stable/symint.h: Provides `torch::stable::SymInt` for passing symbolic integers and explicitly materializing them with `guard_int` when targeting 2.16 or later.
 - torch/csrc/stable/dispatcher.h: Provides `torch::stable::call_dispatcher` for version-aware dispatcher calls (available in 2.16+ headers).
 - torch/csrc/stable/ops.h: Provides a stable interface for calling ATen ops from `native_functions.yaml`.
 - torch/csrc/stable/cpublas.h: Provides stable C++ wrappers for CPU BLAS BRGEMM, GEMM dispatch, and packing capability checks.
@@ -392,8 +393,7 @@ The above is relevant in two places:
     below 2.16 retain integer registration. Rebuilding with target >= 2.16 makes
     the standard `m.impl(name, TORCH_BOX(&fn))` select v2, so SymInt schema callbacks
     must use SymInt-aware argument/return types. Deliberate integer callbacks can
-    instead use the raw legacy C registration APIs; fresh target-2.16 builds are
-    not promised the old integer callback encoding.
+    instead use the raw legacy C registration APIs.
     A 2.16 build targeting 2.14 can keep v1 and run on both 2.14 and 2.16 runtimes.
     Dispatcher-backed numeric wrappers in `ops.h` preserve their integer signatures
     and box SymInt schema slots through `stable::SymInt` for targets >= 2.16;

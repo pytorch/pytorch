@@ -309,6 +309,8 @@ class TestLibtorchAgnostic(TestCase):
             ):
                 ops.integer_symint_select(x, -(2**63))
         else:
+            # Both targets pass the same concrete IValue to view. The runtime
+            # can reject it during array conversion or shape validation.
             with self.assertRaisesRegex(
                 RuntimeError,
                 r"(invalid shape dimension -9223372036854775808 at index 0|"
@@ -1385,18 +1387,25 @@ class TestLibtorchAgnostic(TestCase):
             self.assertEqual(t[0], torch.full_like(t[0], fill_value))
 
     @onlyCPU
-    def test_my_narrow_symint(self, device):
-        op = torch.ops.libtorch_agn_2_9.my_narrow_symint
+    @parametrize(
+        "target",
+        [
+            subtest("2_9"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
+    def test_my_narrow_symint(self, device, target):
+        op = getattr(torch.ops, f"libtorch_agn_{target}").my_narrow_symint
 
         t1 = torch.randn(4, 5, device=device)
         out = op(t1, 0, 1, 2)
         expected = torch.narrow(t1, 0, 1, 2)
         self.assertEqual(out, expected)
 
-        torch.library.opcheck(
-            torch.ops.libtorch_agn_2_9.my_narrow_symint,
-            (t1, 0, 1, 2),
-        )
+        # Only the 2.9 fixture registers the fake kernel used below.
+        if target != "2_9":
+            return
+        torch.library.opcheck(op, (t1, 0, 1, 2))
 
         # Below is a real example to confirm recompilation doesn't happen
         # Wrap in a function so shape computation happens inside the compiled
@@ -2259,10 +2268,17 @@ for warning in w:
         self.assertEqual(x, expected)
 
     @skipIfTorchVersionLessThan(2, 10)
+    @parametrize(
+        "target",
+        [
+            subtest("2_10"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
     @parametrize("layout", [None, torch.strided, torch.sparse_coo])
     @parametrize("memory_format", [None, torch.channels_last, torch.contiguous_format])
-    def test_my_empty(self, device, layout, memory_format):
-        import libtorch_agn_2_10 as libtorch_agnostic
+    def test_my_empty(self, device, layout, memory_format, target):
+        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         deterministic = torch.are_deterministic_algorithms_enabled()
         try:
@@ -2411,8 +2427,15 @@ for warning in w:
         self.assertEqual(result, t.element_size())
 
     @skipIfTorchVersionLessThan(2, 10)
-    def test_my_reshape(self, device):
-        import libtorch_agn_2_10 as libtorch_agnostic
+    @parametrize(
+        "target",
+        [
+            subtest("2_10"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
+    def test_my_reshape(self, device, target):
+        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(2, 3, 4, device=device)
 
