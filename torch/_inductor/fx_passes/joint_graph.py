@@ -1170,9 +1170,14 @@ def _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, is_div):
     if not isinstance(other, (int, float)):
         return True
     val = inp.meta.get("val")
-    if not isinstance(val, torch.Tensor) or not val.dtype.is_floating_point:
+    if not isinstance(val, torch.Tensor):
         return True
-    if dtype is not None and torch.promote_types(val.dtype, dtype) != dtype:
+    # float8/float4 do not support type promotion and some lack finfo
+    dst = val.dtype if dtype is None else dtype
+    allowed = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if val.dtype not in allowed or dst not in allowed:
+        return True
+    if not _is_lossless_fp_widening_cast(val.dtype, dst):
         return True
     finfo = torch.finfo(val.dtype)
     if is_div:
