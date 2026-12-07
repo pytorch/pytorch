@@ -38,12 +38,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx.operators
 import torch.utils.cpp_extension
+from torch._dynamo._aot_guard_failures import _names_a_missing_global
+from torch._dynamo._aot_guard_scope import _GuardScope, _resolve_guard_scope
 from torch._dynamo.aot_compile import (
     _AOT_COMPILE_FORMAT_VERSION,
     _AOT_COMPILE_MAGIC,
-    _GuardScope,
-    _names_a_missing_global,
-    _resolve_guard_scope,
     _warn_dropped_module_dispatch,
     AOTCompiledFunction,
     AOTCompiledModel,
