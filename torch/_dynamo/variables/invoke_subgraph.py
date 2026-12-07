@@ -15,14 +15,14 @@ from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeGuard
 import torch
 import torch._higher_order_ops
 from torch._dynamo import graph_break_hints
-from torch._dynamo.exc import unimplemented
-from torch._dynamo.guards import (
+from torch._dynamo._guard_check_specs import (
     extract_tensor_metadata,
-    GUARD_VALUE_DISPATCH,
     GuardCheckSpec,
     SKIP_GUARD,
     UnsupportedGuardCheckSpec,
 )
+from torch._dynamo.exc import unimplemented
+from torch._dynamo.guards import GUARD_VALUE_DISPATCH
 from torch._dynamo.source import SyntheticLocalSource
 from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
 from torch._dynamo.variables.base import VariableTracker
