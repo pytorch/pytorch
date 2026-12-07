@@ -70,7 +70,9 @@ from torch.utils._triton import has_triton_reduction_ordering
 
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
+from .analyze_preserves_zero_mask import DTypeContainer
 from .decomposition import decompositions, get_decompositions
+from .dtype_propagation import DtypePropagationOpsHandler
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -90,7 +92,7 @@ from .ir import (
     validate_ir,
     View,
 )
-from .ops_handler import register_pointwise_op
+from .ops_handler import DefaultHandler, register_pointwise_op
 from .utils import (
     ceildiv,
     convert_symint_to_expr,
@@ -374,6 +376,98 @@ def _get_pointwise_device(
     return device
 
 
+# fp64 ops that are slow per GPU thread. A 0-D CPU scalar expression that uses
+# one is computed once on CPU. Cheap ops (mul, add, sub, neg) stay inlined.
+_EXPENSIVE_FP64_SCALAR_OPS: frozenset[str] = frozenset(
+    (
+        "pow",
+        "truediv",
+        "div_rn",
+        "reciprocal",
+        "sqrt",
+        "rsqrt",
+        "exp",
+        "exp2",
+        "expm1",
+        "log",
+        "log2",
+        "log10",
+        "log1p",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "sinh",
+        "cosh",
+        "tanh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "sigmoid",
+        "erf",
+        "erfc",
+        "erfinv",
+        "lgamma",
+        "digamma",
+        "hypot",
+        "fmod",
+        "remainder",
+    )
+)
+
+
+class _ExpensiveFp64OpDetector(DefaultHandler):
+    """Ops handler that detects expensive fp64 ops in a 0-D CPU scalar Pointwise."""
+
+    def __init__(self) -> None:
+        self._dtype_prop = DtypePropagationOpsHandler()
+        self.found = False
+
+    def masked(self, mask: Any, body: Callable[[], Any], other: Any) -> Any:
+        return body().value
+
+    def indirect_indexing(self, *args: Any, **kwargs: Any) -> sympy.Expr:
+        return sympy.S.Zero
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        out_dtype = getattr(self._dtype_prop, name)(*args, **kwargs)
+        if name in _EXPENSIVE_FP64_SCALAR_OPS and any(
+            d == torch.float64 for d in pytree.tree_leaves(out_dtype)
+        ):
+            self.found = True
+        return pytree.tree_map(
+            lambda d: DTypeContainer(d) if isinstance(d, torch.dtype) else d,
+            out_dtype,
+        )
+
+
+def _has_expensive_fp64_scalar_compute(pw: ir.Pointwise, device: torch.device) -> bool:
+    """Return True if a 0-D CPU Pointwise runs an expensive fp64 op."""
+    detector = _ExpensiveFp64OpDetector()
+    with (
+        patch.object(ir.FlexibleLayout, "allow_indexing", True),
+        V.graph.set_current_device(device),
+        V.set_ops_handler(detector),
+    ):
+        pw.inner_fn(())
+    return detector.found
+
+
+def _has_cpp_compiler() -> bool:
+    """Return True if Inductor finds a C++ compiler for CPU kernels."""
+    from .cpp_builder import get_cpp_compiler
+    from .exc import InvalidCxxCompiler
+
+    try:
+        get_cpp_compiler()
+    except InvalidCxxCompiler:
+        return False
+    return True
+
+
 def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     """Prepare CPU scalar operands for pointwise codegen on another device.
 
@@ -381,6 +475,14 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     to Triton. Realized zero-dimensional CPU buffers can instead be registered
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
+
+    A 0-D CPU expression read by a GPU kernel:
+
+        reads non-scalar CPU storage (v[0] * 2.0)  -> realized on CPU
+        runs an expensive fp64 op (s ** -0.5)      -> realized on CPU, computed once
+        only cheap ops (1.0 - lr * wd)             -> inlined into the GPU kernel
+
+    The expensive-op case needs the C++ CPU backend, a C++ compiler, and CUDA graphs off.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -390,21 +492,55 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
             and device.type != "cpu"
             and len(x.get_size()) == 0
             and not ir.is_storage_and_layout(x)
-            and any(
+        ):
+            read_names = x.get_read_names()
+            needs_non_scalar_cpu = any(
                 (
                     name not in V.graph.constants
                     or V.graph.allocated_constant_name.get(name, name)
                     in V.graph.mutated_named_buffers
                 )
                 and not V.graph.is_zero_dim_cpu_buffer(name)
-                for name in x.get_read_names()
+                for name in read_names
             )
-        ):
-            if isinstance(x.data, ir.StorageBox):
+            if needs_non_scalar_cpu:
+                if isinstance(x.data, ir.StorageBox):
+                    x.realize()
+                else:
+                    # Preserve the scalar view's shape, not its backing buffer's.
+                    return ir.ExternKernel.copy_input(x)
+                return x
+
+            # `GraphLowering` excludes `PointwiseSubgraphLowering`, whose
+            # `register_buffer` raises.
+            from .graph import GraphLowering
+
+            if (
+                is_gpu(device.type)
+                and not config.disable_cpp_codegen
+                and config.cpu_backend == "cpp"
+                and isinstance(V.graph, GraphLowering)
+                # A hoisted CPU kernel passes a CPU buffer into the CUDA graph,
+                # which fails to capture or replays a stale scalar.
+                and not config.triton.cudagraphs
+                and not (V.graph.aot_mode and config.aot_inductor.cudagraphs)
+                and isinstance(x.data, ir.StorageBox)
+                and isinstance(x.data.data, ir.Pointwise)
+                # Hoist only values that change between calls: the expression
+                # reads a 0-D CPU buffer or uses a symbol (e.g. an int `step`).
+                and (
+                    any(V.graph.is_zero_dim_cpu_buffer(name) for name in read_names)
+                    or bool(x.data.data.inner_fn_free_symbols())
+                )
+                and _has_expensive_fp64_scalar_compute(x.data.data, device)
+                # Last: the compiler probe can spawn a `g++ --version` subprocess.
+                and _has_cpp_compiler()
+            ):
                 x.realize()
-            else:
-                # Preserve the scalar view's shape, not its backing buffer's.
-                return ir.ExternKernel.copy_input(x)
+                # `realize` wrapped the Pointwise in a ComputedBuffer. Its `make_loader`
+                # inlines a buffer that reads no other buffer (a symbol-only
+                # expression), which would undo the hoist for every consumer.
+                cast(ir.ComputedBuffer, x.data.data).never_inline = True
         return x
     if has_free_unbacked_symbols(x.get_size()):
         return x

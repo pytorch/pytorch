@@ -11817,6 +11817,24 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 # Warm-up, capture, replay.
                 self.assertEqual(launches, [False, True, True])
 
+    def test_aot_cudagraphs_symbolic_fp64_scalar(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class SymbolicScale(torch.nn.Module):
+            def forward(self, x):
+                # An fp64 pow of a symbol stays in the CUDA kernel: a CPU kernel
+                # that computes it once can't be captured into the CUDA graph.
+                scale = torch.full((), x.shape[0], dtype=torch.float64) ** -0.5
+                return x * scale
+
+        self.check_model(
+            SymbolicScale(),
+            (torch.randn(8, 4, device=self.device),),
+            options={"aot_inductor.cudagraphs": True},
+            dynamic_shapes={"x": {0: Dim("batch", min=2, max=64)}},
+        )
+
     @runOnRocm
     def test_aot_cudagraphs_rejects_rocm(self):
         if self.device != "cuda":

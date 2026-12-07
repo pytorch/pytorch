@@ -6358,6 +6358,8 @@ class ComputedBuffer(OperationBuffer):
 
     data: Loops
     _force_realize: ClassVar[bool] = False
+    # Consumers load this buffer even when it reads no other buffer.
+    never_inline: bool = False
 
     # fields for split reduction
     _split_size: int | None = None
@@ -6500,6 +6502,7 @@ class ComputedBuffer(OperationBuffer):
             and self.name not in V.graph.mutated_buffers
             and self.num_reads() == 0
             and not self._force_realize
+            and not self.never_inline
         ):
             # inline this op rather than generating ops.load()
             return self.data.make_loader()
