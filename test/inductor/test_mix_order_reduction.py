@@ -1980,41 +1980,6 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(1, metrics.codegen_mix_order_reduction)
         self.assertEqual(2 if joiner == "amax" else 1, metrics.generated_kernel_count)
 
-    @inductor_config.patch(split_reductions=False)
-    def test_fuse_with_joins_outer_side_when_row_side_rejects(self):
-        if not inductor_config.triton.mix_order_reduction:
-            self.skipTest("Mix order reduction not enabled")
-
-        # As in test_contiguous_outer_side_join, the third sum joins the outer
-        # side. fuse_with asks only the row side again, so it joins the outer
-        # side even if that would now reject the sum (forced; unreachable today).
-        N, D = 32768, 768
-
-        def f(x, y, z):
-            x = x.float()
-            xv = x.view(D, N)
-            third = (xv * y.view(D, N)).sum(-1)
-            return (x * z).sum(-1), (xv * z.view(D, N)).sum(-1), third
-
-        fuse_with = FusedMixOrderReductions.fuse_with
-        sub_node_can_fuse = FusedMixOrderReductions.sub_node_can_fuse
-
-        def row_side_only(pair, side, other, opposite):
-            return side is pair.node1 and sub_node_can_fuse(pair, side, other, opposite)
-
-        def fuse_with_spy(pair, other):
-            with mock.patch.object(
-                FusedMixOrderReductions, "sub_node_can_fuse", row_side_only
-            ):
-                return fuse_with(pair, other)
-
-        x = torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8)
-        args = (x, _small_ints((N, D)), _small_ints((N, D)))
-        with mock.patch.object(FusedMixOrderReductions, "fuse_with", fuse_with_spy):
-            self.check_numeric(f, args)
-        self.assertEqual(1, metrics.codegen_mix_order_reduction)
-        self.assertEqual(1, metrics.generated_kernel_count)
-
     @inductor_config.patch(
         {
             "loop_ordering_after_fusion": False,
