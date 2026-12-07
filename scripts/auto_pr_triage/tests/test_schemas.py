@@ -389,7 +389,9 @@ class OwnershipResultTest(unittest.TestCase):
                 "core": OwnershipGroup(
                     ("@alice", "@pytorch/Zeta"), ("torch/a.py",), "path_handles"
                 ),
-                "nn": OwnershipGroup(("@pytorch/Zeta",), ("torch/b.py",), "one_of_owners"),
+                "nn": OwnershipGroup(
+                    ("@pytorch/Zeta",), ("torch/b.py",), "one_of_owners"
+                ),
             },
             additional_owner_concerns=concerns("zeta", "alpha"),
         )
@@ -682,6 +684,20 @@ class ActionPlanTest(unittest.TestCase):
             ):
                 self.plan(**overrides)
 
+    def test_a_reason_can_span_several_full_requests(self) -> None:
+        handles = tuple(f"@user{index:02d}" for index in range(16))
+        logins = tuple(handle[1:] for handle in handles)
+        full = RequestReviewers(logins[:15], "codepath_owner")
+        rest = RequestReviewers(logins[15:], "codepath_owner")
+        labels = AddLabels(("triaged", "bot-triaged"))
+
+        plan = self.plan(codepath_owners=handles, actions=(full, rest, labels))
+
+        self.assertEqual(plan.actions[:2], (full, rest))
+        # Only a full request may be followed by another with the same reason.
+        with self.assertRaisesRegex(RuntimeError, "repeated or unordered"):
+            self.plan(codepath_owners=handles, actions=(rest, full, labels))
+
     def test_action_kind_is_fixed_per_record(self) -> None:
         for build in (
             lambda: AddLabels(("triaged",), kind="close"),
@@ -737,15 +753,28 @@ class ActionPlanTest(unittest.TestCase):
             ):
                 self.plan(**overrides)
 
-    def test_only_missing_actionable_issue_can_be_removed_from_an_admitted_pr(
-        self,
-    ) -> None:
+    def test_only_the_mark_can_be_removed_from_an_admitted_pr(self) -> None:
         labels = AddLabels(("triaged", "bot-triaged"))
         remove = RemoveLabels((MISSING_ACTIONABLE_ISSUE_LABEL,))
         plan = self.plan(actions=(labels, remove))
         self.assertEqual(plan.actions, (labels, remove))
+        unmark = RemoveLabels(
+            ("triaged", "bot-triaged", MISSING_ACTIONABLE_ISSUE_LABEL)
+        )
+        plan = self.plan(decision="kept_open", actions=(unmark,))
+        self.assertEqual(plan.actions, (unmark,))
         cases = (
             ({"actions": (labels, RemoveLabels(("triaged",)))}, "may not remove"),
+            (
+                {
+                    "actions": (
+                        labels,
+                        RemoveLabels(("ciflow/trunk", MISSING_ACTIONABLE_ISSUE_LABEL)),
+                    )
+                },
+                "may not remove",
+            ),
+            ({"actions": (labels, unmark)}, "adds and removes"),
             ({"actions": (remove, labels)}, "then remove labels"),
             (
                 {

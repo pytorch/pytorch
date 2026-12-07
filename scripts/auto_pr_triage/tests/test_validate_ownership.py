@@ -552,8 +552,12 @@ class OwnershipGroupTest(unittest.TestCase):
         self.assertEqual(
             result.ownership_groups,
             {
-                "autograd": OwnershipGroup(("@y", "@z"), ("torch/c.py",), "one_of_owners"),
-                "nn": OwnershipGroup(("@x", "@y"), ("torch/a.py", "torch/b.py"), "path_handles"),
+                "autograd": OwnershipGroup(
+                    ("@y", "@z"), ("torch/c.py",), "one_of_owners"
+                ),
+                "nn": OwnershipGroup(
+                    ("@x", "@y"), ("torch/a.py", "torch/b.py"), "path_handles"
+                ),
             },
         )
         self.assertEqual(result.codepath_owners["@x"], ("torch/a.py", "torch/b.py"))

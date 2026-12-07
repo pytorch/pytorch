@@ -46,8 +46,9 @@ PASSIVE_TIMELINE_EVENTS = frozenset(
         "unsubscribed",
     }
 )
-# Applied by pytorchbot to outside contributors' PRs; not a maintainer decision.
-OPEN_SOURCE_LABEL = "open source"
+# Changing these is not maintainer engagement: `bot-retriage` starts a run, and
+# an external labeler adds `open source` to OSS PRs.
+TRIGGER_LABELS = frozenset({"bot-retriage", "open source"})
 # Auto PR Triage runs on every push, so an earlier outcome doesn't stop a run;
 # only this human opt-out does.
 OPT_OUT_LABELS = frozenset({"no automated triage"})
@@ -217,7 +218,7 @@ def fetch_maintainer_activity(
             if (
                 event_name in {"labeled", "unlabeled"}
                 and isinstance(label, dict)
-                and label.get("name") == OPEN_SOURCE_LABEL
+                and label.get("name") in TRIGGER_LABELS
             ):
                 continue
             login = _human_login(
@@ -612,7 +613,7 @@ def assess_intake(
         actionable_labelers=tuple(actionable_labelers),
         maintainer_requested_reviewers=tuple(maintainer_requested_reviewers),
     )
-    labels = tuple(sorted(label["name"] for label in pr_data["labels"]))
+    labels = tuple(sorted({label["name"].casefold() for label in pr_data["labels"]}))
     return IntakeResult(
         identity, intake_facts, author_login, pr_data["title"], body, labels
     )

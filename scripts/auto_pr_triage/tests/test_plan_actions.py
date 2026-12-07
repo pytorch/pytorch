@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from urllib.parse import quote
 
 from apply_actions import ApplyOutcome
 from plan_actions import (
@@ -179,6 +180,24 @@ class CodeownersComparisonTest(unittest.TestCase):
             ],
         )
 
+    def test_more_codepath_owners_than_one_request_holds_are_split(self) -> None:
+        owners = tuple(f"@owner{index:02d}" for index in range(16))
+        github = FakeGitHub()
+
+        with mock.patch("builtins.print"):
+            result = run_apply(github, codepath_owners=owners)
+
+        # A request names at most 15 users, so the 16th goes in a second one.
+        self.assertEqual(result, ApplyOutcome("triaged", 16))
+        self.assertEqual(
+            [
+                p["reviewers"]
+                for _, e, p in mutations(github)
+                if e.endswith("/requested_reviewers")
+            ],
+            [[owner[1:] for owner in owners[:15]], ["owner15"]],
+        )
+
     def test_codepath_owner_ever_requested_is_not_requested_again(self) -> None:
         github = FakeGitHub(previously_requested=["Codepath-Owner"])
 
@@ -203,7 +222,10 @@ class CodeownersComparisonTest(unittest.TestCase):
 
                 self.assertEqual(result, ApplyOutcome("triaged"))
                 self.assertFalse(
-                    any(call[1].endswith("/requested_reviewers") for call in mutations(github))
+                    any(
+                        call[1].endswith("/requested_reviewers")
+                        for call in mutations(github)
+                    )
                 )
                 choice = printed_plan(output)["owner_choices"][owner]
                 self.assertEqual(choice["state"], "no_push_access")
@@ -217,7 +239,11 @@ class CodeownersComparisonTest(unittest.TestCase):
 
         self.assertEqual(result, ApplyOutcome("triaged", 1))
         self.assertEqual(
-            [payload for _, endpoint, payload in mutations(github) if endpoint.endswith("/requested_reviewers")],
+            [
+                payload
+                for _, endpoint, payload in mutations(github)
+                if endpoint.endswith("/requested_reviewers")
+            ],
             [{"reviewers": ["codepath-owner"]}],
         )
 
@@ -1167,7 +1193,9 @@ class ApplyTriageTest(unittest.TestCase):
             routing.index("Codepath owner `@soulitzer`"),
             routing.index("Semantic owner `autograd`"),
         )
-        self.assertIn("Planned effect: one deduplicated request for @soulitzer.", routing)
+        self.assertIn(
+            "Planned effect: one deduplicated request for @soulitzer.", routing
+        )
 
     def test_ambiguous_reviewer_request_stops_before_labels(self) -> None:
         class TimeoutGitHub(FakeGitHub):
@@ -1391,11 +1419,43 @@ class RepeatedRunTest(unittest.TestCase):
         self.assertEqual(result, ApplyOutcome("triaged", 1))
         self.assertEqual(
             mutations(github)[-1],
-            ("DELETE", "repos/pytorch/ciforge/issues/123/labels/missing%20actionable%20issue", None),
+            (
+                "DELETE",
+                "repos/pytorch/ciforge/issues/123/labels/missing%20actionable%20issue",
+                None,
+            ),
         )
         self.assertEqual(
             {label["name"] for label in github.pr["labels"]}, {"triaged", "bot-triaged"}
         )
+
+    def test_admitted_unrouted_pr_loses_the_whole_mark_and_can_be_marked_again(
+        self,
+    ) -> None:
+        marked = ("triaged", "bot-triaged", "missing actionable issue")
+        for labels in (marked, marked[1:]):
+            with self.subTest(labels=labels):
+                github = FakeGitHub(labels=list(labels))
+                admitted = run_args(
+                    stage_results=stage_results(codepath_owners=(), labels=labels)
+                )
+                with configured():
+                    plan_and_apply(args=admitted, github=github)
+
+                self.assertEqual(
+                    [call[1].rsplit("/", 1)[-1] for call in mutations(github)],
+                    [quote(label, safe="") for label in labels],
+                )
+                self.assertEqual(github.pr["labels"], [])
+
+                unadmitted = run_args(
+                    stage_results=stage_results(
+                        codepath_owners=(), has_actionable_linked_issue=False
+                    )
+                )
+                with configured():
+                    plan = plan_pr(args=unadmitted, github=github)
+                self.assertEqual(plan.decision, "missing_actionable_issue")
 
     def test_triaged_pr_is_never_marked_missing_an_actionable_issue(self) -> None:
         github = FakeGitHub(labels=["triaged", "bot-triaged"])
@@ -1434,7 +1494,9 @@ class RepeatedRunTest(unittest.TestCase):
             )
 
         self.assertEqual(result, ApplyOutcome("triaged"))
-        self.assertEqual(mutations(github)[0][1], "repos/pytorch/ciforge/issues/123/labels")
+        self.assertEqual(
+            mutations(github)[0][1], "repos/pytorch/ciforge/issues/123/labels"
+        )
         choice = printed_plan(output)["owner_choices"]["autograd"]
         self.assertEqual(choice["state"], "previously_requested")
 
@@ -1483,7 +1545,9 @@ class OneOfOwnersGroupTest(unittest.TestCase):
         with configured():
             plan = plan_pr(args=self.group_args(), github=github)
 
-        self.assertEqual(plan.actions[0], RequestReviewers(("soulitzer",), "codepath_owner"))
+        self.assertEqual(
+            plan.actions[0], RequestReviewers(("soulitzer",), "codepath_owner")
+        )
 
     def test_member_without_push_access_is_dropped_whatever_its_casing(self) -> None:
         for alband in ("@alband", "@albanD"):
@@ -1493,7 +1557,9 @@ class OneOfOwnersGroupTest(unittest.TestCase):
             with self.subTest(member=alband), configured():
                 plan = plan_pr(args=args, github=github)
 
-                self.assertFalse(any(isinstance(a, RequestReviewers) for a in plan.actions))
+                self.assertFalse(
+                    any(isinstance(a, RequestReviewers) for a in plan.actions)
+                )
 
     def test_owner_with_files_outside_the_group_is_also_requested(self) -> None:
         github = FakeGitHub(previously_requested=["soulitzer"])
@@ -1504,7 +1570,9 @@ class OneOfOwnersGroupTest(unittest.TestCase):
 
         # albanD owns torch/file.py outside the group, so they are requested
         # for it; the group itself is covered by soulitzer's earlier request.
-        self.assertEqual(plan.actions[0], RequestReviewers(("alband",), "codepath_owner"))
+        self.assertEqual(
+            plan.actions[0], RequestReviewers(("alband",), "codepath_owner")
+        )
 
     def test_owner_requested_on_their_own_covers_the_group(self) -> None:
         github = FakeGitHub()
@@ -1515,9 +1583,13 @@ class OneOfOwnersGroupTest(unittest.TestCase):
 
         # albanD is requested for torch/file.py, which also covers the group,
         # so soulitzer isn't picked whatever the seeded pick would be.
-        self.assertEqual(plan.actions[0], RequestReviewers(("alband",), "codepath_owner"))
+        self.assertEqual(
+            plan.actions[0], RequestReviewers(("alband",), "codepath_owner")
+        )
         choice = printed_plan(output)["owner_choices"]["autograd"]
-        self.assertEqual((choice["reviewer"], choice["state"]), ("@alband", "codepath_covered"))
+        self.assertEqual(
+            (choice["reviewer"], choice["state"]), ("@alband", "codepath_covered")
+        )
 
 
 class BypassIntakeTest(unittest.TestCase):
@@ -1532,10 +1604,16 @@ class BypassIntakeTest(unittest.TestCase):
 
             # Codepath owners are requested even when a PR isn't admitted.
             requested = 0 if name == "completed_without_owners" else 1
-            self.assertEqual(result, ApplyOutcome("missing_actionable_issue", requested))
+            self.assertEqual(
+                result, ApplyOutcome("missing_actionable_issue", requested)
+            )
             self.assertEqual(github.pr["state"], "open")
             self.assertEqual(
-                [p for _, e, p in mutations(github) if e.endswith("/requested_reviewers")],
+                [
+                    p
+                    for _, e, p in mutations(github)
+                    if e.endswith("/requested_reviewers")
+                ],
                 [{"reviewers": ["codepath-owner"]}] if requested else [],
             )
 
