@@ -9109,11 +9109,19 @@ for dtype in (torch.int32, torch.int64):
 
     def test_inplace_copy_of_reshaped_transpose(self):
         # The copy back into x must not inline a computation that reads x at
-        # other positions: the computation gets a buffer of its own first,
-        # which makes two nodes before fusion, as the copies of x + 1 and of
-        # a row of x already have.
+        # other positions: that one gets a buffer of its own first, which
+        # makes two nodes before fusion, as the copies of x + 1 and of a row
+        # of x already have. One that reads x only where the copy writes it
+        # stays inlined, in a single node.
         def reshaped_transpose(x):
             x.copy_((x.transpose(0, 1) + 1.0).reshape(x.shape))
+            return x
+
+        def dtype_view(x):
+            # The same through a fallback kernel, whose output is the memory
+            # of x under another name. The kernel is the third node.
+            y = x.view(torch.int16)[..., ::2].to(torch.float32) + 1.0
+            x.copy_(y.transpose(0, 1).reshape(x.shape))
             return x
 
         def plus_one(x):
@@ -9124,9 +9132,22 @@ for dtype in (torch.int32, torch.int64):
             x[0] = x[1]
             return x
 
-        for fn in (reshaped_transpose, plus_one, other_row):
-            self.common(fn, (torch.randn(8, 4, 16),))
-            self.assertEqual(torch._inductor.metrics.ir_nodes_pre_fusion, 2)
+        def transposed_mul(x):
+            x.transpose(0, 1).mul_(2)
+            return x
+
+        for fn, nodes in (
+            (reshaped_transpose, 2),
+            (dtype_view, 3),
+            (plus_one, 2),
+            (other_row, 2),
+            (transposed_mul, 1),
+        ):
+            with self.subTest(fn=fn.__name__):
+                # check_lowp would compile again in half precision and leave
+                # that graph's count in the metrics.
+                self.common(fn, (torch.randn(8, 4, 16),), check_lowp=False)
+                self.assertEqual(torch._inductor.metrics.ir_nodes_pre_fusion, nodes)
 
     def test_gather_scatter(self):
         def fn(node_feat, edge_index):
