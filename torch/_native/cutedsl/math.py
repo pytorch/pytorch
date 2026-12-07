@@ -13,6 +13,49 @@ if TYPE_CHECKING:
 
 
 @dsl_user_op
+def round_float32(
+    x: Scalar,
+    *,
+    round_to_odd: bool = False,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> cutlass.Float32:
+    """Round to FP32, optionally using the native FP64 odd bridge for narrowing."""
+    if round_to_odd and type(x) is cutlass.Float64:
+        value = x.ir_value(loc=loc, ip=ip)
+        asm = """{
+            .reg .f64 back;
+            .reg .pred inexact, ordered;
+            .reg .b32 bits, sticky;
+            cvt.rz.f32.f64 $0, $1;
+            cvt.f64.f32 back, $0;
+            setp.ne.f64 inexact, back, $1;
+            setp.eq.f64 ordered, $1, $1;
+            and.pred inexact, inexact, ordered;
+            selp.u32 sticky, 1, 0, inexact;
+            mov.b32 bits, $0;
+            or.b32 bits, bits, sticky;
+            mov.b32 $0, bits;
+        }"""
+        constraints = "=f,d"
+    else:
+        value = cutlass.Float32(x).ir_value(loc=loc, ip=ip)
+        asm, constraints = "", "=f,0"
+    return cutlass.Float32(
+        llvm.inline_asm(
+            ir.F32Type.get(),
+            [value],
+            asm,
+            constraints,
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def hypot(
     x: Scalar,
     y: Scalar,

@@ -535,6 +535,11 @@ def _identity(x: ComputeScalar) -> ComputeScalar:
 
 
 @cute.jit
+def _copy_float32(x: StorageScalar) -> ComputeScalar:
+    return _math.round_float32(x, round_to_odd=const_expr(x.__class__ is Float64))
+
+
+@cute.jit
 def _fill(value: ComputeScalar) -> ComputeScalar:
     # Factories share this nullary functor.
     return value

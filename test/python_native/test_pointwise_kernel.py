@@ -182,6 +182,18 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
+    def test_arange_decline_preserves_cow_output(self, device: str) -> None:
+        from torch._native.ops.pointwise.overrides import _arange_out_cond
+
+        base = torch.full((4,), 7.0, device=device)
+        out = base._lazy_clone()
+        self.assertTrue(torch._C._is_cow_tensor(out))
+        self.assertFalse(_arange_out_cond(0, 4, 0, out=out))
+        self.assertTrue(torch._C._is_cow_tensor(out))
+        self.assertEqual(out, base)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
     @parametrize("operation", ("logaddexp", "bitwise_left_shift.Tensor"))
     def test_mixed_dtype_adapter(self, device: str, operation: str) -> None:
         from torch._native.ops.pointwise import overrides, table
@@ -234,6 +246,69 @@ class TestPointwiseKernel(TestCase):
         cond = overrides._make_cond(row, variant)
         self.assertFalse(cond(x, y, **kwargs))
         self.assertTrue(cond(x.float(), y.float(), **kwargs))
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @parametrize("api", ("copy_", "_to_copy"))
+    @parametrize(
+        "source_dtype,target_dtype,values",
+        [
+            (
+                torch.float64,
+                dtype,
+                tuple(
+                    sign * (midpoint + delta)
+                    for midpoint, epsilon in (
+                        (1 + 2.0**-precision, 2.0**-40),
+                        (2.0**-subnormal, 2.0 ** (-subnormal - 36)),
+                    )
+                    for sign in (-1, 1)
+                    for delta in (-epsilon, 0, epsilon)
+                ),
+            )
+            for dtype, precision, subnormal in (
+                (torch.float16, 11, 25),
+                (torch.bfloat16, 8, 134),
+            )
+        ]
+        + [
+            (
+                torch.float64,
+                torch.float32,
+                tuple(
+                    sign * (1 + 2**-24 + delta)
+                    for sign in (-1, 1)
+                    for delta in (-(2**-50), 0, 2**-50)
+                ),
+            )
+        ]
+        + [
+            (dtype, torch.bfloat16, (2**24 + 2**16 + 1,))
+            for dtype in (torch.int32, torch.int64, torch.uint32, torch.uint64)
+        ],
+    )
+    def test_conversion_matches_aten_rounding(
+        self,
+        device: str,
+        api: str,
+        source_dtype: torch.dtype,
+        target_dtype: torch.dtype,
+        values: tuple[float | int, ...],
+    ) -> None:
+        from torch._native.ops.pointwise import overrides
+
+        with torch.backends.python_native.cutedsl.disabled():
+            source = torch.tensor(values, device=device, dtype=source_dtype).repeat(32)
+            expected = source.to(target_dtype)
+        actual = (
+            overrides._to_copy_impl(source, dtype=target_dtype)
+            if api == "_to_copy"
+            else overrides._copy_impl(
+                torch.empty_like(source, dtype=target_dtype), source
+            )
+        )
+        with torch.backends.python_native.cutedsl.disabled():
+            self.assertEqual(actual.view(torch.int16), expected.view(torch.int16))
 
     @onlyCUDA
     @skipIfNoCuteDSL
