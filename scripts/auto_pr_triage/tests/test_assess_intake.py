@@ -287,9 +287,10 @@ class MaintainerActivityTest(unittest.TestCase):
             {
                 "event": event,
                 "actor": {"login": "maintainer", "type": "User"},
-                "label": {"name": "open source"},
+                "label": {"name": label},
             }
             for event in ("labeled", "unlabeled")
+            for label in ("open source", "bot-retriage")
         ]
         with (
             mock.patch(
@@ -702,11 +703,13 @@ class IntakeMainTest(unittest.TestCase):
         fetch_permission: mock.Mock | None = None,
         fetch_labels: mock.Mock | None = None,
         fetch_labelers: mock.Mock | None = None,
+        labels: tuple[str, ...] = ("open source",),
     ) -> tuple[IntakeResult, dict[str, str], mock.Mock, mock.Mock]:
         github = mock.Mock()
         github.json.return_value = external_pr(
             body=body,
             base={"ref": base_ref, "repo": {"full_name": REPOSITORY}},
+            labels=[{"name": name} for name in labels],
             **({} if stack is None else {"stack": stack}),
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -747,6 +750,14 @@ class IntakeMainTest(unittest.TestCase):
             intake = IntakeResult.from_json((output_dir / "intake.json").read_text())
             outputs = read_outputs(github_output)
         return intake, outputs, fetch_activity, github
+
+    def test_intake_records_the_pr_labels_casefolded(self) -> None:
+        intake, _, _, _ = self.run_intake_for_external_pr(
+            None, labels=("Triaged", "open source", "triaged")
+        )
+
+        # Planning compares labels to lowercase constants, so case can't hide one.
+        self.assertEqual(intake.labels, ("open source", "triaged"))
 
     def test_intake_does_not_admit_without_admitting_facts(self) -> None:
         fetch_labelers = mock.Mock()

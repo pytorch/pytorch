@@ -140,7 +140,11 @@ def stage_results(
     )
     # Codepath owners own torch/file.py through one path_handles group.
     groups = (
-        {"core": OwnershipGroup(tuple(codepath_owners), ("torch/file.py",), "path_handles")}
+        {
+            "core": OwnershipGroup(
+                tuple(codepath_owners), ("torch/file.py",), "path_handles"
+            )
+        }
         if codepath_owners
         else {}
     )
@@ -384,9 +388,14 @@ class FakeGitHub:
                 {"name": name} for name in payload["labels"] if name not in existing
             )
             return copy.deepcopy(self.pr["labels"])
-        if endpoint.startswith("repos/pytorch/ciforge/issues/123/labels/") and method == "DELETE":
+        if (
+            endpoint.startswith("repos/pytorch/ciforge/issues/123/labels/")
+            and method == "DELETE"
+        ):
             label = unquote(endpoint.rsplit("/", 1)[-1])
-            self.pr["labels"] = [item for item in self.pr["labels"] if item["name"] != label]
+            self.pr["labels"] = [
+                item for item in self.pr["labels"] if item["name"] != label
+            ]
             return copy.deepcopy(self.pr["labels"])
         if endpoint.startswith("repos/pytorch/ciforge/issues/123/timeline?"):
             self.live_reads.append("timeline")
@@ -416,7 +425,12 @@ class FakeGitHub:
             login = unquote(endpoint.split("/collaborators/", 1)[1].rsplit("/", 1)[0])
             self.live_reads.append("push_permission")
             push = login.casefold() not in self.without_push
-            permissions = {"triage": push, "push": push, "maintain": False, "admin": False}
+            permissions = {
+                "triage": push,
+                "push": push,
+                "maintain": False,
+                "admin": False,
+            }
             return {"user": {"login": login, "permissions": permissions}}
         raise AssertionError(f"unexpected request: {method} {endpoint}")
 

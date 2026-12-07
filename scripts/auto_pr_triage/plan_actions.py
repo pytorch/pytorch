@@ -43,6 +43,7 @@ from schemas import (
     BOT_TRIAGE_ERROR_LABEL,
     BOT_TRIAGED_LABEL,
     check_stage_results,
+    DECISION_LABELS,
     IntakeResult,
     MAX_REVIEW_REQUESTS,
     MISSING_ACTIONABLE_ISSUE_LABEL,
@@ -180,7 +181,9 @@ def reviewer_choice_reason(
 
     reviewer = handle(choice.reviewer)
     # A codepath owner is its own group, so only a team owner is "covered".
-    covering = "" if owner.casefold() == choice.reviewer.casefold() else f" covering `{owner}`"
+    covering = (
+        "" if owner.casefold() == choice.reviewer.casefold() else f" covering `{owner}`"
+    )
     reasons = {
         "selected": (
             f"{reviewer} was picked at random from `{owner}`'s roster, seeded by "
@@ -769,7 +772,9 @@ def existing_reviewers(snapshot: ReviewerSnapshot) -> ReviewerState | None:
     previously = snapshot.previously_requested
     if requested is None or submitted is None or previously is None:
         return None
-    return ReviewerState(frozenset(requested), frozenset(submitted), frozenset(previously))
+    return ReviewerState(
+        frozenset(requested), frozenset(submitted), frozenset(previously)
+    )
 
 
 def new_reviewer_requests(
@@ -780,7 +785,7 @@ def new_reviewer_requests(
     existing: ReviewerState,
     author_handle: str,
 ) -> tuple[RequestReviewers, ...]:
-    """Build one request per reason for candidates nobody has involved yet.
+    """Build requests, by reason, for candidates nobody has involved yet.
 
     Codepath owners come from codepath_users, supporters and actionable labelers
     from engaged_maintainers, and owner_roster from roster_users. Anyone pending,
@@ -806,9 +811,13 @@ def new_reviewer_requests(
             and f"@{user}".casefold() != author_handle
         }
         seen |= set(fresh)
-        if fresh:
-            users = tuple(fresh[key] for key in sorted(fresh))
-            requests.append(RequestReviewers(users, reason))
+        # The plan caps a request at MAX_REVIEW_REQUESTS users, so a reason with
+        # more (e.g. many codepath owners) spans several requests.
+        users = tuple(fresh[key] for key in sorted(fresh))
+        for start in range(0, len(users), MAX_REVIEW_REQUESTS):
+            requests.append(
+                RequestReviewers(users[start : start + MAX_REVIEW_REQUESTS], reason)
+            )
     return tuple(requests)
 
 
@@ -909,7 +918,14 @@ def gather_planner_input(
         except (RuntimeError, ValueError) as exc:
             errors["rosters"] = read_failure(exc)
     snapshot = ReviewerSnapshot(
-        existing, missing, requested, submitted, rosters, errors, previously, without_push
+        existing,
+        missing,
+        requested,
+        submitted,
+        rosters,
+        errors,
+        previously,
+        without_push,
     )
     return PlannerInput(intake, ownership, snapshot, args.run_attempt)
 
@@ -926,6 +942,25 @@ def routing_actions(
         *requests,
         *((AddLabels(labels),) if labels else ()),
         *((RemoveLabels(removed_labels),) if removed_labels else ()),
+    )
+
+
+def unmark_labels(*, labels: tuple[str, ...], decision: str) -> tuple[str, ...]:
+    """Return the mark's labels to remove from an admitted PR marked by an earlier run.
+
+    The mark added triaged and bot-triaged too. They go with it unless this run
+    triages the PR, so an admitted PR nobody was routed to doesn't look triaged
+    and a later run can still mark it. missing actionable issue is removed last,
+    so a partly applied removal leaves the PR marked and the next run retries.
+    """
+
+    if MISSING_ACTIONABLE_ISSUE_LABEL not in labels:
+        return ()
+    kept = DECISION_LABELS["triage"] if decision == "triage" else frozenset()
+    return tuple(
+        label
+        for label in MISSING_ACTIONABLE_ISSUE_LABELS
+        if label in labels and label not in kept
     )
 
 
@@ -1030,7 +1065,9 @@ class CodepathOwnerReviewers:
     def users(self) -> tuple[str, ...]:
         """Return the codepath owners this run requests, as logins."""
 
-        picks = {c.reviewer[1:] for c in self.choices.values() if c.state == "requested"}
+        picks = {
+            c.reviewer[1:] for c in self.choices.values() if c.state == "requested"
+        }
         return tuple(sorted(picks, key=str.casefold))
 
 
@@ -1053,7 +1090,10 @@ def resolve_codepath_owner_reviewers(
     author_handle = f"@{intake.author_login}".casefold()
     groups = ownership.ownership_groups
     path_handles = {
-        o for g in groups.values() if g.review_request == "path_handles" for o in g.owners
+        o
+        for g in groups.values()
+        if g.review_request == "path_handles"
+        for o in g.owners
     }
     # OWNERSHIP.yaml only allows user logins, the only owners the token can request.
     owners = [
@@ -1124,7 +1164,9 @@ def resolve_team_owner_reviewers(
             identity=intake.identity,
             snapshot=snapshot,
             team_owner_ids=team_owner_ids,
-            codepath_handles=frozenset(f"@{user}".casefold() for user in codepath.users),
+            codepath_handles=frozenset(
+                f"@{user}".casefold() for user in codepath.users
+            ),
             author_handle=f"@{intake.author_login}".casefold(),
             reviewers=existing,
         )
@@ -1225,7 +1267,8 @@ def build_action_plan(
     supporter and actionable-labeler candidates and whether there is a handoff
     reviewer. Every candidate, on every exit, is filtered for anyone pending, who
     has reviewed, or who was ever requested. An admitted PR still marked as
-    missing an actionable issue from an earlier run has that label removed.
+    missing an actionable issue from an earlier run has the mark's labels
+    removed (see unmark_labels).
 
     incomplete_reasons is built once, right after admission, and any entry
     makes the plan incomplete. The explanation is log-only (None when there is
@@ -1285,11 +1328,8 @@ def build_action_plan(
 
     # Setup shared by exits 3 and 4: supporters and actionable labelers are
     # candidates whether or not the PR has owners, and new_reviewer_requests
-    # later drops every candidate already involved, whatever their reason. An
-    # earlier run's `missing actionable issue` no longer applies.
+    # later drops every candidate already involved, whatever their reason.
     engaged_maintainers = find_engaged_maintainers(intake=intake, snapshot=snapshot)
-    marked = MISSING_ACTIONABLE_ISSUE_LABEL in intake.labels
-    removed_labels = (MISSING_ACTIONABLE_ISSUE_LABEL,) if marked else ()
     # A handoff reviewer is trusted to pull in reviewers for uncovered concerns.
     # A team that opted in through bypass intake is trusted like a supporter,
     # so its chosen reviewer also counts.
@@ -1322,7 +1362,9 @@ def build_action_plan(
             planner_input=planner_input,
             decision=decision,
             actions=routing_actions(
-                requests=requests, labels=labels, removed_labels=removed_labels
+                requests=requests,
+                labels=labels,
+                removed_labels=unmark_labels(labels=intake.labels, decision=decision),
             ),
         )
         return plan, explain_plan(
@@ -1358,7 +1400,9 @@ def build_action_plan(
         planner_input=planner_input,
         decision=decision,
         actions=routing_actions(
-            requests=requests, labels=status_labels, removed_labels=removed_labels
+            requests=requests,
+            labels=status_labels,
+            removed_labels=unmark_labels(labels=intake.labels, decision=decision),
         ),
     )
     return plan, explain_plan(
