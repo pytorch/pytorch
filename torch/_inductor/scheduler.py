@@ -13488,6 +13488,11 @@ class Scheduler:
         # cudagraph-unsafe ops happen on the same device, we can share the
         # device context.
 
+        # Stream bindings live in the function that opens the device guard.
+        # A guard shared by the caller cannot bind names in partition functions.
+        if self._has_multi_stream_nodes():
+            return
+
         if len(partitions) == 1 and not signatures[0].skip_cudagraph:
             # If there is only 1 cudagraph partition, the device context
             # should happen within the cudagraph partition, which
@@ -13735,7 +13740,11 @@ class Scheduler:
             mempool_ctx_entered = False
             # Nop nodes allocate nothing; avoid emitting an empty use_mem_pool
             # context even when their metadata has a pool.
-            if not isinstance(node, NopKernelSchedulerNode):
+            # Switch branches enter their own pools around allocating nodes.
+            # Wrapping the switch as well would re-enter the same CUDA pool.
+            if not isinstance(node, NopKernelSchedulerNode) and not isinstance(
+                node.node, ir.Switch
+            ):
                 node_mempool = self.node_to_mempool.get(node)
             if node_mempool is not None:
                 # Flush any previously queued wrapper code before entering a pool
@@ -13873,6 +13882,11 @@ class Scheduler:
                     previous_nodes_by_stream.pop(stream_key, None)
             else:
                 previous_nodes_by_stream.pop(stream_key, None)
+
+        # A stream context cannot span two generated partition functions.
+        if self.current_stream_idx is not None:
+            self.flush()
+            self.generate_stream_ctx_exit()
 
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen
