@@ -2752,8 +2752,10 @@ def cat(inputs, dim=0):
             total_numel = functools.reduce(
                 operator.add, (inp.get_numel() for inp in inputs)
             )
+            # batch_invariant keeps one kernel structure for every batch size.
             return (
                 not recombined
+                and not config.batch_invariant
                 and V.graph.sizevars.optimization_hint(total_numel, fallback=0)
                 >= MIN_SPLIT_CAT_NUMEL
                 and not has_reduction_consumer()

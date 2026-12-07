@@ -10415,6 +10415,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         sin_small = torch.randn(8, 1, 32, device=self.device)
         self.assertEqual(count_kernels(partial_rope, o_small, cos_small, sin_small), 1)
 
+        # 5. batch_invariant keeps the large partial RoPE fused, as at small sizes (1 kernel).
+        with config.patch(batch_invariant=True):
+            self.assertEqual(count_kernels(partial_rope, o_big, cos_big, sin_big), 1)
+
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
