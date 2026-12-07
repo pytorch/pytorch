@@ -1627,7 +1627,7 @@ class TestMetaDeviceType(_TestMetaBase):
         xfail('_foreach_lerp', dtypes=integral_types_and(b8)),
     ))
     @ops(dispatch_meta_ops, dtypes=OpDTypes.any_common_cpu_cuda_one)
-    # Only test on CUDA, as CUDA kernel's stride is the reference
+    # Only test on accelerators, whose kernel stride is the reference
     def test_dispatch_symbolic_meta_outplace_all_strides(self, device, dtype, op):
         self._run_dispatch_meta_test(device, dtype, op, symbolic_meta=True, inplace=False, all_stride_variants=True)
 
@@ -1652,7 +1652,7 @@ class TestMetaDeviceType(_TestMetaBase):
     ))
     @ops(dispatch_meta_inplace_ops, dtypes=OpDTypes.any_common_cpu_cuda_one)
     @skip_inplace_promotion
-    # Only test on CUDA, as CUDA kernel's stride is the reference
+    # Only test on accelerators, whose kernel stride is the reference
     def test_dispatch_symbolic_meta_inplace_all_strides(self, device, dtype, op):
         self._run_dispatch_meta_test(device, dtype, op, symbolic_meta=True, inplace=True, all_stride_variants=True)
 
@@ -1674,7 +1674,7 @@ class TestMetaDeviceType(_TestMetaBase):
         [op for op in binary_ufuncs if "_scaled_mm" not in op.name and op.get_op() not in meta_dispatch_early_skips],
         allowed_dtypes=(torch.float32,),
     )
-    # Only test on CUDA, as CUDA kernel's stride is the reference
+    # Only test on accelerators, whose kernel stride is the reference
     def test_binary_ufuncs_mixed_dtype(self, device, dtype, op):
         make_arg = partial(
             make_tensor,

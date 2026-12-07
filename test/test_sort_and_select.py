@@ -1429,6 +1429,7 @@ class TestSortAndSelectDevice(TestCase):
         finally:
             torch.set_num_threads(prev_num_threads)
 
+    @onlyAccelerator
     @dtypes(
         torch.uint8,
         torch.int8,

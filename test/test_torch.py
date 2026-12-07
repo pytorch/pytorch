@@ -63,7 +63,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, skipXPUIf, xfailOn)
+    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, xfailOn)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -585,7 +585,7 @@ class TestTorchDeviceType(TestCase):
     @onlyOn(["cuda", "xpu"])
     @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "COW requires allocation stream metadata")
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6320")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6320")
     def test_has_storage_data_ignores_cow_read_check_in_cuda_graph_capture(self, device):
         # Reading a COW storage made before a capture raises inside the capture.
         cow = torch._lazy_clone(torch.arange(4.0, device=device))
@@ -1655,7 +1655,7 @@ class TestTorchDeviceType(TestCase):
     # including the scalar channels-last fallback. Keep dtype-specific vector
     # paths and scale-factor recomputation here.
     @onlyAccelerator
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6319")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6319")
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
@@ -2272,7 +2272,7 @@ class TestTorchDeviceType(TestCase):
         self.assertTrue(x.min() > 0)
 
     @onlyAccelerator
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5955")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5955")
     @dtypes(torch.float, torch.bfloat16)
     def test_exponential_tails(self, device, dtype):
         # n_small catches q = -log(u) with u rounded near 1 to fp32's 2^-24 grid, which never produces q < 2^-24
@@ -7893,7 +7893,7 @@ class TestTorchAccelerator(TestCase):
     @onlyOn(["cuda", "xpu"])
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5371")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5371")
     def test_zero_dense_emits_memset(self, device):
         base = torch.ones(64, 96, device=device)
         names = self._kernel_names(lambda: base[16:32].zero_())
@@ -7941,7 +7941,7 @@ class TestTorchAccelerator(TestCase):
     @parametrize("src_dtype,dst_dtype", [(torch.int32, torch.int64),
                                          (torch.bool, torch.int64),
                                          (torch.bool, torch.float64)])
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6150")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6150")
     def test_converting_copy_emits_vectorized_kernel(self, device, src_dtype, dst_dtype):
         if src_dtype == torch.bool:
             src = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, device=device).view(torch.bool)
@@ -7953,6 +7953,8 @@ class TestTorchAccelerator(TestCase):
         self.assertTrue(any(self.VECTORIZED_KERNEL[self.device_type] in name for name in names), names)
         self.assertEqual(out[0].cpu(), src.cpu().to(dst_dtype))
 
+    @onlyOn(["cuda", "xpu"])
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
     def test_split_with_sizes_copy_out_graph_capture(self, device):
         shape = (30, 40, 50)
         x = torch.rand(*shape, device=device)

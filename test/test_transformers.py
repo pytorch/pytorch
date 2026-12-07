@@ -32,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     onlyOn,
     skipCUDAIf,
     skipXPUIf,
+    xfailOn,
 )
 import torch.utils.cpp_extension
 from torch.testing._internal.common_nn import NNTestCase
@@ -5517,7 +5518,7 @@ class TestSDPAAccelerator(NNTestCase):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6327")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6327")
     def test_mem_eff_attention_dropout_rng_offset_no_wraparound(self, device):
         # num_queries * num_keys == 2^32, which wraps a 32-bit offset so that head 1
         # replays head 0's mask. Inputs are identical per head, so a shared mask shows
@@ -5533,7 +5534,7 @@ class TestSDPAAccelerator(NNTestCase):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6327")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6327")
     def test_mem_eff_attention_dropout_single_query_tail(self, device):
         # The tail remap makes rows heads while the RNG offset still treats them as
         # queries, so head h's tail row would replay head 1's row h - 1. kv_len == 1
@@ -6667,7 +6668,7 @@ class TestSDPAAccelerator(NNTestCase):
         _check_equal(golden, lp_ref, out, 4.0, "out")
 
     @onlyAccelerator
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6322")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6322")
     @parametrize("gold_dtype", [torch.float32, torch.float64])
     @parametrize("masked", [False, True])
     def test_check_out_and_grad_batched_dispatch(self, device, gold_dtype, masked):
