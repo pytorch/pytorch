@@ -467,6 +467,7 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         if (
             config.fold_add_into_scatter_on_zeros
             and not config.deterministic_mode_enabled()
+            and not config.batch_invariant
         ):
             GraphTransformObserver(
                 gm, "fold_add_into_scatter_on_zeros"

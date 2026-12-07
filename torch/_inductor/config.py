@@ -1477,9 +1477,9 @@ optimize_scatter_upon_const_tensor = (
 
 # Fold add(y, accumulating_scatter(full(0), ...)) into accumulating_scatter(y, ...),
 # replacing zero-fill + add with a single copy of y when the sum is materialized.
-# Skipped in deterministic mode and for bf16/fp16/complex32. For fp32/fp64,
-# accumulating directly into y rounds each hit against y's magnitude (error grows
-# with duplicate hits) and keeps -0.0 in untouched slots of y.
+# Skipped in deterministic and batch-invariant modes and for bf16/fp16/complex32.
+# For fp32/fp64, accumulating directly into y rounds each hit against y's magnitude
+# (error grows with duplicate hits) and keeps -0.0 in untouched slots of y.
 fold_add_into_scatter_on_zeros = (
     os.environ.get("TORCHINDUCTOR_FOLD_ADD_INTO_SCATTER_ON_ZEROS", "1") == "1"
 )

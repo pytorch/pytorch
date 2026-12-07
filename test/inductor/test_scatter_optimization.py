@@ -405,6 +405,13 @@ class TestScatterOpt(TestCase):
                 {"deterministic": True},
             ),
             (
+                "batch_invariant_skips",
+                tied_grad,
+                (y, idx0, v0),
+                0,
+                {"deterministic": False, "batch_invariant": True},
+            ),
+            (
                 "config_disabled",
                 tied_grad,
                 (y, idx0, v0),
