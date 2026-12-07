@@ -1369,6 +1369,21 @@ AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
       { *ret_word = symint_to_word(c10::SymInt(value)); });
 }
 
+AOTITorchError torch_symint_guard_int(
+    int64_t word,
+    const char* file,
+    int64_t line,
+    int64_t* ret_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+    if (value.is_heap_allocated()) {
+      // Give the local SymInt its own reference before guard_int can throw.
+      c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+    }
+    *ret_value = value.guard_int(file, line);
+  });
+}
+
 AOTITorchError torch_symint_incref(int64_t word) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);

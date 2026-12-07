@@ -259,7 +259,6 @@ You can always work with StableIValue abstractions in your custom kernel for typ
 | ? | ? | at::Generator | Generator |
 | std::vector<T>/torch::headeronly::HeaderOnlyArrayRef<T> | raw bitwise copy into leading bytes of uint64_t of pointer to a new StableIValue pointing to a list of StableIValues recursively representing the underlying elements. | c10::List\<T> | Type[] |
 | ? | ? | ivalue::Tuple\<T> | (Type, ...) |
-| int64_t (v1 or v2 target < 2.16) | raw bitwise copy of the full-range integer | c10::SymInt | SymInt |
 | torch::stable::SymInt (v2 target >= 2.16) | an owning 64-bit word; integers in [-2^62, 2^63-1] are stored directly, otherwise the word refers to a reference-counted node | c10::SymInt | SymInt |
 | ? | ? | c10::SymFloat | SymFloat |
 | ? | ? | c10::SymBool | SymBool |
@@ -298,9 +297,21 @@ The above is relevant in two places:
     }
     ```
 
-    For SymInt schemas registered with v2 and target >= 2.16, use
-    `torch::stable::SymInt` for kernel inputs and outputs, including optional and
-    list elements, rather than `int64_t`. For example:
+    ```{warning}
+    **Source compatibility break when targeting PyTorch 2.16 or later.**
+    Below `TORCH_TARGET_VERSION` 2.16, a `SymInt` schema slot uses `int64_t` in
+    the C++ kernel. Starting at target 2.16, a `SymInt` slot must use
+    `torch::stable::SymInt` instead, including optional and list elements. Do not
+    use `int64_t` for those slots, even if the values are always concrete.
+    Ordinary `int` schema slots still use `int64_t`.
+
+    `TORCH_TARGET_VERSION` defaults to the build version, so rebuilding with
+    2.16 or later headers can require a signature change. Existing extension
+    binaries and extensions that explicitly target an earlier version keep the
+    old behavior on a 2.16 or later runtime.
+    ```
+
+    For example:
 
     ```cpp
     torch::stable::SymInt identity(torch::stable::SymInt value) {
@@ -313,6 +324,11 @@ The above is relevant in two places:
         m.impl("identity", TORCH_BOX(&identity));
     }
     ```
+
+    If a kernel needs a concrete integer, call `value.guard_int(__FILE__, __LINE__)`
+    explicitly. Resolving a symbolic value may specialize a compiled graph to
+    that integer, and fails if the value cannot be resolved. Leave the value as
+    a `SymInt` to preserve symbolic behavior.
 
     Lower targets and raw legacy C registrations keep integer-typed callbacks.
 

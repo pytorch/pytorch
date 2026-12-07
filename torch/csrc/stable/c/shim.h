@@ -694,6 +694,16 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
 AOTI_TORCH_EXPORT AOTITorchError
 torch_symint_from_int(int64_t value, int64_t* ret_word);
 
+// Borrows a valid SymInt word from this runtime; the owner must keep it alive
+// for the call. Does not consume it, even on error. Writes the concrete value
+// to ret_value on success, guarding a symbolic value or failing if it cannot
+// be resolved. file and line identify the call site for guard diagnostics.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_guard_int(
+    int64_t word,
+    const char* file,
+    int64_t line,
+    int64_t* ret_value);
+
 // Acquires one reference for an opaque word; no-op for inline integers.
 AOTI_TORCH_EXPORT AOTITorchError torch_symint_incref(int64_t word);
 

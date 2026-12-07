@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 
 namespace {
 
@@ -183,6 +184,29 @@ TEST(TorchSymInt, Ownership) {
     EXPECT_EQ(node.use_count(), 3);
   }
   EXPECT_EQ(node.use_count(), 1);
+}
+
+TEST(TorchSymInt, GuardIntPreservesOwnership) {
+  for (const auto hint :
+       {std::optional<int64_t>{7}, std::optional<int64_t>{}}) {
+    auto node = c10::make_intrusive<SymbolicIntNode>(hint);
+    {
+      auto stable = stable_from_native(c10::SymInt(c10::SymNode(node)));
+      if (hint) {
+        EXPECT_EQ(stable.guard_int(__FILE__, __LINE__), *hint);
+      } else {
+        EXPECT_THROW(stable.guard_int(__FILE__, __LINE__), std::runtime_error);
+      }
+      const auto refcount = node.use_count();
+      if (refcount == 1) {
+        // Do not decref a second time if the shim consumed our reference.
+        stable.release();
+      }
+      EXPECT_EQ(node->guards, 1);
+      EXPECT_EQ(refcount, 2);
+    }
+    EXPECT_EQ(node.use_count(), 1);
+  }
 }
 
 TEST(TorchSymInt, DispatcherOwnership) {

@@ -142,6 +142,10 @@ def symint_size(self: torch.Tensor, dim: int) -> int | torch.SymInt:
     return torch.ops.libtorch_agn_2_16.symint_size.default(self, dim)
 
 
+def symint_guard_int(value: int | torch.SymInt) -> int:
+    return torch.ops.libtorch_agn_2_16.symint_guard_int.default(value)
+
+
 def __getattr__(name):
     """Proxy for inherited ops from previous versions."""
     if name.startswith("_"):

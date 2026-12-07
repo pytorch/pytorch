@@ -41,6 +41,10 @@ SymInt symint_size(Tensor self, int64_t dim) {
   return to<SymInt>(stack[0]);
 }
 
+int64_t symint_guard_int(SymInt value) {
+  return value.guard_int(__FILE__, __LINE__);
+}
+
 } // namespace
 
 STABLE_TORCH_LIBRARY_FRAGMENT(STABLE_LIB_NAME, m) {
@@ -48,10 +52,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(STABLE_LIB_NAME, m) {
   m.def(
       "symint_slice(Tensor(a) self, int dim, SymInt? start, SymInt? end, SymInt step) -> Tensor(a)");
   m.def("symint_size(Tensor self, int dim) -> SymInt");
+  m.def("symint_guard_int(SymInt value) -> int");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(STABLE_LIB_NAME, CompositeImplicitAutograd, m) {
   m.impl("symint_view", TORCH_BOX(&symint_view));
   m.impl("symint_slice", TORCH_BOX(&symint_slice));
   m.impl("symint_size", TORCH_BOX(&symint_size));
+  m.impl("symint_guard_int", TORCH_BOX(&symint_guard_int));
 }

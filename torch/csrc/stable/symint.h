@@ -19,10 +19,10 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 /// Minimum compatible version: PyTorch 2.16.
 /// Build time minimum version: PyTorch 2.16.
 ///
-/// Unlike c10::SymInt, this class has no numeric extraction or is_symbolic
-/// query. get() returns raw encoded bits borrowing the owned reference, not an
-/// integer value. release() accepts lvalues and returns an encoded word, unlike
-/// native c10::SymInt's rvalue-only node-pointer release().
+/// Use guard_int(__FILE__, __LINE__) to extract a concrete value explicitly.
+/// get() returns raw encoded bits borrowing the owned reference, not an integer
+/// value. release() accepts lvalues and returns an encoded word, unlike native
+/// c10::SymInt's rvalue-only node-pointer release().
 ///
 /// Box with from(sym), not from(sym.get()): boxing borrowed bits as an integer
 /// does not acquire a reference. SymInt(other.get()) also interprets the word
@@ -71,6 +71,15 @@ class SymInt {
     if (is_heap_allocated()) {
       STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_decref(data_));
     }
+  }
+
+  // Returns the concrete value, guarding a symbolic value if possible and
+  // throwing otherwise. Pass __FILE__ and __LINE__ for guard diagnostics.
+  int64_t guard_int(const char* file, int64_t line) const {
+    int64_t value;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_symint_guard_int(data_, file, line, &value));
+    return value;
   }
 
   // Borrows the word; copying it does not acquire another reference.

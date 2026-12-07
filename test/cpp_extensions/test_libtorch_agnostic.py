@@ -260,6 +260,14 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(result, x[1:8:2])
 
     @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @parametrize("value", [7, -(2**63)])  # Inline and heap-backed integers.
+    def test_symint_guard_int(self, device, value):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        self.assertEqual(libtorch_agnostic.ops.symint_guard_int(value), value)
+
+    @onlyCPU
     @skipIfTorchVersionLessThan(2, 14)
     @parametrize("target", [14, 16])
     @parametrize("value", [0, -1, -(2**62), -(2**62) - 1, -(2**63), 2**63 - 1])
