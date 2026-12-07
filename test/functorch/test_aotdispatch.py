@@ -56,6 +56,7 @@ from functorch.compile import (
 )
 from functorch.experimental import control_flow
 from torch._decomp import decomposition_table
+from torch._dynamo.source import LocalSource
 from torch._dynamo.testing import normalize_gm
 from torch._dynamo.utils import counters
 from torch._functorch import config as functorch_config
@@ -7640,6 +7641,31 @@ class <lambda>(torch.nn.Module):
         # Some important characteristics of the exported graph below:
         # 8 arguments: 2 params from conv, 2 params from batchnorm, 2 buffers from 1 batchnorm, 1 user input
         # 9 outputs: 2 mutated buffers (from batchnorm), 2 user outputs and 4 gradients (since there were 4 parameters)
+
+    def test_aot_export_joint_symint_user_input(self):
+        class M(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(3, 2)
+
+            def forward(self, x, s):
+                return (self.linear(x).sum() + s * 0.0,)
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            s = shape_env.create_symintnode(
+                shape_env.create_symbol(4, LocalSource("s")), hint=4
+            )
+            x = torch.randn(4, 3, requires_grad=True)
+            _, sig = aot_export_module(
+                M(), (x, s), trace_joint=True, output_loss_index=0
+            )
+
+        self.assertEqual(len(sig.user_inputs), 2)
+        self.assertEqual(
+            list(sig.backward_signature.gradients_to_user_inputs.values()),
+            [sig.user_inputs[0]],
+        )
 
     def test_aot_export_joint_unused_user_input(self):
         class M(nn.Module):
