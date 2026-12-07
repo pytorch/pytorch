@@ -1097,6 +1097,11 @@ class TestOptimRenewed(TestCase):
 
     @onlyAccelerator
     @skipMPS
+    # @skipXPUIf(
+    #     True,
+    #     "XPU allocator granularity differs, peak memory bound off by one block; "
+    #     "https://github.com/intel/torch-xpu-ops/issues/5884",
+    # )
     @optims(
         [optim for optim in optim_db if "foreach" in optim.supported_impls],
         dtypes=[torch.float32],

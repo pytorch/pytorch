@@ -13478,7 +13478,7 @@ op_db: list[OpInfo] = [
            ],
            skips=(
                # Strides are not the same! Original strides were ((4, 2, 1),) and strides are now ((4, 1, 2),)
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', active_if=(not TEST_XPU)),
+               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', device_type=('cpu', 'cuda', 'mps')),
                # torch._C._LinAlgError: linalg.cholesky: (Batch element 0): The factorization could not be completed
                # because the input is not positive-definite (the leading minor of order 2 is not positive-definite).
                DecorateInfo(
@@ -18410,7 +18410,7 @@ op_db: list[OpInfo] = [
            decorators=[skipCUDAIfNoCusolver, skipCPUIfNoLapack],
            skips=(
                # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', active_if=(not TEST_XPU)),
+               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', device_type=('cpu', 'cuda')),
                # Error: The operator 'aten::ormqr' is not currently implemented for the MPS device
                DecorateInfo(unittest.expectedFailure, 'TestCommon', device_type='mps'),
            )),
