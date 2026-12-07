@@ -124,7 +124,7 @@ class OrderedDictOrderGuardTests(torch._dynamo.test_case.TestCase):
     @parametrize("subclass", [False, True])
     @parametrize("reordered", [False, True])
     def test_ordered_dict_order_guard_recursive_tags(self, clone, subclass, reordered):
-        from torch._dynamo.guards import GuardManagerWrapper
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
 
         class Mapping(OrderedDict):
             pass
@@ -365,7 +365,7 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
         invalid = {**values, "y": torch.empty(2)}
         if kind == "no_alias":
             invalid["y"] = values["x"]
-        elif kind == "overlap":
+        elif kind in ("overlap", "partition"):
             invalid["y"] = storage[2:]
         elif kind == "symbolic":
             invalid["y"] = (1, 4)
@@ -381,6 +381,10 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
             install_no_tensor_aliasing_guard(managers, ["x", "y"], [], None)
         elif kind == "overlap":
             install_storage_overlapping_guard(managers, [], [], None)
+        elif kind == "partition":
+            guards.install_storage_overlap_partition_guard(
+                managers, ((0, 1),), ((0, 1),), [], None
+            )
         else:
             signature = ctypes.CFUNCTYPE(
                 ctypes.c_int8,
@@ -395,7 +399,7 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
             )
         return root, managers, values, invalid, callback_ref
 
-    @parametrize("kind", ["alias", "no_alias", "overlap", "symbolic"])
+    @parametrize("kind", ["alias", "no_alias", "overlap", "partition", "symbolic"])
     def test_legacy_relational_clone_reentry(self, kind):
         root, managers, values, invalid, _ = self._legacy_clone_case(kind)
         clone = root.clone_manager(lambda manager: True)
@@ -416,7 +420,7 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(clone.check_verbose(invalid).result)
         self.assertTrue(clone.check(values))
 
-    @parametrize("kind", ["alias", "no_alias", "overlap", "symbolic"])
+    @parametrize("kind", ["alias", "no_alias", "overlap", "partition", "symbolic"])
     def test_legacy_relational_clone_filter_and_lifetime(self, kind):
         root, managers, values, invalid, callback_ref = self._legacy_clone_case(kind)
         clone = root.clone_manager(lambda manager: True)
@@ -435,7 +439,10 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
         if callback_ref is not None:
             self.assertIsNone(callback_ref())
 
-    @parametrize("invalid", ["empty", "count", "label", "root", "noncanonical"])
+    @parametrize(
+        "invalid",
+        ["empty", "count", "label", "root", "noncanonical", "first_none", "last_none"],
+    )
     def test_object_alias_pattern_invalid_install_is_atomic(self, invalid):
         values = {"a": [], "b": [], "c": []}
         root = RootGuardManager()
@@ -453,6 +460,8 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
             aliases[1] = len(values)
         elif invalid == "noncanonical":
             aliases = [0, 0, 1]
+        elif invalid in ("first_none", "last_none"):
+            participants[0 if invalid == "first_none" else -1] = None
         else:
             other_root = RootGuardManager()
             participants[1] = other_root.dict_getitem_manager(
@@ -461,6 +470,8 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
         error = "share a root" if invalid == "root" else "first participant"
         if invalid in ("empty", "count"):
             error = "nonempty.*same length"
+        elif invalid in ("first_none", "last_none"):
+            error = "must not be None"
         with self.assertRaisesRegex(RuntimeError, error):
             guards.install_object_alias_pattern_guard(participants, aliases, [], None)
         self.assertEqual(managers[0].get_leaf_guards(), [])
@@ -469,7 +480,8 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(root.check(values))
         self.assertFalse(root.check({**values, "b": values["a"]}))
 
-    def test_storage_overlap_diff_participant_closure(self):
+    @parametrize("partition", [False, True])
+    def test_storage_overlap_diff_participant_closure(self, partition):
         from torch._dynamo.guards import GuardManagerWrapper
 
         storage = torch.randn(6)
@@ -479,13 +491,22 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
             root.dict_getitem_manager(name, name, value, default_mgr_enum)
             for name, value in values.items()
         ]
-        install_storage_overlapping_guard(managers[:2], managers[2:], [], None)
+        if partition:
+            guards.install_storage_overlap_partition_guard(
+                managers, ((0, 1),), ((0, 1, 2),), [], None
+            )
+        else:
+            install_storage_overlapping_guard(managers[:2], managers[2:], [], None)
         wrapper = GuardManagerWrapper(root)
         wrapper.diff_guard_sources.add("a")
         wrapper.prepare_diff_guard_manager()
         self.assertIn("c", wrapper.diff_guard_sources)
         self.assertTrue(wrapper.diff_guard_root.check(values))
         self.assertFalse(wrapper.diff_guard_root.check({**values, "c": values["a"]}))
+        self.assertTrue(wrapper.diff_guard_root.check(values))
+        if partition:
+            moved = {**values, "c": torch.empty_like(values["c"])}
+            self.assertFalse(wrapper.diff_guard_root.check_verbose(moved).result)
 
     @parametrize("reverse", [False, True])
     def test_diff_source_union_closes_relational_groups(self, reverse):
@@ -566,6 +587,52 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
                 }
             )
         )
+
+    @parametrize("diff", [False, True])
+    def test_object_alias_pattern_dict_manager_children(self, diff):
+        class Mapping(dict):
+            pass
+
+        module = torch.nn.Module()
+        mapping = Mapping(entry=1)
+        mapping.member = []
+        module.mapping = mapping
+        other = []
+        root = RootGuardManager()
+        module_mgr = root.dict_getitem_manager(
+            "module", "module", module, default_mgr_enum
+        )
+        attrs = module_mgr.get_generic_dict_manager(
+            "module.__dict__", vars(module), default_mgr_enum
+        )
+        container = attrs.dict_getitem_manager(
+            "mapping", "mapping", mapping, dict_mgr_enum
+        )
+        entry = container.get_value_manager(
+            0, "entry", mapping["entry"], default_mgr_enum
+        )
+        entry.add_equals_match_guard(1, ["entry == 1"], None)
+        member = container.getattr_manager(
+            "member", "member", mapping.member, default_mgr_enum
+        )
+        sibling = root.dict_getitem_manager("other", "other", other, default_mgr_enum)
+        guards.install_object_alias_pattern_guard([member, sibling], [0, 1], [], None)
+        wrapper = torch._dynamo.guards.GuardManagerWrapper(root)
+        wrapper.find_tag_safe_roots()
+        if diff:
+            wrapper.diff_guard_sources.update(("other", "entry"))
+            wrapper.prepare_diff_guard_manager()
+            root = wrapper.diff_guard_root
+
+        values = {"module": module, "other": other}
+        self.assertTrue(root.check(values))
+        self.assertTrue(root.check(values))
+        invalid = {**values, "other": mapping.member}
+        self.assertFalse(root.check(invalid))
+        self.assertFalse(root.check_verbose(invalid).result)
+        self.assertTrue(root.check(values))
+        mapping["entry"] = 2
+        self.assertFalse(root.check(values))
 
     def test_object_alias_pattern_reentrant_clone(self):
         root = RootGuardManager()
@@ -1545,7 +1612,7 @@ user_stack=None)
         self.assertFalse(guards_manager.check({"x": b, "d": d}))
 
     def test_storage_overlapping_guard_not_tag_safe(self):
-        from torch._dynamo.guards import GuardManagerWrapper
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
 
         storage = torch.randn(6)
         a = storage[:2]
@@ -2565,7 +2632,7 @@ class TagSafetyChecks(RecursiveDictTagTests):
             opt_fn(torch.randn(4, 4))
 
     def test_unoptimized_relational_guard_not_tag_safe(self):
-        from torch._dynamo.guards import GuardManagerWrapper
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
 
         a = tuple(range(1000, 1002))
         d = {"a": a}
@@ -3529,7 +3596,8 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(handler.eval_fn(other_fn, expected))
 
     def test_tensor_match(self):
-        from torch._dynamo.guards import extract_tensor_metadata, GuardBuilder
+        from torch._dynamo._guard_check_specs import extract_tensor_metadata
+        from torch._dynamo.guards import GuardBuilder
 
         guard = self._make_guard(GuardBuilder.TENSOR_MATCH)
         handler = self._get_handler("TENSOR_MATCH")

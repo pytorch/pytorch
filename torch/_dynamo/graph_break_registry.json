@@ -3372,15 +3372,6 @@
       "Context": "context",
       "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
       "Hints": [
-        "Pass the computed result as an input to the compiled function.",
-        "Pass the receiver and bind the method inside the compiled function."
-      ]
-    },
-    {
-      "Gb_type": "Operation requires stable Python identity",
-      "Context": "context",
-      "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
-      "Hints": [
         "Pass the computed result as an input to the compiled function."
       ]
     }
@@ -5731,6 +5722,16 @@
       "Gb_type": "tp_descr_set_impl not implemented",
       "Context": "{type(self).__name__} has tp_descr_set slot but no tp_descr_set_impl override",
       "Explanation": "The type {self.python_type_name()} has a tp_descr_set C slot but Dynamo has no model for it.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5747": [
+    {
+      "Gb_type": "functools.partial instance dictionary",
+      "Context": "partial.__dict__",
+      "Explanation": "Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
