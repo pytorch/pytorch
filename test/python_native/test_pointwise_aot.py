@@ -133,7 +133,7 @@ def _fallback(case: str, device: str) -> None:
         from python_native.test_pointwise_cutedsl import TestCuTeDSLPointwiseCUDA
 
         TestCuTeDSLPointwiseCUDA()._check_transpose_shell_error(
-            device, getattr(torch, case.removeprefix("copy_")), copy=True
+            device, getattr(torch, case.removeprefix("copy_"))
         )
         return
     check = TestCase()

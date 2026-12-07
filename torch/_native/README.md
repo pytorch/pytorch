@@ -14,14 +14,7 @@ Each override is described by **two callables**: a predicate (`cond`) and an imp
 
 For overrides that always apply (no predicate), pass `unconditional_override=True` and omit `cond` (or pass `None`).
 
-## Default overrides and controls
-
-CuTeDSL pointwise arithmetic, copy, factory and RNG JIT overrides serve eligible SM10.x calls by default when supported dependencies are installed.
-
-When embedded, pointwise AOT serves eligible FP32/BF16 arithmetic and transpose
-copies, and FP32 RNG, on SM10.x without the CuTeDSL runtime. Scalar math matches JIT.
-
-Floating-point results may differ from ATen. See [the public backend controls](../../docs/source/backends.md) for numeric flags, JIT/AOT control scope and exact overload matching.
+See [the public backend controls](../../docs/source/backends.md) for default CUDA implementations, numeric flags, control scope and exact overload matching.
 
 ## A Note on Imports
 
@@ -227,18 +220,11 @@ as eager, register overrides for the **functional** variant too.
 
 ### Scalar arguments and type promotion
 
-Functor annotations select operand and result precision; TensorIterator supplies
-promotion. JIT and AOT use the same functor contract.
+Functor annotations select operand/result precision; TensorIterator supplies promotion. JIT and AOT share the functor contract.
 
-`_scalar_arg_coercer` wraps boxed numbers for `_WEAK_SCALAR_OPS` as CPU tensors.
-Wrapping declines unknown policies, promotion-changing division, all-0D tensor
-operands, and higher computation precision when the result dtype is absent from
-the tensor operands. Fallback keeps the original arguments;
-`_call_boxed_from_python_kernel` restores wrapped-number tensors.
+The [`_scalar_arg_coercer`](registry.py) wraps supported boxed numbers on CPU, declining unsupported promotion before predicates. Native fallback receives the original arguments; the implementation defines the precision checks.
 
-Functional overrides restore the weak dtype within the same numeric kind. Mutable
-overrides preserve output aliases. Device wrapped numbers remain tensors to avoid
-host reads.
+Functional results restore weak dtype within the same numeric kind; mutations preserve aliases, and device wrapped numbers remain tensors to avoid host reads.
 
 ## Registering a New Operator
 

@@ -5,11 +5,16 @@ The torch.backends.python_native module provides control over DSL (Domain Specif
 operation overrides defined in torch._native. This allows users to selectively enable or disable
 high-performance implementations from various DSLs like Triton and CuteDSL.
 
-CuTeDSL pointwise JIT overrides register at import with supported dependencies.
-Eligible SM10.x calls use them by default; floating-point results may differ from ATen.
+CuTeDSL pointwise, copy/factory and RNG JIT overrides register at import with
+supported dependencies and versions. Eligible SM10.x calls use them by default;
+floating-point results may differ from ATen within operator tolerances.
+
+When embedded, pointwise AOT serves eligible FP32/BF16 arithmetic and transpose
+copies, and FP32 RNG, on SM10.x without the CuTeDSL runtime. Scalar math matches JIT.
 
 DSL, operation and dispatch-key controls filter conditional registered overrides,
-including native implementations. Unconditional implementations remain active.
+including native implementations; embedded AOT and unconditional implementations
+are unaffected.
 Operation symbols match exact entries from ``get_dsl_operations``, including overload names.
 ``disabled()`` also masks all optional native AOT kernels while active.
 Use numeric 0/1 for environment flags. Before import,
@@ -154,13 +159,13 @@ class DSLController:
 
     @property
     def enabled(self) -> bool:
-        r"""Whether this DSL's conditional registered overrides are enabled."""
+        """Check if DSL is currently enabled."""
         filter_state = _get_filter_state()
         return self._dsl_name not in filter_state._dsl_names
 
     @enabled.setter
     def enabled(self, value: bool):
-        r"""Enable or disable this DSL's conditional registered overrides."""
+        """Enable or disable the DSL."""
         if flags_frozen():
             raise RuntimeError(
                 f"not allowed to set {self._dsl_name} DSL flags "
@@ -183,11 +188,8 @@ class DSLController:
 
     @contextmanager
     def disabled(self):
-        r"""Temporarily disable this DSL's conditional overrides and optional native AOT.
-
-        Unconditional implementations remain active. Reference tests can also
-        nest ``torch._native._unconditional_masked()`` to bypass those.
-        """
+        r"""Temporarily disable this DSL's conditional overrides
+        and all optional native AOT."""
         from torch import _native
 
         original_state = self.enabled
@@ -250,13 +252,14 @@ class PythonNativeModule(PropModule):
         return get_dsl_operations(dsl_name, lib_symbol)
 
     def disable_operations(self, *op_symbols: str):
-        r"""Disable exact conditional override symbols across all DSLs; AOT is unchanged.
+        """Disable specific operations across all DSLs.
 
         Args:
-            *op_symbols (str): Exact symbols from :func:`get_dsl_operations`.
+            *op_symbols (str): Names of operations to disable.
 
         Example::
 
+            # Disable multiple operations
             torch.backends.python_native.disable_operations(
                 "add.Tensor", "add_.Tensor", "add.out"
             )
@@ -265,13 +268,14 @@ class PythonNativeModule(PropModule):
         deregister_op_overrides(disable_op_symbols=list(op_symbols))
 
     def enable_operations(self, *op_symbols: str):
-        r"""Re-enable exact conditional override symbols across all DSLs; AOT is unchanged.
+        """Re-enable specific operations across all DSLs.
 
         Args:
-            *op_symbols (str): Exact symbols from :func:`get_dsl_operations`.
+            *op_symbols (str): Names of operations to re-enable.
 
         Example::
 
+            # Re-enable previously disabled operations
             torch.backends.python_native.enable_operations(
                 "add.Tensor", "add_.Tensor", "add.out"
             )
@@ -280,7 +284,7 @@ class PythonNativeModule(PropModule):
         reenable_op_overrides(enable_op_symbols=list(op_symbols))
 
     def disable_dispatch_keys(self, *dispatch_keys: str):
-        r"""Disable conditional overrides at specific dispatch keys; AOT is unchanged.
+        """Disable operations at specific dispatch keys.
 
         Args:
             *dispatch_keys (str): Dispatch keys to disable (e.g., 'CUDA', 'CPU').
@@ -294,7 +298,7 @@ class PythonNativeModule(PropModule):
         deregister_op_overrides(disable_dispatch_keys=list(dispatch_keys))
 
     def enable_dispatch_keys(self, *dispatch_keys: str):
-        r"""Re-enable conditional overrides at specific dispatch keys; AOT is unchanged.
+        """Re-enable operations at specific dispatch keys.
 
         Args:
             *dispatch_keys (str): Dispatch keys to re-enable (e.g., 'CUDA', 'CPU').
@@ -309,10 +313,10 @@ class PythonNativeModule(PropModule):
 
     @contextmanager
     def operations_disabled(self, *op_symbols: str):
-        r"""Temporarily disable exact conditional override symbols; AOT is unchanged.
+        """Context manager to temporarily disable operations.
 
         Args:
-            *op_symbols (str): Exact symbols from :func:`get_dsl_operations`.
+            *op_symbols (str): Names of operations to temporarily disable.
 
         Example::
 

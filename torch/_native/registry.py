@@ -2,10 +2,16 @@ import logging
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import cache, wraps
+from functools import cache, partial, update_wrapper
 from typing import Any, ParamSpec, TypeVar
 
 import torch.library
+from torch._C._dynamo.eval_frame import (
+    _FrameAction,
+    _FrameExecStrategy,
+    get_eval_frame_callback as _get_eval_frame_callback,
+    set_code_exec_strategy as _set_code_exec_strategy,
+)
 
 
 __all__ = [
@@ -26,6 +32,21 @@ R = TypeVar("R")
 _OpCondFn = Callable[P, bool]
 _OpImplFn = Callable[P, R]
 _OpRuntimeInitFn = Callable[[], bool]
+
+
+def _call_eager_router(
+    core: Callable[P, R], disabled: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+) -> R:
+    if "torch._dynamo" not in sys.modules and _get_eval_frame_callback() is None:
+        return core(*args, **kwargs)
+    return disabled(*args, **kwargs)
+
+
+# Preserve the callback that the wrapper inspects and the disabled call restores.
+_set_code_exec_strategy(
+    _call_eager_router.__code__,
+    _FrameExecStrategy(_FrameAction.SKIP, _FrameAction.DEFAULT),
+)
 
 
 def _unconditional_is_masked() -> bool:
@@ -1284,24 +1305,9 @@ def _register_overrides_from_graph(
             return result
         return _cast_to_weak_dtype(result, cast_dtype)
 
-    disabled_eager_router = torch._disable_dynamo(eager_router)
-    eval_frame = torch._C._dynamo.eval_frame
-
-    @wraps(eager_router)
-    def lazy_eager_router(*args: Any, **kwargs: Any) -> Any:
-        if (
-            "torch._dynamo" not in sys.modules
-            and eval_frame.get_eval_frame_callback() is None
-        ):
-            return eager_router(*args, **kwargs)
-        return disabled_eager_router(*args, **kwargs)
-
-    # Preserve the callback that the wrapper inspects and the disabled call restores.
-    eval_frame.set_code_exec_strategy(
-        lazy_eager_router.__code__,
-        eval_frame._FrameExecStrategy(
-            eval_frame._FrameAction.SKIP, eval_frame._FrameAction.DEFAULT
-        ),
+    lazy_eager_router = update_wrapper(
+        partial(_call_eager_router, eager_router, torch._disable_dynamo(eager_router)),
+        eager_router,
     )
 
     def compile_router(*args: Any, **kwargs: Any) -> Any:
