@@ -2,6 +2,7 @@
 #include <ATen/native/TensorAdvancedIndexing.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 #include <ATen/ceil_div.h>
 #include <ATen/MemoryOverlap.h>
 
@@ -706,7 +707,197 @@ void gather_cuda_kernel(const Tensor& result, const Tensor& self, int64_t dim, c
     "gather_out_cuda", tensor_assign);
 }
 
+void scatter_fill_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Scalar& src) {
+  cuda_scatter_fill_base_kernel<>()(
+    self, dim, index, src,
+    "scatter_fill_cuda_", tensor_assign);
+}
+
+namespace {
+
+struct ScatterSliceMeta {
+  static constexpr int MAX_DIMS = 12;
+  int64_t slice_sizes[MAX_DIMS];
+  int64_t out_strides[MAX_DIMS];
+  int64_t idx_strides[MAX_DIMS];
+  int64_t src_strides[MAX_DIMS];
+  int64_t out_dim_stride;
+  int64_t idx_dim_stride;
+  int64_t src_dim_stride;
+  int64_t self_dim_size;
+  int64_t index_dim_size;
+  int num_slice_dims;
+};
+
+// Deterministic 2D last-dim fast path: each thread owns one independent row
+// and processes k = 0..K-1 in order with zero atomics.
+template <typename scalar_t, bool Accumulate>
+__global__ void scatter_deterministic_2d_lastdim_kernel(
+    scalar_t* __restrict__ out,
+    const int64_t* __restrict__ index,
+    const scalar_t* __restrict__ src,
+    int64_t num_rows,
+    int64_t self_dim_size,
+    int64_t index_dim_size,
+    int64_t out_row_stride,
+    int64_t idx_row_stride,
+    int64_t src_row_stride) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       r < num_rows;
+       r += stride) {
+    scalar_t* out_row = out + r * out_row_stride;
+    const int64_t* idx_row = index + r * idx_row_stride;
+    const scalar_t* src_row = src + r * src_row_stride;
+    for (int64_t k = 0; k < index_dim_size; ++k) {
+      const int64_t dst = idx_row[k];
+      CUDA_KERNEL_ASSERT(dst >= 0 && dst < self_dim_size);
+      if constexpr (Accumulate) {
+        using acc_t = at::opmath_type<scalar_t>;
+        out_row[dst] = static_cast<scalar_t>(
+            static_cast<acc_t>(out_row[dst]) + static_cast<acc_t>(src_row[k]));
+      } else {
+        out_row[dst] = src_row[k];
+      }
+    }
+  }
+}
+
+// General N-D slice-parallel deterministic scatter / scatter_add: each thread
+// owns one independent slice across all dims != dim and loops k = 0..K-1 in order.
+template <typename scalar_t, bool Accumulate>
+__global__ void scatter_deterministic_slice_nd_kernel(
+    scalar_t* __restrict__ out,
+    const int64_t* __restrict__ index,
+    const scalar_t* __restrict__ src,
+    int64_t num_slices,
+    ScatterSliceMeta meta) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t s = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       s < num_slices;
+       s += stride) {
+    int64_t rem = s;
+    int64_t out_off = 0;
+    int64_t idx_off = 0;
+    int64_t src_off = 0;
+    for (int d = meta.num_slice_dims - 1; d >= 0; --d) {
+      const int64_t sz = meta.slice_sizes[d];
+      const int64_t coord = rem % sz;
+      rem /= sz;
+      out_off += coord * meta.out_strides[d];
+      idx_off += coord * meta.idx_strides[d];
+      src_off += coord * meta.src_strides[d];
+    }
+    scalar_t* out_slice = out + out_off;
+    const int64_t* idx_slice = index + idx_off;
+    const scalar_t* src_slice = src + src_off;
+    for (int64_t k = 0; k < meta.index_dim_size; ++k) {
+      const int64_t dst = idx_slice[k * meta.idx_dim_stride];
+      CUDA_KERNEL_ASSERT(dst >= 0 && dst < meta.self_dim_size);
+      scalar_t* dst_ptr = out_slice + dst * meta.out_dim_stride;
+      if constexpr (Accumulate) {
+        using acc_t = at::opmath_type<scalar_t>;
+        *dst_ptr = static_cast<scalar_t>(
+            static_cast<acc_t>(*dst_ptr) +
+            static_cast<acc_t>(src_slice[k * meta.src_dim_stride]));
+      } else {
+        *dst_ptr = src_slice[k * meta.src_dim_stride];
+      }
+    }
+  }
+}
+
+template <bool Accumulate>
+void launch_scatter_deterministic_slice(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src) {
+  const int64_t ndim = self.dim();
+  TORCH_INTERNAL_ASSERT(ndim >= 2 && ndim <= ScatterSliceMeta::MAX_DIMS);
+  const int64_t index_dim_size = index.size(dim);
+  const int64_t num_slices = index.numel() / index_dim_size;
+  constexpr int BLOCK = 256;
+  const int grid = static_cast<int>(
+      std::min<int64_t>((num_slices + BLOCK - 1) / BLOCK, 65535));
+  const auto stream = at::cuda::getCurrentCUDAStream();
+
+  const bool fast_2d_lastdim =
+      ndim == 2 && dim == 1 &&
+      self.stride(1) == 1 && index.stride(1) == 1 && src.stride(1) == 1;
+
+  ScatterSliceMeta meta{};
+  if (!fast_2d_lastdim) {
+    meta.out_dim_stride = self.stride(dim);
+    meta.idx_dim_stride = index.stride(dim);
+    meta.src_dim_stride = src.stride(dim);
+    meta.self_dim_size = self.size(dim);
+    meta.index_dim_size = index_dim_size;
+    int sd = 0;
+    for (int64_t d = 0; d < ndim; ++d) {
+      if (d == dim) {
+        continue;
+      }
+      meta.slice_sizes[sd] = index.size(d);
+      meta.out_strides[sd] = self.stride(d);
+      meta.idx_strides[sd] = index.stride(d);
+      meta.src_strides[sd] = src.stride(d);
+      ++sd;
+    }
+    meta.num_slice_dims = sd;
+  }
+
+  auto launch = [&](auto dummy_type) {
+    using scalar_t = decltype(dummy_type);
+    if (fast_2d_lastdim) {
+      scatter_deterministic_2d_lastdim_kernel<scalar_t, Accumulate>
+          <<<grid, BLOCK, 0, stream>>>(
+              self.mutable_data_ptr<scalar_t>(),
+              index.const_data_ptr<int64_t>(),
+              src.const_data_ptr<scalar_t>(),
+              num_slices,
+              self.size(1),
+              index_dim_size,
+              self.stride(0),
+              index.stride(0),
+              src.stride(0));
+    } else {
+      scatter_deterministic_slice_nd_kernel<scalar_t, Accumulate>
+          <<<grid, BLOCK, 0, stream>>>(
+              self.mutable_data_ptr<scalar_t>(),
+              index.const_data_ptr<int64_t>(),
+              src.const_data_ptr<scalar_t>(),
+              num_slices,
+              meta);
+    }
+  };
+
+  if constexpr (Accumulate) {
+    AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
+        at::ScalarType::Half,
+        at::ScalarType::BFloat16,
+        self.scalar_type(),
+        "scatter_add_deterministic_slice_cuda",
+        [&] { launch(scalar_t{}); });
+  } else {
+    AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
+        at::ScalarType::Half,
+        at::ScalarType::BFloat16,
+        at::ScalarType::Bool,
+        self.scalar_type(),
+        "scatter_src_deterministic_slice_cuda",
+        [&] { launch(scalar_t{}); });
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+} // namespace
+
 void scatter_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+  if (globalContext().deterministicAlgorithms()) {
+    launch_scatter_deterministic_slice</*Accumulate=*/false>(self, dim, index, src);
+    return;
+  }
   // When indices are not unique, the behavior is non-deterministic
   globalContext().alertNotDeterministic("scatter_cuda_");
   cuda_scatter_gather_base_kernel<>()(
@@ -714,13 +905,12 @@ void scatter_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, c
     "scatter_cuda_", tensor_assign);
 }
 
-void scatter_fill_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Scalar& src) {
-  cuda_scatter_fill_base_kernel<>()(
-    self, dim, index, src,
-    "scatter_fill_cuda_", tensor_assign);
-}
-
 void scatter_add_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+  if (globalContext().deterministicAlgorithms() &&
+      !at::isIntegralType(self.scalar_type(), /*includeBool=*/true)) {
+    launch_scatter_deterministic_slice</*Accumulate=*/true>(self, dim, index, src);
+    return;
+  }
   cuda_scatter_gather_base_kernel</*is_scatter_like=*/true, /*cast_to_opaque=*/false>()(
     self, dim, index, src,
     "scatter_add_cuda_", reduce_add);
