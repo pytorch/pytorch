@@ -17,6 +17,8 @@ class XPUCodename(enum.Enum):
     WCL = "WCL"  # Wildcat Lake
     CRI = "CRI"  # Crescent Island
     NVL_P = "NVL-P"  # Nova Lake-P
+    NVL_S = "NVL-S"  # Nova Lake-S
+    NVL_U = "NVL-U"  # Nova Lake-U
 
 
 class XPUArch(enum.IntEnum):
@@ -29,7 +31,8 @@ class XPUArch(enum.IntEnum):
 
 # device_id -> GPU codename
 # PVC/BMG: https://github.com/intel/intel-graphics-compiler/blob/master/inc/common/igfxfmid.h
-# LNL/PTL/WCL/CRI/NVL-P: intel/compute-runtime device_ids_configs_*.h
+# LNL/PTL/WCL/CRI/NVL-P/NVL-S/NVL-U: intel/compute-runtime
+# device_ids_configs_*.h, the product lists the driver itself recognises
 _DEVICE_ID_TO_CODENAME = {
     0x0BD0: XPUCodename.PVC,
     0x0BD4: XPUCodename.PVC,
@@ -93,6 +96,14 @@ _DEVICE_ID_TO_CODENAME = {
     0xD756: XPUCodename.NVL_P,
     0xD757: XPUCodename.NVL_P,
     0xD75F: XPUCodename.NVL_P,
+    # NVL-S and NVL-U: one header, device_ids_configs_nvls.h, declares both
+    # lists. Their ids interleave, so they are not grouped by product here.
+    0xD740: XPUCodename.NVL_S,
+    0xD741: XPUCodename.NVL_U,
+    0xD742: XPUCodename.NVL_U,
+    0xD743: XPUCodename.NVL_S,
+    0xD744: XPUCodename.NVL_S,
+    0xD745: XPUCodename.NVL_U,
 }
 
 _CODENAME_TO_ARCH = {
@@ -103,6 +114,10 @@ _CODENAME_TO_ARCH = {
     XPUCodename.WCL: XPUArch.Xe3,
     XPUCodename.CRI: XPUArch.Xe3P,
     XPUCodename.NVL_P: XPUArch.Xe3P,
+    # NVL-S and NVL-U are tagged IGFX_NVL_XE3G and sit in XE3_FAMILY, unlike
+    # NVL-P which is IGFX_NVL in XE3P_FAMILY.
+    XPUCodename.NVL_S: XPUArch.Xe3,
+    XPUCodename.NVL_U: XPUArch.Xe3,
 }
 
 
