@@ -535,8 +535,8 @@ def _identity(x: ComputeScalar) -> ComputeScalar:
 
 
 @cute.jit
-def _copy_float32(x: ComputeScalar) -> ComputeScalar:
-    return _math.round_float32(x)
+def _copy_float32(x: StorageScalar) -> ComputeScalar:
+    return _math.round_float32(x, round_to_odd=const_expr(x.__class__ is Float64))
 
 
 @cute.jit

@@ -493,7 +493,7 @@ def _run_conversion(
     if to_bool:
         compute = src.dtype
     elif round_f32:
-        # ATen's low-precision constructors take float.
+        # FP64 uses an odd FP32 bridge; other sources retain native FP32 rounding.
         compute = torch.float32
     elif _needs_int64_detour(src.dtype, target.dtype):
         compute = torch.int64
@@ -617,11 +617,12 @@ def _fill_cond(self: torch.Tensor, value: Number) -> bool:
 
 
 def _fill_impl(self: torch.Tensor, value: Number) -> torch.Tensor:
-    # Narrow floating fills compute in FP32.
-    compute = (
-        torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
-    )
-    # Box at compute precision to preserve FP64 constants.
+    compute = self.dtype
+    if compute in (torch.float16, torch.bfloat16):
+        if isinstance(value, (int, float)):
+            value = round_float(value, compute)
+        compute = torch.float32
+    # Match native Scalar conversion before boxing at launch precision.
     K.run(
         ops.get_fn("_fill"),
         ("fill_",),
