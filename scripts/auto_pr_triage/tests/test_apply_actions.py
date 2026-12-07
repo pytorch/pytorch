@@ -480,7 +480,7 @@ class ApplyMainTest(unittest.TestCase):
         )
         for artifact in ARTIFACTS:
             self.assertEqual(workflow.count(f"/{artifact}"), 2, artifact)
-        self.assertEqual(action.count("continue-on-error: true"), 3)
+        self.assertEqual(action.count("continue-on-error: true"), 2)
         self.assertIn("always() &&", action)
 
 
