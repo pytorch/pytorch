@@ -11996,7 +11996,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager = torch._dynamo.guards.RootGuardManager()
+        guard_manager = torch._C._dynamo.guards.RootGuardManager()
         guard_manager.add_lambda_guard(lambda L: isinstance(L["x"], int), [], None)
 
         def injected(x):
@@ -12021,7 +12021,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager_bool = torch._dynamo.guards.RootGuardManager()
+        guard_manager_bool = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_bool.add_lambda_guard(
             lambda L: isinstance(L["x"], bool), [], None
         )
@@ -12029,13 +12029,13 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def injected_bool(x: bool):
             return x + 102
 
-        guard_manager_int = torch._dynamo.guards.RootGuardManager()
+        guard_manager_int = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_int.add_lambda_guard(lambda L: isinstance(L["x"], int), [], None)
 
         def injected_int(x: int):
             return x + 42
 
-        guard_manager_tensor = torch._dynamo.guards.RootGuardManager()
+        guard_manager_tensor = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_tensor.add_lambda_guard(
             lambda L: isinstance(L["x"], torch.Tensor), [], None
         )
@@ -12043,7 +12043,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def injected_tensor(x: torch.Tensor):
             return x + 100
 
-        guard_manager_str = torch._dynamo.guards.RootGuardManager()
+        guard_manager_str = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_str.add_lambda_guard(lambda L: isinstance(L["x"], str), [], None)
 
         def injected_str(x: str):
@@ -12119,7 +12119,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager_bool = torch._dynamo.guards.RootGuardManager()
+        guard_manager_bool = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_bool.add_lambda_guard(
             lambda L: isinstance(L["x"], bool), ["isinstance(L['x'], bool)"], None
         )
@@ -14709,7 +14709,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         expected: typing.Optional[str] = None
 
     def test_guards_cse_pass_single(self):
-        from torch._dynamo.guards import PyExprCSEPass
+        from torch._dynamo._guard_codegen import PyExprCSEPass
 
         testcase = self.CSETestCase
         testcases = [
@@ -14753,7 +14753,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(expr, expected)
 
     def test_guards_cse_pass_multiple(self):
-        from torch._dynamo.guards import PyExprCSEPass
+        from torch._dynamo._guard_codegen import PyExprCSEPass
 
         testcase = self.CSETestCase
         testcases = [
@@ -14789,7 +14789,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(expr, expected)
 
     def test_guard_function_builder_with_cse(self):
-        from torch._dynamo.guards import build_guard_function
+        from torch._dynamo._guard_codegen import build_guard_function
 
         exprs = [
             "x[0].a < x[1].a * (3 - x[2].a)",
