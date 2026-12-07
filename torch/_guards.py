@@ -36,9 +36,9 @@ if TYPE_CHECKING:
 
     import sympy
 
+    from torch._dynamo._guard_check_specs import GuardCheckSpec
     from torch._dynamo.backends.distributed import DDPOptimizerContext
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.guards import GuardCheckSpec
     from torch._dynamo.output_graph import CodeOptions
     from torch._functorch._aot_autograd.schemas import ViewAndMutationMeta
     from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
@@ -975,7 +975,7 @@ class InvokeSubgraphReuseEntry:
 @dataclass
 class InvokeSubgraphReuseCondition:
     # Per flattened input VT: (InputTag, metadata).
-    #   (InputTag.TENSOR, TensorMetadata)
+    #   (InputTag.TENSOR, (Python type, TensorMetadata))
     #   (InputTag.SYMNODE, sym_num — same object implies same symbol)
     #   (InputTag.CONSTANT, value)
     #   (InputTag.OBJECT, None)
