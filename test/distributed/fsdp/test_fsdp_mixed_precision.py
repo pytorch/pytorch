@@ -36,7 +36,6 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
-    FSDPTest,
     FSDPTestContinuous,
     subtest_name,
     TransformerWithSharedParams,
@@ -333,11 +332,10 @@ class TestFSDPMixedPrecision(FSDPTestContinuous):
             expected_dtype = _CURRENT_FULL_PRECISION_PARAM_DTYPE
 
         for t in tensors:
-            self.assertEqual(
-                expected_dtype,
-                t.dtype,
-                lambda msg: f"{msg}\nExpected to reduce in {expected_dtype} but got tensors in {t.dtype}",
-            )
+            if expected_dtype != t.dtype:
+                raise AssertionError(
+                    f"Expected to reduce in {expected_dtype} but got tensors in {t.dtype}"
+                )
 
         return orig_reduce_scatter(*args, **kwargs)
 
@@ -1179,12 +1177,9 @@ class ModelWithIgnoredModule(nn.Module):
         return self.l2(self.ignored(self.l1(x)))
 
 
-class TestFSDPMixedPrecisionIgnoredModules(FSDPTest):
+class TestFSDPMixedPrecisionIgnoredModules(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @property
-    def world_size(self):
-        return 1
+    world_size = 1
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(1)
@@ -1374,12 +1369,9 @@ class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
         self.assertEqual(forward_inputs["l2_input_y"].dtype, torch.float32)
 
 
-class TestFSDPTrainEval(FSDPTest):
+class TestFSDPTrainEval(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @property
-    def world_size(self):
-        return 2
+    world_size = 2
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
