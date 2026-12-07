@@ -4118,11 +4118,11 @@ class CUDABlackwellPersistentTMATemplateConfigHeuristic(
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
         ):
-            # Measured on B200: once A and B exceed 64 MiB, 2-CTA tiles re-read
-            # B from DRAM at GROUP_M=8 and run faster with 16.
             if template_kwargs.get("TWO_CTAS"):
                 m, n, k = cast(MMKernelInputs, kernel_inputs).mnk_hinted()
                 if (m + n) * k * kernel_inputs.dtype().itemsize > 64 * 2**20:
+                    # Once A and B exceed 64 MiB, 2-CTA tiles re-read B from
+                    # DRAM at GROUP_M=8 and run faster with 16.
                     template_kwargs["GROUP_M"] = 16
             yield template_kwargs
 
