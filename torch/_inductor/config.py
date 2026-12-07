@@ -2854,10 +2854,10 @@ class triton:
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
 
-    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows
-    # with an outer reduction over B that keeps (G, F), e.g. a norm's weight
-    # gradient. NVIDIA only, tuned on B200. See Note [Mix-order reductions over
-    # row groups] in scheduler.py.
+    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows with an
+    # outer reduction over B that keeps (G, F), such as a norm's weight gradient. It
+    # was tuned on B200 and runs only on NVIDIA GPUs. See
+    # Note [Mix-order reductions over row groups] in scheduler.py.
     mix_order_reduction_row_groups = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
     )

@@ -638,7 +638,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             else self.should_use_persistent_reduction()
         )
         self.mix_order_reduction: bool = mix_order_reduction
-        # see Note [Mix-order reductions over row groups] in scheduler.py
+        # See Note [Mix-order reductions over row groups] in scheduler.py.
         if mix_order_row_groups < 1 or (
             mix_order_row_groups > 1 and not mix_order_reduction
         ):
@@ -775,7 +775,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
 
     def mix_order_splits(self) -> sympy.Expr:
-        """Splits of RSPLIT_SIZE rows per row group in a mix-order reduction."""
+        """Return the number of splits per row group, each of RSPLIT_SIZE rows."""
         rows = self.rsplit_size * self.mix_order_row_groups
         return (self.numels["x"] + rows - 1) // rows
 
@@ -3886,13 +3886,15 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _mix_order_split_size(numel_hint: int, num_sm: int, row_groups: int) -> int:
-        """Rows per split of numel_hint rows: about 8 programs per SM, in [16, 128]."""
+        """Return the rows per split of numel_hint rows, for about 8 programs per SM and
+        at most 128 splits per row group, clamped to [16, 128]."""
         programs_per_sm, min_split, max_split, max_group_splits = 8, 16, 128, 128
         split_size = max(
             last_power_of_2(numel_hint // (num_sm * programs_per_sm)), min_split
         )
         if row_groups > 1:
-            # the host's sum over many splits per group is slow: keep at most 128
+            # The host's sum over many splits per group is slow. The max_split cap still
+            # wins, so B = 65536 over G = 16 groups gets 512 splits.
             rows_per_group = numel_hint // row_groups
             group_split = next_power_of_2(ceildiv(rows_per_group, max_group_splits))
             split_size = max(split_size, group_split)
@@ -3949,7 +3951,7 @@ class SIMDScheduling(BaseScheduling):
             converted = subnode.extract_pw_from_reduction()
             converted.swap_pw_red_dimension()
             if row_groups > 1:
-                # the outer reduction visits the (B * G, F) rows of the row side
+                # The outer reduction visits the (B * G, F) rows of the row side.
                 converted.group = (converted.group[0], (numel, rnumel))
             converted_nodes.append(converted)
         node_schedule = self.generate_node_schedule(
