@@ -14553,7 +14553,7 @@ returns the reserved position as ``(seed, offset, intragraph_offset)``, three
 built-in CUDA and XPU random kernels use (``PhiloxCudaState`` and
 ``PhiloxXpuState`` in C++), so kernels
 built on it draw from the same stream as, and compose with, the built-in
-random operations. Only Philox-based generators (currently CUDA) support this
+random operations. Only Philox-based generators (currently CUDA and XPU) support this
 method.
 
 **What the reservation grants.** With ``effective_offset =
