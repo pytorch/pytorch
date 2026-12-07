@@ -5,9 +5,9 @@ This linter enforces test case requirements, including hardware classification
 declaration, test instantiation patterns, test method signatures, and
 supported decorators.
 
-A YAML allowlist tracks test files that are exempt from this linter's
+A JSON allowlist tracks test files that are exempt from this linter's
 requirements: ``refactor_required`` holds files that still violate the rules and
-must be migrated (rewritten by ``--regenerate``), ``skip_refactoring`` holds
+must be migrated (rewritten by ``--regenerate``), ``refactor_exempt`` holds
 files that will intentionally never be migrated. Files in either section are
 skipped silently; all other files must satisfy the requirements defined below.
 
@@ -17,8 +17,8 @@ skipped, so lintrunner (which only re-runs a linter for files matching its
 include_patterns) triggers the full run by passing the allowlist file.
 
 A file that cannot be parsed is reported as ``[parse_error]``. Such a file is
-never allowlisted, because an allowlist entry would hide the parse failure from
-every later run.
+never kept in either section, because an allowlist entry would hide the parse
+failure from every later run; ``--regenerate`` drops such entries.
 
 A test class is any class defining a `test*` method; detection is by the
 presence of test methods rather than by `TestCase` inheritance, which cannot
@@ -77,8 +77,6 @@ from functools import partial
 from pathlib import Path
 from typing import NamedTuple, TYPE_CHECKING
 
-import yaml
-
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -91,11 +89,12 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # Test files listed in this allowlist are exempt from test linter checks
-ALLOWLIST_PATH = Path(__file__).resolve().parent / "test_linter_allowlist.yaml"
+ALLOWLIST_PATH = Path(__file__).resolve().parent / "test_linter_allowlist.json"
 ALLOWLIST_REL_PATH = os.path.relpath(ALLOWLIST_PATH, REPO_ROOT)
 
 REFACTOR_REQUIRED = "refactor_required"
-SKIP_REFACTORING = "skip_refactoring"
+REFACTOR_EXEMPT = "refactor_exempt"
+ALLOWLIST_SECTIONS = (REFACTOR_REQUIRED, REFACTOR_EXEMPT)
 
 TEST_DIR = "test"
 FILE_NAME_PATTERNS = ("test_*.py", "*_test.py")
@@ -148,22 +147,56 @@ lint_msg = partial(
 
 @dataclass(frozen=True)
 class Allowlist:
-    """Test files exempt from the linter, split by migration intent."""
+    """Test files exempt from the linter, split by migration intent.
+
+    ``descriptions`` holds each section's own ``description`` field so that
+    ``--regenerate`` can write it back unchanged.
+    """
 
     refactor_required: frozenset[str] = frozenset()
-    skip_refactoring: frozenset[str] = frozenset()
+    refactor_exempt: frozenset[str] = frozenset()
+    descriptions: dict[str, str] = field(default_factory=dict)
 
     def __contains__(self, rel_path: str) -> bool:
-        return rel_path in self.refactor_required or rel_path in self.skip_refactoring
+        return rel_path in self.refactor_required or rel_path in self.refactor_exempt
 
 
 def _load_allowlist() -> Allowlist:
+    """Read the allowlist, rejecting malformed sections instead of exempting less."""
     if not ALLOWLIST_PATH.exists():
         return Allowlist()
-    data = yaml.safe_load(ALLOWLIST_PATH.read_text(encoding="utf-8")) or {}
+
+    data = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or set(data) != set(ALLOWLIST_SECTIONS):
+        raise ValueError(
+            f"{ALLOWLIST_REL_PATH}: expected exactly the sections "
+            f"{', '.join(ALLOWLIST_SECTIONS)}"
+        )
+
+    files: dict[str, frozenset[str]] = {}
+    descriptions: dict[str, str] = {}
+    for name in ALLOWLIST_SECTIONS:
+        section = data[name]
+        entries = section.get("files") if isinstance(section, dict) else None
+        if not isinstance(entries, list) or not all(
+            isinstance(e, str) for e in entries
+        ):
+            raise ValueError(
+                f"{ALLOWLIST_REL_PATH}: '{name}.files' must be a list of paths"
+            )
+        files[name] = frozenset(entries)
+        descriptions[name] = str(section.get("description") or "")
+
+    both = sorted(files[REFACTOR_REQUIRED] & files[REFACTOR_EXEMPT])
+    if both:
+        raise ValueError(
+            f"{ALLOWLIST_REL_PATH}: listed in both {REFACTOR_REQUIRED} and "
+            f"{REFACTOR_EXEMPT}: {', '.join(both)}"
+        )
     return Allowlist(
-        refactor_required=frozenset(data.get(REFACTOR_REQUIRED) or ()),
-        skip_refactoring=frozenset(data.get(SKIP_REFACTORING) or ()),
+        refactor_required=files[REFACTOR_REQUIRED],
+        refactor_exempt=files[REFACTOR_EXEMPT],
+        descriptions=descriptions,
     )
 
 
@@ -841,33 +874,45 @@ def check_file(filename: str) -> list[LintMessage]:
 
 
 def _save_allowlist(allowlist: Allowlist) -> None:
-    ALLOWLIST_PATH.write_text(
-        yaml.safe_dump(
-            {
-                REFACTOR_REQUIRED: sorted(allowlist.refactor_required),
-                SKIP_REFACTORING: sorted(allowlist.skip_refactoring),
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
+    data = {
+        name: {
+            "description": allowlist.descriptions.get(name, ""),
+            "files": sorted(files),
+        }
+        for name, files in (
+            (REFACTOR_REQUIRED, allowlist.refactor_required),
+            (REFACTOR_EXEMPT, allowlist.refactor_exempt),
+        )
+    }
+    ALLOWLIST_PATH.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _parses(rel_path: str) -> bool:
+    """True if a file still exists and parses."""
+    try:
+        ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+    return True
 
 
 def regenerate_allowlist() -> None:
     """Regenerate refactor_required from the linter's results on all test files.
 
-    skip_refactoring is preserved verbatim: those files are skipped, so the
-    linter cannot rediscover them, and the section records a hand-maintained
-    decision rather than debt.
+    refactor_exempt and both descriptions are carried over: those files are
+    skipped, so the linter cannot rediscover them. Exempt entries whose file was
+    deleted or no longer parses are dropped, since such an entry would hide the
+    failure from every later run.
     """
 
     # check_file() returns nothing for allowlisted files, which would drop every
     # existing entry; clear refactor_required so it is rebuilt from the linter's
     # real output rather than from its current contents.
     global _allowlist
-    skip_refactoring = _allowlist.skip_refactoring
-    previous = _allowlist.refactor_required
-    _allowlist = Allowlist(skip_refactoring=skip_refactoring)
+    previous = _allowlist
+    exempt = frozenset(path for path in previous.refactor_exempt if _parses(path))
+    dropped = sorted(previous.refactor_exempt - exempt)
+    _allowlist = Allowlist(refactor_exempt=exempt, descriptions=previous.descriptions)
 
     files = _discover_files()
     entries: list[str] = []
@@ -882,15 +927,17 @@ def regenerate_allowlist() -> None:
             entries.append(rel_path)
 
     new = Allowlist(
-        refactor_required=frozenset(entries), skip_refactoring=skip_refactoring
+        refactor_required=frozenset(entries),
+        refactor_exempt=exempt,
+        descriptions=previous.descriptions,
     )
-    added = sorted(new.refactor_required - previous)
-    removed = sorted(previous - new.refactor_required)
+    added = sorted(new.refactor_required - previous.refactor_required)
+    removed = sorted(previous.refactor_required - new.refactor_required)
 
     print(
         f"Checked {len(files)} test files; "
         f"{len(new.refactor_required)} require refactoring, "
-        f"{len(new.skip_refactoring)} skipped as not-to-refactor."
+        f"{len(new.refactor_exempt)} are exempt."
     )
     print(f"{REFACTOR_REQUIRED}: {len(added)} added, {len(removed)} removed.")
 
@@ -900,6 +947,8 @@ def regenerate_allowlist() -> None:
 
     for path in unparsable:
         print(f"  ! {path}: does not parse, not allowlisted")
+    for path in dropped:
+        print(f"  - {path}: missing or unparsable, dropped from {REFACTOR_EXEMPT}")
 
     _allowlist = new
     _save_allowlist(new)
@@ -919,7 +968,7 @@ def main() -> None:
     parser.add_argument(
         "--regenerate",
         action="store_true",
-        help="regenerate the allowlist from actual linter results",
+        help="regenerate refactor_required from actual linter results",
     )
     parser.add_argument(
         "filenames", nargs="*", help="paths to lint (all test files if omitted)"
