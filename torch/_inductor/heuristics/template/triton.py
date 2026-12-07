@@ -3959,9 +3959,14 @@ class CUDAMMTemplateConfigHeuristic(MMTemplateConfigMixin, CUDAConfigHeuristic):
         reaches only a fraction of memory bandwidth. Default-mode autotuning
         benchmarks it against aten.
         """
+        # This overrides get_template_configs because should_run is False outside
+        # max-autotune. Max-autotune, or a subclass whose should_run enables the
+        # stock configs, keeps the stock path.
         if (
             op_name != "bmm"
             or not config.bmm_small_template
+            or config.max_autotune
+            or config.max_autotune_gemm
             or self.should_run(kernel_inputs)
         ):
             yield from super().get_template_configs(kernel_inputs, op_name)
