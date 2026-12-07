@@ -170,6 +170,7 @@ _SKIP_PYTHON_BINDINGS = [
     "_reshape_alias",
     "replace_",  # only used by the functionalization pass, doesn't need to be exposed to python
     "copy",  # only used by the functionalization pass
+    "copy_out",  # hand-written, so the "generated" tag check below no longer skips it
     "fill.Tensor",  # only used by the functionalization pass
     "fill.Scalar",  # only used by the functionalization pass
     "lift.*",
