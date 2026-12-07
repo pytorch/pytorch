@@ -133,7 +133,9 @@ def get_freeable_input_buf(
 
     # create FreeableInputBuffer objects and add them to the returned dictionary
     name_to_freeable_input_buf: dict[str, FreeableInputBuffer] = dict()
-    for dep_name in dep_name_to_succ_nodes_for_ordering:
+    # An input referenced only by fake weak dependencies has no memory
+    # consumer and therefore no last-use node in the memory timeline.
+    for dep_name in dep_name_to_succ_nodes:
         name_to_freeable_input_buf[dep_name] = FreeableInputBuffer(
             dep_name,
             MemoryPlanningInfoForBuffer(
