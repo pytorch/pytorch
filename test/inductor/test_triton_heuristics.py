@@ -1836,6 +1836,7 @@ class TestTritonHeuristics(TestCase):
         hints = {"x": 4096, "r0_": 128}
         default = self._group_configs(hints)
         with (
+            patch.object(triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 0),
             patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 0),
         ):
             grouped = self._group_configs(hints, reduction_rule_group=True)
@@ -1849,12 +1850,31 @@ class TestTritonHeuristics(TestCase):
 
     def test_reduction_rule_group_one_warp_max_r(self):
         hints = {"x": 4096, "r0_": 128}
-        keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
-        self.assertIn((16, 128, 16), keys)
-        self.assertNotIn((16, 128, 1), keys)
-        with patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 128):
+        with patch.object(triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 0):
             keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
-        self.assertIn((16, 128, 1), keys)
+            self.assertIn((16, 128, 16), keys)
+            self.assertNotIn((16, 128, 1), keys)
+            with patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 128):
+                keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
+            self.assertIn((16, 128, 1), keys)
+
+    def test_reduction_rule_group_only_below(self):
+        hints = {"x": 4096, "r0_": 128}
+        for persistent in (False, True):
+            with patch.object(
+                triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 4096 * 128 + 1
+            ):
+                only = self._group_configs(hints, persistent, reduction_rule_group=True)
+            base = reduction_rules.group_starts(4096, 128, persistent)[0]
+            self.assertEqual(
+                self._keys(only),
+                [(base.XBLOCK, only[0].kwargs.get("R0_BLOCK"), base.num_warps)],
+            )
+            with patch.object(triton_heuristics, "_RULE_GROUP_ONLY_BELOW", 4096 * 128):
+                raced = self._group_configs(
+                    hints, persistent, reduction_rule_group=True
+                )
+            self.assertGreater(len(raced), 1)
 
     def test_pick_best_launcher_prefers_rule_group(self):
         from torch._inductor.runtime.triton_compat import Config
@@ -1925,6 +1945,154 @@ class TestTritonHeuristics(TestCase):
         tuner.heuristic_type = HeuristicType.PERSISTENT_REDUCTION
         self.assertIsNone(CachingAutotuner._rule_group_r0(tuner))
         self.assertFalse(reduction_rules.supported(None, signature, 100))
+
+    def test_rule_group_graph_iters(self):
+        tuner = types.SimpleNamespace(
+            inductor_meta={"reduction_rule_group_applied": True},
+            heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+            device_props=types.SimpleNamespace(type="cuda"),
+        )
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 16)
+        tuner.heuristic_type = HeuristicType.POINTWISE
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 0)
+        tuner.heuristic_type = HeuristicType.REDUCTION
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 16)
+        tuner.inductor_meta = {
+            "reduction_rule_group_applied": True,
+            "coordinate_descent_tuning": True,
+        }
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 0)
+        tuner.inductor_meta = {"reduction_rule_group": True}
+        self.assertEqual(CachingAutotuner._rule_group_graph_iters(tuner), 0)
+
+    def test_graph_capture_failure_times_kernel_eagerly(self):
+        calls = []
+
+        class Benchmarker:
+            def benchmark(self, fn, device, **kwargs):
+                calls.append("eager")
+                return 0.05
+
+            def benchmark_gpu_with_cuda_graph(self, fn, cudagraph_unroll, **kwargs):
+                calls.append("graph")
+                raise RuntimeError("capture failed")
+
+        tuner = types.SimpleNamespace(
+            custom_kernel=False,
+            inductor_meta={"reduction_rule_group_applied": True},
+            benchmark_failure_reasons={},
+            get_device_interface=lambda: None,
+            copy_args_to_cpu_if_needed=dict,
+            device_props=types.SimpleNamespace(type="cuda"),
+            _rule_group_graph_iters=lambda: 16,
+            _graph_failed=False,
+            _graph_timing=None,
+            lock=contextlib.nullcontext(),
+            fn=types.SimpleNamespace(__name__="k"),
+        )
+        launcher = types.SimpleNamespace(n_spills=0)
+        with (
+            patch.object(triton_heuristics, "benchmarker", Benchmarker()),
+            patch.object(triton_heuristics, "_RULE_GROUP_GRAPH_MAX_US", 0),
+            self.assertLogs(triton_heuristics.log, "WARNING"),
+        ):
+            self.assertEqual(CachingAutotuner.bench(tuner, launcher), 0.05)
+            self.assertEqual(CachingAutotuner.bench(tuner, launcher), 0.05)
+        self.assertEqual(calls, ["graph", "eager", "eager"])
+
+    def test_cpu_copies_forces_eager_for_whole_race(self):
+        modes = []
+
+        class Benchmarker:
+            def benchmark(self, fn, device, **kwargs):
+                modes.append("eager")
+                return 0.005
+
+            def benchmark_gpu_with_cuda_graph(self, fn, cudagraph_unroll, **kwargs):
+                modes.append("graph")
+                return 0.001
+
+        copy_calls = [0]
+
+        def copy_args(*args, **kwargs):
+            copy_calls[0] += 1
+            return {0: None} if copy_calls[0] == 1 else {}
+
+        tuner = types.SimpleNamespace(
+            custom_kernel=False,
+            inductor_meta={"reduction_rule_group_applied": True},
+            benchmark_failure_reasons={},
+            get_device_interface=lambda: None,
+            copy_args_to_cpu_if_needed=copy_args,
+            restore_args_from_cpu=lambda copies, *a, **kw: None,
+            device_props=types.SimpleNamespace(type="cuda"),
+            _rule_group_graph_iters=lambda: 16,
+            _graph_failed=False,
+            _graph_timing=None,
+            lock=contextlib.nullcontext(),
+            fn=types.SimpleNamespace(__name__="k"),
+        )
+        launcher = types.SimpleNamespace(n_spills=0)
+        with (
+            patch.object(triton_heuristics, "benchmarker", Benchmarker()),
+            patch.object(triton_heuristics, "_RULE_GROUP_GRAPH_MAX_US", 0),
+        ):
+            CachingAutotuner.bench(tuner, launcher)
+            self.assertTrue(tuner._graph_failed)
+            CachingAutotuner.bench(tuner, launcher)
+        self.assertEqual(modes, ["eager", "eager"])
+
+    def test_graph_capture_failure_reruns_race_eagerly(self):
+        class Launcher:
+            def __init__(self, config):
+                self.config = config
+
+        graph = {"a": 1.0, "b": 2.0, "c": 3.0}
+        eager = {"a": 9.0, "b": 8.0, "c": 7.0}
+
+        def race(fail, **kwargs):
+            launchers = [Launcher(name) for name in graph]
+            closed, benched = [], []
+
+            def bench(launcher):
+                name = launcher.config
+                benched.append(name)
+                if name == fail:
+                    tuner._graph_failed = True
+                if tuner._graph_failed:
+                    return eager[name]
+                return graph[name]
+
+            tuner = types.SimpleNamespace(
+                inductor_meta={"kernel_name": "k"},
+                compile_id=None,
+                is_backward=False,
+                launchers=launchers,
+                _rule_group_r0=lambda: None,
+                _rule_group_graph_iters=lambda: 16,
+                _graph_failed=False,
+                _graph_timing=None,
+                bench=bench,
+                _close_static_launcher=lambda launcher: closed.append(launcher.config),
+                coordesc_tuner=types.SimpleNamespace(
+                    cache_benchmark_result=lambda config, timing: None
+                ),
+                reset_to_zero_args=lambda: None,
+                benchmark_failure_reasons={},
+                fn=types.SimpleNamespace(__name__="k"),
+            )
+            tuner._benchmark_all_configs = functools.partial(
+                CachingAutotuner._benchmark_all_configs, tuner
+            )
+            timings = CachingAutotuner.benchmark_all_configs(tuner, **kwargs)
+            return {k.config: v for k, v in timings.items()}, closed, benched
+
+        # Losers stay loaded while graph timing may still fail.
+        self.assertEqual(race(None), (graph, [], ["a", "b", "c"]))
+        # A capture failure at "b" reruns the race eagerly, closing losers.
+        self.assertEqual(race("b"), (eager, ["a", "b"], ["a", "b", "c", "a", "b", "c"]))
+        # Incremental autotuning keeps every launcher.
+        self.assertEqual(race("b", keep_launchers=True)[1], [])
 
     def test_reduction_rule_group_keeps_batch_invariant_candidates(self):
         # Codegen sets deterministic along with batch_invariant.
