@@ -823,6 +823,41 @@ print(t.is_pinned())
         self.assertEqual(torch.accelerator.max_memory_allocated(), prev_max_allocated)
         self.assertEqual(torch.accelerator.max_memory_reserved(), prev_max_reserved)
 
+    def test_memory_allocated_and_reserved_fast_path(self):
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        def assert_matches_stats():
+            stats = torch.cuda.memory_stats()
+            with unittest.mock.patch.object(
+                torch._C,
+                "_cuda_memoryStats",
+                side_effect=AssertionError(
+                    "memory_allocated/memory_reserved should not build full memory stats"
+                ),
+            ):
+                allocated = torch.cuda.memory_allocated()
+                reserved = torch.cuda.memory_reserved()
+            self.assertEqual(allocated, stats["allocated_bytes.all.current"])
+            self.assertEqual(reserved, stats["reserved_bytes.all.current"])
+
+        assert_matches_stats()
+        t = torch.empty(1024, dtype=torch.float32, device="cuda")
+        assert_matches_stats()
+
+        if torch.cuda.get_allocator_backend() == "native":
+            pool = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool):
+                pooled = torch.empty(1024, dtype=torch.float32, device="cuda")
+                assert_matches_stats()
+            del pooled, pool
+            assert_matches_stats()
+
+        del t
+        gc.collect()
+        torch.cuda.empty_cache()
+        assert_matches_stats()
+
     def test_check_error(self):
         # Assert this call doesn't raise.
         torch.cuda.check_error(0)

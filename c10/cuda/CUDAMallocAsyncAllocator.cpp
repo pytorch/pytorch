@@ -833,6 +833,46 @@ struct CudaMallocAsyncAllocator : public CUDAAllocator {
     return stats;
   }
 
+  std::pair<int64_t, int64_t> getCurrentMemoryTotals(
+      c10::DeviceIndex device) override {
+    assertValidDevice(device);
+
+    uint64_t reserved_mem_current = 0;
+    uint64_t used_mem_current = 0;
+
+    std::lock_guard<std::mutex> lk(general_mutex);
+
+    if (devs_initialized_flags[device]) {
+      CUDAGuard g(device);
+
+      cudaMemPool_t mempool = nullptr;
+      C10_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&mempool, device));
+      C10_CUDA_CHECK(cudaMemPoolGetAttribute(
+          mempool, cudaMemPoolAttrReservedMemCurrent, &reserved_mem_current));
+      C10_CUDA_CHECK(cudaMemPoolGetAttribute(
+          mempool, cudaMemPoolAttrUsedMemCurrent, &used_mem_current));
+
+      auto get_graph_attr =
+          [device](cudaGraphMemAttributeType attr) -> uint64_t {
+        uint64_t value = 0;
+        cudaError_t err = cudaDeviceGetGraphMemAttribute(device, attr, &value);
+        if (err == cudaErrorNotSupported) {
+          (void)cudaGetLastError(); // clear the sticky error
+          return 0;
+        }
+        C10_CUDA_CHECK(err);
+        return value;
+      };
+      reserved_mem_current +=
+          get_graph_attr(cudaGraphMemAttrReservedMemCurrent);
+      used_mem_current += get_graph_attr(cudaGraphMemAttrUsedMemCurrent);
+    }
+
+    return {
+        static_cast<int64_t>(used_mem_current),
+        static_cast<int64_t>(reserved_mem_current)};
+  }
+
   void resetAccumulatedStats(c10::DeviceIndex device) override {
     assertValidDevice(device);
     TORCH_WARN_ONCE(
