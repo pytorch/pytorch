@@ -1,3 +1,4 @@
+import contextlib
 import math
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -18,7 +19,12 @@ from torch.distributed.tensor import DTensor
 
 from ._fsdp_api import _ReduceOp
 from ._fsdp_common import _to_dtype_if_needed
-from ._fsdp_param import FSDPParam, ShardedState
+from ._fsdp_param import (
+    alloc_storage as _alloc_storage,
+    free_storage as _free_storage,
+    FSDPParam,
+    ShardedState,
+)
 
 
 class AllGatherResult(NamedTuple):
@@ -32,6 +38,66 @@ class AllGatherResult(NamedTuple):
     # 1D flattened version of `param_all_gather_input_numels` saved to avoid
     # CPU overhead from recomputing
     all_gather_input_split_sizes: list[int]
+    # Kept alive until the all-gather finishes when it does not alias the output
+    all_gather_input: torch.Tensor | None = None
+    # Whether all_gather_output is parameter-major (see AllGather)
+    parameter_major: bool = False
+
+
+class ParameterMajorAllGatherOutput:
+    """
+    The output of a group's parameter-major all-gather, which the unsharded
+    parameters that view it keep as their storage across unshards. FSDP frees and
+    re-allocates its storage unless the comm ``owns_output``.
+    """
+
+    def __init__(self, comm: AllGather) -> None:
+        self.comm = comm
+        self.tensor: torch.Tensor | None = None
+
+    def acquire(
+        self, numel: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        if self.comm.owns_output:
+            tensor = self.comm.allocate((numel,), dtype=dtype, device=device)
+            if self.tensor is not None and (
+                tensor.data_ptr() != self.tensor.data_ptr()
+                or tensor.numel() != self.tensor.numel()
+                or tensor.dtype != self.tensor.dtype
+            ):
+                raise RuntimeError(
+                    f"{type(self.comm).__name__} owns its parameter-major all-gather "
+                    "output, which unsharded parameters view, so allocate() must "
+                    "return the same memory on every unshard"
+                )
+            if self.tensor is None:
+                self.tensor = tensor
+        elif self.tensor is None:
+            self.tensor = self.comm.allocate((numel,), dtype=dtype, device=device)
+            if not self.tensor.is_contiguous() or not (
+                self.tensor.untyped_storage().resizable()
+            ):
+                raise RuntimeError(
+                    f"{type(self.comm).__name__} writes a parameter-major output "
+                    "that FSDP owns, so allocate() must return a contiguous tensor "
+                    "with resizable storage; set owns_output to keep the memory"
+                )
+        else:
+            _alloc_storage(self.tensor)
+        if self.tensor.numel() != numel or self.tensor.dtype != dtype:
+            raise RuntimeError(
+                f"Expected the parameter-major all-gather output to keep {numel} "
+                f"{dtype} elements, got {self.tensor.numel()} {self.tensor.dtype}"
+            )
+        return self.tensor
+
+    def release(self) -> None:
+        if self.tensor is None:
+            return
+        if self.comm.owns_output:
+            self.comm.release_output(self.tensor)
+        else:
+            _free_storage(self.tensor)
 
 
 lib = torch.library.Library("fsdp", "FRAGMENT")
@@ -362,9 +428,11 @@ def foreach_all_gather(
     all_gather_stream: torch.Stream,
     device: torch.device,
     all_gather_comm: AllGather,
+    parameter_major_output: ParameterMajorAllGatherOutput | None = None,
 ) -> AllGatherResult | None:
     world_size, rank = group.size(), group.rank()
     device_handle = _get_device_handle(device.type)
+    current_stream = device_handle.current_stream()
     with device_handle.stream(all_gather_copy_in_stream):
         param_all_gather_inputs = _get_param_all_gather_inputs(fsdp_params)
         (
@@ -380,25 +448,56 @@ def foreach_all_gather(
             all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
         inp_split_sizes = [t.numel() for t in all_gather_inputs]
         all_gather_input_numel = sum(inp_split_sizes)
-        all_gather_output = all_gather_comm.allocate(
-            (all_gather_input_numel * world_size,), dtype=dtype, device=device
-        )
-        all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
-            all_gather_inputs,
-            all_gather_output,
-            inp_split_sizes,
-            all_gather_input_numel,
-            rank,
-        )
+        if parameter_major_output is None:
+            all_gather_output = all_gather_comm.allocate(
+                (all_gather_input_numel * world_size,), dtype=dtype, device=device
+            )
+            all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+                all_gather_inputs,
+                all_gather_output,
+                inp_split_sizes,
+                all_gather_input_numel,
+                rank,
+            )
+        else:
+            # Unsharded parameters keep viewing this output after reshard frees it
+            # on the current stream, so allocate it there too
+            with device_handle.stream(current_stream):
+                all_gather_output = parameter_major_output.acquire(
+                    all_gather_input_numel * world_size, dtype, device
+                )
+            # Rank r's shards are not contiguous in a parameter-major output, so
+            # the all-gather runs out of place
+            all_gather_input = torch.cat(all_gather_inputs)
         del param_all_gather_inputs
     all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    if parameter_major_output is not None:
+        # The unsharded parameters read the output on the current stream, which
+        # also (re)allocated its storage if FSDP owns it
+        all_gather_stream.wait_stream(current_stream)
     with device_handle.stream(all_gather_stream):
-        all_gather_work = all_gather_comm(
-            output_tensor=all_gather_output,
-            input_tensor=all_gather_input,
-            group=group,
-            async_op=async_op,
-        )
+        if parameter_major_output is None:
+            all_gather_work = all_gather_comm(
+                output_tensor=all_gather_output,
+                input_tensor=all_gather_input,
+                group=group,
+                async_op=async_op,
+            )
+        else:
+            # Unsharded parameters view the output, so the collective's write
+            # must not bump the version counter that autograd checks
+            with (
+                torch.autograd._unsafe_preserve_version_counter(all_gather_output)
+                if not all_gather_output.is_inference()
+                else contextlib.nullcontext()
+            ):
+                all_gather_work = all_gather_comm(
+                    output_tensor=all_gather_output,
+                    input_tensor=all_gather_input,
+                    group=group,
+                    async_op=async_op,
+                    input_split_sizes=inp_split_sizes,
+                )
         all_gather_event = all_gather_stream.record_event()
         return AllGatherResult(
             all_gather_output,
@@ -407,6 +506,8 @@ def foreach_all_gather(
             param_all_gather_input_dtypes,
             param_all_gather_input_numels,
             inp_split_sizes,
+            all_gather_input if parameter_major_output is not None else None,
+            parameter_major_output is not None,
         )
 
 
@@ -535,21 +636,33 @@ def _default_all_gather_output_fn(
         all_gather_output.view(world_size, -1), split_sizes, dim=1, out=split_outputs
     )
     for buffer, output, outer_size, drops_padding in reassembled:
-        chunks = buffer.view(world_size, outer_size, -1)
-        rows = output.view(outer_size, -1)
-        if not drops_padding:
-            torch.cat(chunks.unbind(0), dim=1, out=rows)
-        else:
-            # torch.chunk gives full chunks, at most one short chunk, then empty ones,
-            # so each row is num_full whole chunks and then the short chunk, if any
-            chunk_size = chunks.size(2)
-            num_full, short_size = divmod(rows.size(1), chunk_size)
-            full_size = num_full * chunk_size
-            rows[:, :full_size].view(outer_size, num_full, chunk_size).copy_(
-                chunks[:num_full].transpose(0, 1)
-            )
-            if short_size:
-                rows[:, full_size:].copy_(chunks[num_full, :, :short_size])
+        _copy_rank_major_rows(buffer, output, outer_size, drops_padding, world_size)
+
+
+def _copy_rank_major_rows(
+    buffer: torch.Tensor,
+    output: torch.Tensor,
+    outer_size: int,
+    drops_padding: bool,
+    world_size: int,
+) -> None:
+    """Copies one input's gathered chunks, rank-major in ``buffer``, into the rows
+    of ``output`` (step 2 of ``_default_all_gather_output_fn``)."""
+    chunks = buffer.view(world_size, outer_size, -1)
+    rows = output.view(outer_size, -1)
+    if not drops_padding:
+        torch.cat(chunks.unbind(0), dim=1, out=rows)
+        return
+    # torch.chunk gives full chunks, at most one short chunk, then empty ones,
+    # so each row is num_full whole chunks and then the short chunk, if any
+    chunk_size = chunks.size(2)
+    num_full, short_size = divmod(rows.size(1), chunk_size)
+    full_size = num_full * chunk_size
+    rows[:, :full_size].view(outer_size, num_full, chunk_size).copy_(
+        chunks[:num_full].transpose(0, 1)
+    )
+    if short_size:
+        rows[:, full_size:].copy_(chunks[num_full, :, :short_size])
 
 
 def _wait_all_gather(all_gather_result: AllGatherResult) -> None:
@@ -571,6 +684,9 @@ def foreach_all_gather_copy_out(
     all_gather_output_fn: Callable = _default_all_gather_output_fn,
 ) -> None:
     _wait_all_gather(all_gather_result)
+    if all_gather_result.parameter_major:
+        _parameter_major_copy_out(all_gather_result, fsdp_params, group.size())
+        return
     all_gather_output = all_gather_result.all_gather_output
     device, world_size = all_gather_output.device, group.size()
     outputs: list[torch.Tensor] = []
@@ -598,6 +714,71 @@ def foreach_all_gather_copy_out(
             outer_sizes=outer_sizes,
             world_size=world_size,
         )
+
+
+def _parameter_major_copy_out(
+    all_gather_result: AllGatherResult,
+    fsdp_params: list[FSDPParam],
+    world_size: int,
+) -> None:
+    """
+    Each input's gathered data is a slice of the parameter-major output. A plain
+    parameter with one input whose chunks are whole rows (``Shard(0)``) views its
+    slice from its first unshard on, so it needs no copy; the others copy theirs.
+    """
+    all_gather_output = all_gather_result.all_gather_output
+    device = all_gather_output.device
+    byte_views = all_gather_output.dtype == torch.uint8
+    copies: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+    offset = 0
+    for fsdp_param, numels, dtypes in zip(
+        fsdp_params,
+        all_gather_result.param_all_gather_input_numels,
+        all_gather_result.param_all_gather_input_dtypes,
+    ):
+        layouts = fsdp_param.all_gather_output_layouts
+        split_sizes = [
+            numel * dtype.itemsize if byte_views else numel
+            for numel, dtype in zip(numels, dtypes)
+        ]
+        slices = []
+        for split_size in split_sizes:
+            slices.append(all_gather_output[offset : offset + world_size * split_size])
+            offset += world_size * split_size
+        if fsdp_param.all_gather_outputs_view_group_output:
+            continue  # the collective wrote the unsharded data in place
+        if (
+            not fsdp_param.all_gather_outputs
+            and fsdp_param.sharded_state == ShardedState.SHARDED
+            and not hasattr(fsdp_param._sharded_local_tensor, "fsdp_post_all_gather")
+            and len(numels) == 1
+            and layouts[0].outer_size == 1
+            and not byte_views
+        ):
+            fsdp_param.view_group_all_gather_output(slices[0])
+            continue
+        fsdp_param.init_all_gather_outputs(numels, dtypes, world_size, device)
+        fsdp_param.alloc_all_gather_outputs()
+        for output, src, layout in zip(fsdp_param.all_gather_outputs, slices, layouts):
+            copies.append((output, src, layout.outer_size))
+    if not copies:
+        return
+    non_inference_outputs = tuple(t for t, _, _ in copies if not t.is_inference())
+    with torch.autograd._unsafe_preserve_version_counter(non_inference_outputs):
+        for output, src, outer_size in copies:
+            gathered = src.numel()
+            size = output.nbytes if byte_views else output.numel()
+            if outer_size == 1 and size >= gathered:
+                dst = output.view(torch.uint8) if byte_views else output
+                dst[:gathered].copy_(src)  # a smaller payload fills a prefix
+                continue
+            buffer = output.new_empty(
+                gathered // output.element_size() if byte_views else gathered
+            )
+            (buffer.view(torch.uint8) if byte_views else buffer).copy_(src)
+            _copy_rank_major_rows(
+                buffer, output, outer_size, size < gathered, world_size
+            )
 
 
 # Note [Reduce-scatter input fn]

@@ -220,6 +220,9 @@ class FSDPParam:
         DTensorSpec | None
     )  # set for DTensor params (SPMD or TP/EP)
     all_gather_outputs: list[torch.Tensor]  # 1D
+    # Whether all_gather_outputs view the group's parameter-major all-gather output,
+    # whose storage the group, not this parameter, allocates and frees
+    all_gather_outputs_view_group_output: bool
     _default_all_gather_output_layouts: tuple[_AllGatherOutputLayout, ...]
     # All-gather extension attributes, describing the latest all_gather_inputs call
     _all_gather_metadata: Any | None
@@ -265,6 +268,7 @@ class FSDPParam:
             self._init_sharded_post_forward_param_metadata(param)
         self._init_extensions()
         self.all_gather_outputs: list[torch.Tensor] = []
+        self.all_gather_outputs_view_group_output = False
         self._param_fqn: str | None = None  # prefixed from root module
         # TODO: Remove this padding logic once DTensor pads the local tensor:
         # https://github.com/pytorch/pytorch/issues/113045
@@ -988,7 +992,7 @@ class FSDPParam:
             unsharded_tensor,
             self._orig_size,
             self._contiguous_orig_stride,
-            storage_offset=0,
+            storage_offset=unsharded_tensor.storage_offset(),
         )
         if self.is_spmd_types:
             pass  # keep as plain tensor; spmd_types restored before module compute
@@ -1175,12 +1179,26 @@ class FSDPParam:
         return _from_local_no_grad(tensor, post_forward_sharding_spec)
 
     def alloc_all_gather_outputs(self) -> None:
+        if self.all_gather_outputs_view_group_output:
+            return
         for tensor in self.all_gather_outputs:
             alloc_storage(tensor)
 
     def free_all_gather_outputs(self) -> None:
+        if self.all_gather_outputs_view_group_output:
+            return
         for tensor in self.all_gather_outputs:
             free_storage(tensor)
+
+    def view_group_all_gather_output(self, output: torch.Tensor) -> None:
+        """Makes the unsharded parameter view ``output``, its slice of the group's
+        parameter-major all-gather output, instead of a buffer of its own."""
+        if self.all_gather_outputs:
+            raise AssertionError(
+                f"{self._display_name} already has all-gather outputs to copy into"
+            )
+        self.all_gather_outputs = [output]
+        self.all_gather_outputs_view_group_output = True
 
     def free_unsharded_param(self) -> None:
         self.free_all_gather_outputs()

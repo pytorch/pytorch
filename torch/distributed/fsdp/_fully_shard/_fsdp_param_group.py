@@ -35,6 +35,7 @@ from ._fsdp_collectives import (
     foreach_all_gather,
     foreach_all_gather_copy_out,
     foreach_reduce,
+    ParameterMajorAllGatherOutput,
     ProcessGroupAllocAllGather,
     ProcessGroupAllocReduceScatter,
     ReduceScatter,
@@ -327,6 +328,9 @@ class FSDPParamGroup:
         # - CUDA events for stream synchronization
         # Holds the all-gather output buffer, sync objects, and metadata
         self._all_gather_result: AllGatherResult | None = None
+        self._parameter_major_all_gather_output: (
+            ParameterMajorAllGatherOutput | None
+        ) = None
         # Holds the reduce-scatter/all-reduce view-out CUDA event that marks the end of
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
@@ -514,7 +518,31 @@ class FSDPParamGroup:
                 *self.comm_ctx.get_all_gather_streams(async_op, self._training_state),
                 self.device,
                 self._all_gather_comm,
+                self._get_parameter_major_all_gather_output(),
             )
+
+    def _get_parameter_major_all_gather_output(
+        self,
+    ) -> ParameterMajorAllGatherOutput | None:
+        output = self._parameter_major_all_gather_output
+        comm = self._all_gather_comm
+        if output is not None:
+            if output.comm is not comm:
+                raise RuntimeError(
+                    "Unsharded parameters view the output of the parameter-major "
+                    "all-gather comm that was installed at their first unshard, so "
+                    "the all-gather comm cannot be replaced afterward"
+                )
+            return output
+        if not comm.writes_parameter_major_output:
+            return None
+        if self._use_post_forward_mesh:
+            raise NotImplementedError(
+                "A parameter-major all-gather comm does not support resharding to "
+                "a smaller mesh after forward yet"
+            )
+        self._parameter_major_all_gather_output = ParameterMajorAllGatherOutput(comm)
+        return self._parameter_major_all_gather_output
 
     @_disable_functorch_if_active
     def wait_for_unshard(self):
@@ -1143,6 +1171,12 @@ class FSDPParamGroup:
                 self._all_gather_result = None
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
+            if (
+                output := self._parameter_major_all_gather_output
+            ) is not None and not any(
+                fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
+            ):
+                output.release()
             self._sharded_state = ShardedState.SHARDED
 
     def _to_sharded_post_forward(self):
