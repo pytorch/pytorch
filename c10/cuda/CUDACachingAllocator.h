@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/ArrayRef.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Registry.h>
 
@@ -14,9 +15,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace c10 {
 
@@ -110,6 +113,30 @@ using OomRejectionObserver = std::function<void(
     size_t alloc_size,
     size_t total_allocated,
     size_t device_total)>;
+
+struct ReclaimContext {
+  c10::DeviceIndex device;
+  cudaStream_t stream;
+  size_t requested_size;
+  size_t alloc_size;
+  size_t total_reserved;
+  std::optional<size_t> allowed_memory_maximum;
+};
+
+struct ReclaimCandidate {
+  size_t id;
+  cudaStream_t stream;
+  size_t size;
+  size_t reclaimable_bytes;
+  size_t age;
+  bool is_expandable;
+  bool is_small_pool;
+  bool is_whole_segment;
+};
+
+using AllocFailReclaimHook = std::function<std::vector<size_t>(
+    const ReclaimContext&,
+    c10::ArrayRef<ReclaimCandidate>)>;
 
 struct ShareableHandle {
   ptrdiff_t offset;
@@ -279,6 +306,11 @@ class CUDAAllocator : public DeviceAllocator {
   }
   virtual void attachOutOfMemoryObserver(OutOfMemoryObserver observer) = 0;
   virtual void attachOomRejectionObserver(OomRejectionObserver observer) = 0;
+  virtual void setAllocFailReclaimHook(AllocFailReclaimHook /*hook*/) {
+    TORCH_WARN_ONCE(
+        name(),
+        " does not support alloc-fail reclaim hooks; the hook is ignored.");
+  }
 
   // Attached AllocatorTraceTracker callbacks will be called while the
   // per-device allocator lock is held. Any additional locks taken from within
@@ -548,6 +580,10 @@ inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
 
 inline void attachOomRejectionObserver(OomRejectionObserver observer) {
   get()->attachOomRejectionObserver(std::move(observer));
+}
+
+inline void setAllocFailReclaimHook(AllocFailReclaimHook hook) {
+  get()->setAllocFailReclaimHook(std::move(hook));
 }
 
 inline void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {

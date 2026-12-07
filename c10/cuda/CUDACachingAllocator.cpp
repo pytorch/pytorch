@@ -693,6 +693,12 @@ struct ExpandableSegment {
     return rangeFromHandles(begin, end);
   }
 
+  size_t unmappableBytes(SegmentRange range) {
+    auto begin = segmentRight(range.ptr);
+    auto end = segmentLeft(range.ptr + range.size);
+    return begin >= end ? 0 : (end - begin) * segment_size_;
+  }
+
   // Setup IPC sharing for range.
   // Returns the (larger) range that was actually shared.
   // Serializes data to std::ostream that can be passed to the
@@ -1172,6 +1178,9 @@ struct ExpandableSegment {
   }
   SegmentRange unmap(SegmentRange range) {
     return SegmentRange(nullptr, 0);
+  }
+  size_t unmappableBytes(SegmentRange range) {
+    return 0;
   }
   SegmentRange share(SegmentRange range, std::ostream& ss) {
     return SegmentRange(nullptr, 0);
@@ -1688,6 +1697,8 @@ class DeviceCachingAllocator {
   std::vector<OutOfMemoryObserver> oom_observers_;
   std::vector<OomRejectionObserver> oom_rejection_observers_;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+
   std::vector<AllocatorTraceTracker> trace_trackers_;
 
   // mapping from block to a stream_set, containing streams on which the block
@@ -1818,6 +1829,11 @@ class DeviceCachingAllocator {
 
   void attachOomRejectionObserver(OomRejectionObserver observer) {
     oom_rejection_observers_.emplace_back(std::move(observer));
+  }
+
+  void setAllocFailReclaimHook(AllocFailReclaimHook hook) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    alloc_fail_reclaim_hook_ = std::move(hook);
   }
 
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
@@ -1988,13 +2004,21 @@ class DeviceCachingAllocator {
           block_found = alloc_block(params, false, context, lock);
         }
 
+        bool hook_retried = false;
+        if (!block_found && alloc_fail_reclaim_hook_ &&
+            C10_LIKELY(!is_capture_context()) &&
+            run_alloc_fail_reclaim_hook(params, context, lock)) {
+          hook_retried = true;
+          block_found = alloc_block(params, true, context, lock);
+        }
+
         // Free all non-split cached blocks and retry alloc. Only skip this
         // during actual graph capture; user mempools should be able to reclaim
         // cached memory.
         if (!block_found && C10_LIKELY(!is_capture_context())) {
           release_cached_blocks(context, {0, 0});
           drain_deferred_custom_frees_outside_lock(lock);
-          block_found = alloc_block(params, true, context, lock);
+          block_found = alloc_block(params, !hook_retried, context, lock);
         }
       }
     }
@@ -4638,6 +4662,110 @@ class DeviceCachingAllocator {
     return true;
   }
 
+  void collect_reclaim_candidates(
+      BlockPool& pool,
+      bool is_small_pool,
+      std::vector<Block*>& blocks,
+      std::vector<ReclaimCandidate>& candidates) {
+    for (Block* block : pool.blocks) {
+      const bool is_expandable = block->expandable_segment_ != nullptr;
+      size_t reclaimable = 0;
+      if (is_expandable) {
+        reclaimable = block->expandable_segment_->unmappableBytes(
+            SegmentRange{block->ptr, block->size});
+      } else if (!block->is_split()) {
+        reclaimable = block->size;
+      }
+      if (reclaimable == 0) {
+        continue;
+      }
+      candidates.push_back(ReclaimCandidate{
+          blocks.size(),
+          block->stream,
+          block->size,
+          reclaimable,
+          block->gc_count(),
+          is_expandable,
+          is_small_pool,
+          covers_whole_segment(block)});
+      blocks.push_back(block);
+    }
+  }
+
+  static bool covers_whole_segment(const Block* block) {
+    auto unmapped_or_null = [](const Block* b) {
+      return b == nullptr || !b->mapped;
+    };
+    return unmapped_or_null(block->prev) && unmapped_or_null(block->next);
+  }
+
+  size_t release_reclaim_candidate(
+      Block* block,
+      const std::shared_ptr<GatheredContext>& context) {
+    const size_t before = total_allocated_memory;
+    if (!block->expandable_segment_) {
+      release_block(block, context);
+      return before - total_allocated_memory;
+    }
+    unmap_block(block, context);
+    if (!block->prev && !block->next) {
+      release_expandable_segment(block);
+    }
+    return before - total_allocated_memory;
+  }
+
+  std::vector<size_t> call_alloc_fail_reclaim_hook(
+      const ReclaimContext& reclaim_context,
+      c10::ArrayRef<ReclaimCandidate> candidates) {
+    try {
+      return alloc_fail_reclaim_hook_(reclaim_context, candidates);
+    } catch (const std::exception& e) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release: ",
+          e.what());
+    } catch (...) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release.");
+    }
+    return {};
+  }
+
+  bool run_alloc_fail_reclaim_hook(
+      const AllocParams& p,
+      const std::shared_ptr<GatheredContext>& context,
+      std::unique_lock<std::recursive_mutex>& lock) {
+    auto drain_deferred_frees = c10::make_scope_exit(
+        [&]() { drain_deferred_custom_frees_outside_lock(lock); });
+    std::vector<Block*> blocks;
+    std::vector<ReclaimCandidate> candidates;
+    collect_reclaim_candidates(large_blocks, false, blocks, candidates);
+    collect_reclaim_candidates(small_blocks, true, blocks, candidates);
+    if (candidates.empty()) {
+      return false;
+    }
+    const ReclaimContext reclaim_context{
+        device_id,
+        p.stream(),
+        p.size(),
+        p.alloc_size,
+        total_allocated_memory,
+        allowed_memory_maximum};
+    const std::vector<size_t> chosen =
+        call_alloc_fail_reclaim_hook(reclaim_context, candidates);
+    std::vector<bool> released(blocks.size(), false);
+    size_t freed = 0;
+    for (const size_t id : chosen) {
+      if (id >= blocks.size() || released[id]) {
+        continue;
+      }
+      released[id] = true;
+      freed += release_reclaim_candidate(blocks[id], context);
+    }
+    return freed > 0;
+  }
+
   /**
    * If mempool_id is {0,0} (the default pool) and there are no
    * currently capturing memory pools, free the default pool's blocks
@@ -5124,6 +5252,8 @@ class NativeCachingAllocator : public CUDAAllocator {
   // allows this allocator to be turned on and off programmatically
   bool enable_ = true;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+
   // Shard allocation region to have independent mutexes to reduce contention.
   static constexpr size_t kNumMutexShard = 67;
 
@@ -5177,6 +5307,10 @@ class NativeCachingAllocator : public CUDAAllocator {
       for (const auto i : c10::irange(size, device_count)) {
         device_allocator[i] = std::make_unique<DeviceCachingAllocator>(
             static_cast<c10::DeviceIndex>(i));
+        if (alloc_fail_reclaim_hook_) {
+          device_allocator[i]->setAllocFailReclaimHook(
+              alloc_fail_reclaim_hook_);
+        }
       }
     }
   }
@@ -5426,6 +5560,13 @@ class NativeCachingAllocator : public CUDAAllocator {
   void attachOomRejectionObserver(OomRejectionObserver observer) override {
     for (auto& allocator : device_allocator) {
       allocator->attachOomRejectionObserver(observer);
+    }
+  }
+
+  void setAllocFailReclaimHook(AllocFailReclaimHook hook) override {
+    alloc_fail_reclaim_hook_ = hook;
+    for (auto& allocator : device_allocator) {
+      allocator->setAllocFailReclaimHook(hook);
     }
   }
 
