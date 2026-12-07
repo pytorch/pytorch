@@ -1182,10 +1182,6 @@ class FSDPParam:
         for tensor in self.all_gather_outputs:
             alloc_storage(tensor)
 
-    def init_comm_owned_all_gather_output(self, output: torch.Tensor) -> None:
-        self.all_gather_outputs = [output]
-        self.all_gather_outputs_owned_by_comm = True
-
     def free_all_gather_outputs(self) -> None:
         if self.all_gather_outputs_owned_by_comm:
             return

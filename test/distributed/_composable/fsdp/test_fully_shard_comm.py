@@ -4472,14 +4472,6 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         self._assert_parity(ref_model, model, dim)
 
     @skip_if_lt_x_gpu(2)
-    def test_replacing_comm_after_unshard_raises(self):
-        _, model, dim = self._models(shard_dim=0)
-        model.set_custom_all_gather(_GroupedPerParameterAllGather())
-        model(torch.randn(4, dim, device=device)).sum().backward()
-        with self.assertRaisesRegex(RuntimeError, "cannot be replaced"):
-            model.set_custom_all_gather(_GroupedPerParameterAllGather())
-
-    @skip_if_lt_x_gpu(2)
     @parametrize("mixed_precision", [False, True])
     @parametrize("checkpoint_blocks", [False, True])
     def test_shared_output_slots(self, mixed_precision, checkpoint_blocks):

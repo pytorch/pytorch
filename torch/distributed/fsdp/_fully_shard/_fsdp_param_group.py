@@ -545,7 +545,8 @@ class FSDPParamGroup:
             (sum(numels),), dtype=dtype, device=self.device
         )
         for fsdp_param, view in zip(fsdp_params, torch.split(output, numels)):
-            fsdp_param.init_comm_owned_all_gather_output(view)
+            fsdp_param.all_gather_outputs = [view]
+            fsdp_param.all_gather_outputs_owned_by_comm = True
         self._parameter_major_output = output
         return output
 
