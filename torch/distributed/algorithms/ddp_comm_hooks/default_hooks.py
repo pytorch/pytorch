@@ -88,7 +88,7 @@ def _compress_hook(
         return decompress(grad)
 
     work = dist.all_reduce(compressed_tensor, group=group_to_use, async_op=True)
-    if dtype == torch.float16 and compressed_tensor.is_cuda and group_to_use is not None:
+    if compressed_tensor.is_cuda and group_to_use is not None:
         nccl2 = getattr(dist, "ProcessGroupNCCL2", None)
         if (
             nccl2 is not None

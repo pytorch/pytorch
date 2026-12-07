@@ -794,14 +794,32 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
     def test_fp16_ddp_hook_releases_compressed_storage(self) -> None:
+        self._check_ddp_hook_releases_compressed_storage(torch.float16)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_bf16_ddp_hook_releases_compressed_storage(self) -> None:
+        # Check both devices before either rank enters the collective.
+        for rank in range(self.world_size):
+            with torch.cuda.device(rank):
+                if not torch.cuda.is_bf16_supported():
+                    self.skipTest("requires BF16 support on both CUDA devices")
+        self._check_ddp_hook_releases_compressed_storage(torch.bfloat16)
+
+    def _check_ddp_hook_releases_compressed_storage(self, dtype: torch.dtype) -> None:
         from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
         from torch.multiprocessing.reductions import StorageWeakRef
 
+        compress_hook = (
+            default_hooks.fp16_compress_hook
+            if dtype == torch.float16
+            else default_hooks.bf16_compress_hook
+        )
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         with mock.patch.dict(
             os.environ,
-            {"TORCH_NCCL_BLOCKING_WAIT": "0", "TORCH_FR_BUFFER_SIZE": "0"},
+            {"TORCH_NCCL_BLOCKING_WAIT": "0"},
         ):
             dist.init_process_group(
                 "nccl2",
@@ -816,7 +834,7 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
             observations = []
 
             def track_all_reduce(tensor, *, group, async_op):
-                self.assertEqual(tensor.dtype, torch.float16)
+                self.assertEqual(tensor.dtype, dtype)
                 self.assertTrue(async_op)
                 storage = StorageWeakRef(tensor.untyped_storage())
                 before = group._get_sequence_number_for_group()
@@ -830,7 +848,7 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
                 # Keep only a weak storage reference. Mock call history would
                 # otherwise retain the compressed tensor.
                 with mock.patch.object(dist, "all_reduce", new=track_all_reduce):
-                    return default_hooks.fp16_compress_hook(group, bucket)
+                    return compress_hook(group, bucket)
 
             model = torch.nn.parallel.DistributedDataParallel(
                 torch.nn.Linear(256, 256, bias=False, device=device),
@@ -851,7 +869,9 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
             grad = model.module.weight.grad
             minimum, maximum = torch.aminmax(grad)
             self.assertEqual((minimum.item(), maximum.item()), (1.5, 1.5))
-            self.assertTrue(storage.expired(), "FP16 hook retained compressed storage")
+            self.assertTrue(
+                storage.expired(), f"{dtype} hook retained compressed storage"
+            )
         finally:
             dist.destroy_process_group()
 
