@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <stdexcept>
@@ -358,6 +359,16 @@ static const std::vector<OperatorGeneratorArgs> opGenArgs{
         [](Stack& stack) {
           double d = 0;
           pop(stack, d);
+          TORCH_CHECK(
+              !std::isnan(d), 
+                "ValueError: cannot convert float NaN to integer");
+          TORCH_CHECK(
+              std::isfinite(d),
+              "OverflowError: cannot convert float infinity to integer");
+          TORCH_CHECK(
+              d >= static_cast<double>(std::numeric_limits<int64_t>::min()) &&
+                  d < static_cast<double>(std::numeric_limits<int64_t>::max()),
+              "OverflowError: float out of range for int64");
           push(stack, static_cast<int64_t>(d));
         },
         aliasAnalysisFromSchema()),
