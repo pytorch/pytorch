@@ -502,7 +502,8 @@ struct mse_functor {
 struct mse_backward_functor {
   template <typename T, typename A>
   inline T operator()(const T a, const T b, const T c, const A alpha) {
-    return static_cast<T>(alpha * (a - b) * c);
+    using op_t = c10::metal::opmath_t<T>;
+    return static_cast<T>(alpha * (op_t(a) - op_t(b)) * op_t(c));
   }
 };
 

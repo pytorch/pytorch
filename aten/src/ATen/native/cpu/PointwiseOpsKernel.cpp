@@ -199,7 +199,42 @@ void smooth_l1_backward_cpu_kernel(TensorIterator& iter, const Scalar& norm, dou
 
 void huber_backward_cpu_kernel(TensorIterator& iter, const Scalar& norm, double delta) {
   ScalarType dtype = iter.dtype(0);
-  AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, dtype, "huber_backward_cpu_out", [&] {
+  if (at::isReducedFloatingType(dtype)) {
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(dtype, "huber_backward_cpu_out", [&]() {
+    auto norm_val = norm.to<float>();
+    float delta_val(delta);
+    auto norm_val_vec = Vectorized<float>(norm_val);
+    auto delta_val_vec = Vectorized<float>(delta_val);
+    const auto neg_1_vec = Vectorized<float>(-1);
+    const auto zero_vec = Vectorized<float>(0);
+    const auto pos_1_vec = Vectorized<float>(1);
+    auto grad_vec = [=](Vectorized<float> x, Vectorized<float> grad_output) {
+      const auto pos_or_neg_1_vec = Vectorized<float>::blendv(neg_1_vec, pos_1_vec, x > zero_vec);
+      const auto output = Vectorized<float>::blendv(x, pos_or_neg_1_vec * delta_val_vec, x.abs() >= delta_val_vec);
+      return norm_val_vec * output * grad_output;
+    };
+    cpu_kernel_vec(iter,
+      [=](scalar_t input, scalar_t target, scalar_t grad_output) -> scalar_t {
+        const auto x = float(input) - float(target);
+        if (x <= -delta_val) {
+          return -norm_val * float(grad_output) * delta_val;
+        } else if (x >= delta_val) {
+          return norm_val * float(grad_output) * delta_val;
+        } else {
+          return norm_val * x * float(grad_output);
+        }
+      },
+      [=](Vectorized<scalar_t> input, Vectorized<scalar_t> target, Vectorized<scalar_t> grad_output) -> Vectorized<scalar_t> {
+        auto [input0, input1] = convert_to_float(input);
+        auto [target0, target1] = convert_to_float(target);
+        auto [grad_output0, grad_output1] = convert_to_float(grad_output);
+        return convert_from_float<scalar_t>(grad_vec(input0 - target0, grad_output0), grad_vec(input1 - target1, grad_output1));
+      }
+    );
+  });
+    return;
+  }
+  AT_DISPATCH_FLOATING_TYPES(dtype, "huber_backward_cpu_out", [&] {
     auto norm_val = norm.to<scalar_t>();
     scalar_t delta_val(delta);
     auto norm_val_vec = Vectorized<scalar_t>(norm_val);
@@ -238,7 +273,25 @@ void huber_backward_cpu_kernel(TensorIterator& iter, const Scalar& norm, double 
 
 void mse_backward_cpu_kernel(TensorIterator& iter, const Scalar& value) {
   ScalarType dtype = iter.dtype(0);
-  AT_DISPATCH_ALL_TYPES_AND2(kHalf, kBFloat16, dtype, "mse_backward_cpu_out", [&] {
+  if (at::isReducedFloatingType(dtype)) {
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(dtype, "mse_backward_cpu_out", [&]() {
+      auto scalar_val = value.to<float>();
+      auto scalar_vec = Vectorized<float>(scalar_val);
+      cpu_kernel_vec(
+          iter,
+          [=](scalar_t self_val, scalar_t t1_val, scalar_t t2_val) -> scalar_t {
+            return scalar_val * (float(self_val) - float(t1_val)) * float(t2_val);
+          },
+          [=](Vectorized<scalar_t> self_vec, Vectorized<scalar_t> t1_vec, Vectorized<scalar_t> t2_vec) {
+            auto [self0, self1] = convert_to_float(self_vec);
+            auto [t10, t11] = convert_to_float(t1_vec);
+            auto [t20, t21] = convert_to_float(t2_vec);
+            return convert_from_float<scalar_t>(scalar_vec * (self0 - t10) * t20, scalar_vec * (self1 - t11) * t21);
+          });
+    });
+    return;
+  }
+  AT_DISPATCH_ALL_TYPES(dtype, "mse_backward_cpu_out", [&] {
     scalar_t scalar_val = value.to<scalar_t>();
     auto scalar_vec = Vectorized<scalar_t>(scalar_val);
     cpu_kernel_vec(
