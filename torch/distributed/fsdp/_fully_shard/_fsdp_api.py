@@ -170,9 +170,12 @@ class AllGather(Comm):
     an int). For such a group, FSDP calls ``allocate`` once, and the unsharded
     parameters view that output, which stays the comm's memory: FSDP passes it
     to every all-gather of the group, gathering out of place, and calls
-    ``release_output`` on reshard unless the unsharded storage is kept (see
-    ``set_keep_unsharded_storage``). Other groups get the rank-major call,
-    without ``input_split_sizes``. One such comm instance serves one group.
+    ``release_output`` once the group no longer reads it: on reshard, or after
+    dropping an all-gather that a sharded group never used, unless the unsharded
+    storage is kept (see ``set_keep_unsharded_storage``). Other groups get the
+    rank-major call, without ``input_split_sizes``. One such comm instance serves
+    one group, but instances may share memory between groups that are never
+    unsharded at the same time.
     """
 
     supports_parameter_major_output: bool = False

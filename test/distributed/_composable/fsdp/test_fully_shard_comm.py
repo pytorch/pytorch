@@ -4314,6 +4314,50 @@ class _GroupedPerParameterAllGather(AllGather):
         self.num_releases += 1
 
 
+class _OutputSlots:
+    """Output slots shared by FSDP groups that are never unsharded at the same
+    time, like MORI's registered output pool. A group leases its slot from its
+    all-gather until ``release_output``, and the next all-gather into the slot
+    waits for the previous holder's last use."""
+
+    def __init__(self, num_slots: int) -> None:
+        self.tensors: list[torch.Tensor | None] = [None] * num_slots
+        self.holders: list[object | None] = [None] * num_slots
+        self.last_uses: list[torch.Event | None] = [None] * num_slots
+
+
+class _SlotAllGather(_GroupedPerParameterAllGather):
+    def __init__(self, slots: _OutputSlots, index: int) -> None:
+        super().__init__()
+        self.slots = slots
+        self.index = index
+
+    def allocate(self, size, *, dtype, device):
+        tensors, i = self.slots.tensors, self.index
+        if tensors[i] is None:
+            tensors[i] = torch.empty(*size, dtype=dtype, device=device)
+        if tensors[i].shape != torch.Size(size):
+            raise AssertionError("groups sharing a slot must have the same size")
+        return tensors[i]
+
+    def __call__(self, *args, input_split_sizes=None, **kwargs):
+        slots, i = self.slots, self.index
+        if input_split_sizes is not None:
+            if slots.holders[i] not in (None, self):
+                raise RuntimeError(f"slot {i} is leased by another group")
+            slots.holders[i] = self
+            if slots.last_uses[i] is not None:
+                torch.accelerator.current_stream().wait_event(slots.last_uses[i])
+        return super().__call__(*args, input_split_sizes=input_split_sizes, **kwargs)
+
+    def release_output(self, output_tensor):
+        super().release_output(output_tensor)
+        slots, i = self.slots, self.index
+        if slots.holders[i] is self:
+            slots.holders[i] = None
+            slots.last_uses[i] = torch.accelerator.current_stream().record_event()
+
+
 class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
@@ -4347,6 +4391,15 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         for module, comm in zip([*list(model)[:3], model], comms):
             module.set_custom_all_gather(comm)
         return comms
+
+    def _set_slot_comms(self, model) -> _OutputSlots:
+        # Blocks alternate between two slots; the root, unsharded through all of
+        # forward and backward, gets a third
+        slots = _OutputSlots(3)
+        for i, block in enumerate(list(model)[:3]):
+            block.set_custom_all_gather(_SlotAllGather(slots, i % 2))
+        model.set_custom_all_gather(_SlotAllGather(slots, 2))
+        return slots
 
     def _assert_parity(self, ref_model, model, dim, num_iters=3, unshard_async=False):
         ref_optim = torch.optim.SGD(ref_model.parameters(), lr=1e-2)
@@ -4425,6 +4478,52 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         model(torch.randn(4, dim, device=device)).sum().backward()
         with self.assertRaisesRegex(RuntimeError, "cannot be replaced"):
             model.set_custom_all_gather(_GroupedPerParameterAllGather())
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("mixed_precision", [False, True])
+    @parametrize("checkpoint_blocks", [False, True])
+    def test_shared_output_slots(self, mixed_precision, checkpoint_blocks):
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        ref_model, model, dim = self._models(shard_dim=0, mp_policy=mp_policy)
+        if checkpoint_blocks:
+            for m in (ref_model, model):
+                for block in list(m)[:3]:
+                    checkpoint(block)
+        slots = self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim)
+        # Blocks 0 and 2 view slot 0, through every unshard
+        for module, index in zip([*list(model)[:3], model], (0, 1, 0, 2)):
+            group = fully_shard.state(module)._fsdp_param_group
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    slots.tensors[index].untyped_storage().data_ptr(),
+                )
+        self.assertEqual(slots.holders, [None] * 3)
+
+    @skip_if_lt_x_gpu(2)
+    def test_overlapping_groups_cannot_share_a_slot(self):
+        # Without resharding after forward, block 0 still holds slot 0 when block 2
+        # all-gathers
+        _, model, dim = self._models(shard_dim=0, reshard_after_forward=False)
+        self._set_slot_comms(model)
+        with self.assertRaisesRegex(RuntimeError, "leased by another group"):
+            model(torch.randn(4, dim, device=device))
+
+    @skip_if_lt_x_gpu(2)
+    def test_dropped_all_gather_releases_output(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        slots = self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        # A prefetch that backward never waits for leaves its group sharded
+        model[0].unshard(async_op=True)
+        fully_shard.state(model[0])._fsdp_param_group.finalize_backward()
+        self.assertIsNone(slots.holders[0])
+        self._assert_parity(ref_model, model, dim, num_iters=2)
 
 
 instantiate_parametrized_tests(TestFullyShardParameterMajorAllGather)

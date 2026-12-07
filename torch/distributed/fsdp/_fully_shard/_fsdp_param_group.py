@@ -668,6 +668,9 @@ class FSDPParamGroup:
         if self._all_gather_result is not None:
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
+            if self.is_sharded:
+                # No parameter reads what the dropped all-gather wrote
+                self._release_parameter_major_output()
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
@@ -964,6 +967,8 @@ class FSDPParamGroup:
             # then we wait here and clear the unshard
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
+            if self.is_sharded:
+                self._release_parameter_major_output()
         self._post_forward_indices.clear()
 
     def _get_partial_reduce_grad(self, param: FSDPParam) -> torch.Tensor | None:
@@ -1179,11 +1184,14 @@ class FSDPParamGroup:
                 self._all_gather_result = None
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
-            if self._parameter_major_output is not None and not any(
-                fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
-            ):
-                self._all_gather_comm.release_output(self._parameter_major_output)
+            self._release_parameter_major_output()
             self._sharded_state = ShardedState.SHARDED
+
+    def _release_parameter_major_output(self) -> None:
+        if self._parameter_major_output is not None and not any(
+            fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
+        ):
+            self._all_gather_comm.release_output(self._parameter_major_output)
 
     def _to_sharded_post_forward(self):
         if not self.is_sharded_post_forward:
