@@ -4,6 +4,7 @@
 #include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSStream.h>
 #include <ATen/native/mps/MPSGraphSequoiaOps.h>
+#include <ATen/native/mps/operations/GemmHeuristics.h>
 #include <c10/util/env.h>
 
 namespace at::mps {
@@ -19,6 +20,7 @@ MPSDevice::~MPSDevice() {
 }
 
 MPSDevice::MPSDevice() : _mtl_device(nil) {
+  native::mps::validate_builtin_tuning();
   NSArray* devices = [MTLCopyAllDevices() autorelease];
   if ([devices count] > 0) {
     _mtl_device = [devices[0] retain];

@@ -36,9 +36,14 @@ struct GemvTuning {
   int nt_wide_outlen;
 };
 
-// Read once from mps_tuning.json (PYTORCH_MPS_TUNING_FILE, else the installed
-// copy, else the built-in one): the newest listed generation the GPU supports.
-const GemvTuning& gemv_tuning(c10::ScalarType dt);
+// The built-in mps_tuning.json with PYTORCH_MPS_TUNING_FILE merged over it,
+// read once: the newest listed generation the GPU supports. nt tells a gemv_nt
+// pick from a gemv_t one, and the first pick whose dtype has an overridden
+// field of its kind warns.
+const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt);
+
+// Run at MPS device init, since only a bad build breaks the built-in copy.
+void validate_builtin_tuning();
 
 // One shape-based launch heuristic shared by every GPU generation; only the
 // device core count scales the occupancy targets. Per-device peak is deferred

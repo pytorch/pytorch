@@ -4,8 +4,6 @@
 #include <c10/util/env.h>
 #include <nlohmann/json.hpp>
 
-#include <dlfcn.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -34,6 +32,7 @@ GemvConfig t2d(int nsimd, int kq) {
 
 using nlohmann::json;
 using GemvTunings = std::array<GemvTuning, 3>;
+using Generations = std::map<int, GemvTunings, std::greater<>>;
 
 constexpr size_t kTuningMaxBytes = 1 << 20;
 constexpr std::array<const char*, 3> kGemvDtypes = {"float32", "float16", "bfloat16"};
@@ -43,6 +42,7 @@ struct GemvField {
   const char* key;
   int GemvTuning::* member;
   uint32_t min, max;
+  bool nt = false;
 };
 
 constexpr auto kGemvFields = std::to_array<GemvField>({
@@ -54,10 +54,10 @@ constexpr auto kGemvFields = std::to_array<GemvField>({
     {"small_outlen", &GemvTuning::small_outlen, 0, 1 << 30},
     {"t2d_kq", &GemvTuning::t2d_kq, 4, 8},
     {"scalar_cols_k", &GemvTuning::scalar_cols_k, 0, 1 << 30},
-    {"nt_nsimd_lo", &GemvTuning::nt_nsimd_lo, 4, 16},
-    {"nt_nsimd_hi", &GemvTuning::nt_nsimd_hi, 4, 16},
-    {"nt_vec", &GemvTuning::nt_vec, 1, 8},
-    {"nt_wide_outlen", &GemvTuning::nt_wide_outlen, 0, 1 << 30},
+    {"nt_nsimd_lo", &GemvTuning::nt_nsimd_lo, 4, 16, true},
+    {"nt_nsimd_hi", &GemvTuning::nt_nsimd_hi, 4, 16, true},
+    {"nt_vec", &GemvTuning::nt_vec, 1, 8, true},
+    {"nt_wide_outlen", &GemvTuning::nt_wide_outlen, 0, 1 << 30, true},
 });
 
 GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
@@ -81,9 +81,8 @@ GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
   return t;
 }
 
-GemvTunings parse_tuning(std::string_view text) {
-  const auto root = json::parse(text);
-  std::map<int, GemvTunings, std::greater<>> generations;
+Generations parse_tuning(const json& root) {
+  Generations generations;
   for (const auto& [key, block] : root.items()) {
     const auto digits = std::string_view(key).substr(std::min<size_t>(key.size(), 5));
     int generation = 0;
@@ -103,13 +102,7 @@ GemvTunings parse_tuning(std::string_view text) {
     TORCH_CHECK(generations.emplace(generation, tunings).second, key, " repeats a generation");
   }
   TORCH_CHECK(!generations.empty(), "no apple<N> generation");
-  for (const auto& [generation, tunings] : generations) {
-    const auto family = static_cast<uint32_t>(at::mps::AppleGPUFamily::APPLE_7_PLUS) - 7 + generation;
-    if (at::mps::is_apple_family_or_newer(static_cast<at::mps::AppleGPUFamily>(family))) {
-      return tunings;
-    }
-  }
-  return generations.rbegin()->second;
+  return generations;
 }
 
 std::string read_tuning_file(const std::filesystem::path& path) {
@@ -124,27 +117,70 @@ std::string read_tuning_file(const std::filesystem::path& path) {
   return text;
 }
 
-GemvTunings load_tuning() {
-  const auto env_path = c10::utils::get_env("PYTORCH_MPS_TUNING_FILE");
-  Dl_info image;
-  std::filesystem::path path;
-  if (env_path) {
-    path = *env_path;
-  } else if (dladdr(&kGemvFields, &image)) {
-    path = std::filesystem::path(image.dli_fname).parent_path().parent_path() / "share/ATen/mps_tuning.json";
-  }
-  std::error_code ec;
-  if (env_path || std::filesystem::exists(path, ec)) {
-    try {
-      return parse_tuning(read_tuning_file(path));
-    } catch (const std::exception& e) {
-      const auto* error = dynamic_cast<const c10::Error*>(&e);
-      const auto* reason = error ? error->what_without_backtrace() : e.what();
-      TORCH_CHECK(!env_path, "Invalid MPS tuning file ", path.string(), ": ", reason);
-      TORCH_WARN("Ignoring invalid MPS tuning file ", path.string(), ": ", reason);
+void overlay(json& builtin, const json& user, const std::string& prefix) {
+  for (const auto& [key, value] : user.items()) {
+    const auto name = prefix + key;
+    const auto entry = builtin.find(key);
+    TORCH_CHECK(entry != builtin.end(), "unknown key ", name);
+    if (entry->is_object()) {
+      TORCH_CHECK(value.is_object(), name, " must be an object");
+      overlay(*entry, value, name + '.');
+    } else {
+      TORCH_CHECK(value.is_number_integer(), name, " must be an integer");
+      *entry = value;
     }
   }
-  return parse_tuning(kMPSTuningJson);
+}
+
+const char* reason(const std::exception& e) {
+  const auto* error = dynamic_cast<const c10::Error*>(&e);
+  return error ? error->what_without_backtrace() : e.what();
+}
+
+struct LoadedTuning {
+  GemvTunings gemv;
+  std::array<std::string, kGemvDtypes.size()> t_overrides, nt_overrides;
+  std::string path;
+};
+
+LoadedTuning load_tuning() {
+  auto root = json::parse(kMPSTuningJson);
+  auto generations = parse_tuning(root);
+  json user;
+  const auto env = c10::utils::get_env("PYTORCH_MPS_TUNING_FILE");
+  auto path = env.value_or("");
+  if (env) {
+    try {
+      user = json::parse(read_tuning_file(path));
+      TORCH_CHECK(user.is_object(), "expected an object of apple<N> generations");
+      overlay(root, user, "");
+      generations = parse_tuning(root);
+    } catch (const std::exception& e) {
+      TORCH_CHECK(false, "Invalid MPS tuning file ", path, ": ", reason(e));
+    }
+  }
+  // GPU families are cumulative, so a GPU newer than every listed generation
+  // takes the newest one. Only a GPU supporting none of them, such as a
+  // virtualized Mac's, takes the oldest.
+  auto chosen = std::ranges::find_if(generations, [](const auto& listed) {
+    const auto family = static_cast<uint32_t>(at::mps::AppleGPUFamily::APPLE_7_PLUS) - 7 + listed.first;
+    return at::mps::is_apple_family_or_newer(static_cast<at::mps::AppleGPUFamily>(family));
+  });
+  if (chosen == generations.end()) {
+    --chosen;
+  }
+  LoadedTuning loaded{.gemv = chosen->second, .path = std::move(path)};
+  const auto generation = "apple" + std::to_string(chosen->first);
+  for (size_t i = 0; i < kGemvDtypes.size(); ++i) {
+    for (const auto& f : kGemvFields) {
+      if (user.contains(json::json_pointer('/' + generation + "/gemv/" + kGemvDtypes[i] + '/' + f.key))) {
+        auto& overrides = (f.nt ? loaded.nt_overrides : loaded.t_overrides)[i];
+        const auto entry = generation + ".gemv." + kGemvDtypes[i] + '.' + f.key;
+        overrides += (overrides.empty() ? "" : ", ") + entry + '=' + std::to_string(loaded.gemv[i].*f.member);
+      }
+    }
+  }
+  return loaded;
 }
 
 } // namespace
@@ -158,9 +194,22 @@ GemvTunings load_tuning() {
 // fp32 to avoid starving narrow outputs. fp32 moves twice the bytes per
 // element, so it saturates the bus with far fewer waves and rewards backing
 // off the K-split on wide outputs.
-const GemvTuning& gemv_tuning(c10::ScalarType dt) {
-  static const GemvTunings tunings = load_tuning();
-  return tunings[dt == at::kFloat ? 0 : dt == at::kHalf ? 1 : 2];
+const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt) {
+  static const LoadedTuning loaded = load_tuning();
+  const size_t i = dt == at::kFloat ? 0 : dt == at::kHalf ? 1 : 2;
+  const auto& overrides = (nt ? loaded.nt_overrides : loaded.t_overrides)[i];
+  if (!overrides.empty()) {
+    TORCH_WARN_ONCE("Using MPS tuning override ", overrides, " from ", loaded.path);
+  }
+  return loaded.gemv[i];
+}
+
+void validate_builtin_tuning() {
+  try {
+    parse_tuning(json::parse(kMPSTuningJson));
+  } catch (const std::exception& e) {
+    TORCH_INTERNAL_ASSERT(false, "Built-in MPS tuning JSON is invalid: ", reason(e));
+  }
 }
 
 GemvPolicy::GemvPolicy(uint32_t cores) : cores_(cores) {}
@@ -171,7 +220,7 @@ GemvPolicy GemvPolicy::current() {
 }
 
 GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
-  const GemvTuning t = gemv_tuning(dt);
+  const GemvTuning t = gemv_tuning(dt, false);
 
   // Small matrices sit in cache, so let t2d stream them.
   if (outlen <= t.small_outlen) {
@@ -211,7 +260,7 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
 // simdgroups no matter what nsimd is; nsimd only sets threadgroup granularity
 // and vec the K-loop load width.
 GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t /*K*/, int64_t align) const {
-  const GemvTuning t = gemv_tuning(dt);
+  const GemvTuning t = gemv_tuning(dt, true);
   return clamp_vec({outlen >= t.nt_wide_outlen ? t.nt_nsimd_hi : t.nt_nsimd_lo, t.nt_vec}, align);
 }
 
