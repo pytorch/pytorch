@@ -99,9 +99,9 @@
         rm = pid_m * BLOCK_M
         rn = pid_n * BLOCK_N
         # The descriptor has a rank-3 block [1, BLOCK_M, BLOCK_N], so the
-        # accumulator has to be rank-promoted before the store. Two details are
-        # load-bearing for the XPU block-store lowering on pure bmm (verified on
-        # 80x381x640@80x640x1280 at 128,256,64):
+        # accumulator has to be rank-promoted before the store. Three details
+        # are load-bearing for the XPU block-store lowering on pure bmm
+        # (verified on 80x381x640@80x640x1280 at 128,256,64):
         #   - when there is no manual epilogue (PRE_CAST_ACC=True, i.e. pure
         #     bmm), cast to OUT_DTYPE *before* reshaping (using OUT_DTYPE rather
         #     than out_ptr0.dtype.element_ty, which fails when a fused epilogue

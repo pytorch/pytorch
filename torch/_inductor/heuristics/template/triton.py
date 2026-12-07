@@ -5229,15 +5229,17 @@ def _xpu_bmm_descriptor_row_major(
 class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
     """Kwargs shared by the XPU bmm descriptor templates; subclasses set NUM_SMS.
 
-    Unlike the mm templates there is no K tail or split-K yet.
+    Unlike the mm templates there is no split-K yet.
     """
 
     # Subclasses opt in (`descriptor_store = True`) to store the output tile
-    # through a rank-3 tensor descriptor when its layout allows it. A pointer
-    # store of the bf16/fp16 DPAS accumulator degenerates into per-element
-    # scatter (`store.ugm.d32x64t`), which costs 4.4x the scalar ALU ops, 2.1x
-    # the SEND messages and 4.2x the L3 write requests of one 2D block store,
-    # and leaves the DPAS engine at 56% instead of 74% utilization.
+    # through a rank-3 tensor descriptor when its layout allows it (pure bmm
+    # and persistent baddbmm opt in; non-persistent baddbmm overrides back to
+    # False pre-#9015). A pointer store of the bf16/fp16 DPAS accumulator
+    # degenerates into per-element scatter (`store.ugm.d32x64t`), which costs
+    # 4.4x the scalar ALU ops, 2.1x the SEND messages and 4.2x the L3 write
+    # requests of one 2D block store, and leaves the DPAS engine at 56% instead
+    # of 74% utilization.
     descriptor_store = False
 
     def __init__(self) -> None:
@@ -5360,6 +5362,14 @@ class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
     AddMMConfigMixin, XPUNonPersistentBMMTemplateConfigHeuristic
 ):
     """Baddbmm specific mixin for the XPU non-persistent bmm template"""
+
+    # TODO(intel/intel-xpu-backend-for-triton#9015): re-enable once the Triton
+    # pin includes #9015/#8829. Because baddbmm runs addmm_epilogue in fp32
+    # before casting to bf16/fp16, a rank-3 descriptor store falls back to SLM
+    # staging on pre-#9015 Triton, costing 4-19% on small/medium non-persistent
+    # shapes; persistent baddbmm still wins by 21-27% on large shapes and keeps
+    # descriptor_store = True.
+    descriptor_store = False
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")
