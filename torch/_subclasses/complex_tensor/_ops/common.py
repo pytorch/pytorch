@@ -365,7 +365,7 @@ def _inductor_impl(op: OpOverload) -> Callable[..., Any]:
             isinstance(t, Tensor) and t.requires_grad for t in flat
         )
         if needs_grad and any(
-            isinstance(t, ComplexTensor) and t.requires_grad for t in flat
+            isinstance(t, ComplexTensor) for t in flat
         ):
             raise NotImplementedError(
                 f"`{op}` only supports `{InterleavedComplexTensor.__name__}` inputs "
