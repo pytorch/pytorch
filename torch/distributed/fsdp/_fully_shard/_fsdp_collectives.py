@@ -1,4 +1,3 @@
-import contextlib
 import math
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -366,7 +365,6 @@ def foreach_all_gather(
     all_gather_stream: torch.Stream,
     device: torch.device,
     all_gather_comm: AllGather,
-    parameter_major_output: torch.Tensor | None = None,
 ) -> AllGatherResult | None:
     world_size, rank = group.size(), group.rank()
     device_handle = _get_device_handle(device.type)
@@ -385,50 +383,25 @@ def foreach_all_gather(
             all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
         inp_split_sizes = [t.numel() for t in all_gather_inputs]
         all_gather_input_numel = sum(inp_split_sizes)
-        if parameter_major_output is None:
-            all_gather_output = all_gather_comm.allocate(
-                (all_gather_input_numel * world_size,), dtype=dtype, device=device
-            )
-            all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
-                all_gather_inputs,
-                all_gather_output,
-                inp_split_sizes,
-                all_gather_input_numel,
-                rank,
-            )
-        else:
-            # Rank r's shards are not contiguous in a parameter-major output
-            all_gather_output = parameter_major_output
-            all_gather_input = torch.cat(all_gather_inputs)
+        all_gather_output = all_gather_comm.allocate(
+            (all_gather_input_numel * world_size,), dtype=dtype, device=device
+        )
+        all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+            all_gather_inputs,
+            all_gather_output,
+            inp_split_sizes,
+            all_gather_input_numel,
+            rank,
+        )
         del param_all_gather_inputs
     all_gather_stream.wait_stream(all_gather_copy_in_stream)
-    if parameter_major_output is not None:
-        # The collective writes the unsharded parameters, which the current stream
-        # allocated and last read
-        all_gather_stream.wait_stream(device_handle.current_stream())
     with device_handle.stream(all_gather_stream):
-        if parameter_major_output is None:
-            all_gather_work = all_gather_comm(
-                output_tensor=all_gather_output,
-                input_tensor=all_gather_input,
-                group=group,
-                async_op=async_op,
-            )
-        else:
-            # Keep the version counter that autograd checks on the unsharded
-            # parameters viewing the output
-            with (
-                torch.autograd._unsafe_preserve_version_counter(all_gather_output)
-                if not all_gather_output.is_inference()
-                else contextlib.nullcontext()
-            ):
-                all_gather_work = all_gather_comm(
-                    output_tensor=all_gather_output,
-                    input_tensor=all_gather_input,
-                    group=group,
-                    async_op=async_op,
-                    input_split_sizes=inp_split_sizes,
-                )
+        all_gather_work = all_gather_comm(
+            output_tensor=all_gather_output,
+            input_tensor=all_gather_input,
+            group=group,
+            async_op=async_op,
+        )
         all_gather_event = all_gather_stream.record_event()
         return AllGatherResult(
             all_gather_output,
@@ -437,8 +410,54 @@ def foreach_all_gather(
             param_all_gather_input_dtypes,
             param_all_gather_input_numels,
             inp_split_sizes,
-            all_gather_input,
         )
+
+
+@torch.no_grad()
+def parameter_major_all_gather(
+    fsdp_params: list[FSDPParam],
+    group: dist.ProcessGroup,
+    async_op: bool,
+    all_gather_copy_in_stream: torch.Stream,
+    all_gather_stream: torch.Stream,
+    device: torch.device,
+    all_gather_comm: AllGather,
+    all_gather_output: torch.Tensor,
+) -> AllGatherResult:
+    device_handle = _get_device_handle(device.type)
+    with device_handle.stream(all_gather_copy_in_stream):
+        param_all_gather_inputs = _get_param_all_gather_inputs(fsdp_params)
+        all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
+        inp_split_sizes = [t.numel() for t in all_gather_inputs]
+        # Rank r's shards are not contiguous in a parameter-major output
+        all_gather_input = torch.cat(all_gather_inputs)
+    all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    # The collective writes the unsharded parameters, which the current stream
+    # allocated and last read
+    all_gather_stream.wait_stream(device_handle.current_stream())
+    # Keep the version counter that autograd checks on the unsharded parameters
+    preserved = () if all_gather_output.is_inference() else (all_gather_output,)
+    with (
+        device_handle.stream(all_gather_stream),
+        torch.autograd._unsafe_preserve_version_counter(preserved),
+    ):
+        all_gather_work = all_gather_comm(
+            output_tensor=all_gather_output,
+            input_tensor=all_gather_input,
+            group=group,
+            async_op=async_op,
+            input_split_sizes=inp_split_sizes,
+        )
+        all_gather_event = all_gather_stream.record_event()
+    return AllGatherResult(
+        all_gather_output=all_gather_output,
+        all_gather_event=all_gather_event,
+        all_gather_work=all_gather_work,
+        param_all_gather_input_dtypes=[],
+        param_all_gather_input_numels=[],
+        all_gather_input_split_sizes=inp_split_sizes,
+        all_gather_input=all_gather_input,
+    )
 
 
 @torch.no_grad()
