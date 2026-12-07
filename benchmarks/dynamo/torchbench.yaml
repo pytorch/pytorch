@@ -224,6 +224,10 @@ skip:
     # Broken since mid-2025, eager_fail_to_run on all platforms.
     # Legacy 2017 model providing zero CI signal.
     - pytorch_CycleGAN_and_pix2pix
+    # batch.pt fixture is in the legacy (non-zip) format, which torch.load
+    # rejects with weights_only=True. Unskip once the TorchBench pin is bumped.
+    - maml_omniglot
+    - functorch_maml_omniglot
 
   device:
     cpu:
