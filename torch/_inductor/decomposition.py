@@ -720,7 +720,7 @@ def add(
     # The view(real dtype) below assumes interleaved complex storage. Forward and
     # inference graphs are later retraced with ComplexTensor, which keeps the real
     # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
-    # Backward graphs are not retraced, so a complex add there falls back to eager.
+    # Post-grad handles complex adds left in the partitioned backward graph.
     if functorch_config.enable_complex_wrapper:
         return NotImplemented
 
