@@ -938,6 +938,11 @@ def optim_inputs_func_muon(device, dtype=None):
             kwargs={"adjust_lr_fn": "spectral_unclamped"},
             desc="spectral_unclamped lr adjustment",
         ),
+        OptimizerInput(
+            params=None,
+            kwargs={"ns_method": "gram"},
+            desc="Gram Newton-Schulz",
+        ),
     ]
 
 
@@ -968,6 +973,16 @@ def optim_error_inputs_func_muon(device, dtype):
             ),
             error_type=ValueError,
             error_regex="Adjust learning rate function arbitrary is not supported",
+            error_on=OptimizerErrorEnum.CONSTRUCTION_ERROR,
+        ),
+        ErrorOptimizerInput(
+            OptimizerInput(
+                params=[param],
+                kwargs={"ns_method": "arbitrary"},
+                desc="unsupported ns_method",
+            ),
+            error_type=ValueError,
+            error_regex="Newton-Schulz method arbitrary is not supported",
             error_on=OptimizerErrorEnum.CONSTRUCTION_ERROR,
         ),
         ErrorOptimizerInput(
@@ -2056,13 +2071,14 @@ optim_db: list[OptimizerInfo] = [
         not_og_supported_flags=("foreach",),
         supports_complex=False,
         decorators=(
-            # XPU backend kernels accumulate float32 rounding differently from CPU,
-            # resulting in small but tolerable numerical drift in state_dict parity.
+            # The float16 matmuls of ns_method="gram" accumulate differently on CPU
+            # and on accelerators, and XPU kernels accumulate float32 rounding
+            # differently from CPU, resulting in small but tolerable numerical drift
+            # in state_dict parity.
             DecorateInfo(
-                toleranceOverride({torch.float32: tol(atol=2e-5, rtol=1.3e-6)}),
+                toleranceOverride({torch.float32: tol(atol=1e-4, rtol=1.3e-6)}),
                 "TestOptimRenewed",
                 "test_state_dict_cross_device",
-                device_type="xpu",
             ),
         ),
         skips=(

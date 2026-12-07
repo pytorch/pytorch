@@ -3025,6 +3025,34 @@ class TestOptimRenewed(TestCase):
             # bmm and mm can round differently in bf16
             self.assertEqual(a.float(), e.float(), atol=5e-2, rtol=0)
 
+    @parametrize("foreach", [False, True])
+    @parametrize("ns_steps", [1, 5, 6])
+    def test_muon_gram_newtonschulz(self, device, foreach, ns_steps):
+        from torch.optim import _muon
+
+        shapes = [(32, 128), (128, 32), (32, 128), (64, 64), (48, 96)]
+        # Small entries check that the updates are normalized before the cast to float16.
+        grads = [1e-8 * torch.randn(shape, device=device) for shape in shapes]
+        # An ill-conditioned update, which the iterations get wrong without restarts
+        u, _ = torch.linalg.qr(torch.randn(32, 32, device=device))
+        v, _ = torch.linalg.qr(torch.randn(128, 32, device=device))
+        grads.append((u * torch.logspace(0, -6, 32, device=device)) @ v.mT)
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        args = (coefficients, ns_steps, _muon.EPS)
+        if foreach:
+            orthogonalize = _muon._multi_tensor_zeropower_via_newtonschulz
+            actual = orthogonalize(list(grads), *args, "gram")
+        else:
+            orthogonalize = _muon._zeropower_via_newtonschulz
+            actual = [orthogonalize(g, *args, "gram") for g in grads]
+        tols = [5e-2 if m == n else 1e-2 for m, n in shapes] + [1e-1]
+        for g, a, tol in zip(grads, actual, tols):
+            square = g.size(0) == g.size(1)
+            self.assertEqual(a.dtype, torch.bfloat16 if square else torch.float16)
+            # The same iterations in float32, on the update
+            e = _muon._newtonschulz_iterations(g / g.norm(), coefficients, ns_steps)
+            self.assertLess((a.float() - e).norm() / e.norm(), tol)
+
 
 class TestMuonCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -3063,6 +3091,28 @@ class TestMuonCUDA(TestCase):
         for a, e in zip(actual, expected):
             # The results were identical on a GB200, but the kernels may round differently
             self.assertLess((a.float() - e.float()).norm() / e.float().norm(), 5e-3)
+
+    @skipIfNoCuteDSL
+    def test_muon_symmetric_gram_newtonschulz(self, device):
+        from torch._native import cutedsl_utils
+
+        usable = cutedsl_utils._version_is_ok()
+        usable = usable and not cutedsl_utils.check_native_jit_disabled()
+        if not (usable and torch.cuda.get_device_capability(device)[0] == 10):
+            self.skipTest("requires SM10x and a usable CuTeDSL")
+        from torch.optim import _muon
+
+        # Gram matrices of 768 x 768 are mostly made of diagonal tiles of the
+        # kernel, where its results are the least symmetric.
+        grads = [torch.randn(768, 1024, device=device) for _ in range(32)]
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        args = (coefficients, _muon.DEFAULT_NS_STEPS, _muon.EPS)
+        self.assertTrue(_muon._use_symmetric_mm(torch.stack(grads)))
+        orthogonalize = _muon._multi_tensor_zeropower_via_newtonschulz
+        actual = orthogonalize(list(grads), *args, "gram")
+        for g, a in zip(grads, actual):
+            e = _muon._newtonschulz_iterations(g / g.norm(), *args[:2])
+            self.assertLess((a.float() - e).norm() / e.norm(), 5e-3)
 
 
 class TestOptimizerLoadStateDictContext(TestCase):

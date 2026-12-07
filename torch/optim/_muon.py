@@ -103,11 +103,72 @@ def _newtonschulz_iterations(
     return ortho_update.mT if tall else ortho_update
 
 
+def _gram_newtonschulz_iterations(
+    ortho_update: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int
+) -> Tensor:
+    """
+    Gram Newton-Schulz (https://tridao.me/blog/2026/gram-newton-schulz/): applies the
+    same polynomials as :func:`_newtonschulz_iterations` to a float16 (..., m, n)
+    update with m < n, but iterates on its (..., m, m) Gram matrix R and accumulates
+    the (..., m, m) factor Q such that the result is Q @ update. Only the Gram
+    matrices and the products with Q involve n.
+
+    Rounding makes R slightly indefinite, which the iterations amplify. Like the
+    reference implementation, they restart from Q @ update after 2 steps. Other
+    step counts restart every 2 steps, with a last segment of up to 3.
+    """
+    a, b, c = ns_coefficients
+    tall = ortho_update.size(-2) > ortho_update.size(-1)
+    if tall:
+        ortho_update = ortho_update.mT
+    # r, q and z below are polynomials of the Gram matrix, so their products are
+    # symmetric. They are only symmetric up to rounding: gemm_symmetric(x, y.mT)
+    # would make r drift from the Gram matrix of q @ ortho_update, and the
+    # iterations amplify that.
+    if _use_symmetric_mm(ortho_update):
+        from torch._vendor.quack.gemm_interface import gemm_symmetric
+
+        # gemm_symmetric returns a Tensor, unlike what its annotation says
+        def gram(x: Tensor) -> Tensor:
+            return cast(Tensor, gemm_symmetric(x, x.mT))
+
+        def addmm(inp: Tensor, x: Tensor, y: Tensor, beta: float, alpha: float = 1.0):
+            out = gemm_symmetric(x, y, C=inp, alpha=float(alpha), beta=float(beta))
+            return cast(Tensor, out)
+    else:
+        addmm = torch.addmm if ortho_update.ndim == 2 else torch.baddbmm
+
+        def gram(x: Tensor) -> Tensor:
+            return x @ x.mT
+
+    restarts = range(2, ns_steps - 1, 2)
+    r = gram(ortho_update)
+    q: Tensor | None = None
+    for step in range(ns_steps):
+        if step in restarts:
+            ortho_update = cast(Tensor, q) @ ortho_update
+            r = gram(ortho_update)
+            q = None
+        z = addmm(r, r, r, beta=b, alpha=c)
+        if q is None:
+            q = z.clone()
+            q.diagonal(dim1=-2, dim2=-1).add_(a)
+        else:
+            q = addmm(q, q, z, beta=a)
+        if step + 1 < ns_steps and step + 1 not in restarts:
+            rz = addmm(r, r, z, beta=a)
+            r = addmm(rz, z, rz, beta=a)
+    if q is not None:
+        ortho_update = q @ ortho_update
+    return ortho_update.mT if tall else ortho_update
+
+
 def _zeropower_via_newtonschulz(
     update: Tensor,
     ns_coefficients: tuple[float, float, float],
     ns_steps: int,
     eps: float,
+    ns_method: str = "standard",
 ) -> Tensor:
     """
     Newton-Schulz iteration to compute the zeroth power / orthogonalization of G. We opt to use a
@@ -121,6 +182,12 @@ def _zeropower_via_newtonschulz(
     Implementation reference: https://github.com/KellerJordan/Muon/blob/master/muon.py
     with suggestions by @jxbz, @leloykun, and @YouJiacheng.
     """
+    # The Gram iterations save nothing on square updates
+    gram = ns_method == "gram" and update.size(0) != update.size(1)
+    if gram and type(update) is Tensor:
+        # Normalize before the cast: small updates would underflow in float16
+        ortho_update = (update / update.norm().clamp(min=eps)).to(torch.float16)
+        return _gram_newtonschulz_iterations(ortho_update, ns_coefficients, ns_steps)
     ortho_update = update.to(dtype=torch.bfloat16, copy=True)
     # Ensure spectral norm is at most 1
     ortho_update.div_(ortho_update.norm().clamp(min=eps))
@@ -132,6 +199,7 @@ def _multi_tensor_zeropower_via_newtonschulz(
     ns_coefficients: tuple[float, float, float],
     ns_steps: int,
     eps: float,
+    ns_method: str = "standard",
 ) -> list[Tensor]:
     """
     Multi-tensor version of :func:`_zeropower_via_newtonschulz`.
@@ -139,14 +207,18 @@ def _multi_tensor_zeropower_via_newtonschulz(
     Updates of at most ``_MAX_BATCHED_MATRIX_NUMEL`` elements that have the same
     shape, up to a transpose, are copied into bf16 batches of at most
     ``_MAX_NS_BATCH_NUMEL`` elements, which run the Newton-Schulz iterations with
-    ``bmm`` / ``baddbmm``. Tensor subclasses (e.g. DTensor) are not batched.
+    ``bmm`` / ``baddbmm``. With ``ns_method="gram"``, the batches of non-square
+    updates are float16 and run the Gram iterations. Tensor subclasses (e.g.
+    DTensor) are not batched.
 
     To keep the peak memory low, the entries of ``updates`` are replaced in place as
     soon as their successors are computed, so that they can be freed.
     """
     if any(type(u) is not Tensor for u in updates):
         for i, u in enumerate(updates):
-            updates[i] = _zeropower_via_newtonschulz(u, ns_coefficients, ns_steps, eps)
+            updates[i] = _zeropower_via_newtonschulz(
+                u, ns_coefficients, ns_steps, eps, ns_method
+            )
         return updates
 
     shapes = [u.shape for u in updates]
@@ -156,27 +228,33 @@ def _multi_tensor_zeropower_via_newtonschulz(
         batch_indices.setdefault((min(shape), max(shape)), []).append(i)
     batches = []
     for (m, n), indices in batch_indices.items():
+        gram = ns_method == "gram" and m != n
         numel = m * n
         batched = 0 < numel <= _MAX_BATCHED_MATRIX_NUMEL
         size = max(1, _MAX_NS_BATCH_NUMEL // numel) if batched else 1
         for k in range(0, len(indices), size):
             chunk = indices[k : k + size]
-            batch = updates[chunk[0]].new_empty(len(chunk), m, n, dtype=torch.bfloat16)
             srcs = [updates[i].mT if tall[i] else updates[i] for i in chunk]
+            dtype = updates[chunk[0]].dtype if gram else torch.bfloat16
+            batch = updates[chunk[0]].new_empty(len(chunk), m, n, dtype=dtype)
             torch._foreach_copy_(batch.unbind(), srcs)
             del srcs
             for j, i in enumerate(chunk):
                 updates[i] = batch[j]
             norms = torch.linalg.vector_norm(batch, dim=(1, 2), keepdim=True)
             batch.div_(norms.clamp_(min=eps))
-            batches.append((batch, chunk))
+            if gram:
+                # Cast once normalized: small updates would underflow in float16
+                batch = batch.to(torch.float16)
+                for j, i in enumerate(chunk):
+                    updates[i] = batch[j]
+            batches.append((batch, chunk, gram))
     while batches:
-        batch, chunk = batches.pop()
+        batch, chunk, gram = batches.pop()
+        iterations = _gram_newtonschulz_iterations if gram else _newtonschulz_iterations
         # A single matrix runs faster with mm / addmm than with bmm / baddbmm.
         single = len(chunk) == 1
-        out = _newtonschulz_iterations(
-            batch[0] if single else batch, ns_coefficients, ns_steps
-        )
+        out = iterations(batch[0] if single else batch, ns_coefficients, ns_steps)
         for i, x in zip(chunk, [out] if single else out.unbind()):
             updates[i] = x.mT if tall[i] else x
     return updates
@@ -212,6 +290,7 @@ class Muon(Optimizer):
         adjust_lr_fn: str | None = None,
         *,
         foreach: bool | None = None,
+        ns_method: str = "standard",
     ) -> None:
         if isinstance(lr, Tensor) and lr.numel() != 1:
             raise ValueError("Tensor lr must be 1-element")
@@ -229,6 +308,8 @@ class Muon(Optimizer):
             raise ValueError(
                 f"Adjust learning rate function {adjust_lr_fn} is not supported"
             )
+        if ns_method not in ("standard", "gram"):
+            raise ValueError(f"Newton-Schulz method {ns_method} is not supported")
 
         defaults = {
             "lr": lr,
@@ -240,6 +321,7 @@ class Muon(Optimizer):
             "ns_steps": ns_steps,
             "adjust_lr_fn": adjust_lr_fn,
             "foreach": foreach,
+            "ns_method": ns_method,
         }
         super().__init__(params, defaults)
 
@@ -256,6 +338,7 @@ class Muon(Optimizer):
         # that state dicts saved by older versions of Muon load cleanly.
         for group in self.param_groups:
             group.setdefault("foreach", None)
+            group.setdefault("ns_method", "standard")
 
     def _init_group(
         self,
@@ -323,6 +406,7 @@ class Muon(Optimizer):
                 eps=group["eps"],
                 ns_steps=group["ns_steps"],
                 adjust_lr_fn=group["adjust_lr_fn"],
+                ns_method=group["ns_method"],
                 has_complex=has_complex,
             )
         return loss
@@ -407,6 +491,12 @@ Muon.__doc__ = (
             that have the same shape, up to a transpose, so the results can differ
             slightly from those of the for-loop implementation, and depend on which
             parameters are batched together.
+        ns_method (str, optional): algorithm of the Newton–Schulz iterations. "standard" runs them
+            on the update, in bfloat16. "gram" runs the `Gram Newton-Schulz`_ iterations on non-square
+            updates: the same polynomials are applied to the Gram matrix of the update, in float16, which
+            needs fewer operations on matrices with a large aspect ratio but more kernel launches, so it
+            pays off on large, wide or tall matrices. Square updates and tensor subclasses (e.g. DTensor) still use "standard".
+            (default: "standard")
 
     .. note::
         In eager mode, on CUDA devices of compute capability 10.x where CuTeDSL is
@@ -444,6 +534,8 @@ Muon.__doc__ = (
         https://arxiv.org/pdf/2502.16982
     .. _Deriving Muon:
         https://jeremybernste.in/writing/deriving-muon
+    .. _Gram Newton-Schulz:
+        https://tridao.me/blog/2026/gram-newton-schulz/
 
     """
 )
@@ -462,6 +554,7 @@ def _single_tensor_muon(
     ns_steps: int,
     eps: float,
     adjust_lr_fn: str | None,
+    ns_method: str,
     has_complex: bool,
 ) -> None:
     lr = _to_scalar(lr)
@@ -479,7 +572,9 @@ def _single_tensor_muon(
         if update.ndim != 2:
             raise ValueError("Muon update must be a 2D matrix")
 
-        update = _zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
+        update = _zeropower_via_newtonschulz(
+            update, ns_coefficients, ns_steps, eps, ns_method
+        )
 
         adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
 
@@ -500,6 +595,7 @@ def _multi_tensor_muon(
     ns_steps: int,
     eps: float,
     adjust_lr_fn: str | None,
+    ns_method: str,
     has_complex: bool,
 ) -> None:
     lr = _to_scalar(lr)
@@ -526,7 +622,7 @@ def _multi_tensor_muon(
             updates = list(device_bufs)
 
         updates = _multi_tensor_zeropower_via_newtonschulz(
-            updates, ns_coefficients, ns_steps, eps
+            updates, ns_coefficients, ns_steps, eps, ns_method
         )
 
         torch._foreach_mul_(device_params, 1 - lr * weight_decay)
@@ -558,6 +654,7 @@ def muon(
     ns_steps: int,
     eps: float,
     adjust_lr_fn: str | None,
+    ns_method: str = "standard",
     has_complex: bool,
 ) -> None:
     if ns_steps >= 100:
@@ -566,6 +663,8 @@ def muon(
         )
     if len(ns_coefficients) != 3:
         raise ValueError("Coefficients must be a tuple of exactly 3 values")
+    if ns_method not in ("standard", "gram"):
+        raise ValueError(f"Newton-Schulz method {ns_method} is not supported")
 
     if foreach is None:
         _, foreach = _default_to_fused_or_foreach(
@@ -589,6 +688,7 @@ def muon(
         ns_steps=ns_steps,
         eps=eps,
         adjust_lr_fn=adjust_lr_fn,
+        ns_method=ns_method,
         has_complex=has_complex,
     )
 
