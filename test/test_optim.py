@@ -1263,6 +1263,12 @@ class TestOptimRenewed(TestCase):
                     # When maximize is True, Adafactor also tracks device_grad
                     nintermediates = 3
 
+            elif optim_cls.__name__ == "Muon":
+                # Muon orthogonalizes the updates of same-shape params in batches, so
+                # a normalized batch, its previous and next iterates and two batched
+                # Gram matrices are alive at once
+                nintermediates = 2
+
             # Dynamo ST uses less mem than eager in the case of Adam/Adagrad/Nadam/RAdam
             # which makes the foreach memory check fail
             if TEST_WITH_TORCHDYNAMO:
@@ -3085,6 +3091,21 @@ class TestOptimRenewed(TestCase):
             optimizer.state[param]["momentum_buffer"],
             expected,
         )
+
+    def test_muon_batched_newtonschulz(self, device):
+        from torch.optim import _muon
+
+        # (8, 16) and (16, 8) share a batch, the other shapes are orthogonalized alone
+        shapes = [(8, 16), (16, 8), (8, 16), (12, 12), (6, 20), (0, 8)]
+        grads = [torch.randn(shape, device=device) for shape in shapes]
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        args = (coefficients, _muon.DEFAULT_NS_STEPS, _muon.EPS)
+        expected = [_muon._zeropower_via_newtonschulz(g, *args) for g in grads]
+        actual = _muon._multi_tensor_zeropower_via_newtonschulz(list(grads), *args)
+        for a, e in zip(actual, expected):
+            self.assertEqual(a.dtype, torch.bfloat16)
+            # bmm and mm can round differently in bf16
+            self.assertEqual(a.float(), e.float(), atol=5e-2, rtol=0)
 
 
 class TestOptimizerLoadStateDictContext(TestCase):

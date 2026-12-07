@@ -29,21 +29,26 @@ DEFAULT_B = -4.7750
 DEFAULT_C = 2.0315
 DEFAULT_NS_STEPS = 5
 
+# Limits of the batches of updates orthogonalized together by the multi-tensor
+# implementation. Batching larger matrices was not faster on a GB200, and larger
+# batches only add to the peak memory (a batch of 2**26 elements is 128 MiB in bf16).
+_MAX_BATCHED_MATRIX_NUMEL = 2**23
+_MAX_NS_BATCH_NUMEL = 2**26
+
 
 def _newtonschulz_iterations(
     ortho_update: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int
 ) -> Tensor:
     a, b, c = ns_coefficients
-    tall = ortho_update.size(0) > ortho_update.size(1)
+    addmm = torch.addmm if ortho_update.ndim == 2 else torch.baddbmm
+    tall = ortho_update.size(-2) > ortho_update.size(-1)
     if tall:
-        ortho_update = ortho_update.T
+        ortho_update = ortho_update.mT
     for _ in range(ns_steps):
-        gram_matrix = ortho_update @ ortho_update.T
-        gram_update = torch.addmm(
-            gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c
-        )
-        ortho_update = torch.addmm(ortho_update, gram_update, ortho_update, beta=a)
-    return ortho_update.T if tall else ortho_update
+        gram_matrix = ortho_update @ ortho_update.mT
+        gram_update = addmm(gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c)
+        ortho_update = addmm(ortho_update, gram_update, ortho_update, beta=a)
+    return ortho_update.mT if tall else ortho_update
 
 
 def _zeropower_via_newtonschulz(
@@ -79,20 +84,49 @@ def _multi_tensor_zeropower_via_newtonschulz(
     """
     Multi-tensor version of :func:`_zeropower_via_newtonschulz`.
 
-    Some operations (e.g. the norm computation) are fused across tensors, but the
-    Newton-Schulz iterations run in a for loop: they are built on matmuls
-    (``mm`` / ``addmm``), which have no ``_foreach_*`` counterpart.
+    Updates of at most ``_MAX_BATCHED_MATRIX_NUMEL`` elements that have the same
+    shape, up to a transpose, are copied into bf16 batches of at most
+    ``_MAX_NS_BATCH_NUMEL`` elements, which run the Newton-Schulz iterations with
+    ``bmm`` / ``baddbmm``. Tensor subclasses (e.g. DTensor) are not batched.
 
-    To keep the peak memory low, each entry of ``updates`` is replaced in place as
-    soon as its successor is computed, so that it can be freed.
+    To keep the peak memory low, the entries of ``updates`` are replaced in place as
+    soon as their successors are computed, so that they can be freed.
     """
-    for i, u in enumerate(updates):
-        updates[i] = u.to(torch.bfloat16, copy=True)
-    norms = torch._foreach_clamp_min(torch._foreach_norm(updates), eps)
-    torch._foreach_div_(updates, norms)
-    del norms
-    for i, u in enumerate(updates):
-        updates[i] = _newtonschulz_iterations(u, ns_coefficients, ns_steps)
+    if any(type(u) is not Tensor for u in updates):
+        for i, u in enumerate(updates):
+            updates[i] = _zeropower_via_newtonschulz(u, ns_coefficients, ns_steps, eps)
+        return updates
+
+    shapes = [u.shape for u in updates]
+    tall = [m > n for m, n in shapes]
+    batch_indices: dict[tuple[int, int], list[int]] = {}
+    for i, shape in enumerate(shapes):
+        batch_indices.setdefault((min(shape), max(shape)), []).append(i)
+    batches = []
+    for (m, n), indices in batch_indices.items():
+        numel = m * n
+        batched = 0 < numel <= _MAX_BATCHED_MATRIX_NUMEL
+        size = max(1, _MAX_NS_BATCH_NUMEL // numel) if batched else 1
+        for k in range(0, len(indices), size):
+            chunk = indices[k : k + size]
+            batch = updates[chunk[0]].new_empty(len(chunk), m, n, dtype=torch.bfloat16)
+            srcs = [updates[i].mT if tall[i] else updates[i] for i in chunk]
+            torch._foreach_copy_(batch.unbind(), srcs)
+            del srcs
+            for j, i in enumerate(chunk):
+                updates[i] = batch[j]
+            norms = torch.linalg.vector_norm(batch, dim=(1, 2), keepdim=True)
+            batch.div_(norms.clamp_(min=eps))
+            batches.append((batch, chunk))
+    while batches:
+        batch, chunk = batches.pop()
+        # A single matrix runs faster with mm / addmm than with bmm / baddbmm.
+        single = len(chunk) == 1
+        out = _newtonschulz_iterations(
+            batch[0] if single else batch, ns_coefficients, ns_steps
+        )
+        for i, x in zip(chunk, [out] if single else out.unbind()):
+            updates[i] = x.mT if tall[i] else x
     return updates
 
 
@@ -321,7 +355,10 @@ Muon.__doc__ = (
             that the foreach implementation uses ~ sizeof(params) more peak memory than the
             for-loop version due to the intermediates being a tensorlist vs just one tensor.
             Muon will default to the for-loop implementation unless this flag is explicitly
-            True. The Newton-Schulz iterations still run per parameter. (default: None)
+            True. The Newton-Schulz iterations may be batched over parameters that have the
+            same shape, up to a transpose, so the results can differ slightly from those of
+            the for-loop implementation, and depend on which parameters are batched together.
+            (default: None)
 
     Example:
         >>> # xdoctest: +SKIP
