@@ -841,7 +841,7 @@ def code_framelocals_names_reversed_cached(code: types.CodeType) -> list[str]:
 
 
 def _native_subscript_matches(
-    value: object, metadata: tuple[types.WrapperDescriptorType, str | bytes | None]
+    value: object, metadata: tuple[types.WrapperDescriptorType, str | None]
 ) -> bool:
     slot, absent_key = metadata
     cls = slot.__objclass__
@@ -2109,17 +2109,21 @@ class GuardBuilder(GuardBuilderBase):
         self,
         guard: Guard,
         slot: types.WrapperDescriptorType,
-        absent_key: str | bytes | None,
+        absent_key: str | None,
     ) -> None:
         """Guard a modeled native slot before accessing its sourced results."""
         ref = self.arg_ref(guard)
         code = f"native_subscript_matches({ref}, {absent_key!r})"
+        if code in self.already_added_code_parts:
+            return
+
         self._set_guard_export_info(guard, [code])
         self.get_guard_manager(guard).add_lambda_guard(
             functools.partial(_native_subscript_matches, metadata=(slot, absent_key)),
             get_verbose_code_parts(code, guard),
             guard.user_stack,
         )
+        self.already_added_code_parts.add(code)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),

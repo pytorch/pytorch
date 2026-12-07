@@ -2071,6 +2071,7 @@ class VariableBuilder:
             # TODO: this doing it manually is bad
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif ProtobufDescriptorMapVariable.is_matching_object(value):
+            self.install_guards(GuardBuilder.TYPE_MATCH)
             return ProtobufDescriptorMapVariable(value, source=self.source)
         elif isinstance(value, torch.optim.Optimizer):
             self.install_guards(GuardBuilder.ID_MATCH)

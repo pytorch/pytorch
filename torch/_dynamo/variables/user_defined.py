@@ -5269,7 +5269,7 @@ class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
 
         name = key.as_python_constant()
         # The native slot can call Python's hash protocol for other key types.
-        if type(name) not in (str, bytes):
+        if type(name) is not str:
             return super().mp_subscript_impl(tx, key)
 
         side_effects = tx.output.side_effects
@@ -5300,7 +5300,10 @@ class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
                 )
             )
         )
-        return VariableTracker.build(tx, entry, GetItemSource(self.source, name))
+        # Even when the result is discarded, a missing key changes control flow.
+        return VariableTracker.build(
+            tx, entry, GetItemSource(self.source, name), realize=True
+        )
 
 
 _CONSTANT_BASE_TYPES = (int, float, str, complex)

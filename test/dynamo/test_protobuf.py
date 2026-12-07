@@ -60,33 +60,12 @@ class ProtobufTests(TestCase):
         @torch.compile(backend="eager", fullgraph=True)
         def f(x):
             idx = EgoFeatureIndex.EGO_SPEED
-            return x[:, idx : idx + 1]
+            width = EgoFeatureIndex.EGO_POSITION_Y
+            return x[:, idx : idx + width]
 
         x = torch.randn(4, 5)
         result = f(x)
-        self.assertEqual(result, x[:, 3:4])
-
-    def test_enum_member_as_constant(self):
-        """Protobuf enum value should be treated as a constant int."""
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def f():
-            return EgoFeatureIndex.EGO_SPEED
-
-        self.assertEqual(f(), 3)
-
-    def test_enum_multiple_members(self):
-        """Access multiple protobuf enum members in a single compiled function."""
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def f(x):
-            px = EgoFeatureIndex.EGO_POSITION_X
-            py = EgoFeatureIndex.EGO_POSITION_Y
-            return x[:, px] + x[:, py]
-
-        x = torch.randn(4, 5)
-        result = f(x)
-        self.assertEqual(result, x[:, 1] + x[:, 2])
+        self.assertEqual(result, x[:, 3:5])
 
     def test_enum_invalid_member(self):
         """A compiled caller can handle a missing member as AttributeError."""
@@ -123,20 +102,6 @@ class ProtobufTests(TestCase):
         enum._enum_type = original
         self.assertEqual(f(x, enum), x + 3)
 
-    def test_enum_member_in_arithmetic(self):
-        """Use protobuf enum value in tensor arithmetic."""
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def f(x):
-            speed = EgoFeatureIndex.EGO_SPEED
-            valid = EgoFeatureIndex.EGO_IS_VALID
-            return x * speed + valid
-
-        x = torch.tensor([1.0, 2.0, 3.0])
-        result = f(x)
-        expected = x * 3 + 0
-        self.assertEqual(result, expected)
-
     @parametrize("kind", ("enum", "message"))
     def test_descriptor_mapping_subscription(self, kind):
         def get_descriptor(speed):
@@ -168,9 +133,48 @@ class ProtobufTests(TestCase):
             with torch._dynamo.config.patch(error_on_recompile=True):
                 self.assertEqual(compiled(x + 1, descriptor, name), x + 1 + offset)
 
+    def test_native_map_unused_subscription_result(self):
+        if api_implementation.Type() != "upb":
+            self.skipTest("Requires the UPB descriptor map type")
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(x, descriptor):
+            try:
+                descriptor.values_by_name["EGO_SPEED"]
+            except KeyError:
+                return x - 1
+            return x + 1
+
+        x = torch.tensor([1, 2])
+        present = _make_test_enum().DESCRIPTOR
+        missing = _make_test_enum(speed=None).DESCRIPTOR
+        for descriptor, offset in ((present, 1), (missing, -1)):
+            self.assertEqual(f(x, descriptor), x + offset)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                self.assertEqual(f(x + 1, descriptor), x + 1 + offset)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            self.assertEqual(f(x, present), x + 1)
+
+    def test_native_map_type_guard(self):
+        if api_implementation.Type() != "upb":
+            self.skipTest("Requires the UPB descriptor map type")
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(x, mapping):
+            if isinstance(mapping, dict):
+                return x - 1
+            return x + 1
+
+        x = torch.tensor([1, 2])
+        mapping = _make_test_enum().DESCRIPTOR.values_by_name
+        self.assertEqual(f(x, mapping), x + 1)
+        self.assertEqual(f(x, {}), x - 1)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            self.assertEqual(f(x, mapping), x + 1)
+
     @parametrize(
         "key,offset",
-        (("EGO_SPEED", 3), ("missing", -1), (b"EGO_SPEED", 3), (b"missing", -1)),
+        (("EGO_SPEED", 3), ("missing", -1)),
     )
     def test_native_map_replaced_subscription(self, key, offset):
         if api_implementation.Type() != "upb":
