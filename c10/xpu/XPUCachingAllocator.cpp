@@ -1830,6 +1830,7 @@ class DeviceCachingAllocator {
           params.device(),
           params.pool->owner_MempoolId(),
           std::move(context));
+      stats.num_ooms += 1;
 
       c10::reportOutOfMemoryToProfiler(
           static_cast<int64_t>(size),
@@ -1950,6 +1951,7 @@ class DeviceCachingAllocator {
     stats.num_sync_all_streams = 0;
     stats.num_device_alloc = 0;
     stats.num_device_free = 0;
+    stats.num_ooms = 0;
   }
 
   void resetPeakStats() {
@@ -2621,13 +2623,19 @@ class NativeCachingAllocator : public XPUAllocator {
     return r;
   }
 
-  void* raw_alloc_with_stream(size_t size, XPUStream stream) {
+  void* raw_alloc_with_stream(size_t size, sycl::queue* queue) override {
     if (size == 0) {
       return nullptr;
     }
+    TORCH_CHECK(queue, "Expected a non-null sycl::queue pointer.");
     auto device = c10::xpu::current_device();
+    TORCH_CHECK(
+        c10::xpu::get_raw_device(device) == queue->get_device(),
+        "The SYCL queue doesn't belong to the current device ",
+        static_cast<int16_t>(device),
+        ".");
     void* r = nullptr;
-    malloc(&r, device, size, stream);
+    malloc(&r, device, size, *queue);
     return r;
   }
 

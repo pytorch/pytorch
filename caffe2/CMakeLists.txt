@@ -1034,13 +1034,14 @@ elseif(USE_CUDA)
   # Default value of `USE_NVSHMEM` is set in CMakeLists.txt under root, to ON.
   if(USE_NVSHMEM)
     message(STATUS "NVSHMEM_HOME set to:  '$ENV{NVSHMEM_HOME}'")
-    message(STATUS "NVSHMEM wheel installed at:  '${NVSHMEM_PY_DIR}'")
+    if(NOT NVSHMEM_PY_DIR)
+      set(NVSHMEM_PY_DIR "${Python_SITELIB}/nvidia/nvshmem")
+    endif()
+    message(STATUS "NVSHMEM wheel location:  '${NVSHMEM_PY_DIR}'")
     # Search order:
     # 1. If user has specified `NVSHMEM_HOME`, we use it;
-    # 2. If NVSHMEM wheel has been installed, we use it, see
-    # tools/setup_helpers/cmake.py, where we set `NVSHMEM_PY_DIR` to the wheel
-    # location, e.g.
-    # `/path/to/conda/lib/python3.10/site-packages/nvidia/nvshmem`,
+    # 2. If the NVSHMEM wheel has been installed, we use it; it lives in
+    # `nvidia/nvshmem` under the build interpreter's site-packages,
     # 3. Let CMake find it in the default system paths, e.g. /usr/local.
     find_library(NVSHMEM_HOST_LIB
       # In pip install case, the lib suffix is `.so.3` instead of `.so`
@@ -1866,28 +1867,6 @@ if(USE_ROCM)
   # Add Caffe2 HIP include dirs (extended with ATen include dirs by this point).
   target_include_directories(torch_hip PRIVATE ${Caffe2_HIP_INCLUDE})
 
-  if(BUILD_SHARED_LIBS AND UNIX AND ROCM_PATH MATCHES "[\\/]_rocm_sdk_")
-    # Source-built TheRock wheels bypass manywheel repair. Add flat and
-    # per-target package-relative LLVM paths so torch_hip can resolve libomp.so.
-    set(_torch_hip_rocm_rpaths
-      "${_rpath_portable_origin}/../../_rocm_sdk_core/lib/llvm/lib")
-    file(GLOB _rocm_libomp_candidates
-      "${ROCM_PATH}/lib/llvm/lib/*/libomp.so")
-    foreach(_rocm_libomp IN LISTS _rocm_libomp_candidates)
-      get_filename_component(_rocm_libomp_dir "${_rocm_libomp}" DIRECTORY)
-      get_filename_component(_rocm_libomp_triple "${_rocm_libomp_dir}" NAME)
-      list(APPEND _torch_hip_rocm_rpaths
-        "${_rpath_portable_origin}/../../_rocm_sdk_core/lib/llvm/lib/${_rocm_libomp_triple}")
-    endforeach()
-    set_property(TARGET torch_hip APPEND PROPERTY
-      INSTALL_RPATH ${_torch_hip_rocm_rpaths})
-    unset(_rocm_libomp_candidates)
-    unset(_rocm_libomp)
-    unset(_rocm_libomp_dir)
-    unset(_rocm_libomp_triple)
-    unset(_torch_hip_rocm_rpaths)
-  endif()
-
   # Since PyTorch files contain HIP headers, these flags are required for the necessary definitions to be added.
   target_compile_options(torch_hip PUBLIC ${HIP_CXX_FLAGS})  # experiment
 
@@ -1919,6 +1898,24 @@ if(USE_ROCM)
   # ROCM_INCLUDE_DIRS is defined in LoadHIP.cmake and added as SYSTEM includes in cmake/Dependencies.cmake
   target_include_directories(torch_hip PRIVATE ${Caffe2_HIP_INCLUDE})
   target_include_directories(torch_hip INTERFACE $<INSTALL_INTERFACE:include>)
+endif()
+
+# Test executables cannot preload the SDK HIP runtime, and the DLL search order
+# finds the display driver's older amdhip64 in System32 before PATH; copy the
+# SDK runtime next to the binaries in build/bin.
+if(WIN32 AND USE_ROCM AND BUILD_TEST)
+  file(GLOB _hip_runtime_dlls
+    "${ROCM_PATH}/bin/amdhip64_*.dll"
+    "${ROCM_PATH}/bin/amd_comgr*.dll"
+    "${ROCM_PATH}/bin/hiprtc*.dll"
+    "${ROCM_PATH}/bin/rocm_kpack.dll")
+  if(_hip_runtime_dlls)
+    add_custom_target(copy_hip_runtime_for_tests ALL
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/bin"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_hip_runtime_dlls}
+              "${PROJECT_BINARY_DIR}/bin"
+      VERBATIM)
+  endif()
 endif()
 
 if(BUILD_STATIC_RUNTIME_BENCHMARK)
@@ -2040,6 +2037,11 @@ if(BUILD_TEST)
       if(USE_CUDNN AND ${test_name} MATCHES "cudnn")
         target_link_libraries(${test_name} torch::cudnn)
       endif()
+      if(${test_name} MATCHES "tunable")
+        # GemmCommon.h includes <fmt/printf.h>, and c10 links fmt PRIVATE, so
+        # the include dir does not reach consumers of torch_library.
+        target_link_libraries(${test_name} fmt::fmt-header-only)
+      endif()
       target_include_directories(${test_name} PRIVATE $<INSTALL_INTERFACE:include>)
       target_include_directories(${test_name} PRIVATE ${Caffe2_CPU_INCLUDE})
       add_test(NAME ${test_name} COMMAND $<TARGET_FILE:${test_name}>)
@@ -2086,6 +2088,11 @@ if(BUILD_TEST)
         add_executable(${test_name} "${test_src}")
       endif()
       target_link_libraries(${test_name} torch_library gtest_main)
+      if(${test_name} MATCHES "tunable")
+        # See the CUDA loop above: GemmCommon.h needs fmt's include dir, which
+        # torch_library does not propagate.
+        target_link_libraries(${test_name} fmt::fmt-header-only)
+      endif()
       target_include_directories(${test_name} PRIVATE $<INSTALL_INTERFACE:include>)
       target_include_directories(${test_name} PRIVATE ${Caffe2_CPU_INCLUDE} ${Caffe2_HIP_INCLUDE})
       target_compile_options(${test_name} PRIVATE ${HIP_CXX_FLAGS})
