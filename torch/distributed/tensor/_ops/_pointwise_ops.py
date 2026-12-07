@@ -1,5 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 from torch._ops import OpOverload
@@ -19,7 +19,8 @@ prims = torch.ops.prims
 
 
 def _common_pointwise_single_dim_strategy(
-    partial_extra_rules: list[list[Placement | _ShardingPlaceholder]] | None = None,
+    partial_extra_rules: Sequence[Sequence[Placement | _ShardingPlaceholder]]
+    | None = None,
 ) -> Callable[
     [OpOverload, ArgsType, KwargsType], list[list[Placement | _ShardingPlaceholder]]
 ]:
@@ -72,7 +73,7 @@ def _common_pointwise_single_dim_strategy(
                 # see _MUL_RULES to see how _UNARY_LINEAR_RULES handles the
                 # scalar promotion case
                 if len(rule) == expected_len:
-                    placements.append(rule)
+                    placements.append(list(rule))
         return placements
 
     return strategy
@@ -132,7 +133,7 @@ def _register_single_dim_pointwise(
     if partial_extra_rules is not None:
         _specially_registered_ops.add(op)
     inner_fn = _common_pointwise_single_dim_strategy(
-        partial_extra_rules=partial_extra_rules  # pyrefly: ignore[bad-argument-type]
+        partial_extra_rules=partial_extra_rules
     )
 
     # Wrap to append tensor kwarg placements in schema declaration order.
@@ -408,9 +409,17 @@ def _register_threshold() -> None:
     ) -> list[list[Placement | _ShardingPlaceholder]]:
         from torch.fx.experimental.symbolic_shapes import guard_or_false
 
+        input_meta = args[0]
+        if not isinstance(input_meta, TensorMeta):
+            raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
         threshold = args[1]
         value = args[2]
-        dtype = args[0].dtype
+        if not isinstance(
+            threshold, (int, float, torch.SymInt, torch.SymFloat)
+        ) or not isinstance(value, (int, float, torch.SymInt, torch.SymFloat)):
+            return inner_default(op, args, kwargs)
+
+        dtype = input_meta.dtype
         # Unsigned dtypes wrap negative scalars in C++ kernels (e.g. -1 -> 255 for uint8),
         # which can invert value <= threshold; fall back to non-monotone when negative.
         if (
@@ -418,11 +427,9 @@ def _register_threshold() -> None:
             and not dtype.is_signed
             and (guard_or_false(value < 0) or guard_or_false(threshold < 0))
         ):
-            is_non_decreasing = False
-        else:
-            is_non_decreasing = guard_or_false(value <= threshold)
+            return inner_default(op, args, kwargs)
 
-        fn = inner_non_dec if is_non_decreasing else inner_default
+        fn = inner_non_dec if guard_or_false(value <= threshold) else inner_default
         return fn(op, args, kwargs)
 
     register_single_dim_strategy(
