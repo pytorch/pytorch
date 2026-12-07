@@ -6008,12 +6008,6 @@ dynamo_wrapper_skips["xpu"] = {
     # https://github.com/intel/torch-xpu-ops/issues/5401
     'test_Hardshrink_no_batch_dim_xpu',
     'test_Softshrink_no_batch_dim_xpu',
-    'test_Conv1d_zero_batch_xpu_fp32',
-    'test_Conv2d_zero_batch_xpu_fp32',
-    'test_Conv3d_zero_batch_xpu_fp32',
-    'test_Conv1d_zero_batch_xpu_tf32',
-    'test_Conv2d_zero_batch_xpu_tf32',
-    'test_Conv3d_zero_batch_xpu_tf32',
     'test_Embedding_sparse_xpu',
     'test_EmbeddingBag_sparse_xpu',
 }
@@ -7921,6 +7915,22 @@ class TestNNDeviceType(NNTestCase):
         Y_ref = rms_norm_reference_fn(X, shape)
 
         self.assertEqual(Y_ref, Y)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    def test_normalize_default_eps(self, device, dtype):
+        eps = torch.finfo(dtype).eps
+        rows = [[0, 0], [eps / 4, 0], [3, 4]]
+        x = torch.tensor(rows, dtype=dtype, device=device, requires_grad=True)
+        expected = torch.tensor([[0, 0], [0.25, 0], [0.6, 0.8]], dtype=dtype, device=device)
+
+        y = F.normalize(x)
+        self.assertEqual(y, expected)
+        out = torch.empty_like(expected)
+        F.normalize(x.detach(), out=out)
+        self.assertEqual(out, expected)
+        (grad,) = torch.autograd.grad(y.sum(), x)
+        self.assertEqual(grad[:2], torch.full_like(grad[:2], 1 / eps))
 
     @skipMPS  # backward mismatches CPU reference at this size on MPS
     @onlyAccelerator
@@ -9916,15 +9926,18 @@ class TestNNDeviceType(NNTestCase):
         unittest.skip('Lanczos mode does not support align_corners=True'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type == 'cpu' and p['antialias'] and p['align_corners'],
     )
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6206")
     def test_upsamplingBiMode2d(self, device, antialias, align_corners, mode, memory_format):
         self._test_upsamplingBiMode2d(
             device, antialias, align_corners, mode, memory_format
         )
 
-    @parametrize_test("mode", ["nearest", "nearest-exact", "bilinear", "bicubic", "lanczos"])
+    @parametrize_test("mode", ["nearest", "nearest-exact", "bilinear", "bicubic", "lanczos", "inter-area"])
     @parametrize_test("antialias", [True, False])
     @parametrize_test("dtype", [torch.uint8, torch.float32])
+    @decorateIf(
+        unittest.skip("inter-area is CPU only"),
+        lambda p: p["mode"] == "inter-area" and torch.device(p["device"]).type != "cpu",
+    )
     @decorateIf(
         unittest.skip("antialias is only supported for bilinear, bicubic and lanczos"),
         lambda p: p["antialias"] and p["mode"] not in ("bilinear", "bicubic", "lanczos"),
@@ -9948,7 +9961,7 @@ class TestNNDeviceType(NNTestCase):
             out = F.interpolate(x, size=size, mode=mode, antialias=antialias)
             expected = F.interpolate(x_ref, size=size, mode=mode, antialias=antialias)
             self.assertEqual(out, expected)
-            if dtype == torch.uint8 and torch.device(device).type == "cpu" and mode in ("bilinear", "bicubic", "lanczos"):
+            if dtype == torch.uint8 and torch.device(device).type == "cpu" and mode in ("bilinear", "bicubic", "lanczos", "inter-area"):
                 # x is recognized as channels-last, for the uint8 AVX2 / NEON kernels.
                 self.assertEqual(out.stride(), expected.stride())
             else:
@@ -10039,9 +10052,10 @@ class TestNNDeviceType(NNTestCase):
                 if needs_compiled_autograd_workaround
                 else contextlib.nullcontext()
             )
+            # Bilinear/bicubic backward is nondeterministic because of atomic adds
             nondet_tol = (
                 1e-5
-                if torch.device(input_device).type == "cuda"
+                if torch.device(input_device).type in ("cuda", "xpu")
                 else 0.0
             )
             with gradcheck_context:
@@ -10544,6 +10558,29 @@ class TestNNDeviceType(NNTestCase):
         exported = torch.export.export(resize, (x,), dynamic_shapes=({2: height},))
         other = torch.rand(1, 3, 12, 8, device=device)
         self.assertEqual(exported.module()(other), resize(other))
+
+    @onlyCPU
+    @parametrize_test("batch_size,dtype,decoder_view", [
+        (1, torch.float32, False), (2, torch.uint8, False), (1, torch.uint8, True),
+    ])
+    def test_upsamplingInterArea2d_dynamic_channels(self, device, batch_size, dtype, decoder_view):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(x, size=(4, 6), mode="inter-area")
+
+        def make_input(c):
+            if decoder_view:
+                return torch.ones(8, 12, c, dtype=dtype, device=device).permute(2, 0, 1)[None]
+            return torch.ones(batch_size, c, 8, 12, dtype=dtype, device=device)
+
+        resize = Resize()
+        channels = torch.export.Dim("channels", min=2, max=6)
+        exported = torch.export.export(resize, (make_input(3),), dynamic_shapes=({1: channels},))
+        for c in (3, 5):
+            x = make_input(c)
+            actual, expected = exported.module()(x), resize(x)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.stride(), expected.stride())
 
     @onlyCPU
     def test_upsamplingInterArea2d_inconsistent_scales(self, device):
