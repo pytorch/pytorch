@@ -3118,6 +3118,9 @@ StmtPtr IRSimplifier::simplify(StmtPtr s) {
   s = s->accept_mutator(&ctxsimplifier);
 
   s = simplifyArithmetic(s);
+  if (!s) {
+    return nullptr;
+  }
 
   GRAPH_DEBUG("(Simplifier) Simplified: ", std::to_string(s));
   return s;
