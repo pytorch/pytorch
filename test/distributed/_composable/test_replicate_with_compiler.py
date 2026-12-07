@@ -25,6 +25,9 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
 )
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     skip_if_lt_x_gpu,
@@ -36,6 +39,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.utils._triton import has_triton
 from torch.utils.checkpoint import checkpoint
 
 
@@ -98,6 +102,11 @@ class ReplicateTest(MultiProcessInductorTestCase):
         device: str | torch.device,
     ):
         device = torch.device(device).type
+        if device != "cpu":
+            # Bind the worker to its rank device on the injected backend so
+            # collectives and placement follow the rank device (the base
+            # class does not bind).
+            torch.get_device_module(device).set_device(self.rank)
         self.create_pg(device)
         torch._dynamo.config.optimize_ddp = "python_reducer"
         torch.manual_seed(123)
@@ -346,33 +355,33 @@ class ReplicateTestCPU(ReplicateTest):
 
 
 class ReplicateTestGPU(ReplicateTest):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @unittest.skipIf(
-        not HAS_CUDA_AND_TRITON, "Inductor+CUDA needs triton and recent CUDA arch"
+        not has_triton(), "Inductor needs triton for the active accelerator"
     )
     @skip_if_lt_x_gpu(2)
     @torch._inductor.config.patch(
         reorder_for_locality=False, reorder_for_peak_memory=False
     )
-    def test_compile_gpu(self):
-        self._test_compile(no_sync=False, checkpoint=False, device="cuda")
+    def test_compile_gpu(self, device):
+        self._test_compile(no_sync=False, checkpoint=False, device=device)
 
     @unittest.skipIf(
-        not HAS_CUDA_AND_TRITON, "Inductor+CUDA needs triton and recent CUDA arch"
+        not has_triton(), "Inductor needs triton for the active accelerator"
     )
     @skip_if_lt_x_gpu(2)
     @torch._inductor.config.patch(
         reorder_for_locality=False, reorder_for_peak_memory=False
     )
-    def test_compile_gpu_ac(self):
-        self._test_compile(no_sync=False, checkpoint=True, device="cuda")
+    def test_compile_gpu_ac(self, device):
+        self._test_compile(no_sync=False, checkpoint=True, device=device)
 
     @unittest.skipIf(
-        not HAS_CUDA_AND_TRITON, "Inductor+CUDA needs triton and recent CUDA arch"
+        not HAS_CUDA_AND_TRITON, "bf16 probe requires CUDA; Inductor+CUDA needs triton"
     )
     @skip_if_lt_x_gpu(2)
-    def test_compile_bf16(self):
+    def test_compile_bf16(self, device):
         major, _ = torch.cuda.get_device_capability()
         if major < 8 and torch.version.hip is None:
             self.skipTest("bf16 requires compute capability >= 8.0")
@@ -385,13 +394,13 @@ class ReplicateTestGPU(ReplicateTest):
                 None, ddp_default_hooks.bf16_compress_hook
             )
 
-        self._test_compile(no_sync=False, setup_func=setup, device="cuda")
+        self._test_compile(no_sync=False, setup_func=setup, device=device)
 
     @unittest.skipIf(
-        not HAS_CUDA_AND_TRITON, "Inductor+CUDA needs triton and recent CUDA arch"
+        not has_triton(), "Inductor needs triton for the active accelerator"
     )
     @skip_if_lt_x_gpu(2)
-    def test_compile_fp16(self):
+    def test_compile_fp16(self, device):
         def setup(model, compiled_replicate_model, compiled_ddp_model) -> None:
             model.register_comm_hook(None, ddp_default_hooks.fp16_compress_hook)
             compiled_m = compiled_replicate_model._orig_mod
@@ -401,19 +410,27 @@ class ReplicateTestGPU(ReplicateTest):
             )
 
         self._test_compile(
-            no_sync=False, setup_func=setup, no_inductor=True, device="cuda"
+            no_sync=False, setup_func=setup, no_inductor=True, device=device
         )
 
     @unittest.skipIf(
-        not HAS_CUDA_AND_TRITON, "Inductor+CUDA needs triton and recent CUDA arch"
+        not has_triton(), "Inductor needs triton for the active accelerator"
     )
     @skip_if_lt_x_gpu(2)
-    def test_compile_backward_only(self):
-        self._test_compile(no_sync=False, no_compile_forward=True, device="cuda")
+    def test_compile_backward_only(self, device):
+        self._test_compile(no_sync=False, no_compile_forward=True, device=device)
+
+
+instantiate_device_type_tests(
+    ReplicateTestGPU,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 class DDP_TP_Test(InductorTestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
         super().setUp()
@@ -435,11 +452,12 @@ class DDP_TP_Test(InductorTestCase):
     @unittest.skip(
         "Temporarily disabled due to SymInt error: `unhashable type: non-nested SymInt`"
     )
-    def test_ddp_tp(self):
+    def test_ddp_tp(self, device):
+        device_type = torch.device(device).type
         ref_model = Net()
         compiled_replicate_model = deepcopy(ref_model)
         mesh_2d = init_device_mesh(
-            "cuda", (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
+            device_type, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
         )
         tp_mesh = mesh_2d["tp"]
         dp_mesh = mesh_2d["dp"]
@@ -458,7 +476,7 @@ class DDP_TP_Test(InductorTestCase):
             compiled_replicate_model, device_mesh=dp_mesh
         )
         compiled_replicate_model = torch.compile(compiled_replicate_model)
-        data = torch.randn([1, DIM], device="cuda")
+        data = torch.randn([1, DIM], device=device)
         with compiled_autograd._enable(compiler_fn()):
             loss = compiled_replicate_model(data).sum()
             # TODO: We need "pre-dispatch tracing of backward graph" to make this work:
@@ -475,6 +493,13 @@ class DDP_TP_Test(InductorTestCase):
         #     ref_model.parameters(), compiled_replicate_model.parameters()
         # ):
         #     self.assertEqual(p1.grad, p2.grad)
+
+
+instantiate_device_type_tests(
+    DDP_TP_Test,
+    globals(),
+    except_for=["cpu"],
+)
 
 
 if __name__ == "__main__":
