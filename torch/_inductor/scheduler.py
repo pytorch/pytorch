@@ -668,8 +668,8 @@ class MixOrderReduction:
         Return whether fusing row_groups groups of ncol-element rows paid off on B200.
         Fewer than ROW_GROUPS_MIN_OUTPUTS outputs did not pay for the workspace finish,
         nor did rows narrower than ROW_GROUPS_MIN_COLS (for reads of 2 bytes or less) or
-        ROW_GROUPS_MIN_COLS_32BIT. Some BF16 shapes near these thresholds still ran up
-        to 8% slower.
+        ROW_GROUPS_MIN_COLS_32BIT. Some BF16 shapes near these thresholds still took up
+        to 8% more GPU time, and more without CUDA graphs because of the host finish.
         """
         # Use the narrowest common full read.
         itemsize = min(V.graph.get_dtype(buf).itemsize for buf in common_reads)
