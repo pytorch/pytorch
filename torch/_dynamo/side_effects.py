@@ -687,23 +687,31 @@ class SideEffects:
             raise AssertionError(
                 f"Expected VariableTracker, got {type(value)} in store_cell"
             )
+        if cellvar.snapshot_by_class:
+            # A class built earlier in this trace holds a copy of the old
+            # contents and would not see this store.
+            output_graph = self.output_graph_weakref()
+            if output_graph is None:
+                raise AssertionError("output_graph weakref is dead in store_cell")
+            output_graph.current_tx.speculation_log.graph_break_on_cell_snapshot = True
+            raise CellAliasRestartAnalysis(
+                restart_reason="store to a cell copied into a class closure"
+            )
         if cellvar.linked_cell is not None:
             self._check_linked_cell_store(value)
         self.store_attr(cellvar, "cell_contents", value)
         if cellvar.linked_cell is not None:
             self.store_attr(cellvar.linked_cell, "cell_contents", value)
 
-    def _check_linked_cell_store(self, value: VariableTracker) -> None:
-        """A cell linked by `track_cell_alias` is shared by every call of the
-        compiled code, as is the class closing over it. Only accept values
-        that can never differ between calls: immutable constants, and classes
-        created during tracing (e.g. the class being built), which every call
-        reuses too. For anything else, retrace with aliasing off so the class
-        statement graph breaks and runs on every call.
+    def is_call_invariant(self, value: VariableTracker) -> bool:
+        """Whether `value` can never differ between calls of the compiled
+        code: an immutable constant (or a tuple or frozenset of them), or a
+        class created during tracing (e.g. a class being built), which every
+        call reuses.
         """
         output_graph = self.output_graph_weakref()
         if output_graph is None:
-            raise AssertionError("output_graph weakref is dead in store_cell")
+            raise AssertionError("output_graph weakref is dead in is_call_invariant")
         tx = output_graph.current_tx
 
         def is_immutable_constant(v: VariableTracker) -> bool:
@@ -713,15 +721,26 @@ class SideEffects:
                 return all(map(is_immutable_constant, v.unpack_var_sequence(tx)))
             return False
 
-        if (
-            isinstance(value, variables.DeletedVariable)
-            or is_immutable_constant(value)
-            or (
-                isinstance(value, variables.UserDefinedClassVariable)
-                and value.source is None
-            )
+        return is_immutable_constant(value) or (
+            isinstance(value, variables.UserDefinedClassVariable)
+            and value.source is None
+        )
+
+    def _check_linked_cell_store(self, value: VariableTracker) -> None:
+        """A cell linked by `track_cell_alias` is shared by every call of the
+        compiled code, as is the class closing over it. Only accept values
+        that can never differ between calls (see `is_call_invariant`). For
+        anything else, retrace with aliasing off so the class statement graph
+        breaks and runs on every call.
+        """
+        if isinstance(value, variables.DeletedVariable) or self.is_call_invariant(
+            value
         ):
             return
+        output_graph = self.output_graph_weakref()
+        if output_graph is None:
+            raise AssertionError("output_graph weakref is dead in store_cell")
+        tx = output_graph.current_tx
         tx.speculation_log.graph_break_on_cell_alias = True
         raise CellAliasRestartAnalysis(
             restart_reason="store of a mutable value to a class closure cell"
@@ -1077,12 +1096,12 @@ class SideEffects:
         return variable
 
     def track_cell_alias(self, cellvar: VariableTracker) -> CellType | None:
-        """Return a real, empty cell to stand in for `cellvar`, which has not
-        been populated yet, creating it on first use.
+        """Return a real cell to stand in for `cellvar`, creating it on first
+        use, empty or holding the current contents of `cellvar`.
 
         Used when a function closing over `cellvar` must be materialized as a
-        real function, e.g. a method of a class built by `__build_class__`
-        before the name it refers to is bound. The real cell is tracked as a
+        real function, e.g. a method of a class built by `__build_class__`,
+        possibly before the name it refers to is bound. The real cell is tracked as a
         pre-existing cell linked to `cellvar`: stores to either are mirrored
         to the other, so inlined calls of the real function see the current
         value, and the final value is written to the real cell after the graph
@@ -1098,7 +1117,8 @@ class SideEffects:
         Returns None for a cell that existed before tracing (e.g. a free
         variable of the compiled frame): it must not be replaced by a new
         cell, since the enclosing function keeps writing to the original.
-        Also returns None once a frame has restarted with aliasing off.
+        Also returns None for a cell that holds a value that may differ
+        between calls, and once a frame has restarted with aliasing off.
         """
         if not isinstance(cellvar, variables.CellVariable):
             raise AssertionError(
@@ -1118,11 +1138,16 @@ class SideEffects:
         if not isinstance(cellvar.mutation_type, AttributeMutationNew):
             return None
         cell = CellType()
+        contents = cellvar._current_contents(output_graph.current_tx)
+        if contents is None:
+            contents = variables.DeletedVariable()
+        elif self.is_call_invariant(contents):
+            cell.cell_contents = contents.as_python_constant()
+        else:
+            return None
         name = output_graph.install_global_by_id("___cell", cell)
         output_graph.update_co_names(name)
-        alias = self.track_cell_existing(
-            ConstantSource(name), cell, variables.DeletedVariable()
-        )
+        alias = self.track_cell_existing(ConstantSource(name), cell, contents)
         if not isinstance(alias, variables.CellVariable):
             raise AssertionError(
                 f"Expected CellVariable, got {type(alias)} in track_cell_alias"

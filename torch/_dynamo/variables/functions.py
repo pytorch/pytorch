@@ -23,6 +23,7 @@ accurate graph capture while handling Python's various function-related behavior
 
 import builtins
 import collections
+import dis
 import functools
 import importlib
 import importlib.metadata
@@ -168,6 +169,16 @@ PT2_ISSUE_TRACKER_URL = "https://github.com/pytorch/pytorch/issues/new?&labels=o
 
 # Module-level cache keyed by the code object
 _spec_cache: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+
+
+def _nested_freevars(code: types.CodeType) -> set[str]:
+    """Free variables of the code objects nested in `code`, at any depth."""
+    names: set[str] = set()
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names.update(const.co_freevars)
+            names |= _nested_freevars(const)
+    return names
 
 
 # Raised when get_function() cannot convert a nested function to a Python function.
@@ -2593,20 +2604,72 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             tx = InstructionTranslator.current_tx()
             cells = []
 
-            for cell_var in self.closure.items:  # type: ignore[attr-defined]
+            code = self.code.as_python_constant()
+            # Names that a function created by this one closes over, e.g. the
+            # methods created by a class body. A class body itself runs right
+            # away, so its other cells are read only while the class is built.
+            # A function converted for one of its cells (_converting has more
+            # than one entry) keeps all its cells.
+            kept_names = (
+                _nested_freevars(code) if len(_converting) == 1 else code.co_freevars
+            )
+            # Names the class body itself rebinds when it runs for real. Those
+            # stores bypass the tracer, so such cells are copied, not linked.
+            body_stores = {
+                inst.argval
+                for inst in dis.get_instructions(code)
+                if inst.opname in ("STORE_DEREF", "DELETE_DEREF")
+            }
+
+            for name, cell_var in zip(code.co_freevars, self.closure.items):  # type: ignore[attr-defined]
                 # A class body can close over a name that is only bound after
                 # the class is created, e.g. a method referring to the class
-                # itself. Hand the real function an empty cell that stays
-                # linked to cell_var. Without an alias (a cell that existed
-                # before tracing, or after a restart, see track_cell_alias),
-                # the class statement graph breaks below: load_cell rejects a
-                # cell created during tracing, and the DeletedVariable of a
-                # pre-existing one fails to convert to a constant.
-                if allow_sourced_cells and cell_var._current_contents(tx) is None:
+                # itself, or rebound after it. Hand the real function a cell
+                # that stays linked to cell_var (see track_cell_alias), so its
+                # methods see later stores. Without an alias (a cell that
+                # existed before tracing, a value that may differ between
+                # calls, or after a restart), an empty cell makes the class
+                # statement graph break below: load_cell rejects a cell created
+                # during tracing, and the DeletedVariable of a pre-existing one
+                # fails to convert to a constant.
+                contents = (
+                    cell_var._current_contents(tx) if allow_sourced_cells else None
+                )
+                if allow_sourced_cells and (
+                    contents is None
+                    or (
+                        (cell_var.linked_cell is not None or name in kept_names)
+                        and name not in body_stores
+                    )
+                ):
                     alias_cell = tx.output.side_effects.track_cell_alias(cell_var)
                     if alias_cell is not None:
+                        if contents is not None:
+                            # The class body runs for real and may read it.
+                            alias_cell.cell_contents = contents.as_python_constant()
                         cells.append(alias_cell)
                         continue
+
+                # Otherwise the real function gets a new cell holding the
+                # current contents, which later stores to cell_var do not
+                # reach. If a function created by the class body keeps that
+                # cell, mark cell_var so that such a store retraces and graph
+                # breaks here instead (see SideEffects.store_cell). After a
+                # restart, graph break here too, since the alias is gone.
+                if (
+                    allow_sourced_cells
+                    and name in kept_names
+                    and isinstance(cell_var, variables.CellVariable)
+                ):
+                    log = tx.speculation_log
+                    if (
+                        log.graph_break_on_cell_snapshot
+                        or log.graph_break_on_cell_alias
+                    ):
+                        raise ClosureConversionError(
+                            "closure cell is rebound after the class is built"
+                        )
+                    cell_var.snapshot_by_class = True
 
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects

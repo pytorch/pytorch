@@ -667,9 +667,15 @@ class CellVariable(VariableTracker):  # noqa: RVT001
     # Set only on the alias side: the real cell created by track_cell_alias.
     alias_cell: types.CellType | None = None
 
+    # Set when a class built during tracing got a copy of this cell's
+    # contents instead of the cell itself (see _get_function_impl). A later
+    # store to this cell retraces with the class statement graph breaking.
+    snapshot_by_class: bool = False
+
     _nonvar_fields = {
         "linked_cell",
         "alias_cell",
+        "snapshot_by_class",
         *VariableTracker._nonvar_fields,
     }
 

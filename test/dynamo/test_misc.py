@@ -20127,6 +20127,104 @@ A.last
         self.assertEqual(compiled_fn(t), fn(t))
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_rebound_after_class(self):
+        # B is built after `value` is bound and must still see the later
+        # store, like A, which closes over it before it is bound.
+        def fn(t):
+            class A:
+                def f(self):
+                    return value
+
+            value = 1
+
+            class B:
+                x = value
+
+                def g(self):
+                    return value + self.x * 10
+
+            value = 2
+            return t + A().f() + B().g()
+
+        t = torch.tensor(0.0)
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_bound_then_rebound(self):
+        # A name a method closes over is rebound after the class is built.
+        # Constants share the linked cell, like a name bound later.
+        def constant(t):
+            value = 1
+
+            class B:
+                def g(self):
+                    return value
+
+            value = 2
+            return t + B().g()
+
+        def loop(t):
+            classes = []
+            for i in range(3):
+
+                class C:
+                    def f(self):
+                        return i
+
+                classes.append(C)
+            return t + sum(c().f() for c in classes)
+
+        t = torch.tensor(0.0)
+        for fn in (constant, loop):
+            with self.subTest(fn.__name__):
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled_fn(t), fn(t))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_copied_then_rebound(self):
+        # The class gets a copy of a name that holds a mutable value or is a
+        # free variable of the compiled function, so a later store to it
+        # retraces and the class statement graph breaks.
+        def mutable(t):
+            value = [1]
+
+            class B:
+                def g(self):
+                    return value[0]
+
+            value = [2]
+            return t + B().g()
+
+        def make_free_var():
+            value = 1
+
+            def fn(t):
+                nonlocal value
+
+                class B:
+                    def g(self):
+                        return value
+
+                value = 2
+                return t + B().g()
+
+            return fn
+
+        t = torch.tensor(0.0)
+        for make in (lambda: mutable, make_free_var):
+            fn = make()
+            with self.subTest(fn.__name__):
+                expected = fn(t)
+                torch._dynamo.reset()
+                with self.assertRaises(torch._dynamo.exc.Unsupported):
+                    torch.compile(make(), backend="eager", fullgraph=True)(t)
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(make(), backend="eager")
+                self.assertEqual(compiled_fn(t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_unbound_name_nested_class(self):
         def fn(t):
             class A:
@@ -20302,6 +20400,41 @@ A.last
             C, setv = make()
             return C, setv
 
+        # The same with the name already bound when the class is built.
+        def prebound_store_after_graph_break(t, obj):
+            value = 0
+
+            class C:
+                def get(self):
+                    return value
+
+            torch._dynamo.graph_break()
+            value = t + 1
+            return C
+
+        def make_prebound():
+            value = 0
+
+            class C:
+                def get(self):
+                    return value
+
+            def setv(v):
+                nonlocal value
+                value = v
+
+            return C, setv
+
+        def prebound_escaped_setter(t, obj):
+            C, setv = make_prebound()
+            torch._dynamo.graph_break()
+            setv(t + 1)
+            return C
+
+        def prebound_returned_setter(t, obj):
+            C, setv = make_prebound()
+            return C, setv
+
         for case in (
             tensor,
             list_append_after_store,
@@ -20311,6 +20444,9 @@ A.last
             store_after_graph_break,
             escaped_setter,
             returned_setter,
+            prebound_store_after_graph_break,
+            prebound_escaped_setter,
+            prebound_returned_setter,
         ):
             with self.subTest(case.__name__):
                 torch._dynamo.reset()
@@ -20321,7 +20457,7 @@ A.last
                 compiled_fn = torch.compile(case, backend="eager")
                 cls1 = compiled_fn(torch.tensor(1.0), Obj(torch.tensor(2.0)))
                 cls2 = compiled_fn(torch.tensor(2.0), Obj(torch.tensor(3.0)))
-                if case is returned_setter:
+                if case in (returned_setter, prebound_returned_setter):
                     (cls1, s1), (cls2, s2) = cls1, cls2
                     s1(torch.tensor(2.0))
                     s2(torch.tensor(3.0))
