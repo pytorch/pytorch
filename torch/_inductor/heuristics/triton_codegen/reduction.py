@@ -434,8 +434,10 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             if sm103_config is not None:
                 # Under the determinism filter, keep sm_103's config alone for
                 # low-load kernels (<= 4 loads + reductions, e.g. large-vocab
-                # logsumexp). Skipped under batch_invariant (batch-1 fusion can
-                # change the load count) and when TMA requires XBLOCK > 1.
+                # logsumexp) and 2048 rows; below 10 loads + reductions,
+                # register_intensive is off at every batch size. Skipped under
+                # batch_invariant (batch-1 fusion can change the load count) and
+                # when TMA requires XBLOCK > 1.
                 tma_min_xblock = (inductor_meta.get("tma_min_block_sizes") or {}).get(
                     "XBLOCK", 1
                 )
@@ -445,7 +447,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     and not scalar_acc_configs
                     and not configs
                     and tma_min_xblock == 1
-                    and loads_and_red <= 4
+                    and inductor_meta.get("has_loadstore_with_contiguous_rdim", True)
+                    and (loads_and_red <= 4 or (loads_and_red < 10 and rnumel == 2048))
                 ):
                     inner_configs = [sm103_config]
                 else:
