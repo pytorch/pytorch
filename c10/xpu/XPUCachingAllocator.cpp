@@ -68,7 +68,7 @@ struct Block {
   void* ptr{nullptr}; // memory address
   bool allocated{false}; // in-use flag
   bool mapped{true}; // True if this Block is backed by physical pages
-  uint64_t capture_id{0}; // XPU graph capture in which this was allocated
+  CaptureId_t capture_id{0}; // XPU graph capture in which this was allocated
   Block* prev{nullptr}; // prev block if split from a larger allocation
   Block* next{nullptr}; // next block if split from a larger allocation
   int event_count{0}; // number of outstanding XPU events
@@ -2643,21 +2643,37 @@ class NativeCachingAllocator : public XPUAllocator {
   }
 
   void copy_data(void* dest, const void* src, std::size_t count) const final {
+    if (count == 0) {
+      return;
+    }
     xpu::getCurrentXPUStream().queue().memcpy(dest, src, count);
   }
 
   std::optional<AllocationStreamInfo> allocation_stream_info(
       const void* ptr) const override {
-    std::scoped_lock<std::mutex> lock(mutex);
-    auto it = allocated_blocks.find(const_cast<void*>(ptr));
-    if (it == allocated_blocks.end()) {
+    if (!ptr) {
       return std::nullopt;
     }
-    const Block* block = it->second;
+    sycl::queue* queue = nullptr;
+    DeviceIndex device = 0;
+    CaptureId_t capture_id = 0;
+    bool private_pool = false;
+    {
+      std::scoped_lock<std::mutex> lock(mutex);
+      auto it = allocated_blocks.find(const_cast<void*>(ptr));
+      if (it == allocated_blocks.end()) {
+        return std::nullopt;
+      }
+      const Block* block = it->second;
+      queue = block->queue;
+      device = block->device;
+      capture_id = block->capture_id;
+      private_pool = block->pool->owner_PrivatePool != nullptr;
+    }
     return AllocationStreamInfo{
-        xpu::getStreamFromExternal(block->queue, block->device).unwrap(),
-        block->capture_id,
-        block->pool->owner_PrivatePool != nullptr};
+        xpu::getStreamFromExternal(queue, device).unwrap(),
+        capture_id,
+        private_pool};
   }
 
   DeviceStats getDeviceStats(DeviceIndex device) override {

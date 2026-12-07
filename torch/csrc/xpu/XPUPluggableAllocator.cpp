@@ -88,6 +88,9 @@ void XPUPluggableAllocator::copy_data(
     void* dest,
     const void* src,
     std::size_t count) const {
+  if (count == 0) {
+    return;
+  }
   c10::xpu::getCurrentXPUStream().queue().memcpy(dest, src, count);
 }
 

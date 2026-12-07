@@ -40,11 +40,18 @@ def _streams(device, count=2):
 
 @contextlib.contextmanager
 def _capture(stream, enabled=True):
-    if stream.device.type == "xpu":
+    if not enabled:
+        yield None
+        return
+    if stream.device.type == "cuda":
+        graph, graph_ctx = torch.cuda.CUDAGraph(), torch.cuda.graph
+    elif stream.device.type == "xpu":
         graph, graph_ctx = torch.xpu.XPUGraph(), torch.xpu.graph
     else:
-        graph, graph_ctx = torch.cuda.CUDAGraph(), torch.cuda.graph
-    with graph_ctx(graph, stream=stream) if enabled else contextlib.nullcontext():
+        raise unittest.SkipTest(
+            f"graph capture is not supported on {stream.device.type}"
+        )
+    with graph_ctx(graph, stream=stream):
         yield graph
 
 
@@ -473,6 +480,34 @@ class TestCOW(TestCase):
             self.assertEqual(snapshot, torch.full_like(snapshot, 2))
             self.assertEqual(out, torch.full_like(out, 6))
 
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
+    def test_lazy_clone_empty_tensor_in_capture(self, device):
+        with _streams(device, 1) as (a,):
+            with _capture(a) as graph:
+                x = torch.empty(0, device=device)
+                y = x._lazy_clone()
+                z = torch.ones(8, device=device)
+            self.assertFalse(torch._C._is_cow_tensor(y))
+            graph.replay()
+            self.assertEqual(z, torch.ones_like(z))
+
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
+    def test_unique_materialization_rejects_foreign_capture(self, device):
+        device_mod = torch.get_device_module(self.device_type)
+        with _streams(device, 2) as (a, b):
+            x = torch.ones(8, device=device)
+            y = x._lazy_clone()
+            del x
+            with _capture(a) as graph:
+                out = torch.ones(8, device=device)
+                with device_mod.stream(b):
+                    with self.assertRaisesRegex(RuntimeError, "capture boundaries"):
+                        y.data_ptr()
+            graph.replay()
+            self.assertEqual(out, torch.ones_like(out))
+
 
 class TestCOWCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -611,9 +646,14 @@ class TestCOWFallback(TestCase):
         self.assertEqual(y, torch.ones_like(y))
 
 
-instantiate_device_type_tests(TestCOW, globals(), except_for="cpu", allow_xpu=True)
 instantiate_device_type_tests(
-    TestCOWFallback, globals(), except_for="cpu", allow_xpu=True
+    TestCOW, globals(), except_for=("cpu", "mps", "hpu", "privateuse1"), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestCOWFallback,
+    globals(),
+    except_for=("cpu", "mps", "hpu", "privateuse1"),
+    allow_xpu=True,
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
 
