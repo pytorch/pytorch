@@ -59,6 +59,7 @@
 
 TORCH_SDT_DEFINE_SEMAPHORE(malloc)
 TORCH_SDT_DEFINE_SEMAPHORE(free)
+TORCH_SDT_DEFINE_SEMAPHORE(gpu_reserved_memory_increase)
 
 // add these definitions so that we can compile with CUDA < 12.3
 // borrowed from
@@ -836,12 +837,9 @@ struct ExpandableSegment {
             c10::make_scope_exit([&myfd]() { close(static_cast<int>(myfd)); });
         CUmemGenericAllocationHandle handle = 0;
 #ifdef USE_ROCM
-#if ROCM_VERSION >= 70100
-        void* myfd_handle =
-            reinterpret_cast<void*>(static_cast<uintptr_t>(myfd));
-#else
-        void* myfd_handle = (void*)(uintptr_t)&myfd;
-#endif
+        void* myfd_handle = c10::cuda::hipMemImportTakesFdByValue()
+            ? reinterpret_cast<void*>(static_cast<uintptr_t>(myfd))
+            : static_cast<void*>(&myfd);
         C10_CUDA_CHECK(hipMemImportFromShareableHandle(
             &handle, myfd_handle, hipMemHandleTypePosixFileDescriptor));
 #else
@@ -1940,6 +1938,14 @@ class DeviceCachingAllocator {
         is_expandable_segments_active);
     params.stat_types = get_stat_types_for_pool(pool);
 
+#if TORCH_HAVE_SDT
+    // `allocated` is cumulative, so its delta is the memory newly reserved by
+    // this call even if the retry path below releases cached blocks.
+    const auto& reserved_stat =
+        stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)];
+    const int64_t reserved_before = reserved_stat.allocated;
+#endif
+
     // First, try to get a block from the existing pool.
     bool block_found =
         // Search pool
@@ -1949,10 +1955,11 @@ class DeviceCachingAllocator {
 
     // Can't reuse an existing block; try to get a new one.
     if (!block_found) {
-      // Do garbage collection if the flag is set.
+      // Do garbage collection if the flag is set. Not during graph capture:
+      // cudaFree invalidates it.
       if (allowed_memory_maximum.has_value() &&
-          AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0)
-          [[unlikely]] {
+          AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0 &&
+          !is_capture_context()) [[unlikely]] {
         garbage_collect_cached_blocks(context);
         drain_deferred_custom_frees_outside_lock(lock);
       }
@@ -2207,6 +2214,22 @@ class DeviceCachingAllocator {
         params.block, params.size(), params.is_expandable_segments_active);
     Block* block = alloc_found_block(
         params, orig_size, std::move(context), split_remainder);
+#if TORCH_HAVE_SDT
+    if (TORCH_SDT_IS_ENABLED(gpu_reserved_memory_increase)) {
+      const int64_t reserved_increase =
+          reserved_stat.allocated - reserved_before;
+      if (reserved_increase > 0) {
+        TORCH_SDT_WITH_SEMAPHORE(
+            gpu_reserved_memory_increase,
+            block->ptr,
+            device_id,
+            orig_size,
+            size,
+            reserved_increase,
+            reinterpret_cast<uintptr_t>(stream));
+      }
+    }
+#endif
     if (has_active_captures) {
       capture_tracker_.recordAllocation(block, allocation_context);
     }
@@ -2773,7 +2796,7 @@ class DeviceCachingAllocator {
       }
       offset = static_cast<const char*>(block->ptr) -
           static_cast<const char*>(base_block->ptr);
-      cudaIpcMemHandle_t handle;
+      cudaIpcMemHandle_t handle{};
       C10_CUDA_CHECK(cudaIpcGetMemHandle(&handle, base_block->ptr));
       ss.write(reinterpret_cast<const char*>(&handle), CUDA_IPC_HANDLE_SIZE);
     } else {
@@ -4567,6 +4590,11 @@ class DeviceCachingAllocator {
         [&]() { drain_deferred_custom_frees_outside_lock(lock); });
     if (AcceleratorAllocatorConfig::max_split_size() ==
         std::numeric_limits<size_t>::max())
+      return false;
+    // Like release_cached_blocks, not during graph capture. The pool is then
+    // the capture's private pool, whose memory captured work can use, and
+    // cudaFree is not permitted during capture.
+    if (C10_UNLIKELY(is_capture_context()))
       return false;
     BlockPool& pool = *p.pool;
 
