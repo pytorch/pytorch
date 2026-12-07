@@ -2593,6 +2593,88 @@ class TestIndexingDevice(TestCase):
 class TestIndexingCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    @dtypes(
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+        torch.int64,
+        torch.uint8,
+    )
+    def test_index_add_deterministic_unit_alpha(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        with DeterministicGuard(True):
+            if not dtype.is_floating_point:
+                src = torch.randint(0, 10, (32, 16), device=device, dtype=dtype)
+                base = torch.randint(0, 10, (8, 16), device=device, dtype=dtype)
+            else:
+                src = torch.randn(32, 16, device=device, dtype=dtype)
+                base = torch.randn(8, 16, device=device, dtype=dtype)
+                src[0, 1] = float("inf")
+                src[0, 2] = float("nan")
+
+            for idx_dtype in (torch.int64, torch.int32):
+                idx = torch.randint(0, 8, (32,), device=device, dtype=idx_dtype)
+                for alpha in (1, 1.0, 2):
+                    if not dtype.is_floating_point and isinstance(alpha, float):
+                        continue
+                    got = base.clone().index_add_(0, idx, src, alpha=alpha)
+                    ref = base.clone().index_put_(
+                        (idx.to(torch.int64),), src * alpha, accumulate=True
+                    )
+                    self.assertEqual(got, ref, atol=0, rtol=0, equal_nan=True)
+
+    def test_index_add_deterministic_unit_alpha_edge_cases(
+        self, device: torch.device
+    ) -> None:
+        with DeterministicGuard(True):
+            # dim > 0, zero-stride source, out=, and uint64 > INT64_MAX alpha.
+            base_3d = torch.randn(4, 6, 8, device=device, dtype=torch.float32)
+            src_nc = torch.randn(4, 1, 8, device=device, dtype=torch.float32).expand(
+                4, 5, 8
+            )
+            idx_d1 = torch.randint(0, 6, (5,), device=device, dtype=torch.int64)
+            out_buf = torch.empty_like(base_3d)
+            torch.index_add(base_3d, 1, idx_d1, src_nc, alpha=1, out=out_buf)
+            ref_d1 = torch.ops.aten.index_put_(
+                base_3d.clone(), [None, idx_d1], src_nc * 1, accumulate=True
+            )
+            self.assertEqual(out_buf, ref_d1, atol=0, rtol=0)
+
+            big_alpha = (1 << 63) + 1
+            got_big = base_3d.clone().index_add_(
+                1, idx_d1, src_nc.contiguous(), alpha=big_alpha
+            )
+            ref_big = torch.ops.aten.index_put_(
+                base_3d.clone(),
+                [None, idx_d1],
+                src_nc.contiguous() * big_alpha,
+                accumulate=True,
+            )
+            self.assertEqual(got_big, ref_big, atol=0, rtol=0)
+
+            # Non-dense overlapping views bypass assert_no_overlap (TooHard).
+            for dtype in (torch.float32, torch.bfloat16, torch.int64):
+                buf = torch.arange(16 * 8, device=device).reshape(16, 8).to(dtype)
+                dst = buf[::2]
+                src_alias = buf[:8]
+                idx = torch.randint(0, 8, (8,), device=device, dtype=torch.int64)
+                ref_alias = dst.clone().index_put_(
+                    (idx,), src_alias.clone() * 1, accumulate=True
+                )
+                dst.index_add_(0, idx, src_alias, alpha=1)
+                self.assertEqual(dst, ref_alias, atol=0, rtol=0)
+
+            # Unsupported dtypes (FP8, uint16) must keep mul_cuda's rejection.
+            for bad_dtype in (torch.float8_e4m3fn, torch.uint16):
+                base = torch.zeros(4, 4, device=device, dtype=bad_dtype)
+                src = torch.zeros(2, 4, device=device, dtype=bad_dtype)
+                idx = torch.tensor([0, 1], device=device, dtype=torch.int64)
+                with self.assertRaisesRegex(
+                    RuntimeError, r'"mul_cuda" not implemented'
+                ):
+                    base.index_add_(0, idx, src, alpha=1)
+
     def _skip_unless_sorted_index_add_arch(self):
         if not evaluate_gfx_arch_within(["gfx942", "gfx950"]):
             self.skipTest("requires the MI300x/MI350x sorted index_add path")

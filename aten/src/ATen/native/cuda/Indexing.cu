@@ -1965,8 +1965,26 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
     for ([[maybe_unused]] const auto i : c10::irange(dim)) {
       indices.emplace_back();
     }
-    indices.emplace_back(index.to(at::kLong));
-    result.index_put_(indices, source * alpha, true);
+    indices.emplace_back(
+        index.scalar_type() == at::kLong ? index : index.to(at::kLong));
+
+    // Skip materializing `source * alpha` for unit real alpha on dtypes
+    // supported by both mul_cuda and index_put_. Guarding non-aliased storage
+    // adds extra safety for non-dense views that bypass assert_no_overlap.
+    const auto stype = source.scalar_type();
+    const bool is_real_float =
+        (stype == at::kHalf || stype == at::kBFloat16 || stype == at::kFloat ||
+         stype == at::kDouble);
+    const bool is_standard_int =
+        (stype == at::kByte || stype == at::kChar || stype == at::kShort ||
+         stype == at::kInt || stype == at::kLong);
+    const bool alpha_is_one =
+        (alpha.isIntegral(false) ||
+         (is_real_float && alpha.isFloatingPoint())) &&
+        alpha.equal(1);
+    const bool skip_alpha_mul = (is_real_float || is_standard_int) &&
+        alpha_is_one && !result.is_alias_of(source);
+    result.index_put_(indices, skip_alpha_mul ? source : source * alpha, true);
     return;
   }
 
