@@ -910,12 +910,13 @@ def _build_installed_forward():
 
     import torch
     from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch._dynamo._code_source import _lookup_code
     from torch._dynamo.eval_frame import (
         _RecompileRefusedError,
         _RefuseRecompileCallback,
         OptimizeContext,
     )
-    from torch._dynamo.package import _lookup_code, CompilePackage
+    from torch._dynamo.package import CompilePackage
     from torch._precompile import PrecompileError as _PrecompileError
 
     if tuple(_DYNAMO_PYTHON_VERSION) != _sys.version_info[:2]:
