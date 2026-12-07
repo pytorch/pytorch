@@ -479,12 +479,18 @@ void GenericActivityProfiler::configure(
 
   config_ = config.clone();
 
-  if (shouldTraceGpu()) {
-    acquireGpuTracing();
+  gpuTracingUnavailable_ = false;
+  if (shouldTraceGpu() && !acquireGpuTracing()) {
+    gpuTracingUnavailable_ = true;
   }
 
   // Ensure we're starting in a clean state
   resetTraceData();
+
+  if (gpuTracingUnavailable_) {
+    LOG(WARNING) << "GPU tracing is unavailable for this trace";
+    addMetadata("gpu_tracing_unavailable", "1");
+  }
 
   derivedConfig_.reset();
   derivedConfig_ = std::make_unique<ConfigDerivedState>(*config_);
@@ -672,9 +678,9 @@ void GenericActivityProfiler::stopTraceInternal(
 void GenericActivityProfiler::resetInternal() {
   acceptCpuTraces_ = false;
   resetTraceData();
-  if (shouldTraceGpu()) {
-    releaseGpuTracing();
-  }
+  // Not gated on shouldTraceGpu(): config_ may have changed since the trace
+  // acquired, for example when a CPU-only trace preempts a GPU trace.
+  releaseGpuTracing();
 }
 
 void GenericActivityProfiler::finalizeTrace(

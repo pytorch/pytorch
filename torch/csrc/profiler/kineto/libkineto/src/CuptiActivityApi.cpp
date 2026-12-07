@@ -12,6 +12,10 @@
 #include <mutex>
 #include <thread>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "DeviceUtil.h"
 #include "Logger.h"
 
@@ -204,7 +208,7 @@ std::unique_ptr<CuptiActivityBufferMap> CuptiActivityApi::activityBuffers() {
   }
   // Can't hold mutex_ during this call, since bufferCompleted
   // will be called by libcupti and mutex_ is acquired there.
-  CUPTI_CALL(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED));
+  flushCupti(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
   if (VLOG_IS_ON(1)) {
     flushOverhead =
         duration_cast<microseconds>(system_clock::now() - t1).count();
@@ -252,7 +256,7 @@ const std::pair<int, size_t> CuptiActivityApi::processActivities(
 }
 
 void CuptiActivityApi::flushActivities() {
-  CUPTI_CALL(cuptiActivityFlushAll(0));
+  flushCupti(0);
 }
 
 void CuptiActivityApi::clearActivities() {
@@ -268,7 +272,7 @@ void CuptiActivityApi::clearActivities() {
   }
   // Can't hold mutex_ during this call, since bufferCompleted
   // will be called by libcupti and mutex_ is acquired there.
-  CUPTI_CALL(cuptiActivityFlushAll(0));
+  flushCupti(0);
   // FIXME: We might want to make sure we reuse
   // the same memory during warmup and tracing.
   // Also, try to use the amount of memory required
@@ -337,9 +341,17 @@ void CuptiActivityApi::bufferCompleted(
 void CuptiActivityApi::enableCuptiActivities(
     const std::set<ActivityType>& selected_activities,
     bool enablePerThreadBuffers) {
-  // Already held when called from configure(); toggleCollectionDynamic() gets
-  // here without it.
-  acquire();
+  // A forked child may have inherited lifecycleMutex_ locked.
+  std::unique_lock<std::mutex> guard(lifecycleMutex_, std::defer_lock);
+
+  if (!inForkedChild()) {
+    guard.lock();
+    if (state_.load() != LifecycleState::InUse) {
+      // toggleCollectionDynamic() lost a race with the end of the trace.
+      LOG(INFO) << "No trace holds CUPTI; not enabling activities";
+      return;
+    }
+  }
 
   uint32_t cuptiVersion = 0;
   CUPTI_CALL(cuptiGetVersion(&cuptiVersion));
@@ -497,48 +509,82 @@ void CuptiActivityApi::disableCuptiActivities(
   externalCorrelationEnabled_.store(false, std::memory_order_relaxed);
 }
 
-void CuptiActivityApi::acquire() {
+bool CuptiActivityApi::acquire() {
+#ifndef _WIN32
+  int32_t noOwner = 0;
+  cuptiPid_.compare_exchange_strong(noOwner, static_cast<int32_t>(getpid()));
+#endif
+
+  if (inForkedChild()) {
+    // The inherited state describes the parent's CUPTI. Drop it without
+    // locking or waiting: nothing in this process will ever finish it.
+    state_.store(LifecycleState::InUse);
+    return true;
+  }
+  std::lock_guard<std::mutex> guard(lifecycleMutex_);
   auto& callbackApi = CuptiCallbackApi::singleton();
+  const auto deadline = steady_clock::now() + acquireWaitLimit_;
 
   while (true) {
     const auto state = state_.load();
 
     switch (state) {
-      case LifecycleState::Available:
-        if (tryTransition(LifecycleState::Available, LifecycleState::InUse)) {
-          // Resubscribe if a previous teardown finalized CUPTI.
+      case LifecycleState::Detached:
+        // Fails if resubscribeThread_ got there first.
+        if (tryTransition(LifecycleState::Detached, LifecycleState::InUse)) {
+          // Code outside this class may have subscribed already.
           if (!callbackApi.initSuccess() && cuptiTearDown_()) {
             // Otherwise the resubscribe turns the finalize domains back on.
             disableFinalizeCallbackDomains_(callbackApi);
             reenableCuptiCallbacks_(callbackApi);
           }
-          return;
+          return true;
+        }
+        break;
+      case LifecycleState::Attached:
+        if (expectTransition(LifecycleState::Attached, LifecycleState::InUse)) {
+          return true;
         }
         break;
       case LifecycleState::InUse:
-        // Re-enabled mid-trace by toggleCollectionDynamic().
-        return;
+        // Held by a trace that was never reset.
+        return true;
       case LifecycleState::TeardownPending:
         // Winning this swap cancels the teardown: the callback can no longer
         // move the state to Finalizing.
         if (tryTransition(
                 LifecycleState::TeardownPending, LifecycleState::InUse)) {
-          state_.notify_all();
-
+          notifyStateChanged();
           disableFinalizeCallbackDomains_(callbackApi);
-
-          return;
+          // Disabling a domain also disables its individual callbacks.
+          callbackApi.reenableCallbacks();
+          return true;
         }
         break;
       case LifecycleState::Finalizing:
       case LifecycleState::Resubscribing:
-        state_.wait(state);
+        // Better a trace without GPU activities than a hung application.
+        if (!waitWhileState(state, deadline)) {
+          LOG(WARNING) << "CUPTI is still "
+                       << (state == LifecycleState::Finalizing
+                               ? "finalizing"
+                               : "resubscribing")
+                       << " after " << acquireWaitLimit_.count()
+                       << " ms; this trace will have no GPU activities";
+          return false;
+        }
         break;
     }
   }
 }
 
 void CuptiActivityApi::release() {
+  if (inForkedChild()) {
+    // No flush, no finalize, and never join the parent's resubscribeThread_.
+    state_.store(LifecycleState::Detached);
+    return;
+  }
+  std::lock_guard<std::mutex> guard(lifecycleMutex_);
   if (state_.load() != LifecycleState::InUse) {
     return;
   }
@@ -565,10 +611,13 @@ void CuptiActivityApi::release() {
     if (cuptiTearDown_()) {
       LOG(WARNING) << "CUPTI callbacks unavailable, skipping teardown";
     }
-    expectTransition(LifecycleState::InUse, LifecycleState::Available);
+    expectTransition(
+        LifecycleState::InUse,
+        callbackApi.initSuccess() ? LifecycleState::Attached
+                                  : LifecycleState::Detached);
     return;
   }
-  CUPTI_CALL(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED));
+  flushCupti(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
   LOG(INFO) << "teardownCupti armed, CUPTI subscriber before finalize:"
             << callbackApi.getCuptiSubscriber();
 
@@ -578,39 +627,45 @@ void CuptiActivityApi::release() {
   }
 
   if (!cuptiLazyInit_()) {
+    // Must not take lifecycleMutex_: acquire() holds it while it waits for
+    // this thread to leave Resubscribing.
     resubscribeThread_ = std::thread([this] {
       auto state = state_.load();
 
       while (state == LifecycleState::TeardownPending ||
              state == LifecycleState::Finalizing) {
-        state_.wait(state);
+        waitWhileState(state);
         state = state_.load();
       }
       // Failing means a new trace took over CUPTI first.
       if (!tryTransition(
-              LifecycleState::Available, LifecycleState::Resubscribing)) {
+              LifecycleState::Detached, LifecycleState::Resubscribing)) {
         return;
       }
-      disableFinalizeCallbackDomains_(CuptiCallbackApi::singleton());
-      reenableCuptiCallbacks_(CuptiCallbackApi::singleton());
+      auto& callbackApi = CuptiCallbackApi::singleton();
+      disableFinalizeCallbackDomains_(callbackApi);
+      reenableCuptiCallbacks_(callbackApi);
 
       expectTransition(
-          LifecycleState::Resubscribing, LifecycleState::Available);
-      state_.notify_all();
+          LifecycleState::Resubscribing,
+          callbackApi.initSuccess() ? LifecycleState::Attached
+                                    : LifecycleState::Detached);
+      notifyStateChanged();
     });
   }
 }
 
 bool CuptiActivityApi::tryBeginFinalize() {
-  return tryTransition(
-      LifecycleState::TeardownPending, LifecycleState::Finalizing);
+  return state_.load() == LifecycleState::TeardownPending && !inForkedChild() &&
+      tryTransition(
+             LifecycleState::TeardownPending, LifecycleState::Finalizing);
 }
 
 void CuptiActivityApi::finishFinalize() {
-  if (expectTransition(LifecycleState::Finalizing, LifecycleState::Available)) {
+  if (expectTransition(LifecycleState::Finalizing, LifecycleState::Detached)) {
     LOG(INFO) << "teardownCupti complete";
   }
-  state_.notify_all();
+  notifyStateChanged();
 }
 
 bool CuptiActivityApi::tryTransition(LifecycleState from, LifecycleState to) {
@@ -628,6 +683,45 @@ bool CuptiActivityApi::expectTransition(
              << ", expected " << static_cast<int>(from)
              << " for the transition to " << static_cast<int>(to);
   return false;
+}
+
+void CuptiActivityApi::notifyStateChanged() {
+  // Notify under the lock: a waiter rechecks state_ with waitMutex_ held, so
+  // it cannot miss this, and it cannot return before the notify is done.
+  std::lock_guard<std::mutex> lock(waitMutex_);
+  waitCond_.notify_all();
+}
+
+bool CuptiActivityApi::waitWhileState(
+    LifecycleState state,
+    std::optional<steady_clock::time_point> deadline) {
+  std::unique_lock<std::mutex> lock(waitMutex_);
+
+  const auto changed = [&] { return state_.load() != state; };
+
+  if (!deadline) {
+    waitCond_.wait(lock, changed);
+    return true;
+  }
+
+  return waitCond_.wait_until(lock, *deadline, changed);
+}
+
+bool CuptiActivityApi::inForkedChild() const {
+#ifdef _WIN32
+  return false;
+#else
+  const int32_t owner = cuptiPid_.load();
+  return owner != 0 && owner != static_cast<int32_t>(getpid());
+#endif
+}
+
+void CuptiActivityApi::flushCupti(uint32_t flag) {
+  if (inForkedChild()) {
+    VLOG(1) << "Forked process: skipping the CUPTI flush";
+    return;
+  }
+  CUPTI_CALL(cuptiActivityFlushAll(flag));
 }
 
 } // namespace KINETO_NAMESPACE

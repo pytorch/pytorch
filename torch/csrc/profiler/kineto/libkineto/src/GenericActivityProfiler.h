@@ -298,9 +298,20 @@ class GenericActivityProfiler {
   // these virtual member functions. We provide empty defaults because
   // GenericActivityProfiler can also be in cpuOnly mode.
   virtual void logGpuVersions() {}
-  // Bracket a trace's use of the device tracing library. acquireGpuTracing()
-  // runs before anything else in configure() touches it.
-  virtual void acquireGpuTracing() {}
+  // Claims the device tracing library for one trace. Call it before any
+  // other use of the library in that trace, and call releaseGpuTracing()
+  // when the trace is over.
+  // Returns true if the trace may go on to use the library: it is held for
+  // this trace, or there is nothing to hold. True does not promise that
+  // device tracing will work; the library may still turn out to be missing.
+  // Returns false only if the library exists but cannot be used right now.
+  // The trace must then run without device activities and make no other
+  // call into the library. A later trace may succeed.
+  virtual bool acquireGpuTracing() {
+    return true;
+  }
+  // Gives the device tracing library back at the end of a trace. Safe to
+  // call for a trace that never acquired, or whose acquire returned false.
   virtual void releaseGpuTracing() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
@@ -449,7 +460,8 @@ class GenericActivityProfiler {
   // registered, and a trace config that allows device tracing, which can
   // change with every trace.
   bool shouldTraceGpu() const {
-    return !cpuOnly_ && config_ && config_->deviceTracingEnabled();
+    return !cpuOnly_ && !gpuTracingUnavailable_ && config_ &&
+        config_->deviceTracingEnabled();
   }
 
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
@@ -501,6 +513,8 @@ class GenericActivityProfiler {
   // True when the profiler has no GPU support. See shouldTraceGpu for the
   // per-trace decision.
   bool cpuOnly_{false};
+  // acquireGpuTracing() returned false for the current trace.
+  bool gpuTracingUnavailable_{false};
   bool gpuOnly_{false};
   bool cpuActivityPresent_{false};
   bool gpuActivityPresent_{false};

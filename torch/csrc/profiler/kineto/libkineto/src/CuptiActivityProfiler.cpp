@@ -102,7 +102,7 @@ void CuptiActivityProfiler::setMaxGpuBufferSize(int64_t size) {
   cupti_.setMaxBufferSize(size);
 }
 
-void CuptiActivityProfiler::acquireGpuTracing() {
+bool CuptiActivityProfiler::acquireGpuTracing() {
   // @lint-ignore CLANGTIDY facebook-hte-std::call_once
   std::call_once(cuptiInitializationOnce_, [this] {
     uint32_t cuptiVersion = 0;
@@ -111,9 +111,8 @@ void CuptiActivityProfiler::acquireGpuTracing() {
       recordGpuVersions(cuptiVersion);
     }
   });
-  if (cuptiAvailable_) {
-    cupti_.acquire();
-  }
+  // enableGpuTracing() handles a missing CUPTI.
+  return !cuptiAvailable_ || cupti_.acquire();
 }
 
 void CuptiActivityProfiler::releaseGpuTracing() {

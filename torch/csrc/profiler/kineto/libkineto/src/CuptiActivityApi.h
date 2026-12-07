@@ -9,10 +9,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <thread>
@@ -64,6 +67,10 @@ class CuptiActivityApi {
   static void popCorrelationID(CorrelationFlowType type);
 
   virtual bool isAvailable(uint32_t& version) const;
+  // Enables the CUPTI activity kinds for a trace that holds CUPTI. Does
+  // nothing, with a log line, if no trace holds it: call acquire() first.
+  // It never acquires CUPTI or cancels a teardown itself. Safe to call
+  // concurrently with acquire() and release().
   void enableCuptiActivities(
       const std::set<ActivityType>& selected_activities,
       bool enablePerThreadBuffers = false);
@@ -72,30 +79,76 @@ class CuptiActivityApi {
   void clearActivities();
   void flushActivities();
 
+  // Lifecycle of CUPTI across traces. Each state lists every transition out
+  // of it; any other transition is a bug. A child of fork() is outside this
+  // machine: see inForkedChild().
+  enum class LifecycleState : uint8_t {
+    // Kineto has no CUPTI subscriber: it never subscribed, or a teardown
+    // finalized CUPTI.
+    //   -> InUse:         acquire(), which resubscribes if teardown is enabled
+    //   -> Resubscribing: resubscribeThread_, after a finalize
+    Detached,
+    // Kineto is subscribed to CUPTI and no trace is running.
+    //   -> InUse: acquire()
+    Attached,
+    // A trace holds CUPTI, from acquire() to release(). Kineto's teardown
+    // cannot finalize it in this state.
+    //   -> TeardownPending: release(), with TEARDOWN_CUPTI enabled
+    //   -> Attached:        release(), otherwise, if subscribed
+    //   -> Detached:        release(), otherwise, if not subscribed
+    InUse,
+    // A trace ended and a teardown is armed.
+    //   -> Finalizing: tryBeginFinalize(), on the next CUDA runtime API exit
+    //   -> InUse:      acquire(), which cancels the teardown
+    TeardownPending,
+    // An exit callback is inside cuptiFinalize(). acquire() waits, up to its
+    // limit.
+    //   -> Detached: finishFinalize()
+    Finalizing,
+    // resubscribeThread_ is resubscribing (DISABLE_CUPTI_LAZY_REINIT=1 only).
+    // acquire() waits, up to its limit.
+    //   -> Attached: resubscribeThread_, if the resubscribe worked
+    //   -> Detached: resubscribeThread_, otherwise
+    Resubscribing,
+  };
+
   // Claims CUPTI for a trace; until release(), Kineto's own teardown cannot
   // finalize it. Other CUPTI users in the process are not prevented from
   // calling cuptiFinalize(). Call before any other CUPTI use in the trace.
-  // Resubscribes if a teardown detached CUPTI. Blocks, without a timeout,
-  // while another thread is finalizing or resubscribing. No-op if already
-  // held. Not safe to call concurrently with itself or release().
-  void acquire();
+  // Cancels a teardown that no CUDA call has claimed yet, and resubscribes
+  // if a teardown detached CUPTI. Returns true once the trace holds CUPTI,
+  // including when it already did. Blocks for up to 10 s while another
+  // thread is finalizing or resubscribing; if that does not finish in time,
+  // logs a warning and returns false, and the caller must run the trace
+  // without CUPTI. A later call may succeed. Safe to call concurrently with
+  // release() and enableCuptiActivities(). In a child of fork() it makes no
+  // CUPTI call, never blocks, and returns true.
+  [[nodiscard]] bool acquire();
 
-  // Gives CUPTI back at the end of a trace. No-op if not held. With
-  // TEARDOWN_CUPTI enabled, flushes CUPTI's buffers and arms a detach that
-  // runs in the exit callback of a later CUDA call; returns without waiting
-  // for it. Not safe to call concurrently with itself or acquire().
+  // Gives CUPTI back at the end of a trace. No-op if not held, so it is safe
+  // to call for a trace that never acquired. With TEARDOWN_CUPTI enabled,
+  // flushes CUPTI's buffers and arms a detach that runs in the exit callback
+  // of a later CUDA call; returns without waiting for it. Safe to call
+  // concurrently with acquire() and enableCuptiActivities(). In a child of
+  // fork() it makes no CUPTI call.
   void release();
 
-  // For CuptiCallbackApi's exit callback only; safe from any thread. Returns
-  // true to exactly one caller when a teardown is armed. That caller must run
-  // cuptiFinalize() and then call finishFinalize(), or the next acquire()
-  // blocks forever. Returns false otherwise, at the cost of one atomic load.
+  // For CuptiCallbackApi's exit callback only; safe from any thread, and
+  // takes no lock. Returns true to exactly one caller when a teardown is
+  // armed. That caller must run cuptiFinalize() and then call
+  // finishFinalize(), or the next acquire() blocks forever. Returns false
+  // otherwise, and always in a child of fork().
   [[nodiscard]] bool tryBeginFinalize();
 
   // Ends the finalize begun by tryBeginFinalize() and wakes any waiting
   // acquire(). Call only after cuptiFinalize() has returned and the
   // subscriber fields are cleared.
   void finishFinalize();
+
+  // Current state, for tests and logging. It can change at any time.
+  LifecycleState lifecycleState() const {
+    return state_.load();
+  }
 
   virtual std::unique_ptr<CuptiActivityBufferMap> activityBuffers();
 
@@ -116,52 +169,45 @@ class CuptiActivityApi {
   static void preConfigureCUPTI();
 
  private:
-  // Lifecycle of CUPTI across traces. Traces are serialized by the profiler,
-  // so the only concurrent actors are the profiler thread, CUDA threads
-  // running the exit callback, and resubscribeThread_. Each state lists every
-  // transition out of it; any other transition is a bug.
-  enum class LifecycleState : uint8_t {
-    // No trace is running and no teardown is armed. CUPTI may or may not be
-    // subscribed.
-    //   -> InUse:         acquire()
-    //   -> Resubscribing: resubscribeThread_, after a finalize
-    Available,
-    // A trace holds CUPTI, from acquire() to release(). Kineto's teardown
-    // cannot finalize it in this state.
-    //   -> TeardownPending: release(), with TEARDOWN_CUPTI enabled
-    //   -> Available:       release(), otherwise
-    InUse,
-    // A trace ended and a teardown is armed.
-    //   -> Finalizing: tryBeginFinalize(), on the next CUDA runtime API exit
-    //   -> InUse:      acquire(), which cancels the teardown
-    TeardownPending,
-    // An exit callback is inside cuptiFinalize(). acquire() waits.
-    //   -> Available: finishFinalize()
-    Finalizing,
-    // resubscribeThread_ is resubscribing (DISABLE_CUPTI_LAZY_REINIT=1 only).
-    // acquire() waits.
-    //   -> Available: resubscribeThread_, when done
-    Resubscribing,
-  };
-
   int64_t maxGpuBufferCount_{0};
   CuptiActivityBufferMap allocatedGpuTraceBuffers_;
   std::unique_ptr<CuptiActivityBufferMap> readyGpuTraceBuffers_;
   std::mutex mutex_;
-  std::atomic<LifecycleState> state_{LifecycleState::Available};
+  std::atomic<LifecycleState> state_{LifecycleState::Detached};
+  // Serializes acquire(), release() and enableCuptiActivities(): they all
+  // edit the CUPTI callback domains and activity kinds, and the last one is
+  // reached without the profiler lock. No CUPTI callback and no
+  // resubscribeThread_ takes it, so it can be held across CUPTI calls and
+  // while waiting for either. Order: lifecycleMutex_, then mutex_ or
+  // waitMutex_.
+  std::mutex lifecycleMutex_;
+  // For waiting on state_. A leaf: never held across a CUPTI call.
+  std::mutex waitMutex_;
+  std::condition_variable waitCond_;
   // Resubscribes right after finalize when lazy reinit is disabled.
   std::thread resubscribeThread_;
+  // The process that first acquired CUPTI. CUPTI state belongs to one
+  // process: a child of fork() gets a copy of this object but not CUPTI's
+  // threads, and it cannot use CUDA.
+  std::atomic<int32_t> cuptiPid_{0};
   std::atomic<bool> externalCorrelationEnabled_{false};
   std::atomic<bool> cudaEventActivityEnabled_{false};
 
-  // Every change to state_ goes through one of these two. Both move it from
-  // `from` to `to` only if it is currently `from`, and return whether they did.
-  // Use tryTransition() where another thread may legitimately get there
-  // first. Use expectTransition() where only the caller can be in `from`: a
-  // failure there is a bug, so it logs an error and leaves the state
-  // unchanged.
-  [[nodiscard]] bool tryTransition(LifecycleState from, LifecycleState to);
-  bool expectTransition(LifecycleState from, LifecycleState to);
+  // Wakes threads blocked in waitWhileState().
+  void notifyStateChanged();
+  // Blocks while state_ equals `state`, until `deadline` if one is given.
+  // Returns false if the deadline passed first.
+  bool waitWhileState(
+      LifecycleState state,
+      std::optional<std::chrono::steady_clock::time_point> deadline =
+          std::nullopt);
+
+  // True in a child of fork() of the process that acquired CUPTI. There a
+  // CUPTI flush or finalize waits forever for a CUPTI thread, and locks and
+  // threads copied from the parent may never be released or joined.
+  bool inForkedChild() const;
+  // cuptiActivityFlushAll, skipped in a forked child.
+  void flushCupti(uint32_t flag);
 
   int processActivitiesForBuffer(
       uint8_t* buf,
@@ -180,6 +226,18 @@ class CuptiActivityApi {
 
  protected:
   bool canRejectBuffer_{false};
+  // How long acquire() waits for another thread to finish finalizing or
+  // resubscribing. Protected so that tests can shorten it.
+  std::chrono::milliseconds acquireWaitLimit_{std::chrono::seconds(10)};
+  // Every change to state_ in the owning process goes through one of these
+  // two. Both move it from `from` to `to` only if it is currently `from`, and
+  // return whether they did. Use tryTransition() where another thread may
+  // legitimately get there first. Use expectTransition() where only the
+  // caller can be in `from`: a failure there is a bug, so it logs an error
+  // and leaves the state unchanged. Protected so that tests can set up a
+  // state without CUPTI.
+  [[nodiscard]] bool tryTransition(LifecycleState from, LifecycleState to);
+  bool expectTransition(LifecycleState from, LifecycleState to);
   void bufferRequested(uint8_t** buffer, size_t* size, size_t* maxNumRecords);
   void bufferCompleted(
       CUcontext ctx,

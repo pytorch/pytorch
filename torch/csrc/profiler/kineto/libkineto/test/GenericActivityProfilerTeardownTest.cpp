@@ -8,6 +8,8 @@
 
 #include <chrono>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -36,6 +38,31 @@ void runSyncTraceLeavingStaleState(
   MemoryTraceLogger logger(cfg);
   profiler.processTrace(logger);
 }
+
+// Records the order of the device hooks. `busy` makes acquireGpuTracing()
+// fail, as a device tracing library that cannot be used right now.
+class RecordingGpuProfiler : public GenericActivityProfiler {
+ public:
+  RecordingGpuProfiler() : GenericActivityProfiler(/*cpuOnly=*/false) {}
+
+  bool busy{false};
+  std::vector<std::string> events;
+
+ protected:
+  bool acquireGpuTracing() override {
+    events.emplace_back("acquire");
+    return !busy;
+  }
+  void releaseGpuTracing() override {
+    events.emplace_back("release");
+  }
+  void clearGpuActivities() override {
+    events.emplace_back("clear");
+  }
+  void enableGpuTracing() override {
+    events.emplace_back("enable");
+  }
+};
 
 } // namespace
 
@@ -72,4 +99,45 @@ TEST_F(GenericActivityProfilerTeardownTest, RedundantProcessTraceIsNoOp) {
 
   MemoryTraceLogger logger(*cfg_);
   profiler.processTrace(logger); // must not crash
+}
+
+// The device library must be acquired before anything else in configure()
+// touches it, and released only at the end of the trace: a release during
+// configure() would hand it back to a teardown that the trace just cancelled.
+TEST_F(GenericActivityProfilerTeardownTest, AcquiresFirstAndReleasesLast) {
+  RecordingGpuProfiler profiler;
+
+  profiler.configure(*cfg_, system_clock::now());
+  EXPECT_EQ(
+      profiler.events,
+      (std::vector<std::string>{"acquire", "clear", "enable"}));
+
+  profiler.events.clear();
+  profiler.reset();
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"clear", "release"}));
+}
+
+// If the device library cannot be acquired, the trace makes no other call into
+// it, and the next trace tries again.
+TEST_F(GenericActivityProfilerTeardownTest, FailedAcquireSkipsGpuForOneTrace) {
+  RecordingGpuProfiler profiler;
+  profiler.busy = true;
+
+  profiler.configure(*cfg_, system_clock::now());
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"acquire"}));
+
+  profiler.events.clear();
+
+  profiler.reset();
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"release"}));
+
+  profiler.busy = false;
+  profiler.events.clear();
+
+  profiler.configure(*cfg_, system_clock::now());
+  EXPECT_EQ(
+      profiler.events,
+      (std::vector<std::string>{"acquire", "clear", "enable"}));
+
+  profiler.reset();
 }
