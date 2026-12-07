@@ -48,6 +48,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    skipIfNoCuteDSL,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
 )
@@ -3025,6 +3026,45 @@ class TestOptimRenewed(TestCase):
             self.assertEqual(a.float(), e.float(), atol=5e-2, rtol=0)
 
 
+class TestMuonCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @skipIfNoCuteDSL
+    @parametrize("foreach", [False, True])
+    def test_muon_symmetric_newtonschulz(self, device, foreach):
+        from torch._native import cutedsl_utils
+
+        usable = cutedsl_utils._version_is_ok()
+        usable = usable and not cutedsl_utils.check_native_jit_disabled()
+        if not (usable and torch.cuda.get_device_capability(device)[0] == 10):
+            self.skipTest("requires SM10x and a usable CuTeDSL")
+        from torch.optim import _muon
+
+        # Only the Gram matrices of the first two updates, and of the batch that
+        # foreach makes of the others, are large enough for the symmetric kernel
+        shapes = [(4096, 4096), (8192, 4096)] + [(2048, 2048)] * 4
+        grads = [torch.randn(shape, device=device) for shape in shapes]
+        self.assertTrue(_muon._use_symmetric_mm(grads[0]))
+        self.assertFalse(_muon._use_symmetric_mm(grads[2]))
+        self.assertTrue(_muon._use_symmetric_mm(torch.stack(grads[2:])))
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        args = (coefficients, _muon.DEFAULT_NS_STEPS, _muon.EPS)
+
+        def orthogonalize():
+            if foreach:
+                multi_tensor = _muon._multi_tensor_zeropower_via_newtonschulz
+                return multi_tensor(list(grads), *args)
+            return [_muon._zeropower_via_newtonschulz(g, *args) for g in grads]
+
+        actual = orthogonalize()
+        with torch.backends.python_native.cutedsl.disabled():
+            self.assertFalse(_muon._use_symmetric_mm(grads[0]))
+            expected = orthogonalize()
+        for a, e in zip(actual, expected):
+            # The results were identical on a GB200, but the kernels may round differently
+            self.assertLess((a.float() - e.float()).norm() / e.float().norm(), 5e-3)
+
+
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -3130,6 +3170,7 @@ class TestOptimizerLoadStateDictContext(TestCase):
 
 
 instantiate_device_type_tests(TestOptimRenewed, globals(), allow_mps=True)
+instantiate_device_type_tests(TestMuonCUDA, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":

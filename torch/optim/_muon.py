@@ -36,6 +36,40 @@ DEFAULT_NS_STEPS = 5
 # batches only add to the peak memory (a batch of 2**26 elements is 128 MiB in bf16).
 _MAX_BATCHED_MATRIX_NUMEL = 2**23
 _MAX_NS_BATCH_NUMEL = 2**26
+# Min number of elements of the Gram matrices of an update (or of a batch of
+# updates) for QuACK's symmetric kernel to replace mm / bmm. From this size, the
+# kernel was 4% to 40% faster on a GB200; below, it can be slower.
+_MIN_SYMMETRIC_GRAM_NUMEL = 2**24
+
+
+def _use_symmetric_mm(ortho_update: Tensor) -> bool:
+    # The Gram products of the Newton-Schulz iterations are symmetric, so the
+    # symmetric kernel can skip the output tiles below the diagonal.
+    m, n = ortho_update.shape[-2:]
+    if not (
+        type(ortho_update) is Tensor
+        and ortho_update.is_cuda
+        # Compiled code keeps mm / bmm: Inductor has its own lowering of X @ X.T
+        # to this kernel, and the kernel is slower when called from compiled code.
+        and not torch.compiler.is_compiling()
+        # The kernel bypasses the dispatcher, so dispatch modes would miss it
+        and torch._C._len_torch_dispatch_stack() == 0
+        and m % 8 == 0
+        and n % 8 == 0
+        # The kernel was slower than bmm on smaller matrices
+        and m >= 256
+        and math.prod(ortho_update.shape[:-1]) * m >= _MIN_SYMMETRIC_GRAM_NUMEL
+        and torch.cuda.get_device_capability(ortho_update.device)[0] == 10
+    ):
+        return False
+    from torch._native import cutedsl_utils
+
+    return (
+        cutedsl_utils.runtime_available()
+        and not cutedsl_utils.check_native_jit_disabled()
+        and cutedsl_utils._version_is_ok()
+        and torch.backends.python_native.cutedsl.enabled  # pyrefly: ignore[missing-attribute]
+    )
 
 
 def _newtonschulz_iterations(
@@ -46,9 +80,25 @@ def _newtonschulz_iterations(
     tall = ortho_update.size(-2) > ortho_update.size(-1)
     if tall:
         ortho_update = ortho_update.mT
+    symmetric_mm = None
+    if _use_symmetric_mm(ortho_update):
+        from torch._vendor.quack.gemm_interface import gemm_symmetric as symmetric_mm
+
+        b, c = float(b), float(c)
     for _ in range(ns_steps):
-        gram_matrix = ortho_update @ ortho_update.mT
-        gram_update = addmm(gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c)
+        if symmetric_mm is not None:
+            # gemm_symmetric returns a Tensor, unlike what its annotation says
+            gram_matrix = cast(Tensor, symmetric_mm(ortho_update, ortho_update.mT))
+            # gram_matrix @ gram_matrix is symmetric too
+            gram_update = cast(
+                Tensor,
+                symmetric_mm(
+                    gram_matrix, gram_matrix.mT, C=gram_matrix, alpha=c, beta=b
+                ),
+            )
+        else:
+            gram_matrix = ortho_update @ ortho_update.mT
+            gram_update = addmm(gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c)
         ortho_update = addmm(ortho_update, gram_update, ortho_update, beta=a)
     return ortho_update.mT if tall else ortho_update
 
@@ -357,6 +407,13 @@ Muon.__doc__ = (
             that have the same shape, up to a transpose, so the results can differ
             slightly from those of the for-loop implementation, and depend on which
             parameters are batched together.
+
+    .. note::
+        In eager mode, on CUDA devices of compute capability 10.x where CuTeDSL is
+        usable (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` installed at a
+        supported version), the Gram products of large updates use a symmetric
+        CuTeDSL kernel, which is compiled on first use. Setting
+        ``torch.backends.python_native.cutedsl.enabled = False`` disables it.
 
     Example:
         >>> # xdoctest: +SKIP
