@@ -1641,9 +1641,7 @@ class TestTritonHeuristics(TestCase):
                     else:
                         self.assertEqual(configs, [tuned], msg=arch)
                         self.assertNotEqual(configs, fallback, msg=arch)
-                # gfx1250-strict is absent from both registries too, so listing
-                # it in targets only repeats the fallback. The peer claim is
-                # that it returns the same configs as gfx1250.
+                # Both targets use shared forward and tuned backward defaults.
                 self.assertEqual(
                     configs_for("gfx1250-strict", get_configs),
                     configs_for("gfx1250", get_configs),
@@ -1651,7 +1649,8 @@ class TestTritonHeuristics(TestCase):
 
     @runOnRocm
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
-    def test_flex_bwd_gfx1250_measured_defaults(self):
+    @parametrize("arch", ["gfx1250", "gfx1250-strict", "gfx1250-strict:xnack-"])
+    def test_flex_bwd_gfx1250_measured_defaults(self, arch):
         """gfx1250 has measured backward tiles for some 16-bit width pairs.
 
         The tiles were measured on gfx1250-strict, where the shared defaults
@@ -1693,7 +1692,7 @@ class TestTritonHeuristics(TestCase):
             for dtype in (torch.float16, torch.bfloat16):
                 with self.subTest(head_dim=head_dim, v=v_head_dim, dtype=dtype):
                     self.assertEqual(
-                        configs_for("gfx1250", head_dim, dtype, v_head_dim),
+                        configs_for(arch, head_dim, dtype, v_head_dim),
                         [measured],
                     )
                     self.assertNotEqual(
@@ -1710,7 +1709,7 @@ class TestTritonHeuristics(TestCase):
         ):
             with self.subTest(head_dim=head_dim, v=v_head_dim, dtype=dtype):
                 self.assertEqual(
-                    configs_for("gfx1250", head_dim, dtype, v_head_dim),
+                    configs_for(arch, head_dim, dtype, v_head_dim),
                     configs_for("gfx000", head_dim, dtype, v_head_dim),
                 )
 

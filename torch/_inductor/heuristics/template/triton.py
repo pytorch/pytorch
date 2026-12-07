@@ -2163,6 +2163,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         self.flex_bwd_config_by_arch: dict[str, Mapping[Any, FlexBwDConfig]] = {
             "gfx950": self.gfx950_default_flex_bwd_config,
             "gfx1250": self.gfx1250_default_flex_bwd_config,
+            "gfx1250-strict": self.gfx1250_default_flex_bwd_config,
         }
 
         self.flex_attn_fwd_autotune_configs: list[FlexConfig] = [
