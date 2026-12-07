@@ -2,6 +2,7 @@
 
 import os
 import sys
+from functools import wraps
 from typing import Any, cast
 
 import torch
@@ -31,7 +32,6 @@ from torch.distributed.checkpoint.planner import (
 from torch.distributed.checkpoint.storage import WriteResult
 from torch.futures import Future
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -40,7 +40,6 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.distributed._shard.sharded_tensor import (
     ShardedTensorTestBase,
-    with_comms,
 )
 
 
@@ -50,6 +49,27 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
+
+
+def _with_checkpoint_comms(min_devices):
+    def decorate(test):
+        @wraps(test)
+        def wrapper(self, device):
+            backend = self.backend(device)
+            required = max(min_devices, self.world_size)
+            if (
+                backend != dist.Backend.GLOO
+                and torch.get_device_module(device).device_count() < required
+            ):
+                self.skipTest(f"requires {required} {self.device_type} devices")
+            self.init_comms(init_rpc=False, backend=backend)
+            test(self, device)
+            self.destroy_comms(destroy_rpc=False)
+
+        wrapper._min_gpus_required = min_devices
+        return wrapper
+
+    return decorate
 
 
 class _CheckpointTestBase(ShardedTensorTestBase):
@@ -87,8 +107,7 @@ class TestDistributedCheckpointing(_CheckpointTestBase):
     def world_size(self) -> int:
         return 2
 
-    @skip_if_lt_x_gpu(2)
-    @with_comms(init_rpc=False)
+    @_with_checkpoint_comms(2)
     def test_tensor_metadata_with_missing_rank_spec(self, device) -> None:
         device = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -104,8 +123,7 @@ class TestDistributedCheckpointing(_CheckpointTestBase):
 
         self.assertEqual(1, len(st_md.chunks))
 
-    @skip_if_lt_x_gpu(2)
-    @with_comms(init_rpc=False)
+    @_with_checkpoint_comms(2)
     def test_default_metadata(self, device) -> None:
         device = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -312,8 +330,7 @@ class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
             placements=[f"rank:{r}/{device}:{r}" for r in range(dist.get_world_size())],
         )
 
-    @skip_if_lt_x_gpu(2)
-    @with_comms(init_rpc=False)
+    @_with_checkpoint_comms(2)
     def test_dummy_writer_works(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
@@ -323,8 +340,7 @@ class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
 
         save_state_dict(state_dict, FaultyStorageWriter({}))
 
-    @skip_if_lt_x_gpu(2)
-    @with_comms(init_rpc=False)
+    @_with_checkpoint_comms(2)
     def test_dummy_reader_works(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
@@ -335,8 +351,7 @@ class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
 
         load_state_dict(state_dict, FaultyStorageReader(metadata, {}))
 
-    @skip_if_lt_x_gpu(4)
-    @with_comms(init_rpc=False)
+    @_with_checkpoint_comms(4)
     def test_save_error_handling(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
@@ -355,8 +370,7 @@ class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
         self._test_save(state_dict, coordinator=1, fail_set_up_storage_writer=[1])
         self._test_save(state_dict, coordinator=1, fail_finish=[1])
 
-    @skip_if_lt_x_gpu(4)
-    @with_comms(init_rpc=False)
+    @_with_checkpoint_comms(4)
     def test_load_error_handling(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
@@ -385,11 +399,7 @@ class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
 
 
 class TestNoDistFailure(_FailureTestMixin, TestCase):
-    # These tests assert that no process group is initialized and reference no
-    # device at all, so they are GENERIC and stay un-instantiated. Keeping
-    # them in the ACCELERATOR class above would stop them from being
-    # generated (and run) on CPU-only hosts once ``except_for="cpu"`` filters
-    # that class out.
+    # These device-independent tests require no initialized process group.
     hw_classification = HardwareClassification.GENERIC
 
     def test_save_error_handling_no_dist(self) -> None:
