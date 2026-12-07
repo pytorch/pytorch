@@ -483,7 +483,7 @@ class IndexingOptions:
     def has_tmpmask(self) -> bool:
         return any(str(mask).startswith("tmp") for mask in self.mask_vars)
 
-    def block_shape(self) -> Sequence[int | str]:
+    def load_block_shape(self) -> Sequence[int | str]:
         """Return the block shape of tl.load(ptr + index_str)."""
         # Use expand_shape when indexing() set it. Otherwise infer the shape from
         # the index's variables, since a constant mask can hide it.
@@ -5335,7 +5335,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         row_index = sympy.Add(*(s for s in index.free_symbols if s != run_id))
         lead_shape = [str(d) for d in TritonSymbols.get_block_shape(row_index)[:-1]]
         lead_shape = lead_shape or ["1"] * (ndim - 1)
-        shape = indexing.block_shape()
+        shape = indexing.load_block_shape()
         if lead_shape != [str(d) for d in shape[:-1]]:
             return None
         load_shape = (*lead_shape, str(runs))
@@ -5837,7 +5837,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if run_load is not None:
                     index_str, shape = run_load.index_str, run_load.load_shape
                 else:
-                    index_str, shape = indexing.index_str, indexing.block_shape()
+                    index_str, shape = indexing.index_str, indexing.load_block_shape()
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
 
             if (
