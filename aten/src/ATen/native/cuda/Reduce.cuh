@@ -924,6 +924,20 @@ struct ReduceOp {
   }
 };
 
+#ifdef USE_ROCM
+// reduce_kernel for the configurations that gpu_reduce_kernel launches with
+// gfx1250_only: only gfx1250 selects them, so other targets compile a stub.
+template<int nt, typename R>
+C10_LAUNCH_BOUNDS_2(nt, 4)
+__global__ void reduce_kernel_gfx1250(R reduction) {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
+  reduction.template run<1>();
+#else
+  CUDA_KERNEL_ASSERT_MSG(false, "Fatal! reduce_kernel_gfx1250 supports only gfx1250");
+#endif
+}
+#endif
+
 template<int max_threads, typename R>
 static void launch_reduce_kernel(const ReduceConfig& config, const R& reduction) {
   dim3 block = config.block();
@@ -1113,7 +1127,13 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
   // threads with different threadIdx.x are independent and will produce results for different outputs.
   // In such case, values in each loaded vector always correspond to different outputs.
   if (fastest_moving_stride == sizeof(scalar_t)) {
-    if (reduction_on_fastest_striding_dimension && dim0 >= 128 && iter.num_reduce_dims() == 1) {
+    // input_vectorized_thread_reduce_impl reduces the unaligned head and tail
+    // of a row one element per lane, so a row needs at least input_vec_size
+    // vectors.
+    constexpr int64_t min_vectorized_dim0 =
+        std::max<int64_t>(128, int64_t{input_vec_size} * input_vec_size);
+    if (reduction_on_fastest_striding_dimension &&
+        dim0 >= min_vectorized_dim0 && iter.num_reduce_dims() == 1) {
       // Case 1: "vectorize along input"
       // Note that if vt0 < ReduceConfig::vec_size, then this means the register pressure could be high, in such case,
       // we should avoid vectorization.
@@ -1195,7 +1215,9 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
   return config;
 };
 
-template <typename scalar_t, typename out_scalar_t, int vt0=4, int input_vec_size=vt0, typename ops_t, typename ident_t=double>
+// gfx1250_only: launch reduce_kernel_gfx1250. Only for a reduction along a
+// unit-stride dim (so output_vec_size is 1) on a gfx1250 device.
+template <typename scalar_t, typename out_scalar_t, int vt0=4, int input_vec_size=vt0, typename ops_t, typename ident_t=double, bool gfx1250_only=false>
 inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t ident=0,
                               AccumulationBuffer* acc_buf_ptr=nullptr, int64_t base_idx=0) {
   AT_ASSERT(iter.numel() > 0 && iter.ntensors() - iter.noutputs() == 1 && iter.noutputs() >= 1);
@@ -1247,7 +1269,7 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       int64_t sub_iter_base_idx = sub_iter.view_offsets()[0];
 
-      gpu_reduce_kernel<scalar_t, out_scalar_t, vt0, input_vec_size>(sub_iter, ops, ident,
+      gpu_reduce_kernel<scalar_t, out_scalar_t, vt0, input_vec_size, ops_t, ident_t, gfx1250_only>(sub_iter, ops, ident,
           acc_buf_ptr, sub_iter_base_idx);
     }
     return;
@@ -1296,7 +1318,17 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
   reduce.accumulate = iter.should_accumulate();
   reduce.final_output = iter.is_final_output();
 
-  launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+  if constexpr (gfx1250_only) {
+#ifdef USE_ROCM
+    TORCH_INTERNAL_ASSERT(config.output_vec_size == 1);
+    reduce_kernel_gfx1250<mnt_wrapper<scalar_t>::MAX_NUM_THREADS, decltype(reduce)>
+        <<<config.grid(), config.block(), config.shared_memory_size(),
+           at::cuda::getCurrentCUDAStream()>>>(reduce);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
+  } else {
+    launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+  }
 }
 
 //TODO this is 100 lines of almost-copy-paste, because we have to have different template args for this function
