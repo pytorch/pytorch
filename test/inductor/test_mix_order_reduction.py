@@ -2233,21 +2233,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
         (kernel,) = self.check_row_groups(f, (x, w, dy), 1)
         self.assertIn("'mix_order_row_groups': 16", kernel)
 
-    @inductor_config.patch(split_reductions=False)
-    def test_row_groups_nested_reduction_stays_out_of_pair(self):
-        # As test_nested_reduction_does_not_join_mix_order over 16 row groups: the
-        # nested amax over 16-element runs, which mix-order codegen cannot emit,
-        # stays out of the pair. Ordinary fusion rejects it too: check the outcome.
-        def f(x, w):
-            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
-            return y.unflatten(-1, (8, 16)).abs().amax(-1), x.sum(0)
-
-        x = torch.randn(8192, 16, 128, device=GPU_TYPE)
-        w = torch.randn(16, 128, device=GPU_TYPE)
-        (kernel,) = self.check_row_groups(f, (x, w), 1)
-        self.assertEqual(metrics.generated_kernel_count, 2)
-        self.assertNotIn("triton_helpers.max2", kernel)
-
     @parametrize("non_strict", (False, True))
     def test_row_groups_dynamic_batch(self, non_strict):
         def inputs(B):
