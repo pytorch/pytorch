@@ -2247,6 +2247,8 @@ class Reduction(Loops):
                 int(reduction_numel) < config.unroll_reductions_threshold
                 or (
                     config.unroll_reductions_threshold > 1
+                    # The check reads the output's contiguous run, which changes with batch size.
+                    and not config.batch_invariant
                     and int(reduction_numel) <= config.unroll_outer_reductions_max_numel
                     and is_gpu(device.type)
                     and is_triton(device)

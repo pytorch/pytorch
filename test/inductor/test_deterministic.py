@@ -243,6 +243,19 @@ class DeterministicTest(TestCase):
             size //= 2
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True)
+    def test_small_outer_reduction_batch_invariance(self):
+        # x[16, B, 4].sum(0): the output's contiguous run is 4 elements at B=1 and 8 at B=2,
+        # which must not switch between a reduction kernel and an unrolled sum.
+        torch.manual_seed(0)
+        x = torch.randn(16, 2, 4, device=GPU_TYPE)
+        outs = []
+        for batch in (1, 2):
+            torch._dynamo.reset()
+            outs.append(torch.compile(lambda t: t.sum(0))(x[:, :batch].contiguous()))
+        self.assertEqual(outs[0].view(torch.int32), outs[1][:1].view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
 
