@@ -40,21 +40,22 @@ class TestZenDNNDispatch(TestCase):
             out.seek(0)
             return out.read()
 
-    def test_bf16_and_fp32_matmul_dispatch_to_zendnn(self):
-        self.assertTrue(torch.backends.mkldnn.is_available())
+    def test_bf16_linear_uses_zendnn_matmul(self):
+        x = torch.randn(128, 512, dtype=torch.bfloat16)
+        w = torch.randn(1024, 512, dtype=torch.bfloat16)
+        b = torch.randn(1024, dtype=torch.bfloat16)
 
-        x = torch.randn(128, 512)
-        w = torch.randn(1024, 512)
-        b = torch.randn(1024)
-        xb, wb, bb = x.bfloat16(), w.bfloat16(), b.bfloat16()
-
-        def run():
-            torch.nn.functional.linear(xb, wb, bb)
-            torch._C._nn.mkldnn_linear(x.to_mkldnn(), w.to_mkldnn(), b.to_mkldnn())
-
-        log = self._capture_verbose(run)
+        log = self._capture_verbose(lambda: torch.nn.functional.linear(x, w, b))
 
         self.assertIn(",zen:matmul:", log, "bf16 linear did not use ZenDNN matmul")
+
+    def test_fp32_mkldnn_linear_uses_zendnn_inner_product(self):
+        x = torch.randn(128, 512).to_mkldnn()
+        w = torch.randn(1024, 512).to_mkldnn()
+        b = torch.randn(1024).to_mkldnn()
+
+        log = self._capture_verbose(lambda: torch._C._nn.mkldnn_linear(x, w, b))
+
         self.assertIn(
             ",zen:ip:", log, "fp32 mkldnn linear did not use ZenDNN inner product"
         )
