@@ -4084,6 +4084,8 @@ def is_unaligned(node: IRNode) -> bool:
 
 @ir_dataclass
 class BaseView(IRNode):
+    """A view of `data` that reindexes its loads without copying it."""
+
     data: IRNode
 
     @cache_on_self_and_args("BaseView")
@@ -6538,7 +6540,12 @@ class ComputedBuffer(OperationBuffer):
             and self.name not in V.graph.mutated_buffers
             and self.num_reads() == 0
             and not self._force_realize
-            and not _is_heavy_transcendental_pointwise(self.data)
+            # Always re-inlined under batch_invariant: whether a broadcast realizes this
+            # buffer depends on batch size, and the realized bf16 copy is rounded.
+            and (
+                config.batch_invariant
+                or not _is_heavy_transcendental_pointwise(self.data)
+            )
         ):
             # inline this op rather than generating ops.load()
             return self.data.make_loader()
@@ -12113,9 +12120,12 @@ class StorageBox(MutableBox):
                     return True
             if self.has_large_inner_fn():
                 return True
+            # Skipped under batch_invariant: expanded_numel grows with batch size, and
+            # a realized bf16 producer is rounded while a fused one stays fp32.
             if (
                 not is_cpu(self.data)
                 and not graph_reuse
+                and not config.batch_invariant
                 and expanded_numel is not None
                 and expanded_numel >= config.realize_heavy_broadcast_min_numel
                 and users >= config.realize_heavy_broadcast_reuse_threshold

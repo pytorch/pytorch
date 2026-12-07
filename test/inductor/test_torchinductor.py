@@ -10462,6 +10462,46 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             )
         self.assertIn("exp(", "\n".join(codes_s).split("def triton_")[-1])
 
+    @skip_if_not_triton
+    @config.patch(deterministic=False, batch_invariant=True, fx_graph_cache=False)
+    def test_realize_heavy_broadcast_batch_invariant(self):
+        # 352 rows x 7168 crosses realize_heavy_broadcast_min_numel, 64 rows do not.
+        # A realized bf16 p is stored rounded; a fused p stays fp32 in registers.
+        def fn(x, w):
+            p = (
+                torch.exp(w) * torch.sin(w)
+                + torch.cos(w * 0.5)
+                - torch.log1p(w.abs()) * 0.25
+                + w.pow(3)
+            )
+            return x * p
+
+        x = torch.randn(352, 7168, device=self.device, dtype=torch.bfloat16)
+        w = torch.randn(7168, device=self.device, dtype=torch.bfloat16) * 0.5
+        outs = []
+        for rows in (64, 352):
+            torch._dynamo.reset()
+            outs.append(torch.compile(fn)(x[:rows].contiguous(), w))
+        self.assertEqual(outs[0].view(torch.int16), outs[1][:64].view(torch.int16))
+
+    @config.patch(deterministic=False, batch_invariant=True, fx_graph_cache=False)
+    def test_zero_read_heavy_transcendental_batch_invariant(self):
+        # Broadcast to 2 rows realizes the zero-read p; 1 row needs no broadcast.
+        # A realized bf16 p must still be re-inlined, or row 0 is rounded differently.
+        def fn(x):
+            pos = torch.arange(128, device=x.device, dtype=torch.bfloat16) / 128
+            p = pos
+            for i in range(1, 13):
+                p = p + torch.sin(pos * i) * torch.cos(pos + i)
+            return x * p.unsqueeze(0)
+
+        x = torch.randn(2, 128, device=self.device, dtype=torch.bfloat16)
+        outs = []
+        for rows in (1, 2):
+            torch._dynamo.reset()
+            outs.append(torch.compile(fn)(x[:rows].contiguous()))
+        self.assertEqual(outs[0].view(torch.int16), outs[1][:1].view(torch.int16))
+
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
