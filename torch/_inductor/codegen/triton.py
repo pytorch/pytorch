@@ -5738,6 +5738,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         #   3.1) We are in a looped or persistent reduction
         #   3.2) Its not its last load
         #   3.3) This load will not be lifted to the body
+        #  4) Single-use coalesced indirect loads whose iteration count is
+        #  statically >= 2x the backing buffer size use the default policy
+        #  instead of evict_first so reused gather rows stay in L2.
         #
         is_coalesced = any(
             i == 1 for i in self.get_strides_of_load(original_index).values()
@@ -5749,16 +5752,55 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         elif self.inside_reduction and (
             self.persistent_reduction or self.range_trees[-1].is_loop
         ):
+            reused_indirect_load = False
+            if indirect_indexing and isinstance(indexing, IndexingOptions):
+                # is_broadcasted() returns False for indirect loads, so check
+                # whether active iterations are >= 2x the backing buffer size
+                # (pigeonhole reuse across rows, e.g., MoE or embedding tables).
+                real_name = (
+                    V.graph.scheduler.mutation_real_name.get(name, name)
+                    if V.graph.scheduler
+                    else name
+                )
+                buf = V.graph.try_get_buffer(real_name)
+                if (
+                    isinstance(buf, (ir.TensorBox, ir.Buffer))
+                    and buf.has_tensor_output()
+                ):
+                    load_shape = tuple(
+                        str(s)
+                        for s in (
+                            indexing.expand_shape
+                            or TritonSymbols.get_block_shape(indexing.index)
+                        )
+                    )
+                    iter_numel = sympy_product(
+                        t.numel
+                        for t in self.active_range_trees()
+                        if not (
+                            self.split_as_grid_reduction is not None and t.prefix == "x"
+                        )
+                        and (
+                            not t.is_reduction
+                            or has_rindex
+                            or t.block_size_str() in load_shape
+                        )
+                    )
+                    reused_indirect_load = V.graph.sizevars.statically_known_geq(
+                        iter_numel, 2 * buf.get_numel()
+                    )
 
             def decide_later():
                 if load_counts[name] > expected_count and (
                     has_rindex or indirect_indexing
                 ):
-                    return "evict_last"
-                return "evict_first"
+                    return ", eviction_policy='evict_last'"
+                if reused_indirect_load:
+                    return ""
+                return ", eviction_policy='evict_first'"
 
             expected_count = load_counts[name]
-            ep = ", eviction_policy='<EP>'"
+            ep = "<EP>"
             make_line = functools.partial(DelayReplaceLine, "<EP>", decide_later)
         else:
             ep = ""
