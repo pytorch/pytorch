@@ -492,8 +492,9 @@ ATen within operator tolerances. Set `TORCH_DISABLE_NATIVE_JIT=1` before import 
 skip DSL JIT registration; native Python overrides are unaffected. The flag
 accepts numeric `0`/`1`.
 
-DSL, operation and dispatch-key controls affect JIT overrides only. Operation
-symbols match exact entries from `get_dsl_operations`: `add.Tensor`, `add_.Tensor`
+DSL, operation and dispatch-key controls filter conditional registered overrides,
+including native implementations. Unconditional implementations remain active.
+Operation symbols match exact entries from `get_dsl_operations`: `add.Tensor`, `add_.Tensor`
 and `add.out` are separate variants. `disabled()` also masks all optional native
 AOT kernels while active. Set `TORCH_DISABLE_NATIVE_AOT=1` before import to disable
 that layer for the process.
@@ -556,7 +557,7 @@ Each DSL controller (e.g., `torch.backends.python_native.triton`) provides the f
 |----------|------|-------------|
 | `name` | `str` | The name of the DSL |
 | `available` | `bool` | Whether the DSL's runtime dependencies are available |
-| `enabled` | `bool` | Enables or disables this DSL's JIT overrides; native AOT is unchanged |
+| `enabled` | `bool` | Enables or disables this DSL's conditional overrides; native AOT is unchanged |
 | `version` | `Version` or `None` | The version of the DSL runtime, if available. Returns `None` if the DSL is not available |
 
 #### DSL Methods
@@ -564,13 +565,13 @@ Each DSL controller (e.g., `torch.backends.python_native.triton`) provides the f
 Each DSL controller provides the following methods:
 
 **disable()**
-    Disable this DSL's JIT overrides, except unconditional implementations.
+    Disable this DSL's conditional overrides.
 
 **enable()**
-    Re-enable this DSL's JIT overrides.
+    Re-enable this DSL's conditional overrides.
 
 **disabled()**
-    Temporarily disable this DSL's JIT overrides and all optional native AOT
+    Temporarily disable this DSL's conditional overrides and optional native AOT
     kernels. Restore their prior state on exit; unconditional implementations
     remain active.
 
@@ -598,7 +599,7 @@ Each DSL controller provides the following methods:
     with pn.cutedsl.disabled():
         result = model(input)  # CuteDSL ops disabled
 
-    # Disable these JIT override variants across all DSLs
+    # Disable these conditional override variants across all DSLs
     pn.disable_operations('add.Tensor', 'add_.Tensor', 'add.out')
 
     # Query operations for a specific DSL
