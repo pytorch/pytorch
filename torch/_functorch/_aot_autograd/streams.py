@@ -761,6 +761,20 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
         _update_event_passthroughs(event_to_passthrough, replacements)
         latest_version.update(replacements)
 
+    def _latest_versions(dep: Node) -> list[Node]:
+        latest = dep
+        while latest in latest_version:
+            latest = latest_version[latest]
+        versions = [latest] if latest is not dep else []
+        # A getitem defined after the later sync isn't one of its forward deps,
+        # its container is. An earlier sync may still have moved that getitem
+        # in front of itself and rewired its consumers to the passthrough.
+        if isinstance(dep.meta.get("val"), (tuple, list, dict)):
+            for user in dep.users:
+                if user.op == "call_function" and user.target is operator.getitem:
+                    versions.extend(_latest_versions(user))
+        return versions
+
     def _forward_deps(
         deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
     ) -> list[Node]:
@@ -769,11 +783,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
         deps: list[Node] = []
         for dep in deps_by_sync.get(sync_node, ()):
             deps.append(dep)
-            latest = dep
-            while latest in latest_version:
-                latest = latest_version[latest]
-            if latest is not dep:
-                deps.append(latest)
+            deps.extend(_latest_versions(dep))
         return deps
 
     # Walk the node linked-list manually so we can mutate the graph

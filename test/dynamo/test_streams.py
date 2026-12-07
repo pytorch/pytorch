@@ -299,6 +299,45 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertEqual(record_ctrl.args[2:], (mean,))
         self.assertIs(out.args[0].args[0], later_ctrl)
 
+    def test_control_deps_getitem_defined_after_later_sync(self) -> None:
+        # mean is defined after the wait_stream, so the wait's forward dep is
+        # var_mean. The record_event still moves mean in front of itself and
+        # rewires out to its passthrough, which the wait has to thread. Stream 1
+        # isn't part of wait_stream(2, 3), so nothing else orders out after it.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 3))
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 2)
+        graph.output(out)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(record_ctrl.args[2:], (mean,))
+        self.assertIs(out.args[0].args[0], later_ctrl)
+
     def test_expand_multi_output_deps_nested_and_other_users(self) -> None:
         import operator
 
