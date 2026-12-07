@@ -754,7 +754,8 @@ class TestMaxAutotune(TestCase):
         self.assertEqual(
             len(
                 re.findall(
-                    r"workspace_\d+ = empty_strided_xpu\([^\n]+torch\.float32\)", code[0]
+                    r"workspace_\d+ = empty_strided_xpu\([^\n]+torch\.float32\)",
+                    code[0],
                 )
             ),
             2,
@@ -3676,7 +3677,10 @@ class TestMaxAutotune(TestCase):
         legacy single workspace_size/workspace_zero_fill behavior."""
         from types import SimpleNamespace
 
-        from torch._inductor.autotune_process import TensorMeta, TritonCPUBenchmarkRequest
+        from torch._inductor.autotune_process import (
+            TensorMeta,
+            TritonCPUBenchmarkRequest,
+        )
         from torch._inductor.select_algorithm import WORKSPACE_ARG_PLACEHOLDER
 
         captured_args: list[object] = []
@@ -3726,7 +3730,9 @@ class TestMaxAutotune(TestCase):
                 "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
                 return_value=fake_mod,
             ),
-            patch("torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty),
+            patch(
+                "torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty
+            ),
         ):
             run_fn = bmreq.make_run_fn(out, out=out)
             run_fn()
@@ -3761,7 +3767,9 @@ class TestMaxAutotune(TestCase):
                 "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
                 return_value=fake_mod,
             ),
-            patch("torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty),
+            patch(
+                "torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty
+            ),
         ):
             legacy_bmreq.make_run_fn(out, out=out)()
 
