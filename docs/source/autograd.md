@@ -374,7 +374,7 @@ Autograd exposes methods that allow one to inspect the graph and interpose behav
 the backward pass.
 
 The `grad_fn` attribute of a {class}`torch.Tensor` holds a {class}`torch.autograd.graph.Node`
-if the tensor is the output of a operation that was recorded by autograd (i.e., grad_mode is
+if the tensor is the output of an operation that was recorded by autograd (i.e., grad_mode is
 enabled and at least one of the inputs required gradients), or `None` otherwise.
 
 ```{eval-rst}
