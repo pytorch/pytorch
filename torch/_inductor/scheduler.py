@@ -326,15 +326,9 @@ class MixOrderReduction:
     @staticmethod
     def _split_origins(
         node: BaseSchedulerNode,
-    ) -> OrderedSet[tuple[sympy.Expr, sympy.Expr]] | None:
-        """
-        The (numel, reduction numel) of the original reductions whose first
-        split stages make up node; None when node is not a reduction or one
-        of its reductions is not a split stage.
-        """
-        if not node.is_reduction():
-            return None
-        origins: OrderedSet[tuple[sympy.Expr, sympy.Expr]] = OrderedSet()
+    ) -> OrderedSet[tuple[sympy.Expr, sympy.Expr] | None]:
+        """Collect original (numel, rnumel) pairs and None for unsplit reductions."""
+        origins: OrderedSet[tuple[sympy.Expr, sympy.Expr] | None] = OrderedSet()
         for subnode in node.get_nodes():
             if not (
                 isinstance(subnode, SchedulerNode)
@@ -348,7 +342,8 @@ class MixOrderReduction:
                 or buf._original_ranges is None
                 or buf._original_reduction_ranges is None
             ):
-                return None
+                origins.add(None)
+                continue
             origins.add(
                 (
                     V.graph.sizevars.simplify(sympy_product(buf._original_ranges)),
@@ -361,23 +356,35 @@ class MixOrderReduction:
 
     @classmethod
     def is_split_reduction(cls, node: BaseSchedulerNode) -> bool:
-        """
-        Whether node is (a fusion of) the first stage of split reductions
-        that can be reverted to one original reduction.
-        """
+        """Whether all reductions are first split stages with the same original size."""
         origins = cls._split_origins(node)
-        return origins is not None and len(origins) == 1
+        return len(origins) == 1 and None not in origins
 
     @classmethod
-    def has_mixed_split_origins(cls, node: BaseSchedulerNode) -> bool:
+    def has_mixed_split_origins(cls, *nodes: BaseSchedulerNode) -> bool:
+        """Whether reductions differ in original sizes or split status.
+
+        Per-channel and per-sample reductions can share first-stage loops
+        after splitting along spatial dimensions. Mix-order codegen cancels
+        the outer splits, so the original sizes must match and the entire
+        outer side must use the same split or unsplit form.
         """
-        First stages of reductions with different original numels fuse
-        horizontally when their split loops coincide (a per-channel and a
-        per-sample reduction both split along the spatial dims). Such a node
-        cannot be reverted to one original reduction.
+        origins = OrderedSet().union(*(cls._split_origins(n) for n in nodes))
+        return len(origins) > 1
+
+    @staticmethod
+    def has_dependent_outer_reduction(*outer_nodes: BaseSchedulerNode) -> bool:
+        """Whether an outer-side reduction depends on another node on that side.
+
+        Finished outer reductions and outer-side pointwise outputs become
+        available only after the mix-order kernel.
         """
-        origins = cls._split_origins(node)
-        return origins is not None and len(origins) > 1
+        names = OrderedSet().union(*(n.get_operation_names() for n in outer_nodes))
+        return any(
+            snode.is_reduction() and bool(snode.ancestors & names)
+            for node in outer_nodes
+            for snode in node.get_nodes()
+        )
 
     @staticmethod
     def supports_noncontiguous_reductions(node: BaseSchedulerNode) -> bool:
@@ -392,8 +399,10 @@ class MixOrderReduction:
     @classmethod
     def get_numel_rnumel(cls, node: BaseSchedulerNode) -> tuple[sympy.Expr, sympy.Expr]:
         origins = cls._split_origins(node)
-        if origins is not None and len(origins) == 1:
-            return next(iter(origins))
+        if len(origins) == 1:
+            (origin,) = origins
+            if origin is not None:
+                return origin
         return node.group[1]  # type: ignore[return-value]
 
     @classmethod
@@ -500,15 +509,16 @@ class MixOrderReduction:
         if V.graph.cpp_wrapper:
             return False
 
-        if not _is_gpu_triton_backend(node1, node2):
+        if not node1.is_gpu() or not node2.is_gpu():
+            return False
+        device = torch.device(node1.get_device().type)  # type: ignore[union-attr]
+        if device.type not in ("cuda", "xpu"):
+            return False
+        if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
             return False
         if not node1.is_reduction() or not node2.is_reduction():
             return False
         if node1.has_strict_reduction() or node2.has_strict_reduction():
-            return False
-        if cls.has_mixed_split_origins(node1) or cls.has_mixed_split_origins(node2):
-            # codegen reverts the split per reduction, which only works when
-            # they all come from one original reduction
             return False
 
         if (node1.ancestors & node2.get_operation_names()) or (
@@ -531,6 +541,17 @@ class MixOrderReduction:
         elif cls.is_contiguous_node(node2):
             contiguous_node, other_node = node2, node1
         else:
+            return False
+
+        if cls.has_dependent_outer_reduction(other_node):
+            return False
+
+        # Codegen cancels only the outer splits, so the row side must include
+        # an unsplit reduction.
+        row_origins = cls._split_origins(contiguous_node)
+        if cls.has_mixed_split_origins(other_node) or (
+            row_origins and None not in row_origins
+        ):
             return False
 
         g1 = cls.get_numel_rnumel(contiguous_node)
@@ -580,10 +601,11 @@ class MixOrderReduction:
         if not V.graph.sizevars.statically_known_leq(ncol, 1024 * 16):
             return False
 
-        if MixOrderReduction.is_split_reduction(contiguous_node):
+        if not cls.supports_noncontiguous_reductions(other_node):
             return False
 
-        return cls.supports_noncontiguous_reductions(other_node)
+        backend = node1.scheduler.get_backend(node1.get_device())
+        return backend.can_fuse_mix_order(node1, node2)
 
     @classmethod
     def are_mix_order_reductions(
@@ -3973,7 +3995,54 @@ def _prune_redundant_deps(
         node.set_read_writes(node.read_writes.remove_reads(deps_to_prune))
 
 
+def get_fused_kernel_module_fqn(scheduler_nodes: Any) -> str | None:
+    """
+    Return a human-readable FQN annotation for a fused Triton kernel.
+
+    Uses V.graph.fx_fqn_map (built once during lowering in graph.py:run_node)
+    to map FX node names to FQN strings.
+
+    For each snode, collects the FX nodes whose compute is actually inlined
+    into its loop body (Loops.collect_compute_fx_nodes) rather than walking
+    the transitively accumulated origins. This prevents over-attribution to ops
+    that are only read, not computed, by the kernel, and correctly records all
+    original layers fused into a single kernel.
+
+    FQNs already claimed by an extern kernel are dropped, so a fused kernel is
+    not labeled with the extern op beside it. If that leaves nothing (e.g. the
+    channels-last copies of a convolution's input and weight), the kernel only
+    does work for that extern op and is labeled with its FQN.
+    """
+    fqn_map: dict[str, str] = V.graph.fx_fqn_map
+    extern_fqns: OrderedSet[str] = V.graph.fx_extern_fqns
+    log.debug("get_fused_kernel_module_fqn: snodes=%d", len(scheduler_nodes))
+
+    module_names: OrderedSet[str] = OrderedSet()
+    extern_claimed: OrderedSet[str] = OrderedSet()
+    for snode in scheduler_nodes:
+        if snode.node is None:
+            continue
+        data = getattr(snode.node, "data", None)
+        if isinstance(data, ir.Loops):
+            compute_nodes = data.collect_compute_fx_nodes()
+        else:
+            lowering_node = snode.node.get_lowering_fx_node()
+            compute_nodes = [lowering_node] if lowering_node is not None else []
+        for fx_node in compute_nodes:
+            fqn = fqn_map.get(fx_node.name)
+            if fqn:
+                (extern_claimed if fqn in extern_fqns else module_names).add(fqn)
+
+    module_names = module_names or extern_claimed
+    result = " + ".join(f"L.{fqn}" for fqn in module_names) if module_names else None
+    log.debug("get_fused_kernel_module_fqn: result=%s", result)
+    return result
+
+
 class ExternKernelSchedulerNode(BaseSchedulerNode):
+    """Scheduler node for an ir.ExternKernel, a call to an op that Inductor
+    does not generate a kernel for (e.g. a cuBLAS mm or a fallback op)."""
+
     def __init__(self, scheduler: Scheduler, node: ir.Operation) -> None:
         super().__init__(scheduler)
         self._init_from_node(node)
@@ -4006,9 +4075,85 @@ class ExternKernelSchedulerNode(BaseSchedulerNode):
             return ([numel], [])
         return ([], [])
 
+    def _get_extern_module_fqn(self) -> str | None:
+        """Return this extern kernel's FQN from fx_fqn_map, without the L. prefix.
+
+        Separated from codegen() so the Scheduler can pre-populate
+        fx_extern_fqns before any Triton kernel codegen runs, making
+        get_fused_kernel_module_fqn's extern filter order-independent.
+        """
+        if not isinstance(self.node, ir.ExternKernel):
+            raise AssertionError("expected self.node to be an ir.ExternKernel")
+        # MultiOutput and DynamicScalar launch no kernels.
+        if isinstance(self.node, (ir.MultiOutput, ir.DynamicScalar)):
+            return None
+        lowering_node = self.node.get_lowering_fx_node()
+        if lowering_node is None:
+            return None
+        return V.graph.fx_fqn_map.get(lowering_node.name)
+
+    @staticmethod
+    def _write_annotated_lines(
+        wrapper: PythonWrapperCodegen, lines: list[Any], module_fqn: str
+    ) -> None:
+        """Re-emit an extern kernel's codegen lines wrapped in mark_kernels.
+
+        Memory-planning lines stay at the top level, since the memory planners
+        only walk top-level lines. Runs with no statement (empty or comments
+        only) are left unwrapped, as an empty ``with`` body is invalid Python.
+        Externs that emit subgraph scopes (cond, while_loop) are not wrapped.
+        """
+        from torch._inductor.codegen.wrapper import (
+            AnnotatedExternKernelBlock,
+            CommentLine,
+            EnterSubgraphLine,
+            ExitSubgraphLine,
+            MemoryPlanningLine,
+            WrapperLine,
+        )
+
+        if any(isinstance(x, (EnterSubgraphLine, ExitSubgraphLine)) for x in lines):
+            wrapper.lines.extend(lines)
+            return
+
+        def is_statement(line: Any) -> bool:
+            if isinstance(line, str):
+                return bool(line.strip()) and not line.lstrip().startswith("#")
+            return isinstance(line, WrapperLine) and not isinstance(line, CommentLine)
+
+        run: list[Any] = []
+
+        def flush() -> None:
+            if any(is_statement(x) for x in run):
+                wrapper.writeline(AnnotatedExternKernelBlock(list(run), module_fqn))
+            else:
+                wrapper.lines.extend(run)
+            run.clear()
+
+        for line in lines:
+            if isinstance(line, MemoryPlanningLine):
+                flush()
+                wrapper.lines.append(line)
+            else:
+                run.append(line)
+        flush()
+
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         if not isinstance(self.node, ir.ExternKernel):
             raise AssertionError("expected self.node to be an ir.ExternKernel")
+        if (
+            torch._inductor.config.triton.cudagraph_kernel_annotations
+            and not V.graph.cpp_wrapper
+            and not V.graph.fx_wrapper
+        ):
+            module_fqn = self._get_extern_module_fqn()
+            if module_fqn:
+                n_before = len(wrapper.lines)
+                self.node.codegen(wrapper)
+                inner_lines = wrapper.lines[n_before:]
+                del wrapper.lines[n_before:]
+                self._write_annotated_lines(wrapper, inner_lines, f"L.{module_fqn}")
+                return
         return self.node.codegen(wrapper)
 
 
@@ -4847,29 +4992,34 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         node2: BaseSchedulerNode,
         other_nodes: tuple[BaseSchedulerNode, ...],
     ):
-        """
-        node1 is from the current mix order reduction; node2 is another node we want to fuse in.
+        """Check whether node2 can join the row or outer side (node1).
 
-        other_nodes are passed in to check if fusion will introduce producer/consumer relationship
-        between the inner and outer reduction. If yes, we don't fuse.
+        other_nodes holds the opposite side, which must stay independent of
+        both node1 and the joiner.
         """
         if isinstance(node1, FusedMixOrderReductions):
             raise AssertionError("expected node1 to not be a FusedMixOrderReductions")
         if isinstance(node2, FusedMixOrderReductions):
             raise AssertionError("expected node2 to not be a FusedMixOrderReductions")
 
-        # When we fuse extra nodes into a FusedMixOrderReductions node,
-        # we should not allow recursive mix-order reduction being
-        # created.
+        # Mix-order codegen cannot emit another mix-order pair or a nested
+        # reduction within a side. Reject those before trying ordinary fusion.
+        if node2.is_reduction() and (
+            NestedReduction.is_candidate(node1, node2)
+            or MixOrderReduction.can_fuse(node1, node2)
+        ):
+            return False
+
         if not self.scheduler.can_fuse(node1, node2, allow_mix_order_reduction=False):
             return False
 
-        # Since node1 is from the current mix order reduction, if node1 is
-        # contiguous, the fused node should also be contiguous.
-        if MixOrderReduction.is_contiguous_node(node1):
+        # Both sides can be contiguous, so use their roles to pick the check.
+        if node1 is self.node1:
             if not MixOrderReduction.is_contiguous_node(node2):
                 return False
         elif not MixOrderReduction.supports_noncontiguous_reductions(node2):
+            return False
+        elif MixOrderReduction.has_mixed_split_origins(node1, node2):
             return False
 
         def _get_ancestors(nodes: tuple[BaseSchedulerNode, ...]) -> OrderedSet[str]:
@@ -4888,9 +5038,12 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             ):
                 return False
 
+        if not node2.is_reduction():
+            return True
         return (
-            not node2.is_reduction()
-            or self.scheduler.score_fusion_memory(node1, node2, count_bytes=False)
+            self.scheduler.score_fusion_memory(
+                node1, node2, count_bytes=False, allow_mix_order_reduction=False
+            )
             >= self.numel
         )
 
@@ -4911,15 +5064,22 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 metrics.rejected_mix_order_reduction_fusion += 1
                 return False
         if not isinstance(other, FusedMixOrderReductions):
-            return self.sub_node_can_fuse(
-                self.node1, other, (self.node2,)
-            ) or self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            return self.sub_node_can_fuse(self.node1, other, (self.node2,)) or (
+                not MixOrderReduction.has_dependent_outer_reduction(self.node2, other)
+                and self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            )
         else:
             # pass empty tuple for the second since the producer/consumer relationship has
             # already been checked in the first call
-            return self.sub_node_can_fuse(
-                self.node1, other.node1, (self.node2, other.node2)
-            ) and self.sub_node_can_fuse(self.node2, other.node2, tuple())
+            return (
+                self.sub_node_can_fuse(
+                    self.node1, other.node1, (self.node2, other.node2)
+                )
+                and not MixOrderReduction.has_dependent_outer_reduction(
+                    self.node2, other.node2
+                )
+                and self.sub_node_can_fuse(self.node2, other.node2, tuple())
+            )
 
     def fuse_with(self, other: BaseSchedulerNode):
         device = self.node1.get_device()
@@ -5446,6 +5606,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     FusedStagedReduction,
                 ),
             )
+            and V.graph.has_feature(x.get_device(), BackendFeature.FOREACH)
         ]
 
         foreach_nodes = [
@@ -5486,7 +5647,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             config.combo_kernels_autotune > 0
             and config.combo_kernel_per_subkernel_blocks
             and config.combo_kernel_compile_time_autotune
-            and not config.deterministic
+            and not config.deterministic_mode_enabled()
         ):
             indirect_nodes = [
                 n
@@ -6454,7 +6615,10 @@ class Scheduler:
 
         # reorder_for_compute_comm_overlap may do benchmarking to estimate
         # op runtime. Disable it for now in deterministic mode.
-        if not config.deterministic and config.reorder_for_compute_comm_overlap:
+        if (
+            not config.deterministic_mode_enabled()
+            and config.reorder_for_compute_comm_overlap
+        ):
             if not config.reorder_for_peak_memory:
                 from .memory import assign_memory_planning_info_for_scheduler_buffers
 
@@ -7633,13 +7797,18 @@ class Scheduler:
                 node.node, ir.MultiTemplateBuffer
             ):
                 multi_node = node.node
-                if (
-                    not config.test_configs.force_extern_kernel_in_multi_template
-                    and not self._has_layout_conflict_for_template(multi_node)
+                # The conflict check freezes flexible input layouts, so keep
+                # the original short-circuit past it under the force-extern
+                # flag. Unevaluated there reads as no conflict.
+                force_extern = config.test_configs.force_extern_kernel_in_multi_template
+                if not force_extern and not self._has_layout_conflict_for_template(
+                    multi_node
                 ):
+                    has_layout_conflict = False
                     # TODO (PaulZhang12): Potentially support recompilation/benchmark for new strides
                     min_node_unfused, _ = multi_node.get_min_choice()
                 else:
+                    has_layout_conflict = not force_extern
                     extern_choices = [
                         c
                         for c in multi_node.choices
@@ -7684,8 +7853,16 @@ class Scheduler:
                         node.node.finalize_as_triton_caller(min_node_unfused)
                     continue
 
+                # aten won, so widen its coverage across the dynamic dim.
+                # Unlike the select_algorithm sites this runs after finalize(),
+                # so it already sees decided layouts. Not on the conflict
+                # fallback: the rebuild reads the constraint.
                 with ir.IRNode.current_origins(multi_node.origins):
                     out_tensorbox = min_node_unfused.output_node()
+                if not has_layout_conflict:
+                    torch._inductor.select_algorithm._maybe_pretune_tunableop(
+                        min_node_unfused
+                    )
                 out_storage = out_tensorbox.data  # type: ignore[union-attr]
                 if not isinstance(out_storage, ir.StorageBox):
                     raise AssertionError("expected out_storage to be an ir.StorageBox")
@@ -13452,6 +13629,23 @@ class Scheduler:
                 if multi:
                     V.graph.wrapper_code.mark_multistream_alignment(multi)
 
+        # Pre-populate fx_extern_fqns for all extern kernels before any Triton
+        # kernel is codegen'd.  get_fused_kernel_module_fqn reads this set to
+        # keep extern-kernel FQNs out of fused Triton labels; if an extern
+        # kernel were codegen'd after a Triton kernel in the same block, the
+        # set would be incomplete and the label would depend on codegen order.
+        if (
+            config.triton.cudagraph_kernel_annotations
+            and not V.graph.cpp_wrapper
+            and not V.graph.fx_wrapper
+        ):
+            for node in nodes:
+                for snode in node.get_nodes():
+                    if isinstance(snode, ExternKernelSchedulerNode):
+                        fqn = snode._get_extern_module_fqn()
+                        if fqn:
+                            V.graph.fx_extern_fqns.add(fqn)
+
         for node in nodes:
             stream_key = (node.get_device(), self.get_node_stream(node))
             self.previous_nodes = previous_nodes_by_stream.get(stream_key)
@@ -13555,10 +13749,19 @@ class Scheduler:
                 prologue, template_node, epilogue = node.get_prologue_template_epilogue(
                     list(node.get_nodes())
                 )
-                # pyrefly: ignore [unbound-name]
-                self.get_backend(device).codegen_template(
-                    template_node, epilogue, prologue
-                )
+                # Template kernels launch through generate_kernel_call like SIMD
+                # kernels, so label them the same way (see codegen_nodes).
+                if config.triton.cudagraph_kernel_annotations:
+                    V.graph._current_kernel_module_fqn = get_fused_kernel_module_fqn(
+                        node.get_nodes()
+                    )
+                try:
+                    # pyrefly: ignore [unbound-name]
+                    self.get_backend(device).codegen_template(
+                        template_node, epilogue, prologue
+                    )
+                finally:
+                    V.graph._current_kernel_module_fqn = None
             elif node.is_extern():
                 self.codegen_extern_call(node)
             elif node.is_foreach():
@@ -13913,6 +14116,19 @@ class BaseScheduling:  # noqa: docstring_linter
     ) -> bool:
         return True
 
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """
+        Whether this backend's kernels take a pair of reductions with mixed loop
+        orders, given in the caller's order; either may be a fused node or already
+        part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
+        after its own checks pass, possibly several times for one pair, so it must
+        answer the same way each time and not mutate state. Nodes fused into the
+        pair later are vetted by FusedMixOrderReductions.can_fuse_with.
+        """
+        return True
+
     def can_fuse_multi_outputs_template(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
@@ -13947,6 +14163,9 @@ class BaseScheduling:  # noqa: docstring_linter
         """
         if node1.is_foreach() or node2.is_foreach():
             return ForeachKernelSchedulerNode.fuse(node1, node2)
+        elif isinstance(node1, FusedMixOrderReductions):
+            # Extend the existing pair using the path checked by can_fuse.
+            return node1.fuse_with(node2)
         elif (
             NestedReduction._is_dependent_reduction_pair(node1, node2)
             and (plan := NestedReduction.plan(node1, node2)) is not None
@@ -13957,8 +14176,6 @@ class BaseScheduling:  # noqa: docstring_linter
         elif MixOrderReduction.are_mix_order_reductions(node1, node2):
             return FusedMixOrderReductions(node1, node2)
         elif isinstance(node1, FusedNestedReductions):
-            return node1.fuse_with(node2)
-        elif isinstance(node1, FusedMixOrderReductions):
             return node1.fuse_with(node2)
         elif isinstance(node1, ExternKernelSchedulerNode) and isinstance(
             node2, SchedulerNode

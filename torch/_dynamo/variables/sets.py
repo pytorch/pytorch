@@ -20,14 +20,13 @@ import operator
 import types
 from collections.abc import Iterable, Iterator
 from typing import Any, cast, TYPE_CHECKING
-from typing_extensions import TypeIs
 
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..exc import raise_observed_exception, raise_type_error
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import is_constant_source, is_from_local_source
 from ..utils import (
     _item_debug_repr,
@@ -51,7 +50,7 @@ from .hashable import (
     is_hashable,
     store_item,
 )
-from .object_protocol import repr_guard
+from .object_protocol import pyanyset_check, pyset_check, repr_guard
 
 
 if TYPE_CHECKING:
@@ -61,20 +60,6 @@ if TYPE_CHECKING:
 
 # [Adding a new supported class within the keys of SetVariable]
 # see steps outlined for ConstDictVariable
-
-
-def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    return issubclass(obj.python_type(), (set, frozenset))
-
-
-def pyanyset_checkexact(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L28-L29
-    return obj.python_type() in (set, frozenset)
-
-
-def pyset_check(obj: VariableTracker) -> TypeIs["SetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L36-L38
-    return issubclass(obj.python_type(), set)
 
 
 def set_copy(obj: "BaseSetVariable") -> "BaseSetVariable":
@@ -92,13 +77,18 @@ def _contains_builtin_method(value: object) -> bool:
     from .builder import bound_builtin_method_descriptor
 
     pending = [value]
+    seen: set[int] = set()
     while pending:
         value = pending.pop()
         kind = type(value)
-        if issubclass(kind, tuple):
-            pending.extend(tuple.__iter__(cast(tuple[object, ...], value)))
-        elif issubclass(kind, frozenset):
-            pending.extend(frozenset.__iter__(cast(frozenset[object], value)))
+        if issubclass(kind, (tuple, frozenset)):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if issubclass(kind, tuple):
+                pending.extend(tuple.__iter__(cast(tuple[object, ...], value)))
+            else:
+                pending.extend(frozenset.__iter__(cast(frozenset[object], value)))
         elif bound_builtin_method_descriptor(value) is not None:
             return True
     return False
@@ -311,7 +301,16 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys to `set.isdisjoint()`; "
+                    "to match python, dynamo must trace until the first key match. "
+                    "To match potential generator side effects, the key order replay "
+                    "must exactly match. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             storage = other.materialize_keys()
             guard_key_collisions(self.items, storage)
@@ -330,7 +329,17 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys as a set-operation operand "
+                    "during tracing. Reloading the old elements cannot discover a "
+                    "new key, so the operand must be rebuilt when the key set "
+                    "changes. The order check is conservative for a mathematical "
+                    "set result. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             keys = list(other.materialize_keys())
         else:
@@ -371,6 +380,13 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> "VariableTracker | None":
+        py_type = self.python_type()
+        if (
+            (py_type is not set and py_type is not frozenset)
+            or any(key.has_builtin_method for key in self.items)
+            or not self.is_python_constant()
+        ):
+            return None
         seen: set[int] = set()
         pending = [*args, *kwargs.values()]
         while pending:
@@ -394,18 +410,7 @@ class BaseSetVariable(VariableTracker):
             if isinstance(value, variables.BaseListVariable) and id(value) not in seen:
                 seen.add(id(value))
                 pending.extend(value.items)
-        # is_python_constant() rejects cycles but allows shared subcontainers.
-        # Constant, exact-builtin fast path: materialize and call the real
-        # method. Set/dict operands take the slow VT path below so their keys
-        # are not re-hashed (CPython's do-not-rehash-dict-keys fast path);
-        # OrderedSet is excluded because its methods are pure Python, so there
-        # is no C fast path to mirror.
-        if (
-            not any(key.has_builtin_method for key in self.items)
-            and check_constant_args([self, *args], kwargs)
-            and self.python_type() in (set, frozenset)
-        ):
-            py_type = self.python_type()
+        if check_constant_args(args, kwargs):
             return self._fast_set_method(tx, getattr(py_type, name), args, kwargs)
         return None
 
@@ -415,9 +420,7 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        fast = self._try_fast_set_method(tx, "isdisjoint", args, kwargs)
-        if fast is not None:
-            return fast
+        # Materializing the operand would guard the suffix after the first match.
         for key in self._iter_operand_keys(tx, args[0]):
             if key in self.items:
                 return ConstantVariable.create(False)
