@@ -249,6 +249,84 @@ class TestUnbackedTiling(TestCase):
             {"y": 128 * canonical, "x": 609, "r0_": 1}, [t for t, _ in results[1]]
         )
 
+    @parametrize("factor", (8, 128, -128))
+    def test_multiple_of_accepts_signed_gcd_associates(self, factor):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        env.var_to_hint_override[start] = 1843
+        heavy = 2048 - start
+        numerator = sympy.expand(factor * heavy)
+        sizevars = SizeVarAllocator(env)
+        with V.set_graph_handler(Mock(sizevars=sizevars)):
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, heavy))
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, -heavy))
+            self.assertFalse(
+                sizevars.statically_known_multiple_of(numerator + 1, heavy)
+            )
+            self.assertTrue(
+                SIMDKernel.is_compatible([128 * heavy, 593, 1], [[heavy, 128, 593], []])
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("factor", (sympy.Rational(1, 2), sympy.Rational(-1, 2)))
+    def test_rational_factor_is_not_an_integer_multiple(self, factor):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        heavy = 2048 - start
+        sizevars = SizeVarAllocator(env)
+        self.assertFalse(sizevars.statically_known_multiple_of(factor * heavy, heavy))
+        self.assertFalse(sizevars.statically_known_multiple_of(factor * heavy, -heavy))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_wide_structural_quotient_avoids_polynomial_cancellation(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        value = env.create_unbacked_symint().node.expr
+        env.var_to_range[value] = ValueRanges(2, 2046)
+        denominator = sum(value**degree for degree in range(25))
+        sizevars = SizeVarAllocator(env)
+        numerator = sympy.Mul(sympy.Integer(128), denominator, evaluate=False)
+        with patch(
+            "torch._inductor.sizevars.sympy.cancel",
+            side_effect=AssertionError("unnecessary polynomial cancellation"),
+        ):
+            self.assertTrue(
+                sizevars.statically_known_multiple_of(numerator, denominator)
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_signed_gcd_does_not_equate_independent_hints(self):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        other = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        env.var_to_range[other] = ValueRanges(2, 2046)
+        env.var_to_hint_override[start] = 1843
+        env.var_to_hint_override[other] = 205
+        heavy = 2048 - start
+        sizevars = SizeVarAllocator(env)
+        with V.set_graph_handler(Mock(sizevars=sizevars)):
+            self.assertFalse(sizevars.statically_known_multiple_of(128 * heavy, other))
+            self.assertFalse(
+                SIMDKernel.is_compatible([128 * heavy, 593, 1], [[other, 128, 593], []])
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
     def test_equal_hints_do_not_establish_compatibility(self):
         from torch._inductor.codegen.simd import SIMDKernel
 
@@ -647,6 +725,80 @@ class TestUnbackedTiling(TestCase):
         }
         graph.sizevars = SizeVarAllocator(env)
         return graph
+
+    @parametrize("unbacked", (False, True))
+    def test_symbolic_block_quotient_is_integer_index_expression(self, unbacked):
+        from torch._inductor.codegen.block_analysis import BlockPatternMatcher
+        from torch.utils._sympy.functions import ModularIndexing
+        from torch.utils._sympy.printers import PythonPrinter
+
+        kind = SymT.UNBACKED_INT if unbacked else SymT.SIZE
+        source = make_symbol(kind, 900, integer=True, nonpositive=True)
+        leading = make_symbol(kind, 901, integer=True, positive=True)
+        index = sympy.Symbol("xindex", integer=True, nonnegative=True)
+        divisor = 4096 * (1 - source)
+        numel = sympy.expand(leading * divisor)
+        indexing = divisor * FloorDiv(index, divisor) + ModularIndexing(
+            index, 1, divisor
+        )
+        env, _ = self._shape_env(unbacked)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            result = BlockPatternMatcher.match_mod_div_block_expr(
+                indexing, index, numel, 2
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0][0], leading)
+        self.assertEqual(PythonPrinter().doprint(result[0][0]), str(leading))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("minimum", (0, 1))
+    @parametrize("derived", (False, True))
+    def test_stride_multiple_requires_positive_multiplier(self, minimum, derived):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        multiplier = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        env.var_to_range[multiplier] = ValueRanges(minimum, 4)
+        env.var_to_hint_override[start] = 1843
+        env.var_to_hint_override[multiplier] = 2
+        right = 2048 - start if derived else start
+        left = sympy.expand(multiplier * right)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            result = ir.Layout._stride_expr_ge_or_false(left, right)
+            layout = ir.FixedLayout(
+                torch.device("cpu"), torch.float32, [2, 2], [right, left]
+            )
+            self.assertEqual(layout.is_stride_ordered([0, 1]), minimum == 1)
+        self.assertEqual(result, minimum == 1)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_wide_expanded_integer_multiple_preserves_proof(self):
+        env = ShapeEnv()
+        x = env.create_unbacked_symint().node.expr
+        y = env.create_unbacked_symint().node.expr
+        env.constrain_symbol_range(x, 2, 2046)
+        env.constrain_symbol_range(y, 2, 2046)
+        numerator = sum(x * y**degree for degree in range(25))
+        sizevars = SizeVarAllocator(env)
+        self.assertIsNone((numerator / x).is_integer)
+        with patch(
+            "torch._inductor.sizevars.sympy.cancel",
+            side_effect=AssertionError("wide polynomial cancellation"),
+        ):
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, x))
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, -x))
+            self.assertTrue(sizevars.statically_known_multiple_of(4 * numerator, 4 * x))
+            self.assertFalse(
+                sizevars.statically_known_multiple_of(4 * numerator, 8 * x)
+            )
+            self.assertFalse(sizevars.statically_known_multiple_of(numerator / 2, x))
+            self.assertFalse(sizevars.statically_known_multiple_of(numerator + 1, x))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
 
 
 class TestScheduler(TestCase):
