@@ -192,6 +192,12 @@ class PyCodegen:
             # Probing container members would specialize their lazy children.
             return True
         else:
+            if not isinstance(
+                value, ConstantVariable
+            ) and _contains_unrealized_lazy_constant(
+                value, self.tx.output.side_effects
+            ):
+                return True
             return not value.is_python_constant() or not is_safe_constant(
                 value.as_python_constant()
             )
@@ -423,18 +429,16 @@ class PyCodegen:
         elif (
             # Keep container members out of constant probing.
             not _skip_container_constant_probe(value)
-            # is_python_constant() would realize (and value-guard) lazy constants
-            # that can be reloaded or recomputed instead
-            and not _contains_unrealized_lazy_constant(
-                value, self.tx.output.side_effects
-            )
-            # Do not embed trace-time child objects in co_consts. Respect this
-            # codegen pass's source-reconstruction policy (export stack restoration
-            # disables it, but other export codegen paths can keep it enabled).
+            # Folding a source-enabled aggregate must preserve the identity of its
+            # members. Other trackers, including export stack restoration, need only
+            # avoid realizing lazy constants.
             and not (
-                self.value_from_source
+                self._constant_requires_reconstruction(value)
+                if self.value_from_source
                 and isinstance(value, _IMMUTABLE_AGGREGATE_TYPES)
-                and self._constant_requires_reconstruction(value)
+                else _contains_unrealized_lazy_constant(
+                    value, self.tx.output.side_effects
+                )
             )
             and value.is_python_constant()
             and is_safe_constant(value.as_python_constant())

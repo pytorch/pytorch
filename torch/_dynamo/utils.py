@@ -1510,7 +1510,7 @@ def is_function_or_wrapper(
 def is_function(
     value: object,
 ) -> TypeIs[_FuncTypes]:
-    # Use actual types to ignore spoofed __class__ while retaining CPython subtypes.
+    # Classify the actual type without invoking an instance's __class__ property.
     return issubclass(
         type(value),
         (
