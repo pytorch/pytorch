@@ -12,7 +12,7 @@ from torch.ao.pruning._experimental.pruner import (
     SaliencyPruner,
 )
 from torch.nn.utils import parametrize
-from torch.testing._internal.common_device_type import dtypes
+from torch.testing._internal.common_device_type import dtypes, instantiate_device_type_tests
 from torch.testing._internal.common_pruning import (
     Conv2dActivation,
     Conv2dBias,
@@ -996,7 +996,6 @@ class TestBaseStructuredSparsifierDevice(TestCase):
                 also_prune_bias,
             )
 
-
 class SimpleConvFPGM(nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -1204,6 +1203,9 @@ class TestFPGMPrunerDevice(TestCase):
         self._test_update_mask_on_single_layer(expected_conv1, device)
         self._test_update_mask_on_multiple_layer(expected_conv1, expected_conv2, device)
 
+instantiate_device_type_tests(TestBaseStructuredSparsifierDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestSaliencyPrunerDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFPGMPrunerDevice, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     raise_on_run_directly("test/test_ao_sparsity.py")
