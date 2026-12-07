@@ -1204,6 +1204,9 @@ These are CMake options, set with `-D` / `cmake.define`, not environment variabl
   variable was inaccurate -- it was never forwarded
 - `CUDA_DEVICE_DEBUG` -- build CUDA device code with `-g -G` (read in `cmake/public/cuda.cmake`;
   no effect on MSVC)
+- `ONEDNN_ZENDNN_SOURCE` -- absolute path to a local ZenDNN source tree, built instead of
+  `third_party/zendnn/pin.txt` when `USE_MKLDNN_ZENDNN` is on (read in
+  `cmake/Modules/FindMKLDNN.cmake`)
 
 ### Profile build time
 
