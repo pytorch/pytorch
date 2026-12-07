@@ -1,8 +1,4 @@
-from torch.utils.data._shared_container import (
-    SharedList,
-    SharedTensor,
-    to_shared_dataset,
-)
+from torch.utils.data._shared_container import SharedList
 from torch.utils.data.dataloader import (
     _DatasetKind,
     DataLoader,
@@ -61,7 +57,6 @@ __all__ = [
     "Sampler",
     "SequentialSampler",
     "SharedList",
-    "SharedTensor",
     "StackDataset",
     "Subset",
     "SubsetRandomSampler",
@@ -78,7 +73,6 @@ __all__ = [
     "random_split",
     "runtime_validation",
     "runtime_validation_disabled",
-    "to_shared_dataset",
 ]
 
 # Please keep this list sorted

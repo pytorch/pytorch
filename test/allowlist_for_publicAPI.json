@@ -1063,7 +1063,6 @@
   "torch.utils.data": [
     "_DatasetKind",
     "SharedList",
-    "SharedTensor",
     "argument_validation",
     "default_collate",
     "default_convert",
@@ -1072,8 +1071,7 @@
     "guaranteed_datapipes_determinism",
     "non_deterministic",
     "runtime_validation",
-    "runtime_validation_disabled",
-    "to_shared_dataset"
+    "runtime_validation_disabled"
   ],
   "torch.utils.data.dataloader": [
     "default_collate",

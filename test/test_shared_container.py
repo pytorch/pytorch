@@ -1,10 +1,14 @@
 # mypy: allow-untyped-defs
 # Owner(s): ["module: unknown"]
 
-import torch
+import pickle
+
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.utils.data import SharedList
-from torch.utils.data._shared_container import SharedTensor, to_shared_dataset
+
+
+class _MyStr(str):
+    __slots__ = ()
 
 
 class TestSharedList(TestCase):
@@ -144,90 +148,49 @@ class TestSharedList(TestCase):
         self.assertEqual(batches[0].tolist(), [1, 2])
         self.assertEqual(batches[1].tolist(), [3, 4])
 
+    def test_str_only_fast_path(self) -> None:
+        items = ["/path/to/img_0.png", "café", "日本語", "🚀", "", "end"]
+        sl = SharedList(items)
+        self.assertTrue(sl._str_only)
+        self.assertEqual(len(sl), len(items))
+        self.assertEqual(list(sl), items)
+        self.assertEqual(sl[-1], "end")
 
-class TestSharedTensor(TestCase):
-    def test_basic(self) -> None:
-        tensors = [torch.ones(5), torch.zeros(3), torch.randn(4)]
-        st = SharedTensor(tensors)
-        self.assertEqual(len(st), 3)
-        self.assertTrue(torch.equal(st[0], torch.ones(5)))
-        self.assertTrue(torch.equal(st[1], torch.zeros(3)))
-        self.assertEqual(st[2].numel(), 4)
+        sl_copy = sl.copy()
+        self.assertTrue(sl_copy._str_only)
+        self.assertEqual(sl_copy, sl)
 
-    def test_single_element(self) -> None:
-        t = torch.tensor([1.0, 2.0, 3.0])
-        st = SharedTensor([t])
-        self.assertEqual(len(st), 1)
-        self.assertTrue(torch.equal(st[0], t))
+        sl_clone = SharedList(sl)
+        self.assertTrue(sl_clone._str_only)
+        self.assertEqual(sl_clone, sl)
 
-    def test_empty(self) -> None:
-        st = SharedTensor([])
-        self.assertEqual(len(st), 0)
+        sl_unpickled = pickle.loads(pickle.dumps(sl))
+        self.assertTrue(sl_unpickled._str_only)
+        self.assertEqual(list(sl_unpickled), items)
 
-    def test_different_dtypes(self) -> None:
-        st = SharedTensor(
-            [torch.ones(2, dtype=torch.float32), torch.ones(3, dtype=torch.float32)]
-        )
-        self.assertEqual(len(st), 2)
+    def test_all_empty_strings(self) -> None:
+        sl = SharedList(["", "", ""])
+        self.assertTrue(sl._str_only)
+        self.assertEqual(len(sl), 3)
+        self.assertEqual([sl[0], sl[1], sl[2]], ["", "", ""])
 
-    def test_negative_index(self) -> None:
-        tensors = [torch.tensor([1.0]), torch.tensor([2.0]), torch.tensor([3.0])]
-        st = SharedTensor(tensors)
-        self.assertTrue(torch.equal(st[-1], torch.tensor([3.0])))
+    def test_str_subclass_uses_pickle(self) -> None:
+        sl = SharedList([_MyStr("a"), _MyStr("b")])
+        self.assertFalse(sl._str_only)
+        self.assertIs(type(sl[0]), _MyStr)
+        self.assertEqual(sl[1], "b")
 
-    def test_out_of_bounds(self) -> None:
-        st = SharedTensor([torch.ones(2)])
-        with self.assertRaises(IndexError):
-            st[10]
+    def test_mixed_list_uses_pickle(self) -> None:
+        sl = SharedList(["a", 1])
+        self.assertFalse(sl._str_only)
+        self.assertEqual(list(sl), ["a", 1])
 
-    def test_iteration(self) -> None:
-        tensors = [torch.ones(2), torch.zeros(2)]
-        st = SharedTensor(tensors)
-        result = list(st)
-        self.assertEqual(len(result), 2)
-        self.assertTrue(torch.equal(result[0], torch.ones(2)))
+    def test_dataloader_multiprocess_strings(self) -> None:
+        from torch.utils.data import DataLoader, Dataset
 
-
-class TestToSharedDataset(TestCase):
-    def test_converts_large_list(self) -> None:
-        class DS:
-            def __init__(self):
-                self.data = list(range(10000))
-                self.small = [1, 2, 3]
-
-        ds = DS()
-        to_shared_dataset(ds, threshold_bytes=100)
-        self.assertIsInstance(ds.data, SharedList)
-        self.assertIsInstance(ds.small, list)
-
-    def test_preserves_non_data_attrs(self) -> None:
-        class DS:
-            def __init__(self):
-                self.transform = lambda x: x
-                self.data = list(range(10000))
-
-        ds = DS()
-        to_shared_dataset(ds, threshold_bytes=100)
-        self.assertIsInstance(ds.data, SharedList)
-        self.assertIsInstance(ds.transform, type(lambda: None))
-
-    def test_skips_already_shared(self) -> None:
-        orig = SharedList([1, 2, 3])
-
-        class DS:
-            def __init__(self):
-                self.data = orig
-
-        ds = DS()
-        to_shared_dataset(ds, threshold_bytes=1)
-        self.assertIs(ds.data, orig)
-
-    def test_subclass_dataset(self) -> None:
-        from torch.utils.data import Dataset
-
-        class MyDS(Dataset):
-            def __init__(self):
-                self.paths = list(range(5000))
+        class StringDataset(Dataset):
+            def __init__(self, paths):
+                self.paths = SharedList(paths)
 
             def __len__(self):
                 return len(self.paths)
@@ -235,46 +198,11 @@ class TestToSharedDataset(TestCase):
             def __getitem__(self, idx):
                 return self.paths[idx]
 
-        ds = MyDS()
-        to_shared_dataset(ds, threshold_bytes=100)
-        self.assertIsInstance(ds.paths, SharedList)
-        self.assertEqual(len(ds), 5000)
-
-
-class TestDataLoaderSharedMemory(TestCase):
-    def test_use_shared_memory_flag(self) -> None:
-        from torch.utils.data import DataLoader, Dataset
-
-        class DS(Dataset):
-            def __init__(self):
-                self.data = [f"item_{i}_" * 100 for i in range(5000)]
-
-            def __len__(self):
-                return len(self.data)
-
-            def __getitem__(self, idx):
-                return self.data[idx]
-
-        dl = DataLoader(DS(), batch_size=4, use_shared_memory=True)
-        self.assertIsInstance(dl.dataset.data, SharedList)
-
-    def test_use_shared_memory_small(self) -> None:
-        from torch.utils.data import DataLoader, Dataset
-
-        class DS(Dataset):
-            def __init__(self):
-                self.data = [1]
-
-            def __len__(self):
-                return len(self.data)
-
-            def __getitem__(self, idx):
-                return self.data[idx]
-
-        dl = DataLoader(DS(), batch_size=1, use_shared_memory=True)
-        self.assertIsInstance(dl.dataset.data, list)
-        items = [batch.item() for batch in dl]
-        self.assertEqual(items, [1])
+        paths = [f"/data/img_{i}.jpg" for i in range(32)]
+        ds = StringDataset(paths)
+        loader = DataLoader(ds, batch_size=4, num_workers=2)
+        collected = [item for batch in loader for item in batch]
+        self.assertEqual(collected, paths)
 
 
 if __name__ == "__main__":
