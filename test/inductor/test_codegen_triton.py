@@ -1192,7 +1192,7 @@ def helper(x):
 
         def run_load(index, expand_str=None, shape=None):
             options = IndexingOptions("", OrderedSet(), expand_str, True, index, shape)
-            return kernel._reduction_run_index(options, dtype=torch.float32)
+            return kernel._reduction_run_load(options, dtype=torch.float32)
 
         # The first setup is eligible; each other one changes a single condition.
         for change in (

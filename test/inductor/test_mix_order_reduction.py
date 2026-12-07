@@ -17,7 +17,11 @@ from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.codegen.triton import (
+    _RUN_LOAD_MAX_WIDTH,
+    FixedTritonConfig,
+    TritonScheduling,
+)
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import BaseScheduling, MixOrderReduction
@@ -1855,7 +1859,7 @@ class ReductionRunLoadTest(TestBase):
         f = functools.partial(_run_scaled_sums, x_view=(width // 128, 128))
         args = self.inputs(width, (4097, width // 128), rows=4097)
         code = self.compile(f, args, exact=True)
-        if width <= 8192:
+        if width <= _RUN_LOAD_MAX_WIDTH:
             self.assert_run_load(code, runs=width // 128, run=128)
         else:
             self.assert_gather(code, run=128)
