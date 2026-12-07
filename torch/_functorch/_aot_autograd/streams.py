@@ -238,10 +238,11 @@ def handle_synced_deallocation(
 
     wait_event = new_event()
     record_node = insert_record_event_after_node(graph, last_usage, wait_event)
+    # alloc_ptr only picks the position; the wait must be on the allocating stream.
     with graph.inserting_after(max(alloc_ptr, record_node)):
         sd = graph.call_function(
             torch.ops.streams.sync_dealloc.default,
-            (wait_event, get_stream_or_current_stream(alloc_ptr), node),
+            (wait_event, get_stream_or_current_stream(node), node),
             {},
         )
         sd.meta["partitioner_tag"] = "must_be_in_backward"
@@ -737,10 +738,19 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     When a sync node is encountered, it is wrapped using the accumulated deps
     for that stream, then the deps are reset to the control_deps node
     (maintaining the ordering chain for subsequent syncs on the same stream).
+    A graph that contains sync nodes is DCE'd first.
     """
     graph = gm.graph
     if len(graph.nodes) == 0:
         raise RuntimeError("Expected a non-empty graph")
+    # The graph is only rewritten around sync ops.
+    if not any(graph.find_nodes(op="call_function", target=op) for op in _SYNC_OPS):
+        return
+
+    # A control_deps dep keeps its node alive, so drop dead nodes first. E.g. the
+    # unused fw_outs of a joint invoke_subgraph backward would otherwise survive,
+    # but the partitioned backward subgraph no longer returns them.
+    dce_changed = graph.eliminate_dead_code()
 
     stream_sync_forward_deps, full_barrier_forward_deps = _collect_sync_forward_deps(
         graph
@@ -1014,5 +1024,5 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
             next_node = next_node.next
         node = next_node
 
-    if found_sync:
+    if found_sync or dce_changed:
         gm.recompile()
