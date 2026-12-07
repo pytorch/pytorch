@@ -965,6 +965,232 @@ void launch(
 }
 
 } // namespace warptopk
+
+// Top-k of many short slices with a small k on gfx1250: one wave per slice,
+// each lane keeps the best K of the elements it reads in registers, and the
+// wave merges the lanes' lists with shuffles. It reads every element once and
+// needs no LDS, no atomics and no block barriers, which bound sbtopk, mbtopk
+// and the warp sort on these shapes.
+//
+// It selects exactly what the path it replaces selects. Elements are ranked
+// by key, then by lower index. Slices up to warptopk::DEFAULT_MAX_WARP_TOPK_SLICE
+// replace the warp sort: keys follow GTOp/LTOp (the radix key of the value
+// with -0 read as +0, so NaNs compare equal and above everything), and the
+// output is sorted. Longer slices replace sbtopk/mbtopk: keys are the radix
+// keys, and the output is in their gather order (the elements ranked strictly
+// above the k-th, by index, then the ones equal to it, by index).
+namespace waveselect {
+
+// gfx1250 wave size; the path runs on gfx1250 only. A constant rather than
+// C10_WARP_SIZE, which is not constexpr under __SPIRV__: the host routes only
+// gfx1250 (wave32) devices here, SPIR-V code objects included.
+constexpr int kLanes = 32;
+// Slices per 256-thread block, one per wave.
+constexpr int kSlicesPerBlock = 8;
+// Largest k: the merge gives each of the first k lanes one result, and the
+// per-lane lists are instantiated for K = 2, 4, 8 and 16.
+constexpr int kMaxK = 16;
+
+// Compares with == like GTOp/LTOp, so it also maps the values that the
+// build's float compares flush to zero.
+template <typename scalar_t>
+__device__ __forceinline__ scalar_t zeroAsPositive(scalar_t v) {
+  if constexpr (std::is_floating_point_v<scalar_t> || std::is_same_v<scalar_t, at::Half> ||
+                std::is_same_v<scalar_t, at::BFloat16>) {
+    return v == scalar_t(0) ? scalar_t(0) : v;
+  } else {
+    return v;
+  }
+}
+
+template <typename Key>
+__device__ __forceinline__ bool ranksAbove(Key key, uint32_t idx, Key other_key, uint32_t other_idx) {
+  return key > other_key || (key == other_key && idx < other_idx);
+}
+
+template <typename T, typename IndexType, int K, bool kSortedOutput>
+C10_LAUNCH_BOUNDS_1(kLanes * kSlicesPerBlock)
+__global__ void waveSelectTopK(
+    at::cuda::detail::TensorInfo<const T, IndexType> input,
+    IndexType inputSliceSize,
+    IndexType k,
+    bool largest,
+    IndexType numInputSlices,
+    IndexType inputWithinSliceStride,
+    at::cuda::detail::TensorInfo<T, IndexType> topK,
+    IndexType topKWithinSliceStride,
+    at::cuda::detail::TensorInfo<int64_t, IndexType> indices,
+    IndexType indicesWithinSliceStride) {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
+  using Bitwise = typename TopKTypeConfig<T>::RadixType;
+  // Shuffles move 32- or 64-bit values.
+  using Key = std::conditional_t<sizeof(Bitwise) <= sizeof(uint32_t), uint32_t, uint64_t>;
+  constexpr uint32_t kNoIndex = std::numeric_limits<uint32_t>::max();
+
+  const IndexType slice = getLinearBlockId<IndexType>() * kSlicesPerBlock + threadIdx.x / kLanes;
+  if (slice >= numInputSlices) {
+    return;
+  }
+  const uint32_t lane = threadIdx.x % kLanes;
+  const uint32_t slice_size = static_cast<uint32_t>(inputSliceSize);
+  const T* in = &input.data[at::cuda::detail::IndexToOffset<const T, IndexType, -1>::get(slice, input)];
+
+  // Larger key ranks higher in both directions.
+  auto rank_key = [&](T v) -> Key {
+    const Key key = TopKTypeConfig<T>::convert(kSortedOutput ? zeroAsPositive(v) : v);
+    return largest ? key : static_cast<Key>(static_cast<Bitwise>(~key));
+  };
+
+  // Per-lane best K, best first. (0, kNoIndex) ranks below every element.
+  Key keys[K];
+  uint32_t idxs[K];
+#pragma unroll
+  for (int j = 0; j < K; ++j) {
+    keys[j] = 0;
+    idxs[j] = kNoIndex;
+  }
+  auto insert = [&](Key key, uint32_t idx) {
+    // A lane reads increasing indices, so an equal key ranks below the list.
+    if (ranksAbove(key, idx, keys[K - 1], idxs[K - 1])) {
+      keys[K - 1] = key;
+      idxs[K - 1] = idx;
+#pragma unroll
+      for (int j = K - 1; j > 0; --j) {
+        if (ranksAbove(keys[j], idxs[j], keys[j - 1], idxs[j - 1])) {
+          const Key tk = keys[j];
+          keys[j] = keys[j - 1];
+          keys[j - 1] = tk;
+          const uint32_t ti = idxs[j];
+          idxs[j] = idxs[j - 1];
+          idxs[j - 1] = ti;
+        }
+      }
+    }
+  };
+
+  constexpr uint32_t kBatch = 4;
+  uint32_t i = lane;
+  for (; i + (kBatch - 1) * kLanes < slice_size; i += kBatch * kLanes) {
+    T v[kBatch];
+#pragma unroll
+    for (uint32_t u = 0; u < kBatch; ++u) {
+      v[u] = doLdg(&in[static_cast<IndexType>(i + u * kLanes) * inputWithinSliceStride]);
+    }
+#pragma unroll
+    for (uint32_t u = 0; u < kBatch; ++u) {
+      insert(rank_key(v[u]), i + u * kLanes);
+    }
+  }
+  for (; i < slice_size; i += kLanes) {
+    insert(rank_key(doLdg(&in[static_cast<IndexType>(i) * inputWithinSliceStride])), i);
+  }
+
+  // Merge: round r moves the wave's best remaining element to lane r.
+  const uint32_t num_out = static_cast<uint32_t>(k);
+  Key out_key = 0;
+  uint32_t out_idx = kNoIndex;
+  for (uint32_t r = 0; r < num_out; ++r) {
+    Key best_key = keys[0];
+    uint32_t best_idx = idxs[0];
+#pragma unroll
+    for (int offset = kLanes / 2; offset > 0; offset /= 2) {
+      const Key other_key = WARP_SHFL_XOR(best_key, offset);
+      const uint32_t other_idx = WARP_SHFL_XOR(best_idx, offset);
+      if (ranksAbove(other_key, other_idx, best_key, best_idx)) {
+        best_key = other_key;
+        best_idx = other_idx;
+      }
+    }
+    if (lane == r) {
+      out_key = best_key;
+      out_idx = best_idx;
+    }
+    // Indices are unique, so exactly one lane owns the best element.
+    if (idxs[0] == best_idx) {
+#pragma unroll
+      for (int j = 0; j < K - 1; ++j) {
+        keys[j] = keys[j + 1];
+        idxs[j] = idxs[j + 1];
+      }
+      keys[K - 1] = 0;
+      idxs[K - 1] = kNoIndex;
+    }
+  }
+
+  // Output position of lane r's element.
+  uint32_t pos = lane;
+  if constexpr (!kSortedOutput) {
+    const Key kth_key = WARP_SHFL(out_key, num_out - 1);
+    const bool tie = out_key == kth_key;
+    uint32_t above = 0;
+    uint32_t before = 0;
+    for (uint32_t j = 0; j < num_out; ++j) {
+      const Key other_key = WARP_SHFL(out_key, j);
+      const uint32_t other_idx = WARP_SHFL(out_idx, j);
+      const bool other_tie = other_key == kth_key;
+      above += other_tie ? 0 : 1;
+      before += (other_tie == tie && other_idx < out_idx) ? 1 : 0;
+    }
+    pos = (tie ? above : 0) + before;
+  }
+  if (lane < num_out) {
+    T* out_values = &topK.data[at::cuda::detail::IndexToOffset<T, IndexType, -1>::get(slice, topK)];
+    int64_t* out_indices =
+        &indices.data[at::cuda::detail::IndexToOffset<int64_t, IndexType, -1>::get(slice, indices)];
+    out_values[static_cast<IndexType>(pos) * topKWithinSliceStride] =
+        doLdg(&in[static_cast<IndexType>(out_idx) * inputWithinSliceStride]);
+    out_indices[static_cast<IndexType>(pos) * indicesWithinSliceStride] = out_idx;
+  }
+#else
+  CUDA_KERNEL_ASSERT_MSG(false, "waveSelectTopK is gfx1250-only");
+#endif
+}
+
+template <typename scalar_t, typename IndexType, int Dim>
+void launch(
+    at::cuda::detail::TensorInfo<const scalar_t, IndexType> input,
+    IndexType inputSliceSize,
+    IndexType k,
+    bool largest,
+    IndexType numInputSlices,
+    IndexType inputWithinSliceStride,
+    at::cuda::detail::TensorInfo<scalar_t, IndexType> topK,
+    IndexType topKWithinSliceStride,
+    at::cuda::detail::TensorInfo<int64_t, IndexType> indices,
+    IndexType indicesWithinSliceStride) {
+  TORCH_INTERNAL_ASSERT(k > 0 && k <= kMaxK, "wave select topk requires 0 < k <= ", kMaxK);
+  dim3 grid;
+  TORCH_INTERNAL_ASSERT(getGridFromTiles(at::ceil_div(numInputSlices, static_cast<IndexType>(kSlicesPerBlock)), grid),
+                        "Too many slices for wave select topk");
+  dim3 block(kLanes * kSlicesPerBlock);
+  const auto stream = c10::cuda::getCurrentCUDAStream();
+  // Slices the warp sort handles everywhere get its semantics and sorted output.
+  const bool sorted_output = inputSliceSize <= warptopk::DEFAULT_MAX_WARP_TOPK_SLICE;
+#define LAUNCH_WAVE_SELECT(K, SORTED)                                                   \
+  waveSelectTopK<scalar_t, IndexType, K, SORTED><<<grid, block, 0, stream>>>(           \
+      input, inputSliceSize, k, largest, numInputSlices, inputWithinSliceStride,        \
+      topK, topKWithinSliceStride, indices, indicesWithinSliceStride)
+#define LAUNCH_WAVE_SELECT_K(SORTED) \
+  if (k <= 2) {                      \
+    LAUNCH_WAVE_SELECT(2, SORTED);   \
+  } else if (k <= 4) {               \
+    LAUNCH_WAVE_SELECT(4, SORTED);   \
+  } else if (k <= 8) {               \
+    LAUNCH_WAVE_SELECT(8, SORTED);   \
+  } else {                           \
+    LAUNCH_WAVE_SELECT(16, SORTED);  \
+  }
+  if (sorted_output) {
+    LAUNCH_WAVE_SELECT_K(true);
+  } else {
+    LAUNCH_WAVE_SELECT_K(false);
+  }
+#undef LAUNCH_WAVE_SELECT_K
+#undef LAUNCH_WAVE_SELECT
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+} // namespace waveselect
 #endif // defined(USE_ROCM) && HAS_WARP_MERGE_SORT()
 
 namespace mbtopk { // multi_block_topk
@@ -1833,6 +2059,47 @@ bool should_use_warp_topk(c10::DeviceIndex device_index, int64_t num_slices, int
 #endif
 }
 
+#if defined(USE_ROCM) && HAS_WARP_MERGE_SORT()
+// One wave reads each slice, so the wave select needs many slices to fill the
+// GPU, and its time per wave grows with the slice length.
+constexpr int64_t kWaveSelectMinSlices = 512;
+constexpr int64_t kWaveSelectMaxSlice = 4096;
+// sbtopk is fast when few slices share a CU: in its place the wave select
+// needs at least this many slices per CU, more for k above 8 (16-key lists).
+constexpr int64_t kWaveSelectSbtopkMinSlicesPerCU = 6;
+constexpr int64_t kWaveSelectSbtopkLargeKMinSlicesPerCU = 11;
+
+// The wave select merges the lanes' lists in k rounds, while the warp sort it
+// replaces on slices up to DEFAULT_MAX_WARP_TOPK_SLICE takes a time set by its
+// sort size (64, 128 or 256): there it is faster only up to these k.
+static int64_t wave_select_max_k(int64_t slice_size) {
+  if (slice_size <= 64) {
+    return 4;
+  }
+  if (slice_size <= 128) {
+    return 8;
+  }
+  if (slice_size <= warptopk::DEFAULT_MAX_WARP_TOPK_SLICE) {
+    return 12;
+  }
+  return waveselect::kMaxK;
+}
+
+// Must not pass a device outside the device gate of waveselect::waveSelectTopK
+// (__gfx1250__, __gfx1250_strict__ or __SPIRV__), whose stub asserts.
+bool should_use_wave_select(c10::DeviceIndex device_index, int64_t num_slices, int64_t slice_size, int64_t k) {
+  if (k <= 0 || k > wave_select_max_k(slice_size) || slice_size < k || slice_size > kWaveSelectMaxSlice ||
+      num_slices < kWaveSelectMinSlices || !at::cuda::detail::is_gfx1250(device_index)) {
+    return false;
+  }
+  if (slice_size <= warptopk::DEFAULT_MAX_WARP_TOPK_SLICE || should_use_multiblock(num_slices, slice_size)) {
+    return true;
+  }
+  const int64_t per_cu = k > 8 ? kWaveSelectSbtopkLargeKMinSlicesPerCU : kWaveSelectSbtopkMinSlicesPerCU;
+  return num_slices >= per_cu * at::cuda::getDeviceProperties(device_index)->multiProcessorCount;
+}
+#endif
+
 void launch_gather_topk_kernel(
     const TensorBase& self, int64_t k, int64_t dim, bool largest,
     const TensorBase& values, const TensorBase& indices) {
@@ -1861,7 +2128,9 @@ void launch_gather_topk_kernel(
 
 #if defined(USE_ROCM) && HAS_WARP_MERGE_SORT()
 #define RUN_MB(INDEX_T, DIM)                                              \
-  if (should_use_warp_topk(self.device().index(), numInputSlices, sliceSize, k)) { \
+  if (should_use_wave_select(self.device().index(), numInputSlices, sliceSize, k)) { \
+    RUN_K(INDEX_T, DIM, waveselect::launch);                              \
+  } else if (should_use_warp_topk(self.device().index(), numInputSlices, sliceSize, k)) { \
     RUN_K(INDEX_T, DIM, warptopk::launch);                                \
   } else if (should_use_multiblock(numInputSlices, sliceSize)) {          \
     RUN_K(INDEX_T, DIM, mbtopk::launch);                                  \
