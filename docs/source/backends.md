@@ -485,20 +485,6 @@ The `torch.backends.python_native` module provides user control over native oper
 via. DSLs (Domain Specific Languages) that are defined in `torch._native`. This allows users to selectively
 enable or disable high-performance implementations from various DSLs like Triton and CuteDSL.
 
-CuTeDSL pointwise, conversion/factory, transpose and RNG JIT overrides register
-during `import torch` when supported dependencies and versions are installed.
-Eligible SM10.x calls use them by default; floating-point results may differ from
-ATen within operator tolerances. Set `TORCH_DISABLE_NATIVE_JIT=1` before import to
-skip DSL JIT registration; native Python overrides are unaffected. The flag
-accepts numeric `0`/`1`.
-
-DSL, operation and dispatch-key controls filter conditional registered overrides,
-including native implementations. Unconditional implementations remain active.
-Operation symbols match exact entries from `get_dsl_operations`: `add.Tensor`, `add_.Tensor`
-and `add.out` are separate variants. `disabled()` also masks all optional native
-AOT kernels while active. Set `TORCH_DISABLE_NATIVE_AOT=1` before import to disable
-that layer for the process.
-
 ### Module-level Functions
 
 ```{eval-rst}
@@ -571,9 +557,7 @@ Each DSL controller provides the following methods:
     Re-enable this DSL's conditional overrides.
 
 **disabled()**
-    Temporarily disable this DSL's conditional overrides and optional native AOT
-    kernels. Restore their prior state on exit; unconditional implementations
-    remain active.
+    Temporarily disable this DSL's conditional overrides and all optional native AOT; restore both on exit.
 
     Example::
 
