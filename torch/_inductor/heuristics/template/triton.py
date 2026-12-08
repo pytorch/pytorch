@@ -54,6 +54,7 @@ from ...utils import (
     is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
+    mfma_supported,
     rocm_gfx_arch,
     tdm_descriptor_row_major,
     TMA_DESCRIPTOR_SIZE,
@@ -1982,6 +1983,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         self.default_num_stages = get_backend_num_stages()
 
         kpack_choices = [1, 2] if kpack_supported() else [1]
+        nonkdim_choices = [0, 16] if mfma_supported() else [0]
 
         self.mm_configs: list[BaseConfig] = [
             ROCmGemmConfig(
@@ -2060,7 +2062,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             )
             for num_warps in [4, 8]
             for group_m in [4, 8, 16]
-            for matrix_instr_nonkdim in [0, 16]
+            for matrix_instr_nonkdim in nonkdim_choices
             for waves_per_eu in [0, 2]
             for kpack in kpack_choices
         ]
@@ -2161,7 +2163,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK1 in [16, 32, 64]
             for BLOCK2 in [32, 64, 128]
             for w in ([4, 8] if BLOCK1 >= 128 or BLOCK2 >= 128 else [4])
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             if BLOCK2 % BLOCK1 == 0
         ]
 
@@ -2180,7 +2182,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N in [32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
         ]
@@ -2204,7 +2206,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N2 in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
             if BLOCK_N1 % BLOCK_M1 == 0
@@ -2218,9 +2220,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for block_n in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
-            for kpack in [1, 2]
+            for kpack in kpack_choices
         ]
 
     def preprocess_mm_configs(
