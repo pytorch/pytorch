@@ -152,6 +152,18 @@ class Vectorized<double> {
     }
     return loadu(tmp);
   }
+  Vectorized<double> blends(
+      const Vectorized<double>& src,
+      double (*const f)(double),
+      bool (*const pred)(double)) const {
+    __m512d out = values;
+    for (const auto i : c10::irange(size())) {
+      if (pred(src.values[i])) {
+        out[i] = f(src.values[i]);
+      }
+    }
+    return out;
+  }
   // A NaN (all bits set) where mask is true, this otherwise.
   Vectorized<double> or_nan_if(const Vectorized<double>& mask) const {
     return _mm512_or_pd(values, mask);
