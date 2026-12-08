@@ -12,10 +12,11 @@ import tempfile
 import warnings
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeGuard
-from typing_extensions import final, override, Self
+from typing import final, Self, TYPE_CHECKING, TypeGuard
+from typing_extensions import override
 
 import torch._inductor.async_compile
+import torch._logging._internal
 import torch.fx
 from torch._inductor.codecache import BypassFxGraphCache, FxGraphCache
 from torch._inductor.metrics import CachedMetricsDeltas, CachedMetricsHelper
@@ -26,7 +27,7 @@ from torch._inductor.output_code import (
     OutputCode,
 )
 from torch._inductor.utils import patch_subprocess_env
-from torch._subclasses import FakeTensorMode
+from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
 from torch.utils._ordered_set import OrderedSet
 
 from . import config
@@ -46,25 +47,19 @@ if TYPE_CHECKING:
     from torch.fx import GraphModule
 
 
-def _graph_contains_triton_kernel_wrappers(gm: GraphModule) -> bool:
+def _graph_contains_user_kernel_wrappers(gm: GraphModule) -> bool:
     """
-    Check if the graph contains triton kernel wrapper nodes. These nodes contain
-    references to the kernel_side_table which is process-local and can't be
-    serialized across processes.
+    Check if the graph contains user-kernel wrapper nodes (triton_kernel_wrapper_*,
+    ...). These nodes contain references to a kernel side table which is
+    process-local and can't be serialized across processes.
     """
-    from torch._higher_order_ops.triton_kernel_wrap import (
-        triton_kernel_wrapper_functional,
-        triton_kernel_wrapper_mutation,
-    )
+    from torch._higher_order_ops.user_kernel_hop import get_user_kernel_hop_info
 
     for module in gm.modules():
         if not isinstance(module, torch.fx.GraphModule):
             continue
         for node in module.graph.nodes:
-            if node.target in (
-                triton_kernel_wrapper_functional,
-                triton_kernel_wrapper_mutation,
-            ):
+            if get_user_kernel_hop_info(node.target) is not None:
                 return True
     return False
 
@@ -191,12 +186,14 @@ class _LoweringSerializerContextManager(contextlib.ExitStack):
 class _FakeTensorModeSerializer:
     allow_non_fake_inputs: bool
 
-    def __init__(self, fake_mode: FakeTensorMode) -> None:
+    def __init__(self, fake_mode: FakeTensorMode | CppFakeTensorMode) -> None:
         self.allow_non_fake_inputs = fake_mode.allow_non_fake_inputs
         self.shape_env = fake_mode.shape_env
 
     @contextlib.contextmanager
-    def patch(self, fake_mode: FakeTensorMode) -> Generator[None, None, None]:
+    def patch(
+        self, fake_mode: FakeTensorMode | CppFakeTensorMode
+    ) -> Generator[None, None, None]:
         saved_allow_non_fake_inputs = fake_mode.allow_non_fake_inputs
         fake_mode.allow_non_fake_inputs = self.allow_non_fake_inputs
 
@@ -226,6 +223,9 @@ class _WireProtocolInput:
     deterministic_guard_for_testing: (  # type: ignore[name-defined]  # mypy bug
         torch.testing._internal.common_utils.DeterministicGuard | None
     )
+    # The parent thread's resolved (mode, warn_only) deterministic setting,
+    # which codegen reads through torch.are_deterministic_algorithms_enabled().
+    deterministic_algorithms: tuple[bool, bool]
     logger_state: _LoggerState
     lowering: _LoweringSerializer
     fake_tensor_mode: _FakeTensorModeSerializer
@@ -240,7 +240,7 @@ class _WireProtocolInput:
         return _WireProtocolPickledInput(GraphPickler.dumps(self))
 
 
-def _current_fake_mode() -> FakeTensorMode:
+def _current_fake_mode() -> FakeTensorMode | CppFakeTensorMode:
     fake_mode = None
     if context := torch._guards.TracingContext.try_get():
         fake_mode = context.fake_mode
@@ -319,28 +319,30 @@ class _LoggerState:
     a context manager which returns the captured logs (object).
     """
 
-    loggers: dict[str, int]
+    # Mapping from logger name to (level, propagate). This includes propagating
+    # loggers: enabling a torch._logging artifact only changes the level and
+    # propagate flag of its logger, and the (reused) child has to mirror that.
+    loggers: dict[str, tuple[int, bool]]
+    # The parent's torch._logging state. Levels travel through `loggers`; the
+    # child uses this state's enabled artifacts to configure artifact loggers
+    # that only exist in the child, such as ones defined in modules the child
+    # first imports while compiling, since those are missing from `loggers`.
+    log_state: torch._logging._internal.LogState
     # The actual log capturing mechanism - this should be None when we're not
     # actively capturing logs.
     captured_logs: _CapturedLogs | None = None
 
     def __init__(self) -> None:
-        # Mapping from logger name to level.
         self.loggers = {}
+        self.log_state = torch._logging._internal._get_log_state()
 
         def filter(
             logger: logging.Logger | logging.PlaceHolder,
         ) -> TypeGuard[logging.Logger]:
             if not isinstance(logger, logging.Logger):
-                # Assume that Placeholders propagate
                 return False
             # We only want to track torch._inductor logging
-            if not logger.name.startswith("torch._inductor"):
-                return False
-            # If this logger propagates then assume we'll track its parent
-            if logger.propagate:
-                return False
-            return True
+            return logger.name.startswith("torch._inductor")
 
         root = logging.getLogger("torch._inductor")
         if sys.version_info < (3, 12):
@@ -349,7 +351,7 @@ class _LoggerState:
             try:
                 for logger in root.manager.loggerDict.values():
                     if filter(logger):
-                        self.loggers[logger.name] = logger.level
+                        self.loggers[logger.name] = (logger.level, logger.propagate)
             finally:
                 logging._releaseLock()  # type: ignore[attr-defined]
         else:
@@ -357,7 +359,7 @@ class _LoggerState:
             while q:
                 logger = q.pop()
                 if filter(logger):
-                    self.loggers[logger.name] = logger.level
+                    self.loggers[logger.name] = (logger.level, logger.propagate)
                 q.extend(logger.getChildren())
 
     def __enter__(self) -> _CapturedLogs:
@@ -378,6 +380,29 @@ class _LoggerState:
         self.captured_logs.remove()
 
 
+def _inductor_artifact_log_qnames() -> list[str]:
+    return [
+        name
+        for name in torch._logging._internal.log_registry.get_artifact_log_qnames()
+        if name.startswith("torch._inductor")
+    ]
+
+
+def _set_level(logger: logging.Logger, level: int) -> None:
+    # Logger.setLevel clears the cache of every logger in the process, so skip
+    # it when nothing changes.
+    if logger.level != level:
+        logger.setLevel(level)
+
+
+def _reconfigure_artifact_log(logger: logging.Logger) -> None:
+    # Reset to the defaults _init_logs starts from, then apply the current
+    # torch._logging state.
+    _set_level(logger, logging.NOTSET)
+    logger.propagate = True
+    torch._logging._internal.configure_artifact_log(logger)
+
+
 class _CapturedLogs:
     """
     Helper for _LoggerState - this class actually attaches to the logger in
@@ -387,6 +412,9 @@ class _CapturedLogs:
     state: _LoggerState
     queue: queue.Queue[logging.LogRecord]
     handlers: dict[str, logging.Handler] | None
+    saved: dict[str, tuple[int, bool]]
+    saved_log_state: torch._logging._internal.LogState | None
+    artifact_qnames: OrderedSet[str]
 
     def __init__(self, state: _LoggerState) -> None:
         self.state = state
@@ -395,6 +423,14 @@ class _CapturedLogs:
         self.queue = queue.Queue(-1)
         # Mapping from name to handler (only valid when applied)
         self.handlers = None
+        # Mapping from name to the child's own (level, propagate), restored on
+        # remove since the child process is reused for later compiles.
+        self.saved = {}
+        # The child's own torch._logging state, restored on remove.
+        self.saved_log_state = None
+        # Artifact loggers registered when applied; ones registered later were
+        # configured from the parent's state and are reconfigured on remove.
+        self.artifact_qnames = OrderedSet()
 
     def finish(self) -> list[logging.LogRecord]:
         if self.handlers is not None:
@@ -414,6 +450,17 @@ class _CapturedLogs:
         for name, handler in handlers.items():
             logger = logging.getLogger(name)
             logger.removeHandler(handler)
+        torch._logging._internal._set_log_state(self.saved_log_state)
+        self.saved_log_state = None
+        saved, self.saved = self.saved, {}
+        for name, (level, propagate) in saved.items():
+            logger = logging.getLogger(name)
+            _set_level(logger, level)
+            logger.propagate = propagate
+        registered = torch._logging._internal.log_registry.get_artifact_log_qnames()
+        for name in registered - self.artifact_qnames:
+            _reconfigure_artifact_log(logging.getLogger(name))
+        self.artifact_qnames = OrderedSet()
 
     def apply(self) -> None:
         from logging.handlers import QueueHandler
@@ -421,13 +468,29 @@ class _CapturedLogs:
         if self.handlers is not None:
             raise AssertionError("expected handlers to be None in apply")
         self.handlers = {}
-        for name, level in self.state.loggers.items():
+        # Artifact loggers created while this is applied (getArtifactLogger)
+        # are configured from the parent's state too.
+        self.saved_log_state = torch._logging._internal._get_log_state()
+        torch._logging._internal._set_log_state(self.state.log_state)
+        self.artifact_qnames = OrderedSet(
+            torch._logging._internal.log_registry.get_artifact_log_qnames()
+        )
+        for name in _inductor_artifact_log_qnames():
+            if name not in self.state.loggers:
+                logger = logging.getLogger(name)
+                self.saved[name] = (logger.level, logger.propagate)
+                _reconfigure_artifact_log(logger)
+        for name, (level, propagate) in self.state.loggers.items():
             logger = logging.getLogger(name)
-            handler = QueueHandler(self.queue)
-            self.handlers[name] = handler
-            logger.addHandler(handler)
-            if level != logging.NOTSET:
-                logger.setLevel(level)
+            self.saved[name] = (logger.level, logger.propagate)
+            _set_level(logger, level)
+            logger.propagate = propagate
+            # Records from propagating loggers reach the handler of their
+            # nearest non-propagating ancestor, so each record is queued once.
+            if not propagate:
+                handler = QueueHandler(self.queue)
+                self.handlers[name] = handler
+                logger.addHandler(handler)
 
 
 class _SerializedFxCompile(FxCompile):
@@ -489,11 +552,11 @@ class _SerializedFxCompile(FxCompile):
             log.debug("Skipping %s compile: %s", type(self), e)
             return None
 
-        # Triton kernel wrapper nodes contain references to the kernel_side_table
+        # User-kernel wrapper nodes contain references to a kernel side table
         # which is process-local and can't be serialized across processes.
-        if _graph_contains_triton_kernel_wrappers(gm):
+        if _graph_contains_user_kernel_wrappers(gm):
             log.debug(
-                "Skipping %s compile: graph contains triton kernel wrappers", type(self)
+                "Skipping %s compile: graph contains user kernel wrappers", type(self)
             )
             return None
 
@@ -534,6 +597,10 @@ class _SerializedFxCompile(FxCompile):
                 },
                 _VirtualizedSerializer.serialize(),
                 deterministic_guard_for_testing,
+                (
+                    torch.are_deterministic_algorithms_enabled(),
+                    torch.is_deterministic_algorithms_warn_only_enabled(),
+                ),
                 logger_state,
                 lowering,
                 fake_tensor_mode,
@@ -587,6 +654,9 @@ class _SerializedFxCompile(FxCompile):
             captured_logs = stack.enter_context(input.logger_state)
             if input.deterministic_guard_for_testing:
                 stack.enter_context(input.deterministic_guard_for_testing)
+            stack.enter_context(
+                torch._deterministic_algorithms_override(input.deterministic_algorithms)
+            )
             stack.enter_context(torch._guards.tracing(input.tracing_context))
             stack.enter_context(DebugContext())
 

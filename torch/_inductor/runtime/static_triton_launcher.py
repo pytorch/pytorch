@@ -1,11 +1,11 @@
 import functools
 import inspect
 import os
+from collections import OrderedDict
 from functools import cached_property
 from typing import Any
-from typing_extensions import Unpack
 
-from torch.utils._triton import get_triton_version
+from torch.utils._triton import get_triton_version, has_fbtriton
 
 from ..utils import is_rocm
 from .triton_compat import (
@@ -53,6 +53,11 @@ def _triton_allocator_var():
     return _allocator
 
 
+# Encoded descriptors kept per descriptor position, so a dynamic size that
+# alternates between a few values does not re-encode on every launch.
+_HOST_TMA_CACHE_ENTRIES = 4
+
+
 def make_host_tma_expander():
     """Bind the TMA arg helpers once, so the launcher does not resolve them per call.
 
@@ -60,10 +65,13 @@ def make_host_tma_expander():
     ([CUtensorMap, *shape, *strides]) for one descriptor and caches them per
     descriptor position.
 
-    On a cache hit (same base address) it returns the previously-encoded
-    CUtensorMap, skipping both the TensorDescriptor construction/validation and
-    cuTensorMapEncodeTiled. The descriptor only encodes addressing (not buffer
-    contents), so reuse is safe whenever the address/shape/strides match.
+    On a cache hit (same base address, shape and strides, among the last
+    _HOST_TMA_CACHE_ENTRIES seen at that position) it returns the
+    previously-encoded CUtensorMap, skipping both the TensorDescriptor
+    construction/validation and cuTensorMapEncodeTiled. The descriptor only
+    encodes addressing (not buffer contents), so reuse is safe whenever the
+    address/shape/strides match; shape and strides can change between launches
+    when they are dynamic sizes read at launch.
 
     `tensor` must already be TMA-aligned; the launcher calls _host_tma_aligned
     and keeps the (possibly cloned) result alive across the launch, since the
@@ -75,15 +83,17 @@ def make_host_tma_expander():
     def expand_host_tma_descriptor(
         cache, pos, tensor, cacheable, shape, strides, block, meta
     ):
-        data_ptr = tensor.data_ptr()
-        if cacheable:
-            cached = cache.get(pos)
-            if cached is not None and cached[0] == data_ptr:
-                return cached[1]
+        key = (tensor.data_ptr(), tuple(shape), tuple(strides))
+        entries = cache.setdefault(pos, OrderedDict()) if cacheable else None
+        if entries is not None and key in entries:
+            entries.move_to_end(key)
+            return entries[key]
         desc = TensorDescriptor(tensor, shape, strides, block)
         expanded = tuple(make_tensordesc_arg(desc, meta))
-        if cacheable:
-            cache[pos] = (data_ptr, expanded)
+        if entries is not None:
+            entries[key] = expanded
+            if len(entries) > _HOST_TMA_CACHE_ENTRIES:
+                entries.popitem(last=False)
         return expanded
 
     return expand_host_tma_descriptor
@@ -121,6 +131,10 @@ class StaticallyLaunchedTritonKernel:
         raise NotImplementedError
 
     supports_global_scratch = False
+    # When set, `shared` is allocated statically in the kernel binary, so launches
+    # request no dynamic shared memory. `shared` still holds the full allocation,
+    # which load_kernel checks against the device limit.
+    uses_static_lds = False
 
     @staticmethod
     def supports_launch_pdl(target: Any) -> bool:
@@ -463,7 +477,7 @@ class StaticallyLaunchedTritonKernel:
         grid_y: int,
         grid_z: int,
         stream: int,
-        *args: Unpack[tuple[object, ...]],
+        *args: *tuple[object, ...],
     ) -> None:
         """Actually run the kernel at runtime. This function is the hot codepath."""
 
@@ -529,7 +543,7 @@ class StaticallyLaunchedTritonKernel:
             grid_y,
             grid_z,
             self.num_warps,
-            self.shared,
+            0 if self.uses_static_lds else self.shared,
             arg_tys,
             args,
             stream,
@@ -557,6 +571,9 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
+            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
+            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+            self.uses_static_lds = get_triton_version() >= min_static_lds_version
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:
