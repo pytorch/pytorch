@@ -663,6 +663,13 @@ incremental_autotune_max_dispatches = int(
     os.getenv("TORCHINDUCTOR_INCREMENTAL_AUTOTUNE_MAX_DISPATCHES", 200)
 )
 
+# Keep the template cudaGraph_t alive after CUDA Graph Trees finishes recording,
+# instead of destroying it at capture_end. Costs the memory of the graph's node
+# structure, and is what makes an already-instantiated graph mutable: the node
+# handles cuGraphExecKernelNodeSetParams takes must come from the template the
+# exec was instantiated from.
+cudagraph_keep_graph: bool = os.environ.get("TORCHINDUCTOR_CUDAGRAPH_KEEP_GRAPH") == "1"
+
 inductor_default_autotune_warmup = int(
     os.getenv("TORCHINDUCTOR_DEFAULT_AUTOTUNE_WARMUP", 25)
 )
@@ -782,6 +789,16 @@ max_autotune_gemm_backends = os.environ.get(
 bmm_shared_a: bool = Config(
     default=False,
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
+)
+
+# Experimental. Outside max-autotune, also try one Triton bmm config for small
+# BF16/FP16 matrices and keep it when it benchmarks faster than aten (see
+# CUDAMMTemplateConfigHeuristic). Only on compute capability 10.0 (B200, GB200),
+# where it was tuned. Once benchmarks on more models and GPUs are in, it becomes
+# the default or is removed.
+bmm_small_template: bool = Config(
+    default=False,
+    env_name_default="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
 )
 
 
@@ -3132,6 +3149,9 @@ class aot_inductor:
     # For XPU, this means generating SPIR-V files for kernels, and the SPIR-V files
     # will be compiled to target different XPU architectures at runtime.
     emit_multi_arch_kernel: bool | None = None
+
+    # Target archs for emit_multi_arch_kernel, e.g. ["gfx90a", "gfx942"] for ROCm.
+    multi_arch_kernel_targets: list[str] = []
 
     # If not None, the generated files with use this name in file stem.
     # If None, we will use a hash to name files.

@@ -82,6 +82,8 @@ namespace {
     class VecConvertTestsReducedFloat : public ::testing::Test {};
     template <typename T>
     class VecMaskTests : public ::testing::Test {};
+    template <typename T>
+    class Blends : public ::testing::Test {};
     using RealFloatTestedTypes = ::testing::Types<vfloat, vdouble>;
     using RealFloatReducedFloatTestedTypes = ::testing::Types<vfloat, vdouble, vBFloat16, vHalf>;
     using FloatTestedTypes = ::testing::Types<vfloat, vdouble, vcomplex, vcomplexDbl>;
@@ -141,6 +143,7 @@ namespace {
     TYPED_TEST_SUITE(VecConvertTests, RealFloatIntTestedTypes);
     TYPED_TEST_SUITE(VecConvertTestsReducedFloat, ReducedFloatTestedTypes);
     TYPED_TEST_SUITE(VecMaskTests, RealFloatIntTestedTypes);
+    TYPED_TEST_SUITE(Blends, RealFloatTestedTypes);
     TYPED_TEST(Memory, UnAlignedLoadStore) {
         using vec = TypeParam;
         using VT = ValueType<TypeParam>;
@@ -774,6 +777,89 @@ namespace {
                 0, std::memcmp(&expected_val, &actual_vals[i], sizeof(VT)))
                 << "or_nan_if, mask: " << val << ", lane: " << i
                 << ", input: " << test_vals[i] << ", got: " << actual_vals[i];
+          }
+        }
+    }
+#endif
+#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
+    TYPED_TEST(Blends, SelectedLanesOnly) {
+        using vec = TypeParam;
+        using VT = ValueType<TypeParam>;
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        CACHE_ALIGN VT dst_vals[vec::size()];
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        CACHE_ALIGN VT src_vals[vec::size()];
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        CACHE_ALIGN VT actual_vals[vec::size()];
+        // Unselected lanes are compared bit for bit, so they hold the values
+        // a blend could most easily disturb.
+        const VT specials[] = {
+            (VT)1.5,
+            -(VT)0.0,
+            std::numeric_limits<VT>::infinity(),
+            -std::numeric_limits<VT>::infinity(),
+            std::numeric_limits<VT>::quiet_NaN(),
+            std::numeric_limits<VT>::denorm_min(),
+            -std::numeric_limits<VT>::max(),
+        };
+        constexpr int num_specials = sizeof(specials) / sizeof(specials[0]);
+        // pred selects |v| > 100, phrased so that NaN is selected too.
+        const VT selected[] = {
+            (VT)1000,
+            -(VT)250.5,
+            std::numeric_limits<VT>::infinity(),
+            -std::numeric_limits<VT>::infinity(),
+            std::numeric_limits<VT>::quiet_NaN(),
+        };
+        const VT unselected[] = {
+            (VT)0,
+            -(VT)0.0,
+            (VT)99.5,
+            -(VT)100,
+            std::numeric_limits<VT>::denorm_min(),
+        };
+        constexpr int num_inputs = sizeof(selected) / sizeof(selected[0]);
+        // f and pred are plain function pointers, so f reports through
+        // statics: how often it ran, and how often pred did not hold.
+        static int calls;
+        static int calls_outside_pred;
+        auto vals = 1 << (vec::size());
+        for (const auto val : c10::irange(vals)) {
+          int expected_calls = 0;
+          for (int i = 0; i < vec::size(); ++i) {
+            dst_vals[i] = specials[(i + val) % num_specials];
+            if (val & (1 << i)) {
+              src_vals[i] = selected[(i + val) % num_inputs];
+              ++expected_calls;
+            } else {
+              src_vals[i] = unselected[(i + val) % num_inputs];
+            }
+          }
+          calls = 0;
+          calls_outside_pred = 0;
+          vec::loadu(dst_vals)
+              .blends(
+                  vec::loadu(src_vals),
+                  [](VT v) -> VT {
+                    ++calls;
+                    calls_outside_pred += std::abs(v) <= (VT)100;
+                    return std::isnan(v) ? (VT)-7 : v * (VT)2;
+                  },
+                  [](VT v) { return !(std::abs(v) <= (VT)100); })
+              .store(actual_vals);
+          ASSERT_EQ(expected_calls, calls) << "blends, mask: " << val;
+          ASSERT_EQ(0, calls_outside_pred) << "blends, mask: " << val;
+          for (int i = 0; i < vec::size(); ++i) {
+            CACHE_ALIGN VT expected_val = dst_vals[i];
+            if (val & (1 << i)) {
+              expected_val =
+                  std::isnan(src_vals[i]) ? (VT)-7 : src_vals[i] * (VT)2;
+            }
+            ASSERT_EQ(
+                0, std::memcmp(&expected_val, &actual_vals[i], sizeof(VT)))
+                << "blends, mask: " << val << ", lane: " << i
+                << ", src: " << src_vals[i] << ", dst: " << dst_vals[i]
+                << ", got: " << actual_vals[i];
           }
         }
     }
