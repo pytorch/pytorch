@@ -309,8 +309,9 @@ def check_uniform_combine_mode(mode: str) -> None:
 
 
 def _uniform_combine_issue(trait, split, mode) -> str | None:
-    if mode not in UNIFORM_COMBINE_MODES[1:]:
-        return f"a mode in {UNIFORM_COMBINE_MODES[1:]}, got {mode!r}"
+    modes = tuple(m for m in UNIFORM_COMBINE_MODES if m != "off")
+    if mode not in modes:
+        return f"a mode in {modes}, got {mode!r}"
     issue = _flag_issue(trait, "has_combine_uniform", "combine_uniform")
     if issue is not None:
         return issue
@@ -1169,7 +1170,7 @@ class TileReduce:
             if staged and (tile_n % group or itree.split[0] % tile_n):
                 # Partial copies and weight rows fill whole tiles a copy group at a time.
                 raise ValueError(
-                    f"staged combine tiles must be multiples of {group} partials dividing {itree.split[0]}, got {tile_n=}"
+                    f"staged combine tiles must be multiples of {group} partials dividing {itree.split[0]}, got itree.combine_tile={tile_n}"
                 )
             if staged:
                 # The async transpose needs every lane even for a short row group.
