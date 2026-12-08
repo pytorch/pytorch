@@ -93,7 +93,7 @@ def _device_sleep(ms: int, placement_device: str | None = None) -> None:
     """
     device_type = placement_device or DEVICE_TYPE
     device_module = torch.get_device_module(device_type)
-    if hasattr(device_module, "_sleep"):
+    if callable(getattr(device_module, "_sleep", None)):
         device_module._sleep(int(ms * get_cycles_per_ms(device_type)))
     else:
         time.sleep(ms / 1000)
