@@ -581,6 +581,24 @@ def _sympy_handlers() -> dict[type[sympy.Expr], Callable[..., Any]]:
         elif v == "pow_by_natural":
             handlers[k] = operator.pow
 
+    # int / int and the rounding functions (e.g. math.ceil(s0 / 32), as in
+    # the efficient-attention meta's padded logsumexp) have no operator.*
+    # equivalent in interp's handlers, so map them to the Python callables
+    # SymNode traces them as.
+    from torch.utils._sympy.functions import (
+        CeilToInt,
+        FloorToInt,
+        IntTrueDiv,
+        RoundToInt,
+        TruncToInt,
+    )
+
+    handlers[IntTrueDiv] = operator.truediv
+    handlers[CeilToInt] = math.ceil
+    handlers[FloorToInt] = math.floor
+    handlers[TruncToInt] = math.trunc
+    handlers[RoundToInt] = round
+
     # sympy.Add is n-ary (e.g. Add(a, b, c)) but operator.add is binary.
     # torch.sym_sum handles n-ary integer addition and accepts both
     # sym_sum([a, b, c]) and sym_sum(a, b, c).
@@ -1321,9 +1339,9 @@ def _coor_current_device_index_impl() -> int:
 def _coor_current_device_index_fake() -> torch.SymInt:
     from torch.fx.experimental.symbolic_shapes import constrain_range
 
-    # Unbacked, but not a size, so not ctx.new_dynamic_size(): that files the
-    # symbol under ShapeEnv.size_like, whose size-oblivious reasoning assumes a
-    # value is never 0 or 1 -- here, that this rank is never cuda:0 or cuda:1.
+    # Allocate directly so device-index reads work even when
+    # allow_dynamic_output_shape_ops is disabled; ctx.new_dynamic_size()
+    # requires that permission.
     ctx = torch.library.get_ctx()
     index = ctx._shape_env.create_unbacked_symint()
     constrain_range(index, min=0)  # an accelerator index is non-negative
@@ -2147,6 +2165,9 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
         # enter_autocast node. So we have to save the enter autocast node here, and assign it
         # to the exit_autocast call_function node.
         self.enter_autocast_nodes: list[torch.fx.Node] = []
+        # Autocasts entered during pre-dispatch tracing and not exited yet.
+        # Only the latest one can exit, so each exit pairs with its enter node.
+        self.entered_autocasts: list[torch.amp.autocast_mode.autocast] = []
 
     def __torch_function__(
         self,
@@ -3384,6 +3405,12 @@ class _MakefxTracer:
             stack.enter_context(self.proxy_function_mode)
             stack.enter_context(self.torch_fn_metadata_mode)
             stack.enter_context(proxy_mode)
+            if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
+                # Restore the autocast state the trace started with, also after
+                # an error. A Dynamo graph has no finally block, so an error can
+                # leave a replayed autocast open, and the state it saved is stale
+                # once a torch.autocast block around it has exited.
+                stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
             stack.enter_context(disable_autocast_cache())
             stack.enter_context(_set_make_fx_tracer(self))
 
