@@ -114,7 +114,7 @@ enum class CorrelationFlowType { Default, User };
 
 class GenericActivityProfiler {
  public:
-  GenericActivityProfiler(bool cpuOnly);
+  GenericActivityProfiler(bool hasDeviceToTrace);
   GenericActivityProfiler(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler& operator=(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler(GenericActivityProfiler&&) = delete;
