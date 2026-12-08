@@ -6,6 +6,7 @@ import cutlass.cute as cute
 from cutlass import const_expr, Float32, Int32, Int64
 
 from ...cutedsl import launch as _L
+from ...cutedsl.aot import export_args
 from . import _aot_data as data, kernel_general as general, tile, traits
 
 
@@ -182,34 +183,14 @@ def _build_row(spec):
     )
     in_tag = _DTYPE_TAG[spec["dtype"]]
     out_tag = _DTYPE_TAG[spec["out_dtype"]]
-    return {
-        "prefix": (
-            f"reduction_row_{spec['trait']}_{in_tag}_{out_tag}_{spec['row_class']}"
-        ),
-        "fn": _RowAdapter(op),
-        "fake_args": [
-            x_fake,
-            out_fake,
-            Int32(vec),
-            Int32(1),
-            Int32(vec),
-            cute.runtime.make_fake_stream(),
-        ],
-        "tensor_args": [
-            {
-                "name": "mX",
-                "dynamic_sizes": [0, 1],
-                "dynamic_strides": [0],
-                "read_only": True,
-            },
-            {"name": "mOut", "dynamic_sizes": [0]},
-        ],
-        "scalar_args": [
-            {"name": "nchunks", "ctype": "int32_t"},
-            {"name": "nwaves", "ctype": "int32_t"},
-            {"name": "n", "ctype": "int32_t"},
-        ],
-    }
+    tag = f"{spec['trait']}_{in_tag}_{out_tag}_{spec['row_class']}"
+    return export_args(
+        _RowAdapter(op),
+        x_fake,
+        out_fake,
+        prefix=f"reduction_row_{tag}",
+        read_only=("mX",),
+    )
 
 
 def _build_ragged(spec):
@@ -237,28 +218,14 @@ def _build_ragged(spec):
     )
     in_tag = _DTYPE_TAG[spec["dtype"]]
     out_tag = _DTYPE_TAG[spec["out_dtype"]]
-    return {
-        "prefix": (
-            f"reduction_ragged_{spec['trait']}_{in_tag}_{out_tag}_{spec['row_class']}"
-        ),
-        "fn": _RaggedAdapter(op),
-        "fake_args": [
-            x_fake,
-            out_fake,
-            Int32(data.RAGGED_MIN_N),
-            cute.runtime.make_fake_stream(),
-        ],
-        "tensor_args": [
-            {
-                "name": "mX",
-                "dynamic_sizes": [0, 1],
-                "dynamic_strides": [0],
-                "read_only": True,
-            },
-            {"name": "mOut", "dynamic_sizes": [0]},
-        ],
-        "scalar_args": [{"name": "n", "ctype": "int32_t"}],
-    }
+    tag = f"{spec['trait']}_{in_tag}_{out_tag}_{spec['row_class']}"
+    return export_args(
+        _RaggedAdapter(op),
+        x_fake,
+        out_fake,
+        prefix=f"reduction_ragged_{tag}",
+        read_only=("mX",),
+    )
 
 
 def _tensor_list(name, item_prefix, count):

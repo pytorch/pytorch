@@ -375,9 +375,10 @@ def fold_uniform_tree(
     rb,
 ):
     """Fold each thread's nloads loads as equal-count Welford trees, merging the unequal
-    leftover trees with trait.combine, then the masked tail load when `tail`. Only nloads and `tail` are compiled: with T = threads_per_block, a
-    tail kernel serves every count strictly between nloads * T and (nloads + 1) * T, and
-    an exact multiple of T gets its own tail-free kernel."""
+    leftover trees with trait.combine, then the masked tail load when `tail`. Only
+    nloads and `tail` are compiled: with T = threads_per_block, a tail kernel serves
+    every count strictly between nloads * T and (nloads + 1) * T, and an exact multiple
+    of T gets its own tail-free kernel."""
     tree = []
     for load in cutlass.range_constexpr(nloads):
         r = tidx + Int32(const_expr(load * threads_per_block))

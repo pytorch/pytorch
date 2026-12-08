@@ -1562,6 +1562,13 @@ kernel void arg_reduction_narrow_p1(
   INSTANTIATE_KERNEL(                                                        \
       NAME "_reduction_outer_" #TI "_long", arg_reduction_outer, OP, TI);    \
   INSTANTIATE_KERNEL(                                                        \
+      NAME "_reduction_outer_small_dim_" #TI "_long",                        \
+      arg_reduction_outer,                                                   \
+      OP,                                                                    \
+      TI,                                                                    \
+      OUTER_TG_WIDTH,                                                        \
+      1);                                                                    \
+  INSTANTIATE_KERNEL(                                                        \
       NAME "_reduction_outer_p1_" #TI,                                       \
       arg_reduction_outer,                                                   \
       OP,                                                                    \

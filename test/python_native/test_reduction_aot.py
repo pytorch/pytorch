@@ -408,7 +408,12 @@ class TestReductionAOTCUDA(TestCase):
                     "dynamic_strides": [0],
                     "read_only": True,
                 },
-                {"name": "mOut", "dynamic_sizes": [0]},
+                {
+                    "name": "mOut",
+                    "dynamic_sizes": [0],
+                    "dynamic_strides": [],
+                    "read_only": False,
+                },
             ],
         )
         self.assertEqual(
