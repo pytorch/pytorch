@@ -1532,34 +1532,34 @@ ExprPtr PolynomialTransformer::mutate(const CastPtr& v) {
   return alloc<Cast>(v->dtype(), node);
 }
 
-ExprPtr PolynomialTransformer::mutate(const IfThenElsePtr& v) {
-  ExprPtr condition = v->condition();
-  ExprPtr true_value = v->true_value();
-  ExprPtr false_value = v->false_value();
-  ExprPtr condition_new = condition->accept_mutator(this);
-  ExprPtr true_value_new = true_value->accept_mutator(this);
-  ExprPtr false_value_new = false_value->accept_mutator(this);
+namespace {
 
-  // If the condition is constant then we can choose the right branch now.
-  if (condition_new->isConstant()) {
-    if (!immediateEquals(condition_new, 0)) {
-      return true_value_new;
-    } else {
-      return false_value_new;
-    }
+ExprPtr simplifyIfThenElse(
+    const IfThenElsePtr& v,
+    IRMutator* mutator,
+    HashProvider& hasher) {
+  auto condition = v->condition()->accept_mutator(mutator);
+  auto true_value = v->true_value()->accept_mutator(mutator);
+  auto false_value = v->false_value()->accept_mutator(mutator);
+
+  if (condition->isConstant()) {
+    return immediateEquals(condition, 0) ? false_value : true_value;
   }
-
-  // If both branches are the same then don't do the condition.
-  if (hasher_.hash(true_value_new) == hasher_.hash(false_value_new)) {
-    return true_value_new;
+  if (true_value == false_value ||
+      hasher.hash(true_value) == hasher.hash(false_value)) {
+    return true_value;
   }
-
-  if (condition == condition_new && true_value == true_value_new &&
-      false_value == false_value_new) {
+  if (condition == v->condition() && true_value == v->true_value() &&
+      false_value == v->false_value()) {
     return v;
   }
+  return alloc<IfThenElse>(condition, true_value, false_value);
+}
 
-  return alloc<IfThenElse>(condition_new, true_value_new, false_value_new);
+} // namespace
+
+ExprPtr PolynomialTransformer::mutate(const IfThenElsePtr& v) {
+  return simplifyIfThenElse(v, this, hasher_);
 }
 
 ExprPtr PolynomialTransformer::mutate(const AndPtr& v) {
@@ -2335,6 +2335,11 @@ ExprPtr TermExpander::mutate(const RoundOffPtr& v) {
   return term->accept_mutator(this);
 }
 
+ExprPtr TermExpander::mutate(const IfThenElsePtr& v) {
+  // Expansion can make branches equal after the polynomial pass compared them.
+  return simplifyIfThenElse(v, this, hasher_);
+}
+
 ExprPtr buf_flat_size(const BufPtr& v) {
   std::vector<ExprPtr> dims = v->dims();
   if (dims.empty()) {
@@ -2913,17 +2918,38 @@ ExprPtr SimplifierUnderContext::mutate(const DivPtr& v) {
   return alloc<Div>(lhs_new, rhs_new);
 }
 
+namespace {
+
+template <typename IRPtr>
+IRPtr simplifyArithmetic(IRPtr ir) {
+  PolynomialTransformer simplifier;
+  ir = ir->accept_mutator(&simplifier);
+  if (!ir) {
+    GRAPH_DEBUG("(Simplifier) Simplified: NULL");
+    return nullptr;
+  }
+
+  // There may be terms left in the IR, expand them.
+  TermExpander expander(&simplifier);
+  ir = ir->accept_mutator(&expander);
+  TORCH_CHECK(
+      expander.check_safe(),
+      "MALFORMED INPUT: eliminated null Allocation without free");
+  return ir;
+}
+
+} // namespace
+
 ExprPtr SimplifierUnderContext::mutate(const IfThenElsePtr& v) {
   ExprPtr condition = v->condition();
   ExprPtr true_val = v->true_value();
   ExprPtr false_val = v->false_value();
 
   auto simplified_condition =
-      IRSimplifier::simplify(condition->accept_mutator(this));
-  auto simplified_true_val =
-      IRSimplifier::simplify(true_val->accept_mutator(this));
+      simplifyArithmetic(condition->accept_mutator(this));
+  auto simplified_true_val = simplifyArithmetic(true_val->accept_mutator(this));
   auto simplified_false_val =
-      IRSimplifier::simplify(false_val->accept_mutator(this));
+      simplifyArithmetic(false_val->accept_mutator(this));
   if (simplified_condition->isConstant()) {
     return immediateAs<int>(simplified_condition) ? simplified_true_val
                                                   : simplified_false_val;
@@ -2945,10 +2971,10 @@ ExprPtr SimplifierUnderContext::mutate(const CompareSelectPtr& v) {
   ExprPtr ret1 = v->ret_val1();
   ExprPtr ret2 = v->ret_val2();
 
-  auto simplified_lhs = IRSimplifier::simplify(lhs->accept_mutator(this));
-  auto simplified_rhs = IRSimplifier::simplify(rhs->accept_mutator(this));
-  auto simplified_ret1 = IRSimplifier::simplify(ret1->accept_mutator(this));
-  auto simplified_ret2 = IRSimplifier::simplify(ret2->accept_mutator(this));
+  auto simplified_lhs = simplifyArithmetic(lhs->accept_mutator(this));
+  auto simplified_rhs = simplifyArithmetic(rhs->accept_mutator(this));
+  auto simplified_ret1 = simplifyArithmetic(ret1->accept_mutator(this));
+  auto simplified_ret2 = simplifyArithmetic(ret2->accept_mutator(this));
 
   ExprPtr simplified_cmp_select_expr = nullptr;
   if ((simplified_lhs == lhs) && (simplified_rhs == rhs) &&
@@ -3080,17 +3106,7 @@ bool exprEquals(const ExprPtr& A, const ExprPtr& B) {
 ExprPtr IRSimplifier::simplify(ExprPtr e) {
   GRAPH_DEBUG("(Simplifier) Original: ", std::to_string(e));
   SimplifierUnderContext ctxsimplifier;
-  e = e->accept_mutator(&ctxsimplifier);
-
-  PolynomialTransformer simplifier;
-  e = e->accept_mutator(&simplifier);
-
-  // There may be terms left in the IR, expand them.
-  TermExpander expander(&simplifier);
-  e = e->accept_mutator(&expander);
-  TORCH_CHECK(
-      expander.check_safe(),
-      "MALFORMED INPUT: eliminated null Allocation without free");
+  e = simplifyArithmetic(e->accept_mutator(&ctxsimplifier));
 
   GRAPH_DEBUG("(Simplifier) Simplified: ", std::to_string(e));
   return e;
@@ -3101,19 +3117,10 @@ StmtPtr IRSimplifier::simplify(StmtPtr s) {
   SimplifierUnderContext ctxsimplifier;
   s = s->accept_mutator(&ctxsimplifier);
 
-  PolynomialTransformer simplifier;
-  s = s->accept_mutator(&simplifier);
-  if (s == nullptr) {
-    GRAPH_DEBUG("(Simplifier) Simplified: NULL");
+  s = simplifyArithmetic(s);
+  if (!s) {
     return nullptr;
   }
-
-  // There may be terms left in the IR, expand them.
-  TermExpander expander(&simplifier);
-  s = s->accept_mutator(&expander);
-  TORCH_CHECK(
-      expander.check_safe(),
-      "MALFORMED INPUT: eliminated null Allocation without free");
 
   GRAPH_DEBUG("(Simplifier) Simplified: ", std::to_string(s));
   return s;
