@@ -2747,6 +2747,24 @@ class triton:
         if "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM" in os.environ
         else None
     )
+    # Tile ids the CLC loop's owner partition may publish ahead of the others
+    # (Triton tile_prefetch_depth, 1..64). If max_tiles_per_sm is set, depth > 1
+    # also lets CLC run on configs above it whose num_stages covers two tiles of
+    # K steps (mostly short-K configs; deeper stage counts come from the
+    # EXHAUSTIVE search space), where the deeper tile-id pipeline hides the
+    # per-tile CLC cost.
+    # Triton accepts 1..64.
+    blackwell_persistent_clc_tile_prefetch_depth = min(
+        64,
+        max(
+            1,
+            int(
+                os.environ.get(
+                    "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
+                )
+            ),
+        ),
+    )
 
     # Skip L1 cache for buffers that are used only once.  Disabled by default
     skip_l1_cache = os.environ.get("TORCHINDUCTOR_SKIP_L1", "0") == "1"
