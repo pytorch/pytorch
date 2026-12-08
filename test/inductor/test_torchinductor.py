@@ -21305,12 +21305,23 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # of the static dims, so it identifies the batch-size argument).
         sizes = (6034, 6176, 6161, 6176)
         cases = [inputs(n) for n in sizes]
-        with unittest.mock.patch.object(
-            CachingAutotuner,
-            "_build_divisibility_variant",
-            autospec=True,
-            side_effect=CachingAutotuner._build_divisibility_variant,
-        ) as build:
+        # A variant is kept only if it benchmarks faster; make that deterministic.
+        with (
+            unittest.mock.patch.object(
+                CachingAutotuner,
+                "_build_divisibility_variant",
+                autospec=True,
+                side_effect=CachingAutotuner._build_divisibility_variant,
+            ) as build,
+            unittest.mock.patch.object(
+                CachingAutotuner,
+                "bench",
+                autospec=True,
+                side_effect=lambda self, *a, **k: (
+                    0.5 if self._is_divisibility_variant else 1.0
+                ),
+            ),
+        ):
             actual, (code,) = run_and_get_code(compiled, *cases[0])
             outputs = [actual] + [compiled(*args) for args in cases[1:]]
         self.assertIn("dynamic_divisibility_variant_args", code)
@@ -21337,6 +21348,53 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             for args, out in zip(cases, outputs):
                 self.assertTrue(torch.equal(baseline(*args), out))
                 self.assertTrue(torch.equal(f(*args), out))
+
+    @skip_if_device(lambda device: device == "cpu", "Skip for CPU device")
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "triton.dynamic_divisibility_variants": True,
+        }
+    )
+    def test_dynamic_divisibility_variant_kept_only_if_faster(self):
+        if config.cpp_wrapper:
+            raise unittest.SkipTest(
+                "the C++ wrapper launches kernels directly, without variants"
+            )
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        def f(x):
+            return (x.float() * 2).to(torch.bfloat16).transpose(0, 1).contiguous()
+
+        compiled = torch.compile(f, dynamic=True)
+        x = torch.randn(6176, 256, device=self.device, dtype=torch.bfloat16)
+        # Every variant benchmarks slower than the kernel it specializes.
+        with (
+            unittest.mock.patch.object(
+                CachingAutotuner,
+                "_build_divisibility_variant",
+                autospec=True,
+                side_effect=CachingAutotuner._build_divisibility_variant,
+            ) as build,
+            unittest.mock.patch.object(
+                CachingAutotuner,
+                "bench",
+                autospec=True,
+                side_effect=lambda self, *a, **k: (
+                    2.0 if self._is_divisibility_variant else 1.0
+                ),
+            ),
+        ):
+            outputs = [compiled(x) for _ in range(3)]
+        self.assertTrue(build.called)
+        tuner = build.call_args.args[0]
+        self.assertTrue(tuner._divisibility_variants)
+        self.assertTrue(all(v is None for v in tuner._divisibility_variants.values()))
+        for out in outputs:
+            self.assertTrue(torch.equal(f(x), out))
 
     @skip_if_device(lambda device: device == "cpu", "Skip for CPU device")
     @config.patch(force_disable_caches=True)

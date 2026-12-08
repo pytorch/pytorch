@@ -2872,14 +2872,18 @@ class CachingAutotuner(KernelInterface):
             self._debug_call = None
             debug_call.finalize(self.get_device_interface())
 
-    def _build_divisibility_variant(self, key: tuple[int, ...]) -> None:
+    def _build_divisibility_variant(
+        self, key: tuple[int, ...], args: tuple[Any, ...]
+    ) -> None:
         """
         Compile this kernel with ``tt.divisibility=16`` added for the size
         arguments in ``key``, pinned to the config this kernel autotuned to, so
         later launches whose runtime values are divisible take the specialization
         (Triton's JIT specializes the same way). A specialization that compiles to
         the same binary gains nothing, so variants are then turned off for this
-        kernel, which also drops the per-launch dispatch. The variant is a plain
+        kernel, which also drops the per-launch dispatch. A different binary is
+        kept only if it benchmarks faster than this kernel on ``args``, since the
+        hints can also make codegen slower. The variant is a plain
         CachingAutotuner: only plain launches (not benchmark_run) dispatch to it.
         """
         from torch.compiler._no_compile import is_compilation_forbidden
@@ -2924,6 +2928,20 @@ class CachingAutotuner(KernelInterface):
                     self._divisibility_variant_args = ()
                     self._divisibility_dispatch.clear()
                 return
+            # A timed choice is not reproducible, so deterministic mode keeps any
+            # variant that compiled to new code.
+            if not self.deterministic_mode:
+                base_ms = self.bench(self.launchers[0], *args)
+                variant_ms = variant.bench(variant.launchers[0], *args)
+                if not variant_ms < base_ms:
+                    log.debug(
+                        "%s: tt.divisibility variant %s is not faster (%.4f vs %.4f ms)",
+                        self.fn.__name__,
+                        key,
+                        variant_ms,
+                        base_ms,
+                    )
+                    return
             variants[key] = variant
 
     def _compile_divisibility_variant(
@@ -2973,6 +2991,7 @@ class CachingAutotuner(KernelInterface):
         **kwargs,
     ):  # type:ignore[override]
         """Launch triton kernel call and return result."""
+        fast = self._cached_launcher
         if (
             self._divisibility_variant_args
             and not benchmark_run
@@ -3000,7 +3019,7 @@ class CachingAutotuner(KernelInterface):
                         result = self.run(*args, stream=stream, **kwargs)
                     finally:
                         self._divisibility_base_launch = False
-                    self._build_divisibility_variant(key)
+                    self._build_divisibility_variant(key, args)
                     return result
                 variant = self._divisibility_variants.get(key) if key else None
                 if variant is not None or not self.lock.locked():
@@ -3009,7 +3028,12 @@ class CachingAutotuner(KernelInterface):
                         self._divisibility_dispatch.clear()
                     self._divisibility_dispatch[values] = variant
             if variant is not None:
-                return variant.run(*args, stream=stream, **kwargs)
+                # Steady state launches the variant's cached launcher through the
+                # fast path below, rather than through a second run() call.
+                launcher = variant._cached_launcher
+                if launcher is None or kwargs or get_active_debug_mode():
+                    return variant.run(*args, stream=stream, **kwargs)
+                fast = launcher
         # --- FAST PATH ---
         # After the first successful launch in steady state, cache the launcher
         # and skip all preamble on subsequent calls (~2µs savings).
@@ -3021,7 +3045,6 @@ class CachingAutotuner(KernelInterface):
         # `not kwargs` is checked here but not at population time because
         # inductor steady-state never passes kwargs; if it somehow does, the
         # slow path handles it correctly.
-        fast = self._cached_launcher
         if (
             fast is not None
             and not benchmark_run
