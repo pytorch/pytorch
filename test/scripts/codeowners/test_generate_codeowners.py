@@ -17,6 +17,7 @@ SCRIPT = (
     Path(__file__).resolve().parents[3] / "scripts/codeowners/generate_codeowners.py"
 )
 sys.path.insert(0, str(SCRIPT.parent))
+from check_taxonomy import CODEOWNERS_PATH
 from generate_codeowners import (
     LABEL_RULES_BEGIN,
     LABEL_RULES_END,
@@ -268,6 +269,15 @@ class TestGenerateCodeowners(TestCase):
                 with self.assertRaisesRegex(ValueError, "needs one line"):
                     splice_label_rules(current, load(OWNERSHIP))
 
+    def test_invalid_review_request(self):
+        line = "review_request: everyone"
+        with self.assertRaisesRegex(ValueError, "review_request must be one of"):
+            render(
+                replace_once(
+                    OWNERSHIP, "owners: [bob]\n", f"owners: [bob]\n    {line}\n"
+                )
+            )
+
     def test_groups_nesting_both_ways(self):
         ownership = replace_once(
             OWNERSHIP,
@@ -289,7 +299,8 @@ def run_generator(
     """Run the generator in a throwaway repo; return the result and final CODEOWNERS and label rules."""
     with tempfile.TemporaryDirectory() as repo:
         Path(repo, "OWNERSHIP.yaml").write_text(ownership)
-        Path(repo, "CODEOWNERS").write_text(codeowners)
+        Path(repo, CODEOWNERS_PATH).parent.mkdir(parents=True)
+        Path(repo, CODEOWNERS_PATH).write_text(codeowners)
         Path(repo, ".github").mkdir()
         Path(repo, ".github/label_to_label.yml").write_text(label_rules)
         Path(repo, "tools/linter/adapters").mkdir(parents=True)
@@ -305,7 +316,7 @@ def run_generator(
         )
         return (
             result,
-            Path(repo, "CODEOWNERS").read_text(),
+            Path(repo, CODEOWNERS_PATH).read_text(),
             Path(repo, ".github/label_to_label.yml").read_text(),
         )
 
@@ -340,7 +351,7 @@ class TestGeneratorModes(TestCase):
         self.assertEqual(
             [(m["path"], m["code"], m["original"], m["replacement"]) for m in messages],
             [
-                ("CODEOWNERS", "CODEOWNERS_GENERATED", "stale\n", generated),
+                (CODEOWNERS_PATH, "CODEOWNERS_GENERATED", "stale\n", generated),
                 (
                     ".github/label_to_label.yml",
                     "CODEOWNERS_GENERATED",
