@@ -889,9 +889,11 @@ class InvokeSubgraphReuseCondition:
     # On cache hit, we verify the new call has the same treespec.
     treespec: pytree.TreeSpec | None = None
 
-    # All sources accessed via VariableBuilder during the subgraph trace.
-    # On cache hit, we check if any modified VT's source is a base of one
-    # of these to detect mutations on captured variables.
+    # Sources the subgraph read during its trace: sources wrapped through
+    # VariableBuilder, cell and global reads served from side effects, reads
+    # inside nested subgraphs, and (remapped) the reads of regions stamped out
+    # inside it. On cache hit, we check if any modified VT's source is a base
+    # of one of these to detect mutations on captured variables.
     traced_sources: OrderedSet[Source] = dataclasses.field(default_factory=OrderedSet)
 
 
