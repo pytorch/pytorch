@@ -32,7 +32,6 @@ def _validate_mxfp8_inputs(
     input: torch.Tensor,
     dim: list[int] | tuple[int, int],
     swizzle_type: int,
-    square: bool,
     dual: bool,
 ) -> tuple[int, int]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
@@ -70,7 +69,6 @@ def _quantize_tensor_validate_inputs(
         input,
         dim,
         swizzle_type,
-        scaling_type_use_square_block_size,
         False,
     )
 
@@ -82,6 +80,4 @@ def _quantize_tensor_dual_validate_inputs(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool,
 ) -> tuple[int, int]:
-    return _validate_mxfp8_inputs(
-        quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size, True
-    )
+    return _validate_mxfp8_inputs(quant_format, input, dim, swizzle_type, True)
