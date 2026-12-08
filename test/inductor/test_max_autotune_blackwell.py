@@ -1665,7 +1665,6 @@ class TestBlackwellTMALoadFusion(TestCase):
             "var_mean_subtiled",
             "row_output_first_subtiled",
             "data_partition",
-            "two_ctas",
             "dynamic",
             "cpp_wrapper",
             "fp32",
@@ -1677,7 +1676,7 @@ class TestBlackwellTMALoadFusion(TestCase):
         kernel benchmarks slower or isn't benchmarked, for arg reductions,
         subtiled outputs that read their reduction back, need a multi-output
         reduction or have a row-only node before it, configs that can't host
-        it (data partitioning, 2CTA), a dynamic N (dynamic=True), cpp_wrapper,
+        it (data partitioning), a dynamic N (dynamic=True), cpp_wrapper,
         fp32 outputs, and welford reductions of tiles narrower than N, which
         can't finish from partials."""
         fn = {
@@ -1702,16 +1701,11 @@ class TestBlackwellTMALoadFusion(TestCase):
         patches = {
             "benchmark_template_fusion": case != "no_benchmark",
             "triton.template_reduction_epilogue": case != "disabled",
-            "triton.enable_template_tma_store": case == "two_ctas",
             "cpp_wrapper": case == "cpp_wrapper",
         }
-        autows = {"data_partition": (2, False), "two_ctas": (1, True)}.get(
-            case, (1, False)
-        )
-        if case in ("data_partition", "two_ctas") and not _use_template_autows():
+        autows = {"data_partition": (2, False)}.get(case, (1, False))
+        if case == "data_partition" and not _use_template_autows():
             self.skipTest("needs template autoWS")
-        if case == "two_ctas" and not has_two_ctas():
-            self.skipTest("needs 2CTA support in Triton")
         if case == "fp32" and meta_ws_enabled():
             self.skipTest("fp32 GEMMs fail to compile under meta WS")
         if case == "cpp_wrapper":
@@ -2061,6 +2055,43 @@ class TestBlackwellTMALoadFusion(TestCase):
         # Nodes reading the finished column results run after the template as
         # separate kernels.
         self.assertEqual(len(kernels), 2 if op in ("mean", "center") else 1, kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize(
+        "op",
+        ("row_sum", "row_amax", "row_mean", "col_sum", "col_plus1", "col_amax"),
+    )
+    # One, five and eight row tiles: an odd count gets a phantom row tile from
+    # the 2-CTA cluster, and 1000 has an M tail.
+    @parametrize("M", (96, 640, 1000))
+    def test_blackwell_mm_reduction_epilogue_two_ctas(self, op: str, M: int):
+        """2CTA configs host row and column reduction epilogues; the phantom
+        row tile stores no row result or column partial."""
+        if not _use_template_autows() or not has_two_ctas():
+            self.skipTest("needs template autoWS with 2CTA")
+        kind, name = op.split("_", 1)
+        fn = (self.ROW_OPS if kind == "row" else self.COL_OPS)[name]
+        kernels, code = self._run_reduction(
+            fn,
+            M,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            autows=(1, True),
+            tol=1e-5 if name == "mean" else 0,
+            **{
+                "triton.template_reduction_epilogue": True,
+                "triton.enable_template_tma_store": True,
+            },
+        )
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        # A row mean over N > the tile finishes from partials, then divides in
+        # a separate kernel.
+        self.assertEqual(len(kernels), 2 if name == "mean" else 1, kernels)
+        self.assertIn("TWO_CTAS : tl.constexpr = True", code)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),

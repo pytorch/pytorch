@@ -1955,10 +1955,6 @@ class TritonTemplateKernel(TritonKernel):
             # Automatic warp specialization's data partitioning is untested
             # with reduction epilogues.
             self.meta.get("DATA_PARTITION_FACTOR", 1) > 1
-            # 2CTA is supported by the bmm template (the only one that sets
-            # LOGICAL_N): the phantom row tile a cluster adds stores no result
-            # or partial. The persistent TMA mm template hangs with one.
-            or (self.meta.get("TWO_CTAS", False) and "LOGICAL_N" not in self.meta)
             # The bmm template's rank-2 output path; untested.
             or self.meta.get("FLATTEN_OUTPUT", False)
         )
