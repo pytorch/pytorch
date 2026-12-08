@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import errno
 import os
 import subprocess
 import sys
@@ -20,6 +21,13 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 
+
+try:
+    from cuda.bindings import driver  # noqa: F401
+
+    HAS_CUDA_BINDINGS = True
+except ImportError:
+    HAS_CUDA_BINDINGS = False
 
 PORT = 1
 SYSFS = "/sys/class/infiniband"
@@ -66,6 +74,25 @@ def _gid_index(ctx: "rdma.Context") -> int:
     if best is None:
         raise unittest.SkipTest(f"{ctx.name} has no usable GID")
     return best
+
+
+class Endpoint:
+    def __init__(self, name: str) -> None:
+        self.ctx = rdma.open_device(name)
+        self.pd = self.ctx.alloc_pd()
+        self.mrs: list[rdma.MemoryRegion] = []
+
+    def register(self, tensor: torch.Tensor) -> "rdma.MemoryRegion":
+        if tensor.is_cuda:
+            mr = rdma.register_cuda_memory(self.pd, tensor)
+        else:
+            mr = self.pd.reg_mr(tensor.data_ptr(), tensor.nbytes)
+        self.mrs.append(mr)
+        return mr
+
+    def close(self) -> None:
+        for obj in (*self.mrs, self.pd, self.ctx):
+            obj.close()
 
 
 @unittest.skipIf(not hasattr(torch._C, "_rdma_init"), "needs the RDMA bindings")
@@ -139,26 +166,90 @@ class TestRdmaVerbs(TestCase):
         self.assertGreater(attr.max_qp, 0)
         self.assertGreater(attr.max_qp_rd_atom, 0)
 
+    def test_default_access(self):
+        self.assertTrue(rdma.DEFAULT_MR_ACCESS & rdma.AccessFlags.RELAXED_ORDERING)
+        self.assertEqual(
+            rdma.DEFAULT_QP_ACCESS,
+            rdma.DEFAULT_MR_ACCESS & ~rdma.AccessFlags.RELAXED_ORDERING,
+        )
+
     def test_close_order(self):
         ctx = rdma.open_device(DEVICES[0])
-        ctx.close()
-        self.assertTrue(ctx.closed)
-        ctx.close()
+        pd = ctx.alloc_pd()
+        buf = torch.zeros(1024, dtype=torch.uint8)
+        mr = pd.reg_mr(buf.data_ptr(), buf.nbytes)
+        self.assertEqual((mr.iova, mr.length), (buf.data_ptr(), buf.nbytes))
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            ctx.close()
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            pd.close()
+        for obj in (mr, pd, ctx):
+            obj.close()
+            self.assertTrue(obj.closed)
+            obj.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
-            ctx.query_port(PORT)
+            mr.lkey
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            ctx.alloc_pd()
 
     def test_with_statement(self):
-        with rdma.open_device(DEVICES[0]) as ctx:
-            self.assertFalse(ctx.closed)
-        self.assertTrue(ctx.closed)
+        buf = torch.zeros(64, dtype=torch.uint8)
+        with rdma.open_device(DEVICES[0]) as ctx, ctx.alloc_pd() as pd:
+            with pd.reg_mr(buf.data_ptr(), buf.nbytes) as mr:
+                self.assertFalse(mr.closed)
+        for obj in (mr, pd, ctx):
+            self.assertTrue(obj.closed)
 
     def test_bad_arguments(self):
         with self.assertRaisesRegex(ValueError, "no RDMA device has the name"):
             rdma.open_device("no_such_device")
         ctx = rdma.open_device(DEVICES[0])
         self.addCleanup(ctx.close)
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        with self.assertRaisesRegex(ValueError, "length must be positive"):
+            pd.reg_mr(0x1000, 0)
+        with self.assertRaisesRegex(ValueError, "must not be negative"):
+            pd.reg_dmabuf_mr(0, 4096, 0, -1)
+        with self.assertRaises(rdma.RdmaError) as e:
+            pd.reg_mr(4096, 4096)
+        self.assertIsInstance(e.exception, OSError)
+        self.assertIn(e.exception.errno, (errno.EFAULT, errno.EINVAL, errno.ENOMEM))
+        self.assertIn(f"{ctx.name}: ibv_reg_mr failed", str(e.exception))
+        if rdma.has_dmabuf():
+            fd = os.open("/dev/null", os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            with self.assertRaisesRegex(rdma.RdmaError, "ibv_reg_dmabuf_mr failed"):
+                pd.reg_dmabuf_mr(0, 4096, 0, fd)
         with self.assertRaisesRegex(rdma.RdmaError, "ibv_query_gid"):
             ctx.query_gid(PORT, 1 << 20)
+
+
+@unittest.skipIf(not DEVICES, "needs an active RDMA device")
+@unittest.skipIf(not torch.cuda.is_available(), "needs a GPU")
+@unittest.skipIf(not HAS_CUDA_BINDINGS, "needs cuda.bindings")
+class TestRdmaCudaMemory(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_dmabuf_cuda_memory(self):
+        if not rdma.has_dmabuf():
+            self.skipTest("libibverbs has no ibv_reg_dmabuf_mr")
+        ep = Endpoint(DEVICES[0])
+        self.addCleanup(ep.close)
+        # DMA-BUF export needs memory from cuMemCreate with RDMA support.
+        if (
+            "expandable_segments:True"
+            not in torch._C._accelerator_getAllocatorSettings()
+        ):
+            torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+            self.addCleanup(
+                torch._C._accelerator_setAllocatorSettings, "expandable_segments:False"
+            )
+        gpu = torch.zeros(1 << 16, dtype=torch.float32, device="cuda")
+        torch.cuda.synchronize()
+        gpu_mr = ep.register(gpu)
+        self.assertEqual(gpu_mr.iova, gpu.data_ptr())
+        self.assertEqual(gpu_mr.length, gpu.nbytes)
 
 
 if __name__ == "__main__":
