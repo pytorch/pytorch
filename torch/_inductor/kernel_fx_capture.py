@@ -8,6 +8,7 @@ optional runtime boundary tensor snapshots for each compiled kernel in
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import operator
 import os
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+MODE_RUNTIME, MODE_STATIC = "runtime", "static"
 _REGISTRY_LOCK = threading.Lock()
 _GRAPH_PLAN_REGISTRY: dict[str, KernelFxCapturePlan] = {}
 _STEP_INVOCATION_COUNTER: dict[tuple[str, int], int] = defaultdict(int)
@@ -41,6 +43,11 @@ _STEP_CAPTURE_HOOK: Callable[[KernelFxCaptureRecord], None] | None = None
 
 def is_kernel_fx_capture_enabled() -> bool:
     return bool(config.kernel_fx_capture.enabled)
+
+
+def get_capture_mode() -> str:
+    mode = str(config.kernel_fx_capture.mode or MODE_RUNTIME).strip().lower()
+    return mode if mode in (MODE_RUNTIME, MODE_STATIC) else MODE_RUNTIME
 
 
 def set_capture_hook(hook: Callable[[KernelFxCaptureRecord], None] | None) -> None:
@@ -111,6 +118,48 @@ def _tensor_meta(val: Any) -> dict[str, Any]:
     return {"type": type(val).__name__, "value": repr(val)}
 
 
+def _node_val_meta(node: torch.fx.Node) -> dict[str, Any]:
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return {"type": type(val).__name__, "value": repr(val)} if val is not None else {}
+
+    def _dim(d: Any) -> int | str:
+        if isinstance(d, int):
+            return d
+        hint = getattr(getattr(d, "node", None), "hint", None)
+        return int(hint) if hint is not None else str(d)
+
+    return {
+        "shape": [_dim(s) for s in val.shape],
+        "stride": [_dim(s) for s in val.stride()],
+        "dtype": str(val.dtype),
+        "device": str(val.device),
+    }
+
+
+def _extract_step_provenance(nodes: Sequence[torch.fx.Node]) -> dict[str, list[str]]:
+    post, pre, aten, mods, traces = [], [], [], [], []
+    for n in nodes:
+        post.append(n.name)
+        for src in (n.meta.get("from_node") or ()):
+            s = getattr(src, "name", None) or str(src)
+            if s not in pre:
+                pre.append(s)
+        oa = n.meta.get("original_aten")
+        if oa is not None:
+            a = str(getattr(oa, "_overloadpacket", oa))
+            if a not in aten:
+                aten.append(a)
+        for entry in (n.meta.get("nn_module_stack") or {}).values():
+            fqn = entry[0] if isinstance(entry, tuple) and entry else str(entry)
+            if fqn and fqn not in mods:
+                mods.append(fqn)
+        tr = n.meta.get("stack_trace")
+        if isinstance(tr, str) and tr and tr not in traces:
+            traces.append(tr)
+    return {"post_grad_nodes": post, "pre_grad_nodes": pre, "original_aten": aten, "module_fqns": mods, "stack_traces": traces}
+
+
 class _MutationInfo(NamedTuple):
     arg_idx: int
     root_node: torch.fx.Node
@@ -173,9 +222,11 @@ class KernelFxCaptureRecord:
     kernel_name: str
     targets: list[tuple[str, str]]
     boundary_names: list[str]
+    mode: str = MODE_RUNTIME
     dump_dir: str | None = None
     repro_path: str | None = None
     data_path: str | None = None
+    provenance_path: str | None = None
 
 
 class KernelFxCapturePlan:
@@ -187,8 +238,12 @@ class KernelFxCapturePlan:
         constants: dict[str, Any],
         steps: Sequence[KernelCaptureStepPlan],
         output_root_dir: str,
+        *,
+        is_cpp_wrapper: bool = False,
+        mode: str = MODE_RUNTIME,
     ) -> None:
         self.graph_key, self.orig_gm, self.output_root_dir = graph_key, orig_gm, output_root_dir
+        self.is_cpp_wrapper, self.mode = is_cpp_wrapper, mode
         self.graph_input_names, self.constants, self.steps = tuple(graph_input_names), constants, tuple(steps)
         self.step_by_id = {s.step_id: s for s in self.steps}
         self.nodes = list(orig_gm.graph.nodes)
@@ -196,6 +251,7 @@ class KernelFxCapturePlan:
         self.idx_of = {n: i for i, n in enumerate(self.nodes)}
         self.placeholder_nodes = [n for n in self.nodes if n.op == "placeholder"]
         self.mutation_map, self.root_mutations = _analyze_mutations(self.nodes)
+        self.provenance_path: str | None = None
 
     def fetch_attr(self, target: str) -> Any:
         if target in self.constants:
@@ -350,8 +406,18 @@ class _KernelFxCaptureLine(WrapperLine):
         self.wrapper, self.kind, self.data = wrapper, kind, data
         self.step_id: int | None = None
         self.resolved_targets: tuple[CaptureTargetSpec, ...] = ()
+        self.emit_runtime, self.is_cpp, self.graph_key = False, False, ""
+        self.cpp_tensor_vars: tuple[str, ...] = ()
 
     def codegen(self, code: IndentedBuffer) -> None:
+        if not self.emit_runtime:
+            return
+        if self.is_cpp:
+            prefix = f"{self.graph_key}_input" if self.kind == "begin" else f"{self.graph_key}_step_{self.step_id:04d}"
+            kname = "graph_input" if self.kind == "begin" else _safe_name(str(self.data.get("kernel_name", "step")))
+            for var in self.cpp_tensor_vars:
+                code.writeline(f'aoti_torch_save_tensor_handle({var}, "{var}", "{prefix}", "{kname}");')
+            return
         if self.kind == "begin":
             items = ", ".join(f"{n!r}: {n}" for n in self.data["input_names"])
             code.writeline(f"_fx_capture_session = _fx_capture_begin({self.data['graph_key']!r}, {{{items}}})")
@@ -374,7 +440,7 @@ class KernelFxCaptureWrapperTracker:
             return False
         graph = getattr(V, "graph", None)
         if (
-            graph is None or getattr(graph, "cpp_wrapper", False) or getattr(graph, "fx_wrapper", False)
+            graph is None or getattr(graph, "fx_wrapper", False)
             or getattr(graph, "is_const_graph", False) or getattr(graph, "orig_gm", None) is None
         ):
             return False
@@ -432,12 +498,14 @@ class KernelFxCaptureWrapperTracker:
         )
 
         graph = V.graph
+        is_cpp, mode = bool(getattr(graph, "cpp_wrapper", False)), get_capture_mode()
         buf_to_spec = build_kernel_fx_buffer_map(graph)
         if not buf_to_spec:
             return
         input_names = tuple(self.wrapper.get_graph_input_names())
         live_vars = set(input_names) | set(getattr(graph, "constants", {}).keys())
         steps: list[KernelCaptureStepPlan] = []
+        step_lines: list[_KernelFxCaptureLine] = []
         for line in self.wrapper.lines:
             if isinstance(line, (AllocateLine, ExternKernelAllocLine, ExternKernelOutLine)):
                 live_vars.add(line.node.get_name())
@@ -465,21 +533,49 @@ class KernelFxCaptureWrapperTracker:
                 if resolved:
                     line.step_id, line.resolved_targets = len(steps), tuple(resolved)
                     steps.append(KernelCaptureStepPlan(line.step_id, line.data["kernel_name"], line.resolved_targets))
+                    step_lines.append(line)
         if not steps:
             return
         graph_key = f"fx_capture_{getattr(graph, 'graph_id', 0)}_{uuid.uuid4().hex[:12]}"
         output_root = str(config.kernel_fx_capture.output_dir or os.path.join(cache_dir(), "kernel_fx_capture"))
         constants = {k: _to_cpu_snapshot(v) for k, v in getattr(graph, "constants", {}).items()}
-        plan = KernelFxCapturePlan(graph_key, graph.orig_gm, input_names, constants, steps, output_root)
+        plan = KernelFxCapturePlan(
+            graph_key, graph.orig_gm, input_names, constants, steps, output_root,
+            is_cpp_wrapper=is_cpp, mode=mode,
+        )
         with _REGISTRY_LOCK:
             if len(_GRAPH_PLAN_REGISTRY) >= 2048:
                 _GRAPH_PLAN_REGISTRY.pop(next(iter(_GRAPH_PLAN_REGISTRY)), None)
             _GRAPH_PLAN_REGISTRY[graph_key] = plan
+        _export_compile_time_artifacts(plan, emit_records=(mode == MODE_STATIC or is_cpp))
+        if mode == MODE_STATIC:
+            return
+        if is_cpp:
+            if not config.kernel_fx_capture.save_tensors:
+                return
+            in_vars = tuple(n.name for n in plan.placeholder_nodes if n.name in input_names and isinstance(n.meta.get("val"), torch.Tensor))
+            if in_vars:
+                bline = _KernelFxCaptureLine(self.wrapper, "begin", graph_key=graph_key, input_names=input_names)
+                bline.emit_runtime, bline.is_cpp, bline.graph_key, bline.cpp_tensor_vars = True, True, graph_key, in_vars
+                self.wrapper.lines.insert(0, bline)
+            for sline in step_lines:
+                tvars = tuple(dict.fromkeys(
+                    t.var_name for t in sline.resolved_targets
+                    if isinstance(plan.node_by_name[t.fx_node_name].meta.get("val"), torch.Tensor)
+                ))
+                if tvars:
+                    sline.emit_runtime, sline.is_cpp, sline.graph_key, sline.cpp_tensor_vars = True, True, graph_key, tvars
+            return
         imp = "from torch._inductor.kernel_fx_capture import fx_capture_begin as _fx_capture_begin"
         if not self.wrapper.imports.contains(imp):
             self.wrapper.imports.writeline(imp)
-        self.wrapper.lines.insert(0, _KernelFxCaptureLine(self.wrapper, "begin", graph_key=graph_key, input_names=input_names))
-        self.wrapper.lines.append(_KernelFxCaptureLine(self.wrapper, "end"))
+        bline = _KernelFxCaptureLine(self.wrapper, "begin", graph_key=graph_key, input_names=input_names)
+        eline = _KernelFxCaptureLine(self.wrapper, "end")
+        bline.emit_runtime = eline.emit_runtime = True
+        for sline in step_lines:
+            sline.emit_runtime = True
+        self.wrapper.lines.insert(0, bline)
+        self.wrapper.lines.append(eline)
 
 
 def maybe_create_fx_capture_tracker(wrapper: PythonWrapperCodegen) -> KernelFxCaptureWrapperTracker | None:
@@ -559,7 +655,7 @@ class KernelFxCaptureSession:
         rec = KernelFxCaptureRecord(
             self.plan.graph_key, step_id, step.kernel_name,
             [(t.buf_name, t.fx_node_name) for t, _ in present],
-            [b.name for b in ord_bounds], dump_dir, repro_path, data_path,
+            [b.name for b in ord_bounds], self.plan.mode, dump_dir, repro_path, data_path, self.plan.provenance_path,
         )
         self.records.append(rec)
         if _STEP_CAPTURE_HOOK is not None:
@@ -580,13 +676,98 @@ def fx_capture_begin(graph_key: str, inputs: dict[str, Any]) -> Any:
     return KernelFxCaptureSession(plan, inputs)
 
 
+def _export_compile_time_artifacts(plan: KernelFxCapturePlan, *, emit_records: bool) -> None:
+    """Slice minimal FX subgraphs and export tlparse-v2.0 provenance at compile time."""
+    anchored: set[torch.fx.Node] = set(plan.placeholder_nodes)
+    cpp_to_post: dict[str, list[str]] = {}
+    post_to_cpp: dict[str, list[str]] = defaultdict(list)
+    step_provs: list[dict[str, Any]] = []
+    node_prod = {p.name: (f"{plan.graph_key}_input", "graph_input", p.name) for p in plan.placeholder_nodes}
+    graph_dir = os.path.join(plan.output_root_dir, plan.graph_key)
+    need_static_repro = (plan.mode == MODE_STATIC) or plan.is_cpp_wrapper
+    pending: list[KernelFxCaptureRecord] = []
+
+    for step in plan.steps:
+        targets = [plan.node_by_name[t.fx_node_name] for t in step.targets]
+        ord_bounds, ord_interior, sub_gm = plan.slice_minimal_subgraph(targets, anchored)
+        prov = _extract_step_provenance(ord_interior)
+        handle = f"{step.kernel_name}:{step.step_id}"
+        cpp_to_post[handle] = prov["post_grad_nodes"]
+        for pname in prov["post_grad_nodes"]:
+            if handle not in post_to_cpp[pname]:
+                post_to_cpp[pname].append(handle)
+        bmeta = {b.name: _node_val_meta(b) for b in ord_bounds}
+        safe_k = _safe_name(step.kernel_name)
+        dump_dir = repro_path = None
+        if need_static_repro and _matches_kernel_filter(step.kernel_name):
+            dump_dir = os.path.join(graph_dir, f"step_{step.step_id:04d}_{safe_k}")
+            os.makedirs(dump_dir, exist_ok=True)
+            aoti_in = {b.name: node_prod[b.name] for b in ord_bounds if b.name in node_prod} if plan.is_cpp_wrapper else None
+            aoti_out = (
+                {t.buf_name: (f"{plan.graph_key}_step_{step.step_id:04d}", safe_k, t.var_name) for t in step.targets}
+                if plan.is_cpp_wrapper else None
+            )
+            repro_path = _write_repro_script(dump_dir, step, ord_bounds, sub_gm, bmeta, "data_step_1.pth", aoti_in, aoti_out)
+        step_provs.append({
+            "step_id": step.step_id, "kernel_name": step.kernel_name, "handle": handle,
+            "targets": [dataclasses.asdict(t) for t in step.targets],
+            "boundary_names": [b.name for b in ord_bounds], "boundary_meta": bmeta, **prov,
+        })
+        if emit_records:
+            pending.append(KernelFxCaptureRecord(
+                plan.graph_key, step.step_id, step.kernel_name,
+                [(t.buf_name, t.fx_node_name) for t in step.targets],
+                [b.name for b in ord_bounds], plan.mode, dump_dir, repro_path,
+            ))
+        for t in step.targets:
+            fx_node = plan.node_by_name[t.fx_node_name]
+            anchored.add(fx_node)
+            prod = (f"{plan.graph_key}_step_{step.step_id:04d}", safe_k, t.var_name)
+            node_prod[fx_node.name] = prod
+            if t.is_mutation and t.mutation_root_name:
+                node_prod[t.mutation_root_name] = prod
+
+    if config.kernel_fx_capture.export_provenance:
+        os.makedirs(graph_dir, exist_ok=True)
+        plan.provenance_path = os.path.join(graph_dir, "provenance_mapping.json")
+        with open(plan.provenance_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "version": 2.0, "graph_key": plan.graph_key, "mode": plan.mode,
+                "wrapper": "cpp" if plan.is_cpp_wrapper else "python",
+                "cppCodeToPost": cpp_to_post, "postToCppCode": dict(post_to_cpp), "steps": step_provs,
+            }, f, indent=2)
+    if emit_records and _STEP_CAPTURE_HOOK is not None:
+        for rec in pending:
+            rec.provenance_path = plan.provenance_path
+            _STEP_CAPTURE_HOOK(rec)
+
+
 def _write_repro_script(
     dump_dir: str, step: KernelCaptureStepPlan, ord_bounds: Sequence[torch.fx.Node],
     sub_gm: torch.fx.GraphModule, boundary_meta: dict[str, dict[str, Any]], default_data_file: str,
+    aoti_in: dict[str, tuple[str, str, str]] | None = None,
+    aoti_out: dict[str, tuple[str, str, str]] | None = None,
 ) -> str:
     repro_path = os.path.join(dump_dir, "repro.py")
     if not os.path.exists(repro_path):
         indented = "\n".join(f"    {ln}" if ln else "" for ln in sub_gm.code.strip().splitlines())
+        aoti_code = ""
+        if aoti_in is not None:
+            aoti_code = (
+                f"AOTI_BOUNDARY_SOURCES = {aoti_in!r}\nAOTI_OUTPUT_SOURCES = {aoti_out or {}!r}\n\n\n"
+                "def run_repro_aoti(save_dir=None, device='cpu', compile_model=False):\n"
+                "    import glob\n"
+                "    base = save_dir or os.environ.get('AOTI_TORCH_SAVE_DIR') or os.path.join(os.getcwd(), 'tmp', 'aoti_torch')\n"
+                "    def _load(prefix, kname, var_name):\n"
+                "        suf = f'{prefix}_{kname}_{var_name}_*.pt'\n"
+                "        ms = sorted(glob.glob(os.path.join(base, suf))) or sorted(glob.glob(os.path.join(os.getcwd(), 'tmp', f'aoti_torch{suf}')))\n"
+                "        if not ms:\n            raise FileNotFoundError(os.path.join(base, suf))\n"
+                "        return torch.load(ms[0], map_location='cpu', weights_only=False)\n"
+                "    ins = [_load(*AOTI_BOUNDARY_SOURCES[n]).clone().to(device) for n in BOUNDARY_NAMES]\n"
+                "    m = torch.compile(SubGraphModel()) if compile_model else SubGraphModel()\n"
+                "    outs = m(*ins)\n"
+                "    return (outs if isinstance(outs, (tuple, list)) else (outs,)), {k: _load(*v).to(device) for k, v in AOTI_OUTPUT_SOURCES.items()}\n\n\n"
+            )
         with open(repro_path, "w", encoding="utf-8") as f:
             f.write(
                 f'"""Captured minimal FX subgraph: step {step.step_id} ({step.kernel_name})."""\n\n'
@@ -594,6 +775,15 @@ def _write_repro_script(
                 f"class SubGraphModel(torch.nn.Module):\n{indented}\n\n\n"
                 f"BOUNDARY_NAMES = {[b.name for b in ord_bounds]!r}\n"
                 f"BOUNDARY_META = {boundary_meta!r}\nDEFAULT_DATA_FILE = {default_data_file!r}\n\n\n"
+                "def run_repro_synthetic(device='cpu', compile_model=False):\n"
+                "    def _mk(meta):\n"
+                "        if 'shape' not in meta:\n            return meta.get('value', 0)\n"
+                "        shp = [d if isinstance(d, int) else 4 for d in meta['shape']]\n"
+                "        dt = getattr(torch, str(meta.get('dtype', 'torch.float32')).split('.')[-1], torch.float32)\n"
+                "        return torch.randn(shp, dtype=dt, device=device) if dt.is_floating_point else torch.zeros(shp, dtype=dt, device=device)\n"
+                "    m = torch.compile(SubGraphModel()) if compile_model else SubGraphModel()\n"
+                "    outs = m(*[_mk(BOUNDARY_META.get(n, {})) for n in BOUNDARY_NAMES])\n"
+                "    return outs if isinstance(outs, (tuple, list)) else (outs,)\n\n\n"
                 "def run_repro(data_file=DEFAULT_DATA_FILE, device='cpu', compile_model=False):\n"
                 "    p = torch.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), data_file), "
                 "map_location='cpu', weights_only=False)\n"
@@ -602,9 +792,11 @@ def _write_repro_script(
                 "    m = torch.compile(SubGraphModel()) if compile_model else SubGraphModel()\n"
                 "    outs = m(*ins)\n"
                 "    return (outs if isinstance(outs, (tuple, list)) else (outs,)), p\n\n\n"
+                f"{aoti_code}"
                 'if __name__ == "__main__":\n'
-                "    outs, p = run_repro()\n"
-                "    print(f\"Replayed step {p['step_id']} ({p['kernel_name']}): {len(outs)} output(s)\")\n"
+                "    dp = os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULT_DATA_FILE)\n"
+                "    outs = run_repro()[0] if os.path.exists(dp) else run_repro_synthetic()\n"
+                f"    print(f'Replayed step {step.step_id} ({step.kernel_name}): {{len(outs)}} output(s)')\n"
             )
     return repro_path
 

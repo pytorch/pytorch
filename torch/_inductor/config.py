@@ -3666,6 +3666,11 @@ class kernel_fx_capture:
     # Enable non-invasive per-kernel minimal FX subgraph capture from
     # GraphLowering.orig_gm via post-memory-plan wrapper checkpoints.
     enabled: bool = os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE", "0") == "1"
+    # "runtime" (default) captures live boundary tensors; "static" is compile-time only
+    # (zero runtime wrapper instrumentation) and exports repro.py + provenance_mapping.json.
+    mode: Literal["runtime", "static"] = os.environ.get(  # type: ignore[assignment]
+        "TORCHINDUCTOR_KERNEL_FX_CAPTURE_MODE", "runtime"
+    )
     # Output directory for captured repro.py + data_step_*.pth (defaults to cache_dir).
     output_dir: str | None = os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE_DIR", None)
     # Optional regex/substring filter on kernel name; None captures all steps.
@@ -3675,6 +3680,10 @@ class kernel_fx_capture:
     # Save runtime boundary input/output tensor snapshots alongside repro.py.
     save_tensors: bool = (
         os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE_SAVE_TENSORS", "1") == "1"
+    )
+    # Export tlparse-v2.0-compatible provenance_mapping.json at compile time.
+    export_provenance: bool = (
+        os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE_EXPORT_PROVENANCE", "1") == "1"
     )
 
 

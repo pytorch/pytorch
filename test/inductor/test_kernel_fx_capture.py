@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import os
 import tempfile
 
@@ -16,10 +17,13 @@ from torch._inductor.test_case import run_tests, TestCase
 def _capture_env(
     *,
     enabled: bool = True,
+    mode: str = "runtime",
     output_dir: str | None = None,
     kernel_filter: str | None = None,
     save_tensors: bool = True,
+    export_provenance: bool = True,
     split_reductions: bool = True,
+    cpp_wrapper: bool = False,
 ):
     kfc.clear_registered_plans()
     records: list[kfc.KernelFxCaptureRecord] = []
@@ -27,9 +31,12 @@ def _capture_env(
     torch._dynamo.reset()
     patches: dict[str, object] = {
         "kernel_fx_capture.enabled": enabled,
+        "kernel_fx_capture.mode": mode,
         "kernel_fx_capture.kernel_filter": kernel_filter,
         "kernel_fx_capture.save_tensors": save_tensors,
+        "kernel_fx_capture.export_provenance": export_provenance,
         "split_reductions": split_reductions,
+        "cpp_wrapper": cpp_wrapper,
     }
     if output_dir is not None:
         patches["kernel_fx_capture.output_dir"] = output_dir
@@ -192,6 +199,66 @@ class TestKernelFxCapture(TestCase):
                 torch.testing.assert_close(torch.compile(fn)(x, y), fn(x, y))
                 self.assertGreaterEqual(len(recs), 1)
                 self.assertTrue(all(r.repro_path and os.path.exists(r.repro_path) for r in recs))
+
+    def test_static_mode_and_provenance_export(self):
+        fn = lambda x, y: torch.mm((x + y) * 2.0, y.t()) + 1.0  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with _capture_env(mode="static", output_dir=tmpdir, export_provenance=True) as recs:
+                x, y = torch.randn(4, 4), torch.randn(4, 4)
+                compiled = torch.compile(fn)
+                torch.testing.assert_close(compiled(x, y), fn(x, y))
+                n1 = len(recs)
+                self.assertGreaterEqual(n1, 3)
+                # Second invocation adds zero runtime records.
+                torch.testing.assert_close(compiled(x, y), fn(x, y))
+                self.assertEqual(len(recs), n1)
+                with open(recs[0].provenance_path, encoding="utf-8") as f:
+                    prov = json.load(f)
+                self.assertEqual(prov["version"], 2.0)
+                self.assertIn("cppCodeToPost", prov)
+                self.assertIn("postToCppCode", prov)
+                self.assertTrue(any(s.get("original_aten") for s in prov["steps"]))
+                for r in recs:
+                    self.assertTrue(r.repro_path and os.path.exists(r.repro_path) and r.data_path is None)
+                    spec = importlib.util.spec_from_file_location(f"syn_{r.step_id}", r.repro_path)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    self.assertGreaterEqual(len(mod.run_repro_synthetic(device="cpu")), 1)
+
+    def test_cpp_wrapper_static_and_runtime_capture(self):
+        fn = lambda x, y: torch.mm((x + y) * 2.0, y.t()) + 1.0  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with _capture_env(mode="static", output_dir=tmpdir, cpp_wrapper=True) as recs:
+                x, y = torch.randn(4, 4), torch.randn(4, 4)
+                torch.testing.assert_close(torch.compile(fn)(x, y), fn(x, y))
+                self.assertGreaterEqual(len(recs), 2)
+                with open(recs[0].provenance_path, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["wrapper"], "cpp")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            aoti_dir = os.path.join(tmpdir, "aoti_tensors")
+            prev_env, prev_cwd = os.environ.get("AOTI_TORCH_SAVE_DIR"), os.getcwd()
+            os.environ["AOTI_TORCH_SAVE_DIR"] = aoti_dir
+            os.chdir(tmpdir)
+            try:
+                with _capture_env(mode="runtime", output_dir=tmpdir, cpp_wrapper=True) as recs:
+                    x, y = torch.randn(4, 4), torch.randn(4, 4)
+                    torch.testing.assert_close(torch.compile(fn)(x, y), fn(x, y))
+                    self.assertGreaterEqual(len(recs), 2)
+                    for r in recs:
+                        spec = importlib.util.spec_from_file_location(f"cpp_{r.step_id}", r.repro_path)
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        rep_outs, saved = mod.run_repro_aoti(save_dir=aoti_dir, device="cpu")
+                        self.assertEqual(len(rep_outs), len(saved))
+                        for rep, cap in zip(rep_outs, saved.values()):
+                            torch.testing.assert_close(rep, cap)
+            finally:
+                os.chdir(prev_cwd)
+                if prev_env is None:
+                    os.environ.pop("AOTI_TORCH_SAVE_DIR", None)
+                else:
+                    os.environ["AOTI_TORCH_SAVE_DIR"] = prev_env
 
 
 if __name__ == "__main__":
