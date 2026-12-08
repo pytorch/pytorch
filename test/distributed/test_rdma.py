@@ -176,6 +176,9 @@ class TestRdmaVerbs(TestCase):
     def test_close_order(self):
         ctx = rdma.open_device(DEVICES[0])
         pd = ctx.alloc_pd()
+        cq = ctx.create_cq(16)
+        self.assertGreaterEqual(cq.cqe, 16)
+        self.assertEqual(cq.poll(), [])
         buf = torch.zeros(1024, dtype=torch.uint8)
         mr = pd.reg_mr(buf.data_ptr(), buf.nbytes)
         self.assertEqual((mr.iova, mr.length), (buf.data_ptr(), buf.nbytes))
@@ -183,7 +186,7 @@ class TestRdmaVerbs(TestCase):
             ctx.close()
         with self.assertRaisesRegex(RuntimeError, "Close them first"):
             pd.close()
-        for obj in (mr, pd, ctx):
+        for obj in (mr, cq, pd, ctx):
             obj.close()
             self.assertTrue(obj.closed)
             obj.close()
@@ -194,10 +197,11 @@ class TestRdmaVerbs(TestCase):
 
     def test_with_statement(self):
         buf = torch.zeros(64, dtype=torch.uint8)
-        with rdma.open_device(DEVICES[0]) as ctx, ctx.alloc_pd() as pd:
-            with pd.reg_mr(buf.data_ptr(), buf.nbytes) as mr:
-                self.assertFalse(mr.closed)
-        for obj in (mr, pd, ctx):
+        with rdma.open_device(DEVICES[0]) as ctx:
+            with ctx.alloc_pd() as pd, ctx.create_cq(16) as cq:
+                with pd.reg_mr(buf.data_ptr(), buf.nbytes) as mr:
+                    self.assertEqual(cq.poll(), [])
+        for obj in (mr, cq, pd, ctx):
             self.assertTrue(obj.closed)
 
     def test_bad_arguments(self):
@@ -205,6 +209,8 @@ class TestRdmaVerbs(TestCase):
             rdma.open_device("no_such_device")
         ctx = rdma.open_device(DEVICES[0])
         self.addCleanup(ctx.close)
+        with self.assertRaisesRegex(ValueError, "cqe must be positive"):
+            ctx.create_cq(0)
         pd = ctx.alloc_pd()
         self.addCleanup(pd.close)
         with self.assertRaisesRegex(ValueError, "length must be positive"):

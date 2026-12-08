@@ -97,6 +97,22 @@ struct ibv_port_attr {
   uint32_t active_speed_ex;
 };
 
+struct ibv_wc {
+  uint64_t wr_id;
+  int status;
+  int opcode;
+  uint32_t vendor_err;
+  uint32_t byte_len;
+  uint32_t imm_data; // network byte order
+  uint32_t qp_num;
+  uint32_t src_qp;
+  unsigned int wc_flags;
+  uint16_t pkey_index;
+  uint16_t slid;
+  uint8_t sl;
+  uint8_t dlid_path_bits;
+};
+
 struct ibv_pd {
   ibv_context* context;
   uint32_t handle;
@@ -117,6 +133,36 @@ struct ibv_cq;
 struct ibv_qp_init_attr;
 struct ibv_qp_attr;
 struct ibv_qp;
+
+struct ibv_send_wr;
+struct ibv_recv_wr;
+
+struct ibv_cq {
+  ibv_context* context;
+  ibv_comp_channel* channel;
+  void* cq_context;
+  uint32_t handle;
+  int cqe;
+};
+
+// The data path verbs are inline functions in verbs.h that call through this
+// table. Only the entries that we call have a type.
+struct ibv_context_ops {
+  void* compat_0_10[11];
+  int (*poll_cq)(ibv_cq* cq, int num_entries, ibv_wc* wc);
+  void* compat_12_24[13];
+  int (*post_send)(ibv_qp* qp, ibv_send_wr* wr, ibv_send_wr** bad_wr);
+  int (*post_recv)(ibv_qp* qp, ibv_recv_wr* wr, ibv_recv_wr** bad_wr);
+  void* compat_27_31[5];
+};
+
+struct ibv_context {
+  ibv_device* device;
+  ibv_context_ops ops;
+  int cmd_fd;
+  int async_fd;
+  int num_comp_vectors;
+};
 
 constexpr unsigned int IBV_ACCESS_RELAXED_ORDERING = 1 << 20;
 

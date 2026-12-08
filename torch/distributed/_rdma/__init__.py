@@ -16,6 +16,8 @@ __all__ = [
     "MTU",
     "PortState",
     "RdmaError",
+    "WCOpcode",
+    "WCStatus",
     "has_dmabuf",
     "is_available",
     "register_cuda_memory",
@@ -24,6 +26,7 @@ __all__ = [
 
 if _HAS_BINDINGS:
     from torch._C._distributed_rdma import (
+        CompletionQueue,
         Context,
         DEFAULT_MR_ACCESS,
         DEFAULT_QP_ACCESS,
@@ -37,9 +40,11 @@ if _HAS_BINDINGS:
         ProtectionDomain,
         RdmaError,
         unavailable_reason,
+        WorkCompletion,
     )
 
     __all__ += [
+        "CompletionQueue",
         "Context",
         "DEFAULT_MR_ACCESS",
         "DEFAULT_QP_ACCESS",
@@ -48,6 +53,7 @@ if _HAS_BINDINGS:
         "MemoryRegion",
         "PortAttr",
         "ProtectionDomain",
+        "WorkCompletion",
         "get_device_list",
         "open_device",
     ]
@@ -92,6 +98,32 @@ class LinkLayer(IntEnum):
     UNSPECIFIED = 0
     INFINIBAND = 1
     ETHERNET = 2
+
+
+class WCStatus(IntEnum):
+    SUCCESS = 0
+    LOC_LEN_ERR = 1
+    LOC_QP_OP_ERR = 2
+    LOC_PROT_ERR = 4
+    WR_FLUSH_ERR = 5
+    LOC_ACCESS_ERR = 8
+    REM_INV_REQ_ERR = 9
+    REM_ACCESS_ERR = 10
+    REM_OP_ERR = 11
+    RETRY_EXC_ERR = 12
+    RNR_RETRY_EXC_ERR = 13
+    FATAL_ERR = 19
+    GENERAL_ERR = 21
+
+
+class WCOpcode(IntEnum):
+    SEND = 0
+    RDMA_WRITE = 1
+    RDMA_READ = 2
+    COMP_SWAP = 3
+    FETCH_ADD = 4
+    RECV = 1 << 7
+    RECV_RDMA_WITH_IMM = (1 << 7) + 1
 
 
 def is_available() -> bool:
