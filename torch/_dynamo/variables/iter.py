@@ -155,31 +155,6 @@ class ItertoolsVariable(VariableTracker):
                 )
             iterables = [generic_getiter(tx, arg) for arg in args]
             return ZipLongestVariable.create(iterables, fillvalue=fillvalue_vt)
-        elif self.value is itertools.product:
-            if any(kw != "repeat" for kw in kwargs):
-                unimplemented(
-                    gb_type="Unsupported kwargs for itertools.product",
-                    context=f"call_function {self} {args} {kwargs}",
-                    explanation=f"Expected kwargs: 'repeat', but got "
-                    f"{','.join(set(kwargs.keys()) - {'repeat'})}",
-                    hints=[*graph_break_hints.USER_ERROR],
-                )
-
-            if "repeat" in kwargs:
-                r = kwargs["repeat"].as_python_constant()
-            else:
-                r = 1
-            seqs: list[list[VariableTracker]] = (
-                [] if r == 0 else [unpack_iterable(tx, arg) for arg in args]
-            )
-            items = [
-                variables.TupleVariable(list(item))
-                for item in itertools.product(*seqs, repeat=r)
-            ]
-            return variables.ListIteratorVariable(
-                items,  # type: ignore[arg-type]
-                mutation_type=ValueMutationNew(),
-            )
         elif self.value is itertools.groupby:
             if any(kw != "key" for kw in kwargs):
                 unimplemented(

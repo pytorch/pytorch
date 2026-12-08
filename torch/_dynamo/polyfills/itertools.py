@@ -28,6 +28,7 @@ __all__ = [
     "islice",
     "pairwise",
     "permutations",
+    "product",
     "starmap",
     "takewhile",
     "tee",
@@ -335,6 +336,37 @@ def permutations(
                 return
 
     return _permutations()
+
+
+# Reference: https://docs.python.org/3/library/itertools.html#itertools.product
+@substitute_in_graph(itertools.product, is_embedded_type=True)  # type: ignore[arg-type]
+def product(*iterables: Iterable[_T], repeat: int = 1) -> Iterator[tuple[_T, ...]]:
+    repeat = operator.index(repeat)
+    if repeat < 0:
+        raise ValueError("repeat argument cannot be negative")
+    pools = [] if repeat == 0 else [tuple(pool) for pool in iterables] * repeat
+
+    def _product() -> Iterator[tuple[_T, ...]]:
+        if not pools:
+            yield ()
+            return
+        if any(len(pool) == 0 for pool in pools):
+            return
+
+        indices = [0] * len(pools)
+        yield tuple(pool[index] for pool, index in zip(pools, indices))
+        while True:
+            for i in reversed(range(len(pools))):
+                indices[i] += 1
+                if indices[i] == len(pools[i]):
+                    indices[i] = 0
+                else:
+                    break
+            else:
+                return
+            yield tuple(pool[index] for pool, index in zip(pools, indices))
+
+    return _product()
 
 
 # Reference: https://docs.python.org/3/library/itertools.html#itertools.tee
