@@ -6372,12 +6372,22 @@ def meta_diagonal_scatter(self, src, offset=0, dim1=0, dim2=1):
 
 
 def _scatter_meta_output(self):
-    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+    from torch.fx.experimental.symbolic_shapes import (
+        free_unbacked_symbols,
+        statically_known_true,
+    )
 
     # Match clone_preserve_strides() in aten/native/TensorShape.cpp: overlapping
     # bases cannot preserve their logical strides because the scatter writes would
     # alias, so eager falls back to clone().
-    if not free_unbacked_symbols(self) and torch._debug_has_internal_overlap(self) == 1:
+    if free_unbacked_symbols(self):
+        has_overlap = not statically_known_true(self.numel() == 0) and any(
+            statically_known_true(st == 0) and not statically_known_true(sz <= 1)
+            for sz, st in zip(self.size(), self.stride())
+        )
+    else:
+        has_overlap = torch._debug_has_internal_overlap(self) == 1
+    if has_overlap:
         return self.clone()
     return utils.clone_preserve_strides(self)
 
