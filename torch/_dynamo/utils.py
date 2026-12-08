@@ -758,6 +758,63 @@ def deferred_full_gc() -> Generator[None, None, None]:
                 _gc_threshold_saved = None
 
 
+# The BytecodeTracingTimings of the OutputGraph whose bytecode Dynamo is tracing,
+# or None. Set by OutputGraph.mark_bytecode_tracing_start/stop.
+_active_bytecode_tracing_timings: Any = None
+
+
+def bytecode_tracing_timed(
+    name: str,
+    *,
+    exclusive: bool = False,
+    name_inside: dict[str, str] | None = None,
+) -> Callable[[Callable[_P, T]], Callable[_P, T]]:
+    """
+    Add the wall time of every call to the decorated function to the timer
+    ``name`` of the frame whose bytecode Dynamo is tracing. The totals go to
+    compilation_time_metrics when bytecode tracing stops, one entry per tracing
+    pass. Calls made while Dynamo is not tracing bytecode are not timed.
+
+    Unlike dynamo_timed, this is cheap enough for functions called thousands of
+    times per frame: no chromium event and no record_function per call.
+
+    exclusive: leave out the time of timed calls nested inside this one.
+    name_inside: {enclosing timer: name}. When the call is nested inside one of
+        these timers, record it under the given name instead, so that it
+        doesn't overlap a sibling of the enclosing timer.
+    """
+
+    def decorator(fn: Callable[_P, T]) -> Callable[_P, T]:
+        @functools.wraps(fn)
+        def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> T:
+            timings = _active_bytecode_tracing_timings
+            if timings is None:
+                return fn(*args, **kwargs)
+            stack = timings.stack
+            key = name
+            if name_inside:
+                for enclosing, _ in reversed(stack):
+                    if enclosing in name_inside:
+                        key = name_inside[enclosing]
+                        break
+            # [timer, ns spent in timed calls nested inside it]
+            frame: list[Any] = [key, 0]
+            stack.append(frame)
+            t0 = time.time_ns()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                elapsed = time.time_ns() - t0
+                stack.pop()
+                if stack:
+                    stack[-1][1] += elapsed
+                timings.ns[key] += (elapsed - frame[1]) if exclusive else elapsed
+
+        return wrapper
+
+    return decorator
+
+
 @contextmanager
 def dynamo_timed(
     key: str,
@@ -4294,19 +4351,8 @@ def _record_graph_break_op(
         log.debug("precompile: dropped a graph-break op record", exc_info=True)
 
 
+@bytecode_tracing_timed("get_fake_value")
 def get_fake_value(
-    node: torch.fx.Node,
-    tx: InstructionTranslatorBase,
-    allow_non_graph_fake: bool = False,
-) -> Any:
-    _t0 = time.time_ns()
-    try:
-        return _get_fake_value_impl(node, tx, allow_non_graph_fake)
-    finally:
-        tx.output.bytecode_tracing_timings.get_fake_value_ns += time.time_ns() - _t0
-
-
-def _get_fake_value_impl(
     node: torch.fx.Node,
     tx: InstructionTranslatorBase,
     allow_non_graph_fake: bool = False,

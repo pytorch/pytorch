@@ -708,7 +708,11 @@ class TestDynamoTimed(TestCase):
  '_recursive_post_grad_passes': [0.0, 0.0],
  '_recursive_pre_grad_passes': [0.0],
  'additional_fake_tensor_prop': [0.0, 0.0],
+ 'aot_call_fw_compiler': [0.0],
  'aot_collect_metadata': [0.0],
+ 'aot_partition': [0.0],
+ 'aot_stage1_graph_capture': [0.0],
+ 'aot_stage2_compile': [0.0],
  'aot_trace_joint_graph': [0.0],
  'async_compile.wait': [0.0, 0.0],
  'backward._backward_impl': [0.0],
@@ -764,7 +768,11 @@ class TestDynamoTimed(TestCase):
  '_recursive_post_grad_passes': [0.0, 0.0],
  '_recursive_pre_grad_passes': [0.0],
  'additional_fake_tensor_prop': [0.0, 0.0],
+ 'aot_call_fw_compiler': [0.0],
  'aot_collect_metadata': [0.0],
+ 'aot_partition': [0.0],
+ 'aot_stage1_graph_capture': [0.0],
+ 'aot_stage2_compile': [0.0],
  'aot_trace_joint_graph': [0.0],
  'async_compile.wait': [0.0, 0.0],
  'backward._backward_impl': [0.0],
@@ -1265,6 +1273,63 @@ class TestDynamoTimed(TestCase):
  'triton_kernel_compile_times_us': None,
  'triton_version': None}"""
             ),
+        )
+
+    def test_compile_phase_timers(self):
+        """
+        AOTAutograd's stage timers and the bytecode_tracing accumulators for
+        guard installation and inline-tracer setup land in
+        compilation_time_metrics, nested inside their parents.
+        """
+
+        def helper(x):
+            return x.sin()
+
+        def fn(model, x):
+            return helper(model(x)) + 1
+
+        utils.compilation_time_metrics.clear()
+        with torch.no_grad():
+            torch.compile(fn, backend="aot_eager")(TestModel(), torch.rand([3]))
+        metrics = {k: sum(v) for k, v in utils.compilation_time_metrics.items()}
+
+        for key in (
+            "aot_stage1_graph_capture",
+            "aot_trace_base_graph",
+            "aot_stage2_compile",
+            "aot_call_fw_compiler",
+            "install_guard",
+            "variable_builder_install_guard",
+            "inline_tracer_setup",
+        ):
+            self.assertIn(key, metrics)
+        # An inference graph: no joint graph, no partitioning.
+        self.assertNotIn("aot_trace_joint_graph", metrics)
+        self.assertNotIn("aot_partition", metrics)
+
+        self.assertLessEqual(
+            metrics["aot_collect_metadata"]
+            + metrics["aot_stage1_graph_capture"]
+            + metrics["aot_stage2_compile"],
+            metrics["create_aot_dispatcher_function"],
+        )
+        self.assertLessEqual(
+            metrics["aot_trace_base_graph"], metrics["aot_stage1_graph_capture"]
+        )
+        self.assertLessEqual(
+            metrics["aot_call_fw_compiler"], metrics["aot_stage2_compile"]
+        )
+        self.assertLessEqual(
+            metrics["variable_builder_install_guard"],
+            metrics["variable_builder_call"],
+        )
+        self.assertLessEqual(
+            metrics["install_guard"]
+            + metrics["inline_tracer_setup"]
+            + metrics["variable_builder_call"]
+            + metrics["get_fake_value"]
+            + metrics["create_proxy"],
+            metrics["bytecode_tracing"],
         )
 
     @dynamo_config.patch(

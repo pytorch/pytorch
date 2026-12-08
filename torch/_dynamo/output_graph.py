@@ -22,7 +22,6 @@ The module supports key Dynamo features including:
 import collections
 import contextlib
 import copy
-import dataclasses
 import functools
 import inspect
 import itertools
@@ -160,6 +159,7 @@ from .source import (
 from .utils import (
     _extract_tensor_dict,
     _get_cudagraph_override,
+    bytecode_tracing_timed,
     checkpoint_params,
     CleanupHook,
     clone_inputs,
@@ -431,16 +431,15 @@ Scope = dict[str, object]
 
 @dataclass
 class BytecodeTracingTimings:
-    """Accumulated wall-clock time (ns) for major components during Dynamo
-    bytecode tracing that are not related to variable trackers.  Each field
-    is an int accumulator that gets bumped via ``time.time_ns()`` in the
-    corresponding hot-path wrapper.  To add a new timer, add a field here
-    and wire up the wrapper in the relevant function."""
+    """Wall-clock time (ns) accumulated during Dynamo bytecode tracing by the
+    functions decorated with ``torch._dynamo.utils.bytecode_tracing_timed``,
+    keyed by timer name. To add a timer, decorate the function."""
 
-    get_fake_value_ns: int = 0
-    create_proxy_ns: int = 0
-    wrap_to_fake_tensor_and_record_ns: int = 0
-    variable_builder_call_ns: int = 0
+    ns: collections.defaultdict[str, int] = dc_field(
+        default_factory=lambda: collections.defaultdict(int)
+    )
+    # Timed calls in progress: [timer, ns spent in timed calls nested inside it].
+    stack: list[list[Any]] = dc_field(default_factory=list)
 
     def report_and_reset(self) -> None:
         """Flush accumulated timings to the bytecode_tracing chromium event
@@ -448,13 +447,11 @@ class BytecodeTracingTimings:
         chromium_log = get_chromium_event_logger()
         # pyrefly: ignore [implicit-any]
         event_data = {}
-        for f in dataclasses.fields(self):
-            ns_val = getattr(self, f.name)
+        for key, ns_val in self.ns.items():
             if ns_val > 0:
-                key = f.name.removesuffix("_ns")
                 event_data[f"{key}_time_s"] = ns_val / 1e9
                 compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
-                setattr(self, f.name, 0)
+        self.ns.clear()
         if event_data:
             chromium_log.try_add_event_data("bytecode_tracing", **event_data)
 
@@ -1048,6 +1045,7 @@ class OutputGraph(OutputGraphCommon):
         self.compiler_trace_stack = contextlib.ExitStack()
 
         self.bytecode_tracing_timings = BytecodeTracingTimings()
+        self._enclosing_bytecode_tracing_timings: BytecodeTracingTimings | None = None
 
         # These are the ambient, currently-global saved_tensor_hooks stashed in autograd,
         # that are set for the entire duration of the compiled region.
@@ -1180,6 +1178,12 @@ class OutputGraph(OutputGraphCommon):
         return ParamBufferSource(intermediate_base, parts[1])
 
     def mark_bytecode_tracing_start(self) -> None:
+        self._enclosing_bytecode_tracing_timings = (
+            torch._dynamo.utils._active_bytecode_tracing_timings
+        )
+        torch._dynamo.utils._active_bytecode_tracing_timings = (
+            self.bytecode_tracing_timings
+        )
         self.compiler_trace_stack.enter_context(
             dynamo_timed(
                 "bytecode_tracing",
@@ -1201,6 +1205,14 @@ class OutputGraph(OutputGraphCommon):
             )
 
     def mark_bytecode_tracing_stop(self) -> None:
+        # May run twice; only the first call restores the enclosing timings.
+        if (
+            torch._dynamo.utils._active_bytecode_tracing_timings
+            is self.bytecode_tracing_timings
+        ):
+            torch._dynamo.utils._active_bytecode_tracing_timings = (
+                self._enclosing_bytecode_tracing_timings
+            )
         self.bytecode_tracing_timings.report_and_reset()
         self.compiler_trace_stack.close()
         # Record profiler timing for the root function and dump stats
@@ -4363,27 +4375,8 @@ class SubgraphTracer(fx.Tracer):
                 if "stack_trace" in meta:
                     node.meta["stack_trace"] = meta["stack_trace"]
 
+    @bytecode_tracing_timed("create_proxy")
     def create_proxy(
-        self,
-        kind: str,
-        target: Any,
-        args: Any,
-        kwargs: Any,
-        name: str | None = None,
-        type_expr: Any | None = None,
-        proxy_factory_fn: Callable[[fx.Node], fx.Proxy] | None = None,
-    ) -> fx.Proxy:
-        _t0 = time.time_ns()
-        try:
-            return self._create_proxy(
-                kind, target, args, kwargs, name, type_expr, proxy_factory_fn
-            )
-        finally:
-            self.output_graph.bytecode_tracing_timings.create_proxy_ns += (
-                time.time_ns() - _t0
-            )
-
-    def _create_proxy(
         self,
         kind: str,
         target: Any,

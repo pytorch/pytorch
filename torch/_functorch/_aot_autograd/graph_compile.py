@@ -205,6 +205,14 @@ def aot_stage1_graph_capture(
     aot_state: AOTState,
     orig_flat_fn: FlatFn,
 ) -> AOTGraphCapture:
+    with dynamo_timed("aot_stage1_graph_capture", log_pt2_compile_event=True):
+        return _aot_stage1_graph_capture(aot_state, orig_flat_fn)
+
+
+def _aot_stage1_graph_capture(
+    aot_state: AOTState,
+    orig_flat_fn: FlatFn,
+) -> AOTGraphCapture:
     # NB: flat_fn at this point coincides with the initial info from forward
     # metadata collection returning a list[Tensor].  We are now going to
     # augment the output to return a tuple[list[Tensor], list[AOTOutput]] and
@@ -266,15 +274,19 @@ def aot_stage1_graph_capture(
                     fw_metadata=aot_state.fw_metadata,
                 )
         else:
-            graph, updated_flat_args, updated_flat_args_descs, maybe_subclass_meta = (
-                aot_dispatch_base_graph(
+            with dynamo_timed("aot_trace_base_graph", log_pt2_compile_event=True):
+                (
+                    graph,
+                    updated_flat_args,
+                    updated_flat_args_descs,
+                    maybe_subclass_meta,
+                ) = aot_dispatch_base_graph(
                     flat_fn,
                     aot_state.flat_args,
                     aot_state.flat_args_descs,
                     graph_capture_aot_config,
                     fw_metadata=aot_state.fw_metadata,
                 )
-            )
     if config.selective_decompose:
         from torch.fx.experimental.proxy_tensor import selective_decompose
         from torch.fx.passes.regional_inductor import _needs_inductor_compile
@@ -353,7 +365,10 @@ def aot_stage2_compile(
     if inference_compiler is None:
         inference_compiler = fw_compiler
 
-    with aggregate_runtime_wrapper_sources():
+    with (
+        aggregate_runtime_wrapper_sources(),
+        dynamo_timed("aot_stage2_compile", log_pt2_compile_event=True),
+    ):
         if aot_state.needs_autograd and not aot_state.aot_config.pre_dispatch:
             return aot_stage2_autograd(
                 aot_state,
@@ -2655,21 +2670,22 @@ def aot_stage2_autograd(
 
     _apply_tensorify_python_scalars(fx_g)
 
-    (
-        fw_module,
-        bw_module,
-        num_fw_outs_saved_for_bw,
-        num_symints_saved_for_bw,
-        _indices_of_inps_to_detach,
-        adjusted_flat_args,
-    ) = _aot_stage2a_partition(
-        fx_g,
-        aot_graph_capture.updated_flat_args,
-        maybe_subclass_meta,
-        fw_metadata,
-        aot_config,
-        partition_fn,
-    )
+    with dynamo_timed("aot_partition", log_pt2_compile_event=True):
+        (
+            fw_module,
+            bw_module,
+            num_fw_outs_saved_for_bw,
+            num_symints_saved_for_bw,
+            _indices_of_inps_to_detach,
+            adjusted_flat_args,
+        ) = _aot_stage2a_partition(
+            fx_g,
+            aot_graph_capture.updated_flat_args,
+            maybe_subclass_meta,
+            fw_metadata,
+            aot_config,
+            partition_fn,
+        )
 
     min_cut_info_str = getattr(fx_g.graph, "_min_cut_info_str", None)
 
@@ -3008,7 +3024,10 @@ def _aot_stage2b_compile_forward_or_inference(
             )
 
         graph_name = get_aot_graph_name()
-        with TracingContext.report_output_strides() as fwd_output_strides:
+        with (
+            TracingContext.report_output_strides() as fwd_output_strides,
+            dynamo_timed("aot_call_fw_compiler", log_pt2_compile_event=True),
+        ):
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
         compiled_fw_func = maybe_wrap_compiled_graph(

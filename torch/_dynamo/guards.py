@@ -223,6 +223,7 @@ from .types import (  # noqa: F401
 )
 from .utils import (
     builtin_dict_keys,
+    bytecode_tracing_timed,
     common_constant_types,
     constants_identical,
     dataclass_fields,
@@ -6386,6 +6387,10 @@ def install_not_in_instance_dict_guard(source: Source, name: str) -> None:
     )
 
 
+@bytecode_tracing_timed(
+    "install_guard",
+    name_inside={"variable_builder_call": "variable_builder_install_guard"},
+)
 def install_guard(
     *guards: Guard, skip: int = 0, recompile_hint: str | None = None
 ) -> None:
@@ -6414,7 +6419,8 @@ def install_guard(
             continue
         if recompile_hint is not None:
             guard.recompile_hint = recompile_hint
-        add(guard, collect_debug_stack=collect_debug_stack, skip=skip + 1)
+        # skip + 2: this frame and bytecode_tracing_timed's wrapper
+        add(guard, collect_debug_stack=collect_debug_stack, skip=skip + 2)
 
 
 # ---------------------------------------------------------------------------
