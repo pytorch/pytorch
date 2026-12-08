@@ -5040,12 +5040,36 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
+    def _version_only_buffers(kernels: list[Any]) -> list[OrderedSet[str]] | None:
+        """Versions of a kernel built with different size hints can make different
+        persistent or cooperative reduction choices: one can keep an intermediate in
+        registers while another writes it to memory and reads it back. Either way the
+        buffer is only used inside the kernel. Returns, for each version, the buffers
+        it writes that another version does not write. The graph does not allocate
+        them; each version allocates its own right before its launch and frees them
+        right after it (see ConditionalMultiKernel.call_kernel).
+
+        Returns None if the versions differ in which in-place buffers they remove:
+        the versions are then rebuilt to write the same buffers, see
+        _union_must_keep_buffers."""
+        first = kernels[0]
+        if any(
+            k.inplaced_to_remove != first.inplaced_to_remove
+            or k.inplace_update_buffers != first.inplace_update_buffers
+            for k in kernels[1:]
+        ):
+            return None
+        removed = OrderedSet[str]().union(*(k.removed_buffers for k in kernels))
+        return [removed - k.removed_buffers for k in kernels]
+
+    @staticmethod
     def _union_must_keep_buffers(kernels: list[Any]) -> OrderedSet[str] | None:
         """Versions of a kernel built under different hints can make different
         persistent or cooperative reduction choices, and so keep different stored
-        buffers (must_keep_buffers) and remove the others. Every version must write
-        the same buffers. If they remove different ones, return every buffer some
-        version keeps, to rebuild the versions that remove one of them; else None."""
+        buffers (must_keep_buffers) and remove the others. When
+        _version_only_buffers cannot handle that, every version must write the same
+        buffers. If they remove different ones, return every buffer some version
+        keeps, to rebuild the versions that remove one of them; else None."""
         first = kernels[0]
         if all(
             k.removed_buffers == first.removed_buffers
@@ -5145,29 +5169,32 @@ class SIMDScheduling(BaseScheduling):
             )
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
-            keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
-            if keep is not None:
-                # Rebuild only the kernels that remove a buffer in keep; a discarded
-                # build is not a generated kernel.
-                discarded = 0
-                if not self._keeps_all(int32_kernel, keep):
-                    discarded += len(leaf_kernels(int32_kernel))
-                    int32_kernel = build(torch.int32, must_keep_buffers=keep)
-                if not self._keeps_all(int64_kernel, keep):
-                    discarded += len(leaf_kernels(int64_kernel))
-                    int64_kernel = build(
-                        torch.int64,
-                        optimization_hint_overrides=int64_hints,
-                        must_keep_buffers=keep,
-                    )
-                # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count -= discarded
-            self._check_same_graph_effects([int32_kernel, int64_kernel])
+            version_buffers = self._version_only_buffers([int32_kernel, int64_kernel])
+            if version_buffers is None:
+                keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
+                if keep is not None:
+                    # Rebuild only the kernels that remove a buffer in keep; a
+                    # discarded build is not a generated kernel.
+                    discarded = 0
+                    if not self._keeps_all(int32_kernel, keep):
+                        discarded += len(leaf_kernels(int32_kernel))
+                        int32_kernel = build(torch.int32, must_keep_buffers=keep)
+                    if not self._keeps_all(int64_kernel, keep):
+                        discarded += len(leaf_kernels(int64_kernel))
+                        int64_kernel = build(
+                            torch.int64,
+                            optimization_hint_overrides=int64_hints,
+                            must_keep_buffers=keep,
+                        )
+                    # pyrefly: ignore [bad-assignment]
+                    metrics.generated_kernel_count -= discarded
+                self._check_same_graph_effects([int32_kernel, int64_kernel])
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
                     (sympy.true, int64_kernel),
-                ]
+                ],
+                version_buffers,
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
