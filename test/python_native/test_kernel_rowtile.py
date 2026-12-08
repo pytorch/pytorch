@@ -944,9 +944,13 @@ class TestKernelRowTile(TestCase):
                     rt.reduce_row_tile(
                         trait, "ragged_tma", x, f32, use_tma=True, ragged_vector=True
                     )
+
+    def test_linear_order_names_its_rename(self):
         # Callers written before the rename learn the new spelling.
+        trait = T.SumOps(acc=cutlass.Float32)
+        x = torch.randn(4, 32, device="cuda")
         with self.assertRaisesRegex(ValueError, "'linear' is now 'unordered'"):
-            rt.reduce_row_tile(trait, "old_order", x, f32, order="linear")
+            rt.reduce_row_tile(trait, "old_order", x, [torch.float32], order="linear")
 
     @parametrize(
         "axis,n,kwargs,msg",
