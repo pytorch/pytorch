@@ -20,7 +20,6 @@
 #ifdef USE_ROCM
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
-#include <c10/util/CallOnce.h>
 #include <c10/util/irange.h>
 #include <vector>
 #endif
@@ -100,22 +99,21 @@ enum class TunedArch : int8_t { kNone, kGfx950, kGfx942, kGfx1250 };
 // architecture once per device. gfx1250-strict is a peer target of gfx1250
 // and shares its thresholds; isGPUArch does not match it through "gfx1250".
 TunedArch tuned_arch() {
-  static c10::once_flag init_flag;
-  static std::vector<TunedArch> arch_by_device;
-  c10::call_once(init_flag, [] {
+  static const std::vector<TunedArch> arch_by_device = [] {
     const auto& hooks = at::detail::getCUDAHooks();
     const auto num_devices = at::cuda::device_count();
-    arch_by_device.resize(num_devices, TunedArch::kNone);
+    std::vector<TunedArch> v(num_devices, TunedArch::kNone);
     for (const auto device : c10::irange(num_devices)) {
       if (hooks.isGPUArch({"gfx950"}, device)) {
-        arch_by_device[device] = TunedArch::kGfx950;
+        v[device] = TunedArch::kGfx950;
       } else if (hooks.isGPUArch({"gfx942"}, device)) {
-        arch_by_device[device] = TunedArch::kGfx942;
+        v[device] = TunedArch::kGfx942;
       } else if (hooks.isGPUArch({"gfx1250", "gfx1250-strict"}, device)) {
-        arch_by_device[device] = TunedArch::kGfx1250;
+        v[device] = TunedArch::kGfx1250;
       }
     }
-  });
+    return v;
+  }();
   return arch_by_device[c10::cuda::current_device()];
 }
 
