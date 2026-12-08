@@ -184,14 +184,32 @@ graph_cls = (
 _DEVICE_TYPE_ENUM = getattr(DeviceType, device_type.upper(), None)
 
 
+def _skip_if_backend_cannot_span_nodes(test_case: TestCase) -> None:
+    # `requires_accelerator_p2p_access` only probes device pairs on the local node,
+    # and it runs at import time. So a multi-host world passes it with no cross-host
+    # peer actually reachable. Crossing hosts needs a shared NVLink fabric or the
+    # NVSHMEM/rocSHMEM backend. NOTE: NVLink clique id is not exposed to Python so
+    # NVL72 CUDA-backend run is skipped. The condition reads only the launch topology
+    # and the backend, so every rank decides alike and the group skips together instead
+    # of deadlocking.
+    if test_case.world_size == test_case.local_world_size:
+        return
+    backend = symm_mem.get_backend(test_case.device)
+    if backend != "NVSHMEM":
+        test_case.skipTest(
+            f"symmetric memory across hosts needs the NVSHMEM backend, got {backend}. Set TORCH_SYMMMEM=NVSHMEM"
+        )
+
+
 @instantiate_parametrized_tests
 @requires_accelerator_p2p_access()
 class SymmetricMemoryTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -1840,9 +1858,10 @@ skip_if_no_rocm_async_mm = lazy_skip_if(
 class AsyncTPTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
         torch.use_deterministic_algorithms(True)
@@ -2536,9 +2555,10 @@ class SymmMemEmptySetDeviceTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self, set_device: bool):
+        _skip_if_backend_cannot_span_nodes(self)
         if set_device:
             device_module.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
@@ -2850,9 +2870,10 @@ class SymmMemNegativeTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -3065,9 +3086,10 @@ class SymmMemNegativeTest(MultiProcessTestCase):
 class SymmMemCollectiveTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -3359,14 +3381,23 @@ class SymmMemCollectiveTest(MultiProcContinuousTest):
 
 @requires_accelerator_p2p_access()
 class SymmMemAllReduceOrderingTest(MultiProcContinuousTest):
+    @property
+    def device(self) -> torch.device:
+        return torch.device(device_type, self.local_rank)
+
+    def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
+        device_module.set_device(self.device)
+
     @skip_if_lt_x_gpu(2)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     @dtypes(torch.float32, torch.bfloat16)
     @parametrize("numel", [2048, 65536])
     @parametrize("op", ["two_shot", "one_shot_copy"])
     def test_all_reduce_ordering(self, device, dtype, numel, op):
-        device = torch.device(torch.device(device).type, self.rank)
-        device_module.set_device(device)
+        # device parameter unused. `instantiate_device_type_tests` requires it.
+        self._init_process()
+        device = self.device
         if TEST_WITH_ROCM:
             if not symm_mem.is_nvshmem_available():
                 self.skipTest("rocSHMEM is not available")
@@ -3429,9 +3460,10 @@ instantiate_device_type_tests(SymmMemAllReduceOrderingTest, globals(), only_for=
 class SymmetricMemoryTestCudaGraph(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -3585,13 +3617,14 @@ class SymmetricMemoryTestCudaGraph(MultiProcContinuousTest):
 @requires_accelerator_p2p_access()
 class LoweringTest(MultiProcContinuousTest):
     def _init_process(self) -> None:
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
         torch._inductor.config._collective.auto_select = True
 
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     @skipIfXpu(
         msg="symm_mem::one_shot_all_reduce_out is not implemented for XPU: https://github.com/intel/torch-xpu-ops/issues/5404"
@@ -4439,9 +4472,10 @@ class SymmMemSingleProcTest(TestCase):
 class SymmMemPoolTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
+        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -4488,7 +4522,8 @@ class SymmMemPoolTest(MultiProcContinuousTest):
     def test_mempool_other_device_current(self):
         # A pool routes allocations only on its own device.
         self._init_process()
-        other = torch.device(device_type, (self.rank + 1) % self.world_size)
+        ndev = device_module.device_count()
+        other = torch.device(device_type, (self.local_rank + 1) % ndev)
         get_pool = symm_mem.get_mem_pool
         with device_module.device(other):
             t = symm_mem.empty(64, device=self.device)
