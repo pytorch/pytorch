@@ -6,6 +6,7 @@ import inspect
 import math
 import operator
 import os
+import re
 import sys
 import unittest
 
@@ -1294,11 +1295,12 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
     @onlyAccelerator
     def test_dual_index_dtype_same_buffers(self, device):
-        """The int32 and int64 kernels write the same buffers even when their hints
-        lead to different reduction choices. Forced here: only the kernel built with
-        the example's hints may be persistent. The looped one stores y and reloads it
-        after the amax, so it must keep y's buffer, which the persistent one would
-        remove; both then keep it."""
+        """The int32 and int64 kernels can make different reduction choices, forced
+        here: only the kernel built with the example's hints may be persistent. The
+        looped one writes y to memory and reads it back after the amax; the persistent
+        one keeps y in registers. The int32 kernel does not write y, and y is only
+        allocated in the int64 branch, right before its launch, and freed right after
+        it."""
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch._inductor.codegen.triton import TritonKernel
 
@@ -1340,19 +1342,32 @@ class TestInductorDynamic(DynamicShapesTestCase):
             torch._dynamo.mark_dynamic(x, 0)
             _, (code, *_) = run_and_get_code(compiled, x)
             num_tensor_args = {}
-            for rows in [256, 3]:
+            # Large and small inputs in both orders: y is allocated on every launch of
+            # the int64 kernel and on none of the int32 kernel.
+            for rows in [256, 3, 256, 3]:
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
                 with _record_tensor_args() as counts:
                     compiled(y)
                 num_tensor_args[rows] = counts
 
-        # The kernels really differ in persistence and were rebuilt keeping a buffer
-        # one of them would have removed; both get the same buffers.
+        # The kernels really differ in persistence, and neither was rebuilt to write
+        # the same buffers: the int32 kernel has one tensor argument less (y).
         self.assertIn("triton_per_", code)
         self.assertIn("triton_red_", code)
-        self.assertTrue(rebuilt_keeping)
-        self.assertEqual(num_tensor_args[3], num_tensor_args[256])
+        self.assertFalse(rebuilt_keeping)
+        self.assertEqual(len(num_tensor_args[3]), 1)
+        self.assertEqual(num_tensor_args[3][0] + 1, num_tensor_args[256][0])
+        # y is allocated and freed inside the int64 branch only.
+        branch = re.search(
+            r"\n( +)else:\n\1 +(buf\d+) = empty_strided_cuda\(.*?\n\1 +del \2\n",
+            code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(branch, code)
+        self.assertNotIn(
+            f"{branch.group(2)} = empty_strided_cuda", code[: branch.start()]
+        )
 
     @onlyAccelerator
     @config.patch(benchmark_fusion=True)
@@ -1384,6 +1399,36 @@ class TestInductorDynamic(DynamicShapesTestCase):
             for rows in [256, 3]:
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @config.patch(combo_kernels=True, benchmark_combo_kernel=True)
+    def test_dual_index_dtype_benchmark_combo_kernel(self, device):
+        """benchmark_combo_kernel generates combo kernels to time them; that codegen
+        does not install the int32 guard either."""
+        from torch._inductor.codegen.triton import TritonScheduling
+
+        def fn(a, b, c):
+            return a * 2, b + 1, c.sin()
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        benchmark = TritonScheduling.benchmark_combo_kernel
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            unittest.mock.patch.object(
+                TritonScheduling,
+                "benchmark_combo_kernel",
+                autospec=True,
+                side_effect=benchmark,
+            ) as benchmark_combo,
+        ):
+            shapes = [(100, 64), (70, 48), (30, 80)]
+            args = [torch.randn(shape, device=device) for shape in shapes]
+            self.assertEqual(compiled(*args), fn(*args))
+            self.assertTrue(benchmark_combo.called)
         self.assertEqual(counter.frame_count, 1)
         (entry,) = _debug_get_cache_entry_list(fn.__code__)
         self.assertNotIn("2147483647", str(entry.guard_manager))
@@ -1627,6 +1672,95 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertIn("ComboKernelGrid", code)
 
     @onlyAccelerator
+    @config.patch(
+        {
+            "combo_kernels": True,
+            "combo_kernels_pointwise_only": False,
+            "combo_kernel_peak_memory_pct_threshold": None,
+        }
+    )
+    def test_dual_index_dtype_combo_kernels_same_buffers(self, device):
+        """test_dual_index_dtype_same_buffers for a combo kernel of two such
+        reductions: only the int64 version writes the two y's, and they are only
+        allocated in its branch."""
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
+
+        def with_example_hints_only(self):
+            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+                return False
+            return should_use_persistent_reduction(self)
+
+        def reduce(x):
+            y = x
+            for _ in range(40):  # enough ops that y is stored rather than recomputed
+                y = y * 1.01 + 0.1
+            return y - y.amax(-1, keepdim=True), y.sum(-1)
+
+        def fn(a, b):
+            return (*reduce(a), *reduce(b))
+
+        def inputs(rows):
+            a, b = (torch.randn(rows, 16, device=device) for _ in range(2))
+            torch._dynamo.mark_dynamic(a, 0)
+            torch._dynamo.mark_dynamic(b, 0)
+            return a, b
+
+        compiled = torch.compile(fn)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel, "should_use_persistent_reduction", with_example_hints_only
+            ),
+        ):
+            _, (code, *_) = run_and_get_code(compiled, *inputs(64))
+            # Past the lowered int32 limit and below it, in both orders.
+            for rows in [8192, 3, 8192, 3]:
+                self._assert_dual_launch(compiled, fn, inputs(rows), rows * 16)
+
+        self.assertIn("ComboKernelGrid", code)
+        branch = re.search(
+            r"\n( +)else:\n\1 +(buf\d+) = empty_strided_cuda\(.*?\n"
+            r"\1 +(buf\d+) = empty_strided_cuda\(.*?\n\1 +del \2, \3\n",
+            code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(branch, code)
+
+    @onlyAccelerator
+    @config.patch(
+        {
+            "combo_kernels": True,
+            "combo_kernel_max_num_args": 2,
+            "triton.cooperative_reductions": True,
+            "split_reductions": False,
+        }
+    )
+    def test_dual_index_dtype_combo_standalone_cooperative(self, device):
+        """A combo partition of a single node is built as a regular kernel. Its int32
+        version can be a cooperative reduction, which uses a workspace, and its int64
+        version, built with hints past int32, not; both must use one merged
+        workspace."""
+
+        def fn(a, b):
+            return a.sum(1), b * 2
+
+        a = torch.randn(4, 2**18, device=device)
+        b = torch.randn(4, 64, device=device)
+        torch._dynamo.mark_dynamic(a, 0)
+        torch._dynamo.mark_dynamic(b, 0)
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter)
+        with config.patch(dual_index_dtype_kernels=True):
+            actual, (code, *_) = run_and_get_code(compiled, a, b)
+        self.assertEqual(actual, fn(a, b), atol=1e-2, rtol=1e-3)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertIn("2147483647", code)
+        self.assertIn("RSPLIT", code)
+
+    @onlyAccelerator
     @serialTest()
     @largeTensorTest("6GB")
     @parametrize("dual", [False, True])
@@ -1659,6 +1793,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(counter.frame_count, 1)
 
     @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("5GB")
     @parametrize("dual", [False, True])
     def test_dual_index_dtype_foreach_past_int32(self, device, dual):
         """test_dual_index_dtype_past_int32 for a foreach combo kernel: a concat of
