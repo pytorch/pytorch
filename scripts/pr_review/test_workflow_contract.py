@@ -2805,6 +2805,36 @@ class TestOptOutLabel(unittest.TestCase):
         )
 
 
+class TestDoneLabelBlocksAllTriggers(unittest.TestCase):
+    """`ready for review` stops review on every trigger, including `labeled`.
+
+    When a maintainer requests changes on a ready PR, prStatusBot adds `in progress`
+    while `ready for review` is still present, then removes `ready for review`.
+    Blocking `labeled` while `ready for review` is present avoids echoing the
+    maintainer's review back on the unchanged commit, while subsequent pushes
+    (`synchronize`) and `@pytorchbot review` (which runs after `ready for review`
+    is removed) still trigger normally.
+    """
+
+    def test_stage2_done_pr_is_not_eligible_on_any_trigger(self):
+        for trigger in ("labeled", "synchronize"):
+            for spelling in ("ready for review", "Ready for Review"):
+                with tempfile.TemporaryDirectory() as td:
+                    proc, out, _argv = run_corroboration(
+                        "c" * 40,
+                        td,
+                        labels=("in progress", spelling),
+                        trigger_event=trigger,
+                    )
+                    written = out.read_text()
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(
+                    sole_outputs(self, written).get("eligible"),
+                    "false",
+                    f"{spelling!r} on {trigger} did not block review",
+                )
+
+
 def stage1_admits(*, action, label=None, draft=False, labels=()) -> bool:
     """Whether Stage 1's `capture` gate runs for this event."""
     tree = parse_bool_expr(
@@ -2846,6 +2876,12 @@ class TestStage1Gate(unittest.TestCase):
             stage1_admits(action="labeled", label="in progress", labels=both)
         )
         self.assertFalse(stage1_admits(action="synchronize", labels=both))
+
+    def test_a_ready_pr_is_not_reviewed_even_when_in_progress_is_added(self):
+        both = ("in progress", "ready for review")
+        self.assertFalse(
+            stage1_admits(action="labeled", label="in progress", labels=both)
+        )
 
     def test_adding_the_opt_out_label_starts_a_withdrawal_even_on_a_draft(self):
         for draft in (False, True):
