@@ -301,7 +301,7 @@ inline bool check_requires_grad_and_nested(sdp_params const& params, bool debug)
   if (input_requires_grad(params)) {
     if (debug) {
       TORCH_WARN(
-          "Nested attention does not support requires_grad inputs.");
+          "This attention backend does not support requires_grad inputs with nested tensors.");
     }
     return false;
   }

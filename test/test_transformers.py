@@ -80,9 +80,7 @@ from torch.testing._internal.common_cuda import (
     tf32_on_and_off,
     tf32_enabled,
 )
-from torch.testing._internal.common_xpu import (
-    PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
-)
+from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 
 SdpaShape = namedtuple('Sdpa_Shape', ['batch', 'num_heads', 'seq_len', 'head_dim'])
 Tolerances = namedtuple('Tolerances', ['atol', 'rtol'])
@@ -5831,7 +5829,7 @@ class TestSDPAAccelerator(NNTestCase):
         lambda p: p["type"] == "nested",
     )
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Platform does not support fused SDPA")
-    @skipIfXpu(msg="NestedTensorXPU choice keeps requires_grad and float32-EFFICIENT cases on math")
+    @skipIfXpu(msg="XPU SDPA choice differs: nested requires_grad stays on math and dense inputs land on overrideable")
     @parametrize("type", ["dense", "nested"])
     def test_fused_sdp_choice(self, device, type: str):
         batch_size, seq_len, num_heads, head_dim = 2, 128, 8, 64
@@ -7076,7 +7074,6 @@ class TestSDPAAccelerator(NNTestCase):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION] if
                  PLATFORM_SUPPORTS_FLASH_ATTENTION else [SDPBackend.EFFICIENT_ATTENTION])
-    @skipIfXpu(msg="XPU SDPA dispatch rejects seq_len_1 nested inputs as non-contiguous; tracked in torch-xpu-ops")
     def test_fused_kernels_seq_len_1_inputs(self, device, fused_kernel):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float16)
         batch, num_heads, head_dim = 32, 16, 64
@@ -7199,7 +7196,6 @@ class TestSDPAAccelerator(NNTestCase):
 
     @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @skipIfXpu(msg="XPU mem-efficient attention is not supported")
     def test_fused_kernels_nested_broadcasting_query_dense(self, device):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float32)
         batch, num_heads, head_dim, head_dim_v = 32, 16, 64, 96
@@ -7414,16 +7410,23 @@ class TestSDPAXpuOnly(NNTestCase):
         q = make_tensor(size).transpose(1, 2)
         k = make_tensor(size).transpose(1, 2)
         v = make_tensor(size).transpose(1, 2)
+        # Assert the rejection warning as well as the error so the test shows
+        # which gate fired: on BMG the causal/dropout gate itself, elsewhere
+        # the nested hardware gate (or the PVC dropout gate).
         with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+            with self.assertWarnsRegex(UserWarning, r"dropout|BMG G21/G31"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertWarnsRegex(UserWarning, r"is_causal|BMG G21/G31"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+            with self.assertWarnsRegex(UserWarning, r"dropout|BMG G21/G31"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertWarnsRegex(UserWarning, r"is_causal|BMG G21/G31"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
 
     def test_fused_inputs_dim_3_xpu(self, device):
         size = (2, 3, 8)
