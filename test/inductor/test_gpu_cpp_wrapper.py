@@ -1484,6 +1484,11 @@ if RUN_GPU:
             "test_cat_slice_cat",
             tests=test_pattern_matcher.TestPatternMatcher(),
         ),
+        BaseTest(
+            "test_cudnn_rnn_inference_mode_LSTM",
+            device=None,
+            tests=test_torchinductor.RNNTest(),
+        ),
         # TODO: Re-enable this test after fixing cuda wrapper for conv Triton templates with dynamic shapes.
         # This test is unstable: it succeeds when an ATEN kernel is used, and fails when a Triton kernel is used.
         # Currently it passes on CI (an ATEN kernel is chosen) and fails locally (a Triton kernel is chosen).

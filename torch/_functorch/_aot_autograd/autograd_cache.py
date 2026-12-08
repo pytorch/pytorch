@@ -659,6 +659,8 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
             for device_type in torch._C._autocast_supported_devices()
         }
         self.deterministic_algorithms = torch.are_deterministic_algorithms_enabled()
+        # Decompositions choose cuDNN ops (e.g. for RNNs) at trace time.
+        self.cudnn_enabled = torch.backends.cudnn.enabled
         self.autograd_config = config.save_config()
         if has_triton_package():
             self.triton_kernel_source_codes = self.get_triton_source_codes_from_gm(gm)

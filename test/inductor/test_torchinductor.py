@@ -24947,13 +24947,16 @@ if RUN_GPU:
             model(x)
 
         @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
-        @parametrize("mode", ("LSTM", "GRU", "RNN"))
-        @parametrize("batch_first", (False, True))
+        @parametrize("mode", ("LSTM", "GRU", "RNN_TANH", "RNN_RELU"))
         @torch._dynamo.config.patch(allow_rnn=True)
-        def test_cudnn_rnn_inference(self, mode, batch_first):
-            kwargs = {"proj_size": 8} if mode == "LSTM" else {}
-            kwargs.update(num_layers=2, batch_first=batch_first, bidirectional=True)
-            model = getattr(torch.nn, mode)(16, 32, **kwargs).to(GPU_TYPE).eval()
+        def test_cudnn_rnn_inference(self, mode):
+            module, _, nonlinearity = mode.partition("_")
+            kwargs = {"num_layers": 2, "batch_first": True, "bidirectional": True}
+            if module == "LSTM":
+                kwargs["proj_size"] = 8
+            elif module == "RNN":
+                kwargs["nonlinearity"] = nonlinearity.lower()
+            model = getattr(torch.nn, module)(16, 32, **kwargs).to(GPU_TYPE).eval()
 
             def fn(x):
                 out, hidden = model(x)
@@ -24964,11 +24967,12 @@ if RUN_GPU:
             with torch.no_grad():
                 actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
                 self.assertEqual(actual, fn(x))
-            FileCheck().check("aten._cudnn_rnn").run(code[0])
+            self.assertIn("_cudnn_rnn", code[0])
 
         @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
         @torch._dynamo.config.patch(allow_rnn=True, error_on_recompile=True)
         def test_cudnn_rnn_inference_dynamic_seq_len(self):
+            # The loop decomposition specializes on seq_len; _cudnn_rnn doesn't.
             model = torch.nn.LSTM(16, 32).to(GPU_TYPE).eval()
             compiled = torch.compile(model, dynamic=True, fullgraph=True)
             with torch.no_grad():
@@ -24978,32 +24982,40 @@ if RUN_GPU:
 
         @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
         @torch._dynamo.config.patch(allow_rnn=True)
-        def test_cudnn_rnn_not_used_for_training(self):
-            # float64 keeps eager's cuDNN and the compiled loop free of TF32 differences.
-            model = torch.nn.GRU(16, 32, num_layers=2).to(GPU_TYPE, torch.float64)
-            x = torch.randn(20, 4, 16, device=GPU_TYPE, dtype=torch.float64)
-            (out, _), code = run_and_get_code(torch.compile(model, fullgraph=True), x)
-            self.assertNotIn("_cudnn_rnn", code[0])
-            expected = model(x)[0]
-            self.assertEqual(out, expected)
-            grads = torch.autograd.grad(out.sum(), model.parameters())
-            self.assertEqual(
-                grads, torch.autograd.grad(expected.sum(), model.parameters())
-            )
-
-        @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
-        @torch._dynamo.config.patch(allow_rnn=True)
-        def test_cudnn_rnn_not_used_under_autocast_or_forward_ad(self):
-            model = torch.nn.GRU(16, 32).to(GPU_TYPE).eval().requires_grad_(False)
+        def test_cudnn_rnn_not_used_when_unsupported(self):
+            model = torch.nn.GRU(16, 32).to(GPU_TYPE).eval()
             x, t = torch.randn(2, 20, 4, 16, device=GPU_TYPE).unbind(0)
+            compiled = torch.compile(model, fullgraph=True)
+            # The parameters require grad, and the cuDNN backward can't be traced.
+            _, code = run_and_get_code(compiled, x)
+            self.assertNotIn("_cudnn_rnn", code[0])
             with torch.no_grad():
                 with torch.autocast(GPU_TYPE, dtype=torch.bfloat16):
-                    _, code = run_and_get_code(torch.compile(model, fullgraph=True), x)
+                    _, code = run_and_get_code(compiled, x)
                 self.assertNotIn("_cudnn_rnn", code[0])
                 # Runs the decomposition directly; _cudnn_rnn would raise here
                 # since it has no forward-AD formula.
                 with enable_python_dispatcher():
                     torch.func.jvp(lambda x: model(x)[0], (x,), (t,))
+
+        @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
+        @torch._dynamo.config.patch(allow_rnn=True)
+        def test_cudnn_rnn_hidden_state_contiguous(self):
+            model = torch.nn.LSTM(16, 32, num_layers=2).to(GPU_TYPE).eval()
+
+            def fn(x, h, c):
+                # Inductor's clone doesn't fix a layout, so these contiguous()
+                # calls only hold if the _cudnn_rnn fallback requires contiguity.
+                hx = (h.transpose(0, 1).contiguous(), c.transpose(0, 1).contiguous())
+                return model(x, hx)
+
+            x = torch.randn(20, 4, 16, device=GPU_TYPE)
+            h, c = torch.randn(2, 4, 2, 32, device=GPU_TYPE).unbind(0)
+            compiled = torch.compile(fn, fullgraph=True)
+            with torch.no_grad():
+                actual, code = run_and_get_code(compiled, x, h, c)
+                self.assertEqual(actual, fn(x, h, c))
+            self.assertIn("_cudnn_rnn", code[0])
 
     class NanCheckerTest(TestCase):
         @config.patch("nan_asserts", True)

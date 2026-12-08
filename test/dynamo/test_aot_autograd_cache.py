@@ -3589,6 +3589,29 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 0)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
+    @functorch_config.patch({"enable_autograd_cache": True})
+    @inductor_config.patch("fx_graph_cache", True)
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    def test_cache_key_includes_cudnn_enabled(self):
+        """
+        Decompositions choose cuDNN ops (e.g. for RNNs) at trace time, so a graph
+        traced with cuDNN enabled must not be reused after disabling it.
+        """
+
+        def fn(x):
+            return x.sin().cos()
+
+        x = torch.randn(4)
+        with fresh_cache():
+            for enabled, hits in ((True, 0), (False, 0), (True, 1)):
+                counters.clear()
+                torch._dynamo.reset()
+                with torch.backends.cudnn.flags(enabled=enabled):
+                    self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+                cache = counters["aot_autograd"]
+                self.assertEqual(cache["autograd_cache_hit"], hits)
+                self.assertEqual(cache["autograd_cache_miss"], 1 - hits)
+
     @unittest.skipIf(not HAS_GPU, "requires accelerator")
     @functorch_config.patch({"enable_autograd_cache": True})
     @inductor_config.patch("fx_graph_cache", True)
