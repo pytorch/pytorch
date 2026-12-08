@@ -116,6 +116,14 @@ set_cublaslt_requested_algo_count() or
 PYTORCH_TUNABLEOP_CUBLASLT_REQUESTED_ALGO_COUNT, which defaults to 8. If this
 count is 1, only the top cuBLASLt heuristic candidate is available.
 
+A tuned cuBLASLt solution is only used if the current reduced-precision and
+split-K reduction settings
+(``torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`` and
+``torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction``) allow
+its reduction scheme. Otherwise TunableOp warns once and falls back to the
+untuned implementation. To use tuned solutions under stricter settings, tune
+under those settings.
+
 Offline Tuning
 ==============
 
