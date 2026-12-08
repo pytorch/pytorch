@@ -1926,6 +1926,12 @@ class AllocateLine(MemoryPlanningLine):
         key = buffer_reuse_key(self.node)
         if config.allow_buffer_reuse and key in state:
             free_line = state.pop(key)
+            if self.wrapper.borrow_escapes(self.node.get_name()) and not isinstance(
+                free_line.node, ir.DonatedBuffer
+            ):
+                # A freed intermediate may be borrowed memory.
+                state.push(key, free_line)
+                return self
             size = V.graph.sizevars.optimization_hint(
                 V.graph.get_allocation_storage_size(self.node), fallback=0
             ) * get_dtype_size(self.node.get_dtype())
@@ -2524,6 +2530,10 @@ class PythonWrapperCodegen(CodeGen):
         self.none_str = "None"
         self.move_begin = "std::move(" if V.graph.cpp_wrapper else ""
         self.move_end = ")" if V.graph.cpp_wrapper else ""
+        # See borrow_graph_pool_device.
+        self._borrow_device: int | None = self._init_borrow_graph_pool_device()
+        # Set by codegen this design doesn't cover; the graph then doesn't borrow.
+        self._borrow_opt_out: str | None = None
         self.last_seen_device_guard_index: int | None = None
         # [device-as-parameter] CooR harness render mode, resolved once and cached:
         # None = unresolved, False = compile-on-one-rank off, else the current accelerator.
@@ -3422,6 +3432,9 @@ class PythonWrapperCodegen(CodeGen):
                 f"Nested stream context switching: {current_stream_name} -> "
                 f"{get_stream_name(stream_idx)}",
             )
+        if stream_idx != DEFAULT_STREAM_IDX:
+            # Borrowed blocks are ordered with the tree only on the call's stream.
+            self.borrow_opt_out("multiple streams")
         ctx_entrance = EnterCudaStreamContextLine(stream_idx=stream_idx)
         self.writeline(ctx_entrance)
         return ctx_entrance
@@ -3458,6 +3471,8 @@ class PythonWrapperCodegen(CodeGen):
         if not self.imports.contains(import_line):
             self.imports.writeline(import_line)
         mempool_index, device_index = mempool
+        # Its routing would compete with the borrow scope's.
+        self.borrow_opt_out("a MemPool context")
         self.writeline(EnterCudaMemPoolContextLine(mempool_index, device_index))
 
     def codegen_cuda_mempool_exit(self) -> None:
@@ -3498,6 +3513,26 @@ class PythonWrapperCodegen(CodeGen):
                 runner = Runner(partitions=[{all_partition_name_list}])
                 call = runner.call
                 recursively_apply_fns = runner.recursively_apply_fns
+                """
+            )
+        device_index = self.borrow_graph_pool_device()
+        if device_index is not None and self._borrow_opt_out is None:
+            result.splice(
+                f"""
+                from torch._C import _cuda_borrowEmptyStrided as borrow_empty_strided_cuda
+                from torch._inductor.cudagraph_trees import (
+                    borrowing_graph_pool,
+                    GRAPH_POOL_BORROW,
+                )
+                call = borrowing_graph_pool(call, {device_index})
+                """
+            )
+        elif device_index is not None:
+            result.splice(
+                """
+                import contextlib
+                borrow_empty_strided_cuda = empty_strided_cuda
+                GRAPH_POOL_BORROW = contextlib.nullcontext()
                 """
             )
 
@@ -3554,6 +3589,7 @@ class PythonWrapperCodegen(CodeGen):
             self.writeline(f"{self.declare}{wrapper_name}({', '.join(args)}){ending}")
         else:
             self.writeline(
+                f"{self.borrow_prefix(output_name)}"
                 f"{self.declare}{output_name} = {wrapper_name}({', '.join(args)}){ending}"
             )
             if (
@@ -3750,7 +3786,10 @@ class PythonWrapperCodegen(CodeGen):
         raw_args: Sequence[Any],
         outputs: Sequence[ir.Buffer],
     ) -> None:
-        self.writeline(f"{buf_name} = {python_kernel_name}({', '.join(get_args())})")
+        self.writeline(
+            f"{self.borrow_prefix(buf_name)}"
+            f"{buf_name} = {python_kernel_name}({', '.join(get_args())})"
+        )
 
     def generate(self, is_inference):
         with dynamo_timed("PythonWrapperCodegen.generate"):
@@ -6203,9 +6242,15 @@ class PythonWrapperCodegen(CodeGen):
         allocation_shape = tuple(V.graph.get_allocation_size(buffer))
         stride = tuple(buffer.get_stride())
         is_pinned = buffer.get_is_pinned()
-        return self.make_allocation(
+        line = self.make_allocation(
             buffer.get_name(), device, dtype, shape, stride, allocation_shape, is_pinned
         )
+        plain = f"{buffer.get_name()} = empty_strided_cuda("
+        if line.startswith(plain) and self.borrows(buffer.get_name()):
+            line = line.replace(
+                " = empty_strided_cuda(", " = borrow_empty_strided_cuda(", 1
+            )
+        return line
 
     @cache_on_self
     def write_memory_track_allocation_once(self):
@@ -6427,6 +6472,117 @@ class PythonWrapperCodegen(CodeGen):
         return self.can_free(input_buffer) and (
             input_buffer.get_name() not in V.graph.never_reuse_but_free_buffers
         )
+
+    @cache_on_self
+    def borrow_graph_pool_device(self) -> int | None:
+        """The device whose cudagraph pool the graph borrows, if any.
+        See config.borrow_cudagraph_pool."""
+        if isinstance(self, SubgraphPythonWrapperCodegen):
+            # Subgraphs and graph partitions run inside the root's `call`, so
+            # inside its borrow scope. The root decided at construction, while
+            # V.graph was its own graph.
+            return self.get_root_graph().borrow_graph_pool_device()
+        return self._borrow_device
+
+    def borrow_opt_out(self, reason: str) -> None:
+        """Codegen that emits allocations outside the escape analysis calls
+        this; the graph then runs without borrowing."""
+        root = (
+            self.get_root_graph()
+            if isinstance(self, SubgraphPythonWrapperCodegen)
+            else self
+        )
+        if root._borrow_device is not None and root._borrow_opt_out is None:
+            log.info("borrow_cudagraph_pool: not borrowing, graph uses %s", reason)
+            root._borrow_opt_out = reason
+
+    def _init_borrow_graph_pool_device(self) -> int | None:
+        if (
+            isinstance(self, SubgraphPythonWrapperCodegen)
+            or not config.borrow_cudagraph_pool
+            # Its pool allocations bypass the escape analysis.
+            or config.memory_planning
+            # A cudagraphed graph's call runs only to warm up and record, or,
+            # with graph partitions, replays its partitions in the middle of
+            # the call, over memory a borrow scope would hand out.
+            or config.triton.cudagraphs
+            or V.graph.cpp_wrapper
+            or "cuda" not in V.graph.device_types
+            or len(V.graph.device_idxs) != 1
+        ):
+            return None
+        return next(iter(V.graph.device_idxs))
+
+    @cache_on_self
+    def _borrow_escaping_buffers(self) -> OrderedSet[str]:
+        """Buffers whose storage an output of V.graph can share.
+
+        For a graph partition V.graph is the root graph, so these are the root's
+        outputs; for a subgraph, its own outputs, which may reach the root's.
+        """
+        escaping = OrderedSet[str]()
+        pending = list(V.graph.get_output_names())
+        scheduler = getattr(V.graph, "scheduler", None)
+        mutation_real_name = (
+            scheduler.mutation_real_name if scheduler is not None else {}
+        )
+        while pending:
+            name = pending.pop()
+            if name in escaping:
+                continue
+            escaping.add(name)
+            if name in mutation_real_name:
+                pending.append(mutation_real_name[name])
+            buf = V.graph.try_get_buffer(name)
+            if not isinstance(buf, ir.Buffer):
+                continue
+            layout = buf.get_output_spec()
+            if isinstance(layout, ir.NonOwningLayout):
+                pending.append(layout.view.get_name())
+            elif isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+                pending.append(layout.get_buffer().get_name())
+            op = buf.get_defining_op()
+            if isinstance(op, (ir.InvokeSubgraph, ir.Switch, ir.SubgraphBuffer)):
+                # A subgraph can return its operands (e.g. a forward subgraph
+                # saving an input for backward), so treat them all as escaping.
+                for inp in op.inputs:
+                    if not isinstance(inp, ir.IRNode):
+                        continue
+                    try:
+                        pending.append(inp.get_name())
+                    except (AttributeError, NotImplementedError):
+                        pass
+            elif isinstance(op, ir.MultiOutput):
+                # The storage comes from the kernel that returned the tuple.
+                pending.extend(
+                    inp.get_name() for inp in op.inputs if isinstance(inp, ir.IRNode)
+                )
+            elif op is not None:
+                # Extern kernels whose output is a view or alias of an input:
+                # aliasing fallbacks (e.g. _c10d_functional.wait_tensor),
+                # ComplexView, SetSourceTensorKernel, ShallowCopyDataKernel.
+                if not isinstance(op, ir.Buffer):
+                    raise AssertionError(f"expected a buffer, got {op}")
+                pending.extend(op.get_inputs_that_alias_output())
+        return escaping
+
+    def borrow_escapes(self, name: str) -> bool:
+        """Whether a graph output can alias buffer `name`, so it must not be borrowed."""
+        return (
+            self.borrow_graph_pool_device() is not None
+            and name in self._borrow_escaping_buffers()
+        )
+
+    def borrows(self, name: str) -> bool:
+        """Whether buffer `name`, an intermediate, borrows."""
+        return self.borrow_graph_pool_device() is not None and not self.borrow_escapes(
+            name
+        )
+
+    def borrow_prefix(self, name: str) -> str:
+        """Prefix for an op call allocating buffer `name`, so that everything
+        the op allocates borrows if the buffer is an intermediate."""
+        return "with GRAPH_POOL_BORROW: " if self.borrows(name) else ""
 
     def did_reuse(self, buffer, reused_buffer):
         # Check whether a given buffer was reused by a possible reuser in the wrapper codegen
@@ -6770,6 +6926,8 @@ class PythonWrapperCodegen(CodeGen):
 
     def codegen_while_loop(self, while_loop, stack_output):
         """while_loop is codegened as a host side while_loop"""
+        # Its output clones and stacks bypass the escape analysis.
+        self.borrow_opt_out("while_loop")
 
         def codegen_subgraph(subgraph, outer_inputs, outer_outputs):
             """Helper method to deduplicate subgraph codegen logic"""
