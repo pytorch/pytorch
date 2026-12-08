@@ -776,7 +776,7 @@ def _run_itree(
     nouts: int = 1,
     out: Sequence[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Launch each stage on x's device; split buffers are per field.
+    """Launch each stage on x's device; split buffers are per field (split_partials).
 
     Callers check that the device is current.
     """
