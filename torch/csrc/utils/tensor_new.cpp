@@ -5,6 +5,7 @@
 #include <torch/csrc/DynamicTypes.h>
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Size.h>
+#include <torch/csrc/Storage.h>
 #include <torch/csrc/autograd/generated/variable_factories.h>
 #include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/utils/device_lazy_init.h>
@@ -105,6 +106,16 @@ std::vector<int64_t> compute_sizes(PyObject* seq, ScalarType scalar_type) {
         "'");
     if (length == 0)
       break;
+
+    if (THPStorage_Check(seq)) {
+      // UntypedStorage's length is already in sizes (nbytes(), divided by
+      // element size when the original object is a storage). Index 0 returns
+      // that byte as a Python int, so no further dimension is appended. A
+      // slice would return another storage. Breaking keeps those sizes and
+      // skips the byte load.
+      break;
+    }
+
     PyObject* new_obj = PySequence_GetItem(seq, 0);
     // This line uses seq so we must NOT override obj before this line
     TORCH_CHECK_VALUE(
