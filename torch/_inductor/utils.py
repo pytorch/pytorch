@@ -2386,6 +2386,18 @@ def kpack_supported() -> bool:
     return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
 
 
+def mfma_supported() -> bool:
+    """Whether the current ROCm arch has MFMA, so matrix_instr_nonkdim matters.
+
+    Enabled on gfx908 (CDNA1), gfx90a (CDNA2), gfx942 (CDNA3) and gfx950 (CDNA4).
+    On archs without MFMA (gfx906, and the WMMA archs gfx11/gfx12 incl. gfx1250)
+    Triton builds the same kernel for nonkdim 0 and 16, so sweeping it only
+    duplicates autotune candidates. A new MFMA arch must be added here to keep its
+    nonkdim=16 candidates.
+    """
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
+
+
 def get_default_kpack(block_k: int = 16) -> int:
     if not torch.version.hip:
         return 0
@@ -3333,6 +3345,20 @@ def use_flydsl_gemm_template(layout: Layout) -> bool:
     if _get_flydsl_device_arch(device_index) != "gfx950":
         return False
     return True
+
+
+def flydsl_device_properties(device: torch.device) -> DeviceProperties:
+    # An index-less device resolves to 0, as in use_flydsl_gemm_template.
+    index = device.index if device.index is not None else 0
+    return DeviceProperties.create(torch.device(device.type, index))
+
+
+def flydsl_xcc_count(device: torch.device) -> int:
+    """XCCs the FlyDSL gfx950 kernels swizzle tiles across. A compute partition
+    enumerates as its own device with its own XCC count. Without a reported
+    count (torch not built with ROCm 7.0+), assume gfx950's 32 CUs per XCC."""
+    props = flydsl_device_properties(device)
+    return props.xcc_count or max(1, props.multi_processor_count // 32)
 
 
 def use_blackwell_cutedsl_grouped_mm(

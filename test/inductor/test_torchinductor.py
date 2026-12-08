@@ -3421,6 +3421,14 @@ class CommonTemplate:
 
         self.common(fn, (torch.rand(3, n),), check_lowp=False)
 
+    @parametrize("n", (100, 125, 1000))
+    def test_int64_reduction_odd_size(self, n):
+        def fn(x):
+            return x.prod(-1), x.amax(-1), x.amin(-1), x.argmax(-1), x.sum(-1)
+
+        x = torch.randint(0, 2, (3, n)) * 2 - 1
+        self.common(fn, (x,), check_lowp=False)
+
     def test_sum_dtype(self):
         sum_dtype = torch.double if self.device != "mps" else torch.bfloat16
 
@@ -12745,13 +12753,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         def fn(x, idx):
             src = torch.ones(idx.size(0), device=x.device)
             x.index_put_((idx,), src)
-            return x.expand((2, x.shape[0]))
+            return x
+
+        def returns_view(x, idx):
+            return fn(x, idx).expand((2, x.shape[0]))
 
         a = torch.randn(1024)
         idx = torch.arange(10)
         torch._inductor.metrics.generated_kernel_count = 0
         self.common(fn, (a, idx))
         assertGeneratedKernelCountEqual(self, 1)
+        self.common(returns_view, (a, idx))
 
     def test_index_put_failed_reinplace(self):
         def fn(x, idx):
@@ -22355,6 +22367,32 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         w2 = torch.randn(128, 64, device=self.device)
         w3 = torch.randn(64, 128, device=self.device)
         self.common(fn, (a, b, w1, w2, w3), check_lowp=False)
+
+    # Reductions of 3136, 1024 and 8 elements. Dynamic shapes because that is where MPS
+    # reliably applied the in-place running-stat update more than once.
+    @parametrize("shape", ((16, 512, 14, 14), (4, 512, 16, 16), (2, 64, 2, 2)))
+    @skip_if_halide  # Can only unroll for loops over a constant extent
+    @torch._dynamo.config.patch(assume_static_by_default=False)
+    def test_batch_norm_train_running_stats(self, shape):
+        def fn(x, running_mean, running_var, weight, bias):
+            out = F.batch_norm(
+                x, running_mean, running_var, weight, bias, training=True
+            )
+            return out, running_mean, running_var
+
+        c = shape[1]
+        self.common(
+            fn,
+            (
+                # Non-zero mean exposes duplicate EMA updates on running_mean
+                torch.randn(shape) + 1.0,
+                torch.zeros(c),
+                torch.ones(c),
+                torch.ones(c),
+                torch.zeros(c),
+            ),
+            check_lowp=False,
+        )
 
     # end of class CommonTemplate - add new tests here
 
