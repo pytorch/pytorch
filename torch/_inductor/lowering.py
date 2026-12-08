@@ -9468,13 +9468,21 @@ register_foreach_pointwise(aten._foreach_minimum.Scalar, minimum)
 
 
 def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
-    dtype = x.get_dtype()
+    args = [x]
+    if min is not None:
+        args.append(min)
+    if max is not None:
+        args.append(max)
+    dtype = get_promoted_dtype(
+        *args, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
     if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
         limits = torch.iinfo(dtype)
         if type(min) is int and min < limits.min:
             min = None
         if type(max) is int and max > limits.max:
             max = None
+    x = to_dtype(x, dtype)
     if min is not None:
         x = maximum(x, min)
     if max is not None:
