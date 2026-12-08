@@ -18,7 +18,11 @@ from unittest import mock
 import torch
 from torch._inductor import cudagraph_trees
 from torch._inductor.utils import run_and_get_code
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 _GIB = 1 << 30
@@ -213,6 +217,8 @@ def _copy(y: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor) -> torch.Te
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class AllocatorBorrowScopeTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -609,6 +615,8 @@ class LiveOutputViewTest(TestCase):
     with its base output and a neighbouring output dead, survives a borrow that
     takes every free block of the pool."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -694,6 +702,8 @@ class AllocatorBorrowFuzzTest(TestCase):
     side-stream ones out of its existing memory, an escape raises, and the
     replays after the scope still compute the right thing.
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     _SEEDS = 25
 
@@ -825,6 +835,8 @@ def _parity_outputs(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
 class BatchedLivenessTest(TestCase):
     """_cuda_cudagraphDeadOutputs agrees with the Python liveness check."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def _check(self, requires_grad: bool) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -882,6 +894,8 @@ class BatchedLivenessTest(TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class InductorBorrowTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -1199,6 +1213,8 @@ class ChainedNodesBorrowTest(TestCase):
     """f (graph) -> h (borrows) -> g (graph) -> k (borrows), with f's output
     dying after h: both regions borrow, on different nodes, every step."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def test_both_regions_borrow(self) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -1261,9 +1277,12 @@ def _flip_unsafe_fake(x: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(x)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class PartitionedGraphBorrowTest(TestCase):
     """A graph with cudagraphed partitions replays tree graphs in the middle of
     its call, so it must not borrow; and a tree call inside a scope raises."""
+
+    hw_classification = HardwareClassification.CUDA
 
     def setUp(self) -> None:
         torch._dynamo.reset()
@@ -1368,9 +1387,11 @@ class PartitionedGraphBorrowTest(TestCase):
     def test_aliased_outputs_dying_between_borrows(self) -> None:
         # a's two outputs share a block; they're live in the borrow at a and
         # dead by the borrow at b, whose checkpoint doesn't have the block.
-        cf = torch.compile(
-            lambda x: (lambda t: (t, t[0]))(x * 2), mode="reduce-overhead"
-        )
+        def f(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            t = x * 2
+            return t, t[0]
+
+        cf = torch.compile(f, mode="reduce-overhead")
         # Small, so its recording doesn't take a's freed block.
         cg = torch.compile(lambda k: k.sum(-1), mode="reduce-overhead")
         x = torch.randn(_R // 4, _C, device="cuda")
@@ -1524,6 +1545,8 @@ class InductorBorrowFuzzTest(TestCase):
     scope"; if an output sits in borrowed memory anyway, the replay after it
     changes the output. Both fail the test.
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     _PROGRAMS = 16
     _STEPS = 3

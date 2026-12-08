@@ -6546,17 +6546,23 @@ class PythonWrapperCodegen(CodeGen):
                 # A subgraph can return its operands (e.g. a forward subgraph
                 # saving an input for backward), so treat them all as escaping.
                 for inp in op.inputs:
+                    if not isinstance(inp, ir.IRNode):
+                        continue
                     try:
                         pending.append(inp.get_name())
                     except (AttributeError, NotImplementedError):
                         pass
             elif isinstance(op, ir.MultiOutput):
                 # The storage comes from the kernel that returned the tuple.
-                pending.extend(inp.get_name() for inp in op.inputs)
+                pending.extend(
+                    inp.get_name() for inp in op.inputs if isinstance(inp, ir.IRNode)
+                )
             elif op is not None:
                 # Extern kernels whose output is a view or alias of an input:
                 # aliasing fallbacks (e.g. _c10d_functional.wait_tensor),
                 # ComplexView, SetSourceTensorKernel, ShallowCopyDataKernel.
+                if not isinstance(op, ir.Buffer):
+                    raise AssertionError(f"expected a buffer, got {op}")
                 pending.extend(op.get_inputs_that_alias_output())
         return escaping
 
