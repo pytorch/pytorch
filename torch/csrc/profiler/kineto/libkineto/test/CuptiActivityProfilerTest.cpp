@@ -460,8 +460,8 @@ class CuptiActivityProfilerTest : public ::testing::Test {
   };
 
   void SetUp() override {
-    profiler_ =
-        std::make_unique<EventProfiler>(cuptiActivities_, /*cpu only*/ false);
+    profiler_ = std::make_unique<EventProfiler>(
+        cuptiActivities_, /*hasDeviceToTrace=*/true);
     cfg_ = std::make_unique<Config>();
     cfg_->validate(std::chrono::system_clock::now());
     loggerFactory.addProtocol("file", [](const std::string& url) {
@@ -504,7 +504,7 @@ TEST_F(CuptiActivityProfilerTest, SyncTrace) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -717,7 +717,7 @@ TEST_F(CuptiActivityProfilerTest, SyncEventCorrIdOutOfOrder) {
   std::vector<std::string> log_modules({"CuptiActivityProfiler.cpp"});
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
-  EventProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  EventProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -852,7 +852,7 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -1025,7 +1025,7 @@ TEST_F(CuptiActivityProfilerTest, GpuUserAnnotationTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -1116,7 +1116,7 @@ TEST_F(CuptiActivityProfilerTest, SubActivityProfilers) {
       std::make_unique<MockActivityProfiler>(test_activities);
 
   MockCuptiActivities activities;
-  CuptiActivityProfiler profiler(activities, /*cpu only*/ true);
+  CuptiActivityProfiler profiler(activities, /*hasDeviceToTrace=*/false);
   profiler.addChildActivityProfiler(std::move(mock_activity_profiler));
 
   profiler.configure(*cfg_, start_time);
@@ -1151,7 +1151,7 @@ TEST_F(CuptiActivityProfilerTest, JsonGPUIDSortTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
@@ -1235,7 +1235,7 @@ TEST_F(CuptiActivityProfilerTest, StreamWaitEventFutureCorrelation) {
   std::vector<std::string> log_modules({"CuptiActivityProfiler.cpp"});
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
@@ -1304,7 +1304,7 @@ TEST_F(CuptiActivityProfilerTest, WaitEventMapClearedOnReset) {
 
   // Session 1: record eventId=42 with corrId=100, then reset.
   {
-    CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+    CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
     profiler.configure(*cfg_, start_time);
     profiler.startTrace(start_time);
     profiler.stopTrace(timePointFromNs(start_time_ns + duration_ns));
@@ -1330,7 +1330,8 @@ TEST_F(CuptiActivityProfilerTest, WaitEventMapClearedOnReset) {
 
   // Session 2: no cudaEventRecord for eventId=42, but a wait references it.
   {
-    CuptiActivityProfiler profiler2(cuptiActivities_, /*cpu only*/ false);
+    CuptiActivityProfiler profiler2(
+        cuptiActivities_, /*hasDeviceToTrace=*/true);
     int64_t start_time_ns2 = start_time_ns + 10000;
     auto start_time2 = timePointFromNs(start_time_ns2);
 

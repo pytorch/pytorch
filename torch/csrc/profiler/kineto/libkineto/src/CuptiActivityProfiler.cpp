@@ -74,8 +74,8 @@ namespace KINETO_NAMESPACE {
 
 CuptiActivityProfiler::CuptiActivityProfiler(
     CuptiActivityApi& cupti,
-    bool cpuOnly)
-    : GenericActivityProfiler(cpuOnly), cupti_(cupti) {}
+    bool hasDeviceToTrace)
+    : GenericActivityProfiler(hasDeviceToTrace), cupti_(cupti) {}
 
 void CuptiActivityProfiler::recordGpuVersions(uint32_t cuptiVersion) {
   int cudaRuntimeVersion = 0;
