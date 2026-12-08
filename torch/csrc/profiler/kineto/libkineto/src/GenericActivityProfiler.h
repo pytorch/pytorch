@@ -472,7 +472,7 @@ class GenericActivityProfiler {
   // Whether the current trace uses the device tracing library: it asks for
   // it and holds it. False before the trace acquires and after it releases.
   bool shouldTraceGpu() const {
-    return wantsGpuTracing() && gpuTracingClaim_ == GpuTracingClaim::Held;
+    return wantsGpuTracing() && gpuTracingAcquired_;
   }
 
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
@@ -524,18 +524,9 @@ class GenericActivityProfiler {
   // False when the profiler has no GPU support. See shouldTraceGpu for the
   // per-trace decision.
   bool deviceTracingLibraryUsable_{true};
-  // What came of asking for the device tracing library for the current
-  // trace.
-  enum class GpuTracingClaim : uint8_t {
-    // Not asked for, or already released.
-    None,
-    // acquireGpuTracing() returned true and releaseGpuTracing() is owed.
-    Held,
-    // acquireGpuTracing() returned false: this trace calls none of the
-    // device hooks. Child profilers still run.
-    Busy,
-  };
-  GpuTracingClaim gpuTracingClaim_{GpuTracingClaim::None};
+  // acquireGpuTracing() returned true for the current trace and
+  // releaseGpuTracing() is owed.
+  bool gpuTracingAcquired_{false};
   bool cpuActivityPresent_{false};
   bool gpuActivityPresent_{false};
 
