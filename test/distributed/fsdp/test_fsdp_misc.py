@@ -831,11 +831,13 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         offloading.
         """
         self.run_subtests(
-            {"use_orig_params": [False, True]},
+            {"device": [device], "use_orig_params": [False, True]},
             self._test_fsdp_device_id_cpu_offload,
         )
 
-    def _test_fsdp_device_id_cpu_offload(self, use_orig_params: bool):
+    def _test_fsdp_device_id_cpu_offload(self, device, use_orig_params: bool):
+        device_type = torch.device(device).type
+
         class MyModel(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -856,7 +858,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             model,
             auto_wrap_policy=auto_wrap_policy,
             cpu_offload=CPUOffload(offload_params=True),
-            device_id=torch.accelerator.current_device_index(),
+            device_id=torch.device(device_type, self.rank),
             use_orig_params=use_orig_params,
         )
         cpu_device = torch.device("cpu")
@@ -921,6 +923,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_fsdp_ignored_module_meta(self, device):
+        device_type = torch.device(device).type
         torch.accelerator.set_device_index(self.rank)
 
         class CPUGPUModule(nn.Module):
@@ -931,7 +934,12 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
 
         with torch.device("meta"):
             m = CPUGPUModule()
-        m = FSDP(m, device_id=self.rank, ignored_modules=[m.a], use_orig_params=True)
+        m = FSDP(
+            m,
+            device_id=torch.device(device_type, self.rank),
+            ignored_modules=[m.a],
+            use_orig_params=True,
+        )
         meta_device = torch.device("meta")
         self.assertEqual(meta_device, next(m.a.parameters()).device)
 
@@ -940,7 +948,7 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             m = CPUGPUModule()
         m = FSDP(
             m,
-            device_id=torch.accelerator.current_device_index(),
+            device_id=torch.device(device_type, self.rank),
             ignored_modules=[m.a],
             use_orig_params=True,
             param_init_fn=lambda m: m.to_empty(
@@ -952,6 +960,8 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_fsdp_device_id_no_move_ignored_params_and_bufs(self, device):
+        device_type = torch.device(device).type
+
         class CPUGPUModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -960,7 +970,12 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
                 self.a.buf = torch.nn.Buffer(torch.ones(1))
 
         m = CPUGPUModule()
-        m = FSDP(m, device_id=self.rank, ignored_modules=[m.a], use_orig_params=True)
+        m = FSDP(
+            m,
+            device_id=torch.device(device_type, self.rank),
+            ignored_modules=[m.a],
+            use_orig_params=True,
+        )
         ignored_params = m.a.parameters()
         ignored_bufs = m.a.buffers()
         for t in chain(ignored_params, ignored_bufs):
