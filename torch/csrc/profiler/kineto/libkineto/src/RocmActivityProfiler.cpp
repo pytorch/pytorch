@@ -64,7 +64,7 @@ void RocmActivityProfiler::enableGpuTracing() {
     if (rocmAvailable_) {
       recordGpuVersions();
     } else {
-      gpuTracingSupported_ = false;
+      deviceTracingLibraryUsable_ = false;
       VLOG(0) << "ROCm unavailable; continuing with CPU-only profiling";
     }
   });

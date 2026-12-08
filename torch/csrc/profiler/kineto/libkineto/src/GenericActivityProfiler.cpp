@@ -104,7 +104,7 @@ std::ostream& operator<<(
 GenericActivityProfiler::GenericActivityProfiler(bool cpuOnly)
     : flushOverhead_{0, 0},
       setupOverhead_{0, 0},
-      gpuTracingSupported_{!cpuOnly} {}
+      deviceTracingLibraryUsable_{!cpuOnly} {}
 GenericActivityProfiler::~GenericActivityProfiler() = default;
 
 void GenericActivityProfiler::transferCpuTrace(

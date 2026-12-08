@@ -445,7 +445,8 @@ class GenericActivityProfiler {
   // registered, and a trace config that allows device tracing, which can
   // change with every trace.
   bool shouldTraceGpu() const {
-    return gpuTracingSupported_ && config_ && config_->deviceTracingEnabled();
+    return deviceTracingLibraryUsable_ && config_ &&
+        config_->deviceTracingEnabled();
   }
 
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
@@ -496,7 +497,7 @@ class GenericActivityProfiler {
 
   // False when the profiler has no GPU support. See shouldTraceGpu for the
   // per-trace decision.
-  bool gpuTracingSupported_{true};
+  bool deviceTracingLibraryUsable_{true};
   bool cpuActivityPresent_{false};
   bool gpuActivityPresent_{false};
 
