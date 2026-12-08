@@ -1535,13 +1535,8 @@ class DeviceCachingAllocator {
 
     block->allocated = true;
     block->requested_size = orig_size;
-    block->capture_id = 0;
-    if (num_active_captures_ > 0 &&
-        queue->ext_oneapi_get_state() ==
-            sycl::ext::oneapi::experimental::queue_state::recording) {
-      block->capture_id = queue->ext_oneapi_get_graph().get_id();
-      TORCH_INTERNAL_ASSERT(block->capture_id != 0);
-    }
+    block->capture_id =
+        num_active_captures_ > 0 ? c10::xpu::captureId(*queue) : 0;
 
     block->context_when_allocated = std::move(context);
     record_trace(

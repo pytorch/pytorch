@@ -25,14 +25,15 @@ write with all host accesses through the same storage, including aliases. Distin
 a COW context may operate concurrently. Each holds its reference through copying, so a unique
 reference can steal the allocation safely. Concurrent CPU materializations may both copy.
 
-CUDA streams and capture
-------------------------
-A lazy clone can share memory in eager execution or within one CUDA capture when
-created on the allocation stream, where its input must already be ready. The
-allocation stream remains the stream on which the allocator can reuse memory.
-Cloning on another stream or with unknown allocation metadata (cudaMallocAsync,
-pluggable allocators) immediately copies. Private-pool allocations, including
-MemPool allocations, immediately copy unless created in the current capture.
+CUDA and XPU streams and capture
+--------------------------------
+A lazy clone can share memory in eager execution or within one CUDA or XPU
+capture when created on the allocation stream, where its input must already be
+ready. The allocation stream remains the stream on which the allocator can reuse
+memory. Cloning on another stream or with unknown allocation metadata
+(cudaMallocAsync, pluggable allocators) immediately copies. Private-pool
+allocations, including MemPool allocations, immediately copy unless created in
+the current capture.
 
 To materialize on operation stream B, allocate and copy on allocation stream A, then make B wait for
 A. Both allocations belong to A; the immutable source lets the copy overlap earlier reads on B.

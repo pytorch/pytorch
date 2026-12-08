@@ -4,6 +4,7 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/GPUTrace.h>
 #include <c10/xpu/XPUCachingAllocator.h>
+#include <c10/xpu/XPUEvent.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 
@@ -325,27 +326,26 @@ struct XPUGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   // 0 indicates no active capture; valid graph IDs start at 1.
   uint64_t getStreamCaptureId(const Stream& stream) const override {
     const XPUStream xpu_stream{stream};
-    if (!xpu_stream.is_capturing()) {
-      return 0;
-    }
-    const uint64_t id = xpu_stream.queue().ext_oneapi_get_graph().get_id();
-    TORCH_INTERNAL_ASSERT(id != 0);
-    return id;
+    return captureId(xpu_stream.queue());
   }
 
   void waitStream(const Stream& waiter, const Stream& source) const override {
     if (waiter == source) {
       return;
     }
-    const XPUStream xpu_waiter{};
-    const XPUStream xpu_source{};
+    const XPUStream xpu_waiter{waiter};
+    const XPUStream xpu_source{source};
     TORCH_CHECK(xpu_waiter.device() == xpu_source.device());
+    if (xpu_waiter.queue() == xpu_source.queue()) {
+      return;
+    }
     TORCH_CHECK(
-        getStreamCaptureId(source) == getStreamCaptureId(waiter),
+        captureId(xpu_source.queue()) == captureId(xpu_waiter.queue()),
         "Cannot establish a stream dependency across XPU graph capture "
         "boundaries; order the operation outside capture first");
-    xpu_waiter.queue().ext_oneapi_submit_barrier(
-        {xpu_source.queue().ext_oneapi_submit_barrier()});
+    XPUEvent event;
+    event.record(xpu_source);
+    event.block(xpu_waiter);
   }
 
   void synchronizeEvent(void* event) const override {

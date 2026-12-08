@@ -209,6 +209,20 @@ C10_XPU_API std::ostream& operator<<(std::ostream& stream, const XPUStream& s);
  */
 C10_XPU_API void syncStreamsOnDevice(DeviceIndex device = -1);
 
+/**
+ * ID of the XPU graph currently being captured by this queue.
+ * 0 indicates no active capture; valid graph IDs start at 1.
+ */
+inline uint64_t captureId(const sycl::queue& queue) {
+  if (queue.ext_oneapi_get_state() !=
+      sycl::ext::oneapi::experimental::queue_state::recording) {
+    return 0;
+  }
+  const uint64_t id = queue.ext_oneapi_get_graph().get_id();
+  TORCH_INTERNAL_ASSERT(id != 0);
+  return id;
+}
+
 } // namespace c10::xpu
 
 namespace std {

@@ -1,4 +1,5 @@
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/DeviceType.h>
 #include <c10/core/impl/COWDeleter.h>
 #include <c10/util/Exception.h>
 #include <mutex>
@@ -89,7 +90,9 @@ void cow::COWReference::record_done() {
   TORCH_CHECK(
       impl->getStreamCaptureId(stream) == ctx->capture_id() &&
           impl->getStreamCaptureId(reuse_stream) == ctx->capture_id(),
-      "Cannot complete COW uses across CUDA graph capture boundaries");
+      "Cannot complete COW uses across ",
+      c10::DeviceTypeName(reuse_stream.device_type()),
+      " graph capture boundaries");
   if (completion) {
     return;
   }

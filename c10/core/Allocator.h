@@ -230,13 +230,14 @@ struct C10_API Allocator {
   //
   // Requires: src and dest were allocated by this allocator
   // Requires: src and dest both have length >= count
-  // CUDA implementations enqueue the copy on the current stream, including
-  // during capture. The caller is responsible for both allocations' lifetimes.
+  // CUDA and XPU implementations enqueue the copy on the current stream,
+  // including during capture. The caller is responsible for both allocations'
+  // lifetimes.
   virtual void copy_data(void* dest, const void* src, std::size_t count)
       const = 0;
 
   // The allocation's reuse stream and capture of origin (zero for eager).
-  // Unknown backends cannot safely defer CUDA copies using stream ordering.
+  // Unknown backends cannot safely defer CUDA/XPU copies using stream ordering.
   virtual std::optional<AllocationStreamInfo> allocation_stream_info(
       const void* /*ptr*/) const {
     return std::nullopt;
