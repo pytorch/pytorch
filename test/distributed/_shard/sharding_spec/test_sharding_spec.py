@@ -696,7 +696,10 @@ class TestCustomShardingSpec(ShardedTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestCustomShardingSpec, globals(), except_for=["cpu"], allow_xpu=True
+    TestCustomShardingSpec,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
