@@ -275,8 +275,8 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
 
     Values outside the representable range of Floatx after rounding, including
     infinities, are clamped to the maximum Floatx magnitude (sign is preserved).
-    For FP4 E2M1, NaNs map to positive maximum finite (+6). NaNs are unsupported
-    for other formats.
+    For FP4 E2M1, NaNs map to positive maximum finite (+6). NaN inputs produce
+    unspecified finite encodings for other formats.
 
     Code below is an adaptation of https://fburl.com/code/ciwofcg4
 
@@ -288,7 +288,7 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
     if 1 + ebits + mbits > 8:
         raise AssertionError(f"Expected 1 + ebits + mbits <= 8, got {1 + ebits + mbits}")
 
-    nan_mask = torch.isnan(x) if (ebits, mbits) == (2, 1) else None
+    nan_mask = torch.isnan(x) if (ebits, mbits) == (FP4_EBITS, FP4_MBITS) else None
 
     # calculate constants
     exp_bias = _n_ones(ebits - 1)
