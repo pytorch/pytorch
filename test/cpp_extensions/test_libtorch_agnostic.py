@@ -5,11 +5,7 @@ import math
 import sysconfig
 import unittest
 import warnings
-<<<<<<< HEAD
-=======
-import weakref
 from contextlib import nullcontext
->>>>>>> origin/main
 from pathlib import Path
 
 import torch
@@ -21,7 +17,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCPU,
     onlyCUDA,
-    skipXPU,
     skipXPUIf,
 )
 from torch.testing._internal.common_dtype import all_types_and
@@ -37,6 +32,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
     xfailIf,
 )
+
 
 try:
     from torch.testing._internal.common_device_type import onlyAccelerator
@@ -1373,9 +1369,7 @@ class TestLibtorchAgnostic(TestCase):
         import libtorch_agn_2_10 as libtorch_agnostic
 
         t = torch.randn(2, 3, device=devices[1])
-        self.assertEqual(
-            libtorch_agnostic.ops.test_tensor_device(t), t.device
-        )
+        self.assertEqual(libtorch_agnostic.ops.test_tensor_device(t), t.device)
 
     @skipIfTorchVersionLessThan(2, 10)
     @onlyCPU
