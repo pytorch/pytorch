@@ -3704,6 +3704,48 @@ class TestMaxAutotune(TestCase):
         decompose_count = sum("benchmark_decompose_k_mm" in codegen for codegen in code)
         self.assertEqual(decompose_count, len(expected_splits))
 
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "autotune_fallback_to_aten": False,
+            "triton.num_decompose_k_splits": 4,
+            "triton.decompose_k_threshold": 8,
+        }
+    )
+    def test_decompose_k_split_filter_before_truncation(self):
+        M, N, K = 32, 32, 32768
+        get_k_splits.cache_clear()
+        use_decompose_k_choice.cache_clear()
+        a = torch.randn(M, K, dtype=torch.float16, device=GPU_TYPE)
+        b = torch.randn(K, N, dtype=torch.float16, device=GPU_TYPE)
+
+        # One output tile needs split >= 16. Of the 4 best candidates only 16
+        # passes, so the filter must run on every candidate, then keep 4.
+        self.assertEqual(get_k_splits(M, N, K), [2, 4, 8, 16])
+        self.assertEqual(
+            filter_decompose_k_splits(
+                get_k_splits(M, N, K, truncate=False), M, N, 64, 16, 0
+            )[:4],
+            [16, 32, 64, 128],
+        )
+
+        compiled_func = torch.compile(lambda a, b: a @ b)
+        with mock.patch(
+            "torch._inductor.heuristics.template.decompose_k.decompose_k_split_bounds",
+            return_value=(16, 0),
+        ):
+            _, code = run_and_get_code(compiled_func, a, b)
+        decompose_count = sum("benchmark_decompose_k_mm" in codegen for codegen in code)
+        self.assertEqual(decompose_count, 4)
+
     def test_filter_decompose_k_splits(self):
         splits = [2, 4, 8, 16, 32]
         # 16x16 is one 64x64 output tile.

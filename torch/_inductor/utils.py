@@ -3582,7 +3582,11 @@ def use_contiguous(m: _IntLike, n: _IntLike, k: _IntLike) -> bool:
 
 
 @functools.cache
-def get_k_splits(m: _IntLike, n: _IntLike, k: _IntLike) -> list[int]:
+def get_k_splits(
+    m: _IntLike, n: _IntLike, k: _IntLike, truncate: bool = True
+) -> list[int]:
+    """Candidate decompose-K splits, best first. ``truncate=False`` returns every
+    candidate rather than the first ``num_decompose_k_splits``."""
     # To limit compile time
     k_splits_limit = config.triton.num_decompose_k_splits
 
@@ -3635,7 +3639,7 @@ def get_k_splits(m: _IntLike, n: _IntLike, k: _IntLike) -> list[int]:
         else:
             rest_of_splits.append(d)
 
-    if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+    if config.max_autotune_gemm_search_space == "EXHAUSTIVE" or not truncate:
         return pow_of_2_divisors + mul_of_32_divisors + rest_of_splits
 
     best_splits = pow_of_2_divisors + mul_of_32_divisors + rest_of_splits

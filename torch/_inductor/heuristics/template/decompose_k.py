@@ -156,14 +156,16 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             min_output_tiles, max_workspace_bytes = decompose_k_split_bounds(
                 kernel_inputs.device()
             )
+            # Filter every candidate before truncating, so that pruned splits leave
+            # their slots to the next candidates rather than shrinking the list.
             k_splits = filter_decompose_k_splits(
-                k_splits,
+                get_k_splits(m, n, k, truncate=False),
                 int(m),
                 int(n),
                 tile_size,
                 min_output_tiles,
                 max_workspace_bytes,
-            )
+            )[: config.triton.num_decompose_k_splits]
         exact_k_splits = [
             k_split
             for k_split in k_splits
