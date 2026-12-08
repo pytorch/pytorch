@@ -246,6 +246,11 @@ struct BorrowScope {
 };
 thread_local BorrowScope borrow_scope;
 thread_local int borrow_depth = 0;
+// Per device, the event _cuda_borrowEnd orders the tree's stream after the
+// scope with. Reused: creating and destroying one costs microseconds a scope.
+// Leaked, so it isn't destroyed after the CUDA context at exit.
+thread_local auto& borrow_scope_done =
+    *new std::unordered_map<c10::DeviceIndex, at::cuda::CUDAEvent>();
 
 struct BorrowOn {
   BorrowOn() {
@@ -2056,6 +2061,16 @@ static void registerCudaPluggableAllocator(PyObject* module) {
     auto& s = borrow_scope;
     TORCH_CHECK(s.active, "no borrow scope is active on this thread");
     s.active = false;
+    if (s.stream != s.tree_stream) {
+      // Borrowed blocks keep the tree's stream: order that stream after the
+      // scope's work, so whatever waits on it (the tree's next allocations,
+      // unmapping an expandable segment when the pool is released) also waits
+      // for the borrowed memory's last uses.
+      auto& scope_done = borrow_scope_done[s.device];
+      scope_done.record(c10::cuda::getStreamFromExternal(s.stream, s.device));
+      scope_done.block(
+          c10::cuda::getStreamFromExternal(s.tree_stream, s.device));
+    }
     c10::cuda::CUDACachingAllocator::endBorrowFromPool(s.device, s.pool);
     // Waits for borrowed blocks still used on another stream (recordStream),
     // which the next replay would overwrite.
