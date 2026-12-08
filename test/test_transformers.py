@@ -6947,6 +6947,9 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                     dbug_mask, seq_len_q, seq_len_k, query_padding_mask, key_padding_mask,
                     causal=is_causal)[:, :, :seq_len_q, :seq_len_k]
                 dropout_mask = softmax_mask >= 0
+                # CK returns its random bytes, not a signed softmax; match CK's keep rule as the dense test does.
+                if TEST_WITH_ROCM and torch.backends.cuda.preferred_rocm_fa_library() == torch._C._ROCmFABackend.Ck:
+                    dropout_mask = softmax_mask <= int((1.0 - dropout_p) * 255.0)
                 return dropout_mask
 
         if fused_kernel == SDPBackend.FLASH_ATTENTION and is_causal and seq_len_q != seq_len_k:
