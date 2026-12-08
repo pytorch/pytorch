@@ -10,6 +10,9 @@ import unittest
 import warnings
 
 import torch
+import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_CUDNN_ATTENTION
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -24,24 +27,26 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 
 
+def _child_env(**overrides):
+    env = dict(os.environ, **overrides)
+    for key in ("CI", "TEST_SHOWLOCALS", "DISABLED_TESTS_FILE"):
+        env.pop(key, None)
+    return env
+
+
 def force_ragged_in_subprocess(fn=None, *, cache_debug=False):
     if fn is None:
         return functools.partial(force_ragged_in_subprocess, cache_debug=cache_debug)
-
     @functools.wraps(fn)
     def wrapped(self, *args, **kwargs):
         if os.environ.get("PYTORCH_CUDNN_SDPA_TEST_CHILD") == "1":
             return fn(self, *args, **kwargs)
-        env = dict(
-            os.environ,
+        env = _child_env(
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="1",
             PYTORCH_CUDNN_SDPA_TEST_CHILD="1",
         )
         if cache_debug:
             env["TORCH_CUDNN_SDPA_CACHE_DEBUG"] = "1"
-        env.pop("CI", None)
-        env.pop("TEST_SHOWLOCALS", None)
-        env.pop("DISABLED_TESTS_FILE", None)
         result = subprocess.run(
             [
                 sys.executable,
@@ -74,57 +79,74 @@ class TestCudnnSDPA(TestCase):
                 )
 
     @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("training", [False, True])
     @parametrize("gqa", [False, True])
     @parametrize("sq", [1, 129])
     @force_ragged_in_subprocess(cache_debug=True)
-    def test_packed_forward_backward(self, device, dtype, gqa, sq):
+    def test_packed_forward_backward(self, device, dtype, training, gqa, sq):
         if sq == 1:
             self.check_decode_support(device)
-        import torch.nn.functional as F
-        from torch.nn.attention import sdpa_kernel, SDPBackend
 
         torch.manual_seed(1234)
         forward_tol = 0.025 if dtype == torch.bfloat16 else 0.005
         backward_tol = 0.04 if dtype == torch.bfloat16 else 0.01
         hk = 2 if gqa else 4
-        if gqa and sq == 1:
+        decode = gqa and sq == 1 and not training
+        if gqa and sq == 1 and training:
             # Training before cuDNN 9.27 shares the minimum GQA query bound of 2.
             lengths = ((1, 257), (2, 258), (1, 259))
         else:
-            lengths = ((sq, 257), (sq, 258))
+            lengths = ((1, 300), (1, 301)) if decode else ((sq, 257), (sq, 258))
+        value_dims = (64, 128) if decode else (128,)
         with warnings.catch_warnings(record=True) as recorded:
             warnings.simplefilter("always")
-            for actual_sq, sk in lengths:
-                tensors = [
-                    torch.randn(2, s, h, d, device=device, dtype=dtype)
-                    .transpose(1, 2)
-                    .requires_grad_()
-                    for s, h, d in ((actual_sq, 4, 64), (sk, hk, 64), (sk, hk, 128))
-                ]
-                refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
-                with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-                    actual = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
-                expected = F.scaled_dot_product_attention(*refs, enable_gqa=gqa)
-                self.assertEqual(
-                    actual.float().cpu(), expected, atol=forward_tol, rtol=forward_tol
-                )
-                grad = torch.randn_like(actual)
-                actual.backward(grad)
-                expected.backward(grad.float().cpu())
-                for tensor, ref in zip(tensors, refs):
+            for value_dim in value_dims:
+                for actual_sq, sk in lengths:
+                    tensors = [
+                        torch.randn(2, s, h, d, device=device, dtype=dtype)
+                        .transpose(1, 2)
+                        .requires_grad_(training)
+                        for s, h, d in (
+                            (actual_sq, 4, 64),
+                            (sk, hk, 64),
+                            (sk, hk, value_dim),
+                        )
+                    ]
+                    refs = [
+                        t.detach().float().cpu().requires_grad_(training)
+                        for t in tensors
+                    ]
+                    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                        actual = F.scaled_dot_product_attention(
+                            *tensors, enable_gqa=gqa
+                        )
+                    expected = F.scaled_dot_product_attention(*refs, enable_gqa=gqa)
                     self.assertEqual(
-                        tensor.grad.float().cpu(),
-                        ref.grad,
-                        atol=backward_tol,
-                        rtol=backward_tol,
+                        actual.float().cpu(),
+                        expected,
+                        atol=forward_tol,
+                        rtol=forward_tol,
                     )
+                    if training:
+                        grad = torch.randn_like(actual)
+                        actual.backward(grad)
+                        expected.backward(grad.float().cpu())
+                        for tensor, ref in zip(tensors, refs):
+                            self.assertEqual(
+                                tensor.grad.float().cpu(),
+                                ref.grad,
+                                atol=backward_tol,
+                                rtol=backward_tol,
+                            )
         expected_counts = (
-            "size=2 hits=1 misses=2"
-            if gqa and sq == 1 and torch.backends.cudnn.version() >= 92700
+            "size=2 hits=2 misses=2"
+            if decode
+            else "size=2 hits=1 misses=2"
+            if gqa and sq == 1 and training and torch.backends.cudnn.version() >= 92700
             else f"size=1 hits={len(lengths) - 1} misses=1"
         )
         messages = [str(w.message) for w in recorded]
-        for direction in ("forward", "backward"):
+        for direction in ("forward", "backward") if training else ("forward",):
             self.assertTrue(
                 any(
                     expected_counts in message
@@ -139,8 +161,6 @@ class TestCudnnSDPA(TestCase):
     def test_dropout_uses_dense_contract(self, device):
         if 91100 < torch.backends.cudnn.version() < 91400:
             self.skipTest("cuDNN SDPA dropout requires cuDNN <= 9.11.0 or >= 9.14.0")
-        from torch._subclasses.fake_tensor import FakeTensorMode
-
         q, k, v = [
             torch.randn(2, length, 4, 64, device=device, dtype=torch.float16)
             .transpose(1, 2)
@@ -294,27 +314,6 @@ class TestCudnnSDPA(TestCase):
             self.assertIn("size=1 hits=2 misses=1", messages)
             self.assertNotIn("size=2", messages)
 
-    @parametrize("value_dim", [64, 128])
-    @force_ragged_in_subprocess
-    def test_gqa_decode_inference(self, device, value_dim):
-        self.check_decode_support(device)
-        import torch.nn.functional as F
-        from torch.nn.attention import sdpa_kernel, SDPBackend
-
-        for sk in (300, 301):
-            tensors = [
-                torch.randn(
-                    2, length, heads, dim, device=device, dtype=torch.float16
-                ).transpose(1, 2)
-                for length, heads, dim in ((1, 4, 64), (sk, 2, 64), (sk, 2, value_dim))
-            ]
-            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-                actual = F.scaled_dot_product_attention(*tensors, enable_gqa=True)
-            expected = F.scaled_dot_product_attention(
-                *[t.float().cpu() for t in tensors], enable_gqa=True
-            )
-            self.assertEqual(actual.float().cpu(), expected, atol=0.005, rtol=0.005)
-
     def test_failed_build_does_not_poison_cache(self, device):
         code = textwrap.dedent("""
             import sys
@@ -328,14 +327,10 @@ class TestCudnnSDPA(TestCase):
                     continue
                 raise AssertionError('Invalid GQA head ratio unexpectedly accepted')
         """)
-        env = dict(
-            os.environ,
+        env = _child_env(
             TORCH_CUDNN_SDPA_CACHE_DEBUG="1",
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="0",
         )
-        env.pop("CI", None)
-        env.pop("TEST_SHOWLOCALS", None)
-        env.pop("DISABLED_TESTS_FILE", None)
         result = subprocess.run(
             [sys.executable, "-c", code, device],
             env=env,
