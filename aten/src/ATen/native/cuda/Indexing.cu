@@ -2691,26 +2691,29 @@ Tensor & masked_fill__cuda(Tensor& self, const Tensor & mask, const Tensor & val
 }
 
 Tensor masked_fill_cuda(const Tensor& self, const Tensor& mask, const Scalar& value) {
-  // One pass only for a contiguous self that is not broadcast. A broadcast self
-  // makes the iterator non-contiguous, so gpu_kernel does not vectorize, and a
-  // permuted self makes clone() use maybe_tiled_transpose_copy; in both cases
-  // clone() + masked_fill_() can be faster.
+  // One pass only for a contiguous self that is not broadcast. The other cases
+  // use clone() + masked_fill_(), which was faster in benchmarks: a permuted self
+  // is copied with maybe_tiled_transpose_copy and then filled contiguously, and a
+  // broadcast self is filled with a vectorized kernel on the contiguous clone,
+  // while one pass would read self with stride 0 and not vectorize. A broadcast
+  // mask also prevents vectorization, but then the old fill does not vectorize
+  // either, so one pass is still faster.
   if (!self.is_contiguous() || !is_expandable_to(mask.sizes(), self.sizes())) {
     return at::native::masked_fill(self, mask, value);
   }
-  auto [b_mask, b_self] = expand_outplace(mask, self);
   TORCH_CHECK(self.device() == mask.device(), "expected self and mask to be on the same device, but got mask on ",
     mask.device(), " and self on ", self.device());
   TORCH_CHECK(mask.scalar_type() == kBool,
     "masked_fill only supports boolean masks, but got dtype ", mask.scalar_type());
-  Tensor result = at::empty(b_self->sizes(), self.options().memory_format(at::MemoryFormat::Contiguous));
+  // The output has the shape of self, and TensorIterator broadcasts mask to it.
+  Tensor result = at::empty(self.sizes(), self.options());
 
   auto iter = TensorIteratorConfig()
       .check_all_same_dtype(false)
       .resize_outputs(false)
       .add_output(result)
-      .add_const_input(*b_self)
-      .add_const_input(*b_mask)
+      .add_const_input(self)
+      .add_const_input(mask)
       .build();
 
   masked_fill_kernel(iter, value);
@@ -2720,6 +2723,7 @@ Tensor masked_fill_cuda(const Tensor& self, const Tensor& mask, const Scalar& va
 Tensor masked_fill_cuda(const Tensor& self, const Tensor& mask, const Tensor& value) {
   TORCH_CHECK(value.dim() == 0, "masked_fill_ only supports a 0-dimensional value tensor, but got tensor "
       "with ", value.dim(), " dimension(s).");
+  // A CPU value is allowed, but self and mask must not be on the CPU; see masked_fill__cuda.
   TORCH_CHECK(!self.device().is_cpu(), "masked_fill_: Expected inputs to be on same device");
   return masked_fill_cuda(self, mask, value.item());
 }

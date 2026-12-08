@@ -5338,12 +5338,16 @@ class TestTorchDeviceType(TestCase):
             values = (-1.5, float("-inf"))
         else:
             values = (-3,)
+        # Reference computed with torch.where on the CPU, independent of both CUDA paths.
+        # Every result is kept alive, so no output can reuse a block that already holds the answer.
+        results = []
         for v in values:
+            expected = torch.where(mask.cpu(), torch.tensor(v, dtype=dtype), dst.cpu())
             for value in (v, torch.tensor(v, dtype=dtype), torch.tensor(v, dtype=dtype, device=device)):
-                expected = dst.expand(shape).clone(memory_format=torch.contiguous_format).masked_fill_(mask, value)
                 actual = dst.masked_fill(mask, value)
+                results.append(actual)
                 self.assertEqual(actual, expected, atol=0, rtol=0)
-                self.assertEqual(actual.stride(), expected.stride())
+                self.assertEqual(actual.stride(), torch.empty(shape).stride())
 
     def test_tensor_shape_empty(self, device):
         x = torch.randn((0, 1, 3, 0), device=device)
