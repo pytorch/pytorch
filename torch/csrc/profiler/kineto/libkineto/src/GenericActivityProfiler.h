@@ -307,11 +307,14 @@ class GenericActivityProfiler {
   // Returns false only if the library exists but cannot be used right now.
   // The trace must then run without device activities and make no other
   // call into the library. A later trace may succeed.
+  // It should return promptly: the caller may hold a lock that application
+  // threads also take.
   virtual bool acquireGpuTracing() {
     return true;
   }
   // Gives the device tracing library back at the end of a trace. Call it
-  // for each trace whose acquireGpuTracing() returned true.
+  // exactly once for each acquireGpuTracing() that returned true. It may run
+  // on a different thread from that call.
   virtual void releaseGpuTracing() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
@@ -456,12 +459,18 @@ class GenericActivityProfiler {
 
   void resetTraceData();
 
-  // GPU tracing needs GPU support, which is fixed when the profiler is
-  // registered, and a trace config that allows device tracing, which can
-  // change with every trace.
+  // Whether the current trace asks for the device tracing library: the
+  // profiler has GPU support, which can be lost the first time tracing is
+  // enabled, and the trace config allows device tracing, which can change
+  // with every trace. It does not say whether the trace got the library.
+  bool wantsGpuTracing() const {
+    return gpuTracingSupported_ && config_ && config_->deviceTracingEnabled();
+  }
+
+  // Whether the current trace uses the device tracing library: it asks for
+  // it, and the library was not busy when the trace started.
   bool shouldTraceGpu() const {
-    return !cpuOnly_ && !gpuTracingUnavailable_ && config_ &&
-        config_->deviceTracingEnabled();
+    return wantsGpuTracing() && gpuTracingClaim_ != GpuTracingClaim::Busy;
   }
 
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
@@ -510,12 +519,21 @@ class GenericActivityProfiler {
   // the overhead to enable/disable activity tracking
   profilerOverhead setupOverhead_;
 
-  // True when the profiler has no GPU support. See shouldTraceGpu for the
+  // False when the profiler has no GPU support. See shouldTraceGpu for the
   // per-trace decision.
-  bool cpuOnly_{false};
-  // acquireGpuTracing() returned false for the current trace.
-  bool gpuTracingUnavailable_{false};
-  bool gpuOnly_{false};
+  bool gpuTracingSupported_{true};
+  // What came of asking for the device tracing library for the current
+  // trace.
+  enum class GpuTracingClaim : uint8_t {
+    // Not asked for, or already released.
+    None,
+    // acquireGpuTracing() returned true and releaseGpuTracing() is owed.
+    Held,
+    // acquireGpuTracing() returned false: this trace runs without the
+    // library.
+    Busy,
+  };
+  GpuTracingClaim gpuTracingClaim_{GpuTracingClaim::None};
   bool cpuActivityPresent_{false};
   bool gpuActivityPresent_{false};
 
