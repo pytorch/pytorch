@@ -454,6 +454,7 @@ class TestCodegenTriton(InductorTestCase):
                     {
                         "split_reductions": False,
                         "triton.reduction_loop_unroll_factor": factor,
+                        "triton.reduction_loop_unroll_max_loads": 3,
                         # One config, so that the launched one is known.
                         "max_autotune": False,
                         "max_autotune_pointwise": False,
@@ -490,6 +491,7 @@ class TestCodegenTriton(InductorTestCase):
             "triton.tile_reductions": True,
             "triton.prefer_nd_tiling": True,
             "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_factor_innermost_loop_only(self):
@@ -677,6 +679,7 @@ class TestCodegenTriton(InductorTestCase):
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
             "triton.force_cooperative_reductions": True,
         }
     )
@@ -698,6 +701,7 @@ class TestCodegenTriton(InductorTestCase):
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
             "triton.cooperative_reductions": False,
             "split_reductions": True,
             "triton.split_reductions_as_grid": True,
@@ -720,7 +724,11 @@ class TestCodegenTriton(InductorTestCase):
 
     @requires_loop_unroll_hint
     @inductor_config.patch(
-        {"split_reductions": False, "triton.reduction_loop_unroll_factor": 8}
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
+        }
     )
     def test_reduction_loop_unroll_factor_skips_unsatisfiable_sizes(self):
         # No power-of-two block of at most 1024 that leaves `factor` full blocks
@@ -748,7 +756,12 @@ class TestCodegenTriton(InductorTestCase):
                 self.assertNotIn("loop_unroll_factor", code)
 
     @requires_loop_unroll_hint
-    @inductor_config.patch({"triton.reduction_loop_unroll_factor": 8})
+    @inductor_config.patch(
+        {
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
+        }
+    )
     def test_reduction_loop_unroll_factor_dynamic_size(self):
         def fn(x):
             return x.sum(dim=1)
