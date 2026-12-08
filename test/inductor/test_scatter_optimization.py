@@ -2,6 +2,8 @@
 
 import copy
 import os
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -27,6 +29,7 @@ from torch._inductor.utils import (
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     runOnRocm,
+    skipIfRocm,
     skipIfXpu,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
@@ -823,9 +826,8 @@ class TestPartitionedScatterOpt(TestCase):
         self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
     def test_broadcast_values_multidim_index(self):
-        """A multi-dimensional index makes the replacement flatten values against
-        the index shape. index_put only requires values to broadcast, so operands
-        that are merely broadcastable have to be skipped, not reshaped."""
+        """Multi-dim indices keep their shape in the [..., P, dim_size, ...]
+        workspace without flattening, so broadcast values apply cleanly."""
         torch.manual_seed(42)
         rows, D, B, T = 512, 4, 16, 512
 
@@ -835,28 +837,18 @@ class TestPartitionedScatterOpt(TestCase):
         out = torch.zeros(rows, D, dtype=torch.float32)
         idx = torch.randint(0, 4, (B, T), dtype=torch.int64)
 
-        # Fully materialized values: the flatten is valid, so the pass applies.
-        self._check_accuracy(
-            f, (out, idx, torch.randn(B, T, D, dtype=torch.float32)), atol=1.0
-        )
-        self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
-
         for vals in (
+            torch.randn(B, T, D, dtype=torch.float32),
             torch.randn(B, 1, D, dtype=torch.float32),
             torch.randn(D, dtype=torch.float32),
         ):
             counters.clear()
             torch._dynamo.reset()
             self._check_accuracy(f, (out, idx, vals), atol=1.0)
-            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
-            self.assertGreater(
-                counters["inductor"]["partitioned_scatter_skipped_broadcast_operand"],
-                0,
-                "broadcast values must be rejected by a gate, not reshaped",
-            )
+            self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
     def test_broadcast_values_multidim_dynamic_index(self):
-        """A symbolic index shape must not install a guard in the shape gate."""
+        """A symbolic multi-dim index rewrites cleanly without flattening."""
         torch.manual_seed(42)
         rows, D, B, T = 512, 4, 16, 512
 
@@ -869,11 +861,7 @@ class TestPartitionedScatterOpt(TestCase):
         torch._dynamo.mark_dynamic(idx, 0)
 
         self._check_accuracy(f, (out, idx, vals), atol=1.0)
-        self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
-        self.assertGreater(
-            counters["inductor"]["partitioned_scatter_skipped_broadcast_operand"],
-            0,
-        )
+        self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
         counters.clear()
         torch._dynamo.reset()
@@ -891,7 +879,8 @@ class TestPartitionedScatterOpt(TestCase):
         )
 
     def test_broadcast_values_multidim_nonzero_scatter_dim(self):
-        """Only values without an explicit input prefix can use the leading flatten."""
+        """Multi-dim index at scatter_dim > 0 handles both implicit and explicit
+        input prefixes when P is inserted directly before scatter_dim."""
         torch.manual_seed(42)
         config.partitioned_scatter_force = True
 
@@ -903,32 +892,18 @@ class TestPartitionedScatterOpt(TestCase):
         out = torch.zeros(3, 8, 4, dtype=torch.float32)
         idx = torch.randint(0, 4, (8, 8), dtype=torch.int64)
 
-        # The input prefix is implicit, so flattening [8, 8] to [64] remains
-        # broadcastable while preserving the replacement's trailing dimension.
-        vals = torch.randn(8, 8, 4, dtype=torch.float32)
-        self._check_accuracy(f, (out, idx, vals), atol=1.0)
-        self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
-
-        counters.clear()
-        torch._dynamo.reset()
-
-        # An explicit input prefix is valid for index_put but the replacement
-        # would flatten it into the wrong axis order, so it must be rejected.
-        vals = torch.randn(3, 8, 8, 4, dtype=torch.float32)
-        self._check_accuracy(f, (out, idx, vals), atol=1.0)
-        self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
-        self.assertGreater(
-            counters["inductor"]["partitioned_scatter_skipped_broadcast_operand"],
-            0,
-        )
+        for vals in (
+            torch.randn(8, 8, 4, dtype=torch.float32),
+            torch.randn(3, 8, 8, 4, dtype=torch.float32),
+        ):
+            counters.clear()
+            torch._dynamo.reset()
+            self._check_accuracy(f, (out, idx, vals), atol=1.0)
+            self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
     def test_masked_accumulate_broadcast_values(self):
-        """Same broadcast-operand gate as index_put, reading values from args[3].
-
-        A multi-dim index flattens values against the index shape. Broadcast
-        values, and values that carry an explicit input prefix when scatter_dim
-        is nonzero, have to be skipped rather than reshaped.
-        """
+        """Masked accumulate handles broadcast values and explicit prefixes
+        natively without flattening."""
         torch.manual_seed(42)
         rows, D, B, T = 512, 4, 16, 512
 
@@ -939,33 +914,18 @@ class TestPartitionedScatterOpt(TestCase):
 
         out = torch.zeros(rows, D, dtype=torch.float32)
         idx = torch.randint(0, 4, (B, T), dtype=torch.int64)
-        # Last-dim mask broadcasts against every values shape below, and never
-        # has more dims than values, so a skip is broadcast_operand.
         mask = torch.ones(D, dtype=torch.bool)
 
-        self._check_accuracy(
-            f,
-            (out, mask, idx, torch.randn(B, T, D, dtype=torch.float32)),
-            atol=1.0,
-        )
-        self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
-
         for vals in (
+            torch.randn(B, T, D, dtype=torch.float32),
             torch.randn(B, 1, D, dtype=torch.float32),
             torch.randn(D, dtype=torch.float32),
         ):
             counters.clear()
             torch._dynamo.reset()
             self._check_accuracy(f, (out, mask, idx, vals), atol=1.0)
-            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
-            self.assertGreater(
-                counters["inductor"]["partitioned_scatter_skipped_broadcast_operand"],
-                0,
-                "broadcast values must be rejected by a gate, not reshaped",
-            )
+            self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
-        counters.clear()
-        torch._dynamo.reset()
         config.partitioned_scatter_force = True
 
         def f_dim1(out, mask, idx, vals):
@@ -976,25 +936,15 @@ class TestPartitionedScatterOpt(TestCase):
         out = torch.zeros(3, 8, 4, dtype=torch.float32)
         idx = torch.randint(0, 4, (8, 8), dtype=torch.int64)
         mask = torch.ones(4, dtype=torch.bool)
-        self._check_accuracy(
-            f_dim1,
-            (out, mask, idx, torch.randn(8, 8, 4, dtype=torch.float32)),
-            atol=1.0,
-        )
-        self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
-
         for vals in (
+            torch.randn(8, 8, 4, dtype=torch.float32),
             torch.randn(4, dtype=torch.float32),
             torch.randn(3, 8, 8, 4, dtype=torch.float32),
         ):
             counters.clear()
             torch._dynamo.reset()
             self._check_accuracy(f_dim1, (out, mask, idx, vals), atol=1.0)
-            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
-            self.assertGreater(
-                counters["inductor"]["partitioned_scatter_skipped_broadcast_operand"],
-                0,
-            )
+            self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
     def test_skip_accumulate_false(self):
         """index_put with accumulate=False doesn't match the registered patterns."""
@@ -1505,6 +1455,73 @@ class TestPartitionedScatterOpt(TestCase):
         )
 
         config.partitioned_scatter_enabled = True
+
+    @skipIfRocm
+    @unittest.skipUnless(GPU_TYPE == "cuda", "checks CUDA device-side asserts")
+    def test_oob_indices_raise_device_assert(self):
+        """Out-of-range indices must fail device bounds checks rather than
+        silently landing in another partition's slice."""
+        child_script = """
+import sys
+import torch
+from torch._dynamo.utils import counters
+from torch._inductor import config
+from torch._inductor.decomposition import fast_random_decomps
+
+case, device = sys.argv[1], sys.argv[2]
+n = 1 << 16
+if case in ("index_put", "index_put_i64_trunc"):
+    def f(idx, src):
+        return torch.zeros(64, 32, device=device).index_put_((idx,), src, accumulate=True)
+    idx = torch.randint(0, 64, (n,), device=device)
+    src = torch.randn(n, 32, device=device)
+    bad, pos = ((1 << 32) + 5 if case == "index_put_i64_trunc" else 69), 0
+elif case == "scatter_add":
+    def f(idx, src):
+        return torch.zeros(64, 8, device=device).scatter_add_(0, idx, src)
+    idx = torch.randint(0, 64, (n, 8), device=device)
+    src = torch.randn(n, 8, device=device)
+    bad, pos = -1, 1 * 8
+elif case == "index_add_neg":
+    fast_random_decomps().pop(torch.ops.aten.index_add.default, None)
+    def f(idx, src):
+        return torch.zeros(64, device=device).index_add_(0, idx, src)
+    idx = torch.randint(0, 64, (n,), device=device)
+    src = torch.randn(n, device=device)
+    bad, pos = -1, 0
+
+with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
+    compiled = torch.compile(f, fullgraph=True)
+    compiled(idx, src)
+    getattr(torch, device).synchronize()
+    print("APPLIED", counters["inductor"]["partitioned_scatter_applied"], flush=True)
+    idx.view(-1)[pos] = bad
+    compiled(idx, src)
+    getattr(torch, device).synchronize()
+"""
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1",
+        }
+        for case in (
+            "index_put",
+            "index_put_i64_trunc",
+            "scatter_add",
+            "index_add_neg",
+        ):
+            with self.subTest(case):
+                child = subprocess.run(
+                    [sys.executable, "-c", child_script, case, GPU_TYPE],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=180,
+                )
+                self.assertIn("APPLIED 1", child.stdout, child.stderr[-2000:])
+                self.assertNotEqual(child.returncode, 0)
+                self.assertIn("index out of bounds", child.stderr)
 
 
 if HAS_GPU:

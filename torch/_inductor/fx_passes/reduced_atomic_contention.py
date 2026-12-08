@@ -4,9 +4,13 @@ Partitioned scatter optimization for high-contention scatter operations.
 
 Algorithm:
   1. Assign each write operation a partition: partition_id = op_id & (P - 1)
-  2. Scatter into an expanded buffer of size P * dim_size along scatter_dim
-  3. Reshape to [..., P, dim_size, ...] and sum across partitions
-  4. Add result to the original input
+  2. For index_put / index_add / masked accumulate, scatter into a workspace
+     of shape [..., P, dim_size, ...] with partition_id indexing the new dim.
+     Keeping dim_size separate preserves Inductor's native bounds checks and
+     negative-index wrapping without flattening or manual OOB masks.
+     For scatter_add / scatter_reduce, scatter into [..., P * dim_size, ...]
+     after gating out-of-range indices to P * dim_size.
+  3. Sum across the partition axis and add the result to the original input.
 
 With partitioned_scatter_fp32_accumulation, narrow float partials accumulate in
 fp32 and round once at the output: more accurate than the narrow atomics of the
@@ -34,11 +38,7 @@ from torch._inductor.pattern_matcher import (
     stable_topological_sort,
 )
 from torch._logging import getArtifactLogger
-from torch.fx.experimental.symbolic_shapes import (
-    optimization_hint,
-    statically_known_true,
-    sym_eq,
-)
+from torch.fx.experimental.symbolic_shapes import optimization_hint
 
 
 log = logging.getLogger(__name__)
@@ -245,11 +245,6 @@ def _evaluate_candidate(
         if not mask_meta:
             _record_skip(ctx, "no_meta", node_name)
             return None
-        # The rewrite flattens the mask alongside values, so it must not
-        # broadcast values up to a larger shape.
-        if len(mask_meta["shape"]) > len(values_meta["shape"]):
-            _record_skip(ctx, "mask_shape", node_name)
-            return None
 
     # Only rewrite accelerator ops: the expanded-buffer trade-off targets GPU
     # atomic contention and is a pessimization on CPU. Matches the non-CPU
@@ -273,27 +268,6 @@ def _evaluate_candidate(
     if not 0 <= scatter_dim < ndim:
         _record_skip(ctx, "dim_out_of_bounds", node_name)
         return None
-
-    # A multi-dimensional index makes the index_put-style replacement flatten
-    # values as though the index dimensions lead the values tensor. index_put
-    # allows those dimensions to broadcast and, for scatter_dim > 0, places
-    # them after the input prefix. Reject shapes that flatten cannot handle.
-    # scatter_reduce and index_add do not flatten, so they skip this gate.
-    # values_node is already the values operand: args[2] for index_put and
-    # args[3] for _unsafe_masked_index_put_accumulate.
-    if not is_scatter_reduce and not is_index_add:
-        index_ndim = len(index_meta["shape"])
-        if index_ndim > 1:
-            expected_values_ndim = (
-                index_ndim + len(input_meta["shape"]) - scatter_dim - 1
-            )
-            if len(values_meta["shape"]) != expected_values_ndim or not (
-                statically_known_true(
-                    sym_eq(values_meta["shape"][:index_ndim], index_meta["shape"])
-                )
-            ):
-                _record_skip(ctx, "broadcast_operand", node_name)
-                return None
 
     output_size = _resolve_numel(input_meta["numel"])
     values_numel = _resolve_numel(values_meta["numel"])
@@ -671,6 +645,24 @@ def _expanded_zeros(
     return expanded_shape, buffer
 
 
+def _reduce_partitions(input_tensor, partitioned_buffer, partition_dim: int, dtype):
+    """Sum away partition_dim and accumulate into input_tensor."""
+    # Preserve dtype for integer types that don't promote during sum
+    if dtype in (torch.int8, torch.int16, torch.int32, torch.uint8):
+        reduced = torch.ops.aten.sum.dim_IntList(
+            partitioned_buffer, [partition_dim], dtype=dtype
+        )
+    else:
+        reduced = torch.ops.aten.sum.dim_IntList(partitioned_buffer, [partition_dim])
+
+    # Partials are wider than the output, so round only after summing them.
+    if reduced.dtype != dtype:
+        widened = _as_dtype(input_tensor, reduced.dtype)
+        return _as_dtype(widened + reduced, dtype)
+
+    return input_tensor + reduced
+
+
 def _sum_partitions(
     input_tensor,
     scattered_buffer,
@@ -685,19 +677,7 @@ def _sum_partitions(
     reduce_shape[scatter_dim] = num_partitions
     reduce_shape.insert(scatter_dim + 1, dim_size)
     reshaped = torch.ops.aten.view.default(scattered_buffer, reduce_shape)
-
-    # Preserve dtype for integer types that don't promote during sum
-    if dtype in (torch.int8, torch.int16, torch.int32, torch.uint8):
-        reduced = torch.ops.aten.sum.dim_IntList(reshaped, [scatter_dim], dtype=dtype)
-    else:
-        reduced = torch.ops.aten.sum.dim_IntList(reshaped, [scatter_dim])
-
-    # Partials are wider than the output, so round only after summing them.
-    if reduced.dtype != dtype:
-        widened = _as_dtype(input_tensor, reduced.dtype)
-        return _as_dtype(widened + reduced, dtype)
-
-    return input_tensor + reduced
+    return _reduce_partitions(input_tensor, reshaped, scatter_dim, dtype)
 
 
 def _commit(ctx: ScatterPassContext, candidate: ScatterCandidate) -> None:
@@ -715,91 +695,84 @@ def _commit(ctx: ScatterPassContext, candidate: ScatterCandidate) -> None:
 def _create_replacement(
     match: Match, ctx: ScatterPassContext, input_tensor, indices, values
 ) -> None:
-    """Replace a high-contention index_put, index_add, or masked accumulate."""
+    """Replace a high-contention index_put, index_add, or masked accumulate.
+
+    Inserts an explicit partition dimension P right before scatter_dim so the
+    original index continues to index its native output dimension with
+    Inductor's standard bounds checks and negative wrapping.
+    """
     candidate = ctx.candidates[match.output_node()]
     num_partitions = candidate.num_partitions
     scatter_dim = candidate.scatter_dim
     index_node = candidate.index_node
     acc_dtype = candidate.acc_dtype
+    is_index_add = match.output_node().target is _INDEX_ADD_TARGET
+    indices_list = list(indices) if isinstance(indices, (list, tuple)) else [indices]
 
     def scatter(input_tensor, index_node, values, mask):
-        dim_size = input_tensor.shape[scatter_dim]
+        index_shape = tuple(index_node.shape)
         num_operations = index_node.numel()
-
-        # Flatten multi-dimensional indices to 1-D
-        if len(index_node.shape) > 1:
-            flat_index = index_node.reshape(num_operations)
-            values_ndim = len(index_node.shape)
-            flat_values = values.reshape(
-                [num_operations] + list(values.shape[values_ndim:])
-            )
-            if mask is not None:
-                # The mask need only broadcast against values: right-align it and
-                # give it the index's leading shape so it flattens the same way.
-                mask = mask.reshape(
-                    [1] * (values.dim() - mask.dim()) + list(mask.shape)
-                )
-                mask = mask.expand(
-                    list(index_node.shape) + list(mask.shape[values_ndim:])
-                )
-                mask = mask.reshape([num_operations] + list(mask.shape[values_ndim:]))
-        else:
-            flat_index = index_node
-            flat_values = values
-
-        # An int32 index can overflow once the partition offset is added, and the
-        # iota that builds that offset follows this dtype.
-        flat_index = _as_dtype(flat_index, torch.int64)
 
         # partition_id = op_id & (num_partitions - 1), requires power-of-2
         operation_ids = torch.ops.prims.iota.default(
             num_operations,
             start=0,
             step=1,
-            dtype=flat_index.dtype,
-            device=flat_index.device,
+            dtype=torch.int64,
+            device=index_node.device,
             requires_grad=False,
         )
         partition_ids = torch.ops.aten.bitwise_and.Scalar(
             operation_ids, num_partitions - 1
         )
+        if len(index_shape) != 1:
+            partition_ids = torch.ops.aten.view.default(
+                partition_ids, list(index_shape)
+            )
 
-        expanded_shape, expanded_buffer = _expanded_zeros(
-            input_tensor, scatter_dim, num_partitions, acc_dtype
+        ws_shape = list(input_tensor.shape)
+        ws_shape.insert(scatter_dim, num_partitions)
+        ws = torch.ops.aten.full.default(
+            ws_shape,
+            0,
+            dtype=acc_dtype,
+            layout=torch.strided,
+            device=input_tensor.device,
+            pin_memory=False,
         )
-        flat_values = _as_dtype(flat_values, acc_dtype)
 
-        # Shift each write into its partition's slice
-        partition_offsets = partition_ids * dim_size
-        adjusted_index = flat_index + partition_offsets
-
-        if isinstance(indices, (list, tuple)):
-            adjusted_indices = [
-                adjusted_index if i == scatter_dim else idx
-                for i, idx in enumerate(indices)
-            ]
+        if is_index_add:
+            # index_add rejects negative indices whereas index_put wraps them.
+            dim_size = input_tensor.shape[scatter_dim]
+            oob = torch.ops.aten.full.default(
+                [],
+                dim_size,
+                dtype=index_node.dtype,
+                device=index_node.device,
+                pin_memory=False,
+            )
+            checked_index = torch.ops.aten.where.self(index_node >= 0, index_node, oob)
         else:
-            adjusted_indices = [adjusted_index]
+            checked_index = index_node
 
+        adjusted_indices: list[Any] = [
+            checked_index if i == scatter_dim else idx
+            for i, idx in enumerate(indices_list)
+        ]
+        adjusted_indices.insert(scatter_dim, partition_ids)
+
+        values = _as_dtype(values, acc_dtype)
         if mask is None:
             scattered_buffer = torch.ops.aten.index_put.default(
-                expanded_buffer, adjusted_indices, flat_values, True
+                ws, adjusted_indices, values, True
             )
         else:
-            # Keep the masked op rather than folding the mask into the values:
-            # it clamps the out-of-range indices masked-off lanes may carry.
             scattered_buffer = _MASKED_INDEX_PUT_TARGET(
-                expanded_buffer, mask, adjusted_indices, flat_values
+                ws, mask, adjusted_indices, values
             )
 
-        return _sum_partitions(
-            input_tensor,
-            scattered_buffer,
-            expanded_shape,
-            scatter_dim,
-            num_partitions,
-            dim_size,
-            input_tensor.dtype,
+        return _reduce_partitions(
+            input_tensor, scattered_buffer, scatter_dim, input_tensor.dtype
         )
 
     mask_node = candidate.mask_node
@@ -830,7 +803,7 @@ def _create_scatter_reduce_replacement(
 
     def repl(input_tensor, index, values):
         dim_size = input_tensor.shape[scatter_dim]
-        # scatter_add takes an int32 index too; same widening as the index_put path.
+        # scatter_add takes an int32 index too; widen before adding partition offset.
         index = _as_dtype(index, torch.int64)
 
         # Writes only collide along scatter_dim, so partition on that position.
@@ -851,11 +824,24 @@ def _create_scatter_reduce_replacement(
         partition_offsets = (
             torch.ops.aten.view.default(partition_ids, broadcast_shape) * dim_size
         )
-        adjusted_index = index + partition_offsets
 
         expanded_shape, expanded_buffer = _expanded_zeros(
             input_tensor, scatter_dim, num_partitions, acc_dtype
         )
+        # Gate out-of-range indices to past-the-end so they fail bounds checks
+        # rather than landing in another partition's slice.
+        in_range = torch.ops.aten.logical_and.default(index >= 0, index < dim_size)
+        past_the_end = torch.ops.aten.full.default(
+            [],
+            expanded_shape[scatter_dim],
+            dtype=index.dtype,
+            device=index.device,
+            pin_memory=False,
+        )
+        adjusted_index = torch.ops.aten.where.self(
+            in_range, index + partition_offsets, past_the_end
+        )
+
         values = _as_dtype(values, acc_dtype)
         # Summing onto a zero buffer, so scatter_add serves all three source ops.
         scattered_buffer = torch.ops.aten.scatter_add.default(
