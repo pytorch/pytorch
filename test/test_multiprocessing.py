@@ -35,6 +35,7 @@ from torch.testing._internal.common_utils import (
     pidfd_getfd_errno,
     run_tests,
     set_warn_always_context,
+    skipIfCachingAllocatorDisabled,
     skipIfRocmVersionLessThan,
     slowTest,
     subtest,
@@ -893,6 +894,37 @@ class TestMultiprocessing(_MultiprocessingTestMixin, TestCase):
 @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
 class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    def test_cuda_ipc_without_memory_caching(self):
+        if torch.cuda.get_allocator_backend() != "native":
+            self.skipTest("requires the native CUDA allocator")
+
+        env = os.environ.copy()
+        env["PYTORCH_NO_CUDA_MEMORY_CACHING"] = "1"
+        _, stderr = self.run_process_no_exception(
+            """
+import torch
+from torch.multiprocessing.reductions import reduce_tensor
+
+reduce_tensor(torch.zeros(4, device="cuda"))
+""",
+            env=env,
+        )
+        self.assertIn(
+            "RuntimeError: Cannot share this CUDA tensor between processes "
+            "because memory caching is disabled",
+            stderr.decode(),
+        )
+
+    @skipIfCachingAllocatorDisabled
+    def test_cuda_ipc_previously_cached_allocation(self):
+        if torch.cuda.get_allocator_backend() != "native":
+            self.skipTest("requires the native CUDA allocator")
+
+        storage = torch.ones(4, device="cuda").untyped_storage()
+        with torch.cuda.caching_allocator_disabled():
+            handle = storage._share_device_()
+        torch.UntypedStorage._release_ipc_counter_device(handle[4], handle[5])
 
     def test_cuda_ipc_deprecated_aliases(self):
         storage = torch.ones(4, device="cuda").untyped_storage()
