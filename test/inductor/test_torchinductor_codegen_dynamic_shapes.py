@@ -719,6 +719,33 @@ if not TEST_WITH_ASAN:
                 assert_dynamic_dims=assert_dynamic_dims,
             )
 
+        def test_check_bounds_hoists_compound_symbolic_size(self, device):
+            from torch._inductor.utils import run_and_get_code
+            from torch.fx.experimental import _config as fx_config
+
+            def f(x, idx):
+                p = 1 + 15 * torch.sym_min(1, x.shape[0] // 64)
+                ws = torch.zeros(p, 16, device=x.device)
+                pid = torch.arange(x.shape[0], device=x.device) & (p - 1)
+                return ws.index_put_((pid, idx), x, accumulate=True)
+
+            x = torch.randn(128, device=device)
+            idx = torch.randint(0, 16, (128,), device=device)
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(idx, 0)
+            with fx_config.patch(backed_size_oblivious=True), torch.no_grad():
+                actual, codes = run_and_get_code(
+                    torch.compile(f, fullgraph=True), x, idx
+                )
+            expected = f(x, idx)
+            self.assertEqual(actual, expected)
+            assert_lines = [
+                line for line in codes[0].splitlines() if "device_assert" in line
+            ]
+            self.assertTrue(assert_lines)
+            for line in assert_lines:
+                self.assertNotIn("//", line)
+
     instantiate_device_type_tests(
         DynamicShapesCodegenGPUTests,
         globals(),
