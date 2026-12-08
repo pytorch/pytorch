@@ -6905,6 +6905,25 @@ static Tensor _norm_jvp(
   return result_t;
 }
 
+// Helper for {batch,layer}_norms below only
+// Computes (mean, invstd) of `input_p` over `dims` (keepdim) in the op math
+// dtype, as the kernels do. This is used instead of the kernels' saved
+// mean/invstd, which are non-differentiable outputs: they carry no tangent, so
+// consuming them silently drops the d(mean) and d(invstd) terms once the jvp
+// formula is itself differentiated.
+static std::tuple<Tensor, Tensor> _mean_invstd(
+    const Tensor& input_p,
+    IntArrayRef dims,
+    double eps) {
+  const auto opmath = at::toOpMathType(input_p.scalar_type());
+  auto [var_p, mean_p] = at::var_mean(
+      input_p.to(opmath),
+      dims,
+      /*correction=*/c10::Scalar(0),
+      /*keepdim=*/true);
+  return {std::move(mean_p), at::rsqrt(var_p + at::Scalar(eps))};
+}
+
 // Helper for {batch,layer,group}_norms below only
 // Computes the jvp for `input * weight + bias` where weight and bias may be
 // undefined Possibly modifies the input inplace
@@ -7005,29 +7024,26 @@ Tensor layer_norm_jvp(
     const Tensor& weight_t,
     const Tensor& bias_p,
     const Tensor& bias_t,
-    const Tensor& saved_mean,
-    const Tensor& saved_invstd,
-    c10::SymIntArrayRef normalized_shape) {
+    c10::SymIntArrayRef normalized_shape,
+    double eps) {
   auto dims = std::vector<int64_t>{};
-  auto view_size = input_t.sizes().vec();
   auto view_size_affine = input_t.sizes().vec();
 
   int64_t numel = 1;
-  for (const auto i : c10::irange(view_size.size())) {
-    if (i < view_size.size() - normalized_shape.size()) {
+  for (const auto i : c10::irange(view_size_affine.size())) {
+    if (i < view_size_affine.size() - normalized_shape.size()) {
       view_size_affine[i] = 1;
     } else {
       numel *= input_t.size(static_cast<int64_t>(i));
-      view_size[i] = 1;
       dims.push_back(static_cast<int64_t>(i));
     }
   }
-  auto mean_p = saved_mean.view(view_size);
-  auto invstd_p = saved_invstd.view(view_size);
+  auto [mean_p, invstd_p] = _mean_invstd(input_p, dims, eps);
   auto result_t = _norm_jvp(input_p, input_t, mean_p, invstd_p, dims, numel);
 
   std::optional<Tensor> result_p = weight_p.defined()
-      ? std::optional<Tensor>((input_p - mean_p) * invstd_p)
+      ? std::optional<Tensor>(
+            ((input_p - mean_p) * invstd_p).to(input_p.scalar_type()))
       : std::nullopt;
   return _affine_jvp(
       result_p,

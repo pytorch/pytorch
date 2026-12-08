@@ -119,10 +119,10 @@ def split(key: torch.Tensor, num: int = 2) -> torch.Tensor:
 def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     r"""Deterministically derive a new key by folding in an integer value.
 
-    ``data`` may be a Python ``int`` or a single-item ``uint64`` tensor on the
-    same device as ``key``. Note that passing ``data`` as a tensor prevents it
-    from being baked into a captured CUDA graph, so the graph can be replayed
-    with a different value without recapture.
+    ``data`` may be a Python ``int`` or a single-item ``uint64`` or ``int64``
+    tensor on the same device as ``key``. Note that passing ``data`` as a
+    tensor prevents it from being baked into a captured CUDA graph, so the graph
+    can be replayed with a different value without recapture.
 
     Equivalent to ``split(key, data + 1)[data]``, but more efficient when
     only a single derived key is needed. Useful for associating a key with
@@ -134,13 +134,10 @@ def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
-        data (int or Tensor): The value to fold into the key, interpreted as
-            uint64. An ``int`` must be within the inclusive range
-            ``[-0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff]``. Negative inputs
-            are remapped to positive values with the formula
-            ``0x1_0000_0000_0000_0000 + data``. A tensor must have dtype
-            ``uint64``, contain a single value, and reside on the same device
-            as ``key``.
+        data (int or Tensor): The value to fold in, within
+            ``[-2**63, 2**64 - 1]``. A value gives the same key whether passed
+            as an ``int``, ``uint64``, or ``int64``; negative values are
+            treated as ``2**64 + data``.
 
     Returns:
         A new key tensor with the same shape as ``key``.
