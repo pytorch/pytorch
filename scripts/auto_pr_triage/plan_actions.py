@@ -770,6 +770,23 @@ def find_engaged_maintainers(
     return engaged_maintainers
 
 
+def non_author_codepath_owners(
+    *, ownership: OwnershipResult, author_login: str
+) -> tuple[str, ...]:
+    """Return the codepath owners other than the author, whom planning requests.
+
+    The author cannot review their own PR, so a codepath match on the author
+    alone gives the PR no owner.
+    """
+
+    author_handle = f"@{author_login}".casefold()
+    return tuple(
+        owner
+        for owner in ownership.codepath_owners
+        if owner.casefold() != author_handle
+    )
+
+
 def existing_reviewers(snapshot: ReviewerSnapshot) -> ReviewerState | None:
     """Return who is pending, has reviewed, or was ever requested, if all were read."""
 
@@ -887,12 +904,13 @@ def gather_planner_input(
     requested = submitted = previously = without_push = None
     rosters: dict[str, tuple[str, ...]] | None = None
     admitted = facts.passes_intake or bool(ownership.bypass_intake_matches)
-    owners = ownership.codepath_owners or ownership.additional_owners
+    codepath = non_author_codepath_owners(
+        ownership=ownership, author_login=intake.author_login
+    )
+    owners = codepath or ownership.additional_owners
     pr = PullRequestRef(github=github, repo=args.repository, number=args.pr)
     # Codepath owners are requested whether or not the PR is admitted.
-    if ownership.codepath_owners or (
-        admitted and (owners or engagement_candidates(intake))
-    ):
+    if codepath or (admitted and (owners or engagement_candidates(intake))):
         try:
             state = fetch_reviewer_state(pr)
             requested = tuple(sorted(state.requested_reviewers))
@@ -1176,7 +1194,8 @@ def resolve_team_owner_reviewers(
     reviewer, and nobody new is asked; otherwise a roster member is picked at
     random, seeded by the PR (see pick_roster_member). Every reviewer picked here
     is optional: a failure skips it and records an incomplete reason instead of
-    raising.
+    raising. Unreadable reviewer state is such a failure even without additional
+    owners, because planning then cannot confirm that anyone is assigned.
     """
 
     intake = planner_input.intake
@@ -1184,14 +1203,14 @@ def resolve_team_owner_reviewers(
     ownership = planner_input.ownership
     snapshot = planner_input.reviewers
     team_owner_ids = ownership.additional_owners
-    if not team_owner_ids:
-        return TeamOwnerReviewers((), {}, ())
     # Without the reviewer state, coverage is unknown, so nothing is picked.
     existing = existing_reviewers(snapshot)
     if existing is None:
         error = snapshot.errors.get("reviewers", "reviewer state was not read")
-        reason = f"Reviewer state was unavailable ({error}), so additional owners were skipped."
+        reason = f"Reviewer state was unavailable ({error}), so no reviewer could be confirmed or picked."
         return TeamOwnerReviewers(team_owner_ids, {}, (reason,))
+    if not team_owner_ids:
+        return TeamOwnerReviewers((), {}, ())
     try:
         choices = select_team_owner_reviewers(
             identity=intake.identity,
@@ -1288,23 +1307,27 @@ def build_action_plan(
     2. A PR that is not admitted (fails intake, no bypass match): its codepath
        owners are requested, and plan_unadmitted decides; it is the only code
        that can mark a PR as missing an actionable issue.
-    3. An admitted PR with no codepath owners and no additional owners: nobody
-       is requested for ownership, so it is triaged only if a handoff reviewer
-       is engaged, whatever its concerns.
-    4. An admitted PR with owners: request its codepath owners
+    3. An admitted PR with no codepath owner other than the author and no
+       additional owners: nobody is requested for ownership, so it is triaged
+       only if a handoff reviewer is engaged, whatever its concerns.
+    4. An admitted PR with a codepath owner other than the author or with
+       additional owners: request its codepath owners
        (resolve_codepath_owner_reviewers), a reviewer for each additional owner
        (resolve_team_owner_reviewers), and the supporters and actionable
-       labelers. The decision is then the first that applies:
+       labelers. The decision is the first that applies:
        - incomplete, if any routing fell short;
-       - routed_untriaged, if a concern has no owner and there is no handoff
-         reviewer;
-       - otherwise triage.
+       - triage, if an owner or engaged maintainer other than the author is
+         assigned (requested now, already pending, or already reviewed), even
+         when some concerns have no owner: the assigned reviewers pull in
+         others for them, and the run's step summary lists them;
+       - otherwise kept_open: nobody is assigned, e.g. every owner was
+         requested before and removed themselves.
     Between exits 2 and 3, setup gathers what both admitted cases share: the
-    supporter and actionable-labeler candidates and whether there is a handoff
-    reviewer. Every candidate, on every exit, is filtered for anyone pending, who
-    has reviewed, or who was ever requested. An admitted PR still marked as
-    missing an actionable issue from an earlier run has the mark's labels
-    removed (see unmark_labels).
+    engaged maintainers (supporters, actionable labelers, and reviewers a
+    maintainer requested). Every candidate, on every exit, is filtered for anyone
+    pending, who has reviewed, or who was ever requested. An admitted PR still
+    marked as missing an actionable issue from an earlier run has the mark's
+    labels removed (see unmark_labels).
 
     incomplete_reasons is built once, right after admission, and any entry
     makes the plan incomplete. The explanation is log-only (None when there is
@@ -1351,13 +1374,19 @@ def build_action_plan(
         )
         return plan_unadmitted(planner_input=planner_input, why=why, requests=requests)
 
-    # The PR is admitted from here on. Additional owners get their reviewers
-    # from resolve_team_owner_reviewers, whose failures add incomplete reasons
-    # rather than raising. Any incomplete reason makes the plan incomplete:
-    # whatever routing was safe still happens, but the PR gets bot-triage-error
-    # instead of triaged. This is the complete list.
+    # The PR is admitted from here on. A codepath match on the author alone
+    # requests nobody, so such a PR is decided as one without owners.
+    non_author_owners = non_author_codepath_owners(
+        ownership=ownership, author_login=intake.author_login
+    )
+
+    # Additional owners get their reviewers from resolve_team_owner_reviewers,
+    # whose failures add incomplete reasons rather than raising. Any incomplete
+    # reason makes the plan incomplete: whatever routing was safe still
+    # happens, but the PR gets bot-triage-error instead of triaged. This is the
+    # complete list.
     team_owners = None
-    if ownership.codepath_owners or ownership.additional_owners:
+    if non_author_owners or ownership.additional_owners:
         team_owners = resolve_team_owner_reviewers(planner_input, codepath=codepath)
     routing_reasons = team_owners.incomplete_reasons if team_owners else ()
     incomplete_reasons = [*llm_reasons, *codepath.incomplete_reasons, *routing_reasons]
@@ -1366,21 +1395,16 @@ def build_action_plan(
     # candidates whether or not the PR has owners, and new_reviewer_requests
     # later drops every candidate already involved, whatever their reason.
     engaged_maintainers = find_engaged_maintainers(intake=intake, snapshot=snapshot)
-    # A handoff reviewer is trusted to pull in reviewers for uncovered concerns.
-    # A team that opted in through bypass intake is trusted like a supporter,
-    # so its chosen reviewer also counts.
-    chosen = team_owners.choices if team_owners else {}
-    has_handoff = bool(
-        facts.supporters
-        or facts.actionable_labelers
-        or facts.maintainer_requested_reviewers
-        or any(owner in chosen for owner in ownership.bypass_intake_matches)
-    )
 
-    # Exit 3: no codepath owners and no additional semantic owners, so nobody
-    # is requested for ownership, though supporters and actionable labelers
-    # still can be. The PR stays untriaged, unless there is a handoff reviewer.
+    # Exit 3: no codepath owner other than the author and no additional
+    # semantic owners, so nobody is requested for ownership, though supporters
+    # and actionable labelers still can be. The PR stays untriaged, unless
+    # there is a handoff reviewer.
     if team_owners is None:
+        # A handoff reviewer is trusted to pull in the reviewers the PR needs.
+        # Engaged maintainers exclude the author, who cannot hand off to
+        # themselves.
+        has_handoff = bool(engaged_maintainers)
         if incomplete_reasons:
             decision, labels = "incomplete", (BOT_TRIAGE_ERROR_LABEL,)
         elif has_handoff:
@@ -1410,8 +1434,9 @@ def build_action_plan(
             requests=requests,
         )
 
-    # Exit 4: owners exist. Request the codepath owners and each additional
-    # owner's chosen reviewer, through the same filter for anyone involved.
+    # Exit 4: a codepath owner other than the author or an additional owner
+    # exists. Request the codepath owners and each additional owner's chosen
+    # reviewer, through the same filter for anyone involved.
     requests = new_reviewer_requests(
         engaged_maintainers=engaged_maintainers,
         codepath_users=codepath.users,
@@ -1424,12 +1449,25 @@ def build_action_plan(
     )
     if owner_targets > MAX_REVIEW_REQUESTS:
         raise ValueError("review request exceeds Auto PR Triage's 15-target limit")
+    # Owners alone do not triage: a PR marked triaged with nobody assigned is
+    # never looked at again, e.g. when every owner was requested before and
+    # removed themselves. Only a request this run, or an owner's or engaged
+    # maintainer's pending request or review, counts; not unrelated review
+    # activity such as a bot's review. Unreadable reviewer state is already an
+    # incomplete reason.
+    owner_handles = {owner.casefold() for owner in non_author_owners} | {
+        choice.reviewer.casefold() for choice in team_owners.choices.values()
+    }
+    engaged_handles = {f"@{login}".casefold() for login, _ in engaged_maintainers}
+    assigned = bool(
+        requests or (owner_handles | engaged_handles) & existing.current_reviewers
+    )
     if incomplete_reasons:
         decision, status_labels = "incomplete", (BOT_TRIAGE_ERROR_LABEL,)
-    elif ownership.has_uncovered_concerns and not has_handoff:
-        decision, status_labels = "routed_untriaged", ()
-    else:
+    elif assigned:
         decision, status_labels = "triage", (TRIAGED_LABEL, BOT_TRIAGED_LABEL)
+    else:
+        decision, status_labels = "kept_open", ()
     for label_name in status_labels:
         require_label(snapshot=snapshot, label_name=label_name)
     plan = make_plan(

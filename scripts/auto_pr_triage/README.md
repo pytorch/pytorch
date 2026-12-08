@@ -10,9 +10,53 @@ docstrings describe how each stage works. This
 file keeps only what the code cannot show: goals, accepted tradeoffs, the
 reasons behind some rules, and operating notes.
 
-![Auto PR Triage decision flow](overview.svg)
+```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
+flowchart TD
+    ready["Open, non-draft PR targeting main<br/>without “no automated triage”"] --> own("Ownership analysis<br/>OWNERSHIP.yaml codepath owners, semantic owners, bypass intake")
+    own --> intake(Intake)
+    intake -- "fails policy, not triaged before" --> missing["Missing actionable issue<br/>“triaged”, “bot-triaged”, “missing actionable issue”"]
+    intake -- "fails policy, on a workflow rerun, already triaged,<br/>or with a too uncertain bypass claim" --> open["Kept open<br/>no labels"]
+    intake -- "fails policy, LLM failed" --> incomplete["Incomplete<br/>“bot-triage-error”"]
+    intake -- "passes policy" --> plan(Planning)
+    plan -- "owner other than the author,<br/>an owner or handoff reviewer assigned" --> triaged["Triaged<br/>“triaged”, “bot-triaged”, reviewers requested or already assigned"]
+    plan -- "owner other than the author,<br/>no owner or handoff reviewer assigned" --> open
+    plan -- "no owner other than the author,<br/>handoff reviewer engaged" --> triaged
+    plan -- "no owner other than the author,<br/>no handoff reviewer" --> open
+    plan -- "LLM failed, a team owner has no reviewer, or<br/>reviewer state is unreadable with an owner" --> incomplete
+    open --> manual(Manual triage) --> triaged
+    incomplete --> manual
+    classDef state fill:#f3f4f6,stroke:#6b7280,color:#000
+    classDef aiproc fill:#dbeafe,stroke:#2563eb,color:#000
+    classDef humanproc fill:#fef3c7,stroke:#d97706,color:#000
+    class ready,missing,open,triaged,incomplete state
+    class own,intake,plan aiproc
+    class manual humanproc
+```
 
-The editable source is [`overview.mmd`](overview.mmd).
+Rectangles are states. Rounded boxes are processes: blue for automated ones
+and orange for human ones. When several edges apply, Incomplete wins over the
+other outcomes, and Kept open wins over Missing actionable issue.
+
+- **Runs** when a PR is opened, reopened, marked ready for review, or pushed
+  to, or when `bot-retriage` is added. Every run plans against what earlier
+  runs and people did: codepath owners are requested on every outcome above,
+  even when the PR fails policy; nobody ever requested on the PR is asked
+  again; a triaged PR is never marked; and a marked PR that now passes policy
+  loses the mark (with its `triaged` and `bot-triaged`, unless this run triages
+  it).
+- **Passes policy**: it closes a same-repository issue marked `actionable`, the
+  author has triage+ permission, a triage+ maintainer took deliberate action on
+  it, it says "Supported by @login" for a triage+ maintainer, it says "Part of
+  #N" for an `actionable` issue, or a team's bypass intake criteria matched.
+- **Owners** are `OWNERSHIP.yaml` codepath matches plus LLM-suggested semantic
+  owners. A team owner ID is resolved through
+  `.github/auto-pr-triage/team_members.json`. A roster member already covering
+  the PR (a codepath owner this run requests, or a submitted, pending or
+  previously requested reviewer) satisfies it; otherwise a member is picked at
+  random, seeded by the PR.
+- **Handoff reviewer**: see "An assigned owner other than the author is
+  enough to triage" below.
 
 ## Goals and non-goals
 
@@ -31,7 +75,7 @@ The design aims to:
 It does not aim to:
 
 - judge whether a pull request is correct, useful, or ready to merge;
-- eliminate human triage when ownership is missing or uncertain;
+- eliminate human triage when no owner is found or nobody can be assigned;
 - provide a transactional view of GitHub state or automatically reconcile every
   change that occurs after analysis;
 - guarantee perfect semantic assignments or a perfectly even reviewer load; or
@@ -108,12 +152,30 @@ uncoordinated race-closing reads to apply.
   label and comment on most issues during triage, so that activity would admit
   any PR that merely mentions a triaged issue. Only the PR's own timeline is
   read.
+- **Label changes are not maintainer activity.** Labeling is how PRs are
+  routed and how this workflow records its outcome, so a maintainer removing
+  `bot-triage-error` to rerun, or applying `missing actionable issue`, would
+  otherwise admit the PR it was deciding against.
 - **Deployments are passive timeline events.** GitHub attributes a deployment
   to whoever triggered the workflow run, including this workflow's own
   environment-gated job, so it says nothing about deliberate maintainer action.
-- **Codepath and semantic owners are not handoff reviewers.** A path match can
-  come from an incidental edit and says nothing about an uncovered concern. A
-  team whose bypass intake matched does count, because it asked for these PRs.
+- **An assigned owner other than the author is enough to triage.** Once a
+  codepath or semantic owner other than the author is found and an owner or
+  handoff reviewer other than the author is assigned (requested by the run,
+  or already pending or reviewing), the PR is triaged even if some concerns
+  have no owner; the assigned reviewers pull in others for them, and the
+  run's step summary lists them. This accepts that a path match can come from
+  an incidental edit, leaving the main concern to a reviewer who has to
+  redirect it. Owners alone are not enough: if no owner can be requested
+  (each was requested before, perhaps removing themselves since, or lacks push
+  access) and no other owner or handoff reviewer is assigned, the PR is kept
+  open for a human, since a triaged PR is not looked at again.
+  Unrelated review activity, such as a bot's review, does not count. When no
+  owner other than the author is found, the PR is triaged only if a handoff
+  reviewer other than the author is engaged: a verified supporter, a
+  maintainer who labeled an `actionable` issue the PR closes or is "Part of",
+  or a triage+ reviewer whom another triage+ maintainer, not the author,
+  requested.
 - **Every pull request is triaged; no label authorizes a run.** Opening,
   reopening, marking ready, or pushing to a pull request starts a run, so anyone
   who opens a pull request can start one. Each run makes at most one LLM call
@@ -156,6 +218,14 @@ roster pick. The explanation reports each codepath owner's state: requested by
 this run, already pending, reviewed, requested before, without push access, or
 not requested because reviewer state couldn't be read.
 
+Planning triages a PR with owners only once someone is assigned: an owner or
+handoff reviewer requested by this run, already pending, or already reviewing.
+An owner who was requested before (perhaps removing themselves since) or lacks
+push access is not requested and does not count as assigned, so a PR whose
+owners are all like that stays open for a human. Unreadable reviewer state
+never triages a PR with owners: the plan is incomplete, or fails outright when
+there are supporters or actionable labelers to filter.
+
 ## Operating notes
 
 - **Prerequisites.** The default branch needs the workflow and composite action,
@@ -174,6 +244,8 @@ not requested because reviewer state couldn't be read.
   actionable issue: only its first attempt can, and a rerun leaves an unadmitted
   PR for a human. `bot-triage-error` stays until someone removes it; removing it
   isn't needed for the next run.
+- **PRs left by the removed `routed_untriaged` decision** have no outcome
+  label; their next push, or `bot-retriage`, applies the current rules.
 - **Opting out.** A PR labeled `no automated triage` is left as is: a run that
   starts while the label is present is a no-op, including codepath owner
   requests, and the PR stays in the manual triage queue. Adding the label
