@@ -209,6 +209,13 @@ class TestXpu(TestCase):
             device_properties.is_integrated_gpu,
             device_capability["is_integrated_gpu"],
         )
+        self.assertTrue(device_properties.gpu_hw_threads_per_eu > 0)
+        self.assertTrue(device_properties.gpu_eu_count_per_subslice > 0)
+        self.assertEqual(
+            device_properties.gpu_subslice_count,
+            device_properties.gpu_eu_count
+            // device_properties.gpu_eu_count_per_subslice,
+        )
 
     def test_get_device_capability(self):
         device_capability = torch.xpu.get_device_capability()
@@ -1011,6 +1018,62 @@ print(torch.xpu.is_initialized())
             self.assertEqual(
                 xpu_default_generator.get_state(), acc_default_generator.get_state()
             )
+
+    def test_philox_state_eager(self):
+        g = torch.Generator(device="xpu")
+        g.manual_seed(123)
+        seed_t, off_t, intra_t = g.philox_state(8)
+        self.assertEqual(seed_t.item(), g.initial_seed())
+        self.assertEqual(off_t.item(), 0)
+        self.assertEqual(intra_t.item(), 0)
+        for t in (seed_t, off_t, intra_t):
+            self.assertEqual(t.dtype, torch.int64)
+            self.assertEqual(t.shape, (1,))
+            self.assertEqual(t.device.type, "cpu")
+        self.assertEqual(g.get_offset(), 8)
+        g.philox_state(5)
+        self.assertEqual(g.get_offset(), 16)
+
+    def test_philox_state_composes_with_eager_ops(self):
+        g = torch.Generator(device="xpu")
+        g.manual_seed(0)
+        torch.rand(1000, device="xpu", generator=g)
+        off = g.get_offset()
+        g.philox_state(4)
+        b = torch.rand(1000, device="xpu", generator=g)
+        g.manual_seed(0)
+        g.set_offset(off + 4)
+        self.assertEqual(torch.rand(1000, device="xpu", generator=g), b)
+
+    def test_philox_state_graph_capture(self):
+        torch.rand(1, device="xpu")
+        g = torch.xpu.default_generators[0]
+        g.manual_seed(0)
+        graph = torch.xpu.XPUGraph()
+        s = torch.xpu.Stream()
+        with torch.xpu.stream(s):
+            graph.capture_begin()
+            seed_t, off_t, intra_t0 = g.philox_state(1)
+            _, _, intra_t1 = g.philox_state(5)
+            out = torch.rand(1000, device="xpu")
+            graph.capture_end()
+        torch.xpu.current_stream().wait_stream(s)
+
+        self.assertEqual(seed_t.device.type, "xpu")
+        self.assertEqual(off_t.device.type, "xpu")
+        self.assertEqual(intra_t0.item(), 0)
+        self.assertEqual(intra_t1.item(), 4)
+        ref_gen = torch.Generator(device="xpu")
+        ref_gen.manual_seed(g.initial_seed())
+        for _ in range(2):
+            offset_before = g.get_offset()
+            graph.replay()
+            self.assertEqual(seed_t.item(), g.initial_seed())
+            self.assertEqual(off_t.item(), offset_before)
+            # The rand captured after the reservations draws past them.
+            ref_gen.set_offset(off_t.item() + intra_t1.item() + 8)
+            self.assertEqual(out, torch.rand(1000, device="xpu", generator=ref_gen))
+            self.assertEqual(g.get_offset(), ref_gen.get_offset())
 
     def test_serialization_array_with_storage(self):
         x = torch.randn(5, 5).xpu()
