@@ -110,7 +110,7 @@ void CuptiActivityProfiler::enableGpuTracing() {
     if (cuptiAvailable_) {
       recordGpuVersions(cuptiVersion);
     } else {
-      cpuOnly_ = true;
+      gpuTracingSupported_ = false;
       VLOG(0) << "CUPTI unavailable; continuing with CPU-only profiling";
     }
   });
