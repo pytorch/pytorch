@@ -792,6 +792,23 @@ def forward(self, arg0_1, arg1_1, arg2_1):
                 t._spec.use_strided_shard_as_shard_order,
             )
 
+    def test_decomp_op_symbolic_strided_shard(self):
+        # The flattened dim supports the symbolic split factor; candidates on
+        # other dims can have undecidable shardability.
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        local = torch.randn(4, 8, 8, device=self.device_type)
+        x = DTensor.from_local(local, mesh, (Shard(1),), run_check=False)
+        torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=4)
+
+        def fn(x):
+            y = x.view(-1, 8)  # _StridedShard(0, split_factor=u0)
+            return torch.rsub(y, y)
+
+        out = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        expected = fn(x)
+        self.assertEqual(out.placements, expected.placements)
+        self.assertEqual(out.shape, expected.shape)
+
     def test_device_mesh_compile(self):
         def fn(x: DeviceMesh):
             # test size()
