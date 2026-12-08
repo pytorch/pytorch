@@ -950,7 +950,7 @@ def _run_itree(
     *,
     arch: _ItreeArch | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Launch each stage on x's device; split buffers are per field.
+    """Launch each stage on x's device; split buffers are per field (split_partials).
 
     Callers check that the device is current. `arch` replaces the device's policy and
     must be the profile `itree` was planned with, since it also builds the combine.
