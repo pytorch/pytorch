@@ -15305,6 +15305,11 @@ class TestGDS(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "transfers at most"):
                     transfer(storage)
 
+    @skipIfRocmVersionInRange(
+        [10, 3],
+        [10, 5],
+        "GDS async transfer could deadlock due to reduced number of hardware queues",
+    )
     def test_gds_async_stream_ordered(self):
         # The transfers run on the current (side) stream after the kernels that
         # produce src.
