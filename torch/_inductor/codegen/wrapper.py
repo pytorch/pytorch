@@ -2633,6 +2633,11 @@ class PythonWrapperCodegen(CodeGen):
         self.multi_kernel_state = MultiKernelState()
         self.already_codegened_subgraphs: OrderedSet[str] = OrderedSet()
         self.allocated_workspaces: dict[str, Any] = {}
+        self._fx_capture_tracker = None
+        if config.kernel_fx_capture.enabled:
+            from ..kernel_fx_capture import maybe_create_fx_capture_tracker
+
+            self._fx_capture_tracker = maybe_create_fx_capture_tracker(self)
 
         # intermediate tensor value printing utility
         self.debug_printer = DebugPrinterManager(
@@ -3560,8 +3565,12 @@ class PythonWrapperCodegen(CodeGen):
             custom_codegen = CUSTOM_EXTERN_KERNEL_CODEGEN[op_name].python
             if custom_codegen is not None:
                 custom_codegen(node, self.writeline)
+                if self._fx_capture_tracker is not None:
+                    self._fx_capture_tracker.emit_node_checkpoint(node, "fallback_kernel")
                 return
         self.writeline(ExternKernelAllocLine(self, node))
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_node_checkpoint(node, "fallback_kernel")
 
     def generate_extern_kernel_multi_out(self, node: ir.ExternKernelMultiOut) -> None:
         """Generate .out() call with pre-allocated output buffers."""
@@ -3571,6 +3580,11 @@ class PythonWrapperCodegen(CodeGen):
         for out_node in node.out_variant_output_nodes:
             if isinstance(out_node.layout, ir.Layout):
                 out_node.codegen_size_asserts(self)
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_node_checkpoint(
+                node, "extern_kernel_multi_out", defines_var=False,
+                extra_buffers=node.out_variant_output_nodes,
+            )
 
     def generate_extern_kernel_alloc(self, node: ir.ExternKernelAlloc):
         node.codegen_comment(self)
@@ -3578,6 +3592,8 @@ class PythonWrapperCodegen(CodeGen):
         if isinstance(node.layout, ir.Layout):
             node.codegen_size_asserts(self)
         self.codegen_free_unused_outputs(node)
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_node_checkpoint(node, "extern_kernel_alloc")
 
     def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
         # If it's a NoneLayout then the extern_kernel should essentially be
@@ -3621,6 +3637,10 @@ class PythonWrapperCodegen(CodeGen):
     ) -> None:
         node.codegen_comment(self)
         self.writeline(ExternKernelOutLine(self, node))
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_node_checkpoint(
+                node, "extern_kernel_out", defines_var=False
+            )
 
     def _generate_extern_kernel_out_helper(
         self,
@@ -3718,6 +3738,8 @@ class PythonWrapperCodegen(CodeGen):
 
     def generate_scatter_fallback(self, node: ir.ScatterFallback):
         self.writeline(ScatterFallbackLine(self, node))
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_node_checkpoint(node, "scatter_fallback")
 
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
         """The name the scatter fallback is emitted under, given the name the
@@ -3784,6 +3806,8 @@ class PythonWrapperCodegen(CodeGen):
                 indices.append(None)
 
         self.writeline(IndexPutFallbackLine(self, node, indices))
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_node_checkpoint(node, "index_put_fallback")
 
     def _generate_index_put_fallback(self, kernel, x, indices, values, accumulate):
         indices_str = f"[{', '.join(indices)}]"
@@ -3800,6 +3824,10 @@ class PythonWrapperCodegen(CodeGen):
         outputs: Sequence[ir.Buffer],
     ) -> None:
         self.writeline(f"{buf_name} = {python_kernel_name}({', '.join(get_args())})")
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_checkpoint(
+                python_kernel_name or "fallback_runtime", outputs, (buf_name,)
+            )
 
     def generate(self, is_inference):
         with dynamo_timed("PythonWrapperCodegen.generate"):
@@ -4097,6 +4125,8 @@ class PythonWrapperCodegen(CodeGen):
             if config.allow_buffer_reuse:
                 self.estimate_peak = EfficientPeakEstimate()
             self.memory_plan_reuse()
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.finalize_wrapper_lines()
 
     def maybe_emit_replacement_aliases(
         self,
@@ -4489,6 +4519,10 @@ class PythonWrapperCodegen(CodeGen):
         result_name = node.get_name()
         arg_name = node.input_name(0)
         self.writeline(MultiOutputLine(self, result_name, arg_name, node.indices))
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_checkpoint(
+                f"multi_output_{result_name}", (node,), (result_name,)
+            )
 
     def codegen_dynamic_select_index(self, node, clamp):
         index_str = f"{node.index} + {node.size} if {node.index} < 0 else {node.index}"
@@ -5872,6 +5906,8 @@ class PythonWrapperCodegen(CodeGen):
             self.writeline(AnnotatedKernelCallLine(kernel_line, module_fqn))
         else:
             self.writeline(kernel_line)
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.emit_checkpoint(kernel_name)
 
     def _generate_kernel_call_helper(
         self,
@@ -6391,6 +6427,8 @@ class PythonWrapperCodegen(CodeGen):
             or isinstance(buffer, (ir.DonatedBuffer, ir.SubgraphBuffer, ir.InputBuffer))
         ):
             return
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.record_pending(buffer)
         self.allocated.add(name)
         if (
             isinstance(
@@ -6494,6 +6532,8 @@ class PythonWrapperCodegen(CodeGen):
         )
 
     def codegen_inplace_reuse(self, input_buffer: ir.Buffer, output_buffer: ir.Buffer):
+        if self._fx_capture_tracker is not None:
+            self._fx_capture_tracker.record_pending(output_buffer)
         if not can_match_buffer_size(input_buffer, output_buffer):
             raise AssertionError(
                 "expected input_buffer and output_buffer sizes to match"
