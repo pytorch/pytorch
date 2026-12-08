@@ -51,6 +51,10 @@ from torch._inductor.heuristics.registry import (
     get_registered_heuristic_class,
     override_template_heuristics,
 )
+from torch._inductor.heuristics.template.decompose_k import (
+    decompose_k_split_bounds,
+    filter_decompose_k_splits,
+)
 from torch._inductor.heuristics.template.triton import (
     BlackwellGPUGemmConfig,
     CUDAMMTemplateConfigHeuristic,
@@ -59,6 +63,7 @@ from torch._inductor.heuristics.template.triton import (
     get_shared_memory_checker_opts,
     ROCmMMTemplateConfigHeuristic,
     XPUMMTemplateConfigHeuristic,
+    XPUPersistentMMTemplateConfigHeuristic,
     XPUPersistentTMATemplateConfigHeuristic,
 )
 from torch._inductor.ir import Buffer, ChoiceCaller, FixedLayout, FlexibleLayout
@@ -113,6 +118,7 @@ from torch.utils._triton import (
 
 
 aten = torch.ops.aten
+from torch._inductor.codegen.cuda.cuda_env import is_datacenter_blackwell_arch
 from torch._inductor.mock_cache import global_stats, PatchCaches, Stats
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache, get_k_splits, run_and_get_code
@@ -335,6 +341,248 @@ class TestMaxAutotune(TestCase):
         ).check(write_api).run(code[0])
 
         torch.testing.assert_close(c_actual, c_expected, atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
+    @parametrize("a_transposed", (False, True))
+    @parametrize("b_transposed", (False, True))
+    @parametrize("dynamic", (False, True))
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_max_autotune_xpu_mm_templates(
+        self,
+        template: str,
+        a_transposed: bool,
+        b_transposed: bool,
+        dynamic: bool,
+        dtype: torch.dtype,
+    ):
+        from torch.xpu._utils import XPUArch
+
+        def mm(a, b):
+            if a_transposed:
+                a = a.T
+            if b_transposed:
+                b = b.T
+            return torch.mm(a, b)
+
+        # Multiples of 8 keep every orientation 16-byte aligned; no tile multiples.
+        M, N, K = 168, 248, 88
+        a = torch.randn(
+            *((K, M) if a_transposed else (M, K)), dtype=dtype, device=GPU_TYPE
+        )
+        b = torch.randn(
+            *((N, K) if b_transposed else (K, N)), dtype=dtype, device=GPU_TYPE
+        )
+
+        # The templates are gated to Xe2 or later; force it so CI on PVC runs them.
+        with (
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(torch.compile(mm, dynamic=dynamic), a, b)
+
+        checker = (
+            FileCheck()
+            .check("triton_tem_fused_mm")
+            .check("triton.language.make_tensor_descriptor")
+            .check("tl.load_tensor_descriptor")
+        )
+        checker.run(code[0])
+        torch.testing.assert_close(c_actual, mm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_persistent_mm_executes_barrier(self):
+        from torch.xpu._utils import XPUArch
+
+        M, N, K = 168, 248, 88
+        a = torch.randn((M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+
+        # A threshold of 1 makes the runtime barrier condition true for these
+        # non-empty matrices, exercising the barrier path in the executed kernel.
+        with (
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            mock.patch.object(
+                XPUPersistentMMTemplateConfigHeuristic,
+                "TILE_BARRIER_MIN_K_STEPS",
+                1,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": "mm_xpu_persistent",
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(torch.compile(torch.mm), a, b)
+
+        # The default threshold also emits the barrier, so check the patched value.
+        FileCheck().check_regex(r"TILE_BARRIER_MIN_K_STEPS : tl.constexpr = 1\b").check(
+            "tl.debug_barrier"
+        ).run(code[0])
+        torch.testing.assert_close(c_actual, torch.mm(a, b), atol=1e-2, rtol=1e-2)
+
+    def _compile_mm_with_xpu_templates_toggled(self, a, b, record_choice):
+        """Compile mm on Xe2 with the XPU templates on and off; returns the outputs."""
+        from torch.xpu._utils import XPUArch
+
+        results = {}
+        for enable_xpu_templates in (True, False):
+
+            def record_choices(choices, enabled=enable_xpu_templates):
+                for choice in choices:
+                    record_choice(enabled, choice)
+                return choices
+
+            add_preprocessing_fn(record_choices)
+            try:
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    mock.patch(
+                        "torch.xpu._utils.get_xpu_arch",
+                        return_value=XPUArch.Xe2,
+                    ),
+                    config.patch(
+                        {
+                            "max_autotune": True,
+                            "triton.native_matmul": False,
+                            "triton.enable_xpu_mm_templates": enable_xpu_templates,
+                        }
+                    ),
+                ):
+                    results[enable_xpu_templates] = torch.compile(
+                        lambda x, y: torch.mm(x, y)
+                    )(a, b)
+            finally:
+                clear_preprocessing_fns(clear_defaults=False)
+        return results
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_mm_templates_reject_misaligned_k(self):
+        M, N, K = 168, 248, 90
+        a = torch.randn((M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        triton_mm_choices: dict[bool, list[str]] = {True: [], False: []}
+        triton_mm_choice_names: dict[bool, list[str]] = {True: [], False: []}
+
+        def record_choice(enabled, choice):
+            if choice.name.startswith("triton_mm"):
+                triton_mm_choice_names[enabled].append(choice.name)
+                triton_mm_choices[enabled].append(choice.description)
+
+        results = self._compile_mm_with_xpu_templates_toggled(a, b, record_choice)
+
+        self.assertTrue(triton_mm_choices[True])
+        self.assertFalse(
+            any("mm_xpu_" in name for name in triton_mm_choice_names[True]),
+            triton_mm_choice_names[True],
+        )
+        self.assertEqual(
+            sorted(triton_mm_choices[True]),
+            sorted(triton_mm_choices[False]),
+        )
+        torch.testing.assert_close(results[True], a @ b, atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_mm_templates_aoti_dynamic_k(self):
+        from torch._inductor import aoti_compile_and_package, aoti_load_package
+        from torch.xpu._utils import XPUArch
+
+        class Mm(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        a = torch.randn(168, 88, dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn(88, 248, dtype=torch.bfloat16, device=GPU_TYPE)
+        k = torch.export.Dim("k", min=16, max=4096)
+        ep = torch.export.export(
+            Mm(), (a, b), dynamic_shapes={"a": {1: k}, "b": {0: k}}
+        )
+        names: list[str] = []
+
+        def record_choices(choices):
+            names.extend(choice.name for choice in choices)
+            return choices
+
+        add_preprocessing_fn(record_choices)
+        try:
+            with (
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch({"max_autotune": True, "triton.native_matmul": False}),
+            ):
+                fn = aoti_load_package(aoti_compile_and_package(ep))
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        # AOTI can't check at runtime that K is aligned, so no descriptor template.
+        self.assertTrue(names)
+        self.assertFalse(any("mm_xpu_" in name for name in names), names)
+        a = torch.randn(168, 90, dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn(90, 248, dtype=torch.bfloat16, device=GPU_TYPE)
+        torch.testing.assert_close(fn(a, b), a @ b, atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_max_autotune_xpu_mm_templates_prune_triton_mm(self, dtype: torch.dtype):
+        # Every companion tile fits these sizes, so shape scaling leaves them as is.
+        M, N, K = 168, 248, 88
+        a = torch.randn((M, K), dtype=dtype, device=GPU_TYPE)
+        b = torch.randn((K, N), dtype=dtype, device=GPU_TYPE)
+        triton_mm_configs: dict[bool, set[tuple[str, int, int]]] = {
+            True: set(),
+            False: set(),
+        }
+        xpu_template_names: dict[bool, set[str]] = {True: set(), False: set()}
+
+        def record_choice(enabled, choice):
+            if not choice.name.startswith("triton_mm"):
+                return
+            if "mm_xpu_" in choice.name:
+                xpu_template_names[enabled].add(choice.name.rsplit("_", 1)[0])
+                return
+            info = choice.info_dict()
+            triton_mm_configs[enabled].add(
+                (info["tile_shape"], info["num_stages"], info["num_warps"])
+            )
+
+        self._compile_mm_with_xpu_templates_toggled(a, b, record_choice)
+
+        # tile_shape is logged as str((BLOCK_M, BLOCK_K, BLOCK_N)).
+        companion_configs = {
+            (str((c.block_m, c.block_k, c.block_n)), c.num_stages, c.num_warps)
+            for c in XPUMMTemplateConfigHeuristic.xpu_template_companion_configs
+        }
+        self.assertEqual(
+            xpu_template_names[True],
+            {"triton_mm_xpu_persistent", "triton_mm_xpu_non_persistent"},
+        )
+        self.assertFalse(xpu_template_names[False])
+        # With the XPU templates, triton_mm keeps exactly the companion configs.
+        self.assertEqual(triton_mm_configs[True], companion_configs)
+        # Without them, the default pool is untouched and strictly larger.
+        self.assertTrue(companion_configs < triton_mm_configs[False])
 
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
@@ -1191,6 +1439,32 @@ class TestMaxAutotune(TestCase):
 
         self.assertEqual(compiled_out, eager_out)
 
+    @parametrize("beta", (0, 1))
+    @config.patch(
+        {
+            "max_autotune": True,
+            "test_configs.force_extern_kernel_in_multi_template": True,
+            "triton.native_matmul": False,
+        }
+    )
+    def test_addmm_strided_bias_extern_fallback(self, beta):
+        # A strided bias makes realize_inputs copy it.
+        bias = torch.randn(64, device=GPU_TYPE)[::2]
+        x = torch.randn(16, 8, device=GPU_TYPE)
+        y = torch.randn(8, 32, device=GPU_TYPE)
+
+        compiled_out, code = run_and_get_code(
+            torch.compile(torch.addmm), bias, x, y, beta=beta
+        )
+
+        self.assertEqual(compiled_out, torch.addmm(bias, x, y, beta=beta))
+        addmm_call = (
+            f"aoti_torch_{GPU_TYPE}_addmm_out"
+            if config.cpp_wrapper
+            else "extern_kernels.addmm"
+        )
+        FileCheck().check(addmm_call).run(code[0])
+
     @fresh_cache()
     def test_addmm_1d_bias_no_reinterpret_tensor(self):
         """
@@ -1952,6 +2226,345 @@ class TestMaxAutotune(TestCase):
         expected = precision == "tf32" and torch.cuda.is_tf32_supported()
         self.assertIn(f"ALLOW_TF32 : tl.constexpr = {expected}", code[0])
 
+    def _compile_mm_counting(self, fn, b, mark):
+        # Unlike run_and_get_code, this keeps Dynamo's cache across calls so
+        # recompiles show up in frame_count.
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=cnt)
+
+        def run(m):
+            a = torch.randn(
+                *b.shape[:-2], m, b.shape[-2], device=GPU_TYPE, dtype=b.dtype
+            )
+            mark(a, a.dim() - 2)
+            codes = []
+            with mock.patch.object(GraphLowering, "save_output_code", codes.append):
+                out = compiled(a, b)
+            ref = fn(a.double(), b.double())
+            err = ((out.double() - ref).abs().max() / ref.abs().max()).item()
+            return err, codes
+
+        return cnt, run
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @parametrize("op", ("mm", "bmm"))
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": False,
+        }
+    )
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_dynamic_m(self, op):
+        # A backed dynamic M follows its hint through the TF32 size gate and is
+        # guarded, so only crossing M >= 16 recompiles.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        fn = torch.mm if op == "mm" else torch.bmm
+        b = torch.randn(*(() if op == "mm" else (2,)), 512, 512, device=GPU_TYPE)
+        cnt, run = self._compile_mm_counting(fn, b, torch._dynamo.mark_dynamic)
+
+        err, codes = run(1024)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = True", codes[0])
+        self.assertLess(err, 1e-2)
+        for m in (512, 2048):
+            err, codes = run(m)
+            self.assertEqual(codes, [])
+            self.assertLess(err, 1e-2)
+        self.assertEqual(cnt.frame_count, 1)
+
+        err, codes = run(8)
+        self.assertEqual(cnt.frame_count, 2)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+        self.assertLessEqual(err, 1e-5)
+        for m in (4, 1024):
+            run(m)
+        self.assertEqual(cnt.frame_count, 2)
+
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": False,
+        }
+    )
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_dynamic_m_ieee_no_guard(self):
+        # With TF32 off the size gate is skipped, so it adds no guard.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
+        b = torch.randn(512, 512, device=GPU_TYPE)
+        cnt, run = self._compile_mm_counting(torch.mm, b, torch._dynamo.mark_dynamic)
+        err, codes = run(1024)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+        self.assertLessEqual(err, 1e-5)
+        err, codes = run(8)
+        self.assertEqual(codes, [])
+        self.assertLessEqual(err, 1e-5)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @parametrize("op", ("mm", "bmm"))
+    @config.patch({"test_configs.max_mm_configs": 1, "fx_graph_cache": False})
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_dynamic_m_bf16_no_guard(self, op):
+        # ALLOW_TF32 only affects fp32 dots, so bf16 adds no guard even with TF32 on.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        fn = torch.mm if op == "mm" else torch.bmm
+        b = torch.randn(
+            *(() if op == "mm" else (2,)),
+            512,
+            512,
+            device=GPU_TYPE,
+            dtype=torch.bfloat16,
+        )
+        with config.patch(max_autotune=True):
+            cnt, run = self._compile_mm_counting(fn, b, torch._dynamo.mark_dynamic)
+            for m in (1024, 8, 2048):
+                run(m)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @parametrize("sm10x", (False, True))
+    @parametrize(
+        "n,expected_default,expected_sm10x",
+        ((32, False, False), (128, False, True), (512, True, True)),
+    )
+    @config.patch({"max_autotune": True, "bmm_shared_a": True, "fx_graph_cache": False})
+    @recover_orig_fp32_precision
+    def test_bmm_shared_a_allow_tf32_uses_gate(
+        self, sm10x, n, expected_default, expected_sm10x
+    ):
+        # The shared-A template goes through the same TF32 gate as the other
+        # GEMM templates instead of the raw backend flag.
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        offered = []
+        maybe_append_choice = TritonTemplate.maybe_append_choice
+
+        def record(template, choices, **kwargs):
+            if template.name == "bmm_shared_a":
+                offered.append(kwargs["ALLOW_TF32"])
+            return maybe_append_choice(template, choices, **kwargs)
+
+        a = torch.randn(1, 1024, n, device=GPU_TYPE)
+        b = torch.randn(64, n, n, device=GPU_TYPE)
+        heuristics = "torch._inductor.heuristics.template.triton"
+        with (
+            mock.patch.object(TritonTemplate, "maybe_append_choice", record),
+            mock.patch(
+                f"{heuristics}._cuda_tf32_major", return_value=10 if sm10x else 9
+            ),
+        ):
+            torch._dynamo.reset()
+            torch.compile(lambda a, b: torch.bmm(a.expand(64, -1, -1), b))(a, b)
+        self.assertTrue(offered)
+        self.assertEqual(set(offered), {expected_sm10x if sm10x else expected_default})
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": False,
+        }
+    )
+    @recover_orig_fp32_precision
+    def test_bmm_allow_tf32_dynamic_n_bounded_range(self):
+        # On SM10x a bounded N range spanning a threshold takes the proof path:
+        # no TF32, no ConstraintViolationError, no recompile.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled = torch.compile(torch.bmm, backend=cnt)
+        a = torch.randn(4, 1024, 512, device=GPU_TYPE)
+        heuristics = "torch._inductor.heuristics.template.triton"
+        codes = []
+        with (
+            mock.patch(f"{heuristics}._cuda_tf32_major", return_value=10),
+            mock.patch.object(GraphLowering, "save_output_code", codes.append),
+        ):
+            for n in (128, 96, 400):
+                b = torch.randn(4, 512, n, device=GPU_TYPE)
+                torch._dynamo.mark_dynamic(b, 2, min=17, max=500)
+                out = compiled(a, b)
+                self.assertEqual(out, torch.bmm(a, b), atol=1e-1, rtol=1e-2)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": False,
+        }
+    )
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_dynamic_m_bounded_range(self):
+        # A guard would narrow the user's [2, 4096] range, so the gate needs a
+        # proof: no TF32, no ConstraintViolationError, no recompile.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        b = torch.randn(512, 512, device=GPU_TYPE)
+
+        def mark(t, dim):
+            torch._dynamo.mark_dynamic(t, dim, min=2, max=4096)
+
+        cnt, run = self._compile_mm_counting(torch.mm, b, mark)
+        err, codes = run(1024)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+        self.assertLessEqual(err, 1e-5)
+        for m in (8, 2048):
+            run(m)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @parametrize("min_m", (2, 4))
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": False,
+            # Otherwise the 32-bit indexing guard narrows the min-only range
+            # first and raises ConstraintViolationError on main too.
+            "avoid_32bit_indexing_guards": True,
+        }
+    )
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_dynamic_m_min_only(self, min_m):
+        # A min-only range [min_m, inf) has no finite upper bound, but a guard
+        # would still narrow the user's min, so the gate needs a proof here too.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        b = torch.randn(512, 512, device=GPU_TYPE)
+
+        def mark(t, dim):
+            torch._dynamo.mark_dynamic(t, dim, min=min_m)
+
+        cnt, run = self._compile_mm_counting(torch.mm, b, mark)
+        err, codes = run(1024)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+        self.assertLessEqual(err, 1e-5)
+        for m in (8, 2048):
+            run(m)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @parametrize("user_range", ((2, 4096), (2, None)))
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": True,
+            "avoid_32bit_indexing_guards": True,
+        }
+    )
+    @torch._functorch.config.patch(enable_autograd_cache=True)
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_user_range_skips_guarded_cache_entry(self, user_range):
+        # A plain mark_dynamic compile caches TF32 with an `M >= 16` guard. A
+        # later compile with a user min/max must not reuse it: replaying that
+        # guard would narrow the user's range and raise ConstraintViolationError.
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        b = torch.randn(512, 512, device=GPU_TYPE)
+        lo, hi = user_range
+
+        def mark(t, dim):
+            torch._dynamo.mark_dynamic(t, dim, min=lo, max=hi)
+
+        with fresh_cache():
+            torch._dynamo.reset()
+            _, run = self._compile_mm_counting(torch.mm, b, torch._dynamo.mark_dynamic)
+            _, codes = run(1024)
+            self.assertIn("ALLOW_TF32 : tl.constexpr = True", codes[0])
+
+            torch._dynamo.reset()
+            counters.clear()
+            cnt, run = self._compile_mm_counting(torch.mm, b, mark)
+            err, codes = run(1024)
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
+            self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+            self.assertLessEqual(err, 1e-5)
+            run(8)
+            self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.is_tf32_supported(), "requires TF32"
+    )
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @config.patch({"max_autotune": False, "fx_graph_cache": False})
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_dynamic_m_default_mode_no_guard(self):
+        # Without max-autotune no GEMM template runs, so the gate adds no guard.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        b = torch.randn(2, 512, 512, device=GPU_TYPE)
+        cnt, run = self._compile_mm_counting(torch.bmm, b, torch._dynamo.mark_dynamic)
+        for m in (1024, 8, 2048):
+            run(m)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @skipIfRocm
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "test_configs.max_mm_configs": 1,
+            "fx_graph_cache": False,
+        }
+    )
+    @recover_orig_fp32_precision
+    def test_mm_allow_tf32_unbacked_m(self):
+        # An unbacked M can't be guarded, so the gate falls back to no TF32.
+        torch._dynamo.reset()
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        b = torch.randn(512, 512, device=GPU_TYPE)
+        mark = torch._dynamo.decorators.mark_unbacked
+        _, run = self._compile_mm_counting(torch.mm, b, mark)
+        err, codes = run(1024)
+        self.assertIn("ALLOW_TF32 : tl.constexpr = False", codes[0])
+        self.assertLessEqual(err, 1e-5)
+
     def test_non_contiguous_input_mm(self):
         """
         Make sure the triton template can work with non-contiguous inputs without crash.
@@ -2129,6 +2742,106 @@ class TestMaxAutotune(TestCase):
         config.triton.native_matmul,
         "ignore decompose_k when native matmul codegen",
     )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "ATEN,TRITON",
+            "comprehensive_padding": False,
+            "shape_padding": False,
+            "triton.num_decompose_k_splits": 10,
+        }
+    )
+    @parametrize("in_pool", [True, False])
+    def test_max_autotune_decompose_k_compile_failure(self, in_pool):
+        from triton.compiler.errors import CompilationError
+
+        from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
+        from torch._inductor.compile_worker.subproc_pool import (
+            SubprocException,
+            SubprocMain,
+            SubprocPickler,
+        )
+
+        # Build the SubprocException a pool worker sends back when the job
+        # raises, by running the worker's job wrapper in process. Skip pickling
+        # so the job can be a closure.
+        class NoPickle(SubprocPickler):
+            def dumps(self, obj):
+                return obj
+
+            def loads(self, data):
+                return data
+
+        def job():
+            raise RuntimeError("injected compile failure")
+
+        info = SubprocMain.do_job(NoPickle(), 0, job)
+        # A kernel failing in a pool worker, or in process.
+        exc = (
+            SubprocException(info.details, "triton_tem_fused_0")
+            if in_pool
+            else CompilationError(None, None, "injected compile failure")
+        )
+        a, b = self._make_matrices(
+            32, 32768, 32, dtype=torch.float32, device=GPU_TYPE, requires_grad=False
+        )
+        with mock.patch.object(
+            SubgraphChoiceCaller,
+            "_compile_for_benchmarking",
+            side_effect=exc,
+        ) as compile_mock:
+            out, code = run_and_get_code(torch.compile(lambda a, b: a @ b), a, b)
+        self.assertTrue(compile_mock.called)
+        FileCheck().check_not("decompose_k").run(code[0])
+        torch.testing.assert_close(out, a @ b, atol=1e-3, rtol=1e-3)
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "ATEN,TRITON",
+            "comprehensive_padding": False,
+            "shape_padding": False,
+            "triton.num_decompose_k_splits": 10,
+        }
+    )
+    def test_max_autotune_decompose_k_lowering_bug_propagates(self):
+        # Only kernel compile failures drop a subgraph choice; a bug in its
+        # lowering, or a failure of the compile pool itself, still fails the
+        # compile.
+        from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
+        from torch._inductor.compile_worker.subproc_pool import SubprocException
+
+        a, b = self._make_matrices(
+            32, 32768, 32, dtype=torch.float32, device=GPU_TYPE, requires_grad=False
+        )
+        for exc in (
+            KeyError("injected lowering bug"),
+            SubprocException("SubprocPool failed to deliver a result for job 0"),
+        ):
+            with self.subTest(type(exc).__name__):
+                torch._dynamo.reset()
+                with mock.patch.object(
+                    SubgraphChoiceCaller, "_compile_for_benchmarking", side_effect=exc
+                ):
+                    with self.assertRaisesRegex(
+                        Exception, "injected lowering bug|failed to deliver a result"
+                    ):
+                        torch.compile(lambda a, b: a @ b)(a, b)
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
     @parametrize("dynamic", (True, False))
     @parametrize("dtype", (torch.float16, torch.bfloat16))
     @parametrize("sizes", ((32, 32, 32768), (64, 128, 200000), (64, 64, 177147)))
@@ -2284,9 +2997,9 @@ class TestMaxAutotune(TestCase):
     ):
         """Run x.t() @ y with x: (K, M), y: (K, N) for each K, K dynamic from the
         first call. K is passed as (K // k_multiple, k_multiple), so K =
-        k_multiple * s0. weak_mark uses maybe_mark_dynamic, whose range is a
-        warn-only constraint. Returns the frame count and the autotune choice
-        names."""
+        k_multiple * s0. dynamic_k=None keeps the flag's default. weak_mark uses
+        maybe_mark_dynamic, whose range is a warn-only constraint. Returns the
+        frame count and the autotune choice names."""
         M, N = mn
         names: list[str] = []
 
@@ -2298,6 +3011,15 @@ class TestMaxAutotune(TestCase):
                 ] or choices
             return choices
 
+        patches = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "ATEN,TRITON",
+            "test_configs.max_mm_configs": 1,
+            "triton.num_decompose_k_splits": 4,
+            "triton.decompose_k_threshold": 32,
+        }
+        if dynamic_k is not None:
+            patches["triton.decompose_k_dynamic_k"] = dynamic_k
         torch._dynamo.reset()
         cnt = CompileCounterWithBackend("inductor")
         compiled = torch.compile(
@@ -2305,18 +3027,7 @@ class TestMaxAutotune(TestCase):
         )
         add_preprocessing_fn(record)
         try:
-            with (
-                tf32_off(),
-                config.patch(
-                    {
-                        "max_autotune": True,
-                        "max_autotune_gemm_backends": "ATEN,TRITON",
-                        "test_configs.max_mm_configs": 1,
-                        "triton.num_decompose_k_splits": 4,
-                        "triton.decompose_k_dynamic_k": dynamic_k,
-                    }
-                ),
-            ):
+            with tf32_off(), config.patch(patches):
                 for i, k in enumerate(ks):
                     x = torch.randn(k // k_multiple, k_multiple, M, device=GPU_TYPE)
                     y = torch.randn(k // k_multiple, k_multiple, N, device=GPU_TYPE)
@@ -2385,8 +3096,8 @@ class TestMaxAutotune(TestCase):
     )
     def test_decompose_k_dynamic_k_needs_a_dividing_split(self):
         """A dynamic K that no split is known to divide gets no decompose_k and
-        no guard."""
-        frames, names = self._compile_dynamic_k_mm((16391, 20011), k_multiple=1)
+        no guard, so a K below the threshold (2048) reuses the graph."""
+        frames, names = self._compile_dynamic_k_mm((16391, 20011, 1031), k_multiple=1)
         self.assertEqual(frames, 1)
         self.assertFalse(any(n.startswith("decompose_k") for n in names), names)
 
@@ -2400,7 +3111,7 @@ class TestMaxAutotune(TestCase):
     def test_decompose_k_dynamic_k_off_by_default(self):
         """Without decompose_k_dynamic_k, a dynamic K gets no decompose_k and no
         guard."""
-        frames, names = self._compile_dynamic_k_mm((16384, 1024), dynamic_k=False)
+        frames, names = self._compile_dynamic_k_mm((16384, 1024), dynamic_k=None)
         self.assertEqual(frames, 1)
         self.assertFalse(any(n.startswith("decompose_k") for n in names), names)
 
@@ -2439,15 +3150,36 @@ class TestMaxAutotune(TestCase):
         config.triton.native_matmul,
         "ignore decompose_k when native matmul codegen",
     )
-    def test_decompose_k_dynamic_k_skips_user_min_only_range(self):
-        """A min-only range still looks like the default range in var_to_range,
-        but it is a user constraint: the threshold guard would narrow it, so
-        decompose_k is skipped. maybe_mark_dynamic keeps the range warn-only,
-        since an unbounded max already conflicts with the int32 indexing
-        guards on these shapes."""
+    def test_decompose_k_dynamic_k_ignores_warn_only_range(self):
+        """A maybe_mark_dynamic range is warn-only: narrowing it only logs, so it
+        does not block decompose_k, and a K below the threshold recompiles."""
         frames, names = self._compile_dynamic_k_mm(
-            (16384, 1024), mark_range=(2, None), weak_mark=True
+            (16384, 1024), mark_range=(2, 4096), weak_mark=True
         )
+        self.assertEqual(frames, 2)
+        self.assertTrue(any(n.startswith("decompose_k") for n in names), names)
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    def test_decompose_k_dynamic_k_warm_cache_skips_user_range(self):
+        """A cached graph compiled for an unconstrained K carries the threshold
+        guard. A later compile of the same graph with a declared K range must
+        miss that entry rather than replay the guard onto the range
+        (ConstraintViolationError)."""
+        counters.clear()
+        with config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False}):
+            self._compile_dynamic_k_mm((16384,))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+            frames, names = self._compile_dynamic_k_mm(
+                (16384, 1024), mark_range=(2, 512)
+            )
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
         self.assertEqual(frames, 1)
         self.assertFalse(any(n.startswith("decompose_k") for n in names), names)
 
@@ -2485,6 +3217,7 @@ class TestMaxAutotune(TestCase):
                         "max_autotune_gemm_backends": "ATEN,TRITON",
                         "test_configs.max_mm_configs": 1,
                         "triton.num_decompose_k_splits": 4,
+                        "triton.decompose_k_threshold": 32,
                         "triton.decompose_k_dynamic_k": True,
                     }
                 ),
@@ -2592,9 +3325,15 @@ class TestMaxAutotune(TestCase):
         torch._dynamo.maybe_mark_dynamic(a, 0)
         compiled_func = torch.compile(f)
 
-        with mock.patch(
-            "torch._inductor.kernel.mm.use_decompose_k_choice"
-        ) as decomp_mock:
+        with (
+            mock.patch(
+                "torch._inductor.kernel.mm.use_decompose_k_choice"
+            ) as decomp_mock,
+            mock.patch(
+                "torch._inductor.heuristics.template.decompose_k.filter_decompose_k_splits",
+                wraps=filter_decompose_k_splits,
+            ) as filter_mock,
+        ):
             decomp_mock.side_effect = (
                 lambda *args, **kwargs: kwargs.get("threshold_multiple", 1) == 1
             )
@@ -2611,6 +3350,8 @@ class TestMaxAutotune(TestCase):
                 atol=1e-4,
                 rtol=1e-4,
             )
+            # Symbolic shapes keep the unfiltered split list.
+            self.assertFalse(filter_mock.called)
 
     @unittest.skipIf(
         config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
@@ -3482,6 +4223,7 @@ class TestMaxAutotune(TestCase):
                 {
                     "triton.num_decompose_k_splits": num_decompose_k_splits,
                     "triton.decompose_k_threshold": decompose_k_threshold,
+                    "triton.decompose_k_min_output_tile_size": 0,
                 }
             ):
                 compiled_func = torch.compile(lambda a, b: a @ b)
@@ -3499,8 +4241,101 @@ class TestMaxAutotune(TestCase):
                 ):
                     self.assertEqual(decompose_count, 0)
                 else:
-                    self.assertTrue(decompose_count > 0)
-                    self.assertTrue(decompose_count <= num_decompose_k_splits)
+                    self.assertEqual(
+                        decompose_count,
+                        len(get_k_splits(M, N, K)),
+                    )
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "autotune_fallback_to_aten": False,
+            "triton.num_decompose_k_splits": 10,
+            "triton.decompose_k_threshold": 8,
+        }
+    )
+    def test_decompose_k_split_filter_choices(self):
+        M, N, K = 32, 32, 32768
+        get_k_splits.cache_clear()
+        a = torch.randn(M, K, dtype=torch.float16, device=GPU_TYPE)
+        b = torch.randn(K, N, dtype=torch.float16, device=GPU_TYPE)
+
+        # One output tile needs split >= 16; a 128 KiB workspace allows split <= 32.
+        expected_splits = filter_decompose_k_splits(
+            get_k_splits(M, N, K), M, N, 64, 16, 128 * 1024
+        )
+        self.assertEqual(expected_splits, [16, 32])
+
+        compiled_func = torch.compile(lambda a, b: a @ b)
+        with mock.patch(
+            "torch._inductor.heuristics.template.decompose_k.decompose_k_split_bounds",
+            return_value=(16, 128 * 1024),
+        ):
+            _, code = run_and_get_code(compiled_func, a, b)
+        decompose_count = sum("benchmark_decompose_k_mm" in codegen for codegen in code)
+        self.assertEqual(decompose_count, len(expected_splits))
+
+    def test_filter_decompose_k_splits(self):
+        splits = [2, 4, 8, 16, 32]
+        # 16x16 is one 64x64 output tile.
+        self.assertEqual(
+            filter_decompose_k_splits(splits, 16, 16, 64, 8, 0), [8, 16, 32]
+        )
+        # 1024x1024 FP32 partials take 4 MiB per split.
+        self.assertEqual(
+            filter_decompose_k_splits(splits, 1024, 1024, 64, 0, 8 * 1024 * 1024), [2]
+        )
+        self.assertEqual(filter_decompose_k_splits(splits, 16, 16, 64, 0, 0), splits)
+        # Never filter every split away.
+        self.assertEqual(filter_decompose_k_splits(splits, 16, 16, 64, 1000, 0), [32])
+        self.assertEqual(filter_decompose_k_splits(splits, 1024, 1024, 64, 0, 1), [2])
+        self.assertEqual(filter_decompose_k_splits([], 16, 16, 64, 8, 0), [])
+
+    def test_decompose_k_split_bounds(self):
+        def bounds_for(device_type, major, num_sms, gfx_arch=""):
+            props = mock.Mock(type=device_type, major=major)
+            with (
+                mock.patch.object(DeviceProperties, "create", return_value=props),
+                mock.patch(
+                    "torch._inductor.heuristics.template.decompose_k.get_num_sms",
+                    return_value=num_sms,
+                ),
+                mock.patch(
+                    "torch._inductor.heuristics.template.decompose_k.rocm_gfx_arch",
+                    return_value=gfx_arch,
+                ),
+            ):
+                return decompose_k_split_bounds(torch.device(GPU_TYPE))
+
+        self.assertEqual(bounds_for("cuda", 10, 148), (74, 0))
+        self.assertEqual(bounds_for("cuda", 9, 132), (8, 8 * 1024 * 1024))
+        self.assertEqual(bounds_for("hip", 9, 304), (0, 0))
+        self.assertEqual(bounds_for("hip", 9, 304, "gfx942"), (0, 0))
+        self.assertEqual(bounds_for("hip", 9, 256, "gfx950"), (32, 64 * 1024 * 1024))
+        self.assertEqual(bounds_for("xpu", None, 64), (0, 0))
+
+    @unittest.skipIf(not is_datacenter_blackwell_arch(), "requires SM100")
+    def test_decompose_k_split_bounds_follow_sm_carveout(self):
+        # The wave bound counts the SMs the partial kernel gets, not the device's.
+        from torch._inductor.utils import get_max_num_sms
+
+        try:
+            bounds = []
+            for carveout in (None, 20):
+                torch._C._set_sm_carveout_experimental(carveout)
+                bounds.append(decompose_k_split_bounds(torch.device(GPU_TYPE)))
+        finally:
+            torch._C._set_sm_carveout_experimental(None)
+        self.assertEqual(bounds[0], ((get_max_num_sms() + 1) // 2, 0))
+        self.assertEqual(bounds[1], ((get_max_num_sms() - 20 + 1) // 2, 0))
 
     @unittest.skipIf(
         config.triton.native_matmul,
@@ -4996,6 +5831,7 @@ class TestTemplateConfigPruning(TestCase):
             "gfx1200": [32, 64, 128],
             "gfx950": [128],
             "gfx1250": [128],
+            "gfx1250-strict": [128],
         }
         heuristic = ROCmScaledMMTemplateConfigHeuristic()
         for arch, expected_block_k in expected.items():
@@ -7556,13 +8392,16 @@ def _tdm_fake_kernel(**overrides):
 class TestTDMConfigDenseAndGeneric(TestCase):
     _PREREQS = "torch._inductor.utils._gfx1250_device_prereqs"
 
-    def test_tdm_arch_gate_accepts_only_gfx1250(self):
+    def test_tdm_arch_gate_accepts_gfx1250_peer_targets(self):
         from torch._inductor.utils import is_gfx1250_arch
 
         self.assertTrue(is_gfx1250_arch("gfx1250"))
         self.assertTrue(is_gfx1250_arch("gfx1250:sramecc+:xnack-"))
+        self.assertTrue(is_gfx1250_arch("gfx1250-strict"))
+        self.assertTrue(is_gfx1250_arch("gfx1250-strict:sramecc+:xnack-"))
         self.assertFalse(is_gfx1250_arch("gfx0000"))
         self.assertFalse(is_gfx1250_arch("amd-gfx1250"))
+        self.assertFalse(is_gfx1250_arch("amd-gfx1250-strict"))
 
     def test_tdm_device_prereqs_use_runtime_floor_and_backend_probe(self):
         from torch._inductor.utils import _gfx1250_device_prereqs, _rocm_version_tuple
@@ -8499,6 +9338,7 @@ class TestMaxAutotuneAsyncPipelined(TestMaxAutotune, TestEpilogueFusionStaticAna
         "test_non_contiguous_input_mm_plus_mm": "Flaky on trunk",
         "test_autotune_device_guard": "Flaky on trunk",
         "test_template_bad_epilogue_fusion": "Benchmarking path is different",
+        "test_max_autotune_decompose_k_compile_failure": "Subgraph choices compile eagerly at lowering on this path",
         "test_persistent_tma_epilogue_fusion_store_cache": "Epilogue fusion disabled in async pipelining",
         "test_max_autotune_mm_rebased_storage_offset_input": "get_inputs is not called on the pipelined path, so the benchmark inputs this test inspects are never built here",
         "test_max_autotune_negative_offset_layout": "test-only lowering patch, drops the benchmark inputs the pipelined path needs",
@@ -8744,7 +9584,7 @@ for _async_test_name in unittest.defaultTestLoader.getTestCaseNames(
 
 @unittest.skipUnless(
     running_on_tdm_device(),
-    "requires gfx1250 with ROCm 7.14+ and TDM-capable Triton",
+    "requires gfx1250/gfx1250-strict with ROCm 7.14+ and TDM-capable Triton",
 )
 @instantiate_parametrized_tests
 class TestTDMEndToEnd(TestCase):
