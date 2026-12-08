@@ -3583,9 +3583,6 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
-                # Let the autoWS memory planner grow the MMA operand ring before
-                # the epilogue staging ring, so a wide (e.g. fp32) epilogue ring
-                # cannot leave an operand buffer single-buffered.
                 "SMEM_OPERAND_RING_FIRST": bool(
                     use_meta_ws and ws and has_smem_operand_ring_first()
                 ),
