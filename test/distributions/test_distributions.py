@@ -2036,10 +2036,17 @@ class TestDistributionsDevice(DistributionsTestCase):
         self.assertLess(dups_mult, 10)
 
     @skipMPS  # MPS limits sampling with replacement to 2^24 categories
-    @skipXPUIf(True, "XPU limits sampling with replacement to 2^24 categories")
     @largeTensorTest("2GB")
     @dtypes(torch.float, torch.double)
     def test_multinomial_many_categories(self, device, dtype):
+        if (
+            torch.device(device).type == "xpu"
+            and not torch.xpu.get_device_properties(device).has_fp64
+        ):
+            self.skipTest(
+                "XPU needs fp64 to sample with replacement from more than 2^24 categories"
+            )
+
         # A float32 CDF cannot give 2^25 categories distinct buckets (#2576)
         n = 1 << 25
         probs = torch.ones(n, device=device, dtype=dtype)
@@ -2066,7 +2073,6 @@ class TestDistributionsDevice(DistributionsTestCase):
         low_fraction = (samples < n // 10).float().mean().item()
         self.assertEqual(low_fraction, 0.1, atol=0.08, rtol=0)
 
-    @skipXPUIf(True, "XPU's ported kernel overflows its half CDF (old CUDA bug)")
     @dtypes(torch.half, torch.bfloat16)
     def test_multinomial_reduced_precision_with_replacement(self, device, dtype):
         # Half row sums overflow past 65504, and a bfloat16 CDF is too coarse: the old
