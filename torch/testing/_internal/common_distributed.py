@@ -864,6 +864,19 @@ class MultiProcessTestCase(TestCase):
     def world_size(self) -> int:
         return DEFAULT_WORLD_SIZE
 
+    # Overriddnen by a cross-node launcher (TODO). Otherwise the whole world is local.
+    _local_world_size: int | None = None
+
+    @property
+    def local_world_size(self) -> int:
+        if self._local_world_size is None:
+            return self.world_size
+        return self._local_world_size
+
+    @local_world_size.setter
+    def local_world_size(self, value: int) -> None:
+        self._local_world_size = value
+
     def join_or_run(self, fn):
         @wraps(fn)
         def wrapper(self):
@@ -910,6 +923,7 @@ class MultiProcessTestCase(TestCase):
 
         self.processes = []  # type: ignore[var-annotated]
         self.rank = self.MAIN_PROCESS_RANK
+        self.local_rank = self.MAIN_PROCESS_RANK
         with tempfile.NamedTemporaryFile(delete=False) as f:
             self.file_name = f.name
         # pid to pipe consisting of error message from process.
@@ -1005,6 +1019,7 @@ class MultiProcessTestCase(TestCase):
     ) -> None:
         self = cls(test_name)
         self.rank = rank
+        self.local_rank = rank
         self.file_name = file_name
         self.run_test(test_name, parent_pipe)
 
@@ -1799,8 +1814,12 @@ class MultiProcContinuousTest(TestCase):
     MAIN_PROCESS_RANK = -1
     # number of test processes
     world_size: int = -2  # unset state
+    # Number of local test processes. Equal to world_size in single node
+    local_world_size: int = -2  # unset state
     # rank of the current process
     rank: int = -2  # unset state
+    # Node-local rank. Equal to rank in single node
+    local_rank: int = -2  # unset state
     # Rendezvous file
     rdvz_file: str | None = None
     # timeout configured per class
@@ -1840,10 +1859,8 @@ class MultiProcContinuousTest(TestCase):
     def _init_pg(cls, rank, world_size, rdvz_file):
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        # rank should be local_rank for tests running on <= 8 gpus which is how all these tests are designed
-        # and we expect LOCAL_RANK set by torchrun. Setting it lets init_device_mesh set the device without
-        # issuing a warning
-        os.environ["LOCAL_RANK"] = str(rank)
+        # rank is global rank and local_rank is now available. `init_device_mesh` reads LOCAL_RANK to select the device without warning.
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         store = c10d.FileStore(rdvz_file, world_size)
         # create nccl processgroup with opts
         device = cls.device_type
@@ -1866,7 +1883,9 @@ class MultiProcContinuousTest(TestCase):
         # Get the test function from the test class
         self = cls(test_name)
         self.rank = cls.rank
+        self.local_rank = cls.local_rank
         self.world_size = cls.world_size
+        self.local_world_size = cls.local_world_size
         test_fn = getattr(self, test_name)
 
         # Ensure all the ranks use the same seed.
@@ -1888,7 +1907,9 @@ class MultiProcContinuousTest(TestCase):
             )
         # set class variables for the test class
         cls.rank = rank
+        cls.local_rank = rank
         cls.world_size = world_size
+        cls.local_world_size = world_size
 
         # Initialize the process group
         # Some tests override _init_pg and oversubscribe before per-test skips run.
