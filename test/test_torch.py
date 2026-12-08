@@ -12830,6 +12830,60 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
         ):
             torch.randn(x)
 
+    @unittest.skipIf(sys.version_info < (3, 12), "requires Python 3.12+")
+    def test_tensor_managed_dict(self):
+        managed_dict = 1 << 4
+
+        class TensorSubclass(torch.Tensor):
+            pass
+
+        for cls in (
+            torch._C.TensorBase,
+            torch.Tensor,
+            torch.nn.Parameter,
+            TensorSubclass,
+        ):
+            self.assertTrue(cls.__flags__ & managed_dict)
+        with self.assertRaisesRegex(TypeError, "immutable type"):
+            torch._C.TensorBase.issue_143208_marker = 1
+
+        tensor = torch.empty(0)
+        self.assertFalse(
+            any(isinstance(ref, dict) for ref in gc.get_referents(tensor))
+        )
+        tensor_dict = tensor.__dict__
+        self.assertIn(tensor_dict, gc.get_referents(tensor))
+
+        for tensor in (torch.empty(0), torch.empty(0).as_subclass(TensorSubclass)):
+            tensor.marker = 1
+            self.assertEqual(tensor.marker, 1)
+            del tensor.marker
+            with self.assertRaises(AttributeError):
+                _ = tensor.marker
+
+        callbacks = []
+        tensor = torch.empty(0)
+        tensor_ref = weakref.ref(tensor, lambda ref: callbacks.append(ref))
+        del tensor
+        gc.collect()
+        self.assertIsNone(tensor_ref())
+        self.assertEqual(len(callbacks), 1)
+
+        tensor = torch.empty(0)
+        tensor.self = tensor
+        tensor_ref = weakref.ref(tensor)
+        del tensor
+        gc.collect()
+        self.assertIsNone(tensor_ref())
+
+        first = torch.tensor(1)
+        second = torch.tensor(2)
+        first.marker = "first"
+        second.marker = "second"
+        torch.utils.swap_tensors(first, second)
+        self.assertEqual(first.marker, "second")
+        self.assertEqual(second.marker, "first")
+
     def _get_tensor_prop(self, t):
         preserved = (
             id(t),
