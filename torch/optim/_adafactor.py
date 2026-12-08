@@ -507,12 +507,16 @@ def _multi_tensor_adafactor(
         # When dtype grouping is deferred, resolve the default epsilon per tensor.
         clamp_eps1: float | list[float]
         clamp_eps1_sq: float | list[float]
-        if eps1 is None and dtype is None:
+        if eps1 is not None:
+            clamp_eps1 = eps1
+            clamp_eps1_sq = eps1 * eps1
+        elif dtype is None:
             clamp_eps1 = [torch.finfo(p.dtype).eps for p in device_params]
             clamp_eps1_sq = [e * e for e in clamp_eps1]
         else:
-            clamp_eps1 = eps1 if eps1 is not None else torch.finfo(dtype).eps
-            clamp_eps1_sq = clamp_eps1 * clamp_eps1
+            dtype_eps1 = torch.finfo(dtype).eps
+            clamp_eps1 = dtype_eps1
+            clamp_eps1_sq = dtype_eps1 * dtype_eps1
 
         if maximize:
             device_grads = torch._foreach_neg(device_grads)  # type: ignore[assignment]
