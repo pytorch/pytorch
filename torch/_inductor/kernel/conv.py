@@ -458,7 +458,7 @@ def convert_1x1_conv_to_mm(x, weight, bias):
     return L[aten.permute](result, result_permute)
 
 
-def _nvidia_cuda_disables_triton_conv_bwd(device_type: str) -> bool:
+def _nvidia_cuda_disables_triton_conv_bwd(device_type: str | None) -> bool:
     # Triton conv2d backward miscompiles on NVIDIA (wrong results on sm90,
     # ptxas illegal memory access on sm100) and shows no perf win, so NVIDIA
     # CUDA is disabled. ROCm and XPU keep the templates. See
@@ -1272,16 +1272,14 @@ def convolution_backward_lowering(
     # alone is not enough when that direction's only candidate is ATen.
     # TODO: keep these ATen choices under cpp_wrapper once they have a C++ path.
     aten_extern_choice_ok = not V.graph.cpp_wrapper
-    dw_needs_fallback = (
-        output_mask[1] and not choices_dw and not aten_extern_choice_ok
-    )
-    dx_needs_fallback = (
-        output_mask[0] and not choices_dx and not aten_extern_choice_ok
-    )
+    dw_needs_fallback = output_mask[1] and not choices_dw and not aten_extern_choice_ok
+    dx_needs_fallback = output_mask[0] and not choices_dx and not aten_extern_choice_ok
     # Fallback when no TRITON choices available, i.e., ndim != 2, backend config = ATEN,...
     if (
-        not has_triton_dx_choices and not has_triton_dw_choices
-    ) or dw_needs_fallback or dx_needs_fallback:
+        (not has_triton_dx_choices and not has_triton_dw_choices)
+        or dw_needs_fallback
+        or dx_needs_fallback
+    ):
         return fallback()
 
     if output_mask[1]:
