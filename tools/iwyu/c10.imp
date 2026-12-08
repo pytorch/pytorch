@@ -11,6 +11,7 @@
 
     { include: [ "<torch/headeronly/util/complex_utils.h>", private, "<torch/headeronly/util/complex.h>", public ] },
     { include: [ "<torch/headeronly/util/complex_math.h>", private, "<torch/headeronly/util/complex.h>", public ] },
+    { include: [ "<torch/headeronly/util/complex_math_fallback.h>", private, "<torch/headeronly/util/complex.h>", public ] },
 
     { include: [ "<c10/util/logging_is_google_glog.h>", private, "<c10/util/Logging.h>", public ] },
     { include: [ "<c10/util/logging_is_not_google_glog.h>", private, "<c10/util/Logging.h>", public ] },
