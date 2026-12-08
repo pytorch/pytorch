@@ -7,6 +7,7 @@ import sysconfig
 import unittest
 import warnings
 import weakref
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -173,6 +174,185 @@ class TestLibtorchAgnostic(TestCase):
     def assertStableError(self, error_type, *, regex_before, regex_after):
         regex = regex_before if _torchVersionLessThan(2, 13) else regex_after
         return self.assertRaisesRegex(error_type, regex)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @parametrize("case", ["view", "slice", "slice_none", "size"])
+    @parametrize("symbolic", [False, True])
+    def test_symint_dispatcher(self, device, case, symbolic):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        ops = libtorch_agnostic.ops
+        mode = FakeTensorMode(shape_env=shape_env) if symbolic else nullcontext()
+        with mode:
+            size = shape_env.create_unbacked_symint() if symbolic else 3
+            x = torch.empty(
+                size + 2 if case == "slice" and not symbolic else size,
+                4,
+                device=device,
+            )
+            if case == "size":
+                result = ops.symint_size(x, 0)
+            elif case == "view":
+                result = ops.symint_view(x, [4, size])
+                self.assertEqual(result.shape[0], 4)
+                result = result.shape[1]
+            else:
+                if case == "slice":
+                    result = ops.symint_slice(
+                        x, 0, 0 if symbolic else 1, size if symbolic else size + 1, 1
+                    )
+                else:
+                    result = ops.symint_slice(x, 0, None, None, 1)
+                self.assertEqual(result.shape[1], 4)
+                result = result.shape[0]
+            if symbolic:
+                self.assertIsInstance(result, torch.SymInt)
+                self.assertEqual(result.node.expr, size.node.expr)
+            else:
+                self.assertEqual(result, size)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_symint_dispatcher_backed_size(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        from torch._dynamo.source import LocalSource
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        source = LocalSource("size")
+        expr = shape_env.create_symbol(3, source)
+        size = shape_env.create_symintnode(expr, hint=3, source=source)
+        with FakeTensorMode(shape_env=shape_env):
+            x = torch.empty(size, 4, device=device)
+            x.view(4, size)
+            guards_before = list(shape_env.guards)
+            viewed = libtorch_agnostic.ops.symint_view(x, [4, size])
+            result = libtorch_agnostic.ops.symint_size(viewed, 1)
+            self.assertIsInstance(result, torch.SymInt)
+            self.assertEqual(result.node.expr, size.node.expr)
+            sliced = libtorch_agnostic.ops.symint_slice(
+                torch.empty(size + 2, 4, device=device), 0, 1, size + 1, 1
+            )
+            self.assertEqual(sliced.shape[0].node.expr, size.node.expr)
+            self.assertEqual(shape_env.guards, guards_before)
+
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_symint_dispatcher_backed_step(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        from torch._dynamo.source import LocalSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        source = LocalSource("step")
+        expr = shape_env.create_symbol(2, source)
+        step = shape_env.create_symintnode(expr, hint=2, source=source)
+        self.assertIsInstance(step, torch.SymInt)
+        x = torch.arange(36, device=device).reshape(9, 4)
+        result = libtorch_agnostic.ops.symint_slice(x, 0, 1, 8, step)
+        self.assertEqual(result, x[1:8:2])
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @parametrize("value", [7, -(2**63)])  # Inline and heap-backed integers.
+    def test_symint_concrete_extraction(self, device, value):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        ops = libtorch_agnostic.ops
+        self.assertEqual(ops.symint_maybe_as_int(value), value)
+        self.assertEqual(ops.symint_guard_int(value), value)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchDynamo("Checks the ShapeEnv guard recorded by the eager shim")
+    def test_symint_backed_extraction(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+        import sympy
+
+        from torch._dynamo.source import LocalSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        source = LocalSource("size")
+        expr = shape_env.create_symbol(7, source)
+        size = shape_env.create_symintnode(expr, hint=7, source=source)
+        self.assertIsInstance(size, torch.SymInt)
+        ops = libtorch_agnostic.ops
+        guards_before = len(shape_env.guards)
+        self.assertIsNone(ops.symint_maybe_as_int(size))
+        self.assertEqual(len(shape_env.guards), guards_before)
+        self.assertEqual(ops.symint_guard_int(size), 7)
+        self.assertIn(
+            sympy.Eq(expr, 7),
+            [guard.expr for guard in shape_env.guards[guards_before:]],
+        )
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 14)
+    @parametrize("target", [14, 16])
+    @parametrize("value", [0, -1, -(2**62), -(2**62) - 1, -(2**63), 2**63 - 1])
+    def test_symint_integer_target(self, device, target, value):
+        if target == 16:
+            if _torchVersionLessThan(2, 16):
+                self.skipTest("Target 2.16 requires PyTorch >= 2.16")
+            import libtorch_agn_2_16 as libtorch_agnostic
+        else:
+            import libtorch_agn_2_14 as libtorch_agnostic
+
+        ops = libtorch_agnostic.ops
+        self.assertEqual(ops.integer_symint_dispatch(value), value)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 14)
+    @parametrize("target", [14, 16])
+    @parametrize("case", ["select", "view"])
+    @parametrize(
+        "valid",
+        [
+            subtest(
+                False,
+                decorators=[skipIfTorchDynamo("Checks the eager C++ error message")],
+            ),
+            True,
+        ],
+    )
+    def test_symint_numeric_wrapper(self, device, target, case, valid):
+        if target == 16:
+            if _torchVersionLessThan(2, 16):
+                self.skipTest("Target 2.16 requires PyTorch >= 2.16")
+            import libtorch_agn_2_16 as libtorch_agnostic
+        else:
+            import libtorch_agn_2_14 as libtorch_agnostic
+
+        ops = libtorch_agnostic.ops
+        x = torch.arange(12, device=device).view(3, 4)
+        if valid:
+            if case == "select":
+                self.assertEqual(ops.integer_symint_select(x, 1), x[1])
+            else:
+                self.assertEqual(ops.integer_symint_view(x, [4, 3]), x.view(4, 3))
+        elif case == "select":
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"select\(\): index -9223372036854775808 out of range",
+            ):
+                ops.integer_symint_select(x, -(2**63))
+        else:
+            # Both targets pass the same concrete IValue to view. The runtime
+            # can reject it during array conversion or shape validation.
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"(invalid shape dimension -9223372036854775808 at index 0|"
+                r"heap-allocated concrete SymInt at index 0: -9223372036854775808)",
+            ):
+                ops.integer_symint_view(x, [-(2**63)])
 
     @onlyCPU
     def test_slow_sgd(self, device):
@@ -1243,18 +1423,22 @@ class TestLibtorchAgnostic(TestCase):
             self.assertEqual(t[0], torch.full_like(t[0], fill_value))
 
     @onlyCPU
-    def test_my_narrow_symint(self, device):
-        op = torch.ops.libtorch_agn_2_9.my_narrow_symint
+    @parametrize(
+        "target",
+        [
+            subtest("2_9"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
+    def test_my_narrow_symint(self, device, target):
+        op = getattr(torch.ops, f"libtorch_agn_{target}").my_narrow_symint
 
         t1 = torch.randn(4, 5, device=device)
         out = op(t1, 0, 1, 2)
         expected = torch.narrow(t1, 0, 1, 2)
         self.assertEqual(out, expected)
 
-        torch.library.opcheck(
-            torch.ops.libtorch_agn_2_9.my_narrow_symint,
-            (t1, 0, 1, 2),
-        )
+        torch.library.opcheck(op, (t1, 0, 1, 2))
 
         # Below is a real example to confirm recompilation doesn't happen
         # Wrap in a function so shape computation happens inside the compiled
@@ -2117,10 +2301,17 @@ for warning in w:
         self.assertEqual(x, expected)
 
     @skipIfTorchVersionLessThan(2, 10)
+    @parametrize(
+        "target",
+        [
+            subtest("2_10"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
     @parametrize("layout", [None, torch.strided, torch.sparse_coo])
     @parametrize("memory_format", [None, torch.channels_last, torch.contiguous_format])
-    def test_my_empty(self, device, layout, memory_format):
-        import libtorch_agn_2_10 as libtorch_agnostic
+    def test_my_empty(self, device, layout, memory_format, target):
+        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         deterministic = torch.are_deterministic_algorithms_enabled()
         try:
@@ -2269,8 +2460,15 @@ for warning in w:
         self.assertEqual(result, t.element_size())
 
     @skipIfTorchVersionLessThan(2, 10)
-    def test_my_reshape(self, device):
-        import libtorch_agn_2_10 as libtorch_agnostic
+    @parametrize(
+        "target",
+        [
+            subtest("2_10"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
+    def test_my_reshape(self, device, target):
+        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(2, 3, 4, device=device)
 
