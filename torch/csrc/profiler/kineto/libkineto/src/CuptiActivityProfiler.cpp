@@ -120,7 +120,7 @@ void CuptiActivityProfiler::releaseGpuTracing() {
 
 void CuptiActivityProfiler::enableGpuTracing() {
   if (!cuptiAvailable_) {
-    gpuTracingSupported_ = false;
+    deviceTracingLibraryUsable_ = false;
     toggleState_.store(false);
     VLOG(0) << "CUPTI unavailable; continuing with CPU-only profiling";
     return;
