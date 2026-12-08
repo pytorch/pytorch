@@ -1704,6 +1704,49 @@ class TestTritonHeuristics(TestCase):
             self.assertEqual(len(configs), len(int8_configs))
             self.assertEqual([c.kwargs["kpack"] for c in configs], [int8_kpack] * 2)
 
+    @unittest.skipIf(not torch.version.hip, "ROCm-specific autotune configs")
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    @parametrize(
+        "arch,nonkdims,kpacks",
+        [
+            ("gfx906", {0}, {1}),
+            ("gfx908", {0, 16}, {1, 2}),
+            ("gfx90a", {0, 16}, {1, 2}),
+            ("gfx942", {0, 16}, {1, 2}),
+            ("gfx950", {0, 16}, {1}),
+            ("gfx1100", {0}, {1}),
+            ("gfx1151", {0}, {1}),
+            ("gfx1201", {0}, {1}),
+            ("gfx1250", {0}, {1}),
+        ],
+    )
+    def test_rocm_autotune_nonkdim_only_on_mfma_archs(self, arch, nonkdims, kpacks):
+        if not torch.version.hip:
+            self.skipTest("ROCm-specific autotune configs")
+        from torch._inductor.heuristics.template.triton import (
+            BaseHeuristicSingleton,
+            ROCmConfigHeuristic,
+        )
+
+        with (
+            patch("torch._inductor.utils.rocm_gfx_arch", return_value=arch),
+            patch.object(BaseHeuristicSingleton, "_instances", {}),
+        ):
+            heuristic = ROCmConfigHeuristic()
+            for name in (
+                "exhaustive_configs",
+                "flex_attn_bwd_autotune_configs",
+                "exhaustive_flex_attn_fwd_configs",
+                "exhaustive_flex_attn_bwd_configs",
+                "exhaustive_flex_decode_configs",
+            ):
+                cfgs = getattr(heuristic, name)
+                with self.subTest(name=name):
+                    self.assertEqual({c.matrix_instr_nonkdim for c in cfgs}, nonkdims)
+                    # Uses a fixed default_kpack, not kpack_choices.
+                    if name != "flex_attn_bwd_autotune_configs":
+                        self.assertEqual({c.kpack for c in cfgs}, kpacks)
+
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
     def test_compile_time_autotune_not_repeated_at_runtime(self):
         def fn(x):
@@ -2633,13 +2676,13 @@ class TestGridExprMaximum(TestCase):
         from torch._inductor.runtime.triton_heuristics import Grid1D
 
         grid = Grid1D(inductor_meta={}, mode="cpp")
-        # Mixed str/int: int constants must be cast to (long) for std::max
+        # Mixed str/int: int constants must be cast to (int64_t) for std::max
         result = grid.maximum(["ynumel_0", "ynumel_1", 4480])
-        self.assertIn("(long)4480", result)
+        self.assertIn("(int64_t)4480", result)
         self.assertIn("std::max", result)
         # All strings: no cast needed
         result = grid.maximum(["xnumel", "ynumel"])
-        self.assertNotIn("(long)", result)
+        self.assertNotIn("(int64_t)", result)
         # All ints: constant-folds
         self.assertEqual(grid.maximum([10, 20, 5]), 20)
 

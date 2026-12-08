@@ -1088,6 +1088,12 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allreduce(
 
   work = GlooAllreduceRegistry()->Create(
       device.type(), context, inputs, opts.reduceOp, tag, seq_, opts.timeout);
+  TORCH_CHECK(
+      work,
+      "ProcessGroupGloo::allreduce: no allreduce implementation is registered ",
+      "for device type ",
+      device.type(),
+      " in this build of PyTorch");
 
   enqueue(work);
   return work;
