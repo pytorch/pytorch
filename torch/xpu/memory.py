@@ -184,8 +184,6 @@ def memory_stats(device: Device = None) -> dict[str, Any]:
       ``MemPool`` allocator.
     - ``"num_device_free"``: number of XPU free calls. This includes expandable
       segment unmapping, ``sycl::free``, or a custom ``MemPool`` allocator.
-    Event counters:
-
     - ``"num_ooms"``: number of out-of-memory errors thrown.
 
     Args:
