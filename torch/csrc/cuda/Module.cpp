@@ -241,6 +241,8 @@ struct BorrowScope {
   at::cuda::MempoolId_t pool{0, 0};
   cudaStream_t stream = nullptr;
   cudaStream_t tree_stream = nullptr;
+  // The pool's free bytes when the scope began.
+  size_t free_bytes = 0;
 };
 thread_local BorrowScope borrow_scope;
 thread_local int borrow_depth = 0;
@@ -1809,6 +1811,15 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       });
 
   m.def(
+      "_cuda_getPoolFreeBytes",
+      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
+        // Waits for the pool's blocks still used on other streams.
+        pybind11::gil_scoped_release no_gil;
+        return c10::cuda::CUDACachingAllocator::getPoolFreeBytes(
+            device, mempool_id);
+      });
+
+  m.def(
       "_host_beginAllocateCurrentThreadToPool",
       [](at::cuda::MempoolId_t mempool_id) {
         at::getHostAllocator(at::kCUDA)->begin_allocate_current_thread_to_pool(
@@ -2012,8 +2023,8 @@ static void registerCudaPluggableAllocator(PyObject* module) {
   // Starts this thread's borrow scope: while borrowing is on, its allocations
   // on the current stream borrow the tree's pool (beginBorrowFromPool): they
   // take its free blocks, tagged with the tree's stream, and the pool doesn't
-  // grow. The caller orders the two streams. Returns false, doing nothing, if
-  // a scope is already active.
+  // grow. The caller orders the two streams. Records the pool's free bytes.
+  // Returns false, doing nothing, if a scope is already active.
   m.def(
       "_cuda_borrowBegin",
       [](c10::DeviceIndex device,
@@ -2029,6 +2040,13 @@ static void registerCudaPluggableAllocator(PyObject* module) {
         const auto tree_stream =
             reinterpret_cast<cudaStream_t>(tree_stream_ptr);
         const auto tid = std::this_thread::get_id();
+        size_t free_bytes = 0;
+        {
+          // Waits for the pool's blocks still used on other streams.
+          pybind11::gil_scoped_release no_gil;
+          free_bytes =
+              c10::cuda::CUDACachingAllocator::getPoolFreeBytes(device, pool);
+        }
         c10::cuda::CUDACachingAllocator::beginBorrowFromPool(
             device,
             pool,
@@ -2037,16 +2055,32 @@ static void registerCudaPluggableAllocator(PyObject* module) {
               return borrow_depth > 0 && alloc_stream == stream &&
                   std::this_thread::get_id() == tid;
             });
-        s = BorrowScope{true, device, pool, stream, tree_stream};
+        s = BorrowScope{true, device, pool, stream, tree_stream, free_bytes};
         return true;
       });
 
-  // Ends this thread's borrow scope.
+  // Ends this thread's borrow scope. Returns whether nothing allocated inside
+  // outlived it: during a scope only its allocations change the pool (the
+  // caller doesn't borrow while storages own blocks of the pool), so the pool's
+  // free bytes are back to what they were exactly when all were freed.
   m.def("_cuda_borrowEnd", []() {
     auto& s = borrow_scope;
     TORCH_CHECK(s.active, "no borrow scope is active on this thread");
     s.active = false;
     c10::cuda::CUDACachingAllocator::endBorrowFromPool(s.device, s.pool);
+    // Waits for borrowed blocks still used on another stream (recordStream),
+    // which the next replay would overwrite.
+    const auto free_bytes = [&s]() {
+      pybind11::gil_scoped_release no_gil;
+      return c10::cuda::CUDACachingAllocator::getPoolFreeBytes(
+          s.device, s.pool);
+    };
+    if (free_bytes() == s.free_bytes) {
+      return true;
+    }
+    // A cuBLAS workspace an op first cached inside the scope is borrowed.
+    at::cuda::clearCublasWorkspacesForStream(s.stream);
+    return free_bytes() == s.free_bytes;
   });
 }
 
