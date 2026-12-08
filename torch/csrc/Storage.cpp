@@ -71,8 +71,15 @@ static void THPStorage_dealloc(PyObject* self) {
   if (pyobj_slot->load_pyobj() == self) {
     TORCH_INTERNAL_ASSERT(_self->cdata.use_count() == 1);
     pyobj_slot->clear();
+    // The slot is cleared and we hold the last strong reference, so no other
+    // thread can acquire the storage. MapAllocator can take significant time
+    // to release large storages, so release the GIL while destroying it.
+    pybind11::gil_scoped_release no_gil;
+    _self->cdata.~Storage();
+  } else {
+    // A wrapper that lost the race in PyObjectPreservation::get_or_init.
+    _self->cdata.~Storage();
   }
-  _self->cdata.~Storage();
   Py_TYPE(_self)->tp_free(self);
 }
 

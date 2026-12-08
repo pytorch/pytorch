@@ -29,12 +29,13 @@ from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
 from torch._higher_order_ops.out_dtype import out_dtype
-from torch._inductor.utils import pad_listlike
+from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     make_contiguous_strides_for,
+    NumberType,
     suggest_memory_format,
     type_to_dtype,
 )
@@ -411,6 +412,11 @@ def _embedding_dense_backward(
     # TODO: check if XE4 still need this fallback
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
+        return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
         return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
@@ -1219,19 +1225,17 @@ def grid_sampler_2d(
 def _foreach_lerp_scalar(
     start_tensors: list[torch.Tensor],
     end_tensors: list[torch.Tensor],
-    weight: torch.types.Number,
+    weight: NumberType,
 ) -> list[torch.Tensor]:
     def opmath_dtype(t: torch.Tensor) -> torch.dtype:
         if t.dtype in (torch.float16, torch.bfloat16):
             return torch.float32
         return t.dtype
 
-    def cast_weight(dtype: torch.dtype) -> float | complex:
-        if isinstance(weight, complex) and not dtype.is_complex:
-            if weight.imag != 0:
-                return torch.tensor(weight, dtype=dtype).item()
-            return torch.tensor(weight.real, dtype=dtype).item()
-        return torch.tensor(weight, dtype=dtype).item()
+    def cast_weight(dtype: torch.dtype) -> NumberType:
+        if isinstance(weight, complex) and not dtype.is_complex and weight.imag == 0:
+            return round_scalar_to_dtype(weight.real, dtype)
+        return round_scalar_to_dtype(weight, dtype)
 
     def use_high_formula(dtype: torch.dtype) -> bool:
         casted_weight = cast_weight(dtype)
