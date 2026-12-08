@@ -109,6 +109,8 @@ class TestMemoryPlanningOutputGroups(TestCase):
 
 
 class TestAllocFromPool(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize(
         "scalar_type,size,stride",
         [
