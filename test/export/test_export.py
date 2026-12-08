@@ -12757,6 +12757,52 @@ graph():
             ep.module()(*copy.deepcopy(inputs)), M()(*copy.deepcopy(inputs))
         )
 
+    def test_export_input_mutation_builtin_name(self):
+        # ep.module() deepcopies the graph, which renames a placeholder that
+        # shadows a Python builtin ("max" -> "max_1").
+        class M(torch.nn.Module):
+            def forward(self, x, max):
+                max.add_(x)
+                return x + 1
+
+        inputs = (torch.randn(4), torch.zeros(4))
+        ep = torch.export.export(M(), inputs).run_decompositions()
+        inputs_export = copy.deepcopy(inputs)
+        inputs_model = copy.deepcopy(inputs)
+        self.assertEqual(ep.module()(*inputs_export), M()(*inputs_model))
+        self.assertEqual(inputs_export[1], inputs_model[1])
+
+    def test_export_out_variant_builtin_named_out_kwargs(self):
+        # aten.max.dim_max / aten.min.dim_min name their out tensors "max" /
+        # "min"; run_decompositions turns the out= call into the functional op
+        # plus user-input mutations targeting those names.
+        class M(torch.nn.Module):
+            def __init__(self, op):
+                super().__init__()
+                self.op = op
+
+            def forward(self, *args, **kwargs):
+                return self.op(*args, **kwargs)
+
+        for op, ref_op, values_name, indices_name in (
+            (torch.ops.aten.max.dim_max, torch.ops.aten.max.dim, "max", "max_values"),
+            (torch.ops.aten.min.dim_min, torch.ops.aten.min.dim, "min", "min_indices"),
+        ):
+            with self.subTest(op=str(op)):
+                args = (torch.randn(3, 8), 1, True)
+                kwargs = {
+                    values_name: torch.empty(3, 1),
+                    indices_name: torch.empty(3, 1, dtype=torch.int64),
+                }
+                ep = export(M(op), args, kwargs).run_decompositions()
+                out_kwargs = copy.deepcopy(kwargs)
+                values, indices = ep.module()(*args, **out_kwargs)
+                ref_values, ref_indices = ref_op(*args)
+                self.assertEqual(values, ref_values)
+                self.assertEqual(indices, ref_indices)
+                self.assertEqual(out_kwargs[values_name], ref_values)
+                self.assertEqual(out_kwargs[indices_name], ref_indices)
+
     def test__scaled_dot_product_flash_attention(self):
         class Module(torch.nn.Module):
             def forward(self, q, k, v):
