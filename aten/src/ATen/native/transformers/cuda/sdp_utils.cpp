@@ -808,8 +808,8 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
       at::cuda::getDeviceProperties(params.query.get_device());
   if (head_dim_limit == 256 && query_dprops->major == 10 &&
       (query_dprops->minor == 0 ||
-       query_dprops->minor == 3)
-      && params.attn_mask.has_value() &&
+       query_dprops->minor == 3) &&
+      params.attn_mask.has_value() &&
       params.query.requires_grad() && at::GradMode::is_enabled() &&
       TORCH_GUARD_OR_TRUE(d_qk.sym_eq(256)) &&
       TORCH_GUARD_OR_TRUE(d_v.sym_eq(256)) &&
