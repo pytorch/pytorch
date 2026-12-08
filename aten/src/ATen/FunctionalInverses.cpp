@@ -437,8 +437,10 @@ or removing the mutation from your model."
         // Only skip the mask when coverage is known without specializing a symbolic dimension.
         if (!TORCH_STATICALLY_KNOWN_TRUE(num_covered.sym_eq(dim_size))) {
           if (!TORCH_STATICALLY_KNOWN_TRUE(base.sym_numel().sym_ne(0))) {
-            // Another dimension may be zero even when dim_size is large. The native scatter
-            // sizes the mask like the base. MPS has no bool kernel for overlapping windows.
+            // numel may be zero while dim_size is large, and an arange over dim_size would then
+            // allocate memory for an empty base. Scattering ones with unfold_backward builds the
+            // mask from the view, so it is empty whenever the base is. Overlapping windows use a
+            // float mask because the MPS unfold_backward kernel has no bool version.
             const auto mask_type = size > step ? at::kFloat : at::kBool;
             const auto mask = at::unfold_backward_symint(
                 at::ones_like(mutated_view, mask_type), base.sym_sizes(), dimension, size, step);

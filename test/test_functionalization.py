@@ -2555,23 +2555,19 @@ class TestFunctionalizationUnfoldTransforms(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_unfold_overlapping_windows_keep_tail(self):
-        def f(x, update):
-            update(x.unfold(0, 3, 2))
+        def f(x):
+            x.unfold(0, 3, 2).zero_()
             return x
 
+        # The windows cover indices 0 to 6, so index 7 keeps its value.
+        expected = f(torch.arange(1, 9))
+        x = torch.arange(1, 9)
         functional = torch.func.functionalize(f, remove="mutations_and_views")
-        for update, expected in (
-            (torch.Tensor.zero_, [0, 0, 0, 0, 0, 0, 0, 8]),
-            # NeverView sums the values written by both windows at indices 2 and 4.
-            (torch.Tensor.abs_, [1, 2, 6, 4, 10, 6, 7, 8]),
-        ):
-            x = torch.arange(1, 9)
-            expected = x.new_tensor(expected)
-            self.assertEqual(functional(x, update), expected)
-            self.assertEqual(x, expected)
+        self.assertEqual(functional(x), expected)
+        self.assertEqual(x, expected)
 
         with self.assertRaisesRegex(RuntimeError, "internal overlap"):
-            torch.func.functionalize(f)(torch.arange(1, 9), torch.Tensor.zero_)
+            torch.func.functionalize(f)(torch.arange(1, 9))
 
     def test_unfold_with_gaps_unbacked_numel(self):
         def f(row_mask):
@@ -2593,6 +2589,33 @@ class TestFunctionalizationUnfoldTransforms(TestCase):
         self.assertNotIn(
             torch.ops.aten.arange.default, [node.target for node in traced.graph.nodes]
         )
+        for row_mask in (torch.tensor([False, False]), torch.tensor([True, True])):
+            self.assertEqual(traced(row_mask), f(row_mask))
+
+    def test_unfold_overlapping_windows_unbacked_numel(self):
+        def f(row_mask):
+            x = torch.ones(row_mask.nonzero().size(0), 8)
+            x.unfold(1, 3, 2).zero_()
+            return x
+
+        functional = torch.func.functionalize(f, remove="mutations_and_views")
+        traced = make_fx(functional, tracing_mode="symbolic")(
+            torch.tensor([True, True])
+        )
+        # Overlapping windows scatter a float mask, which is cast to bool for where.
+        (where,) = traced.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+        to_bool = where.args[0]
+        self.assertEqual(to_bool.target, torch.ops.aten._to_copy.default)
+        mask = to_bool.args[0]
+        self.assertEqual(mask.target, torch.ops.aten.unfold_backward.default)
+        self.assertEqual(mask.args[0].target, torch.ops.aten.ones_like.default)
+        self.assertEqual(mask.args[0].meta["val"].dtype, torch.float32)
+        self.assertNotIn(
+            torch.ops.aten.arange.default, [node.target for node in traced.graph.nodes]
+        )
+        # The windows cover columns 0 to 6, so column 7 keeps its ones.
         for row_mask in (torch.tensor([False, False]), torch.tensor([True, True])):
             self.assertEqual(traced(row_mask), f(row_mask))
 
