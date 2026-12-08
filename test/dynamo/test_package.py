@@ -877,6 +877,33 @@ print(eval(f"bbmod.{name}.{path}") is code)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled(base[:4], base[2:6])
 
+    @parametrize("saved_with", (False, True))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_caching_precompile_misses_on_other_compile_on_one_rank(self, saved_with):
+        # The cache keys on the function alone, so it has to miss a package
+        # saved under the other setting: with compile_on_one_rank off, the
+        # graphs bake in values of the rank that traced them.
+        def fn(x):
+            return x.sin() + x.cos()
+
+        x = torch.randn(3, 2)
+        with torch.compiler.config.patch(compile_on_one_rank=saved_with):
+            expected = torch.compile(fn, backend="inductor")(x)
+            self._save_and_reload(expected_backends=1, expected_dynamo=1)
+
+        compiles = torch._dynamo.utils.counters["frames"]["total"]
+        with torch.compiler.config.patch(compile_on_one_rank=not saved_with):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
+        self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles + 1)
+
+        torch._dynamo.reset()
+        PrecompileContext.clear()
+        with (
+            torch.compiler.config.patch(compile_on_one_rank=saved_with),
+            torch.compiler.set_stance("fail_on_recompile"),
+        ):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
+
     def test_partial_guard_does_not_create_partial_dict(self):
         # Pickling the guards must not create a guarded partial's __dict__:
         # the guard on its dict state would be rebuilt from the changed value.

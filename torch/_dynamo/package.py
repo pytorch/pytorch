@@ -494,6 +494,9 @@ class _DynamoCacheEntry:
     system_info: SystemInfo = dataclasses.field(default_factory=SystemInfo.current)
     fn_name: str | None = None
     fn_first_lineno: int | None = None
+    # torch.compiler.config.compile_on_one_rank when the entry was recorded.
+    # With it off the graphs bake in values of the rank that traced them.
+    compile_on_one_rank: bool = False
 
     @property
     def backend_ids(self) -> set[_BackendId]:
@@ -1090,6 +1093,7 @@ class CompilePackage:
             device_type=_collapse_device_types(self._device_types),
             fn_name=self._innermost_fn.__qualname__,
             fn_first_lineno=self._innermost_fn.__code__.co_firstlineno,
+            compile_on_one_rank=torch.compiler.config.compile_on_one_rank,
         )
 
     @staticmethod
@@ -1305,8 +1309,11 @@ class DiskDynamoCache(DiskDynamoStore):
     def load(self, fn: Callable[..., Any]) -> PrecompileCacheEntry | None:
         """
         Loads the cache entry saved under fn's source id, or returns None if there
-        is none or it fails to load
+        is none, it was saved under the other compile_on_one_rank setting, or it
+        fails to load
         """
+        from torch._dynamo.precompile_context import PrecompileContext
+
         key = CompilePackage.source_id_from_fn(fn)
         logger.info("Loading CompilePackage for %s", key)
         path = self._entry_dir(key)
@@ -1315,7 +1322,15 @@ class DiskDynamoCache(DiskDynamoStore):
             counters["dynamo_cache"]["dynamo_cache_miss"] += 1
             return None
         try:
-            result = self.load_cache_entry(key)
+            result = self.read(key)
+            # FxGraphCache and AOTAutogradCache key on compile_on_one_rank. This
+            # cache keys on the function alone, so a mismatch is a miss here.
+            saved = result.dynamo.compile_on_one_rank
+            if saved != torch.compiler.config.compile_on_one_rank:
+                logger.info("Package for %s has compile_on_one_rank=%s", key, saved)
+                counters["dynamo_cache"]["dynamo_cache_miss"] += 1
+                return None
+            PrecompileContext.record_artifacts(result.backends.values())
         except Exception:
             counters["dynamo_cache"]["dynamo_cache_error"] += 1
             logger.warning("Failed to load package from path %s", path, exc_info=True)
