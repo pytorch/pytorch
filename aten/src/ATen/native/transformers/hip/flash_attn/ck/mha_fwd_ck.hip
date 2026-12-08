@@ -141,7 +141,7 @@ fmha_fwd_args get_ck_fmha_fwd_args(bool has_lse,
                                    at::Tensor dropout_randval,
                                    float softmax_scale,
                                    float p_dropout,
-                                   std::pair<uint64_t, uint64_t> drop_seed_offset)
+                                   std::pair<uint64_t*, uint64_t*> drop_seed_offset)
 {
     // q: (batch_size, seqlen_q, nheads, d)
     // k: (batch_size, seqlen_k, nheads_k, d)
@@ -379,9 +379,9 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         p = at::empty({ 0, 0, 0, 0 }, opts.dtype(at::kByte));
     }
 
-    uint64_t drop_seed = 1, drop_offset = 0;
     at::Tensor seed_t, offset_t;
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
+    std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
 
     if (p_dropout > 0.0)  {
 
@@ -392,7 +392,16 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         std::lock_guard<std::mutex> lock(gen->mutex_);
         auto philox_args = gen->philox_cuda_state(counter_offset);
 
-        std::tie(drop_seed, drop_offset) = at::cuda::philox::unpack(philox_args);
+        // rng_state is the philox {seed, offset} CK reads on the device. It is filled
+        // on the stream from the PhiloxCudaState, which holds device pointers during
+        // CUDA graph capture, so nothing is read on the host and every replay gets
+        // the generator's current values. The backward reads the same tensor.
+        auto rng_state = at::empty({2}, opts.dtype(at::kUInt64));
+        hipLaunchKernelGGL(
+            flash::ParsePhiloxCudaState, dim3(1), dim3(64), 0, at::cuda::getCurrentCUDAStream(), philox_args, rng_state.data_ptr<uint64_t>());
+        drop_seed_offset = {rng_state.data_ptr<uint64_t>(), rng_state.data_ptr<uint64_t>() + 1};
+        seed_t = rng_state[0];
+        offset_t = rng_state[1];
 
     } else {
         seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
@@ -439,7 +448,7 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
                 p,
                 softmax_scale,
                 p_dropout,
-                {drop_seed, drop_offset});
+                drop_seed_offset);
         float t = fmha_fwd(traits, args, stream_config);
         TORCH_CHECK(t >= 0, "invalid argument for fmha_fwd");
     }
@@ -453,14 +462,6 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         out = out.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size});
         q_padded = q_padded.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size});
         softmax_lse = softmax_lse.reshape({batch_size, num_heads_k * seqlen_q, 1});
-    }
-    // Before returning populate seed_t and offset_t if dropout is used.
-    if(p_dropout > 0.0)
-    {
-        seed_t = at::scalar_tensor(at::Scalar(drop_seed),
-                                   at::dtype(at::kUInt64).device(at::kCUDA));
-        offset_t = at::scalar_tensor(at::Scalar(drop_offset),
-                                   at::dtype(at::kUInt64).device(at::kCUDA));
     }
     // Note: These are propagated up to the return of mha_fwd(). comments
     //       represent the assignments at that level
