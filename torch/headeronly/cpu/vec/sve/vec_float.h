@@ -8,6 +8,16 @@
 #include <torch/headeronly/macros/Macros.h>
 #include <cmath>
 
+#if defined(CPU_CAPABILITY_SVE256)
+#if !defined(AT_VEC_CUSTOM_MATH) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
+#include <sleef.h>
+#define TORCH_HEADERONLY_SVE_USE_SLEEF(sleef_code, non_sleef_code) sleef_code
+#else
+#define TORCH_HEADERONLY_SVE_USE_SLEEF(sleef_code, non_sleef_code) \
+  non_sleef_code
+#endif
+#endif
+
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 
 // Implementation copied from Arm Optimized Routines:
@@ -288,6 +298,7 @@ class Vectorized<float> {
   C10_HIDDEN Vectorized<float> conj() const {
     return values;
   }
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> acos() const;
   Vectorized<float> acosh() const;
   Vectorized<float> asin() const;
@@ -296,12 +307,94 @@ class Vectorized<float> {
   Vectorized<float> atanh() const;
   Vectorized<float> atan2(const Vectorized<float>& b) const;
   Vectorized<float> copysign(const Vectorized<float>& sign) const;
+#else
+  C10_HIDDEN Vectorized<float> acos() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_acosfx_u10sve(values)), map(std::acos));
+  }
+  // Sleef acoshf/sinhf/coshf overflow for large float inputs where the scalar
+  // C library returns finite results, because Sleef uses float-range
+  // intermediates internally while the scalar C library uses double precision.
+  C10_HIDDEN Vectorized<float> acosh() const {
+    return map(std::acosh);
+  }
+  C10_HIDDEN Vectorized<float> asin() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_asinfx_u10sve(values)), map(std::asin));
+  }
+  C10_HIDDEN Vectorized<float> asinh() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_asinhfx_u10sve(values)), map(std::asinh));
+  }
+  C10_HIDDEN Vectorized<float> atan() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_atanfx_u10sve(values)), map(std::atan));
+  }
+  C10_HIDDEN Vectorized<float> atanh() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_atanhfx_u10sve(values)), map(std::atanh));
+  }
+  C10_HIDDEN Vectorized<float> atan2(const Vectorized<float>& b) const {
+    TORCH_HEADERONLY_SVE_USE_SLEEF(
+        { return Vectorized<float>(Sleef_atan2fx_u10sve(values, b)); },
+        {
+          __at_align__ float tmp[size()];
+          __at_align__ float tmp_b[size()];
+          store(tmp);
+          b.store(tmp_b);
+          for (int64_t i = 0; i < size(); i++) {
+            tmp[i] = std::atan2(tmp[i], tmp_b[i]);
+          }
+          return loadu(tmp);
+        });
+  }
+  C10_HIDDEN Vectorized<float> copysign(const Vectorized<float>& sign) const {
+    TORCH_HEADERONLY_SVE_USE_SLEEF(
+        { return Vectorized<float>(Sleef_copysignfx_sve(values, sign)); },
+        {
+          __at_align__ float tmp[size()];
+          __at_align__ float tmp_sign[size()];
+          store(tmp);
+          sign.store(tmp_sign);
+          for (int64_t i = 0; i < size(); ++i) {
+            tmp[i] = std::copysign(tmp[i], tmp_sign[i]);
+          }
+          return loadu(tmp);
+        });
+  }
+#endif
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> erf() const;
   Vectorized<float> erfc() const;
   Vectorized<float> erfinv() const;
   Vectorized<float> exp() const;
   Vectorized<float> exp2() const;
   Vectorized<float> expm1() const;
+#else
+  C10_HIDDEN Vectorized<float> erf() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_erffx_u10sve(values)), map(std::erf));
+  }
+  C10_HIDDEN Vectorized<float> erfc() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_erfcfx_u15sve(values)), map(std::erfc));
+  }
+  C10_HIDDEN Vectorized<float> erfinv() const {
+    return map(torch::headeronly::calc_erfinv);
+  }
+  C10_HIDDEN Vectorized<float> exp() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_expfx_u10sve(values)), map(std::exp));
+  }
+  C10_HIDDEN Vectorized<float> exp2() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_exp2fx_u10sve(values)), map(std::exp2));
+  }
+  C10_HIDDEN Vectorized<float> expm1() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_expm1fx_u10sve(values)), map(std::expm1));
+  }
+#endif
   C10_HIDDEN Vectorized<float> exp_u20() const {
     // special case to handle special inputs that are too large or too small
     // i.e. where there's at least one element x, s.t. |x| >= 87.3...
@@ -314,6 +407,7 @@ class Vectorized<float> {
   C10_HIDDEN Vectorized<float> fexp_u20() const {
     return torch::headeronly::vec::fexp_u20(values);
   }
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> fmod(const Vectorized<float>& q) const;
   Vectorized<float> hypot(const Vectorized<float>& b) const;
   Vectorized<float> i0() const;
@@ -326,23 +420,209 @@ class Vectorized<float> {
   Vectorized<float> log2() const;
   Vectorized<float> log10() const;
   Vectorized<float> log1p() const;
+#else
+  C10_HIDDEN Vectorized<float> fmod(const Vectorized<float>& q) const {
+    TORCH_HEADERONLY_SVE_USE_SLEEF(
+        { return Vectorized<float>(Sleef_fmodfx_sve(values, q)); },
+        {
+          __at_align__ float tmp[size()];
+          __at_align__ float tmp_q[size()];
+          store(tmp);
+          q.store(tmp_q);
+          for (int64_t i = 0; i < size(); ++i) {
+            tmp[i] = std::fmod(tmp[i], tmp_q[i]);
+          }
+          return loadu(tmp);
+        });
+  }
+  C10_HIDDEN Vectorized<float> hypot(const Vectorized<float>& b) const {
+    TORCH_HEADERONLY_SVE_USE_SLEEF(
+        { return Vectorized<float>(Sleef_hypotfx_u05sve(values, b)); },
+        {
+          __at_align__ float tmp[size()];
+          __at_align__ float tmp_b[size()];
+          store(tmp);
+          b.store(tmp_b);
+          for (int64_t i = 0; i < size(); i++) {
+            tmp[i] = std::hypot(tmp[i], tmp_b[i]);
+          }
+          return loadu(tmp);
+        });
+  }
+  C10_HIDDEN Vectorized<float> i0() const {
+    return map(torch::headeronly::calc_i0);
+  }
+  C10_HIDDEN Vectorized<float> i0e() const {
+    return map(torch::headeronly::calc_i0e);
+  }
+  C10_HIDDEN Vectorized<float> digamma() const {
+    return map(torch::headeronly::calc_digamma);
+  }
+  C10_HIDDEN Vectorized<float> igamma(const Vectorized<float>& x) const {
+    __at_align__ float tmp[size()];
+    __at_align__ float tmp_x[size()];
+    store(tmp);
+    x.store(tmp_x);
+    for (int64_t i = 0; i < size(); i++) {
+      tmp[i] = torch::headeronly::calc_igamma(tmp[i], tmp_x[i]);
+    }
+    return loadu(tmp);
+  }
+  C10_HIDDEN Vectorized<float> igammac(const Vectorized<float>& x) const {
+    __at_align__ float tmp[size()];
+    __at_align__ float tmp_x[size()];
+    store(tmp);
+    x.store(tmp_x);
+    for (int64_t i = 0; i < size(); i++) {
+      tmp[i] = torch::headeronly::calc_igammac(tmp[i], tmp_x[i]);
+    }
+    return loadu(tmp);
+  }
+  C10_HIDDEN Vectorized<float> nextafter(const Vectorized<float>& b) const {
+    TORCH_HEADERONLY_SVE_USE_SLEEF(
+        { return Vectorized<float>(Sleef_nextafterfx_sve(values, b)); },
+        {
+          __at_align__ float tmp[size()];
+          __at_align__ float tmp_b[size()];
+          store(tmp);
+          b.store(tmp_b);
+          for (int64_t i = 0; i < size(); ++i) {
+            tmp[i] = std::nextafter(tmp[i], tmp_b[i]);
+          }
+          return loadu(tmp);
+        });
+  }
+  C10_HIDDEN Vectorized<float> log() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_logfx_u10sve(values)), map(std::log));
+  }
+  C10_HIDDEN Vectorized<float> log2() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_log2fx_u10sve(values)), map(std::log2));
+  }
+  C10_HIDDEN Vectorized<float> log10() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_log10fx_u10sve(values)), map(std::log10));
+  }
+  C10_HIDDEN Vectorized<float> log1p() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_log1pfx_u10sve(values)), map(std::log1p));
+  }
+#endif
   C10_HIDDEN Vectorized<float> frac() const;
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> sin() const;
   Vectorized<float> sinh() const;
   Vectorized<float> cos() const;
   Vectorized<float> cosh() const;
   Vectorized<float> ceil() const;
   Vectorized<float> floor() const;
+#else
+  C10_HIDDEN Vectorized<float> sin() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_sinfx_u35sve(values)), map(std::sin));
+  }
+  // Sleef sinhf/coshf overflow for large float inputs where std::sinh/cosh
+  // return finite results, because Sleef uses float-range intermediates
+  // internally while the scalar C library uses double precision.
+  C10_HIDDEN Vectorized<float> sinh() const {
+    return map(std::sinh);
+  }
+  C10_HIDDEN Vectorized<float> cos() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_cosfx_u35sve(values)), map(std::cos));
+  }
+  C10_HIDDEN Vectorized<float> cosh() const {
+    return map(std::cosh);
+  }
+  C10_HIDDEN Vectorized<float> ceil() const {
+    return svrintp_f32_x(ptrue, values);
+  }
+  C10_HIDDEN Vectorized<float> floor() const {
+    return svrintm_f32_x(ptrue, values);
+  }
+#endif
   C10_HIDDEN Vectorized<float> neg() const {
     return svneg_f32_x(ptrue, values);
   }
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> round() const;
   Vectorized<float> tan() const;
   Vectorized<float> tanh() const;
+#else
+  C10_HIDDEN Vectorized<float> round() const {
+    return svrinti_f32_x(ptrue, values);
+  }
+  C10_HIDDEN Vectorized<float> tan() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_tanfx_u10sve(values)), map(std::tan));
+  }
+  // Implementation is picked from
+  // https://github.com/ARM-software/ComputeLibrary/blob/v25.01/src/core/NEON/SVEMath.inl#L179
+#if defined(TORCH_INDUCTOR_PRECOMPILE_HEADERS) && defined(__GNUC__) && \
+    !defined(__clang__) &&                                             \
+    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||                         \
+     (__GNUC__ == 15 && __GNUC_MINOR__ < 3))
+  // GCC 14/15 can ICE when compiling AArch64 SVE intrinsics with PCH enabled
+  // (GCC PR target/123457). The fix is expected in GCC 14.4 and 15.3, and is
+  // backported to only some 14.3 and 15.2 packages, so conservatively guard by
+  // upstream minor version.
+  __attribute__((optimize("O0")))
+#endif
+  C10_HIDDEN Vectorized<float>
+  tanh() const {
+    // Constants used for the tanh calculation.
+    const svfloat32_t CONST_1 =
+        svdup_n_f32(1.f); // Constant 1.0f for the tanh formula.
+    const svfloat32_t CONST_2 = svdup_n_f32(
+        2.f); // Constant 2.0f for the tanh formula (used in exp(2x)).
+    const svfloat32_t CONST_MIN_TANH = svdup_n_f32(
+        -10.f); // Minimum threshold for input values to prevent overflow.
+    const svfloat32_t CONST_MAX_TANH = svdup_n_f32(
+        10.f); // Maximum threshold for input values to prevent overflow.
+
+    // Step 1: Clamp the values within the range [-10, 10] to prevent overflow
+    // during exponentiation. The tanh function approaches ±1 rapidly as the
+    // input grows large, so we limit the input range to avoid numerical
+    // instability. svmax_f32_z ensures values are greater than -10, and
+    // svmin_f32_z ensures they are less than 10.
+    svfloat32_t x = svmin_f32_z(
+        ptrue, svmax_f32_z(ptrue, values, CONST_MIN_TANH), CONST_MAX_TANH);
+
+    // Step 2: Calculate exp(2 * x), where x is the clamped value.
+    // svmul_f32_z computes 2 * x, and exp_u20() computes the exponential of
+    // the result (via Vectorized<float>, then auto-converts back to
+    // svfloat32_t).
+    svfloat32_t exp2x =
+        Vectorized<float>(svmul_f32_z(ptrue, CONST_2, x)).exp_u20();
+
+    // Step 3: Calculate the numerator of the tanh function, which is exp(2x)
+    // - 1.
+    svfloat32_t num = svsub_f32_z(ptrue, exp2x, CONST_1);
+
+    // Step 4: Calculate the denominator of the tanh function, which is exp(2x)
+    // + 1.
+    svfloat32_t den = svadd_f32_z(ptrue, exp2x, CONST_1);
+
+    // Step 5: Calculate the tanh function as the ratio of the numerator and
+    // denominator: num / den.
+    svfloat32_t tanh = svdiv_f32_z(ptrue, num, den);
+
+    // Return the calculated tanh values.
+    return tanh;
+  }
+#endif
   C10_HIDDEN Vectorized<float> trunc() const {
     return svrintz_f32_x(ptrue, values);
   }
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> lgamma() const;
+#else
+  C10_HIDDEN Vectorized<float> lgamma() const {
+    return TORCH_HEADERONLY_SVE_USE_SLEEF(
+        Vectorized<float>(Sleef_lgammafx_u10sve(values)), map(std::lgamma));
+  }
+#endif
   C10_HIDDEN Vectorized<float> sqrt() const {
     return svsqrt_f32_x(ptrue, values);
   }
@@ -352,7 +632,24 @@ class Vectorized<float> {
   C10_HIDDEN Vectorized<float> rsqrt() const {
     return svdivr_f32_x(ptrue, svsqrt_f32_x(ptrue, values), ONE_F32);
   }
+#ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> pow(const Vectorized<float>& b) const;
+#else
+  C10_HIDDEN Vectorized<float> pow(const Vectorized<float>& b) const {
+    TORCH_HEADERONLY_SVE_USE_SLEEF(
+        { return Vectorized<float>(Sleef_powfx_u10sve(values, b)); },
+        {
+          __at_align__ float tmp[size()];
+          __at_align__ float tmp_b[size()];
+          store(tmp);
+          b.store(tmp_b);
+          for (int64_t i = 0; i < size(); i++) {
+            tmp[i] = std::pow(tmp[i], tmp_b[i]);
+          }
+          return loadu(tmp);
+        });
+  }
+#endif
   // Comparison using the _CMP_**_OQ predicate.
   //   `O`: get false if an operand is NaN
   //   `Q`: do not raise if an operand is NaN
@@ -388,36 +685,6 @@ class Vectorized<float> {
   C10_HIDDEN Vectorized<float> le(const Vectorized<float>& other) const;
 };
 
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::eq(
-    const Vectorized<float>& other) const {
-  return svsel_f32(*this == other, ONE_F32, ZERO_F32);
-}
-
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::ne(
-    const Vectorized<float>& other) const {
-  return svsel_f32(*this != other, ONE_F32, ZERO_F32);
-}
-
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::gt(
-    const Vectorized<float>& other) const {
-  return svsel_f32(*this > other, ONE_F32, ZERO_F32);
-}
-
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::ge(
-    const Vectorized<float>& other) const {
-  return svsel_f32(*this >= other, ONE_F32, ZERO_F32);
-}
-
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::lt(
-    const Vectorized<float>& other) const {
-  return svsel_f32(*this < other, ONE_F32, ZERO_F32);
-}
-
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::le(
-    const Vectorized<float>& other) const {
-  return svsel_f32(*this <= other, ONE_F32, ZERO_F32);
-}
-
 template <>
 C10_HIDDEN Vectorized<float> inline operator+(
     const Vectorized<float>& a,
@@ -446,7 +713,13 @@ C10_HIDDEN Vectorized<float> inline operator/(
   return svdiv_f32_x(ptrue, a, b);
 }
 
-// IEEE 754 maximum propagates NaN if either input is a NaN.
+// frac. Implement this here so we can use subtraction
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::frac() const {
+  return *this - this->trunc();
+}
+
+// Implements the IEEE 754 201X `maximum` operation, which propagates NaN if
+// either input is a NaN.
 template <>
 C10_HIDDEN Vectorized<float> inline maximum(
     const Vectorized<float>& a,
@@ -454,7 +727,8 @@ C10_HIDDEN Vectorized<float> inline maximum(
   return svmax_f32_x(ptrue, a, b);
 }
 
-// IEEE 754 minimum propagates NaN if either input is a NaN.
+// Implements the IEEE 754 201X `minimum` operation, which propagates NaN if
+// either input is a NaN.
 template <>
 C10_HIDDEN Vectorized<float> inline minimum(
     const Vectorized<float>& a,
@@ -506,6 +780,36 @@ C10_HIDDEN Vectorized<float> inline operator^(
     const Vectorized<float>& b) {
   return svreinterpret_f32_s32(
       sveor_s32_x(ptrue, svreinterpret_s32_f32(a), svreinterpret_s32_f32(b)));
+}
+
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::eq(
+    const Vectorized<float>& other) const {
+  return svsel_f32(*this == other, ONE_F32, ZERO_F32);
+}
+
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::ne(
+    const Vectorized<float>& other) const {
+  return svsel_f32(*this != other, ONE_F32, ZERO_F32);
+}
+
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::gt(
+    const Vectorized<float>& other) const {
+  return svsel_f32(*this > other, ONE_F32, ZERO_F32);
+}
+
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::ge(
+    const Vectorized<float>& other) const {
+  return svsel_f32(*this >= other, ONE_F32, ZERO_F32);
+}
+
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::lt(
+    const Vectorized<float>& other) const {
+  return svsel_f32(*this < other, ONE_F32, ZERO_F32);
+}
+
+C10_HIDDEN Vectorized<float> inline Vectorized<float>::le(
+    const Vectorized<float>& other) const {
+  return svsel_f32(*this <= other, ONE_F32, ZERO_F32);
 }
 
 template <>
@@ -638,312 +942,17 @@ C10_HIDDEN Vectorized<float> inline fnmsub(
   return svnmad_f32_x(ptrue, a, b, c);
 }
 
-// frac. Implement this here so we can use subtraction
-C10_HIDDEN Vectorized<float> inline Vectorized<float>::frac() const {
-  return *this - this->trunc();
-}
-
 #endif // defined(CPU_CAPABILITY_SVE256)
 
 } // namespace CPU_CAPABILITY
 } // namespace at::vec
 
-#if defined(CPU_CAPABILITY_SVE256) && !defined(AT_VEC_CUSTOM_MATH)
-#if defined(__aarch64__) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
-#include <sleef.h>
-#define TORCH_HEADERONLY_SVE_USE_SLEEF(sleef_code, non_sleef_code) sleef_code
-#else
-#define TORCH_HEADERONLY_SVE_USE_SLEEF(sleef_code, non_sleef_code) \
-  non_sleef_code
-#endif
-
-namespace at::vec::inline CPU_CAPABILITY {
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::acos() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_acosfx_u10sve(values)), map(std::acos));
-}
-// Sleef acoshf/sinhf/coshf overflow for large float inputs where the scalar
-// C library returns finite results, because Sleef uses float-range
-// intermediates internally while the scalar C library uses double precision.
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::acosh() const {
-  return map(std::acosh);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::asin() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_asinfx_u10sve(values)), map(std::asin));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::asinh() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_asinhfx_u10sve(values)), map(std::asinh));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::atan() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_atanfx_u10sve(values)), map(std::atan));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::atanh() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_atanhfx_u10sve(values)), map(std::atanh));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::atan2(
-    const Vectorized<float>& b) const {
-  TORCH_HEADERONLY_SVE_USE_SLEEF(
-      { return Vectorized<float>(Sleef_atan2fx_u10sve(values, b)); },
-      {
-        __at_align__ float tmp[size()];
-        __at_align__ float tmp_b[size()];
-        store(tmp);
-        b.store(tmp_b);
-        for (int64_t i = 0; i < size(); i++) {
-          tmp[i] = std::atan2(tmp[i], tmp_b[i]);
-        }
-        return loadu(tmp);
-      });
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::copysign(
-    const Vectorized<float>& sign) const {
-  TORCH_HEADERONLY_SVE_USE_SLEEF(
-      { return Vectorized<float>(Sleef_copysignfx_sve(values, sign)); },
-      {
-        __at_align__ float tmp[size()];
-        __at_align__ float tmp_sign[size()];
-        store(tmp);
-        sign.store(tmp_sign);
-        for (int64_t i = 0; i < size(); ++i) {
-          tmp[i] = std::copysign(tmp[i], tmp_sign[i]);
-        }
-        return loadu(tmp);
-      });
-}
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::erf() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_erffx_u10sve(values)), map(std::erf));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::erfc() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_erfcfx_u15sve(values)), map(std::erfc));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::erfinv() const {
-  return map(torch::headeronly::calc_erfinv);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::exp() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_expfx_u10sve(values)), map(std::exp));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::exp2() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_exp2fx_u10sve(values)), map(std::exp2));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::expm1() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_expm1fx_u10sve(values)), map(std::expm1));
-}
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::fmod(
-    const Vectorized<float>& q) const {
-  TORCH_HEADERONLY_SVE_USE_SLEEF(
-      { return Vectorized<float>(Sleef_fmodfx_sve(values, q)); },
-      {
-        __at_align__ float tmp[size()];
-        __at_align__ float tmp_q[size()];
-        store(tmp);
-        q.store(tmp_q);
-        for (int64_t i = 0; i < size(); ++i) {
-          tmp[i] = std::fmod(tmp[i], tmp_q[i]);
-        }
-        return loadu(tmp);
-      });
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::hypot(
-    const Vectorized<float>& b) const {
-  TORCH_HEADERONLY_SVE_USE_SLEEF(
-      { return Vectorized<float>(Sleef_hypotfx_u05sve(values, b)); },
-      {
-        __at_align__ float tmp[size()];
-        __at_align__ float tmp_b[size()];
-        store(tmp);
-        b.store(tmp_b);
-        for (int64_t i = 0; i < size(); i++) {
-          tmp[i] = std::hypot(tmp[i], tmp_b[i]);
-        }
-        return loadu(tmp);
-      });
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::i0() const {
-  return map(torch::headeronly::calc_i0);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::i0e() const {
-  return map(torch::headeronly::calc_i0e);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::digamma() const {
-  return map(torch::headeronly::calc_digamma);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::igamma(
-    const Vectorized<float>& x) const {
-  __at_align__ float tmp[size()];
-  __at_align__ float tmp_x[size()];
-  store(tmp);
-  x.store(tmp_x);
-  for (int64_t i = 0; i < size(); i++) {
-    tmp[i] = torch::headeronly::calc_igamma(tmp[i], tmp_x[i]);
-  }
-  return loadu(tmp);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::igammac(
-    const Vectorized<float>& x) const {
-  __at_align__ float tmp[size()];
-  __at_align__ float tmp_x[size()];
-  store(tmp);
-  x.store(tmp_x);
-  for (int64_t i = 0; i < size(); i++) {
-    tmp[i] = torch::headeronly::calc_igammac(tmp[i], tmp_x[i]);
-  }
-  return loadu(tmp);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::nextafter(
-    const Vectorized<float>& b) const {
-  TORCH_HEADERONLY_SVE_USE_SLEEF(
-      { return Vectorized<float>(Sleef_nextafterfx_sve(values, b)); },
-      {
-        __at_align__ float tmp[size()];
-        __at_align__ float tmp_b[size()];
-        store(tmp);
-        b.store(tmp_b);
-        for (int64_t i = 0; i < size(); ++i) {
-          tmp[i] = std::nextafter(tmp[i], tmp_b[i]);
-        }
-        return loadu(tmp);
-      });
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::log() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_logfx_u10sve(values)), map(std::log));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::log2() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_log2fx_u10sve(values)), map(std::log2));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::log10() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_log10fx_u10sve(values)), map(std::log10));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::log1p() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_log1pfx_u10sve(values)), map(std::log1p));
-}
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::sin() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_sinfx_u35sve(values)), map(std::sin));
-}
-// Sleef sinhf/coshf overflow for large float inputs where std::sinh/cosh
-// return finite results, because Sleef uses float-range intermediates
-// internally while the scalar C library uses double precision.
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::sinh() const {
-  return map(std::sinh);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::cos() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_cosfx_u35sve(values)), map(std::cos));
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::cosh() const {
-  return map(std::cosh);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::ceil() const {
-  return svrintp_f32_x(ptrue, values);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::floor() const {
-  return svrintm_f32_x(ptrue, values);
-}
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::round() const {
-  return svrinti_f32_x(ptrue, values);
-}
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::tan() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_tanfx_u10sve(values)), map(std::tan));
-}
-// Implementation is picked from
-// https://github.com/ARM-software/ComputeLibrary/blob/v25.01/src/core/NEON/SVEMath.inl#L179
-#if defined(TORCH_INDUCTOR_PRECOMPILE_HEADERS) && defined(__GNUC__) && \
-    !defined(__clang__) &&                                             \
-    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||                         \
-     (__GNUC__ == 15 && __GNUC_MINOR__ < 3))
-// GCC 14/15 can ICE when compiling AArch64 SVE intrinsics with PCH enabled
-// (GCC PR target/123457). The fix is expected in GCC 14.4 and 15.3, and is
-// backported to only some 14.3 and 15.2 packages, so conservatively guard by
-// upstream minor version.
-__attribute__((optimize("O0")))
-#endif
-C10_HIDDEN inline Vectorized<float>
-Vectorized<float>::tanh() const {
-  // Constants used for the tanh calculation.
-  const svfloat32_t CONST_1 =
-      svdup_n_f32(1.f); // Constant 1.0f for the tanh formula.
-  const svfloat32_t CONST_2 =
-      svdup_n_f32(2.f); // Constant 2.0f for the tanh formula (used in exp(2x)).
-  const svfloat32_t CONST_MIN_TANH = svdup_n_f32(
-      -10.f); // Minimum threshold for input values to prevent overflow.
-  const svfloat32_t CONST_MAX_TANH = svdup_n_f32(
-      10.f); // Maximum threshold for input values to prevent overflow.
-
-  // Step 1: Clamp the values within the range [-10, 10] to prevent overflow
-  // during exponentiation. The tanh function approaches ±1 rapidly as the
-  // input grows large, so we limit the input range to avoid numerical
-  // instability. svmax_f32_z ensures values are greater than -10, and
-  // svmin_f32_z ensures they are less than 10.
-  svfloat32_t x = svmin_f32_z(
-      ptrue, svmax_f32_z(ptrue, values, CONST_MIN_TANH), CONST_MAX_TANH);
-
-  // Step 2: Calculate exp(2 * x), where x is the clamped value.
-  // svmul_f32_z computes 2 * x, and exp_u20() computes the exponential of
-  // the result (via Vectorized<float>, then auto-converts back to
-  // svfloat32_t).
-  svfloat32_t exp2x =
-      Vectorized<float>(svmul_f32_z(ptrue, CONST_2, x)).exp_u20();
-
-  // Step 3: Calculate the numerator of the tanh function, which is exp(2x)
-  // - 1.
-  svfloat32_t num = svsub_f32_z(ptrue, exp2x, CONST_1);
-
-  // Step 4: Calculate the denominator of the tanh function, which is exp(2x)
-  // + 1.
-  svfloat32_t den = svadd_f32_z(ptrue, exp2x, CONST_1);
-
-  // Step 5: Calculate the tanh function as the ratio of the numerator and
-  // denominator: num / den.
-  svfloat32_t tanh = svdiv_f32_z(ptrue, num, den);
-
-  // Return the calculated tanh values.
-  return tanh;
-}
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::lgamma() const {
-  return TORCH_HEADERONLY_SVE_USE_SLEEF(
-      Vectorized<float>(Sleef_lgammafx_u10sve(values)), map(std::lgamma));
-}
-
-C10_HIDDEN inline Vectorized<float> Vectorized<float>::pow(
-    const Vectorized<float>& b) const {
-  TORCH_HEADERONLY_SVE_USE_SLEEF(
-      { return Vectorized<float>(Sleef_powfx_u10sve(values, b)); },
-      {
-        __at_align__ float tmp[size()];
-        __at_align__ float tmp_b[size()];
-        store(tmp);
-        b.store(tmp_b);
-        for (int64_t i = 0; i < size(); i++) {
-          tmp[i] = std::pow(tmp[i], tmp_b[i]);
-        }
-        return loadu(tmp);
-      });
-}
-
-} // namespace at::vec::inline CPU_CAPABILITY
-
 #undef TORCH_HEADERONLY_SVE_USE_SLEEF
 
+// With AT_VEC_CUSTOM_MATH, some math methods can depend on definitions
+// supplied via <ATen/cpu/vec/fb/mathlib.h>. Expose the header-only API
+// only when the inline definitions are available.
+#if defined(CPU_CAPABILITY_SVE256) && !defined(AT_VEC_CUSTOM_MATH)
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 using VectorizedSveF32 = at::vec::Vectorized<float>;
 
@@ -1065,6 +1074,6 @@ inline VectorizedSveF32 fnmsub(
   return at::vec::fnmsub<float>(a, b, c);
 }
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)
-#endif
+#endif // defined(CPU_CAPABILITY_SVE256) && !defined(AT_VEC_CUSTOM_MATH)
 
 #endif // SVE128 or SVE256
