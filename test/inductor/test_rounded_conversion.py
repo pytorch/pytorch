@@ -217,6 +217,19 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
                 actual = torch.compile(torch.mul, fullgraph=True)(x, t)
                 self.assertSameValues(actual, x * t)
 
+    def test_cpu_scalar_input(self, device):
+        # A 0-dim CPU input falls back: kernels on other devices inline it, where
+        # the conversion would need a plan for their device.
+        x = torch.randn(64, device=device)
+        s = torch.tensor(0.3, dtype=torch.float64)
+
+        def fn(x, s):
+            return x * s.to(torch.bfloat16, round="toward_zero")
+
+        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
+        self.assertIn(FALLBACK, "\n".join(code))
+        self.assertSameValues(actual, fn(x, s))
+
     @parametrize(
         "dst",
         [torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2],

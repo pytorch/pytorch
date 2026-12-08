@@ -10341,7 +10341,10 @@ def _to_dtype_rounded(
 
         supported = rounding_plan(src_dtype, dtype, round, device) is not None
     else:
-        supported = ir.is_cpu(x) and config.cpu_backend == "cpp"
+        # 0-dim CPU tensors fall back: kernels on other devices inline them, but
+        # this op's code depends on the device it runs on.
+        scalar = len(x.get_size()) == 0
+        supported = ir.is_cpu(x) and config.cpu_backend == "cpp" and not scalar
     if not supported:
         return fallback_handler(
             aten._to_dtype_rounded.default, add_to_fallback_set=False
