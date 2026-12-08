@@ -791,9 +791,7 @@ class TestMXFP8ReferenceNumerics(TestCase):
 
     @parametrize("is_square_scaling", (False, True))
     @skipIfNoCuteDSL
-    def test_to_mx_rceil_dual_unsupported_recipe(
-        self, is_square_scaling, device
-    ):
+    def test_to_mx_rceil_dual_unsupported_recipe(self, is_square_scaling, device):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("MXFP8 cast is not implemented on this platform")
         data_hp = torch.randn(64, 128, dtype=torch.bfloat16, device=device)
