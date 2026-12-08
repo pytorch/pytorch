@@ -72,6 +72,7 @@ from . import (
     trace_rules,
     variables,
 )
+from ._source_range_format import get_instruction_source_311
 from .bytecode_analysis import (
     get_indexof,
     JUMP_OPNAMES,
@@ -152,7 +153,6 @@ from .utils import (
     counters,
     FrameState,
     get_fake_value,
-    get_instruction_source_311,
     get_metrics_context,
     get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
