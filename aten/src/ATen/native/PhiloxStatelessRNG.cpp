@@ -122,18 +122,18 @@ void philox_distribution_kernel(
   const uint64_t* keys_ptr = key_flat.const_data_ptr<uint64_t>();
   constexpr int epc = elems_per_call<scalar_t>;
   int64_t chunks_per_key = (elems_per_key + epc - 1) / epc;
-  for (const auto key_idx : c10::irange(num_keys)) {
-    uint64_t seed = keys_ptr[key_idx * 2];
-    uint64_t offset = keys_ptr[key_idx * 2 + 1];
-    for (const auto chunk : c10::irange(chunks_per_key)) {
-      auto sample = sample_func(seed, offset + static_cast<uint64_t>(chunk));
+  at::parallel_for(0, num_keys * chunks_per_key, at::internal::GRAIN_SIZE / epc, [&](int64_t begin, int64_t end) {
+    for (const auto c : c10::irange(begin, end)) {
+      int64_t key_idx = c / chunks_per_key;
+      int64_t chunk = c % chunks_per_key;
+      auto sample = sample_func(keys_ptr[key_idx * 2], keys_ptr[key_idx * 2 + 1] + static_cast<uint64_t>(chunk));
       int64_t base = key_idx * elems_per_key + chunk * epc;
       int64_t remaining = std::min(static_cast<int64_t>(epc), elems_per_key - chunk * epc);
       for (const auto j : c10::irange(remaining)) {
         out_ptr[base + j] = param_func(sample[j]);
       }
     }
-  }
+  });
 
   if (output.data_ptr() != self.data_ptr()) {
     self.copy_(output);
