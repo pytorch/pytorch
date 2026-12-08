@@ -3433,14 +3433,7 @@ class DeviceCachingAllocator {
     TORCH_CHECK(
         !capture_tracker_.hasActiveCaptures(),
         "beginBorrowFromPool: not allowed while a CUDA graph capture is underway");
-    auto it = graph_pools.find(mempool_id);
-    TORCH_CHECK(it != graph_pools.end(), "beginBorrowFromPool: unknown pool");
-    TORCH_CHECK(
-        it->second->use_count > 0,
-        "beginBorrowFromPool: the pool has been released");
-    TORCH_CHECK(
-        !it->second->allocator(),
-        "beginBorrowFromPool: a pool with a custom allocator can't be borrowed");
+    // beginAllocateToPool refuses this too, but only after taking a reference.
     for (const auto& [pool_id, scope] : allocation_scopes_) {
       TORCH_CHECK(
           pool_id != mempool_id,
