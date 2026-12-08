@@ -11441,6 +11441,7 @@ class TestHostMemPool(TestCase):
             torch.cuda.graph(torch.cuda.CUDAGraph(), pool=hp)
 
     @parametrize("use_background_threads", [True, False])
+    @skip_background_threads_on_windows
     def test_pending_copy_delays_reuse(self, use_background_threads):
         hp = torch.cuda.HostMemPool()
         gpu = torch.zeros(1000, device="cuda")
@@ -11493,6 +11494,7 @@ class TestHostMemPool(TestCase):
             self.assertEqual(self._allocations(), baseline)
         self.assertEqual(gpu, torch.ones(1000, device="cuda"))
 
+    @unittest.skipIf(IS_WINDOWS, "a thread's routes are not ended at exit on Windows")
     def test_scope_outlives_thread(self):
         hp = torch.cuda.HostMemPool()
 
