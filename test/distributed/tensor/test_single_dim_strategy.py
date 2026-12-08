@@ -939,6 +939,64 @@ class TestExpandPlaceholder(TestCase):
             "Expected a strategy with Partial('sum') output for mul.out",
         )
 
+    def test_out_variant_masked_output_is_not_an_input(self):
+        mesh = DeviceMesh("cpu", mesh=torch.arange(4))
+        x_meta = TensorMeta(torch.Size([8, 4]), (4, 1), torch.float32)
+        v_meta = TensorMeta(torch.Size([8, 2]), (2, 1), torch.float32)
+        i_meta = TensorMeta(torch.Size([8, 2]), (2, 1), torch.int64)
+        x = DTensorSpec(mesh, (Shard(0),), x_meta)
+        values = DTensorSpec(mesh, (Shard(0),), v_meta)
+        indices = DTensorSpec(mesh, (Replicate(),), i_meta)
+        op_schema = OpSchema(
+            torch.ops.aten.topk.values,
+            (OpStrategy([OpSpec(x)]), 2),
+            {
+                "values": OpStrategy([OpSpec(values)]),
+                "indices": OpStrategy([OpSpec(indices)]),
+            },
+        )
+        # [values, indices, self, values_out, indices_out], indices is masked off
+        rule = [Shard(0), None, Shard(0), Shard(0), None]
+        result = expand_to_full_mesh_op_strategy(
+            mesh, op_schema, [rule], output_tensor_meta=(v_meta, i_meta), input_index=2
+        )
+        (strategy,) = result.strategies
+        self.assertEqual(len(strategy.input_specs), 2)
+        self.assertEqual(strategy.output_specs[1].placements, indices.placements)
+
+    def test_replication_rule_keeps_slots_that_every_rule_leaves_none(self):
+        rules = [[Shard(0), None, Shard(0), None]]
+        rules = _insert_single_dim_replication_strategy(rules, 2, 2)
+        self.assertEqual(rules[0], [Replicate(), None, Replicate(), None])
+
+    def test_out_variant_masked_outputs_leave_out_args_unchanged(self):
+        x = TensorMeta(torch.Size([4, 8, 3]), (24, 3, 1), torch.float32)
+        vec = TensorMeta(torch.Size([8]), (1,), torch.float32)
+        metas = (x, vec, vec)
+        shard_rule = (Shard(1), Shard(0), Shard(0))
+        masks = ([True, False, False], [False, True, True], [True, False, True])
+        masks += ([False, False, False],)
+        for mesh_shape, mask in product(((4,), (2, 2)), masks):
+            with self.subTest(mesh_shape=mesh_shape, mask=mask):
+                mesh = DeviceMesh("cpu", mesh=torch.arange(4).reshape(mesh_shape))
+                pad = (Replicate(),) * (mesh.ndim - 1)
+                # Masked outputs leave their out args alone, any placement works.
+                plcs = [p if m else Replicate() for p, m in zip(shard_rule, mask)]
+                outs = [DTensorSpec(mesh, (p, *pad), m) for p, m in zip(plcs, metas)]
+                inputs = [DTensorSpec(mesh, (Shard(1), *pad), x)] * 2
+                inputs += [DTensorSpec(mesh, (Shard(0), *pad), vec)] * 5
+                op_schema = OpSchema(
+                    torch.ops.aten.native_batch_norm_backward.out,
+                    (*inputs, True, 1e-5, mask),
+                    {f"out{i}": spec for i, spec in enumerate(outs)},
+                )
+                sharding_prop = DTensor._op_dispatcher.sharding_propagator
+                result = sharding_prop.propagate_op_sharding_non_cached(op_schema)
+                self.assertEqual(
+                    [s.placements for s in result.output_spec],
+                    [s.placements for s in outs],
+                )
+
     def test_expand_multi_output_strategy(self):
         """Test expanding single-dim strategies for multi-output ops.
 
