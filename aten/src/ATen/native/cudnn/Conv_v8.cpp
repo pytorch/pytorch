@@ -751,10 +751,7 @@ bool plan_errata_exception(
                 ]
             })");
   if (cudnn_frontend::check_errata(
-          hardcoded_errata_json_handle_207628,
-          executionPlanTag,
-          handle,
-          []() {
+          hardcoded_errata_json_handle_207628, executionPlanTag, handle, []() {
             return cudnnGetVersion() < 90600 &&
                 at::cuda::getCurrentDeviceProperties()->major == 9;
           })) {
