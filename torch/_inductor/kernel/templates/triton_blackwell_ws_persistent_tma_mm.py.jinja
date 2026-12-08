@@ -38,6 +38,9 @@
         {%- if SMEM_OPERAND_RING_FIRST %}
         smem_operand_ring_first=True,
         {%- endif %}
+        {%- if TILE_PREFETCH_DEPTH > 1 %}
+        tile_prefetch_depth=TILE_PREFETCH_DEPTH,
+        {%- endif %}
     ):
         tile_id = sched.tile_id[0]
     {%- else %}

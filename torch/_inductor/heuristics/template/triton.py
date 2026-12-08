@@ -25,6 +25,7 @@ from torch.utils._triton import has_triton_stable_tma_api
 from ... import config
 from ...autows_utils import (
     has_smem_operand_ring_first,
+    has_tile_prefetch_depth,
     has_two_ctas,
     meta_ws_enabled,
 )
@@ -3594,6 +3595,11 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                     kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
                 ),
             }
+            out["TILE_PREFETCH_DEPTH"] = (
+                config.triton.blackwell_persistent_clc_tile_prefetch_depth
+                if out["USE_CLC"] and has_tile_prefetch_depth()
+                else 1
+            )
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
@@ -3607,21 +3613,16 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
     ) -> bool:
         """Whether to schedule this autoWS config's tiles with CLC
         (config.triton.blackwell_persistent_clc). The CLC loop needs the autoWS
-        while loop; only mm/addmm are validated; a single K tile has no K loop
-        to pipeline under it, and 2-CTA configs are opt-in
-        (blackwell_persistent_clc_two_ctas)."""
+        while loop; only mm/addmm are validated; and a single K tile has no K
+        loop to pipeline under it (K is judged at its size hint)."""
         if not (
             config.triton.blackwell_persistent_clc
             and autows
             and op_name in ("mm", "addmm")
+            and isinstance(kernel_inputs, MMKernelInputs)
         ):
             return False
-        if template_kwargs.get("TWO_CTAS", False) and not (
-            config.triton.blackwell_persistent_clc_two_ctas
-        ):
-            return False
-        k = kernel_inputs.mnk_hinted()[2]
-        return k > template_kwargs["BLOCK_K"]
+        return kernel_inputs.mnk_hinted()[2] > template_kwargs["BLOCK_K"]
 
     @staticmethod
     def _autows_constraints_ok(

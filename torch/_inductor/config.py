@@ -2730,15 +2730,26 @@ class triton:
     # (Cluster Launch Control) instead of a static per-CTA tile list. CLC keeps
     # the persistent kernel's speed but lets a pending higher-priority kernel
     # (e.g. a high-priority NCCL collective) take SMs between tiles. Applied to
-    # 1-CTA configs whose K loop has more than one tile; see
-    # blackwell_persistent_clc_two_ctas for 2-CTA configs.
+    # 1-CTA and 2-CTA configs whose K loop has more than one tile. 2-CTA configs
+    # need facebookexperimental/triton#5514 (per-tile 2-CTA rendezvous under a
+    # CLC loop); without it they run up to 1.4x slower under CLC.
     blackwell_persistent_clc = (
         os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC", "0") == "1"
     )
-    # Also use CLC for 2-CTA configs (needs a Triton build where the per-tile
-    # 2-CTA rendezvous applies under a CLC loop).
-    blackwell_persistent_clc_two_ctas = (
-        os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS", "0") == "1"
+    # Tile ids the CLC loop's owner partition may publish ahead of the others,
+    # which hides the per-tile CLC cost. Used when Meta Triton autoWS loops
+    # accept tile_prefetch_depth (facebookexperimental/triton#5549, #5550);
+    # Triton accepts 1..64.
+    blackwell_persistent_clc_tile_prefetch_depth = min(
+        64,
+        max(
+            1,
+            int(
+                os.environ.get(
+                    "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
+                )
+            ),
+        ),
     )
 
     # Skip L1 cache for buffers that are used only once.  Disabled by default
