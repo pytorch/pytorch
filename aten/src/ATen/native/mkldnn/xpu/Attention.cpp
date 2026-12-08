@@ -191,12 +191,16 @@ bool can_use_mem_efficient_attention(
   }
   if (has_for_nested_inputs(params)) {
     // The nested mem-efficient fallback broadcasts the operands and runs the
-    // math kernel once per constituent, forward-only. It is not hardware-gated;
-    // the BMG-only fused tests are the only coverage.
+    // math kernel once per constituent, forward-only. It shares the BMG-only
+    // hardware gate with the nested flash fallback because the BMG-only fused
+    // tests are its only coverage.
+    if (!sdp::check_nested_attention_hardware_support(debug)) {
+      return false;
+    }
     constexpr auto nested_constraints =
         std::to_array<bool (*)(sdp::sdp_params const&, bool)>(
-            {sdp::check_nested_causal,
-             sdp::check_for_dropout,
+            {sdp::check_nested_causal_xpu,
+             sdp::check_nested_dropout_xpu,
              sdp::check_requires_grad_and_nested,
              sdp::check_batch_size_nested,
              sdp::check_for_seq_len_0_nested_tensor});
