@@ -1,5 +1,7 @@
+#include <ATen/cpu/Utils.h>
 #include <ATen/native/CPUBlas.h>
 #include <c10/core/Device.h>
+#include <c10/core/InferenceMode.h>
 #include <c10/core/Stream.h>
 #include <c10/util/Exception.h>
 #include <torch/csrc/inductor/aoti_runtime/utils.h>
@@ -614,6 +616,73 @@ torch_get_num_threads(uint32_t* out_num_threads) {
       { *out_num_threads = static_cast<uint32_t>(at::get_num_threads()); });
 }
 
+static const c10::IValue* find_cpu_capability(const char* key) {
+  // Capture the capability map on the first lookup.
+  static const auto capabilities = at::cpu::get_cpu_capabilities();
+  const auto it = capabilities.find(key);
+  return it == capabilities.end() ? nullptr : &it->second;
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_int(
+    const char* key,
+    int64_t* ret_value,
+    bool* ret_key_exists) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* value = find_cpu_capability(key);
+    if (value) {
+      TORCH_CHECK_TYPE(
+          value->isInt(),
+          "CPU capability '",
+          key,
+          "' has type ",
+          value->tagKind(),
+          ", expected Int");
+      *ret_value = value->toInt();
+    }
+    *ret_key_exists = value != nullptr;
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_string(
+    const char* key,
+    const char** ret_value,
+    bool* ret_key_exists) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* value = find_cpu_capability(key);
+    if (value) {
+      TORCH_CHECK_TYPE(
+          value->isString(),
+          "CPU capability '",
+          key,
+          "' has type ",
+          value->tagKind(),
+          ", expected String");
+      *ret_value = value->toStringRef().c_str();
+    }
+    *ret_key_exists = value != nullptr;
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_bool(
+    const char* key,
+    bool* ret_value,
+    bool* ret_key_exists) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* value = find_cpu_capability(key);
+    if (value) {
+      TORCH_CHECK_TYPE(
+          value->isBool(),
+          "CPU capability '",
+          key,
+          "' has type ",
+          value->tagKind(),
+          ", expected Bool");
+      *ret_value = value->toBool();
+    }
+    *ret_key_exists = value != nullptr;
+  });
+}
+
 AOTI_TORCH_EXPORT AOTITorchError
 torch_get_const_data_ptr(AtenTensorHandle tensor, const void** ret_data_ptr) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
@@ -706,6 +775,26 @@ torch_is_inference(AtenTensorHandle tensor, bool* ret_is_inference) {
         torch::aot_inductor::tensor_handle_to_tensor_pointer(tensor);
     *ret_is_inference = t->is_inference();
   });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_create_inference_mode_guard(
+    bool enabled,
+    InferenceModeGuardHandle* ret_guard) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    *ret_guard = reinterpret_cast<InferenceModeGuardHandle>(
+        new c10::InferenceMode(enabled));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_delete_inference_mode_guard(InferenceModeGuardHandle guard) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { delete reinterpret_cast<c10::InferenceMode*>(guard); });
+}
+
+// This reads a thread-local flag and is not expected to throw.
+AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled() {
+  return c10::InferenceMode::is_enabled();
 }
 
 // Python interop conversions. These are the only stable
@@ -815,6 +904,219 @@ AOTI_TORCH_EXPORT AOTITorchError torch_device_to_pyobject(
         at::Device(
             static_cast<c10::DeviceType>(device_type),
             static_cast<c10::DeviceIndex>(device_index)));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_layout_from_pyobject(void* py_obj, int32_t* ret_layout) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret_layout != nullptr, "ret_layout must not be null");
+    // The layout code crossing the ABI is the c10::Layout enum value, the same
+    // encoding as aoti_torch_layout_*().
+    *ret_layout = static_cast<int32_t>(
+        torch::detail::getPyObjectConversionImpl().layout_from_pyobject(
+            static_cast<PyObject*>(py_obj)));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_layout_to_pyobject(int32_t layout, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    TORCH_CHECK(
+        layout >= 0 && layout < static_cast<int32_t>(c10::Layout::NumOptions),
+        "torch_layout_to_pyobject: invalid layout code ",
+        layout);
+    *ret = torch::detail::getPyObjectConversionImpl().layout_to_pyobject(
+        static_cast<c10::Layout>(layout));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_memory_format_from_pyobject(void* py_obj, int32_t* ret_memory_format) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(
+        ret_memory_format != nullptr, "ret_memory_format must not be null");
+    // The memory format code crossing the ABI is the c10::MemoryFormat enum
+    // value, the same encoding as aoti_torch_memory_format_*().
+    *ret_memory_format = static_cast<int32_t>(
+        torch::detail::getPyObjectConversionImpl().memory_format_from_pyobject(
+            static_cast<PyObject*>(py_obj)));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_memory_format_to_pyobject(int32_t memory_format, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    TORCH_CHECK(
+        memory_format >= 0 &&
+            memory_format < static_cast<int32_t>(c10::MemoryFormat::NumOptions),
+        "torch_memory_format_to_pyobject: invalid memory format code ",
+        memory_format);
+    *ret = torch::detail::getPyObjectConversionImpl().memory_format_to_pyobject(
+        static_cast<c10::MemoryFormat>(memory_format));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_bool_from_pyobject(void* py_obj, bool* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().bool_from_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_bool_to_pyobject(bool value, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().bool_to_pyobject(value);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_int64_from_pyobject(void* py_obj, int64_t* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().int64_from_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_int64_to_pyobject(int64_t value, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().int64_to_pyobject(value);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_double_from_pyobject(void* py_obj, double* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().double_from_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_double_to_pyobject(double value, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().double_to_pyobject(value);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_string_from_pyobject(void* py_obj, StringHandle* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = reinterpret_cast<StringHandle>(new std::string(
+        torch::detail::getPyObjectConversionImpl().string_from_pyobject(
+            static_cast<PyObject*>(py_obj))));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_string_to_pyobject(const char* data, size_t length, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(
+        data != nullptr || length == 0,
+        "data must not be null unless length is 0");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().string_to_pyobject(
+        std::string_view(data, length));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_none_pyobject(void* py_obj, bool* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().is_none_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_new_none_pyobject(void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().new_none_pyobject();
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_pyobject(void* py_obj) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    torch::detail::getPyObjectConversionImpl().decref_pyobject(
+        static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_sequence_size_pyobject(void* py_obj, size_t* ret_size) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret_size != nullptr, "ret_size must not be null");
+    *ret_size =
+        torch::detail::getPyObjectConversionImpl().sequence_size_pyobject(
+            static_cast<PyObject*>(py_obj));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_sequence_get_item_pyobject(void* py_obj, size_t index, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret =
+        torch::detail::getPyObjectConversionImpl().sequence_get_item_pyobject(
+            static_cast<PyObject*>(py_obj), index);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_new_list_pyobject(void* const* items, size_t length, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(
+        items != nullptr || length == 0,
+        "items must not be null unless length is 0");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().new_list_pyobject(
+        reinterpret_cast<PyObject* const*>(items), length);
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_generator_from_pyobject(void* py_obj, AtenGeneratorHandle* ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(py_obj != nullptr, "py_obj must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    // Copying the at::Generator shares its GeneratorImpl (RNG state).
+    *ret = torch::aot_inductor::generator_pointer_to_generator_handle(
+        new at::Generator(
+            torch::detail::getPyObjectConversionImpl().generator_from_pyobject(
+                static_cast<PyObject*>(py_obj))));
+  });
+}
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_generator_to_pyobject(AtenGeneratorHandle generator, void** ret) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(generator != nullptr, "generator must not be null");
+    TORCH_CHECK(ret != nullptr, "ret must not be null");
+    *ret = torch::detail::getPyObjectConversionImpl().generator_to_pyobject(
+        *torch::aot_inductor::generator_handle_to_generator_pointer(generator));
   });
 }
 
