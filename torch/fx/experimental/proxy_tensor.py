@@ -932,6 +932,10 @@ def track_tensor(
         if not callable(proxy_callable):
             raise AssertionError("proxy_callable must be callable")
         if isinstance(outer_s, SymInt):
+            existing = _lookup_sympy_expr(tracer, outer_s.node.expr)
+            if existing is not None:
+                set_proxy_slot(outer_s, tracer, existing.proxy)
+                return
             with _enable_thunkify(tracer):
                 set_proxy_slot(
                     outer_s,

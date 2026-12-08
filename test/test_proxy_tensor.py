@@ -1282,6 +1282,31 @@ def _trace(f, *args):
 class TestSymbolicTracing(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_equivalent_metadata_symbols_reuse_proxy(self):
+        def f(x):
+            def fresh_size():
+                size = x.shape[0]
+                if isinstance(size, torch.SymInt):
+                    return size.node.shape_env.create_symintnode(
+                        size.node.expr, hint=size.node.hint
+                    )
+                return size
+
+            first = torch.empty(fresh_size())
+            second = torch.empty(fresh_size())
+            return first, second
+
+        gm = make_fx(f, tracing_mode="symbolic")(torch.randn(4))
+        allocations = [
+            node for node in gm.graph.nodes
+            if node.target == aten.empty.memory_format
+        ]
+        self.assertEqual(len(allocations), 2)
+        self.assertIs(allocations[0].args[0][0], allocations[1].args[0][0])
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        self.assertEqual(list(allocations[0].users), [output])
+        self.assertEqual(gm(torch.randn(7))[1].shape, (7,))
+
     def _test_dynamic(self, fn, trace_inputs, test_inputs, assert_eq=True):
         """
         Tests fn traced with trace_inputs against test_inputs
@@ -1744,9 +1769,8 @@ def forward(self, crop_camera_1, mask_1):
     expand = torch.ops.aten.expand.default(eye, [sym_size_int, 3, 3])
     view = torch.ops.aten.view.default(expand, [sym_size_int, 3, 3]);  expand = None
     sym_size_int_1 = torch.ops.aten.sym_size.int(crop_camera_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(crop_camera_1, 2)
-    expand_1 = torch.ops.aten.expand.default(index, [sym_size_int, sym_size_int_1, sym_size_int_2]);  index = None
-    view_1 = torch.ops.aten.view.default(expand_1, [sym_size_int, sym_size_int_1, sym_size_int_2]);  expand_1 = sym_size_int_1 = sym_size_int_2 = None
+    expand_1 = torch.ops.aten.expand.default(index, [sym_size_int, sym_size_int_1, sym_size_int_1]);  index = None
+    view_1 = torch.ops.aten.view.default(expand_1, [sym_size_int, sym_size_int_1, sym_size_int_1]);  expand_1 = sym_size_int_1 = None
     bmm = torch.ops.aten.bmm.default(view, view_1);  view = view_1 = None
     view_2 = torch.ops.aten.view.default(bmm, [sym_size_int, 3, 3]);  bmm = None
     mul_11 = sym_size_int * 3
