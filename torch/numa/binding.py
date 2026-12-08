@@ -603,6 +603,12 @@ def _get_numa_node_index_for_device_index(*, device_index: int) -> int:
     bus = device_properties.pci_bus_id  # type: ignore[attr-defined]
     device = device_properties.pci_device_id  # type: ignore[attr-defined]
 
+    if domain < 0 or bus < 0 or device < 0:
+        raise RuntimeError(
+            f"Device {device_index} does not report a PCI address; "
+            "NUMA binding is unavailable"
+        )
+
     # Format to sysfs PCI address: "0000:dc:00.0"
     pci_addr = f"{domain:04x}:{bus:02x}:{device:02x}.0"
 

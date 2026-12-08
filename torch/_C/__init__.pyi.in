@@ -2777,6 +2777,7 @@ class _XpuDeviceProperties:
     pci_domain_id: _int
     pci_bus_id: _int
     pci_device_id: _int
+    pci_address: str
     driver_version: str
     version: str
     max_compute_units: _int

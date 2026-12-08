@@ -510,7 +510,7 @@ def get_device_capability(device: Device = None) -> dict[str, Any]:
     Returns:
         dict[str, Any]: the xpu capability dictionary of the device. Per-card
         PCI location fields (``pci_domain_id``, ``pci_bus_id``,
-        ``pci_device_id``) are omitted; read them from
+        ``pci_device_id``, ``pci_address``) are omitted; read them from
         :func:`~torch.xpu.get_device_properties`.
     """
     props = get_device_properties(device)
@@ -520,7 +520,9 @@ def get_device_capability(device: Device = None) -> dict[str, Any]:
     # DeviceProperties.cc (and from there the Triton metadata and AOTI device
     # metadata), where per-card values would fragment compile caches across
     # otherwise identical cards and ranks.
-    excluded_keys = frozenset({"pci_domain_id", "pci_bus_id", "pci_device_id"})
+    excluded_keys = frozenset(
+        {"pci_domain_id", "pci_bus_id", "pci_device_id", "pci_address"}
+    )
     return {
         key: value
         for key in dir(props)
@@ -547,6 +549,9 @@ def get_device_properties(
       (same availability as ``pci_domain_id``).
     - ``pci_device_id`` (int): PCI device (slot) number of the device, or -1 if
       unavailable (same availability as ``pci_domain_id``).
+    - ``pci_address`` (str): raw PCI address of the device in
+      "domain:bus:device.function" form, or ``""`` if unavailable (same
+      availability as ``pci_domain_id``).
     - ``driver_version`` (str): driver version.
     - ``version`` (str): runtime version.
     - ``max_compute_units`` (int): number of parallel compute units.
