@@ -52,11 +52,9 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     E5M2_MAX_POS,
     expectedFailureCUDA,
-    expectedFailureXPU,
     skipCUDAIf,
     skipMPS,
     skipXPU,
-    skipXPUIf,
     skipCUDAIfNotRocm,
 )
 
@@ -1064,12 +1062,17 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5771
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    def test_float8_scale_result(self, device) -> None:
+    @parametrize("out_dtype", [e4m3_type, e5m2_type])
+    @decorateIf(
+        unittest.skip("hipblaslt has no e4m3 x e5m2 -> e5m2 solution on some ROCm archs"),
+        lambda p: torch.version.hip and p["out_dtype"] == e5m2_type,
+    )
+    def test_float8_scale_result(self, device, out_dtype) -> None:
         torch.manual_seed(0)
         a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
-        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        # cuBLASLt has no e4m3 x e4m3 -> e5m2 kernel, so b takes the output dtype.
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(out_dtype)
         scale = torch.ones((), device=device)
         scale_result = torch.full((), 0.5, device=device)
 
@@ -1079,28 +1082,40 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=e4m3_type,
+            out_dtype=out_dtype,
         )
-        expected = (a.float() @ b.float()).mul(scale_result).to(e4m3_type)
+        expected = (a.float() @ b.float()).mul(scale_result).to(out_dtype)
 
         self.assertEqual(actual, expected)
 
-        high_precision = torch._scaled_mm(
+    @onlyAccelerator
+    @skipMPS
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_float8_scale_result_ignored_for_non_float8_out(self, device, out_dtype) -> None:
+        torch.manual_seed(0)
+        a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        scale = torch.ones((), device=device)
+        scale_result = torch.full((), 0.5, device=device)
+
+        scaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
         unscaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
-        self.assertEqual(high_precision, unscaled)
+
+        self.assertEqual(scaled, unscaled)
 
     @onlyAccelerator
     @skipXPU  # XPU scaled grouped mm does not support 2d x 2d yet
@@ -1409,7 +1424,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1436,7 +1450,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_wgrad_accumulation(self, device):
@@ -1458,7 +1471,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("inplace", [False, True])
@@ -1486,7 +1498,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("inplace", [False, True])
@@ -1504,7 +1515,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5775")
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("fake", [False, True])
@@ -1569,7 +1579,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_validation(self, device):
@@ -1602,7 +1611,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 )
 
         expected = scaled_addmm(input, *args)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             misaligned = input.new_empty(input.numel() + 1)[1:].view_as(input)
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
                 scaled_addmm_(misaligned, *args)
@@ -1611,7 +1620,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         aligned_16 = input.new_empty(input.numel() + alignment_offset)[
             alignment_offset:
         ].view_as(input)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             self.assertEqual(aligned_16.data_ptr() % 32, 16)
         aligned_16.copy_(input)
         self.assertIs(scaled_addmm_(aligned_16, *args), aligned_16)
@@ -1647,7 +1656,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1658,12 +1666,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
         mat1 = mat1_ref.to(e4m3_type)
         mat2 = mat2_ref.to(e4m3_type).t()
-        scale_a = to_blocked(
-            torch.ones(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
-        )
-        scale_b = to_blocked(
-            torch.ones(n, k // 32, device=device, dtype=torch.float8_e8m0fnu)
-        )
+        swizzle = mx_swizzle_for(device, mat1.dtype)
+        scale_a = torch.ones(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        scale_b = torch.ones(n, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            scale_a, scale_b = to_blocked(scale_a), to_blocked(scale_b)
 
         args = (
             mat1,
@@ -1674,8 +1681,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             ScalingType.BlockWise1x32,
         )
         kwargs = {
-            "swizzle_a": SwizzleType.SWIZZLE_32_4_4,
-            "swizzle_b": SwizzleType.SWIZZLE_32_4_4,
+            "swizzle_a": swizzle,
+            "swizzle_b": swizzle,
         }
         actual = scaled_addmm(input, *args, **kwargs)
         reference = (
@@ -1687,7 +1694,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
@@ -1701,13 +1707,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
         mat1 = _float32_to_float4_e2m1fn_x2(mat1_ref.float())
         mat2 = _float32_to_float4_e2m1fn_x2(mat2_ref.float()).t()
-        scale_a = to_blocked(
-            torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
-        )
-        scale_b = to_blocked(
-            torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
-        )
-        swizzle = SwizzleType.SWIZZLE_32_4_4
+        swizzle = mx_swizzle_for(device, mat1.dtype)
+        scale_a = torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
+        scale_b = torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            scale_a, scale_b = to_blocked(scale_a), to_blocked(scale_b)
         gemm_scale = 1.0
         if two_level:
             global_scale_a = torch.full((1,), 0.5, device=device)
@@ -1772,7 +1776,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_fullgraph(self, device):
@@ -1817,7 +1820,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_cudagraph(self, device):
@@ -2761,7 +2763,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if (recipe == "nvfp4" or recipe == "mxfp4") and fast_accum:
             raise unittest.SkipTest("fast_accum not supported in nvfp4/mxfp4 cublas gemm, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "xpu" in device:
             if fast_accum:
                 raise unittest.SkipTest("fast_accum not supported on XPU, skipping")
@@ -3048,7 +3050,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         M, K, N = (1024, 512, 2048)
         BLOCK_SIZE_K = 16 if recipe == "nvfp4" else 32
         BLOCK_SIZE_MN = 128
@@ -3392,7 +3394,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "mps" in device and recipe == "mxfp4":
             raise unittest.SkipTest("MXFP4 is not supported on MPS")
 
