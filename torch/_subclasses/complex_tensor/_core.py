@@ -26,12 +26,20 @@ class ComplexTensor(Tensor):
         /,
     ) -> Self:
         """Initialize a ComplexTensor from its real and imaginary parts."""
+        from torch._prims_common import is_non_overlapping_and_dense_or_false
+
         from ._ops.common import REAL_TO_COMPLEX
 
-        # TODO (hameerabbasi): `torch.compile` sometimes fails here without making these
-        # contiguous. Why?
-        real = real.contiguous()
-        imag = imag.contiguous()
+        # Densify while keeping the stride order: stride-sensitive kernels (e.g. MKL FFTs)
+        # derive their output strides from those of the interleaved input. Dense parts
+        # are kept as-is, so that e.g. `detach` still aliases them.
+        if not is_non_overlapping_and_dense_or_false(real):
+            real = real.clone(memory_format=torch.preserve_format)
+        if not is_non_overlapping_and_dense_or_false(imag):
+            imag = imag.clone(memory_format=torch.preserve_format)
+        if real.stride() != imag.stride():
+            real = real.contiguous()
+            imag = imag.contiguous()
 
         # TODO (hameerabbasi):
         # What should we do with dtype?
