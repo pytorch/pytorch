@@ -2099,7 +2099,7 @@ TORCH_LIBRARY(_test_pyobject_dispatch_cpp_fallback_torch_function, m) {
         with self.assertRaisesRegex(RuntimeError, "is not a Tensor"):
             op(x)
 
-    @skipIfXpu(msg="Deprecated torch.custom_ops API")
+    @skipIfXpu(msg="Deprecated torch.custom_ops API, intel/torch-xpu-ops#6049")
     @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "requires CUDA or XPU")
     def test_impl_separate(self):
         @custom_ops.custom_op(f"{TestCustomOp.test_ns}::foo")
@@ -2124,7 +2124,7 @@ TORCH_LIBRARY(_test_pyobject_dispatch_cpp_fallback_torch_function, m) {
         result = op(x_accelerator)
         self.assertEqual(result, foo_accelerator(x_accelerator))
 
-    @skipIfXpu(msg="Deprecated torch.custom_ops API")
+    @skipIfXpu(msg="Deprecated torch.custom_ops API, intel/torch-xpu-ops#6049")
     @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "requires CUDA or XPU")
     def test_impl_multiple(self):
         @custom_ops.custom_op(f"{TestCustomOp.test_ns}::foo")
