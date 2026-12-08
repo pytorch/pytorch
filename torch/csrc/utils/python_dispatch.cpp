@@ -8,6 +8,7 @@
 #include <ATen/autocast_mode.h>
 #include <ATen/core/NestedIntSymNodeImpl.h>
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/core/symbol.h>
 
 #include <ATen/functorch/BatchedTensorImpl.h>
 #include <torch/library.h>
@@ -20,6 +21,7 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/disable_torch_function.h>
+#include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/tensor_new.h>
 
 #include <c10/util/Synchronized.h>
@@ -242,7 +244,7 @@ struct PyObjectRedispatchFunc {
 
 // ORs the dispatch keys from `obj` into key_set
 static void pyobject_dispatch_collect_keys(PyObject* obj, uint64_t& key_set) {
-  if (C10_LIKELY(THPVariable_CheckExact(obj))) {
+  if (THPVariable_CheckExact(obj)) [[likely]] {
     key_set |=
         THPVariable_Unpack(obj).unsafeGetTensorImpl()->key_set().raw_repr();
     return;
@@ -446,7 +448,7 @@ static PyObject* pyobject_dispatch_with_keyset(
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
   // TODO(#187974): Figure out why we need a special case to send the Python
   // key back to the C++ Dispatcher.
-  if (C10_UNLIKELY(key_set.has(c10::DispatchKey::Python))) {
+  if (key_set.has(c10::DispatchKey::Python)) [[unlikely]] {
     return pyobject_dispatch_call_redispatch_cpp(
         self->cpp_redispatch_fn,
         key_set,
@@ -460,7 +462,7 @@ static PyObject* pyobject_dispatch_with_keyset(
   // If there's no Python kernel, call back to the C++ Dispatcher
   const auto* holder =
       kernel_function.template boxedKernelFunctor<PythonKernelHolder>();
-  if (C10_UNLIKELY(holder == nullptr || holder->with_op())) {
+  if (holder == nullptr || holder->with_op()) [[unlikely]] {
     return pyobject_dispatch_call_redispatch_cpp(
         self->cpp_redispatch_fn,
         key_set,
@@ -473,11 +475,11 @@ static PyObject* pyobject_dispatch_with_keyset(
   // Otherwise, just directly invoke the Python kernel.
   auto* kernel = holder->func(self->interpreter);
   TORCH_INTERNAL_ASSERT(kernel != nullptr);
-  if (C10_UNLIKELY(skip_torch_function)) {
+  if (skip_torch_function) [[unlikely]] {
     torch::consume_should_skip_torch_function();
   }
   PyObject* result = nullptr;
-  if (C10_UNLIKELY(holder->with_keyset())) {
+  if (holder->with_keyset()) [[unlikely]] {
     result = pyobject_dispatch_call_python_with_keyset(
         kernel, key_set, args, nargs, nkwargs, kwnames, op_args_start);
   } else {
@@ -500,12 +502,22 @@ static PyObject* pyobject_dispatch_vectorcall(
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
   bool skip_torch_function = torch::peek_should_skip_torch_function();
-  if (C10_UNLIKELY(
-          !skip_torch_function &&
-          pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))) {
+  if (!skip_torch_function &&
+      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
+      [[unlikely]] {
     return PyObject_Vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
+#ifndef PYTORCH_DISABLE_PER_OP_PROFILING
+  // The C++ Dispatcher records each call for the profiler (RecordFunction in
+  // Dispatcher::callBoxed); let it handle the call while anything listens.
+  // This check doesn't sample callbacks: callBoxed does, and sampling here too
+  // would record a call with probability p^2 instead of p.
+  if (at::hasCallbacksForScope(at::RecordScope::FUNCTION)) [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
+#endif
   c10::SmallVector<PyObject*, 64> normalized_args;
   std::vector<py::object> owned_args;
   if (!pyobject_dispatch_try_normalize_args(
@@ -522,7 +534,7 @@ static PyObject* pyobject_dispatch_vectorcall(
       normalized_args.empty() ? args : normalized_args.data();
   auto key_set = pyobject_dispatch_compute_keyset(
       self->handle->dispatchKeyExtractor(), op_args, nargs);
-  if (C10_UNLIKELY(skip_torch_function)) {
+  if (skip_torch_function) [[unlikely]] {
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
@@ -540,9 +552,9 @@ static PyObject* pyobject_redispatch_vectorcall(
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
   bool skip_torch_function = torch::peek_should_skip_torch_function();
-  if (C10_UNLIKELY(
-          !skip_torch_function &&
-          pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1))) {
+  if (!skip_torch_function &&
+      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1))
+      [[unlikely]] {
     return PyObject_Vectorcall(
         self->cpp_redispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
@@ -563,7 +575,7 @@ static PyObject* pyobject_redispatch_vectorcall(
     return nullptr;
   }
   auto key_set = c10::DispatchKeySet::from_raw_repr(raw_repr);
-  if (C10_UNLIKELY(skip_torch_function)) {
+  if (skip_torch_function) [[unlikely]] {
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
@@ -1081,22 +1093,48 @@ void initDispatchBindings(PyObject* module) {
             c10::parseDispatchKey(dispatch));
       });
 
+  const auto call_safe_kernel = [](const c10::SafeKernelFunction& self,
+                                   c10::DispatchKeySet keyset,
+                                   const py::args& args,
+                                   const py::kwargs& kwargs,
+                                   bool allow_numbers) {
+    const auto& op = self.opHandle();
+    auto stack = [&] {
+      torch::jit::ToIValueAllowNumbersAsTensors guard(allow_numbers);
+      return torch::jit::createStackForSchema(
+          op.schema(), args, kwargs, /*self=*/std::nullopt);
+    }();
+    self.callBoxed(op, keyset, &stack);
+    return torch::jit::createPyObjectForStack(std::move(stack));
+  };
+
   // Bind SafeKernelFunction class
   py::class_<c10::SafeKernelFunction>(m, "_SafeKernelFunction")
       .def(
           "call_boxed",
-          [](const c10::SafeKernelFunction& self,
-             c10::DispatchKeySet keyset,
-             const py::args& args,
-             const py::kwargs& kwargs) {
+          [call_safe_kernel](
+              const c10::SafeKernelFunction& self,
+              c10::DispatchKeySet keyset,
+              const py::args& args,
+              const py::kwargs& kwargs) {
             const auto& op = self.opHandle();
-            auto stack = torch::jit::createStackForSchema(
-                op.schema(),
-                args,
-                kwargs,
-                /*self=*/std::nullopt);
-            self.callBoxed(op, keyset, &stack);
-            return torch::jit::createPyObjectForStack(std::move(stack));
+            const auto symbol = c10::Symbol::fromQualString(op.schema().name());
+            const bool allow_numbers = symbol.is_prims() ||
+                symbol.is_nvprims() ||
+                (symbol.is_aten() &&
+                 torch::should_allow_numbers_as_tensors(
+                     symbol.toUnqualString()));
+            return call_safe_kernel(self, keyset, args, kwargs, allow_numbers);
+          })
+      .def(
+          "_call_boxed_from_python_kernel",
+          [call_safe_kernel](
+              const c10::SafeKernelFunction& self,
+              c10::DispatchKeySet keyset,
+              const py::args& args,
+              const py::kwargs& kwargs) {
+            // Python kernels receive wrapped Tensor scalars as numbers.
+            return call_safe_kernel(self, keyset, args, kwargs, true);
           })
       .def(
           "__repr__",
