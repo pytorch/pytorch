@@ -1714,6 +1714,28 @@ static void registerCudaPluggableAllocator(PyObject* module) {
         c10::cuda::CUDACachingAllocator::releasePool(device, mempool_id);
       });
 
+  // Borrows the pool for allocations on the current stream.
+  m.def(
+      "_cuda_beginBorrowFromPool",
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t mempool_id,
+         uintptr_t pool_stream) {
+        const cudaStream_t stream =
+            at::cuda::getCurrentCUDAStream(device).stream();
+        c10::cuda::CUDACachingAllocator::beginBorrowFromPool(
+            device,
+            mempool_id,
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            reinterpret_cast<cudaStream_t>(pool_stream),
+            [stream](cudaStream_t target) { return target == stream; });
+      });
+
+  m.def(
+      "_cuda_endBorrowFromPool",
+      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
+        c10::cuda::CUDACachingAllocator::endBorrowFromPool(device, mempool_id);
+      });
+
   m.def(
       "_host_beginAllocateCurrentThreadToPool",
       [](at::cuda::MempoolId_t mempool_id) {
