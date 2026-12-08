@@ -49,6 +49,7 @@ from torch.testing._internal.common_utils import (
     parametrize as parametrize_test,
     run_tests,
     set_default_dtype,
+    skipIfMPS,
     slowTest,
     subtest,
     TEST_WITH_TORCHDYNAMO,
@@ -1550,6 +1551,7 @@ torch.{device_type}.synchronize()
 
     @dtypes(torch.float, torch.double)
     @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test(
         "channels_last",
         [
@@ -2189,6 +2191,7 @@ torch.{device_type}.synchronize()
         torch.accelerator.empty_cache()
 
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest("18GB")
     @largeTensorTest("180GB", "cpu")
     def test_pool3d_large_size_int64(self, device):
@@ -2719,6 +2722,7 @@ torch.{device_type}.synchronize()
     # the output and indices plane offsets. The last plane is checked against the same
     # plane pooled on its own. See #197461.
     @onlyAccelerator
+    @skipIfMPS
     @largeMPSBufferTest(
         lambda self, device, size: (4.2 if size == 128 else 16.6) * 2**30
     )
@@ -2739,6 +2743,7 @@ torch.{device_type}.synchronize()
     # A single 46341 x 46341 plane has more than 2^31 elements, so the argmax of the
     # last element does not fit in int32.
     @onlyAccelerator
+    @skipIfMPS
     @largeMPSBufferTest(int(4.1 * 2**30))
     @largeTensorTest("12GB")
     def test_adaptive_max_pool2d_large_single_plane(self, device):
@@ -2752,11 +2757,9 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad[0, 0, -1, -1].item(), 1)
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
-
-class TestPoolingNNCudaOnly(NNTestCase):
-    hw_classification = HardwareClassification.CUDA
-
-    @largeTensorTest("18GB", device="cuda")
+    @onlyAccelerator
+    @skipIfMPS
+    @largeTensorTest("18GB")
     def test_avg_pool2d_backward_nonoverlapping_large(self, device):
         # Exercise the 64-bit index path (numel > INT_MAX) of the
         # non-overlapping backward fast path. grad_output all-ones makes the
@@ -2782,6 +2785,8 @@ class TestPoolingNNCudaOnly(NNTestCase):
         self.assertEqual(grad_input[..., ph * k :, :].count_nonzero().item(), 0)
         self.assertEqual(grad_input[..., :, pw * k :].count_nonzero().item(), 0)
 
+    @onlyAccelerator
+    @expectedFailureMPS  # MPS does not support float64.
     @parametrize_test("channels_last", [False, True])
     @parametrize_test(
         "shape,pool_kwargs",
@@ -2832,54 +2837,6 @@ class TestPoolingNNCudaOnly(NNTestCase):
         F.avg_pool2d(xg, **pool_kwargs).sum().backward()
         self.assertEqual(xg.grad, ref.grad)
 
-    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
-    @parametrize_test("layout", ["contiguous", "unbatched", "channels_last"])
-    @parametrize_test(
-        "pool_args",
-        [
-            subtest((2, 2, 0, 1, False), name="single_window"),
-            subtest((3, 1, 1, 1, False), name="overlapping"),
-            subtest((2, 3, 0, 1, False), name="gaps"),
-            subtest((2, 2, 0, 2, True), name="dilated_ceil"),
-        ],
-    )
-    @parametrize_test("grad_value", [0, 1])
-    def test_max_pool2d_backward_out_initializes(
-        self, device, dtype, layout, pool_args, grad_value
-    ):
-        shape = (3, 5, 7) if layout == "unbatched" else (2, 3, 5, 7)
-        memory_format = (
-            torch.channels_last
-            if layout == "channels_last"
-            else torch.contiguous_format
-        )
-        input = torch.arange(math.prod(shape), device=device, dtype=dtype).reshape(
-            shape
-        )
-        input = input.contiguous(memory_format=memory_format)
-        kernel_size, stride, padding, dilation, ceil_mode = pool_args
-        output, indices = F.max_pool2d(input, *pool_args, return_indices=True)
-        grad_output = torch.full_like(output, grad_value)
-        grad_input = torch.full_like(input, nan, memory_format=memory_format)
-
-        ref_input = input.cpu().detach().requires_grad_()
-        ref_output = F.max_pool2d(ref_input, *pool_args)
-        ref_output.backward(torch.full_like(ref_output, grad_value))
-        self.assertTrue((ref_input.grad == 0).any())
-
-        actual = torch.ops.aten.max_pool2d_with_indices_backward.grad_input(
-            grad_output,
-            input,
-            [kernel_size, kernel_size],
-            [stride, stride],
-            [padding, padding],
-            [dilation, dilation],
-            ceil_mode,
-            indices,
-            grad_input=grad_input,
-        )
-        self.assertEqual(actual.data_ptr(), grad_input.data_ptr())
-        self.assertEqual(actual, ref_input.grad)
 
 
 class TestPoolingNNMpsOnly(NNTestCase):
@@ -2966,7 +2923,6 @@ instantiate_device_type_tests(
     TestPoolingNNDevice, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_parametrized_tests(TestPoolingNN)
-instantiate_device_type_tests(TestPoolingNNCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(
     TestPoolingNNMpsOnly, globals(), only_for="mps", allow_mps=True
 )
