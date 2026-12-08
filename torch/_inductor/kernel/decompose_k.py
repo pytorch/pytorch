@@ -71,7 +71,11 @@ def _decompose_k_choice_name(
 
 
 def decomposeK(a, b, k_splits, bmm_backend="aten", bmm_config_index=-1):
-    """Compute an MM as independent K partitions followed by a reduction."""
+    """Compute an MM as independent K partitions followed by a reduction.
+
+    With the ATen BMM, a K that k_splits is not known to divide leaves k_splits
+    to 2 * k_splits - 1 trailing rows to one extra fp32 MM.
+    """
     m = a.shape[0]
     k = a.shape[1]
 
@@ -214,7 +218,7 @@ def _blackwell_decompose_k_partial_kwargs(
         "A_ROW_MAJOR": mat1.get_stride()[1] == 1,
         "B_ROW_MAJOR": mat2.get_stride()[1] == 1,
         # Gate TF32 on the full GEMM this plan replaces, as eager mm would.
-        "ALLOW_TF32": mm_allow_tf32(m, n, k, mat1.get_device().type),
+        "ALLOW_TF32": mm_allow_tf32(m, n, k, mat1.get_device(), mat1.get_dtype()),
         "USE_META_WS": use_meta_ws,
         "WARP_SPECIALIZE": True,
         "FLATTEN": not use_meta_ws,
