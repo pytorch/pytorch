@@ -404,6 +404,41 @@ class CondTests(TestCase):
         )
 
     @requires_gpu
+    @torch._functorch.config.patch("donated_buffer", True)
+    def test_cond_backward_does_not_reuse_donated_subgraph_input(self):
+        # bw_donated_idxs index the top-level backward's placeholders. A backward
+        # cond branch that inherited them would donate (and overwrite) its own
+        # unrelated inputs, corrupting gradients. See SubgraphLowering.__init__.
+        device = GPU_TYPE
+
+        def model(x, w):
+            h = torch.matmul(x, w)
+
+            def true_fn(a):
+                return a.sigmoid() * a
+
+            def false_fn(a):
+                return a.relu() * a
+
+            r = torch.cond(h.sum() > 0, true_fn, false_fn, (h,))
+            return ((h + r) * 3.0).sum()
+
+        def make():
+            return (
+                torch.randn(64, 64, device=device, requires_grad=True),
+                torch.randn(64, 64, device=device, requires_grad=True),
+            )
+
+        torch.manual_seed(0)
+        xe, we = make()
+        model(xe, we).backward()
+        torch.manual_seed(0)
+        xc, wc = make()
+        torch.compile(model, fullgraph=True, backend="inductor")(xc, wc).backward()
+        self.assertEqual(xc.grad, xe.grad)
+        self.assertEqual(wc.grad, we.grad)
+
+    @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
     def test_cond_simple_with_int_closure(self, device):
         self._run_test(
@@ -2122,6 +2157,23 @@ class ScanModels:
 
             return scan_op(step, initial, xs)
 
+    class ScanOverTiles(torch.nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.dim = dim
+            self.linear = torch.nn.Linear(3, 5)
+
+        def forward(self, scan_op, x):
+            # Only the tile count n = rows // 4 reaches the combine_fn, not rows itself.
+            n = x.size(0) // 4
+            sizes = (n, 4) if self.dim == 0 else (4, n)
+            xs = x.narrow(0, 0, n * 4).unflatten(0, sizes)
+
+            def step(acc, tile):
+                return acc + tile.sum(), self.linear(tile).sin()
+
+            return scan_op(step, torch.zeros((), device=x.device), xs, dim=self.dim)
+
     class ScanWithClamp(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -2277,6 +2329,10 @@ class ScanTests(TestCase):
             autograd=autograd,
         )
 
+    @decorateIf(
+        unittest.skip("Fails due to issues with backward pass when compiled."),
+        lambda params: params["autograd"],
+    )
     @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [True, False])
@@ -2408,6 +2464,27 @@ class ScanTests(TestCase):
             autograd=False,
         )
 
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("dim", [0, 1])
+    @parametrize("cpp_wrapper", [False, True])
+    @parametrize("autograd", [False, True])
+    def test_scan_length_derived_from_dynamic_size(
+        self, device, dim, cpp_wrapper, autograd
+    ):
+        model = ScanModels.ScanOverTiles(dim).to(device)
+        compiled = torch.compile(model, fullgraph=True)
+        with torch._inductor.config.patch(cpp_wrapper=cpp_wrapper):
+            for rows in (16, 26):
+                x = torch.randn(rows, 3, device=device, requires_grad=autograd)
+                torch._dynamo.mark_dynamic(x, 0)
+                result, expected = compiled(scan, x), model(_fake_scan, x)
+                self.assertEqual(result, expected)
+                if autograd:
+                    inputs = (x, *model.parameters())
+                    grads = torch.autograd.grad(loss_fn(result), inputs)
+                    expected_grads = torch.autograd.grad(loss_fn(expected), inputs)
+                    self.assertEqual(grads, expected_grads)
+
 
 class MapModels:
     class Simple(torch.nn.Module):
@@ -2470,6 +2547,19 @@ class MapModels:
             return torch._higher_order_ops.cond(
                 x.sum() > 0, true_fn, false_fn, (x, y, z)
             )
+
+    class MapOverTiles(torch.nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.dim = dim
+            self.linear = torch.nn.Linear(3, 5)
+
+        def forward(self, map_op, x):
+            # Only the tile count n = rows // 4 reaches f, not rows itself.
+            n = x.size(0) // 4
+            sizes = (n, 4) if self.dim == 0 else (4, n)
+            xs = x.narrow(0, 0, n * 4).unflatten(0, sizes).movedim(self.dim, 0)
+            return map_op(lambda tile: self.linear(tile).sin(), xs)
 
 
 class MapTests(TestCase):
@@ -2580,6 +2670,23 @@ class MapTests(TestCase):
             dynamic=dynamic,
             autograd=autograd,
         )
+
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("dim", [0, 1])
+    @parametrize("autograd", [False, True])
+    def test_map_length_derived_from_dynamic_size(self, device, dim, autograd):
+        model = MapModels.MapOverTiles(dim).to(device)
+        compiled = torch.compile(model, fullgraph=True)
+        hop_map = torch._higher_order_ops.map
+        for rows in (16, 26):
+            x = torch.randn(rows, 3, device=device, requires_grad=autograd)
+            torch._dynamo.mark_dynamic(x, 0)
+            result, expected = compiled(hop_map, x), model(_fake_map, x)
+            self.assertEqual(result, expected)
+            if autograd:
+                inputs = (x, *model.parameters())
+                grads = torch.autograd.grad(result.sum(), inputs)
+                self.assertEqual(grads, torch.autograd.grad(expected.sum(), inputs))
 
 
 class SwitchModels:

@@ -19,6 +19,7 @@ from torch import Tensor
 from torch._decomp.decompositions_for_rng import PhiloxStateTracker, rng_decompositions
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo import compiled_autograd
+from torch._dynamo.graph_bytecode_inputs import install_active_registry
 from torch._dynamo.utils import (
     CompileEventLogger,
     dynamo_timed,
@@ -27,10 +28,7 @@ from torch._dynamo.utils import (
 )
 from torch._guards import detect_fake_mode
 from torch._inductor.codecache import resolve_pre_grad_pass_timing
-
-# Runtime annotation consumers still resolve BoxedBool from module globals.
-from torch._subclasses import FakeTensorMode
-from torch._subclasses.fake_tensor import maybe_get_fake_mode
+from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
 from torch.export._tree_utils import reorder_kwargs
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -145,7 +143,6 @@ from ._aot_autograd.to_standalone_python import (  # noqa: F401
     load_from_python,
 )
 from ._aot_autograd.utils import (  # noqa: F401
-    _get_autocast_states,
     call_func_at_runtime_with_args,
     create_tree_flattened_fn,
     KNOWN_TYPES,
@@ -169,6 +166,7 @@ if TYPE_CHECKING:
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
     from torch._ops import OperatorBase, OpOverload
+    from torch._subclasses.fake_tensor import CppFakeTensorMode
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 _P = ParamSpec("_P")
@@ -482,7 +480,7 @@ def create_aot_state(
     fake_flat_args: FakifiedFlatArgs,
     flat_args_descs: list[AOTInput],
     aot_config: AOTConfig,
-    fake_mode: FakeTensorMode,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
     shape_env: ShapeEnv | None,
 ) -> AOTState:
     """
@@ -537,6 +535,10 @@ def create_aot_state(
     python_dispatcher_mode = (
         enable_python_dispatcher() if shape_env is not None else nullcontext()
     )
+
+    # Tracing runs the graph's get_external_object_by_index calls, and the
+    # backend may have run other compiled functions since Dynamo traced it.
+    install_active_registry()
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
     # If any saved tensor hooks are active, we **don't** want to trace them.
@@ -1061,7 +1063,7 @@ def prepare_aot_module_simplified(
     FakifiedFlatArgs,
     list[Any],
     AOTConfig,
-    FakeTensorMode,
+    FakeTensorMode | CppFakeTensorMode,
     ShapeEnv | None,
     pytree.TreeSpec | None,
     PytreeThunk | None,
