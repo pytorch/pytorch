@@ -264,13 +264,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     ) -> list[Config]:
         """Generate non-persistent reduction autotuning configs."""
         from torch._inductor.runtime.triton_heuristics import (
-            _enforce_native_matmul_config_min_xblock,
             get_total_reduction_numel,
             is_deterministic_mode,
-            make_matmul_triton_config,
             triton_config_reduction,
-            triton_native_bmm_configs,
-            triton_native_mm_configs,
         )
 
         reduction_hint = inductor_meta.get("reduction_hint")
@@ -296,20 +292,12 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive = True
 
         if triton_meta.get("native_matmul"):
-            if len(size_hints) == 3:
-                configs = [
-                    make_matmul_triton_config(sizes, num_warps, num_stages)
-                    for sizes, num_warps, num_stages in triton_native_mm_configs
-                ]
-            elif len(size_hints) == 4:
-                configs = [
-                    make_matmul_triton_config(sizes, num_warps, num_stages)
-                    for sizes, num_warps, num_stages in triton_native_bmm_configs
-                ]
-            else:
-                raise NotImplementedError("native matmul only supports mm/bmm pattern")
-            return _enforce_native_matmul_config_min_xblock(
-                configs, inductor_meta.get("min_xblock")
+            return self._get_native_matmul_configs(
+                size_hints=size_hints,
+                rnumel=rnumel,
+                inductor_meta=inductor_meta,
+                triton_meta=triton_meta,
+                persistent=False,
             )
 
         def make_config(
@@ -530,11 +518,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         from torch._inductor.runtime.triton_heuristics import (
             get_total_reduction_numel,
             is_deterministic_mode,
-            make_matmul_triton_config,
             triton_config_reduction,
             triton_config_tiled_reduction,
-            triton_native_persistent_bmm_configs,
-            triton_native_persistent_mm_configs,
             unique_configs,
         )
 
@@ -556,33 +541,12 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         warp_size = triton_meta["device"].warp_size_or_default
 
         if triton_meta.get("native_matmul"):
-            from torch._inductor.runtime.hints import native_matmul_persistent_rblock
-            from torch._inductor.runtime.triton_heuristics import (
-                _cap_native_matmul_configs,
-                _enforce_native_matmul_config_min_xblock,
-            )
-
-            native_matmul_rblock = inductor_meta.get("native_matmul_persistent_rblock")
-            if native_matmul_rblock is None:
-                native_matmul_rblock = native_matmul_persistent_rblock(rnumel)
-
-            if len(size_hints) == 3:
-                configs = [
-                    make_matmul_triton_config(sizes, num_warps, num_stages)
-                    for sizes, num_warps, num_stages in triton_native_persistent_mm_configs
-                ]
-            elif len(size_hints) == 4:
-                configs = [
-                    make_matmul_triton_config(sizes, num_warps, num_stages)
-                    for sizes, num_warps, num_stages in triton_native_persistent_bmm_configs
-                ]
-            else:
-                raise NotImplementedError("native matmul only supports mm/bmm pattern")
-            configs = _cap_native_matmul_configs(configs, native_matmul_rblock)
-            return _enforce_native_matmul_config_min_xblock(
-                configs,
-                inductor_meta.get("min_xblock"),
-                r0_block=native_matmul_rblock,
+            return self._get_native_matmul_configs(
+                size_hints=size_hints,
+                rnumel=rnumel,
+                inductor_meta=inductor_meta,
+                triton_meta=triton_meta,
+                persistent=True,
             )
 
         max_autotune_enabled = _max_autotune_reduction_enabled(inductor_meta)
@@ -753,6 +717,60 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     # ------------------------------------------------------------------
     # Hook methods for device-specific overrides
     # ------------------------------------------------------------------
+
+    def _get_native_matmul_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        rnumel: int,
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+        persistent: bool,
+    ) -> list[Config]:
+        """Generate autotuning configs for native_matmul (ops.dot) kernels."""
+        from torch._inductor.runtime.hints import native_matmul_persistent_rblock
+        from torch._inductor.runtime.triton_heuristics import (
+            _cap_native_matmul_configs,
+            _enforce_native_matmul_config_min_xblock,
+            make_matmul_triton_config,
+            triton_native_bmm_configs,
+            triton_native_mm_configs,
+            triton_native_persistent_bmm_configs,
+            triton_native_persistent_mm_configs,
+        )
+
+        if len(size_hints) == 3:
+            raw_configs = (
+                triton_native_persistent_mm_configs
+                if persistent
+                else triton_native_mm_configs
+            )
+        elif len(size_hints) == 4:
+            raw_configs = (
+                triton_native_persistent_bmm_configs
+                if persistent
+                else triton_native_bmm_configs
+            )
+        else:
+            raise NotImplementedError("native matmul only supports mm/bmm pattern")
+
+        configs = [
+            make_matmul_triton_config(sizes, num_warps, num_stages)
+            for sizes, num_warps, num_stages in raw_configs
+        ]
+        if persistent:
+            native_matmul_rblock = inductor_meta.get("native_matmul_persistent_rblock")
+            if native_matmul_rblock is None:
+                native_matmul_rblock = native_matmul_persistent_rblock(rnumel)
+            configs = _cap_native_matmul_configs(configs, native_matmul_rblock)
+            return _enforce_native_matmul_config_min_xblock(
+                configs,
+                inductor_meta.get("min_xblock"),
+                r0_block=native_matmul_rblock,
+            )
+        return _enforce_native_matmul_config_min_xblock(
+            configs, inductor_meta.get("min_xblock")
+        )
 
     def _max_r0_block(self, device_major: int | None) -> int:
         """Architecture cap on R0_BLOCK, before workload-specific limits."""
@@ -1096,7 +1114,140 @@ class ROCmReductionHeuristic(ReductionHeuristic):
 
 @register_codegen_heuristic("reduction", "xpu", register=torch.xpu._is_compiled())
 class XPUReductionHeuristic(ReductionHeuristic):
-    """Reduction configs for XPU devices."""
+    """Reduction and native_matmul autotuning configs for Intel XPU devices."""
+
+    def _get_native_matmul_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        rnumel: int,
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+        persistent: bool,
+    ) -> list[Config]:
+        """Xe2-tuned, shape-pruned native_matmul configs for XPU.
+
+        In native_matmul, y=M, x=N, r0_=K (and z0_=B for bmm). Compared with
+        the CUDA table (19 configs, num_warps <= 8, num_stages up to 5), Xe2
+        benefits from 16-32 warps on wide tiles, 2-3 stages to avoid GRF/SLM
+        spills, smaller decode YBLOCK=16 tiles, and a compact shape-pruned pool
+        (especially for BMM, where batch parallelism already fills the GPU).
+        """
+        from torch._inductor.runtime.hints import native_matmul_persistent_rblock
+        from torch._inductor.runtime.triton_heuristics import (
+            _cap_native_matmul_configs,
+            _enforce_native_matmul_config_min_xblock,
+            make_matmul_triton_config,
+            unique_configs,
+        )
+
+        if len(size_hints) not in (3, 4):
+            raise NotImplementedError("native matmul only supports mm/bmm pattern")
+
+        is_bmm = len(size_hints) == 4
+        m = size_hints["y"]
+        n = size_hints["x"]
+        k = rnumel
+
+        # (sizes_dict, num_warps, num_stages); every entry keeps
+        # YBLOCK * XBLOCK * R0_BLOCK <= TRITON_MAX_TENSOR_NUMEL (1 << 20).
+        if is_bmm:
+            if m <= 64 or n <= 128:
+                raw: list[tuple[dict[str, int], int, int]] = [
+                    ({"y": 32, "x": 64, "r": 32}, 8, 2),
+                    ({"y": 32, "x": 128, "r": 64}, 8, 2),
+                    ({"y": 64, "x": 64, "r": 64}, 16, 2),
+                    ({"y": 64, "x": 128, "r": 64}, 16, 2),
+                ]
+            else:
+                raw = [
+                    ({"y": 64, "x": 128, "r": 64}, 16, 2),
+                    ({"y": 128, "x": 128, "r": 32}, 8, 2),
+                    ({"y": 128, "x": 128, "r": 64}, 32, 2),
+                    ({"y": 128, "x": 256, "r": 32}, 16, 2),
+                    ({"y": 128, "x": 256, "r": 32}, 32, 2),
+                ]
+        elif m <= 32:
+            raw = [
+                ({"y": 16, "x": 64, "r": 64}, 4, 3),
+                ({"y": 16, "x": 128, "r": 64}, 8, 3),
+                ({"y": 16, "x": 256, "r": 64}, 8, 2),
+                ({"y": 32, "x": 128, "r": 64}, 8, 2),
+                ({"y": 32, "x": 256, "r": 64}, 16, 2),
+            ]
+            if k < 64:
+                raw.extend(
+                    [
+                        ({"y": 16, "x": 128, "r": 32}, 8, 2),
+                        ({"y": 32, "x": 64, "r": 32}, 8, 2),
+                    ]
+                )
+        elif m <= 64:
+            raw = [
+                ({"y": 32, "x": 128, "r": 64}, 16, 2),
+                ({"y": 32, "x": 256, "r": 64}, 16, 2),
+                ({"y": 64, "x": 64, "r": 64}, 16, 2),
+                ({"y": 64, "x": 128, "r": 64}, 16, 2),
+                ({"y": 64, "x": 256, "r": 32}, 16, 2),
+                ({"y": 64, "x": 256, "r": 64}, 32, 2),
+            ]
+            if n <= 128:
+                raw.insert(0, ({"y": 32, "x": 64, "r": 32}, 8, 2))
+        else:
+            raw = [
+                ({"y": 64, "x": 64, "r": 64}, 16, 2),
+                ({"y": 64, "x": 128, "r": 64}, 16, 2),
+                ({"y": 128, "x": 128, "r": 32}, 8, 2),
+                ({"y": 128, "x": 128, "r": 64}, 16, 2),
+                ({"y": 128, "x": 128, "r": 64}, 32, 3),
+                ({"y": 128, "x": 256, "r": 32}, 16, 2),
+                ({"y": 128, "x": 256, "r": 32}, 32, 2),
+                ({"y": 256, "x": 128, "r": 32}, 32, 2),
+            ]
+            if m <= 128 or n <= 256:
+                raw.insert(0, ({"y": 32, "x": 128, "r": 64}, 16, 2))
+            if n <= 128:
+                raw.insert(0, ({"y": 32, "x": 64, "r": 32}, 8, 2))
+
+        # Shape-aware pruning: drop tiles far larger than M or N, and drop
+        # R0_BLOCK > K (always keeping at least one candidate).
+        max_y = max(32, next_power_of_2(m))
+        max_x = max(64, next_power_of_2(n))
+        pruned = [(d, w, s) for d, w, s in raw if d["y"] <= max_y and d["x"] <= max_x]
+        if pruned:
+            raw = pruned
+
+        if not persistent:
+            k_fit = [(d, w, s) for d, w, s in raw if d["r"] <= k]
+            if k_fit:
+                raw = k_fit
+            else:
+                r_clamp = max(16, last_power_of_2(k))
+                raw = [({**d, "r": r_clamp}, w, s) for d, w, s in raw]
+
+        configs: list[Config] = []
+        for sizes, num_warps, num_stages in raw:
+            d = dict(sizes)
+            if persistent:
+                d.pop("r", None)
+            if is_bmm:
+                d["z0_"] = 1
+            configs.append(make_matmul_triton_config(d, num_warps, num_stages))
+
+        configs = unique_configs(configs)
+        if persistent:
+            native_matmul_rblock = inductor_meta.get("native_matmul_persistent_rblock")
+            if native_matmul_rblock is None:
+                native_matmul_rblock = native_matmul_persistent_rblock(rnumel)
+            configs = _cap_native_matmul_configs(configs, native_matmul_rblock)
+            return _enforce_native_matmul_config_min_xblock(
+                configs,
+                inductor_meta.get("min_xblock"),
+                r0_block=native_matmul_rblock,
+            )
+        return _enforce_native_matmul_config_min_xblock(
+            configs, inductor_meta.get("min_xblock")
+        )
 
     def _get_inner_extra_configs(self, make_config, register_intensive):
         # We see performance regression on xpu in some models because the

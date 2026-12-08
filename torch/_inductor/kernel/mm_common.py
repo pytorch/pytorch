@@ -10,10 +10,11 @@ from torch._inductor.select_algorithm import realize_inputs, SymbolicGridFn
 from torch._inductor.utils import is_bf16x9_matmul, sympy_product
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
+from torch.utils._ordered_set import OrderedSet
 
 from .. import config
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import _IntLike, Layout, TensorBox
+from ..ir import _IntLike, BaseView, Layout, Pointwise, StorageBox, TensorBox
 from ..utils import load_template, triton_type
 
 
@@ -191,6 +192,76 @@ def use_native_matmul(mat1, mat2):
         return False
 
     return V.choices.use_native_matmul(mat1, mat2)
+
+
+_NATIVE_MATMUL_EXPENSIVE_PROLOGUE_OPS = frozenset(
+    OrderedSet(
+        [
+            "tanh",
+            "erf",
+            "erfc",
+            "exp",
+            "exp2",
+            "expm1",
+            "log",
+            "log2",
+            "log10",
+            "log1p",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "atan2",
+            "sinh",
+            "cosh",
+            "asinh",
+            "acosh",
+            "atanh",
+            "sigmoid",
+            "sqrt",
+            "rsqrt",
+            "pow",
+            "lgamma",
+            "digamma",
+            "bessel_j0",
+            "bessel_j1",
+            "libdevice",
+        ]
+    )
+)
+
+
+def maybe_realize_xpu_native_matmul_prologues(mat1, mat2) -> None:
+    """On XPU, realize expensive unrealized pointwise prologues before lowering
+    to native_matmul ops.dot.
+
+    Prologue ops inlined into native_matmul execute inside the K-loop and are
+    recomputed once per output tile along the orthogonal dimension (ceil(N/XBLOCK)
+    times for mat1, ceil(M/YBLOCK) times for mat2). Transcendental ops (tanh,
+    erf/gelu, sigmoid, etc.) or multi-buffer reads inside the K-loop multiply
+    SFU/ALU and memory traffic by that tile count and stall DPAS pipelines.
+    """
+    if mat1.get_device().type != "xpu":
+        return
+    sizevars = V.graph.sizevars
+    m = mat1.get_size()[-2]
+    n = mat2.get_size()[-1]
+    for mat, other_dim in ((mat1, n), (mat2, m)):
+        if sizevars.optimization_hint(other_dim, fallback=256) <= 128:
+            continue
+        node = mat
+        while isinstance(node, (TensorBox, StorageBox, BaseView)):
+            node = node.data
+        if not isinstance(node, Pointwise):
+            continue
+        opcount = node.inner_fn_opcount()
+        if (
+            opcount.used_ops & _NATIVE_MATMUL_EXPENSIVE_PROLOGUE_OPS
+            or opcount.nontrivial_read_count >= 3
+        ):
+            mat.realize()
 
 
 def _use_small_mm_pointwise(

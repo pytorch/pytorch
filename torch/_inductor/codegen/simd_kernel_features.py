@@ -12,7 +12,7 @@ import sympy
 import torch
 
 from ...utils._ordered_set import OrderedSet
-from ...utils._sympy.functions import FloorDiv, Min, ModularIndexing
+from ...utils._sympy.functions import FloorDiv, Max, Min, ModularIndexing
 from ...utils._sympy.symbol import make_symbol, SymT
 from .. import config, ir
 from ..dependencies import Dep, extract_loop_body_with_args, MemoryDep
@@ -222,6 +222,20 @@ class SIMDKernelFeatures:
 
     def _index_dtype_numel(self) -> sympy.Expr:
         """The number of elements the indexing covers."""
+        # On XPU, native matmul indexes 2D/3D operands separately via tensor
+        # descriptors (never linearizing M * N * K), and all buffer spans and
+        # index expressions are still checked below by can_use_32bit_indexing /
+        # any_index_expr_overflows_int32.
+        if (
+            V.graph.current_device is not None
+            and V.graph.current_device.type == "xpu"
+            and any(
+                getattr(node, "is_native_matmul", lambda: False)()
+                for node in self.node_schedule
+            )
+        ):
+            return Max(self.numel, self.reduction_numel)
+
         # In theory we can separately check xnumel and rnumel are <= int_max
         # but some indexers do use the full linear index so we need to be
         # conservative here.
