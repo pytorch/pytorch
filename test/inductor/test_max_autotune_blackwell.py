@@ -3445,6 +3445,12 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             c.sum(-1),
             c.sum((0, 1)),
         ),
+        # A row pass that reads its reduction back: the normalized full-tile
+        # output keeps a TMA store when tma_store is set.
+        "row_rms_norm": lambda a, b: (
+            (c := (a @ b).float())
+            * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+        ).to(torch.bfloat16),
         # Reductions over each batch's (M, N) matrix.
         "matrix_sum": lambda a, b: (a @ b).float().sum((1, 2)),
         "matrix_sum_offset": lambda a, b: ((a @ b).float() + 1).sum((1, 2)),
@@ -3478,8 +3484,9 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             *shape,
             BlackwellBMMConfig(128, 128, 64, 3, 8),
             extra_input=fn.__code__.co_argcount == 3,
-            # Divisions (mean) may be reassociated.
-            tol=1e-5 if "mean" in op else 0,
+            # Divisions (mean) may be reassociated; rsqrt may differ by an ulp,
+            # which a bf16 output can round either way.
+            tol=1e-2 if "rms" in op else 1e-5 if "mean" in op else 0,
             **{"triton.enable_template_tma_store": tma_store},
         )
         # The division of a matrix mean reads the per-batch result, so it runs
@@ -3737,6 +3744,30 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             self.assertNotIn(
                 f"(({B}, {M}, {N}), ({M * N}, {N}, 1), torch.bfloat16)", code
             )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    # M % BLOCK_M != 0: every tile, or each batch's last tile, holds rows past
+    # the batch's M, which the TMA store must not write into the next batch.
+    @parametrize("shape", ((300, 96, 64, 128), (64, 176, 64, 80)))
+    def test_blackwell_bmm_row_pass_tma_store(
+        self, shape: tuple[int, int, int, int]
+    ):
+        """A row pass's full-tile output, here an RMSNorm of the bmm, is
+        TMA-stored through a rank-3 (1, BLOCK_M, BLOCK_N) descriptor over the
+        (B, M, N) output, matching the tile's (batch, row, col) origin."""
+        kernels, code = self._run_bmm_reduction(
+            self.BMM_OPS["row_rms_norm"],
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            tol=1e-2,
+            **{"triton.enable_template_tma_store": True},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertRegex(code, r"block_shape=\[1, 128, 128\]")
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
