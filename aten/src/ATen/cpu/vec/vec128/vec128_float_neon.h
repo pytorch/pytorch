@@ -278,6 +278,18 @@ class Vectorized<float> {
     }
     return loadu(tmp);
   }
+  Vectorized<float> blends(
+      const Vectorized<float>& src,
+      float (*const f)(float),
+      bool (*const pred)(float)) const {
+    float32x4_t out = values;
+    for (const auto i : c10::irange(size())) {
+      if (pred(src.values[i])) {
+        out[i] = f(src.values[i]);
+      }
+    }
+    return out;
+  }
   Vectorized<float> map2(
       const Vectorized<float>& second,
       float (*const f)(float, float)) const {
