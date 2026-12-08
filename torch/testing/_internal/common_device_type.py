@@ -35,6 +35,7 @@ from torch.testing._internal.common_utils import (
     add_skip_condition,
     clear_tracked_input,
     compose_parametrize_fns,
+    decorateIf,
     dtype_name,
     get_tracked_input,
     IS_FBCODE,
@@ -2650,6 +2651,61 @@ def expectedFailureIfRocm(fn):
 
 def expectedFailureXPU(fn):
     return expectedFailure("xpu")(fn)
+
+
+def xfailOn(
+    *device_types: str,
+    msg: str = "",
+    condition: Callable[[dict[str, Any]], bool] | None = None,
+):
+    """Mark a device-generic test as an expected failure on the given device types.
+
+    Unlike ``expectedFailureXPU`` and the other ``expectedFailure(device_type)``
+    decorators, which swallow the failure and report a pass, a failing test is
+    reported as xfail with ``msg`` as the reason, and a passing test fails with
+    "Unexpected success". Under plain unittest, where an xfail cannot carry a
+    reason, the failure is reported as a skip instead.
+
+    ``condition``, if given, receives the test's parameters (e.g. ``dtype``,
+    ``op``, parametrized args) and narrows the xfail to the instances where it
+    returns True.
+
+    Example::
+
+        @xfailOn("xpu", "mps", msg="<issue_url>")
+        def test_foo(self, device): ...
+
+
+        @xfailOn("xpu", msg="...", condition=lambda p: p["dtype"] == torch.bool)
+        @dtypes(torch.float, torch.bool)
+        def test_bar(self, device, dtype): ...
+    """
+
+    def expected_failure(fn):
+        @wraps(fn)
+        def efail_fn(self, *args, **kwargs):
+            # The device comes from the instantiated test class rather than the
+            # test's params, which hold no device for tests that take none.
+            if self.device_type not in device_types:
+                return fn(self, *args, **kwargs)
+            try:
+                fn(self, *args, **kwargs)
+            except unittest.SkipTest:
+                raise
+            except Exception as e:
+                if "PYTEST_CURRENT_TEST" in os.environ:
+                    import pytest
+
+                    pytest.xfail(msg)
+                raise unittest.SkipTest(f"expected failure: {msg}") from e
+            raise AssertionError(f"Unexpected success: {msg}")
+
+        return efail_fn
+
+    return decorateIf(
+        expected_failure,
+        lambda params: condition is None or condition(params),
+    )
 
 
 def expectedFailureMeta(fn):
