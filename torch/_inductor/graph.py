@@ -328,7 +328,14 @@ def mark_nodes_dislike_padding(
         op = _get_overload_packet(cur)
         if not op:
             continue
-        if op in ops_dislike_padding:
+        # A decomposed conv's nodes keep the conv as original_aten. Its input may still be
+        # saved for ATen's convolution_backward, which copies a padded input.
+        original_aten = cur.meta.get("original_aten")
+        if op in ops_dislike_padding or (
+            op not in ops_like_padding
+            and isinstance(original_aten, torch._ops.OpOverload)
+            and original_aten._overloadpacket is aten.convolution
+        ):
             cur.meta["dislike_padding"] = True
 
         if cur.meta.get("dislike_padding", False):

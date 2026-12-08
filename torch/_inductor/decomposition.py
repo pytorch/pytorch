@@ -528,6 +528,105 @@ def empty_permuted(
         return torch.empty([size[l] for l in physical_layout], **kwargs).permute(perm)
 
 
+# Longest kernel lowered to shifted multiply-adds; wider kernels keep the extern kernel.
+# 4 covers the short convs of linear attention and state space layers, the measured use case.
+_MAX_SHIFTED_CONV1D_WIDTH = 4
+
+
+@register_decomposition([aten.convolution])
+def convolution(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: list[int],
+    padding: list[int],
+    dilation: list[int],
+    transposed: bool,
+    output_padding: list[int],
+    groups: int,
+) -> torch.Tensor:
+    """Lower a short depthwise conv1d on CUDA to one fp32 multiply-add per kernel tap, so
+    Inductor fuses it with its neighbors (e.g. a causal pad and a SiLU). Its backward stays
+    ATen's convolution_backward.
+
+    Example, kernel width 2, padding 1, x[B, C, T] -> out[B, C, T + 1]:
+
+        out[:, c, t] = w[c, 0, 0] * x[:, c, t - 1] + w[c, 0, 1] * x[:, c, t]
+        taps outside x (x[:, c, -1] and x[:, c, T]) add 0, as in ATen
+    """
+    if (
+        input.device.type != "cuda"
+        # Not measured on ROCm yet.
+        or torch.version.hip is not None
+        or input.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or weight.dtype != input.dtype
+        or (bias is not None and (bias.dtype != input.dtype or bias.dim() != 1))
+        or transposed
+        or input.dim() != 3
+        or weight.dim() != 3
+        or len(stride) != 1
+        or len(padding) != 1
+        or len(dilation) != 1
+    ):
+        return NotImplemented
+
+    # Plain ints only: the kernel width sets the number of taps, and a SymInt compare adds a guard.
+    kernel_width, pad = weight.size(2), padding[0]
+    if not (
+        isinstance(kernel_width, int)
+        and 1 <= kernel_width <= _MAX_SHIFTED_CONV1D_WIDTH
+        and isinstance(pad, int)
+        and pad >= 0
+    ):
+        return NotImplemented
+
+    # ATen makes these checks too, but fake tensors skip some of them for unbacked sizes, and a
+    # direct make_fx call runs this function before any of them.
+    out_width = input.size(2) + 2 * pad - kernel_width + 1
+    if not (
+        statically_known_true(sym_eq([stride[0], dilation[0]], [1, 1]))
+        # Depthwise: each channel has its own filter. One channel (groups == 1) stays on cuDNN.
+        and statically_known_true(groups > 1)
+        and statically_known_true(
+            sym_eq([input.size(1), weight.size(0), weight.size(1)], [groups, groups, 1])
+        )
+        and (bias is None or statically_known_true(sym_eq(bias.size(0), groups)))
+        and all(statically_known_true(p >= 0) for p in output_padding)
+        and statically_known_true(out_width >= 1)
+        # An empty sequence is allowed only in an empty batch.
+        and (
+            statically_known_true(input.size(2) > 0)
+            or statically_known_true(input.size(0) == 0)
+        )
+    ):
+        return NotImplemented
+
+    # TODO: fuse conv(padding=3)[..., :T] + SiLU into one kernel. Each tap gets a two-sided
+    # mask, so Inductor writes an fp32 sum after 3 taps (realize_opcount_threshold): 110 us vs
+    # 47 us with the pad outside the conv ([1, 4096, 8192] bf16, GB300).
+    # TODO: save the conv output in training. The min-cut partitioner recomputes the taps for
+    # the next op's backward (e.g. SiLU): +40 us at the same shape. The fix would be in the
+    # partitioner, e.g. no recompute of nodes whose original_aten is a conv.
+
+    # Tap k reads x[t + k - pad]. Pad after the multiply, so an inf weight never multiplies a
+    # padded 0 (inf * 0 = nan).
+    x = input.float()
+    taps = []
+    for k in range(kernel_width):
+        tap = x * weight[:, :, k].float()
+        if pad > 0:
+            tap = aten.constant_pad_nd(tap, [pad, pad])
+        taps.append(tap[:, :, k : k + out_width])
+
+    out = functools.reduce(operator.add, taps)
+
+    if bias is not None:
+        out = out + bias.float()[:, None]
+
+    # Contiguous, as ATen's conv1d: without padding, the taps keep the input's strides.
+    return out.to(input.dtype).contiguous()
+
+
 @register_decomposition([aten.convolution_backward])
 def convolution_backward(
     grad_output: torch.Tensor,

@@ -114,6 +114,10 @@ device_type = (
 )
 
 
+# How Inductor's output code calls an extern (non-Triton) forward conv.
+_EXTERN_CONV_CALL = r"(extern_kernels\.convolution|aten\.convolution\.default)\("
+
+
 def _make_conv(dtype=None):
     """A 3x3 conv, which cannot take the 1x1 addmm path that biases in fp32."""
     torch.manual_seed(0)
@@ -891,6 +895,152 @@ class CudaReproTests(TestCase):
             f.run(code)
 
         self.assertEqual(foo(inp), out)
+
+    @skipIfRocm(msg="short depthwise conv1d is decomposed on CUDA only")
+    @skipIfXpu(msg="short depthwise conv1d is decomposed on CUDA only")
+    @parametrize(
+        "dtype",
+        [
+            torch.float32,
+            torch.float16,
+            subtest(
+                torch.bfloat16,
+                decorators=[skipCUDAIf(not SM80OrLater, "bfloat16 requires SM80+")],
+            ),
+        ],
+    )
+    @parametrize("kernel_width,padding", [(1, 0), (4, 0), (4, 2), (4, 5)])
+    @parametrize("bias", [False, True])
+    def test_short_depthwise_conv1d_forward_fuses(
+        self, dtype, kernel_width, padding, bias
+    ):
+        """The forward of a pad + short depthwise conv1d + SiLU is Triton only; the backward
+        keeps ATen's convolution_backward and gets the saved conv input with dense strides."""
+
+        def fn(x, weight, bias):
+            x = F.pad(x, [kernel_width - 1, 0])
+            return F.silu(F.conv1d(x, weight, bias, padding=padding, groups=64))
+
+        leaves = [
+            torch.randn(2, 64, 1100, device=device_type, dtype=dtype),
+            torch.randn(64, 1, kernel_width, device=device_type, dtype=dtype),
+            torch.randn(64, device=device_type, dtype=dtype) if bias else None,
+        ]
+        leaves = [t.requires_grad_() if t is not None else None for t in leaves]
+        grad_leaves = [t for t in leaves if t is not None]
+        out, codes = run_fw_bw_and_get_code(lambda: torch.compile(fn)(*leaves))
+        grads = [t.grad for t in grad_leaves]
+        self.assertEqual(len(codes), 2)
+        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+        self.assertIn("aten.convolution_backward.default(", codes[1])
+
+        # The forward saves the padded input (rows of 1103) for convolution_backward. The rows
+        # must stay dense: comprehensive padding would round them up, and ATen would copy them.
+        if kernel_width > 1:
+            width = 1100 + kernel_width - 1
+            saved_input = (
+                f"empty_strided_cuda((2, 64, {width}), ({64 * width}, {width}, 1)"
+            )
+            self.assertIn(saved_input, codes[0])
+
+        expected = fn(*leaves)
+        expected_grads = torch.autograd.grad(expected.sum(), grad_leaves)
+        if dtype == torch.float32:
+            self.assertEqual(out, expected)
+            # grad_weight sums 2 * 1100 products per channel, which adds up the forward's error.
+            self.assertEqual(grads, expected_grads, atol=1e-4, rtol=1e-4)
+        else:
+            self.assertEqual(out, expected, atol=5e-2, rtol=2e-2)
+            self.assertEqual(grads, expected_grads, atol=5e-2, rtol=2e-2)
+
+    @skipIfRocm(msg="short depthwise conv1d is decomposed on CUDA only")
+    @skipIfXpu(msg="short depthwise conv1d is decomposed on CUDA only")
+    def test_short_depthwise_conv1d_edge_cases(self):
+        """Inf weights, a transposed input (with and without padding), B=0 and dynamic B and T
+        keep the decomposition and match eager."""
+        weight = torch.randn(64, 1, 4, device=device_type)
+        weight[:, :, 0] = float("inf")
+
+        def conv(x):
+            return F.conv1d(x, weight, padding=2, groups=64)
+
+        # Eager skips taps outside x, so the borders next to an inf weight stay finite.
+        for x in (
+            torch.randn(3, 17, 64, device=device_type).transpose(1, 2),
+            torch.randn(0, 64, 10, device=device_type),
+        ):
+            out, codes = run_and_get_code(torch.compile(conv, dynamic=False), x)
+            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+            self.assertEqual(out, conv(x))
+
+        # Without padding, the taps keep the transposed input's strides. The output must still
+        # be contiguous, as in eager, so that a view can merge C and T.
+        def conv_no_pad(x, weight):
+            return F.conv1d(x, weight, groups=64)
+
+        def conv_no_pad_flat(x, weight):
+            return conv_no_pad(x, weight).view(3, -1)
+
+        x = torch.randn(3, 17, 64, device=device_type).transpose(1, 2)
+        for kernel_width in (1, 4):
+            weight_no_pad = torch.randn(64, 1, kernel_width, device=device_type)
+            out, codes = run_and_get_code(
+                torch.compile(conv_no_pad, dynamic=False), x, weight_no_pad
+            )
+            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+            self.assertEqual(out.stride(), conv_no_pad(x, weight_no_pad).stride())
+
+            flat = torch.compile(conv_no_pad_flat, dynamic=False)(x, weight_no_pad)
+            self.assertEqual(flat, conv_no_pad_flat(x, weight_no_pad))
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled_conv = torch.compile(conv, backend=counter)
+        inputs = [
+            torch.randn(2, 64, 300, device=device_type),
+            torch.randn(3, 64, 17, device=device_type),
+        ]
+        for x in inputs:
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(x, 2)
+        out, codes = run_and_get_code(compiled_conv, inputs[0])
+        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+        self.assertEqual(out, conv(inputs[0]))
+        self.assertEqual(compiled_conv(inputs[1]), conv(inputs[1]))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_short_depthwise_conv1d_keeps_extern_conv(self):
+        """Convs outside the short depthwise conv1d case keep the extern kernel."""
+        x = torch.randn(2, 64, 300, device=device_type)
+
+        def weight(*shape, dtype=torch.float32):
+            return torch.randn(*shape, device=device_type, dtype=dtype)
+
+        depthwise = functools.partial(F.conv1d, groups=64)
+        cases = {
+            "kernel_width_5": (depthwise, x, weight(64, 1, 5)),
+            "dense": (F.conv1d, x, weight(64, 64, 4)),
+            "two_out_channels_per_group": (depthwise, x, weight(128, 1, 4)),
+            "stride_2": (functools.partial(depthwise, stride=2), x, weight(64, 1, 4)),
+            "dilation_2": (
+                functools.partial(depthwise, dilation=2),
+                x,
+                weight(64, 1, 4),
+            ),
+            "transposed": (
+                functools.partial(F.conv_transpose1d, groups=64),
+                x,
+                weight(64, 1, 4),
+            ),
+            "float64": (depthwise, x.double(), weight(64, 1, 4, dtype=torch.float64)),
+            "groups_1": (F.conv1d, x[:, :1], weight(1, 1, 4)),
+        }
+        for name, (conv, x, w) in cases.items():
+            with self.subTest(name):
+                out, codes = run_and_get_code(
+                    torch.compile(lambda x, w: conv(x, w)), x, w
+                )
+                self.assertRegex(codes[0], _EXTERN_CONV_CALL)
+                self.assertEqual(out, conv(x, w))
 
     # TODO: Abstract this out, test more extensively
     @torch._dynamo.config.patch(assume_static_by_default=False)
