@@ -1915,7 +1915,9 @@ class TestQuantizeTensorReference(TestCase):
 
     def test_fp4_nan_signs(self):
         # Block-scale arithmetic can lose the input NaN sign, so test both signs directly.
-        input = torch.tensor([float("nan"), -float("nan")], dtype=torch.float32)
+        # Build the signs from bits to avoid Dynamo canonicalizing Python NaNs.
+        bits = torch.tensor([0x7FC00000, 0xFFC00000], dtype=torch.uint32)
+        input = bits.view(torch.float32)
         self.assertEqual(torch.signbit(input), torch.tensor([False, True]))
         self.assertEqual(
             _f32_to_floatx_unpacked(input, FP4_EBITS, FP4_MBITS),
