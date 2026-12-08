@@ -35,7 +35,6 @@ from ._fsdp_collectives import (
     foreach_all_gather,
     foreach_all_gather_copy_out,
     foreach_reduce,
-    parameter_major_all_gather,
     ProcessGroupAllocAllGather,
     ProcessGroupAllocReduceScatter,
     ReduceScatter,
@@ -511,18 +510,15 @@ class FSDPParamGroup:
             return
 
         with record_function(self._with_fqn("FSDP::all_gather")):
-            args = (
+            self._all_gather_result = foreach_all_gather(
                 self.fsdp_params,
                 self._all_gather_process_group,
                 async_op,
                 *self.comm_ctx.get_all_gather_streams(async_op, self._training_state),
                 self.device,
                 self._all_gather_comm,
+                self._get_parameter_major_output(),
             )
-            if (output := self._get_parameter_major_output()) is None:
-                self._all_gather_result = foreach_all_gather(*args)
-            else:
-                self._all_gather_result = parameter_major_all_gather(*args, output)
 
     def _get_parameter_major_output(self) -> torch.Tensor | None:
         if self._parameter_major_output is not None:

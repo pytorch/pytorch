@@ -365,7 +365,19 @@ def foreach_all_gather(
     all_gather_stream: torch.Stream,
     device: torch.device,
     all_gather_comm: AllGather,
+    parameter_major_output: torch.Tensor | None = None,
 ) -> AllGatherResult | None:
+    if parameter_major_output is not None:
+        return _parameter_major_all_gather(
+            fsdp_params,
+            group,
+            async_op,
+            all_gather_copy_in_stream,
+            all_gather_stream,
+            device,
+            all_gather_comm,
+            parameter_major_output,
+        )
     world_size, rank = group.size(), group.rank()
     device_handle = _get_device_handle(device.type)
     with device_handle.stream(all_gather_copy_in_stream):
@@ -414,7 +426,7 @@ def foreach_all_gather(
 
 
 @torch.no_grad()
-def parameter_major_all_gather(
+def _parameter_major_all_gather(
     fsdp_params: list[FSDPParam],
     group: dist.ProcessGroup,
     async_op: bool,
