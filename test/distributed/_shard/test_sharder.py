@@ -10,7 +10,7 @@ from torch.distributed._shard.sharder import Sharder
 from torch.distributed._shard.sharding_plan import ShardingPlan
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -107,7 +107,7 @@ class TestCustomSharder(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms
-    @requires_world_size(TEST_GPU_NUM)
+    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_custom_sharder(self, device):
         device_type = torch.device(device).type
 
@@ -158,7 +158,7 @@ class TestCustomSharder(DTensorContinuousTestBase):
         self.assertEqual(local_output, sharded_output)
 
     @with_comms
-    @requires_world_size(TEST_GPU_NUM)
+    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_custom_sharder_errors(self, device):
         device_type = torch.device(device).type
         custom_sharder = CustomSharder(
