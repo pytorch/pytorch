@@ -202,10 +202,9 @@ class CodeownersComparisonTest(unittest.TestCase):
         with mock.patch("builtins.print") as output:
             result = run_apply(github)
 
-        self.assertEqual(result, ApplyOutcome("triaged"))
-        self.assertFalse(
-            any(call[1].endswith("/requested_reviewers") for call in mutations(github))
-        )
+        # Nobody is assigned, so the PR stays open for a human to triage.
+        self.assertEqual(result, ApplyOutcome("kept_open"))
+        self.assertEqual(mutations(github), [])
         choice = printed_plan(output)["owner_choices"]["@codepath-owner"]
         self.assertEqual(choice["state"], "previously_requested")
 
@@ -218,13 +217,9 @@ class CodeownersComparisonTest(unittest.TestCase):
             with self.subTest(owner=owner), mock.patch("builtins.print") as output:
                 result = run_apply(github, codepath_owners=(owner,))
 
-                self.assertEqual(result, ApplyOutcome("triaged"))
-                self.assertFalse(
-                    any(
-                        call[1].endswith("/requested_reviewers")
-                        for call in mutations(github)
-                    )
-                )
+                # Nobody is assigned, so the PR stays open for a human.
+                self.assertEqual(result, ApplyOutcome("kept_open"))
+                self.assertEqual(mutations(github), [])
                 choice = printed_plan(output)["owner_choices"][owner]
                 self.assertEqual(choice["state"], "no_push_access")
 
@@ -289,7 +284,7 @@ class PlanOnlyTest(unittest.TestCase):
         )
         self.assertEqual(mutations(github), [])
 
-    def test_uncovered_concerns_route_found_owners_without_triaging(self) -> None:
+    def test_uncovered_concerns_triage_with_found_owners(self) -> None:
         github = FakeGitHub()
         with mock.patch("builtins.print") as output:
             result = run_apply(
@@ -299,9 +294,9 @@ class PlanOnlyTest(unittest.TestCase):
                 has_uncovered_concerns=True,
             )
 
-        self.assertEqual(result, ApplyOutcome("routed_untriaged", 1))
+        self.assertEqual(result, ApplyOutcome("triaged", 1))
         plan = printed_plan(output)
-        self.assertEqual(plan["decision"], "routed_untriaged")
+        self.assertEqual(plan["decision"], "triage")
         self.assertTrue(plan["has_uncovered_concerns"])
         self.assertEqual(plan["planned_reviewer_requests"], ["@soulitzer"])
         self.assertEqual(
@@ -312,21 +307,87 @@ class PlanOnlyTest(unittest.TestCase):
                     "repos/pytorch/ciforge/pulls/123/requested_reviewers",
                     {"reviewers": ["soulitzer"]},
                 ),
+                (
+                    "POST",
+                    "repos/pytorch/ciforge/issues/123/labels",
+                    {"labels": ["triaged", "bot-triaged"]},
+                ),
             ],
         )
 
-    def test_review_activity_does_not_triage_uncovered_concerns(self) -> None:
-        github = FakeGitHub(submitted_users=["reviewer"])
+    def test_author_and_another_codepath_owner_triage(self) -> None:
+        github = FakeGitHub()
+        with mock.patch("builtins.print") as output:
+            result = run_apply(
+                github,
+                codepath_owners=("@external-author", "@codepath-owner"),
+            )
+
+        self.assertEqual(result, ApplyOutcome("triaged", 1))
+        self.assertEqual(printed_plan(output)["decision"], "triage")
+
+    def test_author_only_codepath_owner_triages_with_handoff(self) -> None:
+        github = FakeGitHub()
+        with mock.patch("builtins.print") as output:
+            result = run_apply(
+                github,
+                codepath_owners=("@external-author",),
+                actionable_labelers=("labeler",),
+            )
+
+        self.assertEqual(result, ApplyOutcome("triaged"))
+        plan = printed_plan(output)
+        self.assertEqual(plan["decision"], "triage")
+        self.assertEqual(plan["planned_reviewer_requests"], ["@labeler"])
+
+    def test_author_only_codepath_owner_ignores_unreadable_review_state(
+        self,
+    ) -> None:
+        # Without another owner, the PR is decided as one without owners, which
+        # needs no reviewer state, rather than marked incomplete.
+        class UnavailableReviewersGitHub(FakeGitHub):
+            def json(
+                self,
+                endpoint: str,
+                *,
+                method: str = "GET",
+                payload: dict[str, Any] | None = None,
+            ) -> Any:
+                if endpoint.endswith("/requested_reviewers") and method == "GET":
+                    raise RuntimeError("reviewer state unavailable")
+                return super().json(endpoint, method=method, payload=payload)
+
+        github = UnavailableReviewersGitHub()
+        result = run_apply(github, codepath_owners=("@external-author",))
+
+        self.assertEqual(result, ApplyOutcome("kept_open"))
+        self.assertEqual(mutations(github), [])
+
+    def test_engaged_maintainer_already_reviewing_counts_as_assigned(self) -> None:
+        # The codepath owner was requested before, so this run requests nobody.
+        github = FakeGitHub(
+            submitted_users=["maintainer"], previously_requested=["codepath-owner"]
+        )
+        with mock.patch("builtins.print") as output:
+            result = run_apply(github, supporters=("Maintainer",))
+
+        self.assertEqual(result, ApplyOutcome("triaged"))
+        plan = printed_plan(output)
+        self.assertEqual(plan["decision"], "triage")
+        self.assertEqual(plan["planned_reviewer_requests"], [])
+
+    def test_author_as_own_supporter_is_not_a_handoff(self) -> None:
+        github = FakeGitHub()
         with mock.patch("builtins.print") as output:
             result = run_apply(
                 github,
                 codepath_owners=(),
-                additional_owners=("autograd",),
-                has_uncovered_concerns=True,
+                supporters=("external-author",),
             )
 
-        self.assertEqual(result, ApplyOutcome("routed_untriaged", 1))
-        self.assertEqual(printed_plan(output)["decision"], "routed_untriaged")
+        self.assertEqual(result, ApplyOutcome("kept_open"))
+        self.assertEqual(printed_plan(output)["decision"], "kept_open")
+        self.assertEqual(mutations(github), [])
 
     def test_unreadable_review_state_requests_no_codepath_owners(self) -> None:
         class UnavailableReviewsGitHub(FakeGitHub):
@@ -338,7 +399,7 @@ class PlanOnlyTest(unittest.TestCase):
                 return super().graphql(query=query, variables=variables)
 
         github = UnavailableReviewsGitHub()
-        result = run_apply(github, has_uncovered_concerns=True)
+        result = run_apply(github)
 
         # Without reviewer state a removed request can't be told apart, so no
         # codepath owner is requested and the run is incomplete.
@@ -347,6 +408,27 @@ class PlanOnlyTest(unittest.TestCase):
             [payload for _, _, payload in mutations(github)],
             [{"labels": [BOT_TRIAGE_ERROR_LABEL]}],
         )
+
+    def test_unrelated_or_bot_reviewer_does_not_count_as_assigned(self) -> None:
+        # The codepath owner was requested before, so this run requests nobody.
+        github = FakeGitHub(
+            requested_users=["someone"],
+            submitted_users=["github-actions"],
+            previously_requested=["codepath-owner"],
+        )
+        with mock.patch("builtins.print") as output:
+            result = run_apply(github)
+
+        self.assertEqual(result, ApplyOutcome("kept_open"))
+        self.assertEqual(printed_plan(output)["decision"], "kept_open")
+        self.assertEqual(mutations(github), [])
+
+    def test_pending_codepath_team_counts_as_assigned(self) -> None:
+        github = FakeGitHub(requested_users=[], requested_teams=["some-team"])
+
+        result = run_apply(github, codepath_owners=("@pytorch/some-team",))
+
+        self.assertEqual(result, ApplyOutcome("triaged"))
 
     def test_no_destination_stays_open_despite_review_activity(self) -> None:
         for has_uncovered_concerns in (False, True):
@@ -362,7 +444,7 @@ class PlanOnlyTest(unittest.TestCase):
             self.assertEqual(mutations(github), [])
 
     def test_plan_log_and_step_summary(self) -> None:
-        github = FakeGitHub()
+        github = FakeGitHub(requested_users=[])
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / "summary.md"
             with mock.patch("builtins.print") as output:
@@ -789,7 +871,7 @@ class ApplyTriageTest(unittest.TestCase):
             any(call[1].endswith("/requested_reviewers") for call in mutations(github))
         )
 
-    def test_codepath_owner_policy_does_not_request_the_author(self) -> None:
+    def test_author_as_only_codepath_owner_does_not_triage(self) -> None:
         github = FakeGitHub()
 
         result = run_apply(
@@ -797,10 +879,8 @@ class ApplyTriageTest(unittest.TestCase):
             codepath_owners=("@external-author",),
         )
 
-        self.assertEqual(result, ApplyOutcome("triaged", 0))
-        self.assertFalse(
-            any(call[1].endswith("/requested_reviewers") for call in mutations(github))
-        )
+        self.assertEqual(result, ApplyOutcome("kept_open"))
+        self.assertEqual(mutations(github), [])
 
     def test_codepath_owners_have_their_own_request_limit(self) -> None:
         github = FakeGitHub()
@@ -1369,7 +1449,7 @@ class EngagedReviewerApplyTest(unittest.TestCase):
             printed_reviewer_routing(output),
         )
 
-    def test_handoff_reviewer_triages_uncovered_concerns(self) -> None:
+    def test_each_handoff_reviewer_triages_without_owners(self) -> None:
         handoffs = (
             {"supporters": ("Maintainer",)},
             {"actionable_labelers": ("labeler",)},
@@ -1378,8 +1458,8 @@ class EngagedReviewerApplyTest(unittest.TestCase):
         for handoff in handoffs:
             github = FakeGitHub()
             with self.subTest(handoff=handoff), mock.patch("builtins.print") as output:
-                result = run_apply(github, has_uncovered_concerns=True, **handoff)
-                self.assertEqual(result, ApplyOutcome("triaged", 1))
+                result = run_apply(github, codepath_owners=(), **handoff)
+                self.assertEqual(result, ApplyOutcome("triaged"))
                 self.assertEqual(printed_plan(output)["decision"], "triage")
 
     def test_handoff_reviewer_triages_without_owners(self) -> None:
@@ -1491,10 +1571,10 @@ class RepeatedRunTest(unittest.TestCase):
                 github, codepath_owners=(), additional_owners=("autograd",)
             )
 
-        self.assertEqual(result, ApplyOutcome("triaged"))
-        self.assertEqual(
-            mutations(github)[0][1], "repos/pytorch/ciforge/issues/123/labels"
-        )
+        # The team is covered, so nobody new is picked, but nobody is assigned
+        # either: the PR stays open for a human.
+        self.assertEqual(result, ApplyOutcome("kept_open"))
+        self.assertEqual(mutations(github), [])
         choice = printed_plan(output)["owner_choices"]["autograd"]
         self.assertEqual(choice["state"], "previously_requested")
 
@@ -1524,7 +1604,7 @@ class BypassIntakeTest(unittest.TestCase):
                 [{"reviewers": ["codepath-owner"]}] if requested else [],
             )
 
-    def test_bypass_admits_and_its_team_reviewer_is_a_handoff(self) -> None:
+    def test_bypass_admits_and_triages_through_its_team_owner(self) -> None:
         github = FakeGitHub()
         with mock.patch("builtins.print") as output:
             result = run_apply(
@@ -1533,7 +1613,6 @@ class BypassIntakeTest(unittest.TestCase):
                 codepath_owners=(),
                 additional_owners=("autograd",),
                 bypass_intake_matches=("autograd",),
-                has_uncovered_concerns=True,
             )
 
         self.assertEqual(result, ApplyOutcome("triaged", 1))
@@ -1593,18 +1672,6 @@ class BypassIntakeTest(unittest.TestCase):
         codepath = RequestReviewers(("codepath-owner",), "codepath_owner")
         self.assertEqual((plan.decision, plan.actions), ("kept_open", (codepath,)))
         self.assertEqual(mutations(github), [])
-
-    def test_owner_without_bypass_is_not_a_handoff_reviewer(self) -> None:
-        github = FakeGitHub()
-        with mock.patch("builtins.print"):
-            result = run_apply(
-                github,
-                codepath_owners=(),
-                additional_owners=("autograd",),
-                has_uncovered_concerns=True,
-            )
-
-        self.assertEqual(result, ApplyOutcome("routed_untriaged", 1))
 
 
 class TeamOwnerReviewersTest(unittest.TestCase):
