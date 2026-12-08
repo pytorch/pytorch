@@ -218,8 +218,8 @@ class CUDAAllocator : public DeviceAllocator {
   // `pool_stream` as their stream: the caller orders the borrowing streams and
   // `pool_stream`. Holds a reference to the pool until endBorrowFromPool.
   // Refused while any capture is underway on the device, and for a released
-  // pool, a pool with a custom allocator, or a pool that allocations are already
-  // routed to.
+  // pool, a pool with a custom allocator, or a pool that allocations are
+  // already routed to.
   virtual void beginBorrowFromPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
