@@ -2763,6 +2763,11 @@ except RuntimeError as e:
             torch.cuda.empty_cache()
             torch.cuda.set_per_process_memory_fraction(orig_fraction, dev)
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     @slowTest
     def test_multinomial_invalid_probs_cuda(self):
         self._spawn_test_multinomial_invalid_probs_cuda([1.0, -1.0, 1.0])
@@ -2770,6 +2775,11 @@ except RuntimeError as e:
         self._spawn_test_multinomial_invalid_probs_cuda([1.0, -inf, 1.0])
         self._spawn_test_multinomial_invalid_probs_cuda([1.0, 1.0, nan])
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     @slowTest
     def test_index_out_of_bounds_exception_cuda(self):
         # Test that indexing out of bounds causes assert
@@ -3329,6 +3339,11 @@ raise RuntimeError("device assert did not fire")
             self.assertEqual(stash[0], torch.full_like(a, 6))
             self.assertEqual(stash[1], torch.full_like(a, 6))
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     def test_fixed_cuda_assert_async(self):
         with self.assertRaisesRegex(
             RuntimeError, "Boolean value of Tensor with no values is ambiguous"
@@ -12156,6 +12171,81 @@ for args in ((a, b), (a, b, False)):
             "throwing_free",
         )
         return allocator
+
+    def get_device_only_vmm_allocator(self):
+        # Maps memory for the device only, like ncclMemAlloc with cuMem enabled,
+        # so the host cannot dereference it even on large-BAR devices.
+        source = r"""
+        #include <torch/extension.h>
+        #include <hip/hip_runtime.h>
+        #include <mutex>
+        #include <unordered_map>
+
+        #define VMM_CHECK(expr) TORCH_CHECK((expr) == hipSuccess, #expr)
+
+        namespace {
+        std::mutex mutex;
+        std::unordered_map<void*, std::pair<hipMemGenericAllocationHandle_t, size_t>> mappings;
+        }
+
+        extern "C" {
+          C10_EXPORT void* vmm_alloc(size_t size, int device, void* stream) {
+            hipMemAllocationProp prop{};
+            prop.type = hipMemAllocationTypePinned;
+            prop.location.type = hipMemLocationTypeDevice;
+            prop.location.id = device;
+            size_t granularity = 0;
+            VMM_CHECK(hipMemGetAllocationGranularity(
+                &granularity, &prop, hipMemAllocationGranularityMinimum));
+            size_t padded = (size + granularity - 1) / granularity * granularity;
+            hipMemGenericAllocationHandle_t handle;
+            VMM_CHECK(hipMemCreate(&handle, padded, &prop, 0));
+            void* ptr = nullptr;
+            VMM_CHECK(hipMemAddressReserve(&ptr, padded, granularity, nullptr, 0));
+            VMM_CHECK(hipMemMap(ptr, padded, 0, handle, 0));
+            hipMemAccessDesc desc{};
+            desc.location = prop.location;
+            desc.flags = hipMemAccessFlagsProtReadWrite;
+            VMM_CHECK(hipMemSetAccess(ptr, padded, &desc, 1));
+            std::lock_guard<std::mutex> guard(mutex);
+            mappings[ptr] = {handle, padded};
+            return ptr;
+          }
+
+          C10_EXPORT void vmm_free(void* ptr, size_t size, int device, void* stream) {
+            std::lock_guard<std::mutex> guard(mutex);
+            auto [handle, padded] = mappings.at(ptr);
+            mappings.erase(ptr);
+            VMM_CHECK(hipMemUnmap(ptr, padded));
+            VMM_CHECK(hipMemRelease(handle));
+            VMM_CHECK(hipMemAddressFree(ptr, padded));
+          }
+        }
+        """
+
+        from torch.utils.cpp_extension import load_inline
+
+        allocator_library = load_inline(
+            name="device_only_vmm_allocator",
+            cpp_sources=source,
+            is_python_module=False,
+            keep_intermediates=False,
+            verbose=True,
+            with_cuda=True,
+        )
+        return torch.cuda.memory.CUDAPluggableAllocator(
+            allocator_library, "vmm_alloc", "vmm_free"
+        )
+
+    @unittest.skipIf(not TEST_WITH_ROCM, "large-BAR direct scalar read is ROCm-only")
+    @serialTest()
+    def test_mempool_custom_allocator_item(self):
+        pool = torch.cuda.MemPool(self.get_device_only_vmm_allocator().allocator())
+        with torch.cuda.use_mem_pool(pool):
+            x = torch.arange(16, device="cuda", dtype=torch.float)
+        self.assertEqual(x[-1].item(), 15.0)
+        del x
+        del pool
 
     def test_mempool_empty_cache(self):
         torch.cuda.empty_cache()
