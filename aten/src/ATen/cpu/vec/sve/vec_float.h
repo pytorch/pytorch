@@ -251,6 +251,18 @@ class Vectorized<float> {
     }
     return loadu(tmp);
   }
+  Vectorized<float> blends(
+      const Vectorized<float>& src,
+      float (*const f)(float),
+      bool (*const pred)(float)) const {
+    vls_float32_t out = values;
+    for (int64_t i = 0; i < size(); ++i) {
+      if (pred(src.values[i])) {
+        out[i] = f(src.values[i]);
+      }
+    }
+    return out;
+  }
   float reduce_add() const {
     return svaddv_f32(ptrue, values);
   }
