@@ -400,7 +400,8 @@ class TestInnerTreeCombineUnrollDevice(TestCase):
         nparts = trait.nfields - (uniform != "off")
         row_parts = {k[3] for k in rt._CACHE if k[:2] == ("rowitree1", key)}
         gen = {k[4] for k in kg._COMPILE_CACHE if k[1:3] == ("genitree1", key)}
-        self.assertEqual({len(p) for p in row_parts | gen}, {nparts})
+        self.assertEqual({len(p) for p in row_parts}, {nparts})
+        self.assertEqual({len(p) for p in gen}, {nparts})
         if col_combine is not None:
             # Split columns fold their partials through the general genitree2 combine.
             self.assertEqual(col_combine.combine_tile, 128)
