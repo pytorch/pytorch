@@ -121,7 +121,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "linux": (
             "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.1; platform_system == 'Linux' | "
             "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
-            "cupti-python==13.5.1; platform_system == 'Linux' and python_version < '3.15' | "
+            "cupti-python==13.5.0; platform_system == 'Linux' and python_version < '3.15' | "
             "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
             "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
