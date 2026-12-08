@@ -15,7 +15,7 @@ import operator
 import threading
 import typing
 import typing_extensions
-from collections import defaultdict, OrderedDict
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import _GeneratorContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass, field
@@ -580,6 +580,24 @@ def _sympy_handlers() -> dict[type[sympy.Expr], Callable[..., Any]]:
         # two equal dims duck-share a symbol).
         elif v == "pow_by_natural":
             handlers[k] = operator.pow
+
+    # int / int and the rounding functions (e.g. math.ceil(s0 / 32), as in
+    # the efficient-attention meta's padded logsumexp) have no operator.*
+    # equivalent in interp's handlers, so map them to the Python callables
+    # SymNode traces them as.
+    from torch.utils._sympy.functions import (
+        CeilToInt,
+        FloorToInt,
+        IntTrueDiv,
+        RoundToInt,
+        TruncToInt,
+    )
+
+    handlers[IntTrueDiv] = operator.truediv
+    handlers[CeilToInt] = math.ceil
+    handlers[FloorToInt] = math.floor
+    handlers[TruncToInt] = math.trunc
+    handlers[RoundToInt] = round
 
     # sympy.Add is n-ary (e.g. Add(a, b, c)) but operator.add is binary.
     # torch.sym_sum handles n-ary integer addition and accepts both
@@ -2147,6 +2165,9 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
         # enter_autocast node. So we have to save the enter autocast node here, and assign it
         # to the exit_autocast call_function node.
         self.enter_autocast_nodes: list[torch.fx.Node] = []
+        # Autocasts entered during pre-dispatch tracing and not exited yet.
+        # Only the latest one can exit, so each exit pairs with its enter node.
+        self.entered_autocasts: list[torch.amp.autocast_mode.autocast] = []
 
     def __torch_function__(
         self,
@@ -2655,32 +2676,37 @@ class _ModuleStackTracer(PythonKeyTracer):
         scope_root: Module,
         *,
         autowrap_modules: tuple[types.ModuleType, ...] = (),
+        parent: _ModuleStackTracer | None = None,
     ) -> None:
         super().__init__(autowrap_modules=autowrap_modules)
         self.record_stack_traces = not fx.config.do_not_emit_stack_traces
         self._record_forward_stack_traces_only = True
         self.scope_root = scope_root
-        self.enable_attr_proxy = False
-        self.submodule_paths = {}
-        for name, m in self.scope_root.named_modules(remove_duplicate=False):
-            if m in self.submodule_paths:
-                log.info(
-                    "Shared module found between %s and %s, AttrProxy is enabled.",
-                    self.submodule_paths[m],
-                    name,
-                )
-                self.enable_attr_proxy = True
-            else:
-                self.submodule_paths[m] = name
-
         self.proxy_paths: WeakKeyDictionary[_AttrProxy, str] = WeakKeyDictionary()
         self.attr_proxy_map: WeakKeyDictionary[Module, _AttrProxy] = WeakKeyDictionary()
         self.proxy_modules: WeakKeyDictionary[_AttrProxy, Module] = WeakKeyDictionary()
         self.counter = 0
 
-        self.module_id_cache = defaultdict(list)
-        for name, mod in self.scope_root.named_modules(remove_duplicate=False):
-            self.module_id_cache[id(mod)].append(name)
+        if parent is not None:
+            # HOP sub-tracers are created while the parent is mid-trace, so its maps
+            # are still set and describe the same scope_root.
+            if parent.scope_root is not scope_root:
+                raise AssertionError("sub-tracer must share its parent's scope_root")
+            self.enable_attr_proxy = parent.enable_attr_proxy
+            self.submodule_paths = parent.submodule_paths
+        else:
+            self.enable_attr_proxy = False
+            self.submodule_paths = {}
+            for name, m in self.scope_root.named_modules(remove_duplicate=False):
+                if m in self.submodule_paths:
+                    log.info(
+                        "Shared module found between %s and %s, AttrProxy is enabled.",
+                        self.submodule_paths[m],
+                        name,
+                    )
+                    self.enable_attr_proxy = True
+                else:
+                    self.submodule_paths[m] = name
 
         # Build a wrapper around _AttrProxy to provide the tracer. We can't
         # store it on _AttrProxy itself because we mimic the underlying class
@@ -3218,7 +3244,9 @@ class _MakefxTracer:
                 if type(parent_tracer) is PythonKeyTracer:
                     return PythonKeyTracer()
                 elif type(parent_tracer) is _ModuleStackTracer:
-                    return _ModuleStackTracer(parent_tracer.scope_root)
+                    return _ModuleStackTracer(
+                        parent_tracer.scope_root, parent=parent_tracer
+                    )
                 else:
                     raise RuntimeError(
                         f"Unexpected tracer type: {type(parent_tracer)}."
@@ -3384,6 +3412,12 @@ class _MakefxTracer:
             stack.enter_context(self.proxy_function_mode)
             stack.enter_context(self.torch_fn_metadata_mode)
             stack.enter_context(proxy_mode)
+            if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
+                # Restore the autocast state the trace started with, also after
+                # an error. A Dynamo graph has no finally block, so an error can
+                # leave a replayed autocast open, and the state it saved is stale
+                # once a torch.autocast block around it has exited.
+                stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
             stack.enter_context(disable_autocast_cache())
             stack.enter_context(_set_make_fx_tracer(self))
 
