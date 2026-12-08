@@ -508,15 +508,11 @@ def triton_user_kernel_post_helper(value):
             loop_header = (
                 "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, num_stages = 2):"
             )
-        elif (
-            GPU_TYPE == "cuda"
-            and config.triton.reduction_loop_unroll_factor > 1
-            and get_triton_version() >= (3, 3)
-        ):
+        elif GPU_TYPE == "cuda" and get_triton_version() >= (3, 3):
+            # The unroll hint settings are patched below.
             loop_header = (
                 "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, loop_unroll_factor="
-                f"{config.triton.reduction_loop_unroll_factor} if (11776 % R0_BLOCK"
-                f" and 11776 >= {config.triton.reduction_loop_unroll_factor} * R0_BLOCK)"
+                "8 if (11776 % R0_BLOCK and 11776 >= 8 * R0_BLOCK)"
                 " and XBLOCK * R0_BLOCK <= 1024 else None):"
             )
         else:
@@ -577,6 +573,8 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
                 "autotune_lookup_table": autotune_lookup_table,
                 "coordinate_descent_tuning": True,
                 "worker_start_method": method,
+                "triton.reduction_loop_unroll_factor": 8,
+                "triton.reduction_loop_unroll_max_loads": 3,
             }
         ):
             shutdown_compile_workers()

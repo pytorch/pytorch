@@ -685,8 +685,9 @@ class TestCodegenTriton(InductorTestCase):
             return x.sum(dim=1)
 
         # Cooperative loops can run from rsplit_start > rsplit_end, where an
-        # unrolled tl.range would still execute iterations.
-        x = torch.randn(4, 179200, device=GPU_TYPE)
+        # unrolled tl.range would still execute iterations. 180000 is a size
+        # that gets the hint without the exclusion.
+        x = torch.randn(4, 180000, device=GPU_TYPE)
         actual, codes = run_and_get_code(torch.compile(fn), x)
         self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
         code = "\n".join(codes)
@@ -740,6 +741,7 @@ class TestCodegenTriton(InductorTestCase):
             actual, codes = run_and_get_code(torch.compile(fn), x)
             self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
             code = "\n".join(codes)
+            self.assertEqual(len(re.findall(r"for r0_offset in tl\.range\(", code)), 1)
             if hinted:
                 self.assertIn(f"loop_unroll_factor=8 if ({size} % R0_BLOCK", code)
             else:
