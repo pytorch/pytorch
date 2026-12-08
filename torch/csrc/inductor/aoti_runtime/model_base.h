@@ -1722,6 +1722,7 @@ class AOTInductorModelBase {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor) {
 #ifdef USE_CUDA
+    bind_device_context();
     if (!run_finished_) {
       cudaEvent_t run_finished = nullptr;
       AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
@@ -1774,6 +1775,9 @@ class AOTInductorModelBase {
       AOTIProxyExecutorHandle proxy_executor) {
     // don't bother with any of the run_finished stuff; this is unsafe to call
     // in a threaded context
+#ifdef USE_CUDA
+    bind_device_context();
+#endif // USE_CUDA
     auto* model = static_cast<Model*>(this);
     model->run_impl(input_handles, output_handles, stream, proxy_executor);
   }
@@ -1799,6 +1803,7 @@ class AOTInductorModelBase {
         cudagraphs_,
         "Running as CUDA graphs requires compiling the model with "
         "aot_inductor.cudagraphs=True");
+    bind_device_context();
     if (!run_finished_) {
       cudaEvent_t run_finished = nullptr;
       AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
@@ -1868,6 +1873,7 @@ class AOTInductorModelBase {
       AOTIProxyExecutorHandle proxy_executor,
       bool initialization = false) {
 #ifdef USE_CUDA
+    bind_device_context();
     if (!run_finished_) {
       cudaEvent_t run_finished = nullptr;
       AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
@@ -2426,6 +2432,30 @@ class AOTInductorModelBase {
   }
 
  protected:
+#ifdef USE_CUDA
+  // Makes device_idx_'s primary context current on a calling thread that has
+  // none, as before its first CUDA runtime call; cudaGetDevice() reports device
+  // 0 there and binds nothing. Runtime calls bind the context lazily, but the
+  // generated code's driver calls (cuModuleLoad when an instance first uses a
+  // kernel, cuLaunchKernel on the default stream) fail with "invalid device
+  // context". The stream guard in run_impl calls cudaSetDevice only when the
+  // device changes, so on device_idx_ nothing else binds it. A context that is
+  // already current, such as a green context, stays current, and the thread's
+  // device does not change. HIP has no per-thread context to bind.
+  void bind_device_context() const {
+#ifndef USE_ROCM
+    CUcontext context = nullptr;
+    if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr) {
+      return;
+    }
+    int current_device = -1;
+    AOTI_RUNTIME_CUDA_CHECK(cudaGetDevice(&current_device));
+    if (current_device == device_idx_) {
+      AOTI_RUNTIME_CUDA_CHECK(cudaSetDevice(device_idx_));
+    }
+#endif // USE_ROCM
+  }
+#endif // USE_CUDA
   uint8_t* _get_constants_start() {
 #if defined(USE_MMAP_EXTERNAL)
     AOTI_RUNTIME_CHECK(
