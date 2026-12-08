@@ -2740,16 +2740,17 @@ class triton:
     blackwell_persistent_clc_two_ctas = (
         os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS", "0") == "1"
     )
-    # Keep the static schedule when there are more than this many tiles per SM.
-    # CLC adds a fixed cost per tile, which only pays off when each SM runs a few
-    # tiles (where a straggling or displaced CTA costs a large share of the kernel).
-    blackwell_persistent_clc_max_tiles_per_sm = int(
-        os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM", "16")
+    # If set, keep the static schedule when there are more than this many tiles
+    # per SM (CLC adds a fixed cost per tile). None (default): no limit.
+    blackwell_persistent_clc_max_tiles_per_sm: int | None = (
+        int(os.environ["TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM"])
+        if "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM" in os.environ
+        else None
     )
     # Tile ids the CLC loop's owner partition may publish ahead of the others
-    # (Triton tile_prefetch_depth, 1..64). With depth > 1, CLC also runs on
-    # configs above max_tiles_per_sm whose num_stages covers two tiles of K
-    # steps (mostly short-K configs; deeper stage counts come from the
+    # (Triton tile_prefetch_depth, 1..64). If max_tiles_per_sm is set, depth > 1
+    # also lets CLC run on configs above it whose num_stages covers two tiles of
+    # K steps (mostly short-K configs; deeper stage counts come from the
     # EXHAUSTIVE search space), where the deeper tile-id pipeline hides the
     # per-tile CLC cost.
     # Triton accepts 1..64.
