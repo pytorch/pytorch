@@ -216,7 +216,7 @@ class graph:
         torch.xpu.synchronize()
 
         torch.xpu.empty_cache()
-        torch._C._host_emptyCache()
+        torch.accelerator.empty_host_cache()
         self.stream_ctx.__enter__()
 
         self.xpu_graph.capture_begin(*self.pool)
