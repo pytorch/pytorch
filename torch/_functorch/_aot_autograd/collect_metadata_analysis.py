@@ -107,6 +107,12 @@ def coerce_tangent_and_suggest_memory_format(
         # pyrefly: ignore [bad-argument-type]
         out = out.contiguous(memory_format=memory_format.memory_format)
         updated = was is not out
+    # pyrefly: ignore [missing-attribute]
+    elif memory_format.stride != out.stride():
+        # from_tensor guessed strides the output does not have: trace the tangent with them.
+        # pyrefly: ignore [missing-attribute, bad-argument-type]
+        out = out.new_empty_strided(memory_format.size, memory_format.stride)
+        updated = True
 
     # For subclass we keep memory format of outer strides at the beginning of the list
     out_memory_format = [memory_format] if is_subclass else memory_format

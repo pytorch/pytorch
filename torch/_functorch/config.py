@@ -426,7 +426,7 @@ disable_guess_zero_tangent_for_mutated_input_subclass = False
 # See Note [Tangents memory format]
 # By default tangents strideness is guessed to be contiguous,
 # At runtime non contiguous tangents will be coerced to be contiguous.
-# This config changes this guess for tangents strides to be the same as outputs.
+# This config guesses each output's strides instead (dense if it has gaps or overlap).
 # TODO(ivankobzarev): Remove this config once extra memory usage is investigated.
 guess_tangent_strides_as_outputs = not is_fbcode()
 

@@ -13711,7 +13711,7 @@ Expected a .* tangent but got a plain Tensor.""",
         _test_fn(fn_mutation)
         _test_fn(fn_inplace, check_backward=False)
 
-    @parametrize("case", ["sum_expand", "computed_view_expand"])
+    @parametrize("case", ["sum_expand", "computed_view_expand", "unfold"])
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
     def test_backward_with_expanded_computed_output(self, case):
         def fn(x):
@@ -13719,23 +13719,71 @@ Expected a .* tangent but got a plain Tensor.""",
                 return x.sum(dim=0, keepdim=True).expand_as(x)
             elif case == "computed_view_expand":
                 return x[:1].sin().expand_as(x)
+            elif case == "unfold":
+                # Each window shares 2 of its 3 rows with the next one.
+                return x.sin().unfold(0, 3, 1)
             raise AssertionError(f"unexpected case: {case}")
 
         ref_x = torch.randn(4, 8, requires_grad=True)
         x = ref_x.detach().clone().requires_grad_(True)
-        ref_grad = torch.randn(4, 8)
-        grad = ref_grad.detach().clone()
 
         ref_y = fn(ref_x)
         y = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
 
         self.assertEqual(ref_y, y)
         self.assertEqual(ref_y.stride(), y.stride())
-        self.assertTrue(0 in y.stride())
+        self.assertNotEqual(torch._debug_has_internal_overlap(y), 0)
 
+        ref_grad = torch.randn(ref_y.shape)
+        grad = ref_grad.detach().clone()
         ref_y.backward(ref_grad)
         y.backward(grad)
         self.assertEqual(ref_x.grad, x.grad)
+
+    @parametrize("transpose", [False, True])
+    @parametrize("kv_source", ["input", "intermediate"])
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_dense_grad_of_output_with_gaps_is_not_copied(self, transpose, kv_source):
+        # v holds 5 of every 8 elements of kv, so it has gaps. Its gradient comes
+        # dense in v's dim order (randn_like keeps that order, as empty_like does).
+        def fn(kv):
+            if kv_source == "intermediate":
+                kv = kv.sin()
+            k, v = kv.split([3, 5], dim=-1)
+            return k * 2, v
+
+        backward_args = []
+
+        def backward_compiler(graph, example_inputs):
+            def run(*args):
+                backward_args.extend(args)
+                return graph(*args)
+
+            return run
+
+        compiled = aot_function(
+            fn, fw_compiler=nop, bw_compiler=make_boxed_compiler(backward_compiler)
+        )
+        kv_leaf = torch.randn(6, 4, 8, requires_grad=True)
+        kv = kv_leaf.transpose(0, 1) if transpose else kv_leaf
+        k, v = compiled(kv)
+        grad_k, grad_v = torch.randn_like(k), torch.randn_like(v)
+        self.assertFalse(torch._prims_common.is_non_overlapping_and_dense_or_false(v))
+        self.assertTrue(
+            torch._prims_common.is_non_overlapping_and_dense_or_false(grad_v)
+        )
+        torch.autograd.backward([k, v], [grad_k, grad_v])
+
+        # The compiled backward received grad_v's own memory.
+        received = [
+            arg.data_ptr() for arg in backward_args if isinstance(arg, torch.Tensor)
+        ]
+        self.assertIn(grad_v.data_ptr(), received)
+
+        ref_kv = kv_leaf.detach().clone().requires_grad_(True)
+        ref_k, ref_v = fn(ref_kv.transpose(0, 1) if transpose else ref_kv)
+        torch.autograd.backward([ref_k, ref_v], [grad_k, grad_v])
+        self.assertEqual(kv_leaf.grad, ref_kv.grad)
 
     @parametrize("freed_hook", ["pack", "unpack"])
     def test_saved_tensors_hooks_freed_invalidates_cache_entry(self, freed_hook):
