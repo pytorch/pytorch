@@ -675,18 +675,22 @@ class TestStatelessRNGDistribution(TestCase):
     @onlyCPU
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(torch.float32, torch.float64)
-    def test_shard_parallel_matches_serial(self, device, dtype, gen_fn_name):
+    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
         # Large enough to split across threads, with odd sizes so thread ranges
         # start mid-run and mid-Philox-call.
         key = random.key(42, device=device)
+        keys = random.split(key, 3).unsqueeze(1)
         shard_ = getattr(random, f"shard_{gen_fn_name}_")
 
         def draw(num_threads):
             prev = torch.get_num_threads()
             torch.set_num_threads(num_threads)
             try:
+                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
+                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
                 out = torch.empty(150, 999, dtype=dtype)
-                return shard_(key, out, (301, 1001), (75, 1))
+                shard = shard_(key, out, (301, 1001), (75, 1))
+                return full, batched, shard
             finally:
                 torch.set_num_threads(prev)
 
