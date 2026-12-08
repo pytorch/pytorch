@@ -195,6 +195,27 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
         self.assertIn("reported key: unknown_test_arch", logs.output[0])
         self.assertIn("returning None", logs.output[0])
 
+    def test_get_gpu_dram_gbps_is_cached(self):
+        with mock.patch(
+            "torch._inductor.utils.datasheet_dram_bw_gbs",
+            return_value=123.0,
+        ) as datasheet_dram_bw_gbs:
+            self.assertEqual(get_gpu_dram_gbps(), 123.0)
+            self.assertEqual(get_gpu_dram_gbps(), 123.0)
+
+        datasheet_dram_bw_gbs.assert_called_once_with()
+
+
+class TestDeviceDramBandwidthTritonFallback(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        super().setUp()
+        _get_device_dram_gbps.cache_clear()
+        get_gpu_dram_gbps.cache_clear()
+        self.addCleanup(_get_device_dram_gbps.cache_clear)
+        self.addCleanup(get_gpu_dram_gbps.cache_clear)
+
     @unittest.skipIf(
         not triton_utils.has_triton_package(),
         "requires Triton",
@@ -223,16 +244,6 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
                         321.0,
                     )
                     fallback.assert_called_once_with(expected_index)
-
-    def test_get_gpu_dram_gbps_is_cached(self):
-        with mock.patch(
-            "torch._inductor.utils.datasheet_dram_bw_gbs",
-            return_value=123.0,
-        ) as datasheet_dram_bw_gbs:
-            self.assertEqual(get_gpu_dram_gbps(), 123.0)
-            self.assertEqual(get_gpu_dram_gbps(), 123.0)
-
-        datasheet_dram_bw_gbs.assert_called_once_with()
 
     @unittest.skipIf(
         not triton_utils.has_triton_package(),
@@ -735,24 +746,6 @@ class TestCudaUtils(TestCase):
             with inductor_config.patch(max_autotune_gemm_min_sms=21):
                 self.assertFalse(inductor_utils.is_big_gpu(device))
 
-    def setUp(self):
-        super().setUp()
-        _get_device_tflops.cache_clear()
-        self.addCleanup(_get_device_tflops.cache_clear)
-
-    def test_get_device_tflops_unavailable_cuda_returns_zero(self):
-        with (
-            mock.patch("torch._inductor.utils._get_device_info_key", return_value=None),
-            mock.patch("torch.cuda.is_available", return_value=False),
-            mock.patch("torch.cuda.get_device_capability") as get_capability,
-        ):
-            self.assertEqual(
-                get_device_tflops(torch.float32, device=torch.device("cuda")),
-                0.0,
-            )
-
-        get_capability.assert_not_called()
-
 
 class TestDeviceTflops(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -943,6 +936,26 @@ class TestRuntimeEstimation(_TestDeviceInfoTestCase):
             get_device_tflops(torch.bfloat16, device=self.device),
             321.0,
         )
+
+    def test_get_device_tflops_unavailable_cuda_returns_zero(self):
+        device_interface = mock.Mock()
+        device_interface.Worker.current_device.return_value = 0
+        with (
+            mock.patch(
+                "torch._inductor.utils.get_interface_for_device",
+                return_value=device_interface,
+            ),
+            mock.patch("torch._inductor.utils._get_device_info_key", return_value=None),
+            mock.patch("torch.cuda.is_available", return_value=False) as is_available,
+            mock.patch("torch.cuda.get_device_capability") as get_capability,
+        ):
+            self.assertEqual(
+                get_device_tflops(torch.float32, device=torch.device("cuda")),
+                0.0,
+            )
+
+        is_available.assert_called_once_with()
+        get_capability.assert_not_called()
 
     def test_get_device_tflops_unindexed_device_tracks_current_device(self):
         device_interface = mock.Mock()
@@ -1168,7 +1181,7 @@ class TestRandStridedFP4(TestCase):
         self.assertEqual(t.device, torch.device(device))
 
 
-class TestFP4SupportCPU(TestCase):
+class TestRandStridedFP4Metadata(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_rand_strided_fp4(self):
@@ -3554,7 +3567,7 @@ class TestScaleSwizzleInference(TestCase):
     `to_blocked` hands back the 32x8 buffer flattened.
     """
 
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.GENERIC
 
     def _infer(
         self,
