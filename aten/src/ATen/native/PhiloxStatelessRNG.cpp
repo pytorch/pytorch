@@ -6,6 +6,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/core/TransformationHelper.h>
+#include <ATen/Parallel.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/native/PhiloxStatelessRNG.h>
 #include <ATen/native/cpu/Loops.h>
@@ -121,18 +122,18 @@ void philox_distribution_kernel(
   const uint64_t* keys_ptr = key_flat.const_data_ptr<uint64_t>();
   constexpr int epc = elems_per_call<scalar_t>;
   int64_t chunks_per_key = (elems_per_key + epc - 1) / epc;
-  for (const auto key_idx : c10::irange(num_keys)) {
-    uint64_t seed = keys_ptr[key_idx * 2];
-    uint64_t offset = keys_ptr[key_idx * 2 + 1];
-    for (const auto chunk : c10::irange(chunks_per_key)) {
-      auto sample = sample_func(seed, offset + static_cast<uint64_t>(chunk));
+  at::parallel_for(0, num_keys * chunks_per_key, at::internal::GRAIN_SIZE / epc, [&](int64_t begin, int64_t end) {
+    for (const auto c : c10::irange(begin, end)) {
+      int64_t key_idx = c / chunks_per_key;
+      int64_t chunk = c % chunks_per_key;
+      auto sample = sample_func(keys_ptr[key_idx * 2], keys_ptr[key_idx * 2 + 1] + static_cast<uint64_t>(chunk));
       int64_t base = key_idx * elems_per_key + chunk * epc;
       int64_t remaining = std::min(static_cast<int64_t>(epc), elems_per_key - chunk * epc);
       for (const auto j : c10::irange(remaining)) {
         out_ptr[base + j] = param_func(sample[j]);
       }
     }
-  }
+  });
 
   if (output.data_ptr() != self.data_ptr()) {
     self.copy_(output);
@@ -154,29 +155,37 @@ void philox_shard_kernel(
     return;
   }
 
-  Tensor output = self.is_contiguous() ? self : at::empty(self.sizes(), self.options());
+  Tensor output = layout.needs_buffer ? at::empty(self.sizes(), self.options()) : self;
   scalar_t* out_ptr = output.mutable_data_ptr<scalar_t>();
   auto key_contig = key.contiguous();
   const uint64_t seed = key_contig.const_data_ptr<uint64_t>()[0];
   const uint64_t offset = key_contig.const_data_ptr<uint64_t>()[1];
   constexpr int64_t epc = elems_per_call<scalar_t>;
   const int64_t run_len = layout.run_len;
-  for (const auto run : c10::irange(layout.num_runs)) {
-    uint64_t start = layout.base;
-    int64_t rest = run;
-    for (const auto d : c10::irange(layout.grid_sizes.size())) {
-      start += static_cast<uint64_t>(rest % layout.grid_sizes[d] * layout.grid_strides[d]);
-      rest /= layout.grid_sizes[d];
-    }
-    scalar_t* run_ptr = out_ptr + run * run_len;
-    for (int64_t i = 0; i < run_len;) {
-      const uint64_t g = start + static_cast<uint64_t>(i);
-      auto sample = sample_func(seed, offset + g / epc);
-      for (auto lane = static_cast<int64_t>(g % epc); lane < epc && i < run_len; lane++, i++) {
-        run_ptr[i] = param_func(sample[lane]);
+  // Split the flat output across threads; a range can start or end mid-run.
+  at::parallel_for(0, layout.num_runs * run_len, at::internal::GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    for (int64_t run = begin / run_len, i = begin % run_len; begin < end; run++, i = 0) {
+      uint64_t start = layout.base;
+      int64_t out_start = 0;
+      int64_t rest = run;
+      for (const auto d : c10::irange(layout.grid_sizes.size())) {
+        int64_t idx = rest % layout.grid_sizes[d];
+        start += static_cast<uint64_t>(idx * layout.grid_strides[d]);
+        out_start += idx * layout.out_grid_strides[d];
+        rest /= layout.grid_sizes[d];
+      }
+      scalar_t* run_ptr = out_ptr + out_start;
+      const int64_t stop = std::min(run_len, i + (end - begin));
+      begin += stop - i;
+      while (i < stop) {
+        const uint64_t g = start + static_cast<uint64_t>(i);
+        auto sample = sample_func(seed, offset + g / epc);
+        for (auto lane = static_cast<int64_t>(g % epc); lane < epc && i < stop; lane++, i++) {
+          run_ptr[i] = param_func(sample[lane]);
+        }
       }
     }
-  }
+  });
 
   if (output.data_ptr() != self.data_ptr()) {
     self.copy_(output);
