@@ -1513,9 +1513,33 @@ class RegionContractTest(TestCase):
         )
         self.assertIsNone(region.error)
 
+    def test_positional_and_keyword_calls_are_accepted(self):
+        class Block(nn.Module):
+            def forward(self, x, mask=None, scale=1.0):
+                return x
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = Block()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, x, mask):
+                self.block(x, mask=mask)
+                self.block(x, mask, 1.0)
+                return self.block(x=x, mask=mask)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(2))
+        )
+
+        self.assertIsNone(region.error)
+
     def test_keyword_order_at_the_call_site_is_accepted(self):
         class Block(nn.Module):
-            def forward(self, *, x, y):
+            def forward(self, *, x, y, **extra):
                 return x + y
 
         class Model(nn.Module):
@@ -1527,7 +1551,7 @@ class RegionContractTest(TestCase):
                 regional_aoti.mark_region(shared)
 
             def forward(self, x, y):
-                return self.left(x=x, y=y) + self.right(y=y, x=x)
+                return self.left(x=x, y=y, a=x, b=y) + self.right(b=y, a=x, y=y, x=x)
 
         model = Model()
         (region,) = regional_aoti._find_marked_regions(model)

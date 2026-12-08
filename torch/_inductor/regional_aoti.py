@@ -759,13 +759,14 @@ def capture_region_inputs(
     NOT_REACHED.
 
     All captured calls of a region must be able to share one artifact, which
-    is compiled from the first call. Each later call must have the same pytree
-    structure (keyword arguments compared by name), the same tensors repeated
-    at the same positions, and for each tensor the same dtype, device,
-    ``requires_grad``, rank and layout (memory format, or exact strides); on
-    GPU it must be 16-byte aligned if the first call is. Sizes and non-tensor
-    values are left to ``torch.export``'s input guards when the region is
-    exported. A region that breaks this falls back (``status`` FALLBACK,
+    is compiled from the first call. Calls are compared as ``forward`` binds
+    them: defaults filled in, and an argument passed by position or by keyword
+    counts the same. Each later call must have the same pytree structure, the
+    same tensors repeated at the same positions, and for each tensor the same
+    dtype, device, ``requires_grad``, rank and layout (memory format, or exact
+    strides); on GPU it must be 16-byte aligned if the first call is. Sizes
+    and non-tensor values are left to ``torch.export``'s input guards when the
+    region is exported. A region that breaks this falls back (``status`` FALLBACK,
     ``failure_stage`` CAPTURE, ``error`` says which call and input differ)
     without affecting other regions.
 
@@ -873,6 +874,27 @@ def capture_region_inputs(
 # ---------------------------------------------------------------------------
 # Input contract across captured calls
 # ---------------------------------------------------------------------------
+def _bind_call(module: nn.Module, args, kwargs) -> inspect.BoundArguments:
+    """Bind one call to ``module.forward``, filling in default values."""
+    bound = inspect.signature(module.forward).bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound
+
+
+def _call_inputs(
+    module: nn.Module, args, kwargs
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """``(args, kwargs)`` of one call in a canonical form.
+
+    Defaults are filled in, arguments passed by keyword to positional
+    parameters move to ``args``, and ``kwargs`` are in name order. Calls that
+    ``forward`` sees the same way get the same form, and the compiled package
+    receives its inputs in the order it was exported with.
+    """
+    bound = _bind_call(module, args, kwargs)
+    return bound.args, dict(sorted(bound.kwargs.items()))
+
+
 def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
     """``(path, leaf)`` pairs of ``(args, kwargs)`` in pytree flatten order."""
     pairs: list[tuple[str, Any]] = []
@@ -947,8 +969,9 @@ def _tensor_identity_pattern(leaves: list[Any]) -> tuple[int, ...]:
 def _validate_captured_calls(region: RegionResult) -> None:
     """Raise ``AOTIRegionCaptureError`` unless every captured call matches the first.
 
-    Sizes and non-tensor values are not compared: ``torch.export``'s input
-    guards check them when the region is exported.
+    Calls are compared in the form ``_call_inputs`` gives them. Sizes and
+    non-tensor values are not compared: ``torch.export``'s input guards check
+    them when the region is exported.
     """
 
     def fail(call_index: int, reason: str) -> NoReturn:
@@ -957,7 +980,7 @@ def _validate_captured_calls(region: RegionResult) -> None:
         )
 
     def flatten(args, kwargs):
-        kwargs = dict(sorted(kwargs.items()))
+        args, kwargs = _call_inputs(region.module, args, kwargs)
         _, spec = pytree.tree_flatten((args, kwargs), is_leaf=_is_input_leaf)
         return spec, _leaves_with_paths(args, kwargs)
 
