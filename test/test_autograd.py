@@ -12653,6 +12653,16 @@ class TestAutogradForwardMode(TestCase):
 
         super().tearDown()
 
+    def test_logsumexp_jvp_fp16_overflow(self):
+        primal = torch.zeros(3, dtype=torch.float16)
+        tangent = torch.tensor([-61440.0, -45056.0, 32768.0], dtype=torch.float16)
+
+        _, tangent_out = torch.func.jvp(
+            lambda x: torch.logsumexp(x, dim=0), (primal,), (tangent,)
+        )
+
+        self.assertEqual(tangent_out, -24576.0)
+
     def test_forward_level_cleanup(self):
         def get_tensor_and_weak_ref():
             # Create a new Tensor and weak reference

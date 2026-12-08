@@ -7565,22 +7565,17 @@ Tensor logsumexp_jvp(
     }
   }();
 
-  auto sumexp_p = self_p_exp.sum(dim, keepdim);
-
   // NB: it's OK for logsumexp_jvp to be reused for formulas like
   // softmax/log_softmax
   //     that only have one differentiable input, because that means self_t are
   //     never zerotensors
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
-  if (areAnyTensorSubclassLike({self_p, self_t})) {
-    auto result = (self_p_exp * self_t).sum(dim, keepdim);
-    result /= sumexp_p;
-    return result;
-  } else {
-    self_p_exp *= self_t;
-    auto sumexp_t = self_p_exp.sum(dim, keepdim);
-    return sumexp_t /= sumexp_p;
+  if (self_p.sym_numel() > 0) {
+    auto weights = self_p_exp / self_p_exp.sum(dim, /*keepdim=*/true);
+    return (weights * self_t).sum(dim, keepdim);
   }
+  auto sumexp_p = self_p_exp.sum(dim, keepdim);
+  return (self_p_exp * self_t).sum(dim, keepdim) / sumexp_p;
 }
 
 Tensor safe_logsumexp_jvp(
