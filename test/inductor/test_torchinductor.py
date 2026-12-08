@@ -21306,6 +21306,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "compile_threads": 1,
             "force_disable_caches": True,
             "triton.enable_experimental_large_output_outer_reductions": True,
+            "triton.autotune_experimental_large_output_outer_reductions": False,
         }
     )
     @skipIfRocm
@@ -21490,6 +21491,53 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         self.assertEqual(simple_expected, simple_actual, atol=1e-2, rtol=1e-3)
         self.assertIn("async_compile.multi_kernel_plan(", simple_source_codes[0])
+
+    @config.patch(
+        {
+            "max_autotune": True,
+            "fx_graph_cache": True,
+            "fx_graph_remote_cache": False,
+            "triton.autotune_experimental_large_output_outer_reductions": True,
+        }
+    )
+    @unittest.mock.patch.dict(
+        os.environ, {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "0"}
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_autotune_large_outer_reduction_plan_warm_fx_cache(self):
+        """A graph with a structural plan loads again from the FX graph cache,
+        where the plan is built from the cache-loaded kernels."""
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plans are restricted to SM100+")
+        from torch._dynamo.utils import counters
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.utils import clear_caches
+
+        x = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        y = torch.randn_like(x)
+        stats = torch.rand(5247, 96, 1, device=self.device, dtype=torch.float32)
+
+        def f(x, y, stats):
+            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        expected = f(x, y, stats)
+        actual, source_codes = run_and_get_code(
+            torch.compile(f, fullgraph=True), x, y, stats
+        )
+        self.assertIn("async_compile.multi_kernel_plan(", source_codes[0])
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+
+        torch._dynamo.reset()
+        PyCodeCache.cache_clear(purge=True)
+        clear_caches()
+        counters.clear()
+        actual = torch.compile(f, fullgraph=True)(x, y, stats)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
 
     @skip_if_device(lambda device: device == "cpu", "Skip for CPU device")
     @config.patch(force_disable_caches=True)
