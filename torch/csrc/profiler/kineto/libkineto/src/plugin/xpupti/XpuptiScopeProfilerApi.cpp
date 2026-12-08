@@ -10,6 +10,7 @@
 #include "Config.h"
 #include "ScopeExit.h"
 #include "ThrowUtil.h"
+#include "XpuptiActivityApi.h"
 #include "XpuptiProfilerMacros.h"
 #include "XpuptiScopeProfilerConfig.h"
 
@@ -61,6 +62,9 @@ XpuptiScopeProfilerApi::safe_pti_scope_collection_handle_t::
 
 XpuptiScopeProfilerApi::safe_pti_scope_collection_handle_t::
     ~safe_pti_scope_collection_handle_t() noexcept {
+  if (XpuptiActivityApi::isFinalizing()) {
+    return;
+  }
   try {
     XPUPTI_CALL(ptiMetricsScopeDisable(handle_));
   } catch (...) {
