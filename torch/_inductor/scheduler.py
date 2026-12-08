@@ -8107,8 +8107,14 @@ class Scheduler:
 
             from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
             from torch._inductor.template_fusion_heuristic import (
+                choice_penalty,
+                FusionContext,
+                heuristic_mode,
                 order_choices_for_fusion,
                 skip_fusion_by_gate,
+                SPILL_MODES,
+                spill_rerank,
+                spill_trigger,
             )
 
             benchmark_template_fusion = (
@@ -8202,8 +8208,36 @@ class Scheduler:
                 )
 
             max_fused_choices = config.max_template_fusion_benchmarked_choices
-            use_heuristic = (
-                config.template_fusion_heuristic and not get_choice_timings_async
+            heuristic = heuristic_mode(config.template_fusion_heuristic)
+            use_heuristic = heuristic is not None and not get_choice_timings_async
+            fusion_ctx = None
+            if use_heuristic and heuristic in ("combined", "combined_spill"):
+                *batch_dims, out_m, out_n = V.graph.sizevars.optimization_hints(
+                    multi_node.get_size()
+                )
+                other_nodes = node_list_2 if consumer_fusion else node_list_1
+                template_bufs = template_scheduler_node.get_buffer_names()
+                epilogue_reads = OrderedSet(
+                    dep.name
+                    for n in other_nodes
+                    for dep in n.read_writes.reads
+                    if dep.name not in template_bufs
+                )
+                epilogue_writes = OrderedSet(
+                    name for n in other_nodes for name in n.get_buffer_names()
+                )
+                fusion_ctx = FusionContext(
+                    m=out_m,
+                    n=out_n,
+                    batch=math.prod(batch_dims),
+                    out_bytes=multi_node.get_dtype().itemsize,
+                    epilogue_tensors=len(epilogue_reads) + len(epilogue_writes),
+                    num_sms=DeviceProperties.create(device).multi_processor_count,
+                    tma_store=config.triton.enable_template_tma_store,
+                    raw_ms=dict(choice_timings_iter),
+                )
+            penalty_fn = functools.partial(
+                choice_penalty, mode=heuristic, ctx=fusion_ctx
             )
             if use_heuristic:
                 if benchmark_template_fusion and skip_fusion_by_gate(
@@ -8211,54 +8245,111 @@ class Scheduler:
                 ):
                     return FusionResult.fuse(False)
                 choice_timings_iter = order_choices_for_fusion(
-                    choice_timings_iter, is_fusible_choice
+                    choice_timings_iter, is_fusible_choice, penalty_fn
                 )
                 max_fused_choices = config.template_fusion_heuristic_topk
+            spill_n = (
+                config.template_fusion_heuristic_spill_rerank
+                if use_heuristic and heuristic in SPILL_MODES
+                else 0
+            )
 
             future_choices: list[tuple[Any, LambdaFuture | None, ModuleType]] = []
-            template_choices = 0
-            for choice, unfused_time in choice_timings_iter:
-                is_triton = isinstance(
-                    choice, torch._inductor.ir.TritonTemplateCallerBase
-                )
-                is_nvgemm = isinstance(choice, NVUniversalGemmCaller)
 
-                if not is_fusible_choice(choice):
-                    continue
+            def collect_fused_choices(
+                choices: Iterator[tuple[ir.ChoiceCaller, float]], cap: int
+            ) -> None:
+                """Queue fused compiles (async) for the next eligible choices until ``cap`` are queued."""
+                for choice, unfused_time in choices:
+                    if len(future_choices) >= cap:
+                        return
+                    is_triton = isinstance(
+                        choice, torch._inductor.ir.TritonTemplateCallerBase
+                    )
+                    is_nvgemm = isinstance(choice, NVUniversalGemmCaller)
 
-                if benchmark_template_fusion and unfused_time >= ms1 + ms2:
-                    # choice_timings_iter is sorted by unfused time unless reordered
-                    if use_heuristic:
+                    if not is_fusible_choice(choice):
                         continue
-                    break
 
-                if template_choices >= max_fused_choices:
-                    break
+                    if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                        # choice_timings_iter is sorted by unfused time unless reordered
+                        if use_heuristic:
+                            continue
+                        return
 
-                try:
-                    if is_triton:
-                        # pyrefly: ignore [bad-argument-type]
-                        with multi_node.swap_as_triton_caller(choice):
-                            future_choices.append(
-                                (
-                                    choice,
-                                    *self.compile_kernel(
-                                        node_list_fused,
-                                        hint_override=getattr(
-                                            choice, "hint_override", None
+                    try:
+                        if is_triton:
+                            # pyrefly: ignore [bad-argument-type]
+                            with multi_node.swap_as_triton_caller(choice):
+                                future_choices.append(
+                                    (
+                                        choice,
+                                        *self.compile_kernel(
+                                            node_list_fused,
+                                            hint_override=getattr(
+                                                choice, "hint_override", None
+                                            ),
                                         ),
-                                    ),
+                                    )
                                 )
-                            )
-                    elif is_nvgemm:
-                        # pyrefly: ignore [missing-attribute]
-                        with multi_node.swap_as_nvgemm_caller(choice):
-                            future_choices.append(
-                                (choice, *self.compile_kernel(node_list_fused))
-                            )
-                except CantSplit:
-                    continue
-                template_choices += 1
+                        elif is_nvgemm:
+                            # pyrefly: ignore [missing-attribute]
+                            with multi_node.swap_as_nvgemm_caller(choice):
+                                future_choices.append(
+                                    (choice, *self.compile_kernel(node_list_fused))
+                                )
+                    except CantSplit:
+                        continue
+                    if len(future_choices) >= cap:
+                        return
+
+            choices_iter = iter(choice_timings_iter)
+            collect_fused_choices(choices_iter, max_fused_choices)
+
+            if spill_n > max_fused_choices and future_choices:
+                # The top-k compiles are needed for benchmarking anyway; only compiles beyond them are extra.
+                t_start = time.perf_counter()
+                spill_cache: dict[int, int | None] = {}
+                n_topk = len(future_choices)
+                fired = spill_trigger(
+                    future_choices,
+                    config.template_fusion_heuristic_spill_trigger,
+                    spill_cache,
+                )
+                t_trigger = time.perf_counter() - t_start
+                if fired:
+                    collect_fused_choices(choices_iter, spill_n)
+                    n_compiled = len(future_choices)
+                    future_choices = spill_rerank(
+                        future_choices,
+                        dict(choice_timings_iter),
+                        max_fused_choices,
+                        penalty_fn,
+                        spill_cache,
+                    )
+                else:
+                    n_compiled = n_topk
+                n_extra = n_compiled - n_topk
+                t_extra = time.perf_counter() - t_start - t_trigger
+                counters["inductor"]["template_fusion_heuristic_spill_decisions"] += 1
+                counters["inductor"]["template_fusion_heuristic_spill_fired"] += int(
+                    fired
+                )
+                counters["inductor"][
+                    "template_fusion_heuristic_spill_extra_compiles"
+                ] += n_extra
+                fusion_log.debug(
+                    "template fusion heuristic (%s) %s + %s: spill re-rank %s, %d extra fused compiles "
+                    "(%.3fs), waited %.3fs for the top-%d compiles",
+                    heuristic,
+                    node1.get_buffer_names(),
+                    node2.get_buffer_names(),
+                    "fired" if fired else "skipped",
+                    n_extra,
+                    t_extra,
+                    t_trigger,
+                    n_topk,
+                )
 
             if len(future_choices) == 0:
                 return FusionResult.fuse(False)
