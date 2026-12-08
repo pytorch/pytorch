@@ -6,6 +6,7 @@
 #include <ATen/WrapDimUtilsMulti.h>
 
 #include <c10/util/irange.h>
+#include <algorithm>
 #include <utility>
 namespace at::functionalization {
 
@@ -413,7 +414,7 @@ Tensor FunctionalInverses::unfold_inverse(const Tensor& base, const Tensor& muta
       // unfold_backward() is not a view op, so it is safe to use here (at the cost of an extra copy).
       // On its own it matches the autograd formula: elements of base that no window covers come out
       // as 0, and elements covered by several windows are summed. NeverView mode sums the overlaps;
-      // ViewOrScatterInverse mode rejects them below. For disjoint windows, restore any uncovered elements.
+      // ViewOrScatterInverse mode rejects them below. Restore elements that no window covers.
       TORCH_CHECK(
         !(inverse_return_mode == InverseReturnMode::ViewOrScatterInverse && size > step),
         "While executing unfold, functionalization encountered a tensor being mutated that has internal overlap. \
@@ -428,23 +429,28 @@ or removing the mutation from your model."
             mutated_view.sum(base.scalar_type()),
             base);
       }
-      if (base.dim() > 0 && size <= step) {
-        // The windows are disjoint. If they leave gaps, keep the elements of base that no window covers.
+      if (base.dim() > 0) {
         const auto dim = at::maybe_wrap_dim(dimension, base.dim());
         const auto num_windows = mutated_view.sym_size(dim);
         const auto dim_size = base.sym_size(dim);
-        if (TORCH_GUARD_OR_TRUE((num_windows * size).sym_ne(dim_size))) {
+        const auto num_covered = (num_windows - 1) * std::min(size, step) + size;
+        // Only skip the mask when coverage is known without specializing a symbolic dimension.
+        if (!TORCH_STATICALLY_KNOWN_TRUE(num_covered.sym_eq(dim_size))) {
           if (!TORCH_STATICALLY_KNOWN_TRUE(base.sym_numel().sym_ne(0))) {
-            // When the element count is unknown, the window geometry also gives a valid mask.
+            // Another dimension may be zero even when dim_size is large. The native scatter
+            // sizes the mask like the base. MPS has no bool kernel for overlapping windows.
+            const auto mask_type = size > step ? at::kFloat : at::kBool;
             const auto mask = at::unfold_backward_symint(
-                at::ones_like(mutated_view, at::kBool), base.sym_sizes(), dimension, size, step);
+                at::ones_like(mutated_view, mask_type), base.sym_sizes(), dimension, size, step);
             const auto scattered = at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
-            return at::where(mask, scattered, base);
+            return at::where(mask.to(at::kBool), scattered, base);
           }
-          // Index i along dim is covered iff it falls in the first `size` slots of one of the windows.
           const auto idx = at::arange(dim_size, base.options().dtype(at::kLong));
-          const auto before_end = idx.lt(num_windows * step);
-          const auto covered = at::logical_and(idx.remainder(step).lt(size), before_end);
+          auto covered = idx.lt((num_windows - 1) * step + size);
+          if (size < step) {
+            // Disjoint windows may also leave gaps before the last window ends.
+            covered = at::logical_and(idx.remainder(step).lt(size), covered);
+          }
           std::vector<c10::SymInt> mask_shape(base.dim(), 1);
           mask_shape[dim] = dim_size;
           const auto scattered = at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);

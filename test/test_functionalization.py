@@ -2127,7 +2127,7 @@ def forward(self, arg0_1):
     unfold = torch.ops.aten.unfold.default(arg0_1, 1, 1, 5)
     mul = torch.ops.aten.mul.Tensor(unfold, 2);  unfold = None
     arange = torch.ops.aten.arange.default(6, dtype = torch.int64, layout = torch.strided, device = device(type='cpu'))
-    lt = torch.ops.aten.lt.Scalar(arange, 10)
+    lt = torch.ops.aten.lt.Scalar(arange, 6)
     remainder = torch.ops.aten.remainder.Scalar(arange, 5);  arange = None
     lt_1 = torch.ops.aten.lt.Scalar(remainder, 1);  remainder = None
     logical_and = torch.ops.aten.logical_and.default(lt_1, lt);  lt_1 = lt = None
@@ -2170,7 +2170,7 @@ def forward(self, arg0_1):
     unfold_copy = torch.ops.aten.unfold_copy.default(arg0_1, 1, 1, 5)
     mul = torch.ops.aten.mul.Tensor(unfold_copy, 2);  unfold_copy = None
     arange = torch.ops.aten.arange.default(6, dtype = torch.int64, layout = torch.strided, device = device(type='cpu'))
-    lt = torch.ops.aten.lt.Scalar(arange, 10)
+    lt = torch.ops.aten.lt.Scalar(arange, 6)
     remainder = torch.ops.aten.remainder.Scalar(arange, 5);  arange = None
     lt_1 = torch.ops.aten.lt.Scalar(remainder, 1);  remainder = None
     logical_and = torch.ops.aten.logical_and.default(lt_1, lt);  lt_1 = lt = None
@@ -2554,6 +2554,48 @@ class TestCrossRefFunctionalization(TestFunctionalization):
 class TestFunctionalizationUnfoldTransforms(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_unfold_overlapping_windows_keep_tail(self):
+        def f(x, update):
+            update(x.unfold(0, 3, 2))
+            return x
+
+        functional = torch.func.functionalize(f, remove="mutations_and_views")
+        for update, expected in (
+            (torch.Tensor.zero_, [0, 0, 0, 0, 0, 0, 0, 8]),
+            # NeverView sums the values written by both windows at indices 2 and 4.
+            (torch.Tensor.abs_, [1, 2, 6, 4, 10, 6, 7, 8]),
+        ):
+            x = torch.arange(1, 9)
+            expected = x.new_tensor(expected)
+            self.assertEqual(functional(x, update), expected)
+            self.assertEqual(x, expected)
+
+        with self.assertRaisesRegex(RuntimeError, "internal overlap"):
+            torch.func.functionalize(f)(torch.arange(1, 9), torch.Tensor.zero_)
+
+    def test_unfold_with_gaps_unbacked_numel(self):
+        def f(row_mask):
+            x = torch.ones(row_mask.nonzero().size(0), 8)
+            x.unfold(1, 1, 5).zero_()
+            return x
+
+        traced = make_fx(torch.func.functionalize(f), tracing_mode="symbolic")(
+            torch.tensor([True, True])
+        )
+        # Even when the runtime row count is zero, the width is eight. Before
+        # decomposition, the inverse should scatter a mask without adding an arange.
+        (where,) = traced.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+        mask = where.args[0]
+        self.assertEqual(mask.target, torch.ops.aten.unfold_backward.default)
+        self.assertEqual(mask.args[0].target, torch.ops.aten.ones_like.default)
+        self.assertNotIn(
+            torch.ops.aten.arange.default, [node.target for node in traced.graph.nodes]
+        )
+        for row_mask in (torch.tensor([False, False]), torch.tensor([True, True])):
+            self.assertEqual(traced(row_mask), f(row_mask))
+
     def test_empty_unfold_update_grad(self):
         def f(x, update):
             result = x.clone()
@@ -2617,6 +2659,20 @@ class TestFunctionalizationUnfoldTransforms(TestCase):
                     dynamic=dynamic, stride=x.stride(), offset=x.storage_offset()
                 ):
                     self.assertEqual(compiled(make_input()), f(make_input()))
+
+    def test_unfold_dynamic_exact_tiling_and_tail_no_recompile(self):
+        def f(x):
+            x.unfold(-1, 2, 2).mul_(2)
+            return x
+
+        backend = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(f, backend=backend, fullgraph=True, dynamic=True)
+        for width in (6, 7):
+            x = torch.arange(1, width + 1)
+            expected = f(x.clone())
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(x, expected)
+        self.assertEqual(backend.frame_count, 1)
 
     def test_unfold_with_gaps_inplace_dynamic_shapes_no_recompile(self):
         def f(x):
