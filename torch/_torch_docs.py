@@ -2987,6 +2987,82 @@ In-place version of :func:`torch.clamp`
 )
 
 add_docstr(
+    torch.clamp_max,
+    r"""
+clamp_max(input, max, *, out=None) -> Tensor
+
+Clamps each element of :attr:`input` to be at most :attr:`max`.
+Equivalent to :func:`torch.clamp` with only :attr:`max` specified.
+If :attr:`max` is a tensor, :attr:`input` and :attr:`max` are
+broadcast to a common shape.
+
+Args:
+    {input}
+    max (Number or Tensor): upper bound for each element.
+
+Keyword args:
+    {out}
+
+Examples::
+
+    >>> a = torch.tensor([-1.0, 0.5, 2.0])
+    >>> torch.clamp_max(a, 1.0)
+    tensor([-1.0000,  0.5000,  1.0000])
+    >>> torch.clamp_max(a, torch.tensor([[0.0], [1.0]]))
+    tensor([[-1.0000,  0.0000,  0.0000],
+            [-1.0000,  0.5000,  1.0000]])
+""".format(**common_args),
+)
+
+add_docstr(
+    torch.clamp_max_,
+    r"""
+clamp_max_(input, max) -> Tensor
+
+In-place version of :func:`torch.clamp_max`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr(
+    torch.clamp_min,
+    r"""
+clamp_min(input, min, *, out=None) -> Tensor
+
+Clamps each element of :attr:`input` to be at least :attr:`min`.
+Equivalent to :func:`torch.clamp` with only :attr:`min` specified.
+If :attr:`min` is a tensor, :attr:`input` and :attr:`min` are
+broadcast to a common shape.
+
+Args:
+    {input}
+    min (Number or Tensor): lower bound for each element.
+
+Keyword args:
+    {out}
+
+Examples::
+
+    >>> a = torch.tensor([-1.0, 0.5, 2.0])
+    >>> torch.clamp_min(a, 0.0)
+    tensor([0.0000, 0.5000, 2.0000])
+    >>> torch.clamp_min(a, torch.tensor([[0.0], [1.0]]))
+    tensor([[0.0000, 0.5000, 2.0000],
+            [1.0000, 1.0000, 2.0000]])
+""".format(**common_args),
+)
+
+add_docstr(
+    torch.clamp_min_,
+    r"""
+clamp_min_(input, min) -> Tensor
+
+In-place version of :func:`torch.clamp_min`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr(
     torch.clip,
     r"""
 clip(input, min=None, max=None, *, out=None) -> Tensor
@@ -10216,6 +10292,8 @@ add_docstr(
 sigmoid(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.expit`.
+
+See :class:`torch.nn.Sigmoid` for a plot of the function and related APIs.
 """,
 )
 
@@ -14193,10 +14271,6 @@ Arguments:
     blocking (bool, optional): if ``True``, :meth:`wait` will be blocking (default: ``False``)
     interprocess (bool): if ``True``, the event can be shared between processes (default: ``False``)
 
-.. warning::
-
-    The ``interprocess`` argument is not honored right now and is a noop.
-
 Returns:
     Event: An torch.Event object.
 
@@ -14317,6 +14391,56 @@ Example::
 
 
 add_docstr(
+    torch.Event.ipc_handle,
+    r"""
+Event.ipc_handle() -> bytes
+
+Return an IPC handle of this event.
+
+The event must have been constructed with ``interprocess=True``.
+If not yet recorded, the event is eagerly initialized on the current device.
+.. note:: The event reconstructed with :meth:`from_ipc_handle` cannot be re-exported via :meth:`ipc_handle`.
+
+Returns:
+    bytes: an opaque byte string that can be passed to :meth:`from_ipc_handle`
+        in another process to reconstruct this event.
+
+Example::
+
+    >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
+    >>> e_cuda = torch.Event(device='cuda', interprocess=True)
+    >>> ipc_handle = e_cuda.ipc_handle()
+""",
+)
+
+
+add_docstr(
+    torch.Event.from_ipc_handle,
+    r"""
+Event.from_ipc_handle(device, ipc_handle) -> Event
+
+Class method. Reconstruct an event from an IPC handle on the given device.
+
+Arguments:
+    device (:class:`torch.device`): the device on which to open the handle.
+    ipc_handle (bytes): the IPC handle returned by :meth:`ipc_handle`.
+
+Returns:
+    Event: an event reconstructed from the IPC handle.
+
+Example::
+
+    >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
+    >>> e_cuda = torch.Event(device='cuda', interprocess=True)
+    >>> e_cuda.record()
+    >>> ipc_handle = e_cuda.ipc_handle()
+    >>> # pass ipc handle to another process and reconstruct the event with it there
+    >>> ipc_event = torch.Event.from_ipc_handle(torch.device('cuda'), ipc_handle)
+""",
+)
+
+
+add_docstr(
     torch.Generator,
     r"""
 Generator(device='cpu') -> Generator
@@ -14330,6 +14454,11 @@ Arguments:
 
 Returns:
     Generator: An torch.Generator object.
+
+.. seealso::
+    :class:`torch.Generator` is stateful. For a stateless, key-based PRNG API
+    (``key``, ``split``, ``fold_in``, ``uniform``, ``normal``, ``randint``,
+    ``bits``), see the experimental :mod:`torch.func._random` module.
 
 Example::
 
