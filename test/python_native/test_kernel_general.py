@@ -1050,7 +1050,9 @@ class TestKernelGeneral(TestCase):
             x = make()
             (got,) = rt.reduce_row_tile(trait, key, x, [torch.float32], **kw)
             self.assertEqual(plans(), routed)
-            self.assertEqual(got, x.double().sum(1).float(), atol=1e-4, rtol=1e-4)
+            with torch.backends.python_native.cutedsl.disabled():
+                want = x.double().sum(1).float()
+            self.assertEqual(got, want, atol=1e-4, rtol=1e-4)
 
     @parametrize("case", ["row", "column", "ordered_column", "general", "all"])
     def test_replay_matches_a_fresh_inner_tree_call(self, case):
