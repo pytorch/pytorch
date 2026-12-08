@@ -3425,6 +3425,14 @@ class CommonTemplate:
 
         self.common(fn, (torch.rand(3, n),), check_lowp=False)
 
+    @parametrize("n", (100, 125, 1000))
+    def test_int64_reduction_odd_size(self, n):
+        def fn(x):
+            return x.prod(-1), x.amax(-1), x.amin(-1), x.argmax(-1), x.sum(-1)
+
+        x = torch.randint(0, 2, (3, n)) * 2 - 1
+        self.common(fn, (x,), check_lowp=False)
+
     def test_sum_dtype(self):
         sum_dtype = torch.double if self.device != "mps" else torch.bfloat16
 
@@ -12770,13 +12778,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         def fn(x, idx):
             src = torch.ones(idx.size(0), device=x.device)
             x.index_put_((idx,), src)
-            return x.expand((2, x.shape[0]))
+            return x
+
+        def returns_view(x, idx):
+            return fn(x, idx).expand((2, x.shape[0]))
 
         a = torch.randn(1024)
         idx = torch.arange(10)
         torch._inductor.metrics.generated_kernel_count = 0
         self.common(fn, (a, idx))
         assertGeneratedKernelCountEqual(self, 1)
+        self.common(returns_view, (a, idx))
 
     def test_index_put_failed_reinplace(self):
         def fn(x, idx):

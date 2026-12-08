@@ -1834,9 +1834,20 @@ class GraphLowering(torch.fx.Interpreter):
                     # pyrefly: ignore [missing-attribute]
                     for s in fx_node.meta["val"].stride()
                 ]
-                result_correct_strides.append(
-                    ir.try_match_insignificant_strides(r, meta_strides)
-                )
+                r = ir.try_match_insignificant_strides(r, meta_strides)
+                # ArrayRefTensor outputs are read as numel() contiguous elements,
+                # so copy non-contiguous views such as x[:, :1] of an [N, 2]
+                # buffer. Non-dense constants are rejected at codegen instead.
+                if (
+                    self.aot_mode
+                    and config.aot_inductor.use_minimal_arrayref_interface
+                    and r.get_name() not in self.constants
+                    and not ir.is_contiguous_strides_for_shape(
+                        r.get_stride(), r.get_size()
+                    )
+                ):
+                    r = ir.ExternKernel.require_contiguous(r)
+                result_correct_strides.append(r)
 
         self.graph_outputs = result_correct_strides
         value: ir.IRNode
