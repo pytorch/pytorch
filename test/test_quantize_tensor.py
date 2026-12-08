@@ -202,6 +202,10 @@ _MXFP4_IMPLEMENTATIONS = (
     subtest(_quantize_mxfp_reference_nd, name="reference"),
     subtest(F.quantize_tensor, name="public", decorators=[skipIfNoCuteDSL]),
 )
+_NVFP4_IMPLEMENTATIONS = (
+    subtest(to_nvfp4, name="reference"),
+    subtest(F.quantize_tensor, name="public", decorators=[skipIfNoCuteDSL]),
+)
 _MXFP_KWARGS = {
     "dim": (-2, -1),
     "scaling_algorithm": F.ScalingAlgorithm.MXFP_E8M0_RU,
@@ -210,6 +214,13 @@ _MXFP_KWARGS = {
 _MXFP8_KWARGS = {**_MXFP_KWARGS, "qdata_dtype": torch.float8_e4m3fn}
 _MXFP8_NO_SWIZZLE_KWARGS = {
     **_MXFP8_KWARGS,
+    "swizzle_type": SwizzleType.NO_SWIZZLE,
+}
+_NVFP4_NO_SWIZZLE_KWARGS = {
+    "dim": (-2, -1),
+    "scaling_type": F.ScalingType.BlockWise1x16,
+    "qdata_dtype": torch.float4_e2m1fn_x2,
+    "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
     "swizzle_type": SwizzleType.NO_SWIZZLE,
 }
 
@@ -569,7 +580,7 @@ class TestMXFPReferenceNumerics(TestCase):
         self.assertEqual(
             qdata.view(torch.uint8), torch.zeros_like(qdata.view(torch.uint8))
         )
-        self.assertEqual(scales.float(), torch.full_like(scales.float(), 0.015625))
+        self.assertEqual(scales.float(), torch.zeros_like(scales.float()))
 
     @parametrize("dual", (False, True))
     @skipIfNoCuteDSL
@@ -628,6 +639,47 @@ class TestMXFPReferenceNumerics(TestCase):
             actual, _quantize_nvfp4_reference_nd(input, dim, scale, swizzle_type)
         ):
             _assert_bitwise_eq(value, expected)
+
+    @parametrize("quantize_fn", _NVFP4_IMPLEMENTATIONS)
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_corner_case_bytes(self, quantize_fn, dtype, device):
+        if quantize_fn is F.quantize_tensor and not PLATFORM_SUPPORTS_MXFP8_CAST:
+            self.skipTest("NVFP4 cast is not implemented on this platform")
+        cases = make_nvfp4_semantic_cases(dtype, device=device)
+        if quantize_fn is F.quantize_tensor:
+            # Repeat each 16-value block to satisfy TMA's 32-column requirement.
+            qdata, scales = quantize_fn(
+                cases.inputs.repeat(1, 1, 2),
+                **_NVFP4_NO_SWIZZLE_KWARGS,
+                precalculated_scale=[cases.precalculated_scale],
+            )
+            qdata = qdata[..., : cases.expected_data.shape[-1]]
+            scales = scales[..., :1]
+        else:
+            scales, qdata = quantize_fn(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        assert_nvfp4_semantics(qdata, scales, cases)
+
+    @parametrize("quantize_fn", _NVFP4_IMPLEMENTATIONS)
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_outer_scale_bytes(self, quantize_fn, dtype, device):
+        if quantize_fn is F.quantize_tensor and not PLATFORM_SUPPORTS_MXFP8_CAST:
+            self.skipTest("NVFP4 cast is not implemented on this platform")
+        cases = make_nvfp4_outer_scale_cases(dtype, device=device)
+        if quantize_fn is F.quantize_tensor:
+            qdata, scales = quantize_fn(
+                cases.inputs,
+                **_NVFP4_NO_SWIZZLE_KWARGS,
+                precalculated_scale=[cases.precalculated_scale],
+            )
+        else:
+            scales, qdata = quantize_fn(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        assert_nvfp4_semantics(qdata, scales, cases)
 
     @parametrize("quantize_fn", _MXFP8_IMPLEMENTATIONS)
     @parametrize("input_dtype", (torch.float32, torch.bfloat16))
@@ -1873,24 +1925,6 @@ class TestMXFPReferenceNumerics(TestCase):
 @instantiate_parametrized_tests
 class TestQuantizeTensorReference(TestCase):
     hw_classification = HardwareClassification.GENERIC
-
-    @parametrize("dtype", (torch.float32, torch.bfloat16))
-    def test_nvfp4_corner_case_bytes(self, dtype):
-        cases = make_nvfp4_semantic_cases(dtype, device="cpu")
-        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
-
-        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
-        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
-        assert_nvfp4_semantics(qdata, scales, cases)
-
-    @parametrize("dtype", (torch.float32, torch.bfloat16))
-    def test_nvfp4_outer_scale_bytes(self, dtype):
-        cases = make_nvfp4_outer_scale_cases(dtype, device="cpu")
-        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
-
-        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
-        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
-        assert_nvfp4_semantics(qdata, scales, cases)
 
     @parametrize("blocksize", (16, 32))
     @parametrize("batched", (False, True))

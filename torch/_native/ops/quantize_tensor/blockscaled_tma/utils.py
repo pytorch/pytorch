@@ -339,14 +339,24 @@ def _cvt_e4m3_byte_to_f32(byte, *, loc=None, ip=None):
 
 
 @cute.jit
-def _nvfp4_scale_e4m3(amax: cutlass.Float32, reciprocal_outer: cutlass.Float32):
-    # Preserve the source's arithmetic order and native E4M3 rounding.
+def _nvfp4_scale_e4m3(
+    amax: cutlass.Float32,
+    reciprocal_outer: cutlass.Float32,
+    outer_scale_is_zero: cutlass.Boolean,
+):
+    # Allow zero and subnormal scales, matching the reference.
     local = cutlass.min(
-        cutlass.max((amax * (1.0 / 6.0)) * reciprocal_outer, cutlass.Float32(0.015625)),
+        (amax * (1.0 / 6.0)) * reciprocal_outer,
         cutlass.Float32(448.0),
     )
     scale = _cvt_rn_satfinite_e4m3x2_f32(local, local)
-    return reciprocal_outer / _cvt_e4m3_byte_to_f32(scale), scale
+    reciprocal = cutlass.min(
+        reciprocal_outer / _cvt_e4m3_byte_to_f32(scale),
+        cutlass.Float32(3.4028234663852886e38),
+    )
+    if outer_scale_is_zero:
+        reciprocal = cutlass.Float32(0.0)
+    return reciprocal, scale
 
 
 @cute.jit
@@ -357,6 +367,7 @@ def _blockscaled_quantize_group(
     qdata_dtype: cutlass.Constexpr,
     scaling_algorithm: cutlass.Constexpr = 0,
     reciprocal_outer: cutlass.Float32 | None = None,
+    outer_scale_is_zero: cutlass.Boolean = False,
 ):
     """Calculate one block scale and quantize the values that share it."""
     amax = cute.math.absf(values).reduce(cute.ReductionOp.MAX, cutlass.Float32(0.0), 0)
@@ -369,7 +380,9 @@ def _blockscaled_quantize_group(
 
     if cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN):
         if cutlass.const_expr(scaling_algorithm == 1):
-            reciprocal, scale = _nvfp4_scale_e4m3(amax, reciprocal_outer)
+            reciprocal, scale = _nvfp4_scale_e4m3(
+                amax, reciprocal_outer, outer_scale_is_zero
+            )
         else:
             reciprocal, scale = _e8m0(amax, 6.0)
         qdata = _quantize_fp4_rtne(values, reciprocal, value_count)

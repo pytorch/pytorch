@@ -688,7 +688,7 @@ def normalize(
     input: Tensor,
     p: float = ...,
     dim: int | _size = ...,
-    eps: float | None = ...,
+    eps: float = ...,
     out: Tensor | None = ...,
 ) -> Tensor: ...
 

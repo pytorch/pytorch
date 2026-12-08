@@ -322,13 +322,16 @@ class _BlockscaledTma:
             )
 
         reciprocal_outer_k = reciprocal_outer_m = None
+        outer_scale_is_zero_k = outer_scale_is_zero_m = False
         if cutlass.const_expr(is_nvfp4 and do_dim_k):
             outer_k = mPlaneScaleK[batch_idx]
+            outer_scale_is_zero_k = outer_k == 0
             reciprocal_outer_k = (
                 cutlass.Float32(0.0) if outer_k == 0 else cutlass.Float32(1.0) / outer_k
             )
         if cutlass.const_expr(is_nvfp4 and do_dim_m):
             outer_m = mPlaneScaleM[batch_idx]
+            outer_scale_is_zero_m = outer_m == 0
             reciprocal_outer_m = (
                 cutlass.Float32(0.0) if outer_m == 0 else cutlass.Float32(1.0) / outer_m
             )
@@ -383,6 +386,7 @@ class _BlockscaledTma:
                         qdata_dtype,
                         scaling_algorithm,
                         reciprocal_outer_m,
+                        outer_scale_is_zero_m,
                     )
                     rQMGroups[(None, group)].store(qdata_m)
                     rScaleM[row_block * groups_per_row_block + group] = scale_m.to(
@@ -494,6 +498,7 @@ class _BlockscaledTma:
                     qdata_dtype,
                     scaling_algorithm,
                     reciprocal_outer_k,
+                    outer_scale_is_zero_k,
                 )
                 rQGroupsK[(None, it)].store(qdata_k)
                 rScaleK[it] = scale_k.to(rScaleK.element_type)
