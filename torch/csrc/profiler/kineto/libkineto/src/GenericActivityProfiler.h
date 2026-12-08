@@ -295,8 +295,8 @@ class GenericActivityProfiler {
 
  protected:
   // Derived classes should be for a particular device, and should override
-  // these virtual member functions. We provide empty defaults because
-  // GenericActivityProfiler can also be in cpuOnly mode.
+  // these virtual member functions. The defaults do nothing, for a profiler
+  // with no device backend.
   virtual void logGpuVersions() {}
   // Claims the device tracing library for one trace. Call it before any
   // other use of the library in that trace, and call releaseGpuTracing()
@@ -305,8 +305,9 @@ class GenericActivityProfiler {
   // this trace, or there is nothing to hold. True does not promise that
   // device tracing will work; the library may still turn out to be missing.
   // Returns false only if the library exists but cannot be used right now.
-  // The trace must then run without device activities and make no other
-  // call into the library. A later trace may succeed.
+  // The caller must then make no other call to these device hooks for that
+  // trace. That does not cover child profilers, which run as usual and may
+  // use the same library. A later trace may succeed.
   // It should return promptly: the caller may hold a lock that application
   // threads also take.
   virtual bool acquireGpuTracing() {
@@ -469,9 +470,9 @@ class GenericActivityProfiler {
   }
 
   // Whether the current trace uses the device tracing library: it asks for
-  // it, and the library was not busy when the trace started.
+  // it and holds it. False before the trace acquires and after it releases.
   bool shouldTraceGpu() const {
-    return wantsGpuTracing() && gpuTracingClaim_ != GpuTracingClaim::Busy;
+    return wantsGpuTracing() && gpuTracingClaim_ == GpuTracingClaim::Held;
   }
 
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
@@ -530,8 +531,8 @@ class GenericActivityProfiler {
     None,
     // acquireGpuTracing() returned true and releaseGpuTracing() is owed.
     Held,
-    // acquireGpuTracing() returned false: this trace runs without the
-    // library.
+    // acquireGpuTracing() returned false: this trace calls none of the
+    // device hooks. Child profilers still run.
     Busy,
   };
   GpuTracingClaim gpuTracingClaim_{GpuTracingClaim::None};

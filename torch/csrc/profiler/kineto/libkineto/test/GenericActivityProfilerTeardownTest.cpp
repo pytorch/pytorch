@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -172,8 +173,9 @@ TEST_F(GenericActivityProfilerTeardownTest, FailedAcquireSkipsGpuForOneTrace) {
       (std::vector<std::string>{"clear", "on_reset", "release"}));
 }
 
-// A trace can be reset more than once, for example when it is cancelled from
-// two threads. Only the first reset releases.
+// A trace can be reset more than once, for example by a cancel that follows
+// its completion. Only the first reset releases, and the later ones make no
+// call into the library.
 TEST_F(GenericActivityProfilerTeardownTest, ReleasesOncePerAcquire) {
   RecordingGpuProfiler profiler;
   profiler.configure(*cfg_, system_clock::now());
@@ -186,7 +188,35 @@ TEST_F(GenericActivityProfilerTeardownTest, ReleasesOncePerAcquire) {
 
   profiler.events.clear();
   profiler.reset();
-  EXPECT_EQ(profiler.events, (std::vector<std::string>{"clear", "on_reset"}));
+  profiler.cancelTrace(system_clock::now());
+  EXPECT_TRUE(profiler.events.empty());
+}
+
+// A trace that could not get the library makes no call into it at all, over
+// a whole trace and however often it is reset.
+TEST_F(GenericActivityProfilerTeardownTest, BusyTraceMakesNoLibraryCalls) {
+  RecordingGpuProfiler profiler;
+  profiler.busy = true;
+
+  runSyncTraceLeavingStaleState(profiler, *cfg_);
+  profiler.reset();
+  profiler.cancelTrace(system_clock::now());
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"acquire"}));
+}
+
+// Over a whole trace the acquire is the first call into the library and the
+// release is the last.
+TEST_F(GenericActivityProfilerTeardownTest, HeldTraceReleasesLast) {
+  RecordingGpuProfiler profiler;
+
+  runSyncTraceLeavingStaleState(profiler, *cfg_);
+  profiler.reset();
+  profiler.cancelTrace(system_clock::now());
+
+  ASSERT_FALSE(profiler.events.empty());
+  EXPECT_EQ(profiler.events.front(), "acquire");
+  EXPECT_EQ(profiler.events.back(), "release");
+  EXPECT_EQ(std::ranges::count(profiler.events, "release"), 1);
 }
 
 // The release follows from the acquire, not from whether the profiler still
