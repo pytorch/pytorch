@@ -809,7 +809,7 @@ instantiate_device_type_tests(
 )
 
 
-class TestFullyShardChunkCatMixedDtypeCUDA(TestCase):
+class TestFullyShardChunkCatMixedDtypeCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @onlyCUDA
@@ -879,7 +879,7 @@ class TestFullyShardChunkCatMixedDtypeCUDA(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardChunkCatMixedDtypeCUDA, globals(), only_for="cuda"
+    TestFullyShardChunkCatMixedDtypeCudaOnly, globals(), only_for="cuda"
 )
 
 
@@ -912,7 +912,7 @@ instantiate_device_type_tests(
 )
 
 
-class TestFullyShardNativeCollectiveCopyCUDA(TestCase):
+class TestFullyShardNativeCollectiveCopyCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @onlyCUDA
@@ -941,7 +941,7 @@ class TestFullyShardNativeCollectiveCopyCUDA(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardNativeCollectiveCopyCUDA, globals(), only_for="cuda"
+    TestFullyShardNativeCollectiveCopyCudaOnly, globals(), only_for="cuda"
 )
 
 
