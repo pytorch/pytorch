@@ -44,13 +44,25 @@ void AnomalyMetadata::store_stack() {
   traceback_ = c10::get_backtrace(/* frames_to_skip */ 1);
 }
 
-void AnomalyMetadata::print_stack(const std::string& current_node_name) {
-  TORCH_WARN(
-      "Error detected in ",
-      current_node_name,
-      ". ",
-      "Traceback of forward call that caused the error:\n",
-      traceback_);
+void AnomalyMetadata::print_stack(
+    const std::string& current_node_name,
+    bool is_warning) {
+  if (is_warning && traceback_.empty()) {
+    TORCH_WARN(
+        "Warning detected in ",
+        current_node_name,
+        ". ",
+        "No forward pass information available. Enable detect anomaly "
+        "during forward pass for more information.");
+  } else {
+    TORCH_WARN(
+        is_warning ? "Warning detected in " : "Error detected in ",
+        current_node_name,
+        ". ",
+        is_warning ? "Traceback of forward call that caused the warning:\n"
+                   : "Traceback of forward call that caused the error:\n",
+        traceback_);
+  }
 
   auto& cur_parent = parent_;
   // if there is no "parent_" in metadata, then it means this metadata's node
