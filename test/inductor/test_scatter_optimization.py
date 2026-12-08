@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
 import copy
 import os
 import subprocess
@@ -11,6 +12,7 @@ import torch
 from torch import nn
 from torch._dynamo.utils import counters, same
 from torch._inductor import config, metrics
+from torch._inductor.fx_passes import reduced_atomic_contention
 from torch._inductor.fx_passes.reduced_atomic_contention import (
     _accumulation_dtype,
     _compute_num_partitions,
@@ -264,13 +266,20 @@ class TestPartitionedScatterOpt(TestCase):
         metrics.reset()
         counters.clear()
         torch._dynamo.reset()
-        self._saved_enabled = config.partitioned_scatter_enabled
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(
+            config.patch(
+                partitioned_scatter_enabled=True,
+                partitioned_scatter_min_index_size=4096,
+                partitioned_scatter_min_contention_ratio=4.0,
+                partitioned_scatter_max_buffer_mib=512,
+            )
+        )
         self._saved_force = config.partitioned_scatter_force
-        config.partitioned_scatter_enabled = True
 
     def tearDown(self):
-        config.partitioned_scatter_enabled = self._saved_enabled
         config.partitioned_scatter_force = self._saved_force
+        self._stack.close()
         super().tearDown()
 
     def _check_accuracy(self, f, args, *, atol=1e-1, rtol=1e-2, exact=False):
@@ -1476,12 +1485,19 @@ if case in ("index_put", "index_put_i64_trunc"):
     idx = torch.randint(0, 64, (n,), device=device)
     src = torch.randn(n, 32, device=device)
     bad, pos = ((1 << 32) + 5 if case == "index_put_i64_trunc" else 69), 0
+elif case in ("multi_index_dim0", "multi_index_dim1"):
+    def f(idx, jdx, src):
+        return torch.zeros(8, 8, device=device).index_put_((idx, jdx), src, accumulate=True)
+    idx = torch.randint(0, 8, (n,), device=device)
+    jdx = torch.randint(0, 8, (n,), device=device)
+    src = torch.randn(n, device=device)
+    bad, pos = 11, 0
 elif case == "scatter_add":
     def f(idx, src):
         return torch.zeros(64, 8, device=device).scatter_add_(0, idx, src)
     idx = torch.randint(0, 64, (n, 8), device=device)
     src = torch.randn(n, 8, device=device)
-    bad, pos = -1, 1 * 8
+    bad, pos = -1, 4 * 8
 elif case == "index_add_neg":
     fast_random_decomps().pop(torch.ops.aten.index_add.default, None)
     def f(idx, src):
@@ -1490,13 +1506,14 @@ elif case == "index_add_neg":
     src = torch.randn(n, device=device)
     bad, pos = -1, 0
 
+args = (idx, jdx, src) if case.startswith("multi_") else (idx, src)
 with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
     compiled = torch.compile(f, fullgraph=True)
-    compiled(idx, src)
+    compiled(*args)
     getattr(torch, device).synchronize()
     print("APPLIED", counters["inductor"]["partitioned_scatter_applied"], flush=True)
-    idx.view(-1)[pos] = bad
-    compiled(idx, src)
+    (jdx if case == "multi_index_dim1" else idx).view(-1)[pos] = bad
+    compiled(*args)
     getattr(torch, device).synchronize()
 """
         env = {
@@ -1508,6 +1525,8 @@ with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
         for case in (
             "index_put",
             "index_put_i64_trunc",
+            "multi_index_dim0",
+            "multi_index_dim1",
             "scatter_add",
             "index_add_neg",
         ):
@@ -1522,6 +1541,244 @@ with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
                 self.assertIn("APPLIED 1", child.stdout, child.stderr[-2000:])
                 self.assertNotEqual(child.returncode, 0)
                 self.assertIn("index out of bounds", child.stderr)
+
+
+class TestPartitionedScatterCudaMinimal(TestCase):
+    """Tests for CUDA block grouping, multi-index, and memory cap."""
+
+    def setUp(self):
+        super().setUp()
+        counters.clear()
+        torch._dynamo.reset()
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(
+            mock.patch.object(
+                reduced_atomic_contention, "_cuda_tuning", return_value=True
+            )
+        )
+        self._stack.enter_context(
+            config.patch(
+                partitioned_scatter_enabled=True,
+                partitioned_scatter_max_partitions=16,
+                partitioned_scatter_min_index_size=32768,
+                partitioned_scatter_min_contention_ratio=128.0,
+                partitioned_scatter_max_buffer_mib=32,
+                force_disable_caches=True,
+            )
+        )
+
+    def tearDown(self):
+        self._stack.close()
+        super().tearDown()
+
+    def _assert_matches_fp64(self, fn, args, actual, rel=1e-4):
+        def to64(x):
+            return (
+                x.double()
+                if isinstance(x, torch.Tensor) and x.is_floating_point()
+                else x
+            )
+
+        with torch.no_grad():
+            expected = fn(*(to64(a) for a in args))
+        scale = max(expected.abs().max().item(), 1.0)
+        err = (actual.double() - expected).abs().max().item()
+        self.assertLessEqual(err, rel * scale, f"{err=} {scale=}")
+
+    def test_block_grouping_and_rocm_isolation(self):
+        torch.manual_seed(0)
+        n = 1 << 16
+        idx = torch.randint(0, 64, (n,))
+
+        def f_1d(idx, src):
+            return torch.zeros(64, dtype=src.dtype).index_add_(0, idx, src)
+
+        def f_2d(idx, src):
+            return torch.zeros(64, 8, dtype=src.dtype).index_put_(
+                (idx,), src, accumulate=True
+            )
+
+        def f_dim1(idx, src):
+            return torch.zeros(4, 64, dtype=src.dtype).index_add_(1, idx, src)
+
+        for fn, src, expected_b in (
+            (f_1d, torch.randn(n), 512),
+            (f_2d, torch.randn(n, 8), 4),
+            (f_dim1, torch.randn(4, n), 512),
+        ):
+            div_args = []
+
+            def capture(graph):
+                div_args.extend(
+                    node.args[1]
+                    for node in graph.nodes
+                    if node.target is torch.ops.aten.div.Scalar_mode
+                )
+
+            counters.clear()
+            torch._dynamo.reset()
+            with config.patch(post_grad_custom_post_pass=capture), torch.no_grad():
+                actual = torch.compile(fn, fullgraph=True)(idx, src)
+            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+            self.assertEqual(div_args, [expected_b])
+            self._assert_matches_fp64(fn, (idx, src), actual)
+
+        # ROCm/other tuning keeps interleaved B=1 (no floor-div node).
+        div_args = []
+        counters.clear()
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(
+                reduced_atomic_contention, "_cuda_tuning", return_value=False
+            ),
+            config.patch(post_grad_custom_post_pass=capture),
+            torch.no_grad(),
+        ):
+            actual = torch.compile(f_1d, fullgraph=True)(idx, torch.randn(n))
+        self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+        self.assertEqual(div_args, [])
+
+    def test_small_output_64_and_user_max_partitions_respected(self):
+        torch.manual_seed(0)
+        n = 1 << 16
+        idx = torch.randint(0, 64, (n,))
+        src = torch.randn(n)
+
+        def f(idx, src):
+            return torch.zeros(64, dtype=src.dtype).index_add_(0, idx, src)
+
+        for max_p, expected_p in ((16, 64), (4, 4), (8, 8)):
+            with self.subTest(max_p=max_p):
+                counters.clear()
+                torch._dynamo.reset()
+                with (
+                    config.patch(partitioned_scatter_max_partitions=max_p),
+                    torch.no_grad(),
+                ):
+                    actual, codes = run_and_get_code(
+                        torch.compile(f, fullgraph=True), idx, src
+                    )
+                self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+                self.assertIn(f"({expected_p}, 64)", codes[0])
+                self._assert_matches_fp64(f, (idx, src), actual)
+
+    def test_buffer_cap(self):
+        torch.manual_seed(0)
+        n = 1 << 18
+
+        def f(rows, idx, src):
+            return torch.zeros(rows, 64, dtype=src.dtype).index_put_(
+                (idx,), src, accumulate=True
+            )
+
+        with config.patch(partitioned_scatter_max_buffer_mib=1), torch.no_grad():
+            # 512x64 fp32 = 128 KiB/copy -> 8 copies fit in 1 MiB.
+            idx = torch.randint(0, 512, (n,))
+            src = torch.randn(n, 64)
+            actual, codes = run_and_get_code(
+                torch.compile(f, fullgraph=True), 512, idx, src
+            )
+            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+            self.assertIn("(8, 512, 64)", codes[0])
+            self._assert_matches_fp64(f, (512, idx, src), actual)
+
+            # 4096x64 fp32 = 1 MiB/copy -> <2 copies fit in 1 MiB -> skipped.
+            counters.clear()
+            torch._dynamo.reset()
+            idx2 = torch.randint(0, 4096, (1 << 19,))
+            src2 = torch.randn(1 << 19, 64)
+            actual2 = torch.compile(f, fullgraph=True)(4096, idx2, src2)
+            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
+            self.assertEqual(
+                counters["inductor"]["partitioned_scatter_skipped_memory_cap"], 1
+            )
+            self._assert_matches_fp64(f, (4096, idx2, src2), actual2)
+
+    def test_multi_index_layouts_and_masked_oob_clamp(self):
+        torch.manual_seed(0)
+        n = 1 << 16
+        i8 = torch.randint(0, 8, (n,))
+        j8 = torch.randint(0, 8, (n,))
+
+        cases = (
+            (
+                "adjacent",
+                lambda o, i, j, s: o.index_put((i, j), s, accumulate=True),
+                (torch.zeros(8, 8), i8, j8, torch.randn(n)),
+            ),
+            (
+                "leading_slice",
+                lambda o, i, j, s: torch.ops.aten.index_put(o, [None, i, j], s, True),
+                (torch.zeros(4, 8, 8), i8, j8, torch.randn(4, n)),
+            ),
+            (
+                "non_adjacent",
+                lambda o, i, j, s: torch.ops.aten.index_put(o, [i, None, j], s, True),
+                (torch.zeros(8, 4, 8), i8, j8, torch.randn(n, 4)),
+            ),
+            (
+                "broadcast",
+                lambda o, i, j, s: o.index_put((i, j), s, accumulate=True),
+                (
+                    torch.zeros(16, 64),
+                    i8[:4096, None],
+                    j8[None, :64],
+                    torch.randn(4096, 64),
+                ),
+            ),
+            (
+                "negative_int32",
+                lambda o, i, j, s: o.index_put((i, j), s, accumulate=True),
+                (torch.zeros(8, 8), (i8 - 8).int(), j8 - 8, torch.randn(n)),
+            ),
+        )
+        for name, fn, args in cases:
+            with self.subTest(name), torch.no_grad():
+                counters.clear()
+                torch._dynamo.reset()
+                actual = torch.compile(fn, fullgraph=True)(*args)
+                self.assertEqual(
+                    counters["inductor"]["partitioned_scatter_applied_multi_index"], 1
+                )
+                self._assert_matches_fp64(fn, args, actual)
+
+        # Masked accumulate clamps OOB indices cleanly into native dim bounds.
+        mask = torch.rand(n) > 0.3
+        idx_oob = torch.randint(0, 8, (n,))
+        idx_oob[:1024:2] = 1000
+        idx_oob[1:1024:2] = -1000
+
+        def f_masked(o, m, i, j, s):
+            return torch.ops.aten._unsafe_masked_index_put_accumulate(o, m, [i, j], s)
+
+        counters.clear()
+        torch._dynamo.reset()
+        args = (torch.zeros(8, 8), mask, idx_oob, j8, torch.randn(n))
+        with torch.no_grad():
+            actual = torch.compile(f_masked, fullgraph=True)(*args)
+        self.assertEqual(
+            counters["inductor"]["partitioned_scatter_applied_multi_index"], 1
+        )
+        self._assert_matches_fp64(f_masked, args, actual)
+
+    def test_platform_defaults(self):
+        cuda = config._partitioned_scatter_cuda()
+        self.assertEqual(
+            config._config["partitioned_scatter_max_partitions"].default,
+            16 if cuda else 64,
+        )
+        self.assertEqual(
+            config._config["partitioned_scatter_min_index_size"].default,
+            32768 if cuda else 4096,
+        )
+        self.assertEqual(
+            config._config["partitioned_scatter_min_contention_ratio"].default,
+            128.0 if cuda else 4.0,
+        )
+        self.assertEqual(
+            config._config["partitioned_scatter_max_buffer_mib"].default,
+            32,
+        )
 
 
 if HAS_GPU:
