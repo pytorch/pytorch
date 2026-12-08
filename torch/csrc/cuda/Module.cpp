@@ -2009,17 +2009,6 @@ static void registerCudaPluggableAllocator(PyObject* module) {
     return py::make_tuple(dead, slow);
   });
 
-  m.def(
-      "_cuda_cudaCachingAllocator_rawDeleteMany",
-      [](const std::vector<size_t>& ptrs) {
-        pybind11::gil_scoped_release no_gil;
-        for (size_t ptr : ptrs) {
-          // NOLINTNEXTLINE(performance-no-int-to-ptr)
-          c10::cuda::CUDACachingAllocator::raw_delete(
-              reinterpret_cast<void*>(ptr));
-        }
-      });
-
   // Starts this thread's borrow scope: while borrowing is on, its allocations
   // on the current stream borrow the tree's pool (beginBorrowFromPool): they
   // take its free blocks, tagged with the tree's stream, and the pool doesn't
