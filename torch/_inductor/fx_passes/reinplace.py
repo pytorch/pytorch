@@ -781,17 +781,19 @@ def reinplace_inplaceable_ops_core(
         ):
             dst = node.args[0]
             src = node.args[1]
-            # If the target is a getitem and it indexes a possible clone,
-            # then skip over it
-            if src.target is operator.getitem and (
-                (
-                    is_user_kernel_functional_hop(src.args[0].target)
-                    and src.args[0].kwargs["kwargs"][src.args[1]] == node.args[0]
-                )
-                or (src.args[0].target in inplaceable_foreach_ops)
-                or (src.args[0].target is torch.ops.higher_order.auto_functionalized)
-            ):
-                src = src.args[0]
+            # Key a copy by its producer only for the destination's own result.
+            if src.target is operator.getitem:
+                producer, index = src.args
+                if (
+                    is_user_kernel_functional_hop(producer.target)
+                    and producer.kwargs["kwargs"][index] is dst
+                ) or (
+                    producer.target in inplaceable_foreach_ops
+                    and isinstance(index, int)
+                    and -len(producer.args[0]) <= index < len(producer.args[0])
+                    and producer.args[0][index] is dst
+                ):
+                    src = producer
 
             previous = copy_args_to_copy_nodes.get((dst, src))
             if (
@@ -1050,6 +1052,22 @@ def reinplace_inplaceable_ops_core(
             return index, result
         return None
 
+    def auto_functionalized_result_index(node, mutated_arg):
+        from torch._higher_order_ops.auto_functionalize import get_mutable_args
+
+        mutable_args, _ = get_mutable_args(node.args[0])
+        outputs = node.meta.get("val")
+        if not isinstance(outputs, tuple) or len(outputs) < len(mutable_args):
+            return None
+        positions = [
+            index
+            for index, name in enumerate(mutable_args)
+            if node.kwargs.get(name) is mutated_arg
+        ]
+        if len(positions) != 1:
+            return None
+        return _updated_base_offset(outputs, len(mutable_args)) + positions[0]
+
     wait_tensor = (
         torch.ops._c10d_functional.wait_tensor.default
         if inplaceable_collective_ops
@@ -1142,7 +1160,7 @@ def reinplace_inplaceable_ops_core(
             return None
         return base, copy_node, source_storage
 
-    def can_inplace(node, mutated_arg):
+    def can_inplace(node, mutated_arg, output_copybacks=()):
         def may_overlap(lhs, rhs) -> bool:
             # The overlap helper compares offsets in elements.
             if lhs.element_size() != rhs.element_size():
@@ -1196,6 +1214,8 @@ def reinplace_inplaceable_ops_core(
                 if selected is None:
                     return False
                 result_index, matched_result = selected
+            elif node.target is torch.ops.higher_order.auto_functionalized:
+                result_index = auto_functionalized_result_index(node, mutated_arg)
 
             layout_values = result_value if matched_result is None else matched_result
             result_storages = (
@@ -1270,6 +1290,7 @@ def reinplace_inplaceable_ops_core(
                 for user in alias.users
                 if node_order[user] > node_order[node]
                 and user is not removable_copyback
+                and user not in output_copybacks
                 and writes_to_storages(user, input_storages)
             )
             check_caller_input = (
@@ -1518,6 +1539,21 @@ def reinplace_inplaceable_ops_core(
                     break
                 output_replacements.update(planned)
 
+            output_copybacks = {}
+            if trigger in (
+                ReInplaceTrigger.AUTO_FUNC_V1,
+                ReInplaceTrigger.AUTO_FUNC_V2,
+            ):
+                # Decomposition will write each rewired output into its input.
+                for result, dst in output_replacements.items():
+                    for user in result.users:
+                        if (
+                            user.target is aten.copy_.default
+                            and dst.op in ("placeholder", "get_attr")
+                            and user.args[:2] == (dst, result)
+                        ):
+                            output_copybacks[user] = dst
+
             # Let's say we have:
             # - op(x, y) that mutates both x and y
             # - new_x, new_y = functional_op(x, y) is the functional variant
@@ -1532,11 +1568,14 @@ def reinplace_inplaceable_ops_core(
                 not tensor_with_same_storage_already_reinplaced(mutated_arg)
                 and outputs_safe
             )
-            if should_attempt_reinplace and can_inplace(node, mutated_arg):
+            if should_attempt_reinplace and can_inplace(
+                node, mutated_arg, output_copybacks
+            ):
                 # In general, we probably do not need those optimizations.
                 copy_node = copy_node_for_reinplaced_arg(node, mutated_arg)
                 if copy_node is not None:
                     replacements[copy_node] = copy_node.args[0]
+                replacements.update(output_copybacks)
                 replacements.update(output_replacements)
                 if isinstance(mutated_arg, (list, tuple)):
                     for a in mutated_arg:
