@@ -329,7 +329,7 @@ class FSDPParamGroup:
         # Holds the all-gather output buffer, sync objects, and metadata
         self._all_gather_result: AllGatherResult | None = None
         # The all-gather comm's parameter-major output, which the unsharded
-        # parameters view (see AllGather), chosen at the first lazy init
+        # parameters view (see AllGather), chosen at lazy init before they exist
         self._parameter_major_output: torch.Tensor | None = None
         # Holds the reduce-scatter/all-reduce view-out CUDA event that marks the end of
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
@@ -405,8 +405,7 @@ class FSDPParamGroup:
         # other parameters (e.g. loaded from the state dict).
         if not hasattr(self.comm_ctx, "device_handle"):
             self.comm_ctx.device_handle = _get_device_handle(self.device.type)
-        first_lazy_init = self.is_sharded and not self._reset_sharded_params
-        if first_lazy_init:
+        if self.is_sharded and not self._reset_sharded_params:
             for fsdp_param in self.fsdp_params:
                 fsdp_param.reset_sharded_param()
                 fsdp_param._init_extensions()  # allow monkey patch after init
@@ -417,8 +416,7 @@ class FSDPParamGroup:
         # Initialize mixed precision attributes lazily in case the user changes
         # the parameter dtypes after construction time but before forward
         self._init_mp_dtypes()
-        if first_lazy_init:
-            # Before any unshard builds the unsharded parameters
+        if self._parameter_major_output is None:
             self._parameter_major_output = self._init_parameter_major_output()
         self._init_reduce_scatter_param_order()
         self._register_state_dict_hooks()
@@ -534,6 +532,8 @@ class FSDPParamGroup:
             or self._use_post_forward_mesh
             or not isinstance(mesh_info, FSDPMeshInfo)
             or mesh_info.shard_mesh_size == 1
+            # Built from FSDP's own storage at the first all-gather
+            or hasattr(self.fsdp_params[0], "_unsharded_param")
         ):
             return None
         # Parameters can view the output only where the collective writes their
