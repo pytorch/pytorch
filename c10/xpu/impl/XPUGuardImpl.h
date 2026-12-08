@@ -321,8 +321,8 @@ struct XPUGuardImpl final : public c10::impl::DeviceGuardImplInterface {
     return xpu_stream.is_capturing();
   }
 
-  // The ID of the SYCL graph the stream is recording into; 0 when not
-  // capturing. SYCL graph IDs start at 1.
+  // ID of the XPU graph currently being captured by this stream.
+  // 0 indicates no active capture; valid graph IDs start at 1.
   uint64_t getStreamCaptureId(const Stream& stream) const override {
     const XPUStream xpu_stream{stream};
     if (!xpu_stream.is_capturing()) {
