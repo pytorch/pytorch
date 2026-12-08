@@ -1698,20 +1698,23 @@ class ForeachTests(TestCase):
         @torch.compile(fullgraph=True)
         def fn(tensors, hi):
             result = torch._foreach_clamp(tensors, min=0, max=256)
+            promoted = torch._foreach_clamp(tensors[1:], min=300, max=400.0)
             dyn = torch._foreach_clamp(tensors[:1], min=0.0, max=hi)
             torch._foreach_clamp_(tensors[:1], max=0.5)
-            return result, dyn
+            return result, promoted, dyn
 
         x = torch.tensor([-1.0, -0.0, 0.0, 2.0], device=device)
         y = torch.tensor([0, 1, 255], device=device, dtype=torch.uint8)
         hi = torch.tensor(1.5, device=device)
         expected = x.clamp(min=0, max=256)
+        expected_promoted = y.clamp(min=300, max=400.0)
         expected_dyn = x.clamp(min=0.0, max=1.5)
         expected_inplace = x.clamp(max=0.5)
 
-        (actual, actual_uint8), (actual_dyn,) = fn([x, y], hi)
+        (actual, actual_uint8), (actual_promoted,), (actual_dyn,) = fn([x, y], hi)
         self.assertEqual(actual, expected)
         self.assertEqual(actual_uint8, y)
+        self.assertEqual(actual_promoted, expected_promoted)
         self.assertEqual(actual_dyn, expected_dyn)
         self.assertEqual(x, expected_inplace)
 
