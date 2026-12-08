@@ -16,7 +16,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCPU,
     onlyCUDA,
-    skipXPU,
     skipXPUIf,
 )
 from torch.testing._internal.common_dtype import all_types_and
