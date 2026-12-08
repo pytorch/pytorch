@@ -2964,10 +2964,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 max_val = FP4_MAX_VAL
                 min_val = -1 * max_val
 
-                A = (A_ref.float().reshape(-1, BLOCK_SIZE) / A_scale.reshape(M * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(M, K)
+                A = (A_ref.reshape(-1, BLOCK_SIZE) / A_scale.reshape(M * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(M, K)
                 A = A.clamp(min=min_val, max=max_val)
                 A = _float32_to_float4_e2m1fn_x2(A)
-                B = (B_ref.float().reshape(-1, BLOCK_SIZE) / B_scale.reshape(N * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(N, K)
+                B = (B_ref.reshape(-1, BLOCK_SIZE) / B_scale.reshape(N * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(N, K)
                 B = B.clamp(min=min_val, max=max_val)
                 B = _float32_to_float4_e2m1fn_x2(B)
 
@@ -3533,7 +3533,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.float().reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
             return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
@@ -3655,7 +3655,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.float().reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
             return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
@@ -5477,7 +5477,7 @@ print("tunableop_keys_ok")
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.float().reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
             return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
