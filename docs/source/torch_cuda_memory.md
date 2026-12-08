@@ -114,6 +114,32 @@ Each event includes its action, API, sequence, Linux thread ID, host time in mic
 
 The optional `cuda_driver_history` dictionary holds the schema `version`, the captured `events`, and an `errors` count for collection failures. Use `record_cuda=False` to skip allocator tracing on a backend that supports snapshots. Reconfiguring allocator history preserves driver events. Take a snapshot before calling `_record_memory_history(None)` to stop recording, or use `clear_history=True` to start a fresh window. Host memory grows with the number of calls and captured frames. The allocator timeline viewer displays allocator events.
 
+Use the same snapshot to compare driver memory with allocator segments offline. This also works on a CPU machine.
+
+```python
+import pickle
+
+with open("snapshot.pickle", "rb") as f:  # A trusted snapshot from your run
+    snapshot = pickle.load(f)
+report = torch.cuda.memory._analyze_driver_history(snapshot)
+for row in report["rows"]:
+    if row["requester"] == "NCCL":
+        print(row)
+```
+
+Rows group calls by the requesting native library and location. Recognized requesters include NCCL, cuBLAS, cuDNN and the PyTorch CUDA allocator. Missing or unrecognized frames yield `unknown`. A library's caller stack identifies who made the request. It cannot establish which tensors use the memory.
+
+| Field | What it counts |
+| --- | --- |
+| `direct_requested_bytes`, `backing_requested_bytes` | Cumulative successful requests. For pitched allocations the direct request is width × height. |
+| `direct_live_bytes` | Direct allocation extents (including pitch padding) with no observed free. |
+| `backed_bytes` | Locally created backing with an observed outstanding handle or mapping. Multiple mappings of one backing count once. |
+| `mapped_bytes`, `reserved_address_bytes` | Mapped and reserved virtual address space. Mapped aliases each count. Imported mappings have their own row and their physical size is unknown. |
+| `direct_outside_allocator_bytes`, `mapped_outside_allocator_bytes` | Bytes in known-device address ranges outside that device's allocator segments at snapshot time. |
+| `failed_calls` | Failed calls, excluded from all byte counts. |
+
+Fields are omitted when no corresponding activity was observed. These views overlap and should be read separately. `collection_errors` and `unmatched_events` flag missing evidence, for example a free whose allocation predates recording. The report describes the observed process and capture window. Async frees take effect in stream order, graph replay and context destruction can change allocation lifetimes, and exported memory can outlive this process's references. Host and managed memory have separate rows. Allocator and driver state are sampled in succession, so concurrent activity can change the overlap. No GPU residency measurement is implied.
+
 Driver history holds Cuspy's CUPTI subscription and can share it with a Cuspy trace. A tool already holding an incompatible subscription can prevent recording from starting. Starting a Kineto CUDA profiler while Cuspy holds the subscription can leave Kineto without GPU events, including in later traces in the same process. Run Kineto CUDA profiling in a separate process when using this feature. While the subscription is live, CUDA graph annotations with `annotation_backend="auto"` select CUPTI. Disabling driver history releases its callbacks. Other Cuspy consumers may keep the subscription alive.
 
 If you suspect CUDA memory is being allocated outside of PyTorch, you can collect the raw CUDA allocation info using
