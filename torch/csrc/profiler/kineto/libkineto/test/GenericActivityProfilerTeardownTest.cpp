@@ -53,7 +53,7 @@ class GenericActivityProfilerTeardownTest : public ::testing::Test {
 // not enough -- transferCpuTrace() must also null-check traceBuffers_. Before
 // the fix it ran cpu.push_back() on the null traceBuffers_ and crashed.
 TEST_F(GenericActivityProfilerTeardownTest, LateTransferCpuTraceIsDiscarded) {
-  GenericActivityProfiler profiler(/*cpuOnly=*/true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   runSyncTraceLeavingStaleState(profiler, *cfg_);
 
   auto lateSpan = std::make_unique<CpuTraceBuffer>();
@@ -67,7 +67,7 @@ TEST_F(GenericActivityProfilerTeardownTest, LateTransferCpuTraceIsDiscarded) {
 // without the null guard it dereferences the moved-out traceBuffers_
 // (cpu.size()).
 TEST_F(GenericActivityProfilerTeardownTest, RedundantProcessTraceIsNoOp) {
-  GenericActivityProfiler profiler(/*cpuOnly=*/true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   runSyncTraceLeavingStaleState(profiler, *cfg_);
 
   MemoryTraceLogger logger(*cfg_);

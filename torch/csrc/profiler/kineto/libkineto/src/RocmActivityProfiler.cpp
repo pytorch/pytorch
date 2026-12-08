@@ -29,8 +29,8 @@ namespace KINETO_NAMESPACE {
 
 RocmActivityProfiler::RocmActivityProfiler(
     RocprofActivityApi& rocprof,
-    bool cpuOnly)
-    : GenericActivityProfiler(cpuOnly), roc_(rocprof) {}
+    bool hasDeviceToTrace)
+    : GenericActivityProfiler(hasDeviceToTrace), roc_(rocprof) {}
 
 void RocmActivityProfiler::recordGpuVersions() {
   const auto rocprofVersion = fmt::format(

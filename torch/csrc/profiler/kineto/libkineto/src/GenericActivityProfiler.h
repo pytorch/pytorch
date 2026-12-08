@@ -114,7 +114,7 @@ enum class CorrelationFlowType { Default, User };
 
 class GenericActivityProfiler {
  public:
-  GenericActivityProfiler(bool cpuOnly);
+  GenericActivityProfiler(bool hasDeviceToTrace);
   GenericActivityProfiler(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler& operator=(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler(GenericActivityProfiler&&) = delete;
@@ -296,7 +296,7 @@ class GenericActivityProfiler {
  protected:
   // Derived classes should be for a particular device, and should override
   // these virtual member functions. We provide empty defaults because
-  // GenericActivityProfiler can also be in cpuOnly mode.
+  // GenericActivityProfiler can also run with no device tracing library.
   virtual void logGpuVersions() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
