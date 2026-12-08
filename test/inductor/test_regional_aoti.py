@@ -1353,6 +1353,215 @@ class RegionCaptureTest(TestCase):
         self.assertEqual(len(second.captured_calls), 1)
 
 
+class RegionContractTest(TestCase):
+    """All captured calls of a region must be able to share one artifact."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def _capture_two_calls(self, left_inputs, right_inputs):
+        """Capture one shared region called with two input tuples."""
+
+        class Block(nn.Module):
+            def forward(self, *inputs):
+                return torch.zeros(())
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self):
+                self.left(*left_inputs)
+                return self.right(*right_inputs)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, [region], ())
+        return region
+
+    def _assert_falls_back(self, region, pattern):
+        self.assertEqual(region.status, regional_aoti.RegionStatus.FALLBACK)
+        self.assertEqual(region.failure_stage, regional_aoti.RegionFailureStage.CAPTURE)
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), pattern)
+
+    def test_matching_calls_share_one_contract(self):
+        x, y = torch.ones(2, 3), torch.zeros(2, 3)
+        region = self._capture_two_calls((x, 3, {"k": x}), (y, 3, {"k": y}))
+        self.assertIsNone(region.status)
+        self.assertIsNone(region.failure_stage)
+        self.assertIsNone(region.error)
+        self.assertEqual(len(region.captured_calls), 2)
+
+    def test_sizes_and_constants_are_left_to_export(self):
+        region = self._capture_two_calls((torch.ones(2, 3), 3), (torch.ones(5, 3), 4))
+        self.assertIsNone(region.error)
+
+    def test_fallback_keeps_captured_calls_and_is_reset_by_recapture(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = nn.Identity()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, x, y):
+                self.block(x)
+                return self.block(y)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(2, dtype=torch.float64))
+        )
+        self._assert_falls_back(region, "dtype is torch.float64")
+        self.assertEqual(len(region.captured_calls), 2)
+
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(2))
+        )
+        self.assertIsNone(region.status)
+        self.assertIsNone(region.failure_stage)
+        self.assertIsNone(region.error)
+
+    def test_error_names_the_call_and_input_path(self):
+        region = self._capture_two_calls(
+            ({"x": torch.ones(2)},), ({"x": torch.ones(2, dtype=torch.float64)},)
+        )
+        self._assert_falls_back(
+            region, r"call 2 input args\[0\]\['x'\]: dtype is torch.float64"
+        )
+
+    def test_fallback_is_isolated_per_region(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Identity()
+                self.second = nn.Identity()
+                regional_aoti.mark_region(self.first)
+                regional_aoti.mark_region(self.second)
+
+            def forward(self, x):
+                self.first(x)
+                self.first(x.double())
+                return self.second(x)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.ones(2),))
+
+        self._assert_falls_back(regions[0], "dtype")
+        self.assertIsNone(regions[1].status)
+        self.assertIsNone(regions[1].error)
+
+    @parametrize(
+        "left,right",
+        [
+            ([torch.ones(1)], [torch.ones(1), torch.ones(1)]),
+            ((torch.ones(1),), [torch.ones(1)]),
+            ({"a": torch.ones(1)}, {"b": torch.ones(1)}),
+        ],
+    )
+    def test_pytree_structure_change_is_rejected(self, left, right):
+        region = self._capture_two_calls((left,), (right,))
+        self._assert_falls_back(region, "argument pytree")
+
+    def test_tensor_to_non_tensor_change_is_rejected(self):
+        region = self._capture_two_calls((torch.ones(1),), (1,))
+        self._assert_falls_back(region, "changes between tensor and non-tensor")
+
+    @parametrize(
+        "change,pattern",
+        [
+            ("dtype", "dtype is torch.float64; call 1 has torch.float32"),
+            ("requires_grad", "requires_grad is True; call 1 has False"),
+            ("rank", "rank is 3; call 1 has 2"),
+            ("strides", r"strides \(1, 4\) do not match"),
+        ],
+        name_fn=lambda change, pattern: change,
+    )
+    def test_tensor_change_is_rejected(self, change, pattern):
+        x = torch.ones(4, 4)
+        changed = {
+            "dtype": x.double(),
+            "requires_grad": x.clone().requires_grad_(),
+            "rank": x.unsqueeze(0),
+            "strides": x.t(),
+        }[change]
+        region = self._capture_two_calls((x,), (changed,))
+        self._assert_falls_back(region, pattern)
+
+    def test_repeated_tensor_in_every_call_is_accepted(self):
+        x, y = torch.ones(2), torch.zeros(2)
+        region = self._capture_two_calls((x, x), (y, y))
+        self.assertIsNone(region.error)
+        first, second = region.captured_calls
+        self.assertIs(first[0][0], first[0][1])
+        self.assertIs(second[0][0], second[0][1])
+
+    def test_repeated_tensor_pattern_change_is_rejected(self):
+        x = torch.ones(2)
+        region = self._capture_two_calls((x, x), (x, x.clone()))
+        self._assert_falls_back(region, "identity relationships")
+
+    def test_disjoint_views_and_separate_tensors_share_a_contract(self):
+        x = torch.arange(8.0)
+        region = self._capture_two_calls(
+            (x[:4], x[4:]), (torch.zeros(4), torch.ones(4))
+        )
+        self.assertIsNone(region.error)
+
+    def test_positional_and_keyword_calls_are_accepted(self):
+        class Block(nn.Module):
+            def forward(self, x, mask=None, scale=1.0):
+                return x
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = Block()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, x, mask):
+                self.block(x, mask=mask)
+                self.block(x, mask, 1.0)
+                return self.block(x=x, mask=mask)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(2))
+        )
+
+        self.assertIsNone(region.error)
+
+    def test_keyword_order_at_the_call_site_is_accepted(self):
+        class Block(nn.Module):
+            def forward(self, *, x, y, **extra):
+                return x + y
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x, y):
+                return self.left(x=x, y=y, a=x, b=y) + self.right(b=y, a=x, y=y, x=x)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.zeros(2, dtype=torch.float64))
+        )
+
+        self.assertIsNone(region.error)
+
+
 class RegionCaptureCUDATest(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -1387,8 +1596,37 @@ class RegionCaptureCUDATest(TestCase):
 
         self.assertEqual(len(regions[0].captured_calls), 2)
 
+    def _capture_aligned_then(self, device, second_start):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = nn.Identity()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, first, second):
+                self.block(first)
+                return self.block(second)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        buffer = torch.zeros(16, device=device)
+        regional_aoti.capture_region_inputs(
+            model, [region], (buffer[:8], buffer[second_start : second_start + 8])
+        )
+        return region
+
+    def test_misaligned_call_after_aligned_call_is_rejected(self, device):
+        region = self._capture_aligned_then(device, second_start=1)
+        self.assertEqual(region.status, regional_aoti.RegionStatus.FALLBACK)
+        self.assertRegex(str(region.error), "call 2 input args.0.: is not 16-byte")
+
+    def test_aligned_call_with_different_offset_is_accepted(self, device):
+        region = self._capture_aligned_then(device, second_start=4)
+        self.assertIsNone(region.error)
+
 
 instantiate_parametrized_tests(RegionCaptureTest)
+instantiate_parametrized_tests(RegionContractTest)
 instantiate_device_type_tests(RegionCaptureCUDATest, globals(), only_for="cuda")
 
 
