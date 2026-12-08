@@ -1,5 +1,6 @@
 #include <vector>
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/ATen_fwd.h>
 #include <ATen/native/mkldnn/xpu/Conv.h>
 #include <ATen/native/mkldnn/xpu/FusionUtils.h>
@@ -327,33 +328,28 @@ Tensor _convolution_out(
   weight = make_contiguous_and_aligned(weight, mfmt);
   check_shape_forward(input, weight, bias, params);
 
-  // oneDNN describes dst densely in `mfmt`, so a caller-provided output that is
-  // not (e.g. a channel slice) is computed into a dense buffer and copied back
-  // at the end. A sum post-op accumulates into dst, so seed the buffer then.
-  // 1-D convs run as 2-D, so a provided 3-D output is viewed as 4-D.
-  auto prepare_output = [&](IntArrayRef dst_tz) -> Tensor {
-    Tensor provided =
-        output_r.defined() && ndim == 3 ? view4d(output_r) : output_r;
-    TORCH_CHECK_VALUE(
-        !(provided.defined() && attr.with_sum()) || provided.sizes() == dst_tz,
-        "convolution with a sum post-op needs the output (`other`) to have the "
-        "convolution's output shape ",
-        dst_tz,
-        ", but got ",
-        provided.sizes());
-    if (provided.defined() && provided.is_contiguous(mfmt)) {
-      return provided;
-    }
-    Tensor out = at::empty(dst_tz, input.options(), mfmt);
-    if (provided.defined() && attr.with_sum()) {
-      out.copy_(provided);
-    }
-    return out;
-  };
-
+  // a caller-supplied output is described to oneDNN by its own strides and
+  // written in place; callers must ensure it does not overlap the inputs.
+  // A sum post-op accumulates into it, so it must have the output shape.
   Tensor output;
+  if (output_r.defined()) {
+    output = ndim == 3 ? view4d(output_r) : output_r;
+  }
+  auto prepare_output = [&](IntArrayRef dst_tz) {
+    if (!output.defined()) {
+      output = at::empty(dst_tz, input.options(), mfmt);
+    } else {
+      TORCH_CHECK_VALUE(
+          !attr.with_sum() || output.sizes() == dst_tz,
+          "convolution with a sum post-op needs the output (`other`) to have the "
+          "convolution's output shape ",
+          dst_tz,
+          ", but got ",
+          output.sizes());
+    }
+  };
   if (transposed_) {
-    output = prepare_output(deconv_dst_size(
+    prepare_output(deconv_dst_size(
         input.sizes(),
         weight.sizes(),
         params.padding,
@@ -391,7 +387,7 @@ Tensor _convolution_out(
       }
     }
 
-    output = prepare_output(conv_dst_size(
+    prepare_output(conv_dst_size(
         input.ndimension(),
         input.sizes(),
         weight.sizes(),
@@ -412,13 +408,8 @@ Tensor _convolution_out(
         attr);
   }
 
-  if (ndim == 3) {
-    output = view3d(output);
-  }
   if (!output_r.defined()) {
-    output_r = output;
-  } else if (!output_r.is_alias_of(output)) {
-    output_r.copy_(output);
+    output_r = ndim == 3 ? view3d(output) : output;
   }
   return output_r;
 }
@@ -720,7 +711,13 @@ Tensor& convolution_pointwise_binary_(
     torch::List<std::optional<at::Scalar>> unary_scalars,
     std::optional<std::string_view> unary_algorithm) {
   c10::DeviceGuard device_guard(input_t.device());
+  at::assert_no_internal_overlap(other_t);
+  at::assert_no_overlap(other_t, input_t);
+  at::assert_no_overlap(other_t, weight_t);
   Tensor bias = bias_opt.has_value() ? bias_opt.value() : at::Tensor();
+  if (bias.defined()) {
+    at::assert_no_overlap(other_t, bias);
+  }
   // Step1: Construct binary attr
   Attr attr;
   // 1-D convs run as 2-D (see _convolution_out), so the operand must match.
