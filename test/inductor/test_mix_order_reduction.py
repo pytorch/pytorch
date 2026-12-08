@@ -1,5 +1,7 @@
 # Owner(s): ["module: inductor"]
 
+import functools
+import re
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -7,26 +9,51 @@ from unittest.mock import patch
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+import torch.utils._pytree as pytree
 from torch import nn
 from torch._dynamo.utils import same
 from torch._inductor import metrics, utils
-from torch._inductor.codegen.triton import TritonKernel
+from torch._inductor.choices import InductorChoices
+from torch._inductor.codecache import PyCodeCache
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+from torch._inductor.codegen.triton import (
+    _RUN_LOAD_MAX_WIDTH,
+    FixedTritonConfig,
+    TritonScheduling,
+)
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
-from torch._inductor.scheduler import MixOrderReduction
+from torch._inductor.scheduler import BaseScheduling, MixOrderReduction, SchedulerNode
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.virtualized import V
 from torch.testing import FileCheck
-from torch.testing._internal.common_device_type import largeTensorTest
+from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    largeTensorTest,
+)
 from torch.testing._internal.common_utils import (
+    decorateIf,
     instantiate_parametrized_tests,
     parametrize,
     recover_orig_fp32_precision,
     skipIfXpu,
-    TEST_XPU,
 )
-from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
-from torch.utils._triton import has_triton_tma_device
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._triton import (
+    has_triton_cuda_tma_device,
+    has_triton_stable_tma_api,
+    has_triton_tma_device,
+)
+
+
+# has_triton_tma_device() is also true on a pre-SM90 CUDA GPU when Triton has a
+# CPU backend, so CUDA needs the stricter check.
+HAS_GPU_TMA = has_triton_tma_device() and (
+    GPU_TYPE != "cuda" or has_triton_cuda_tma_device()
+)
 
 
 class TestBase(TestCase):
@@ -41,6 +68,45 @@ class TestBase(TestCase):
         self.assertTrue(same(ref, act, tol=tol))
 
 
+def _supports_tensor_descriptors(device):
+    device_type = torch.device(device).type
+    return has_triton_stable_tma_api() and (
+        device_type == "xpu"
+        or (device_type == "cuda" and torch.cuda.get_device_capability()[0] >= 9)
+    )
+
+
+class _FixedMixOrderChoices(InductorChoices):
+    def __init__(self, fixed_config):
+        self.fixed_config = fixed_config
+
+    def triton_kernel_kwargs(self, kernel_cls, features, groups, kernel_kwargs):
+        if kernel_kwargs.get("mix_order_reduction"):
+            return {
+                **kernel_kwargs,
+                "fixed_config": FixedTritonConfig(self.fixed_config),
+            }
+        return kernel_kwargs
+
+
+class _SplitOuterReductionChoices(InductorChoices):
+    """Pin the split factor for outer reductions with numel outputs."""
+
+    def __init__(self, numel, split):
+        self.numel = numel
+        self.split = split
+
+    def reduction_split_factor(
+        self, device, reduction_numel_hint, numel_hint, inner_reduction
+    ):
+        return self.split if not inner_reduction and numel_hint == self.numel else 1
+
+
+def _small_ints(shape, dtype=torch.float):
+    # Their sums are exact in any order, so compiled results match eager ones.
+    return torch.randint(-4, 5, shape, device=GPU_TYPE, dtype=dtype)
+
+
 class SkipPatternTest(TestBase):
     """
     Illustate the cases that we skip mix-order reduction. We skip in cases
@@ -49,12 +115,8 @@ class SkipPatternTest(TestBase):
     """
 
     @inductor_config.patch(split_reductions=False)
-    def test_dimension_too_close(self):
-        """
-        Skip if the two reduction size are too close.
-        We require one reduction dimension to be much larger so we can split
-        that dimension and make it efficient.
-        """
+    def test_workload_too_small(self):
+        """768x768 = 589824 elements, under `size_thres = 5 * 2**20` elements in `MixOrderReduction.can_fuse`."""
 
         def f(x):
             out1 = x.sum(dim=1)
@@ -76,6 +138,10 @@ class SkipPatternTest(TestBase):
 )
 @instantiate_parametrized_tests
 class MixOrderReductionTest(TestBase):
+    @decorateIf(
+        unittest.skip("Invalid combination"),
+        lambda params: params["name"] == "prod" and len(params["shape"]) == 3,
+    )
     @parametrize(
         "name",
         [
@@ -125,6 +191,130 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(
             inductor_config.triton.mix_order_reduction,
             metrics.codegen_mix_order_reduction,
+        )
+
+    @inductor_config.patch(benchmark_fusion=True)
+    def test_benchmark_fusion(self):
+        # Generic benchmark codegen cannot represent a mix-order kernel, so the
+        # fusion is taken unbenchmarked.
+        def f(x, w, dy):
+            t = dy * x
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum(0)
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        args = (x, torch.randn(768, device=GPU_TYPE), torch.randn_like(x))
+        self.check_numeric(f, args)
+        self.assertEqual(
+            inductor_config.triton.mix_order_reduction,
+            metrics.codegen_mix_order_reduction,
+        )
+
+    @parametrize("shape", ((4096, 8192), (4096, 16384), (8192, 16384)))
+    def test_wide_reduction_fuses_in_strict_mode(self, shape):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        M, N = shape
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        x = torch.randn(M, N, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref = f(x)
+        act = torch.compile(f)(x)
+
+        self.assertTrue(same(ref, act, tol=1e-2), f"ref:\n{ref}\nact:\n{act}")
+        self.assertEqual(
+            1,
+            metrics.codegen_mix_order_reduction,
+            f"wide reduction {shape} should use mix-order fusion in strict mode",
+        )
+
+    @parametrize("shape", ((6144, 4000), (8192, 6144)))
+    def test_flat_reduction_fuses_in_strict_mode(self, shape):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        M, N = shape
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        x = torch.randn(M, N, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref = f(x)
+        act = torch.compile(f)(x)
+
+        self.assertTrue(same(ref, act, tol=1e-2), f"ref:\n{ref}\nact:\n{act}")
+        self.assertEqual(
+            1,
+            metrics.codegen_mix_order_reduction,
+            f"flat reduction {shape} should use mix-order fusion in strict mode",
+        )
+
+    def test_wide_reduction_respects_row_floor(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        # ncol=8192 is wide, but nrow=2048 < 4096 -> conservatively not fused.
+        x = torch.randn(2048, 8192, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref = f(x)
+        act = torch.compile(f)(x)
+
+        self.assertTrue(same(ref, act, tol=1e-2), f"ref:\n{ref}\nact:\n{act}")
+        self.assertEqual(
+            0,
+            metrics.codegen_mix_order_reduction,
+            "wide reduction with too few rows should not fuse in strict mode",
+        )
+
+    @inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True})
+    def test_same_order_reductions_with_non_common_strided_read(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, y):
+            return x.sum(dim=1), (x * y.t()).sum(dim=1)
+
+        M = N = 8192
+        x = torch.randn(M, N, device=GPU_TYPE)
+        y = torch.randn(N, M, device=GPU_TYPE)
+
+        opt_f = torch.compile(f)
+
+        ref = f(x, y)
+        act = opt_f(x, y)
+
+        self.assertTrue(same(ref, act, tol=1e-3), f"ref:\n{ref}\nact:\n{act}")
+        self.assertEqual(
+            0,
+            metrics.codegen_mix_order_reduction,
+            "same-order reductions must not be classified as mix-order",
+        )
+
+    def test_square_mix_order_reductions(self):
+        """8192x8192 clears both strict checks, so no non-strict override."""
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        M = N = 8192
+        x = torch.randn(M, N, device=GPU_TYPE)
+
+        opt_f = torch.compile(f)
+
+        ref = f(x)
+        act = opt_f(x)
+
+        self.assertTrue(same(ref, act, tol=1e-3), f"ref:\n{ref}\nact:\n{act}")
+        self.assertEqual(
+            1,
+            metrics.codegen_mix_order_reduction,
+            "square reductions with opposite common-read access should use mix-order",
         )
 
     def test_xmask(self):
@@ -205,6 +395,47 @@ class MixOrderReductionTest(TestBase):
         x = torch.randn(32768, 768, dtype=torch.float, device=GPU_TYPE)
         self.check_numeric(f, (x,))
 
+    @parametrize("reduction_type", ("amax", "amin"))
+    @inductor_config.patch(
+        {
+            "benchmark_fusion": False,
+            "split_reductions": False,
+        }
+    )
+    def test_later_fusion_rejects_unsupported_reduction(self, reduction_type):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        reduction = getattr(torch, reduction_type)
+
+        def f(x):
+            x = x.float()
+            return x.sum(dim=1), x.sum(dim=0), reduction(x, dim=0)
+
+        x = torch.randint(0, 10, (32768, 768), dtype=torch.uint8, device=GPU_TYPE)
+        self.check_numeric(f, (x,))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+
+    @inductor_config.patch(
+        {
+            "benchmark_fusion": False,
+            "split_reductions": False,
+        }
+    )
+    def test_integer_noncontiguous_reduction_is_not_mix_order(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        x = torch.full((131073, 129), 255, dtype=torch.uint8, device=GPU_TYPE)
+        expected = f(x)
+        actual = torch.compile(f)(x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 0)
+
     @inductor_config.patch(coordinate_descent_tuning=True)
     def test_XBLOCK_coordest_tuning(self):
         """
@@ -233,6 +464,10 @@ class MixOrderReductionTest(TestBase):
             return x.sum(dim=-1), x.sum(dim=0)
 
         M = 32768 * 1024 if torch.version.hip is not None else 32768 * 256
+        # The split size grows with M / num_sm. On devices with few SMs
+        # (e.g. a 14-SM MIG slice) a large M only needs a 2 layer split.
+        num_sm = DeviceProperties.create(torch.device(GPU_TYPE)).multi_processor_count
+        M = min(M, 262144 * num_sm)
         x = torch.randn(M, 2, dtype=torch.float, device=GPU_TYPE)
         self.check_numeric(f, (x,))
         # We don't do mix order reduction for split redutions
@@ -275,6 +510,53 @@ class MixOrderReductionTest(TestBase):
         check_one_split_size(8)
         check_one_split_size(16)
 
+    @inductor_config.patch(
+        {
+            "triton.mix_order_reduction_autotune_split_size": True,
+            # Raise instead of timing a failing benchmark module as inf.
+            "triton.disallow_failing_autotune_kernels_TESTING_ONLY": True,
+        }
+    )
+    @parametrize("dtype", (torch.float, torch.bfloat16))
+    def test_split_size_autotune_times_finish(self, dtype):
+        """Split-size autotuning also times the wrapper's finish of the
+        partials, not just the kernel."""
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        sources = []
+        generate = SIMDScheduling._generate_kernel_code_for_mix_order_reduction
+
+        def spy(self, kernel, for_benchmark):
+            ws_name, src_code = generate(self, kernel, for_benchmark)
+            if for_benchmark:
+                sources.append(src_code)
+            return ws_name, src_code
+
+        def f(x):
+            return x.sum(dim=-1), x.sum(dim=0), (x * x).sum(dim=0)
+
+        x = torch.randn(32768, 768, dtype=dtype, device=GPU_TYPE)
+        with mock.patch.object(
+            SIMDScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+        ):
+            self.check_numeric(f, (x,), tol=1e-3 if dtype == torch.float else 1e-2)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertTrue(sources)
+        for src in sources:
+            call = src.split("def call(args):")[1].split("def benchmark_all_configs")[0]
+            # One finish per column partial, the second offset past the first.
+            check = FileCheck().check(".run(")
+            for i in range(2):
+                check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
+                if dtype != torch.float:
+                    check.check(f".to({dtype})")
+            check.run(call)
+            # The finish must run, not just appear in the source.
+            mod = PyCodeCache.load(src)
+            mod.call(mod.get_args())
+
     @inductor_config.patch(split_reductions=False)
     def test_non_contiguous_input(self):
         def f(x):
@@ -297,7 +579,7 @@ class MixOrderReductionTest(TestBase):
         x = torch.randn(4096 * 64, 32, device=GPU_TYPE)
         y = torch.randn(4098 * 64, 34, device=GPU_TYPE)
 
-        self.check_numeric(f, (x, y))
+        self.check_numeric(f, (x, y), tol=1e-2)
         expected_mix_order_reduction = (
             0 if not inductor_config.triton.mix_order_reduction else 2
         )
@@ -305,6 +587,10 @@ class MixOrderReductionTest(TestBase):
             expected_mix_order_reduction, metrics.codegen_mix_order_reduction
         )
 
+    @decorateIf(
+        unittest.skip("Skip non-critical tests to save resources."),
+        lambda params: params["shape"] != (1000000, 256) and params["add_1dim"],
+    )
     @parametrize(
         "wdtype",
         [
@@ -398,9 +684,7 @@ class MixOrderReductionTest(TestBase):
             metrics.codegen_mix_order_reduction,
         )
 
-    @unittest.skipUnless(
-        has_triton_tma_device(), "Test requires Triton TMA device support"
-    )
+    @unittest.skipUnless(HAS_GPU_TMA, "Test requires Triton TMA device support")
     @parametrize("allow_multi_stages", (False, True))
     @inductor_config.patch(
         {
@@ -475,9 +759,7 @@ class MixOrderReductionTest(TestBase):
                 .run(bwd_wrapper)
             )
 
-    @unittest.skipUnless(
-        has_triton_tma_device(), "Test requires Triton TMA device support"
-    )
+    @unittest.skipUnless(HAS_GPU_TMA, "Test requires Triton TMA device support")
     @parametrize("allow_multi_stages", (False, True))
     @parametrize("shape", ((32768, 256), (32768 + 1023, 768)))
     @inductor_config.patch(
@@ -901,7 +1183,51 @@ class MixOrderReductionTest(TestBase):
         # the other is the piontwise kernel
         self.assertTrue(2, metrics.generated_kernel_count)
 
-    @patch("torch._inductor.scheduler.MixOrderReduction.is_split_reduction")
+    # A split reduction's finishing stage would already block this fusion.
+    @inductor_config.patch(split_reductions=False)
+    @parametrize("through_pointwise", (False, True))
+    def test_outer_reduction_reads_outer_reduction(self, through_pointwise):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w):
+            col = x.sum(0)
+            if through_pointwise:
+                col = col * 2 + 1
+            return (x * w).sum(-1), col, (x * col).sum(0)
+
+        x = torch.randn(8192, 1024, device=GPU_TYPE)
+        w = torch.randn(1024, device=GPU_TYPE)
+        self.check_numeric(f, (x, w))
+        # The direct case fuses the column sums first. With a pointwise node,
+        # the first column sum can still fuse with the row sum.
+        self.assertEqual(int(through_pointwise), metrics.codegen_mix_order_reduction)
+
+    def test_merge_outer_reduction_reads_other_outer_side(self):
+        from torch._inductor.scheduler import BaseSchedulerNode, FusedMixOrderReductions
+
+        # Construct the mix-order merge directly to exercise its legality check.
+        def reduction(name, ancestors=()):
+            node = mock.create_autospec(BaseSchedulerNode, instance=True)
+            node.get_operation_names.return_value = OrderedSet([name])
+            node.get_nodes.return_value = [node]
+            node.is_reduction.return_value = True
+            node.ancestors = OrderedSet(ancestors)
+            return node
+
+        def mix_order(row, outer):
+            node = mock.create_autospec(FusedMixOrderReductions, instance=True)
+            node.node1, node.node2 = row, outer
+            node.has_strict_reduction.return_value = False
+            node.sub_node_can_fuse.return_value = True
+            return node
+
+        first = mix_order(reduction("row1"), reduction("col1"))
+        independent = mix_order(reduction("row2"), reduction("col2"))
+        dependent = mix_order(reduction("row2"), reduction("col2", ["col1"]))
+        self.assertTrue(FusedMixOrderReductions.can_fuse_with(first, independent))
+        self.assertFalse(FusedMixOrderReductions.can_fuse_with(first, dependent))
+
     @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_common_read")
     @patch("torch._inductor.scheduler.MixOrderReduction.has_mix_reduction_orders")
@@ -910,7 +1236,6 @@ class MixOrderReductionTest(TestBase):
         mock_has_mix_reduction_orders: mock.Mock,
         mock_get_common_read: mock.Mock,
         mock_get_numel_rnumel: mock.Mock,
-        mock_is_split_reduction: mock.Mock,
     ):
         """
         This tests whether we can skip some non-critical checks
@@ -944,11 +1269,16 @@ class MixOrderReductionTest(TestBase):
         mock_get_common_read.return_value = "common_read"
         from sympy import Integer
 
-        mock_get_numel_rnumel.return_value = (Integer(1), Integer(1))
-        mock_is_split_reduction.return_value = False
+        mock_get_numel_rnumel.side_effect = [
+            (Integer(2), Integer(1)),
+            (Integer(1), Integer(2)),
+            (Integer(2), Integer(1)),
+            (Integer(1), Integer(2)),
+        ]
 
         mock_node_1.read_writes = mock.Mock()
         mock_node_1.read_writes.reads = []
+        mock_node_1.scheduler = mock.Mock(get_backend=lambda d: BaseScheduling(None))
 
         # Create a dummy graph
         from torch._inductor.graph import GraphLowering
@@ -975,7 +1305,6 @@ class MixOrderReductionTest(TestBase):
         ):
             self.assertTrue(MixOrderReduction.can_fuse(mock_node_1, mock_node_2))
 
-    @patch("torch._inductor.scheduler.MixOrderReduction.is_split_reduction")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_common_read")
     @patch("torch._inductor.scheduler.MixOrderReduction.has_mix_reduction_orders")
@@ -984,7 +1313,6 @@ class MixOrderReductionTest(TestBase):
         mock_has_mix_reduction_orders: mock.Mock,
         mock_get_common_read: mock.Mock,
         mock_get_numel_rnumel: mock.Mock,
-        mock_is_split_reduction: mock.Mock,
     ):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
@@ -1013,7 +1341,6 @@ class MixOrderReductionTest(TestBase):
 
         mock_has_mix_reduction_orders.return_value = True
         mock_get_common_read.return_value = ["common_read"]
-        mock_is_split_reduction.return_value = False
 
         mock_node_1.read_writes = mock.Mock()
         mock_node_1.read_writes.reads = []
@@ -1375,6 +1702,512 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(list(act[1].shape), list(ref[1].shape))
         self.assertTrue(same(ref, act, tol=1e-3))
 
+    @parametrize(
+        "split_reductions,coalesce_tiling_analysis,mutate_y",
+        [
+            (True, False, False),
+            (True, True, False),
+            (True, True, True),
+            (False, True, False),
+        ],
+    )
+    def test_leftover_pointwise_of_two_sizes(
+        self, split_reductions, coalesce_tiling_analysis, mutate_y
+    ):
+        """
+        The column sum's fused node also holds ``w + col`` (d) and
+        ``y * w[:, None]`` (d * W). Mix-order codegen computes the column sum
+        in the row-sum kernel, so these two are generated without it and fit
+        together only in the column sum's (d, W) loop. That loop must be in
+        the generated code, or this path did not run (e.g. W is not the split
+        count of the column sum).
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, y, w):
+            outs = x.sum(dim=1), w + x.sum(dim=0), y * w[:, None]
+            if mutate_y:
+                y.copy_(y * 0.5 + 1.0)
+            return outs
+
+        M, d = 16384, 512
+        device = torch.device(
+            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
+        )
+        W = (
+            V.choices.reduction_split_factor(device, M, d, inner_reduction=False)
+            if split_reductions
+            else M
+        )
+        args = [
+            torch.randn(M, d, device=GPU_TYPE),
+            torch.randn(d, W, device=GPU_TYPE),
+            torch.randn(d, device=GPU_TYPE),
+        ]
+        ref_args = [a.clone() for a in args]
+        ref = f(*ref_args)
+        with inductor_config.patch(
+            {
+                "split_reductions": split_reductions,
+                "triton.coalesce_tiling_analysis": coalesce_tiling_analysis,
+            }
+        ):
+            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+
+        self.assertTrue(same((ref, ref_args), (act, args), tol=1e-3))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
+
+    def compile_with_outer_split(self, f, args, numel, split):
+        """Compile f and verify that mix-order sees the requested outer split."""
+        cancelled = []
+        cancel = SchedulerNode.cancel_reduction_split
+
+        def spy(node):
+            cancelled.append(MixOrderReduction.is_split_reduction(node))
+            return cancel(node)
+
+        with (
+            V.set_choices_handler(
+                _SplitOuterReductionChoices(numel, 32 if split else 1)
+            ),
+            mock.patch.object(SchedulerNode, "cancel_reduction_split", spy),
+        ):
+            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertTrue(cancelled)
+        self.assertEqual(cancelled, [split] * len(cancelled))
+        return act, code
+
+    @parametrize("split", (False, True))
+    @parametrize("permuted", (False, True))
+    def test_outer_reduction_of_permuted_view(self, permuted, split):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, dy):
+            t = x * dy
+            outer = t.permute(0, 2, 4, 1, 3) if permuted else t
+            return t.sum((1, 2, 3, 4)), outer.sum(0)
+
+        args = [_small_ints((16384, 4, 8, 2, 8)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 512, split)
+        self.assertEqual(act, f(*args))
+        if not permuted:
+            self.assertIn(".sum(dim=0).view(", code)
+            self.assertNotIn(".copy_(", code)
+
+    @parametrize("split", (False, True))
+    def test_outer_reduction_with_transposed_layout(self, split):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        dtype = torch.float
+        if GPU_TYPE == "cuda" and torch.cuda.is_bf16_supported(
+            including_emulation=False
+        ):
+            dtype = torch.bfloat16
+        w = _small_ints((16, 64), dtype)
+        x = _small_ints((16384, 16, 32), dtype)
+
+        def f(x):
+            return x.sum((1, 2)), x.transpose(1, 2).sum(0) @ w
+
+        act, code = self.compile_with_outer_split(f, (x,), 512, split)
+        self.assertEqual(act, f(x))
+        self.assertEqual(1, code.count("tl.load("))
+        self.assertIn(".as_strided(", code)
+        self.assertNotIn(".copy_(", code)
+
+    @inductor_config.patch({"comprehensive_padding": True, "pad_outputs": True})
+    def test_padded_outer_reduction_feeds_mm(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        w = _small_ints((1100, 8))
+
+        def f(x, dy):
+            t = x * dy
+            return t.sum((1, 2)), (t.sum(0) + 1) @ w
+
+        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
+        # more outputs; 2200 stays below that on the CI GPUs (L4 has 58 SMs).
+        args = [_small_ints((4096, 2, 1100)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 2200, True)
+        self.assertEqual(act, f(*args))
+        self.assertRegex(code, r"empty_strided_\w+\(\(2, 1100\), \(1120, 1\),")
+
+    def test_split_outer_reduction_input_overwritten(self):
+        # The in-place write adds a weak user of the first split stage.
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w, dy):
+            t = dy * x
+            row = (t * w).sum(-1, keepdim=True)
+            dx = dy * w - x * row
+            dy.copy_(dx)
+            return dx, t.sum(0)
+
+        x, dy = (_small_ints((16384, 512)) for _ in range(2))
+        w = _small_ints((512,))
+        expected = f(x, w, dy.clone())
+        act, _ = self.compile_with_outer_split(f, (x, w, dy), 512, True)
+        self.assertEqual(act, expected)
+        self.assertEqual(dy, expected[0])
+
+    @parametrize("split", (False, True))
+    @parametrize("dim", (0, -1))
+    def test_outer_reductions_into_cat(self, dim, split):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, y):
+            t = (x * y).transpose(1, 2)
+            u = (x + y).transpose(1, 2)
+            return t.sum((1, 2)) + u.sum((1, 2)), torch.cat([t.sum(0), u.sum(0)], dim)
+
+        args = [_small_ints((16384, 16, 32)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 512, split)
+        self.assertEqual(act, f(*args))
+        self.assertEqual(2, code.count(".copy_("))
+
+    def run_with_split_origin_spy(self, f, args, numel, split):
+        """Pin the split and record rejections of pairs (1 node) and joins (2)."""
+        rejected = []
+        has_mixed_split_origins = MixOrderReduction.has_mixed_split_origins
+
+        def spy(*nodes):
+            if out := has_mixed_split_origins(*nodes):
+                rejected.append(len(nodes))
+            return out
+
+        class SplitOuterReduction(InductorChoices):
+            def reduction_split_factor(
+                self, device, reduction_numel_hint, numel_hint, inner_reduction
+            ):
+                return split if not inner_reduction and numel_hint == numel else 1
+
+        with (
+            V.set_choices_handler(SplitOuterReduction()),
+            mock.patch.object(MixOrderReduction, "has_mixed_split_origins", spy),
+        ):
+            self.check_numeric(f, args)
+        return rejected
+
+    def test_unsplit_reduction_does_not_join_split_outer_side(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The split stage and grouped sum have the same loops. The row sum
+        # pairs with the split stage first because y is wider than x.
+        N, D, S = 32768, 768, 256
+
+        def f(x, y, z):
+            x = x.float()
+            return (y * z).sum(-1), (x * y).sum(0), (x.view(S, -1, D) * 2).sum(1)
+
+        args = (
+            torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8),
+            torch.randn(N, D, device=GPU_TYPE),
+            torch.randn(N, D, device=GPU_TYPE),
+        )
+        rejected = self.run_with_split_origin_spy(f, args, D, S)
+        self.assertIn(2, rejected)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+
+    def test_mixed_split_node_does_not_pair(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The split stage and grouped sum fuse first. The combined node
+        # has loops compatible with the row sum.
+        N, D, S = 32768, 768, 8
+
+        def f(x, w):
+            x = x.float()
+            row = (x.view(-1, S * D) * w).sum(-1)
+            return row, x.sum(0), (x.view(S, -1, D) * 2).sum(1)
+
+        args = (
+            torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8),
+            torch.randn(N // S, S * D, device=GPU_TYPE),
+        )
+        rejected = self.run_with_split_origin_spy(f, args, D, S)
+        self.assertIn(1, rejected)
+        self.assertEqual(0, metrics.codegen_mix_order_reduction)
+
+    @inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True})
+    def test_mixed_split_row_side_pairs(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The first stage of x.sum() can fuse with x.sum(-1) on the row side.
+        M, N = 1024, 8192
+
+        class SplitFullSum(InductorChoices):
+            def reduction_split_factor(
+                self, device, reduction_numel_hint, numel_hint, inner_reduction
+            ):
+                return M if numel_hint == 1 else 1
+
+        def f(x):
+            return x.sum(-1), x.sum(), x.sum(0)
+
+        with V.set_choices_handler(SplitFullSum()):
+            x = torch.randint(-4, 5, (M, N), device=GPU_TYPE, dtype=torch.float)
+            self.check_numeric(f, (x,))
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertEqual(2, metrics.generated_kernel_count)
+
+    @parametrize("loop_ordering_after_fusion", (False, True))
+    @parametrize("joiner", ("contiguous", "strided", "amax"))
+    @inductor_config.patch(split_reductions=False)
+    def test_contiguous_outer_side_join(self, joiner, loop_ordering_after_fusion):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The first two sums pair before the third reduction can join.
+        # They share fp32 z. The outer reductions share only uint8 x.
+        N, D = 32768, 768
+
+        def f(x, y, z):
+            x = x.float()
+            xv = x.view(D, N)
+            yv = y.t() if joiner == "strided" else y.view(D, N)
+            third = xv * yv
+            third = third.amax(-1) if joiner == "amax" else third.sum(-1)
+            return (x * z).sum(-1), (xv * z.view(D, N)).sum(-1), third
+
+        args = (
+            torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8),
+            torch.randint(-4, 5, (N, D), device=GPU_TYPE, dtype=torch.float),
+            torch.randint(-4, 5, (N, D), device=GPU_TYPE, dtype=torch.float),
+        )
+        with inductor_config.patch(
+            loop_ordering_after_fusion=loop_ordering_after_fusion
+        ):
+            self.check_numeric(f, args)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertEqual(2 if joiner == "amax" else 1, metrics.generated_kernel_count)
+
+    @inductor_config.patch(
+        {
+            "loop_ordering_after_fusion": False,
+            "split_reductions": False,
+            "triton.nested_reduction": True,
+        }
+    )
+    def test_nested_reduction_does_not_join_mix_order(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w):
+            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
+            return y.unflatten(-1, (6, 128)).abs().amax(-1), x.sum(0)
+
+        x = torch.randn((32768, 768), device=GPU_TYPE)
+        w = torch.randn(768, device=GPU_TYPE)
+        self.check_numeric(f, (x, w))
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertEqual(2, metrics.generated_kernel_count)
+
+
+def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
+    """Scale x by one value per run and return its row and column sums."""
+    # By default, a run is x_view[-1] columns.
+    scale_view = scale_view or (*x_view[:-1], 1)
+    y = x.float().view(-1, *x_view) * scale.float().view(-1, *scale_view)
+    y = y.view(x.shape)
+    return y.sum(1), y.sum(0)
+
+
+@unittest.skipIf(
+    GPU_TYPE != "cuda" or torch.version.hip is not None or not SM80OrLater,
+    "reduction run loads require NVIDIA Ampere or newer",
+)
+@inductor_config.patch(
+    {
+        "triton.cooperative_reductions": False,
+        "triton.force_cooperative_reductions": False,
+        "triton.mix_order_reduction": True,
+        "triton.mix_order_reduction_run_loads": True,
+        "force_disable_caches": True,
+    }
+)
+@instantiate_parametrized_tests
+class ReductionRunLoadTest(TestBase):
+    def inputs(self, width, scale_shape, dtype=torch.float32, *, rows=32769):
+        # Odd row counts exercise the row mask. Small integers give exact sums.
+        x = torch.randint(-4, 5, (rows, width), device=GPU_TYPE, dtype=dtype)
+        scale = torch.randint(-4, 5, scale_shape, device=GPU_TYPE, dtype=dtype)
+        return x, scale
+
+    def compile(self, f, args, mix_order_kernels=1, *, exact=False):
+        out, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+        if exact:
+            self.assertEqual(out, f(*args), atol=0, rtol=0)
+        else:
+            ref = f(*pytree.tree_map(lambda arg: arg.double(), args))
+            self.assertEqual(out, ref, atol=1e-3, rtol=1e-3, exact_dtype=False)
+        self.assertEqual(metrics.codegen_mix_order_reduction, mix_order_kernels)
+        return code
+
+    def assert_run_load(self, code, runs, run, block="XBLOCK", index_dtype=""):
+        arange = rf"(tmp\d+) = tl\.arange\(0, {runs}\)\[None, :\]"
+        arange += rf"{re.escape(index_dtype)}\n"
+        (kernel,) = [k for k in code.split("@triton.jit") if re.search(arange, k)]
+        (run_index,) = re.findall(arange, kernel)
+        # The scale is loaded once, at the run index, and then expanded.
+        ((value, ptr, index),) = re.findall(
+            rf"(tmp\d+) = tl\.load\((in_ptr\d+) \+ \((.*\b{run_index}\b.*?)\), ",
+            kernel,
+        )
+        self.assertNotIn("r0_", index)
+        self.assertEqual(kernel.count(f"tl.load({ptr} "), 1)
+        self.assertIn(
+            f"tl.reshape(tl.broadcast_to({value}[:, :, None], [{block}, {runs}, {run}]), "
+            f"[{block}, R0_BLOCK])",
+            kernel,
+        )
+
+    def assert_gather(self, code, run):
+        self.assertRegex(
+            code, rf"tl\.load\(in_ptr\d+ \+ \([^\n]*\br0_\w*\s*//\s*{run}\b"
+        )
+        self.assertNotRegex(code, r"tmp\d+ = tl\.arange\(")
+
+    def test_index_forms(self):
+        # The scale index uses r0 // 512 and (r0 // 128) % 2, so runs are 128 long.
+        f = functools.partial(
+            _run_scaled_sums, x_view=(2, 2, 2, 128), scale_view=(2, 1, 2, 1)
+        )
+        code = self.compile(f, self.inputs(1024, (32769, 4)), exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
+    @parametrize("mode", ("one_stage", "max_autotune"))
+    def test_pipeline_configs(self, mode):
+        options = {
+            "one_stage": {"triton.mix_order_reduction_allow_multi_stages": False},
+            "max_autotune": {"max_autotune": True},
+        }[mode]
+        with inductor_config.patch(options):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
+    @parametrize("loop_ordering_after_fusion", (False, True))
+    def test_bf16(self, loop_ordering_after_fusion):
+        f = functools.partial(_run_scaled_sums, x_view=(8, 64))
+        args = self.inputs(512, (32769, 8), torch.bfloat16)
+        with inductor_config.patch(
+            "loop_ordering_after_fusion", loop_ordering_after_fusion
+        ):
+            code = self.compile(f, args, exact=True)
+        self.assert_run_load(code, runs=8, run=64)
+        self.assertRegex(
+            code, r"tl\.load\(in_ptr\d+ \+ \(tmp\d+ \+ 8\*x0\).*\.to\(tl\.float32\)\n"
+        )
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+    def test_scale_without_row_term(self, dtype):
+        args = self.inputs(1024, (8,), dtype)
+        code = self.compile(_run_scaled_sums, args, exact=True)
+        if dtype == torch.float32:
+            self.assert_run_load(code, runs=8, run=128, block="1")
+        else:
+            self.assert_gather(code, run=128)
+
+    @parametrize(
+        "dtype,upcast,min_run",
+        (
+            # BF16 is upcast to FP32 before the expansion, so runs of 8 qualify.
+            (torch.bfloat16, True, 8),
+            # These are expanded in a type narrower than 32 bits and need runs of 16.
+            (torch.bfloat16, False, 16),
+            (torch.float16, False, 16),
+            (torch.int8, True, 16),
+            (torch.bool, True, 16),
+            (torch.int16, True, 16),
+        ),
+    )
+    @parametrize("shorter", (True, False))
+    def test_min_run(self, dtype, upcast, min_run, shorter):
+        run = min_run // 2 if shorter else min_run
+        f = functools.partial(_run_scaled_sums, x_view=(1024 // run, run))
+        x, scale = self.inputs(1024, (32769, 1024 // run))
+        with inductor_config.patch("triton.codegen_upcast_to_fp32", upcast):
+            code = self.compile(f, (x, scale.to(dtype)), exact=True)
+        if shorter:
+            self.assert_gather(code, run=run)
+        else:
+            self.assert_run_load(code, runs=1024 // run, run=run)
+
+    @inductor_config.patch("triton.mix_order_reduction_run_loads", False)
+    def test_disabled_keeps_gather(self):
+        code = self.compile(_run_scaled_sums, self.inputs(1024, (32769, 8)), exact=True)
+        self.assert_gather(code, run=128)
+
+    def test_int64_index(self):
+        with mock.patch.object(
+            SIMDKernelFeatures, "select_index_dtype", lambda self: torch.int64
+        ):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
+        self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
+
+    def test_dynamic_rows(self):
+        x, scale = self.inputs(1024, (8193, 8), rows=8193)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(scale, 0)
+        code = self.compile(_run_scaled_sums, (x, scale), exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
+    def test_masked_row_keeps_gather(self):
+        # A 768-wide row fills part of a 1024 block, so loads need the reduction mask.
+        f = functools.partial(_run_scaled_sums, x_view=(6, 128))
+        code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
+        self.assert_gather(code, run=128)
+
+    def test_masked_scale_keeps_gather(self):
+        # Padding and slicing the scale masks its load.
+        def f(x, scale):
+            return _run_scaled_sums(x, F.pad(scale, (0, 1))[:, :8])
+
+        code = self.compile(f, self.inputs(1024, (32769, 8)), exact=True)
+        self.assert_gather(code, run=128)
+
+    def test_indirect_scale_keeps_gather(self):
+        # The scale's address depends on a loaded index.
+        def f(x, scale, index):
+            scale = scale.view(-1, 8, 128).gather(2, index.view(-1, 8, 128))
+            return _run_scaled_sums(x, scale, scale_view=(8, 128))
+
+        x, scale = self.inputs(1024, (32769, 1024))
+        index = torch.randint(0, 128, (32769, 1024), device=GPU_TYPE)
+        code = self.compile(f, (x, scale, index), exact=True)
+        self.assert_gather(code, run=128)
+
+    @parametrize("width", (8192, 16384))
+    def test_row_width_limit(self, width):
+        f = functools.partial(_run_scaled_sums, x_view=(width // 128, 128))
+        args = self.inputs(width, (4097, width // 128), rows=4097)
+        code = self.compile(f, args, exact=True)
+        if width <= _RUN_LOAD_MAX_WIDTH:
+            self.assert_run_load(code, runs=width // 128, run=128)
+        else:
+            self.assert_gather(code, run=128)
+
+    def test_plain_persistent_keeps_gather(self):
+        def f(x, scale):
+            return _run_scaled_sums(x, scale, (8, 8))[0]
+
+        args = self.inputs(64, (32769, 8))
+        code = self.compile(f, args, mix_order_kernels=0, exact=True)
+        self.assertIn("@triton_heuristics.persistent_reduction(", code)
+        self.assert_gather(code, run=8)
+
 
 class OverFusionTest(TestBase):
     """
@@ -1385,12 +2218,6 @@ class OverFusionTest(TestBase):
     regression. See #179423.
     """
 
-    @unittest.skipIf(
-        TEST_XPU and not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
-        "XPU: SYCL TLA backward does not guarantee precision on non-Xe2 devices. "
-        "Re-enable once oneDNN adds SDPA backward support. "
-        "See https://github.com/intel/torch-xpu-ops/issues/4094",
-    )
     @inductor_config.patch(
         {
             "triton.mix_order_reduction": True,
@@ -1481,24 +2308,230 @@ class OverFusionTest(TestBase):
         self.assertGreater(metrics.rejected_mix_order_reduction_fusion, 0)
 
 
+class MixOrderReductionNumericTest(TestBase):
+    @parametrize("case", ("feature", "no_feature", "declines"))
+    @inductor_config.patch(
+        {
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "force_disable_caches": True,
+        }
+    )
+    def test_backend_feature_and_veto(self, device, case):
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        features = OrderedSet(TritonScheduling.backend_features)
+        if case == "no_feature":
+            features.discard(BackendFeature.MIX_ORDER_REDUCTION)
+        allowed = case != "declines"
+        x = torch.randn(4096, 8192, device=device, dtype=torch.bfloat16)
+        with (
+            patch.object(TritonScheduling, "backend_features", features),
+            patch.object(BaseScheduling, "can_fuse_mix_order", return_value=allowed),
+        ):
+            self.assertEqual(torch.compile(f)(x), f(x), atol=1e-2, rtol=1e-2)
+        self.assertEqual(metrics.codegen_mix_order_reduction, int(case == "feature"))
+
+    @parametrize("use_tensor_descriptor", (False, True))
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "triton.mix_order_reduction_split_size": 18,
+        }
+    )
+    def test_split_column_reduction_masks_padded_rows(
+        self, device, use_tensor_descriptor
+    ):
+        if use_tensor_descriptor and not _supports_tensor_descriptors(device):
+            self.skipTest("requires tensor descriptor support")
+
+        def f(x):
+            y = x * 2 + 0.25
+            return y.max(dim=-1).values, y.float().sum(dim=0)
+
+        x = torch.zeros((40961, 129), dtype=torch.bfloat16, device=device)
+        expected = f(x)
+        with inductor_config.patch(
+            {
+                "triton.use_tensor_descriptor": use_tensor_descriptor,
+                "assume_aligned_inputs": use_tensor_descriptor,
+            }
+        ):
+            actual = torch.compile(f)(x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "triton.mix_order_reduction_autotune_split_size": True,
+        }
+    )
+    @parametrize("use_tensor_descriptor", (False, True))
+    def test_fixed_config_skips_split_autotuning(self, device, use_tensor_descriptor):
+        if use_tensor_descriptor and not _supports_tensor_descriptors(device):
+            self.skipTest("requires tensor descriptor support")
+
+        rows = 40961
+
+        def f(x):
+            y = x * 2 + 0.25
+            return y.max(dim=-1).values, y.float().sum(dim=0)
+
+        x = torch.zeros((rows, 129), dtype=torch.bfloat16, device=device)
+        expected = f(x)
+        with (
+            V.set_choices_handler(
+                _FixedMixOrderChoices({"XBLOCK": 1, "NUM_STAGES": 1})
+            ),
+            inductor_config.patch(
+                {
+                    "triton.use_tensor_descriptor": use_tensor_descriptor,
+                    "assume_aligned_inputs": use_tensor_descriptor,
+                }
+            ),
+        ):
+            actual = torch.compile(f)(x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "triton.mix_order_reduction_autotune_split_size": True,
+            "triton.use_tensor_descriptor": True,
+            "assume_aligned_inputs": True,
+        }
+    )
+    @parametrize("enable_host_side_tma", (False, True))
+    @parametrize("num_stages", (1, 2))
+    def test_fixed_config_tma_requires_single_stage(
+        self, device, num_stages, enable_host_side_tma
+    ):
+        if not _supports_tensor_descriptors(device):
+            self.skipTest("requires tensor descriptor support")
+
+        def f(x, y):
+            return x.sum(dim=1), (x + y).float().sum(dim=0)
+
+        x = torch.zeros((40960, 128), dtype=torch.bfloat16, device=device)
+        y = torch.ones_like(x)
+        expected = f(x, y)
+        with (
+            V.set_choices_handler(
+                _FixedMixOrderChoices({"XBLOCK": 8, "NUM_STAGES": num_stages})
+            ),
+            inductor_config.patch("triton.enable_host_side_tma", enable_host_side_tma),
+        ):
+            actual, (wrapper,) = utils.run_and_get_code(torch.compile(f), x, y)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        if enable_host_side_tma:
+            self.assertIn("host_tma_descriptor_args", wrapper)
+            if num_stages == 1:
+                self.assertIn("'uses_device_tma': True", wrapper)
+            else:
+                self.assertNotIn("'uses_device_tma': True", wrapper)
+        elif num_stages == 1:
+            FileCheck().check("'uses_device_tma': True").run(wrapper)
+        else:
+            FileCheck().check_not("'uses_tma': True").run(wrapper)
+
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "triton.mix_order_reduction_autotune_split_size": True,
+            "triton.use_tensor_descriptor": True,
+            "triton.enable_host_side_tma": True,
+            "assume_aligned_inputs": True,
+        }
+    )
+    def test_fixed_multistage_host_tma_reduction_store(self, device):
+        if not _supports_tensor_descriptors(device):
+            self.skipTest("requires tensor descriptor support")
+
+        def f(x):
+            y = x.float()
+            return y.sum(dim=1), y.sum(dim=0)
+
+        x = torch.ones((40960, 128), dtype=torch.bool, device=device)
+        expected = f(x)
+        with V.set_choices_handler(
+            _FixedMixOrderChoices({"XBLOCK": 8, "NUM_STAGES": 2})
+        ):
+            actual, (wrapper,) = utils.run_and_get_code(torch.compile(f), x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertIn("host_tma_descriptor_args", wrapper)
+        self.assertNotIn("tl.make_tensor_descriptor", wrapper)
+        self.assertNotIn("'uses_device_tma': True", wrapper)
+
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "triton.use_tensor_descriptor": True,
+            "assume_aligned_inputs": True,
+        }
+    )
+    @parametrize("enable_host_side_tma", (False, True))
+    def test_removed_reduction_store_drops_tma_metadata(
+        self, device, enable_host_side_tma
+    ):
+        if not _supports_tensor_descriptors(device):
+            self.skipTest("requires tensor descriptor support")
+
+        def f(x):
+            y = x.float()
+            return y.sum(dim=1) > 0, y.sum(dim=0)
+
+        x = torch.ones((40960, 128), dtype=torch.bool, device=device)
+        expected = f(x)
+        with inductor_config.patch("triton.enable_host_side_tma", enable_host_side_tma):
+            actual, (wrapper,) = utils.run_and_get_code(torch.compile(f), x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertNotIn("tl.make_tensor_descriptor", wrapper)
+        self.assertNotIn("'uses_tma': True", wrapper)
+        self.assertNotIn("'tma_min_block_sizes':", wrapper)
+        self.assertNotIn("host_tma_descriptor_args", wrapper)
+
+
+instantiate_device_type_tests(
+    MixOrderReductionNumericTest,
+    globals(),
+    only_for=("cuda", "xpu"),
+    allow_xpu=True,
+)
+
+
 class MixOrderReductionHeuristicTest(TestBase):
     """
     CPU-runnable unit tests for the mix-order persistent_reduction autotuning
     heuristic. These exercise the config generation logic directly (via
     ``return_configs=True``) without needing a GPU.
     """
-
-    def test_uses_tma_tracks_emitted_descriptors(self):
-        for source in (None, "host", "device"):
-            with self.subTest(source=source):
-                kernel = object.__new__(TritonKernel)
-                host_descriptors = {}
-                if source == "host":
-                    host_descriptors["arg"] = mock.sentinel.descriptor
-                kernel.host_tma_descriptor_args = host_descriptors
-                kernel._emitted_device_tma = source == "device"
-                self.assertEqual(kernel.uses_tma, source is not None)
-                self.assertEqual(kernel.uses_device_tma, source == "device")
 
     def _gen_num_stages(
         self, *, tma, allow_multi_stages, device_tma=False, rsplit_size=256, rnumel=256

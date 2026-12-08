@@ -14,7 +14,9 @@ from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
-    DTensorTestBase,
+    DTensorContinuousTestBase,
+    LocalDTensorContinuousTestBase,
+    NUM_DEVICES,
     with_comms,
 )
 
@@ -30,7 +32,9 @@ if TEST_WITH_DEV_DBG_ASAN:
 funcol = torch.ops.c10d_functional
 
 
-class TestEmbeddingOp(DTensorTestBase):
+class TestEmbeddingOp(DTensorContinuousTestBase):
+    world_size = NUM_DEVICES
+
     def _apply_sharding(self, embedding_mod, shard_dim, device_mesh):
         def shard_embedding_fn(name, module, device_mesh):
             for name, param in module.named_parameters():
@@ -259,9 +263,31 @@ class TestEmbeddingOp(DTensorTestBase):
         self.assertEqual(sharded_emb_small.weight.grad.full_tensor().shape, (16, 12))
         self.assertEqual(sharded_emb_large.weight.grad.full_tensor().shape, (32, 12))
 
+    @with_comms
+    def test_embedding_scale_grad_by_freq_sharded_indices(self):
+        # Tokens seen on several ranks must be scaled by their global count.
+        mesh = self.build_device_mesh()
+        inp = torch.tensor([[1, 1, 2]] * self.world_size, device=self.device_type)
+        grad = torch.arange(3.0 * self.world_size, device=self.device_type)
+        grad = grad.view(-1, 3, 1)
+        weight = torch.zeros(4, 1, device=self.device_type, requires_grad=True)
+        out = torch.nn.functional.embedding(inp, weight, scale_grad_by_freq=True)
+        out.backward(grad)
+
+        dist_weight = distribute_tensor(weight.detach(), mesh, [Replicate()])
+        dist_weight.requires_grad_()
+        dist_out = torch.nn.functional.embedding(
+            distribute_tensor(inp, mesh, [Shard(0)]),
+            dist_weight,
+            scale_grad_by_freq=True,
+        )
+        dist_out.backward(distribute_tensor(grad, mesh, [Shard(0)]))
+        self.assertEqual(dist_weight.grad.full_tensor(), weight.grad)
+
 
 TestEmbeddingOpWithLocalTensor = create_local_tensor_test_class(
     TestEmbeddingOp,
+    base_class=LocalDTensorContinuousTestBase,
 )
 
 if __name__ == "__main__":

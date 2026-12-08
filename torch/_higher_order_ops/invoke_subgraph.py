@@ -27,23 +27,95 @@ from torch._higher_order_ops.utils import (
     register_fake,
     save_values_for_backward,
     saved_values,
+    validate_subgraph_args_types,
 )
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator
 from torch._subclasses.functional_tensor import disable_functional_mode
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
     track_tensor_tree,
 )
 from torch.fx.graph_module import GraphModule
+from torch.fx.immutable_collections import immutable_dict
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.utils._debug_mode import DebugMode
 from torch.utils.checkpoint import _CachedTorchDispatchMode, _CachingTorchDispatchMode
 
 
 invoke_subgraph_counter = 0
+
+
+# Keep this list limited to configs with established region-local semantics: a
+# key qualifies only if the decisions it drives (which kernels are generated
+# and how they are tuned) are made while the region is compiled under its patch
+# (graph passes, lowering, codegen), or are baked into the region's kernels'
+# inductor_meta at codegen. Each entry notes where its value is consumed and
+# any read outside the region's patch; check new keys the same way.
+_SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS = frozenset(
+    {
+        # Read by the region's own scheduler. It only switches combo kernels on
+        # or off: all other combo_kernel* and benchmark_combo_kernel settings,
+        # e.g. combo_kernels_autotune, combo_kernel_max_distance and
+        # combo_kernel_peak_memory_*, are not patchable per region and always
+        # come from the enclosing compile.
+        "combo_kernels",
+        # Read per node while the region is lowered (GraphLowering).
+        "fallback_by_default",
+        # Read during lowering for GEMM autotuning choices, and baked into the
+        # region's kernels' inductor_meta at codegen. Exception: when a kernel
+        # is first autotuned, runtime/benchmarking.py reads the global value to
+        # choose CUDA-graph timing (only with autotune_cudagraph_benchmarking).
+        "max_autotune",
+        # Read only during lowering, post-grad passes and scheduling for GEMM
+        # autotuning choices; never baked into inductor_meta or read at runtime.
+        # Unlike max_autotune, it does not affect pointwise/reduction tuning.
+        "max_autotune_gemm",
+        # Baked into the region's kernels' inductor_meta at codegen. The runtime
+        # heuristics read max_autotune or this key to widen the configs tried
+        # for pointwise, reduction, persistent and split reduction, and
+        # foreach/combo kernels, so True costs compile and runtime for all of
+        # them. False cannot turn off tuning that max_autotune enables, or
+        # pointwise multi-config tuning that triton.autotune_pointwise enables.
+        "max_autotune_pointwise",
+        # Same, for the reduction families only; None follows
+        # max_autotune_pointwise.
+        "max_autotune_reduction",
+    }
+)
+
+
+def _validate_nested_region_inductor_config_patches(
+    patches: dict[str, Any] | None, direction: str | None = None
+) -> None:
+    if patches is None:
+        return
+
+    from torch._inductor import config as inductor_config
+
+    for key in patches:
+        if not hasattr(inductor_config, key):
+            raise ValueError(
+                f"Invalid inductor config key '{key}'. "
+                "Available config keys can be found in torch._inductor.config"
+            )
+        if key not in _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS:
+            context = f"{direction} " if direction is not None else ""
+            raise ValueError(
+                f"Inductor config key '{key}' is not supported in {context}"
+                "nested compile-region options"
+            )
+
+
+def _freeze_nested_region_inductor_config_patches(
+    patches: dict[str, Any] | None,
+) -> immutable_dict[str, Any] | None:
+    if patches is None or isinstance(patches, immutable_dict):
+        return patches
+    return immutable_dict(patches)
 
 
 # During the tracing of the joint graph, we construct this information. This is
@@ -58,7 +130,7 @@ class OutputMetadata:
 
 # This config will be stored in invoke_subgraph HOP node.meta["custom"]["nested_region_config"]
 # as well as the subgraph's gm.meta["nested_region_config"].
-@dataclass
+@dataclass(frozen=True)
 class NestedCompileRegionOptions:
     # A Callable that takes (gm, example_inputs, decompositions=None, **kwargs) as inputs.
     # Returns AOTCompiledArtifact
@@ -77,16 +149,43 @@ class NestedCompileRegionOptions:
     # Otherwise, the nested region will use this decompositions.
     decompositions: dict[str, Any] | None = None
 
-    # Inductor config patches to apply while compiling this nested region through
-    # Inductor's normal invoke_subgraph lowering path. Also used for the backward
-    # unless bw_inductor_config_patches replaces it.
+    # Immutable snapshot of the Inductor config patches to apply while compiling
+    # this nested region. Also used for the backward unless
+    # bw_inductor_config_patches replaces it.
     inductor_config_patches: dict[str, Any] | None = None
 
-    # If set, the full inductor config for the backward subgraph, used instead of
-    # inductor_config_patches (a replacement, not merged with it), mirroring
-    # aot_autograd's separate fw_compiler/bw_compiler. If None, the backward
-    # reuses the forward config.
+    # If set, an immutable snapshot of the full Inductor config for the backward
+    # subgraph, used instead of inductor_config_patches (a replacement, not merged
+    # with it), mirroring aot_autograd's separate fw_compiler/bw_compiler. If None,
+    # the backward reuses the forward config.
     bw_inductor_config_patches: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        fw_patches = _freeze_nested_region_inductor_config_patches(
+            self.inductor_config_patches
+        )
+        bw_patches = _freeze_nested_region_inductor_config_patches(
+            self.bw_inductor_config_patches
+        )
+        object.__setattr__(
+            self,
+            "inductor_config_patches",
+            fw_patches,
+        )
+        object.__setattr__(
+            self,
+            "bw_inductor_config_patches",
+            bw_patches,
+        )
+        self.validate_inductor_config_patches()
+
+    def validate_inductor_config_patches(self) -> None:
+        _validate_nested_region_inductor_config_patches(
+            self.inductor_config_patches, "forward"
+        )
+        _validate_nested_region_inductor_config_patches(
+            self.bw_inductor_config_patches, "backward"
+        )
 
 
 def _extract_nested_region_config(fn):
@@ -275,17 +374,12 @@ class InvokeSubgraphHOP(HigherOrderOperator):
                 f"identifier must be None or a string, got {type(identifier)}"
             )
 
-        if not all(
-            isinstance(
-                o, (torch.Tensor, int, torch.SymInt, torch.Generator, FakeScriptObject)
-            )
-            or is_custom_class(type(o))
-            for o in operands
-            if o is not None
-        ):
-            raise AssertionError(
-                f"invoke_subgraph operands must be a list of tensors/ints/SymInts/Generator, got {operands}"
-            )
+        validate_subgraph_args_types(
+            operands,
+            extra_allowed_types=(torch.Generator, FakeScriptObject, type(None)),
+            is_allowed=lambda o: is_custom_class(type(o)),
+            hop_name="invoke_subgraph",
+        )
 
         # pyrefly: ignore [missing-attribute]
         return super().__call__(subgraph, identifier, *operands)
@@ -458,8 +552,9 @@ def mark_compile_region(
             Warning: this is an experimental feature under development and
             not ready for use yet.
         max_reuse_entries: Maximum number of reuse cache entries per function
-            before raising an error. If this limit is hit, guards keep failing
-            across invocations and hierarchical compilation is not effective.
+            and autocast state before raising an error. If this limit is hit,
+            guards keep failing across invocations and hierarchical compilation
+            is not effective.
     """
 
     def wrap(func):
@@ -626,6 +721,8 @@ def get_output_metadata(subgraph, *operands):
     output_node = next(reversed(subgraph.graph.find_nodes(op="output")))
     output_metadata.num_fw_outs = len(output_node.args[0])
 
+    tensor_out_idxs = []
+
     for idx, output_arg in enumerate(output_node.args[0]):
         if not isinstance(output_arg, torch.fx.Node):
             if isinstance(output_arg, int):
@@ -645,13 +742,22 @@ def get_output_metadata(subgraph, *operands):
             output_metadata.indexes_with_symint.add(idx)
             output_metadata.indexes_with_no_grad.add(idx)
         elif isinstance(val, torch.Tensor):
-            # Check if tensor requires grad from metadata
-            if hasattr(val, "requires_grad") and not val.requires_grad:
-                output_metadata.indexes_with_no_grad.add(idx)
+            tensor_out_idxs.append(idx)
         else:
             # Non-tensor, non-symint (shouldn't happen but be safe)
             output_metadata.indexes_with_no_grad.add(idx)
 
+    # meta["val"] is recorded below autograd, so its requires_grad can't be
+    # trusted (see Note [invariants for node meta 'val']). Which tensor outputs
+    # need a grad is only knowable by execution, and only matters if some
+    # operand requires grad.
+    if tensor_out_idxs and any(
+        isinstance(operand, torch.Tensor) and operand.requires_grad
+        for operand in operands
+    ):
+        return _get_output_metadata_by_execution(subgraph, *operands)
+
+    output_metadata.indexes_with_no_grad.update(tensor_out_idxs)
     return output_metadata
 
 
@@ -736,12 +842,26 @@ def trace_joint_graph_as_bwd(
         # simplifies partitioning work later on.
         return pytree.tree_map(maybe_clone, tuple(grads + list(fw_outs)))
 
+    # The key sets below restore the autocast on and off flags of the forward,
+    # which the forward part of the joint needs. Its backward part needs the
+    # current autocast.
+    backward_pass_autocast = [
+        {"device_type": device, "dtype": torch.get_autocast_dtype(device)}
+        for device in torch._C._autocast_supported_devices()
+        if torch.is_autocast_enabled(device)
+    ]
+
     with suspend_functionalization(), disable_functional_mode():
         with disable_proxy_modes_tracing():
             joint_operands = [_from_fun(arg) for arg in joint_operands]
             with contextlib.ExitStack() as stack:
                 stack.enter_context(
                     torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set),
+                )
+                stack.enter_context(
+                    torch._functorch.config.patch(
+                        backward_pass_autocast=backward_pass_autocast
+                    )
                 )
                 subgraph_decomp_table = _extract_nested_region_config(subgraph)
                 with torch.enable_grad():
@@ -975,7 +1095,9 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                 identifier, suffix, bw_graph, len(primals), filtered_grad_outs
             )
 
-        with _set_invoke_subgraph_call_id(ctx._call_id):
+        # Like the example output run in the proxy mode below, bw_graph already
+        # holds its casts, so the outer autocast must not apply to it again.
+        with _set_invoke_subgraph_call_id(ctx._call_id), torch._C._DisableAutocast():
             grads = invoke_subgraph(
                 bw_graph, f"bw_{identifier}_{suffix}", *primals_and_tangents
             )[: -output_metadata.num_fw_outs]
@@ -1223,11 +1345,17 @@ def _(subgraph, identifier, *operands):
 
 @invoke_subgraph.py_impl(ProxyTorchDispatchMode)
 def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
-    # Check if we have already traced the subgraph.
+    # Check if we have already traced the subgraph. Below pre-dispatch, the
+    # traced graph holds the casts of the active autocast, so it is only reused
+    # under the same autocast state. Non-strict export can give calls under
+    # different states one identifier, since it traces each call on its own.
+    autocast_state = None if proxy_mode.pre_dispatch else _autocast_state()
     graph = None
     invoke_subgraph_cache = get_invoke_subgraph_cache()
     if invoke_subgraph_cache:
-        graph = invoke_subgraph_cache.get_proxy_dispatch_entry(identifier)
+        graph = invoke_subgraph_cache.get_proxy_dispatch_entry(
+            identifier, autocast_state
+        )
 
     if graph is None:
         from torch._dynamo.utils import dynamo_timed
@@ -1272,7 +1400,9 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
                 f"expected proxy_mode.tracer to be torch.fx.Tracer, got {type(proxy_mode.tracer)}"
             )
         if invoke_subgraph_cache:
-            invoke_subgraph_cache.add_proxy_dispatch_entry(identifier, graph)
+            invoke_subgraph_cache.add_proxy_dispatch_entry(
+                identifier, autocast_state, graph
+            )
 
     node_args = (graph, identifier, *operands)
 
@@ -1340,7 +1470,11 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
         if call_id is not None:
             node.meta["custom"]["call_id"] = call_id
 
-    example_out = invoke_subgraph(graph, identifier, *operands)
+    # Unlike a pre-dispatch graph, a graph traced below autocast already holds
+    # its casts, but not the autocast blocks inside the region that chose them.
+    # Running it under the outer autocast would cast ops those blocks excluded.
+    with nullcontext() if proxy_mode.pre_dispatch else torch._C._DisableAutocast():
+        example_out = invoke_subgraph(graph, identifier, *operands)
     return track_tensor_tree(
         example_out, out_proxy, constant=None, tracer=proxy_mode.tracer
     )
@@ -1349,6 +1483,10 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
 def invoke_subgraph_inductor_compile(
     gm, example_inputs, inductor_config_patches=None, **kwargs
 ):
+    _validate_nested_region_inductor_config_patches(inductor_config_patches)
+    if inductor_config_patches is None:
+        inductor_config_patches = {}
+
     from torch._functorch._aot_autograd.runtime_wrappers import (
         SerializableCompiledFunction,
     )
@@ -1365,9 +1503,6 @@ def invoke_subgraph_inductor_compile(
         torch._dynamo.testing._testing_invoke_subgraph_inductor_compile_captured_gms.append(
             copy.deepcopy(gm)
         )
-
-    if inductor_config_patches is None:
-        inductor_config_patches = {}
 
     # Saved tensors flow across the HOP boundary into a separately-compiled bw
     # subgraph whose IR was traced with natural (unpadded) strides. Mark every
@@ -1416,35 +1551,26 @@ def get_invoke_subgraph_compile_options(
     *,
     bw_inductor_config_patches=None,
 ):
-    if fw_inductor_config_patches is None:
-        fw_inductor_config_patches = {"triton.autotune_at_compile_time": True}
+    fw_patches = _freeze_nested_region_inductor_config_patches(
+        fw_inductor_config_patches
+    )
+    if fw_patches is None:
+        fw_patches = immutable_dict()
+    bw_patches = _freeze_nested_region_inductor_config_patches(
+        bw_inductor_config_patches
+    )
 
     # The backward uses bw_inductor_config_patches when set (independently of the
     # forward), otherwise it reuses the forward config.
-    bw_patches = (
-        bw_inductor_config_patches
-        if bw_inductor_config_patches is not None
-        else fw_inductor_config_patches
-    )
-
-    from torch._inductor import config as inductor_config
-
-    # Validate that all config keys exist
-    for patches in (fw_inductor_config_patches, bw_inductor_config_patches):
-        for key in patches or {}:
-            if not hasattr(inductor_config, key):
-                raise ValueError(
-                    f"Invalid inductor config key '{key}' in get_invoke_subgraph_compile_options. "
-                    f"Available config keys can be found in torch._inductor.config"
-                )
+    effective_bw_patches = bw_patches if bw_patches is not None else fw_patches
 
     fw_compiler = functools.partial(
         invoke_subgraph_inductor_compile,
-        inductor_config_patches=fw_inductor_config_patches,
+        inductor_config_patches=fw_patches,
     )
     bw_compiler = functools.partial(
         invoke_subgraph_inductor_compile,
-        inductor_config_patches=bw_patches,
+        inductor_config_patches=effective_bw_patches,
     )
 
     return NestedCompileRegionOptions(
@@ -1452,6 +1578,6 @@ def get_invoke_subgraph_compile_options(
         bw_compiler=bw_compiler,
         partitioner=partitioner,
         decompositions=decompositions,
-        inductor_config_patches=fw_inductor_config_patches,
-        bw_inductor_config_patches=bw_inductor_config_patches,
+        inductor_config_patches=fw_patches,
+        bw_inductor_config_patches=bw_patches,
     )

@@ -56,7 +56,8 @@ static bool g_hipSparseLtSupported = false;
 
 static const std::vector<std::string>& hipSparseLtSupportedArchs() {
 #if ROCM_VERSION >= 71400
-  static const std::vector<std::string> archs = {"gfx950", "gfx942", "gfx1250"};
+  static const std::vector<std::string> archs = {
+      "gfx950", "gfx942", "gfx1250", "gfx1250-strict"};
 #elif ROCM_VERSION >= 71200
   static const std::vector<std::string> archs = {"gfx950", "gfx942"};
 #else
@@ -143,7 +144,6 @@ at::Tensor _cslt_compress(const Tensor& sparse_input) {
       TORCH_CHECK(
           false,
           "Unsupported dtype for cuSPARSELt/hipSparseLt compressed matrix");
-      break;
   }
 
   TORCH_CUDASPARSE_CHECK(cusparseLtStructuredDescriptorInit(
@@ -304,7 +304,6 @@ std::tuple<at::Tensor, int64_t, int64_t, int64_t, int64_t> _cslt_sparse_mm_impl(
       TORCH_CHECK(
           false,
           "Unsupported dtype for cuSPARSELt compressed matrix multiplication.");
-      break;
   }
   ScalarType out_dtype = dense_B.scalar_type();
 #ifdef USE_ROCM
@@ -338,7 +337,6 @@ std::tuple<at::Tensor, int64_t, int64_t, int64_t, int64_t> _cslt_sparse_mm_impl(
           TORCH_CHECK(
               false,
               "Unsupported out_dtype passed, must be one of {fp16, bf16, int32} for int8 inputs");
-          break;
       }
     }
 // cslt 0.6.2+ or hipSparseLt: fp8 output dtype support
@@ -376,7 +374,6 @@ std::tuple<at::Tensor, int64_t, int64_t, int64_t, int64_t> _cslt_sparse_mm_impl(
 #else
               "Unsupported out_dtype passed, must be one of {fp8, fp16, bf16, float32} for fp8 inputs");
 #endif
-          break;
       }
     }
 #endif
