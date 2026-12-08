@@ -4292,7 +4292,6 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             input_tensor,
             group,
             async_op=False,
-            *,
             input_split_sizes=None,
         ):
             if input_split_sizes is None:

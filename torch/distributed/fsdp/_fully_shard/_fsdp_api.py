@@ -193,7 +193,6 @@ class AllGather(Comm):
         input_tensor: torch.Tensor,
         group: dist.ProcessGroup,
         async_op: bool = False,
-        *,
         input_split_sizes: list[int] | None = None,
     ) -> dist.Work | None: ...
 
