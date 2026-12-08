@@ -402,6 +402,36 @@ def get_flat_proxies(fingerprint: InputFingerprint) -> list[Proxy]:
     return flat_proxies
 
 
+def get_arg_alias_pattern(
+    flat_vts: list[tuple[InputTag, VariableTracker]],
+) -> tuple[int, ...]:
+    """For each leaf, the index of the first leaf that holds the same tensor or object.
+
+    A subgraph lifts an input passed twice only once, so it can be reused only
+    by calls that repeat the same inputs. Constants never count as repeated.
+
+    Example:
+
+        region(x, x, blk, blk)    -> (0, 0, 2, 2)
+        region(x, y, blk0, blk1)  -> (0, 1, 2, 3)
+    """
+    first_index: dict[object, int] = {}
+    pattern: list[int] = []
+    for i, (tag, vt) in enumerate(flat_vts):
+        if tag == InputTag.CONSTANT:
+            pattern.append(i)
+            continue
+
+        # Tensors and symnodes match by graph node, as in get_flat_proxies.
+        # Objects match by VT: Dynamo builds one VT per Python object.
+        if tag in (InputTag.TENSOR, InputTag.SYMNODE):
+            key: object = vt.as_proxy().node
+        else:
+            key = id(vt)
+        pattern.append(first_index.setdefault(key, i))
+    return tuple(pattern)
+
+
 @dataclass
 class LiftedUserArg:
     """Lifted arg that came from a user argument (intermediate activation or explicit input)."""
@@ -694,8 +724,9 @@ def is_reusable(
 
     Three-phase check:
     (1) Verify that intermediates (tensor metadata, symnode types, constant
-        values) match the cached input_checks — these are lightweight
-        structural comparisons that don't require source resolution.
+        values) match the cached input_checks, and that the same inputs
+        repeat — these are lightweight structural comparisons that don't
+        require source resolution.
     (2) Check for mutations on the remapped traced_sources — if any source
         the subgraph read has been mutated since the original trace, the
         cached guards would evaluate against stale values.
@@ -730,6 +761,16 @@ def is_reusable(
             "subgraph_reuse: reuse failed -- input count mismatch: cached %d vs current %d",
             len(condition.input_checks),
             len(fingerprint.flat_vts),
+        )
+        return False
+
+    # region(blk0, blk0) lifts blk0's params once, so region(blk1, blk2) can't reuse it.
+    alias_pattern = get_arg_alias_pattern(fingerprint.flat_vts)
+    if alias_pattern != cached_entry.arg_alias_pattern:
+        hc_log.debug(
+            "subgraph_reuse: reuse failed -- repeated inputs differ: cached %s vs current %s",
+            cached_entry.arg_alias_pattern,
+            alias_pattern,
         )
         return False
 
@@ -1032,6 +1073,7 @@ def save_reuse_entry(
         # source replacement mapping (old sources → new sources) to
         # rewrite captured variable sources for the current invocation.
         arg_sources=fingerprint.arg_sources,
+        arg_alias_pattern=get_arg_alias_pattern(fingerprint.flat_vts),
         num_user_outputs=num_user_outputs,
     )
     if condition is not None:
@@ -1434,6 +1476,22 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                     cached.body_name,
                 )
                 fingerprint = build_input_fingerprint(tx, fn_args_vt, kwargs)
+
+                # Stamp-out binds inputs by position. A dropped unsupported leaf or
+                # a different set of repeated inputs would bind the wrong ones.
+                alias_pattern = get_arg_alias_pattern(fingerprint.flat_vts)
+                if fingerprint.has_unknown or alias_pattern != cached.arg_alias_pattern:
+                    raise RuntimeError(
+                        f"reuse_hash_fn returned key {hash_key}, but this call cannot "
+                        f"reuse subgraph '{cached.body_name}' traced for that key. "
+                        f"Has an unsupported input (e.g. an object created in the "
+                        f"compiled function): {fingerprint.has_unknown}. Repeated "
+                        f"inputs (per input, the index of the first input that is the "
+                        f"same tensor or object): {alias_pattern}, traced with "
+                        f"{cached.arg_alias_pattern}. Return a different key for "
+                        f"these inputs."
+                    )
+
                 with dynamo_timed("invoke_subgraph_reuse_stamp_out"):
                     return stamp_out_subgraph(tx, fingerprint, cached)
 

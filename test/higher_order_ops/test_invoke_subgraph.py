@@ -5553,6 +5553,41 @@ class GraphModule(torch.nn.Module):
                 self.assertEqual(res, fn_to_compile(*args))
                 self.assertEqual(count(), expected_traces)
 
+    def test_subgraph_reuse_repeated_args(self):
+        """A region traced with one input in two arg slots is not reused for two different inputs, and vice versa."""
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(8, 8)
+
+        @nested_compile_region
+        def gn_modules(a, b, x):
+            return a.lin(x) + b.lin(x)
+
+        @nested_compile_region
+        def gn_tensors(a, b):
+            return a * 2 + b
+
+        b0, b1, b2 = Block(), Block(), Block()
+        x, y = torch.randn(4, 8), torch.randn(4, 8)
+        for name, fn in (
+            ("modules", lambda x, y: gn_modules(b0, b0, x) + gn_modules(b1, b2, x)),
+            (
+                "modules_reversed",
+                lambda x, y: gn_modules(b1, b2, x) + gn_modules(b0, b0, x),
+            ),
+            ("tensors", lambda x, y: gn_tensors(x, x) + gn_tensors(x, y)),
+            ("tensors_reversed", lambda x, y: gn_tensors(x, y) + gn_tensors(y, y)),
+        ):
+            with self.subTest(name=name):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+                with self._count_speculate_calls() as count:
+                    res = compiled(x, y)
+                self.assertEqual(res, fn(x, y))
+                self.assertEqual(count(), 2)
+
     def test_subgraph_reuse_module_different_instances_retrace(self):
         """Different module instances with different weights require separate traces."""
 
@@ -6635,6 +6670,44 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
                 torch._dynamo.reset()
                 compiled = torch.compile(fn, backend="eager", fullgraph=True)
                 self.assertEqual(compiled(x, dks, blocks), fn(x, dks, blocks))
+
+    def test_reuse_hash_fn_inputs_that_cannot_bind_raise(self):
+        """A key hit whose inputs cannot bind to the traced subgraph raises instead of using the wrong module's params."""
+
+        class Box:
+            pass
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4)
+
+        @nested_compile_region(reuse_hash_fn=lambda obj, block, x: 0)
+        def gn_object(obj, block, x):
+            return block.lin(x)
+
+        @nested_compile_region(reuse_hash_fn=lambda block_a, block_b, x: 0)
+        def gn_pair(block_a, block_b, x):
+            return block_a.lin(x) + block_b.lin(x)
+
+        def fn_in_frame_object(x, box, blocks):
+            # The fingerprint drops the in-frame Box(), so blocks[1] would take box's slot.
+            x = gn_object(box, blocks[0], x)
+            return gn_object(Box(), blocks[1], x)
+
+        def fn_repeated_module(x, box, blocks):
+            # The first call lifts blocks[0]'s params once; the second needs two modules' params.
+            x = gn_pair(blocks[0], blocks[0], x)
+            return gn_pair(blocks[1], blocks[2], x)
+
+        blocks = [Block(), Block(), Block()]
+        x = torch.randn(4)
+        for fn in (fn_in_frame_object, fn_repeated_module):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="eager", fullgraph=True)
+                with self.assertRaisesRegex(RuntimeError, "cannot reuse subgraph"):
+                    compiled(x, Box(), blocks)
 
     def test_reuse_hash_fn_side_effect_allowed(self):
         """Side effects (attribute mutation) should not block reuse with reuse_hash_fn."""
