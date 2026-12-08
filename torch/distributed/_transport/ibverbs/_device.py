@@ -17,7 +17,6 @@ _DEFAULT_MAX_RD_ATOMIC = 16
 
 @dataclass(frozen=True)
 class DeviceCapabilities:
-    hca: str
     port: int
     gid_index: int
     active_mtu: int
@@ -166,7 +165,6 @@ def _query_capabilities(
     )
 
     return DeviceCapabilities(
-        hca=hca,
         port=port,
         gid_index=selected_gid,
         active_mtu=int(port_attr.active_mtu),

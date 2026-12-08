@@ -1,0 +1,820 @@
+from __future__ import annotations
+
+import base64
+import json
+import selectors
+import socket
+import struct
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, TYPE_CHECKING
+
+from .._work import _validate_timeout
+from ._memory import _PeerUrl
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from ._device import DeviceCapabilities
+
+
+_FRAME_HEADER = struct.Struct("!I")
+_MAX_FRAME_BYTES = 64 * 1024
+_MAX_CONCURRENT_HANDSHAKES = 64
+
+
+def _apply_socket_deadline(sock: socket.socket, deadline: float | None) -> None:
+    if deadline is None:
+        sock.settimeout(None)
+        return
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("handshake timed out")
+    sock.settimeout(rem)
+
+
+def _send_frame(
+    sock: socket.socket, payload: dict[str, Any], *, deadline: float | None = None
+) -> None:
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(body) > _MAX_FRAME_BYTES:
+        raise ValueError("handshake frame exceeds maximum size")
+    _apply_socket_deadline(sock, deadline)
+    sock.sendall(_FRAME_HEADER.pack(len(body)) + body)
+
+
+def _recv_frame(
+    sock: socket.socket, *, deadline: float | None = None
+) -> dict[str, Any]:
+    def recv_exact(size: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < size:
+            _apply_socket_deadline(sock, deadline)
+            chunk = sock.recv(size - len(buf))
+            if not chunk:
+                raise ConnectionError("peer closed handshake socket unexpectedly")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    (length,) = _FRAME_HEADER.unpack(recv_exact(_FRAME_HEADER.size))
+    if length == 0 or length > _MAX_FRAME_BYTES:
+        raise ValueError(f"invalid handshake frame length: {length}")
+    value = json.loads(recv_exact(length).decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("invalid handshake payload")
+    return value
+
+
+def _shutdown_socket(sock: socket.socket) -> None:
+    # Only shut down cross-thread; the thread holding ``with sock:`` owns FD close.
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _bind_listen_socket(
+    family: int, addr: Any, *, dual_stack: bool = False
+) -> socket.socket:
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if dual_stack:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        sock.bind(addr)
+        sock.listen(128)
+        sock.setblocking(False)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _create_listen_socket(host: str) -> socket.socket:
+    try:
+        infos = socket.getaddrinfo(
+            host.strip("[]"), 0, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST
+        )
+    except OSError:
+        infos = None
+    if infos:
+        return _bind_listen_socket(infos[0][0], infos[0][4])
+    if socket.has_ipv6:
+        try:
+            return _bind_listen_socket(socket.AF_INET6, ("::", 0), dual_stack=True)
+        except OSError:
+            pass
+    return _bind_listen_socket(socket.AF_INET, ("0.0.0.0", 0))
+
+
+def _connect_tcp_socket(
+    host: str,
+    port: int,
+    *,
+    deadline: float | None,
+    on_socket: Any = None,
+) -> socket.socket:
+    last_error: OSError | None = None
+    infos = socket.getaddrinfo(host.strip("[]"), port, type=socket.SOCK_STREAM)
+    for idx, (family, socktype, proto, _, sockaddr) in enumerate(infos):
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            remaining = len(infos) - idx
+            attempt_deadline = deadline
+            if deadline is not None and remaining > 1:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("handshake timed out")
+                attempt_deadline = time.monotonic() + rem / remaining
+            _apply_socket_deadline(sock, attempt_deadline)
+            if on_socket is not None:
+                on_socket(sock, True)
+            sock.connect(sockaddr)
+            return sock
+        except BaseException as error:
+            if on_socket is not None and sock is not None:
+                on_socket(sock, False)
+            if sock is not None:
+                sock.close()
+            if isinstance(error, OSError):
+                last_error = error
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"could not resolve handshake address {host!r}:{port}")
+
+
+def _close_qp_handles(qp: Any, send_cq: Any, recv_cq: Any) -> None:
+    for handle in (qp, send_cq, recv_cq):
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+
+def _create_rc_qp(
+    ib: Any, context: Any, pd: Any, caps: DeviceCapabilities
+) -> tuple[Any, Any, Any, Any]:
+    send_cq: Any = None
+    recv_cq: Any = None
+    qp: Any = None
+    try:
+        send_cq = context.create_cq(caps.cq_depth)
+        recv_cq = context.create_cq(16)
+        qp = pd.create_qp(
+            ib.QPInitAttr(
+                send_cq=send_cq,
+                recv_cq=recv_cq,
+                qp_type=ib.QPType.RC,
+                max_send_wr=caps.queue_depth,
+                max_recv_wr=1,
+                max_send_sge=1,
+                max_recv_sge=1,
+                sq_sig_all=False,
+            )
+        )
+        info = ib.local_qp_info(qp, caps.port_attr, caps.gid_obj, port=caps.port)
+    except Exception:
+        _close_qp_handles(qp, send_cq, recv_cq)
+        raise
+    return qp, send_cq, recv_cq, info
+
+
+def _connect_rc_qp(
+    qp: Any,
+    remote: Any,
+    caps: DeviceCapabilities,
+    *,
+    access: int,
+    max_rd_atomic: int,
+) -> None:
+    mtu = min(caps.active_mtu, int(remote.mtu))
+    qp.to_init(caps.port, access)
+    qp.to_rtr(
+        remote,
+        sgid_index=caps.gid_index,
+        mtu=mtu,
+        max_dest_rd_atomic=max_rd_atomic,
+    )
+    qp.to_rts(0, max_rd_atomic=max_rd_atomic)
+
+
+class _Peer:
+    """Single-QP per-peer RC connection."""
+
+    def __init__(self, engine_id: str, qp: Any, send_cq: Any, recv_cq: Any) -> None:
+        self.engine_id = engine_id
+        self.qp: Any = qp
+        self.send_cq: Any = send_cq
+        self.recv_cq: Any = recv_cq
+        self.failed = False
+        self.error: Exception | None = None
+        self.closed = False
+        self.lock = threading.Lock()
+
+    def check_healthy(self) -> None:
+        with self.lock:
+            if self.closed or self.qp is None:
+                raise RuntimeError("peer connection is closed")
+            if self.failed:
+                raise RuntimeError(f"peer {self.engine_id} failed") from self.error
+
+    def post_send(self, wr: Any) -> None:
+        with self.lock:
+            if self.closed or self.qp is None:
+                raise RuntimeError("peer connection is closed")
+            if self.failed:
+                raise RuntimeError(f"peer {self.engine_id} failed") from self.error
+            self.qp.post_send(wr)
+
+    def mark_failed(self, error: Exception, ib: Any = None) -> None:
+        attr_mask = getattr(ib, "QPAttrMask", None)
+        qp_state = getattr(ib, "QPState", None)
+        with self.lock:
+            if not self.failed:
+                self.error = error
+                self.failed = True
+            qp = self.qp
+            if qp is not None and attr_mask is not None and qp_state is not None:
+                modify = getattr(qp, "modify", None)
+                if callable(modify):
+                    try:
+                        modify(attr_mask.STATE, qp_state=qp_state.ERR)
+                    except Exception:
+                        pass
+
+    def close(self) -> None:
+        first_error: Exception | None = None
+        with self.lock:
+            handles = [self.qp, self.send_cq, self.recv_cq]
+            for idx, handle in enumerate(handles):
+                if handle is None or (idx > 0 and handles[0] is not None):
+                    continue
+                try:
+                    handle.close()
+                    handles[idx] = None
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+            self.qp, self.send_cq, self.recv_cq = handles
+            if all(h is None for h in handles):
+                self.closed = True
+        if first_error is not None:
+            raise first_error
+
+
+class _ConnectionManager:
+    """Manages per-peer RC QPs and the TCP QP-exchange handshake side channel."""
+
+    def __init__(
+        self,
+        ib: Any,
+        context: Any,
+        pd: Any,
+        caps: DeviceCapabilities,
+        *,
+        engine_id: str,
+        host: str,
+        timeout: float,
+        access_flags: int,
+        lock: threading.RLock | None = None,
+    ) -> None:
+        self._ib = ib
+        self._context = context
+        self._pd = pd
+        self._caps = caps
+        self._engine_id = engine_id
+        self._host = host
+        self._timeout = timeout
+        self._access_flags = access_flags
+        self.lock = threading.RLock() if lock is None else lock
+        self._peer_cv = threading.Condition(self.lock)
+        self._peers: dict[str, _Peer] = {}
+        self._connecting: set[str] = set()
+        self._inbound_connecting: set[str] = set()
+        self._handshake_threads: set[threading.Thread] = set()
+        self._handshake_socks: set[socket.socket] = set()
+        self._bound_url: bytes | None = None
+        self._listen_sock: socket.socket | None = None
+        self._wake_r: socket.socket | None = None
+        self._wake_w: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._closing = False
+        self._closed = False
+
+    def _ensure_open(self) -> None:
+        if self._closed or self._closing:
+            raise RuntimeError("transport is closed")
+
+    @contextmanager
+    def _locked(self, timeout: float | None = None) -> Iterator[None]:
+        effective = self._timeout if timeout is None else timeout
+        _validate_timeout(effective)
+        if not self.lock.acquire(timeout=effective):
+            raise TimeoutError("transport lock wait timed out")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    def get_peer(self, engine_id: str) -> _Peer | None:
+        with self.lock:
+            return self._peers.get(engine_id)
+
+    def has_peers(self) -> bool:
+        with self.lock:
+            return (
+                not self._closed
+                and not self._closing
+                and any(
+                    peer_id not in self._inbound_connecting for peer_id in self._peers
+                )
+            )
+
+    def bind(self, *, timeout: float | None = None) -> bytes:
+        with self._locked(timeout):
+            self._ensure_open()
+            if self._bound_url is not None:
+                return self._bound_url
+            sock: socket.socket | None = None
+            wake_r: socket.socket | None = None
+            wake_w: socket.socket | None = None
+            try:
+                sock = _create_listen_socket(self._host)
+                listen_port = sock.getsockname()[1]
+                wake_r, wake_w = socket.socketpair()
+                wake_r.setblocking(False)
+                wake_w.setblocking(False)
+                bound_url = _PeerUrl(
+                    engine_id=self._engine_id,
+                    host=self._host,
+                    port=listen_port,
+                ).serialize()
+                accept_thread = threading.Thread(
+                    target=self._accept_loop,
+                    args=(sock, wake_r),
+                    name="ibverbs-accept",
+                    daemon=True,
+                )
+                accept_thread.start()
+            except Exception:
+                for handle in (sock, wake_r, wake_w):
+                    if handle is not None:
+                        handle.close()
+                raise
+
+            self._listen_sock = sock
+            self._wake_r, self._wake_w = wake_r, wake_w
+            self._bound_url = bound_url
+            self._accept_thread = accept_thread
+            return self._bound_url
+
+    def _accept_loop(self, listen_sock: socket.socket, wake_r: socket.socket) -> None:
+        selector = selectors.DefaultSelector()
+        selector.register(listen_sock, selectors.EVENT_READ, data="accept")
+        selector.register(wake_r, selectors.EVENT_READ, data="wake")
+        try:
+            while True:
+                for key, _ in selector.select():
+                    if key.data == "wake":
+                        return
+                    while True:
+                        try:
+                            conn, _ = listen_sock.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            if self._closing or self._closed:
+                                return
+                            break
+                        with self.lock:
+                            if (
+                                self._closing
+                                or self._closed
+                                or len(self._handshake_threads)
+                                >= _MAX_CONCURRENT_HANDSHAKES
+                            ):
+                                conn.close()
+                                continue
+                            worker = threading.Thread(
+                                target=self._handle_inbound,
+                                args=(conn,),
+                                name="ibverbs-handshake",
+                                daemon=True,
+                            )
+                            try:
+                                worker.start()
+                            except Exception:
+                                conn.close()
+                                continue
+                            self._handshake_socks.add(conn)
+                            self._handshake_threads.add(worker)
+        finally:
+            selector.close()
+
+    def _handle_inbound(self, conn: socket.socket) -> None:
+        deadline = time.monotonic() + self._timeout
+        qp = send_cq = recv_cq = None
+        installed = False
+        remote_id: str | None = None
+        tracked_inbound = False
+        try:
+            with conn:
+                try:
+                    req = _recv_frame(conn, deadline=deadline)
+                    req_id = req.get("engine_id")
+                    remote_rd_atomic = req.get("max_rd_atomic", 1)
+                    qp_b64 = req.get("qp")
+                    if (
+                        req.get("v") != 1
+                        or not isinstance(req_id, str)
+                        or not req_id
+                        or not isinstance(remote_rd_atomic, int)
+                        or remote_rd_atomic <= 0
+                        or not isinstance(qp_b64, str)
+                    ):
+                        _send_frame(
+                            conn,
+                            {"v": 1, "error": "invalid handshake request"},
+                            deadline=deadline,
+                        )
+                        return
+                    if req_id == self._engine_id:
+                        _send_frame(
+                            conn,
+                            {"v": 1, "error": "cannot connect to self over TCP"},
+                            deadline=deadline,
+                        )
+                        return
+                    remote_id = req_id
+                    remote_info = self._ib.QPInfo.from_bytes(
+                        base64.b64decode(qp_b64, validate=True)
+                    )
+                    eff_rd_atomic = max(
+                        1, min(self._caps.max_rd_atomic, remote_rd_atomic)
+                    )
+                    reject: dict[str, Any] | None = None
+                    local_info: Any = None
+                    with self.lock:
+                        if self._closing or self._closed:
+                            reject = {"v": 1, "error": "peer transport is closed"}
+                        elif remote_id in self._peers:
+                            reject = {"v": 1, "status": "already_connected"}
+                        elif (
+                            remote_id in self._connecting
+                            and self._engine_id < remote_id
+                        ):
+                            reject = {"v": 1, "status": "yield"}
+                        elif remote_id in self._inbound_connecting:
+                            reject = {"v": 1, "status": "busy"}
+                        else:
+                            self._inbound_connecting.add(remote_id)
+                            tracked_inbound = True
+                            qp, send_cq, recv_cq, local_info = _create_rc_qp(
+                                self._ib, self._context, self._pd, self._caps
+                            )
+                    if reject is not None:
+                        _send_frame(conn, reject, deadline=deadline)
+                        return
+
+                    _connect_rc_qp(
+                        qp,
+                        remote_info,
+                        self._caps,
+                        access=self._access_flags,
+                        max_rd_atomic=eff_rd_atomic,
+                    )
+                    _send_frame(
+                        conn,
+                        {
+                            "v": 1,
+                            "engine_id": self._engine_id,
+                            "max_rd_atomic": eff_rd_atomic,
+                            "qp": base64.b64encode(local_info.to_bytes()).decode(
+                                "ascii"
+                            ),
+                        },
+                        deadline=deadline,
+                    )
+                    ack = _recv_frame(conn, deadline=deadline)
+                    if ack.get("v") != 1 or ack.get("status") != "ready":
+                        return
+                    peer = _Peer(remote_id, qp, send_cq, recv_cq)
+                    final_reply: dict[str, Any]
+                    with self.lock:
+                        if self._closing or self._closed:
+                            final_reply = {"v": 1, "error": "peer transport is closed"}
+                        elif remote_id in self._peers:
+                            final_reply = {"v": 1, "status": "already_connected"}
+                        else:
+                            self._peers[remote_id] = peer
+                            installed = True
+                            final_reply = {"v": 1, "status": "ok"}
+                    try:
+                        _send_frame(conn, final_reply, deadline=deadline)
+                    except Exception:
+                        if installed:
+                            with self.lock:
+                                if self._peers.get(remote_id) is peer:
+                                    del self._peers[remote_id]
+                            try:
+                                peer.close()
+                            except Exception:
+                                pass
+                        raise
+                except Exception as error:
+                    try:
+                        _send_frame(
+                            conn, {"v": 1, "error": str(error)}, deadline=deadline
+                        )
+                    except (OSError, ValueError):
+                        pass
+        finally:
+            if not installed:
+                _close_qp_handles(qp, send_cq, recv_cq)
+            with self.lock:
+                if tracked_inbound and remote_id is not None:
+                    self._inbound_connecting.discard(remote_id)
+                self._handshake_socks.discard(conn)
+                self._handshake_threads.discard(threading.current_thread())
+                self._peer_cv.notify_all()
+
+    def _connect_self_locked(self) -> int:
+        if self._engine_id in self._peers:
+            return 0
+        qp, send_cq, recv_cq, info = _create_rc_qp(
+            self._ib, self._context, self._pd, self._caps
+        )
+        try:
+            _connect_rc_qp(
+                qp,
+                info,
+                self._caps,
+                access=self._access_flags,
+                max_rd_atomic=self._caps.max_rd_atomic,
+            )
+        except Exception:
+            _close_qp_handles(qp, send_cq, recv_cq)
+            raise
+        self._peers[self._engine_id] = _Peer(self._engine_id, qp, send_cq, recv_cq)
+        self._peer_cv.notify_all()
+        return 0
+
+    def _wait_for_peer_locked(self, remote_id: str, deadline: float) -> None:
+        while remote_id not in self._peers or remote_id in self._inbound_connecting:
+            self._ensure_open()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timed out waiting for peer connection")
+            self._peer_cv.wait(timeout=rem)
+
+    def connect(self, peer_url: bytes, *, timeout: float | None = None) -> int:
+        _validate_timeout(timeout)
+        timeout = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        with self._locked(timeout):
+            self._ensure_open()
+            parsed = _PeerUrl.deserialize(peer_url)
+            remote_id = parsed.engine_id
+            if remote_id == self._engine_id:
+                return self._connect_self_locked()
+            while (
+                remote_id in self._connecting or remote_id in self._inbound_connecting
+            ):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("timed out waiting for peer connection")
+                self._peer_cv.wait(timeout=rem)
+                self._ensure_open()
+            if remote_id in self._peers:
+                return 0
+            self._connecting.add(remote_id)
+
+        qp = send_cq = recv_cq = None
+        sock: socket.socket | None = None
+        installed = False
+        wait_inbound = False
+
+        def track_sock(candidate: socket.socket, add: bool) -> None:
+            with self.lock:
+                if add:
+                    self._ensure_open()
+                    self._handshake_socks.add(candidate)
+                else:
+                    self._handshake_socks.discard(candidate)
+
+        try:
+            while True:
+                with self.lock:
+                    self._ensure_open()
+                    if (
+                        remote_id in self._peers
+                        and remote_id not in self._inbound_connecting
+                    ):
+                        return 0
+                    qp, send_cq, recv_cq, local_info = _create_rc_qp(
+                        self._ib, self._context, self._pd, self._caps
+                    )
+                retry_busy = False
+                try:
+                    with _connect_tcp_socket(
+                        parsed.host,
+                        parsed.port,
+                        deadline=deadline,
+                        on_socket=track_sock,
+                    ) as conn_sock:
+                        sock = conn_sock
+                        _send_frame(
+                            conn_sock,
+                            {
+                                "v": 1,
+                                "engine_id": self._engine_id,
+                                "max_rd_atomic": self._caps.max_rd_atomic,
+                                "qp": base64.b64encode(local_info.to_bytes()).decode(
+                                    "ascii"
+                                ),
+                            },
+                            deadline=deadline,
+                        )
+                        resp = _recv_frame(conn_sock, deadline=deadline)
+                        if resp.get("v") != 1:
+                            raise RuntimeError("unsupported handshake protocol version")
+                        status = resp.get("status")
+                        if status == "busy":
+                            retry_busy = True
+                        elif status in ("already_connected", "yield"):
+                            wait_inbound = True
+                        else:
+                            if "error" in resp:
+                                raise RuntimeError(
+                                    f"peer rejected handshake: {resp['error']}"
+                                )
+                            if resp.get("engine_id") != remote_id:
+                                raise RuntimeError(
+                                    "handshake engine_id mismatch: peer URL may be stale"
+                                )
+                            resp_rd_atomic = resp.get("max_rd_atomic", 1)
+                            qp_b64 = resp.get("qp")
+                            if (
+                                not isinstance(resp_rd_atomic, int)
+                                or resp_rd_atomic <= 0
+                                or not isinstance(qp_b64, str)
+                            ):
+                                raise RuntimeError("invalid handshake response")
+                            eff_rd_atomic = max(
+                                1, min(self._caps.max_rd_atomic, resp_rd_atomic)
+                            )
+                            remote_info = self._ib.QPInfo.from_bytes(
+                                base64.b64decode(qp_b64, validate=True)
+                            )
+                            _connect_rc_qp(
+                                qp,
+                                remote_info,
+                                self._caps,
+                                access=self._access_flags,
+                                max_rd_atomic=eff_rd_atomic,
+                            )
+                            _send_frame(
+                                conn_sock,
+                                {"v": 1, "status": "ready"},
+                                deadline=deadline,
+                            )
+                            done = _recv_frame(conn_sock, deadline=deadline)
+                            if done.get("v") != 1:
+                                raise RuntimeError(
+                                    "unsupported handshake protocol version"
+                                )
+                            done_status = done.get("status")
+                            if done_status == "already_connected":
+                                wait_inbound = True
+                            elif done_status != "ok":
+                                raise RuntimeError(
+                                    done.get(
+                                        "error", "peer failed to finalize handshake"
+                                    )
+                                )
+                            else:
+                                peer = _Peer(remote_id, qp, send_cq, recv_cq)
+                                replaced: _Peer | None = None
+                                with self.lock:
+                                    self._ensure_open()
+                                    replaced = self._peers.get(remote_id)
+                                    self._peers[remote_id] = peer
+                                    installed = True
+                                    self._peer_cv.notify_all()
+                                if replaced is not None:
+                                    try:
+                                        replaced.close()
+                                    except Exception:
+                                        pass
+                except OSError as error:
+                    if self._closing or self._closed:
+                        raise RuntimeError("transport is closed") from error
+                    raise
+                finally:
+                    if sock is not None:
+                        track_sock(sock, False)
+                        sock = None
+                if not retry_busy:
+                    break
+                _close_qp_handles(qp, send_cq, recv_cq)
+                qp = send_cq = recv_cq = None
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("handshake timed out")
+                time.sleep(min(0.01, rem))
+            if wait_inbound:
+                with self.lock:
+                    self._wait_for_peer_locked(remote_id, deadline)
+        finally:
+            if not installed:
+                _close_qp_handles(qp, send_cq, recv_cq)
+            with self.lock:
+                self._connecting.discard(remote_id)
+                self._peer_cv.notify_all()
+        return 0
+
+    def begin_close(self) -> None:
+        self._closing = True
+        with self.lock:
+            self._peer_cv.notify_all()
+
+    def drain_handshakes(self) -> None:
+        with self.lock:
+            self._closing = True
+            self._peer_cv.notify_all()
+            if self._wake_w is not None:
+                try:
+                    self._wake_w.send(b"\x01")
+                except OSError:
+                    pass
+            accept_thread = self._accept_thread
+
+        if (
+            accept_thread is not None
+            and accept_thread is not threading.current_thread()
+        ):
+            accept_thread.join()
+
+        with self.lock:
+            listen_sock, wake_r, wake_w = (
+                self._listen_sock,
+                self._wake_r,
+                self._wake_w,
+            )
+            self._listen_sock = self._wake_r = self._wake_w = None
+            self._accept_thread = None
+        for handle in (listen_sock, wake_r, wake_w):
+            if handle is not None:
+                handle.close()
+
+        while True:
+            with self.lock:
+                socks = list(self._handshake_socks)
+                threads = [
+                    t
+                    for t in self._handshake_threads
+                    if t is not threading.current_thread()
+                ]
+            for sock in socks:
+                _shutdown_socket(sock)
+            for thread in threads:
+                thread.join()
+            with self.lock:
+                if not self._connecting and not [
+                    t
+                    for t in self._handshake_threads
+                    if t is not threading.current_thread()
+                ]:
+                    break
+                if self._connecting:
+                    self._peer_cv.wait(timeout=0.05)
+
+    def close_peers(self) -> Exception | None:
+        first_error: Exception | None = None
+        with self.lock:
+            peer_items = list(self._peers.items())
+        for peer_id, peer in peer_items:
+            try:
+                peer.close()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+                continue
+            with self.lock:
+                self._peers.pop(peer_id, None)
+        with self.lock:
+            if not self._peers:
+                self._closed = True
+        return first_error
+
+    def close(self) -> None:
+        self.drain_handshakes()
+        error = self.close_peers()
+        if error is not None:
+            raise error

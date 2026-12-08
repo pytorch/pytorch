@@ -12,8 +12,6 @@ if TYPE_CHECKING:
 
     import torch
 
-    from ._transport import IBVerbsTransport
-
 
 @dataclass(frozen=True)
 class IBVerbsRemoteBuffer(_WireDescriptor):
@@ -41,6 +39,8 @@ class IBVerbsRemoteBuffer(_WireDescriptor):
             1 << 64
         ):
             raise ValueError("remote buffer address range exceeds 64-bit space")
+        if fields["rkey"] >= (1 << 32):
+            raise ValueError("remote buffer rkey exceeds 32-bit space")
 
     @property
     def peer_id(self) -> str:
@@ -134,9 +134,7 @@ class IBVerbsMutableMemoryView(IBVerbsMemoryView):
 class IBVerbsMemory:
     """A tensor registered with an ibverbs transport."""
 
-    def __init__(
-        self, transport: IBVerbsTransport, registration: _Registration
-    ) -> None:
+    def __init__(self, transport: Any, registration: _Registration) -> None:
         self._transport = transport
         self._registration = registration
 
