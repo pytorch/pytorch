@@ -384,6 +384,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 "mesh_name": list(meshes),
                 "padded": [False, True],
                 "all_reduce_hook": [False, True],
+                "reduce_buffers_in_current_stream": [False, True],
             },
             functools.partial(self._test_sharded_grads_on_current_stream, meshes),
         )
@@ -395,6 +396,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         mesh_name: str,
         padded: bool,
         all_reduce_hook: bool,
+        reduce_buffers_in_current_stream: bool,
     ):
         if all_reduce_hook and mesh_name == "fsdp":
             return
@@ -420,6 +422,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         for layer in model:
             fully_shard(layer, **fsdp_kwargs)
         fully_shard(model, **fsdp_kwargs)
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         if all_reduce_hook:
             for layer in model:
                 layer.set_all_reduce_hook(lambda tensor: None)
@@ -449,15 +452,21 @@ class TestFullyShardMemory(FSDPTestContinuous):
                         if 0 <= ptr - s["address"] < s["total_size"]
                     )
                     self.assertNotEqual(segment["stream"], current_stream)
-        # The gradients come from current-stream blocks, so they can reuse
-        # memory freed there, e.g. activations
+        # With the option, the gradients come from current-stream blocks, so
+        # they can reuse memory freed there, e.g. activations. Without it, they
+        # stay on FSDP's streams.
         segments = torch.cuda.memory_snapshot()
+        current_stream = torch.cuda.current_stream().cuda_stream
         for param in model.parameters():
             ptr = param.grad.to_local().data_ptr()
             (segment,) = (
                 s for s in segments if 0 <= ptr - s["address"] < s["total_size"]
             )
-            self.assertEqual(segment["stream"], torch.cuda.current_stream().cuda_stream)
+            self.assertEqual(
+                segment["stream"] == current_stream, reduce_buffers_in_current_stream
+            )
+        if not reduce_buffers_in_current_stream:
+            return
         # Without an all-reduce, so do the temporaries: nothing is allocated on
         # the reduce-scatter stream. A cast buffer whose gradients all need
         # padding stays there.

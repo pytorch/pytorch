@@ -17,6 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import (
 from torch.distributed.tensor import DTensor
 
 from ._fsdp_api import _ReduceOp
+from ._fsdp_common import _to_dtype_if_needed
 from ._fsdp_param import FSDPParam, ShardedState
 
 
@@ -678,6 +679,7 @@ def foreach_reduce(
     *,
     prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
     all_reduce_comm: AllReduce = DefaultAllReduce(),
+    reduce_buffers_in_current_stream: bool = False,
 ) -> tuple[
     torch.Tensor | list[torch.Tensor],
     torch.Event,
@@ -742,7 +744,7 @@ def foreach_reduce(
             reduce_dtype,
             device,
             div_factors,
-            has_grad_hooks,
+            reduce_buffers_in_current_stream and not has_grad_hooks,
         )
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -774,10 +776,11 @@ def foreach_reduce(
     del copy_in
     unsharded_grads.clear()
     # Note [Reduce buffers on the current stream]: the caching allocator reuses a
-    # block only on the stream that allocated it. So the reduce output and the
-    # cast and padding copies go on the current stream, where they can reuse
-    # blocks it freed, e.g. activations, when a state holds them until the
-    # current stream waits on the post-reduce event:
+    # block only on the stream that allocated it. With
+    # reduce_buffers_in_current_stream, the reduce output and the cast and
+    # padding copies go on the current stream, where they can reuse blocks it
+    # freed, e.g. activations, when a state holds them until the current stream
+    # waits on the post-reduce event:
     # - Without an all-reduce, an all-reduce hook, or post-accumulate-grad
     #   hooks, the ReduceScatterState holds them all. It is released at the next
     #   group's post_backward, so with hooks (e.g. optimizer in backward) that
@@ -788,9 +791,11 @@ def foreach_reduce(
     #   post-accumulate-grad hooks), since holding a temporary until the
     #   group's next post_backward costs memory.
     # CPU offload keeps all of them on the comm streams.
-    no_offload = not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
+    on_current_stream = reduce_buffers_in_current_stream and not any(
+        fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
+    )
     held_by_reduce_scatter_state = (
-        no_offload
+        on_current_stream
         and all_reduce_group is None
         and all_reduce_hook is None
         and not has_grad_hooks
@@ -798,7 +803,7 @@ def foreach_reduce(
     # A partial reduce returns before the all-reduce and holds no state
     partial_reduce = all_reduce_group is not None and not all_reduce_grads
     held_by_all_reduce_state = (
-        no_offload
+        on_current_stream
         and not partial_reduce
         and (all_reduce_group is not None or all_reduce_hook is not None)
     )
@@ -1001,7 +1006,7 @@ def _reduce_single_rank(
     reduce_dtype: torch.dtype,
     device: torch.device,
     div_factors: list[float],
-    has_grad_hooks: bool,
+    casts_on_current_stream: bool,
 ) -> tuple[
     list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
 ]:
@@ -1010,7 +1015,8 @@ def _reduce_single_rank(
     without the reduce-scatter buffers. Each gradient takes the casts and
     divisions of the buffered path, so the results match it bitwise. Returns the
     reduce-dtype copies of the gradients, which the reduce-scatter stream reads,
-    and the casts on the current stream in place of the reduce-scatter input.
+    and with ``casts_on_current_stream`` the casts, in place of the
+    reduce-scatter input.
     """
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -1021,9 +1027,8 @@ def _reduce_single_rank(
         for grad in unsharded_grads
     ]
     unsharded_grads.clear()
-    # See Note [Reduce buffers on the current stream]: the returned state holds
-    # the casts on the current stream
-    casts_on_current_stream = not has_grad_hooks
+    # See Note [Reduce buffers on the current stream]: with
+    # casts_on_current_stream, the returned state holds the casts
     held_buffers = list(reduce_grads)
     reduce_scatter_stream.wait_stream(current_stream)
     with device_handle.stream(reduce_scatter_stream):
@@ -1034,18 +1039,27 @@ def _reduce_single_rank(
             reduce_grad = reduce_grad.view(fsdp_param.sharded_size)
             for factor in div_factors:
                 reduce_grad.div_(factor)
-            new_sharded_grad = reduce_grad
-            if fsdp_param.sharded_grad_dtype not in (None, reduce_grad.dtype):
+            if casts_on_current_stream and fsdp_param.sharded_grad_dtype not in (
+                None,
+                reduce_grad.dtype,
+            ):
                 new_sharded_grad = _copy_to_new_buffer(
                     reduce_grad,
                     fsdp_param.sharded_grad_dtype,
-                    current_stream
-                    if casts_on_current_stream
-                    else reduce_scatter_stream,
+                    current_stream,
                     current_stream,
                 )
-                if casts_on_current_stream:
-                    held_buffers.append(new_sharded_grad)
+                held_buffers.append(new_sharded_grad)
+            else:
+                new_sharded_grad = _to_dtype_if_needed(
+                    reduce_grad, fsdp_param.sharded_grad_dtype
+                )
+                if (
+                    fsdp_param.sharded_param.grad is None
+                    and new_sharded_grad is not reduce_grad
+                ):
+                    # Allocated in the reduce-scatter stream and used in the current one
+                    record_grad_output_stream(new_sharded_grad, current_stream)
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish

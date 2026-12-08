@@ -136,6 +136,11 @@ both ``AG(a,d)`` and ``RS(c)`` overlap with compute. This pipelining is why
 the recommended pattern is to apply ``fully_shard`` bottom-up to each layer
 before applying it to the root.
 
+The reduce-scatter outputs and the sharded gradients are allocated on the RS
+stream. ``set_reduce_buffers_in_current_stream`` allocates them on the current
+stream instead, so they can reuse memory freed there, e.g. by activations. The
+reduce-scatters still run on the RS stream.
+
 To control the size of each communication group, choose which modules to wrap:
 wrapping more fine-grained modules produces smaller, more overlappable groups
 (similar to smaller DDP buckets), while wrapping fewer modules produces larger

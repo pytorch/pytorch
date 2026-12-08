@@ -325,6 +325,9 @@ class FSDPParamGroup:
         # overridden to only do explicit prefetching and avoid inter-stream
         # fragmentation from using separate unshard streams
         self.unshard_async_op: bool = False
+        # Whether to allocate the gradient reduction buffers on the current
+        # stream, see Note [Reduce buffers on the current stream]
+        self.reduce_buffers_in_current_stream: bool = False
         # Whether to unshard in backward: can be overridden by the user if the
         # parameters in this group are not needed for backward (e.g. embedding)
         self.unshard_in_backward: bool = True
@@ -637,15 +640,16 @@ class FSDPParamGroup:
         if self._all_gather_result is not None:
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
-        if self._post_reduce_event is not None:
-            current_stream.wait_event(self._post_reduce_event)
+        post_reduce_event = self._post_reduce_event
+        if post_reduce_event is not None:
+            current_stream.wait_event(post_reduce_event)
             self._post_reduce_event = None
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
         ):
             current_stream.wait_event(self._all_reduce_state.event)
-        self._all_reduce_state = None
+        self._release_all_reduce_state(post_reduce_event)
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -864,6 +868,7 @@ class FSDPParamGroup:
                     self.force_sum_reduction_for_comms,
                     prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
                     all_reduce_comm=self._all_reduce_comm,
+                    reduce_buffers_in_current_stream=self.reduce_buffers_in_current_stream,
                 )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
@@ -924,12 +929,8 @@ class FSDPParamGroup:
                     )
 
     def finalize_backward(self):
-        # The stream that waits for the gradient reduction may differ from the
-        # one that owns the held buffers
-        if self._all_reduce_state is not None and self._post_reduce_event is not None:
-            self._all_reduce_state.allocation_stream.wait_event(self._post_reduce_event)
+        self._release_all_reduce_state(self._post_reduce_event)
         self._post_reduce_event = None
-        self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
                 fsdp_param.grad_offload_event.synchronize()
@@ -1092,14 +1093,26 @@ class FSDPParamGroup:
         return repacked_output
 
     def _wait_for_post_backward(self):
-        if self._post_reduce_event is not None:
-            self.device_handle.current_stream().wait_event(self._post_reduce_event)
+        post_reduce_event = self._post_reduce_event
+        if post_reduce_event is not None:
+            self.device_handle.current_stream().wait_event(post_reduce_event)
             self._post_reduce_event = None
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
         ):
             self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
+        self._release_all_reduce_state(post_reduce_event)
+
+    def _release_all_reduce_state(self, post_reduce_event: torch.Event | None):
+        # The held buffers return to the pool of the stream that allocated them,
+        # which may differ from the current stream
+        if (
+            self.reduce_buffers_in_current_stream
+            and self._all_reduce_state is not None
+            and post_reduce_event is not None
+        ):
+            self._all_reduce_state.allocation_stream.wait_event(post_reduce_event)
         self._all_reduce_state = None
 
     def _backward_prefetch(self) -> None:
