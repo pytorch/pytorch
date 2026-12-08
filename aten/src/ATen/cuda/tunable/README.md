@@ -202,6 +202,7 @@ at::cuda::tunable::getTuningContext()->EnableTunableOp(true);
 | void SetMaxTuningIterations(int max_iter); | |
 | int GetMaxTuningIterations() const; | |
 | TuningResults GetTuningResults(); | |
+| TuningStatus LoadTuningResults(const TuningResults& tr); | |
 | void SetFilename(const std::string& filename, bool insert_device_ordinal=false); | |
 | std::string GetFilename() const; | |
 | void WriteFileOnExit(bool value); | |
