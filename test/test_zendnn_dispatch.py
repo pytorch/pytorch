@@ -12,7 +12,7 @@ from torch.testing._internal.common_utils import (
 )
 
 
-# Set by the zendnn job in pull.yml, which builds with USE_MKLDNN_ZENDNN=1
+# Set by the zendnn job in periodic.yml, which builds with USE_MKLDNN_ZENDNN=1
 # and runs on an AMD AVX-512 machine.
 ZENDNN_CONFIG = os.environ.get("TEST_CONFIG") == "zendnn"
 
