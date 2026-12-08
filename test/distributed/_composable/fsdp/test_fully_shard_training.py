@@ -3220,6 +3220,7 @@ class TestFullyShardNDTraining(FSDPTest):
             mesh_dim_names=("pp", "dp", "tp"),
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     def test_2d_mlp_with_nd_mesh(self, device):
@@ -3536,6 +3537,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(8, allow_cpu=True)
     def test_3d_mlp_with_nd_mesh(self, device):
         device_type = torch.device(device).type
