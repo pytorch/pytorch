@@ -21,7 +21,7 @@ import torch
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from ._api import _StreamTransfer
 
 
 logger = logging.getLogger(__name__)
@@ -113,11 +113,13 @@ class _CudaStreamOrdering:
         self._free_slots = list(range(_NUM_SLOTS))
         self._lock = threading.Lock()
         self._closed = False
-        # Callback trampolines and views must outlive every launch that uses
+        # Callback trampolines and buffers must outlive every launch that uses
         # them, not merely the completion of their transfer.
-        # Entries are (retired event, view, slot, keepalive); captured entries
-        # have no event and are released only on close.
-        self._retained: list[tuple[torch.cuda.Event | None, Any, int, Any]] = []
+        # Entries are (retired event, transfer, slot, keepalive);
+        # captured entries have no event and are released only on close.
+        self._retained: list[
+            tuple[torch.cuda.Event | None, _StreamTransfer, int, Any]
+        ] = []
 
     def _flag(self, slot: int) -> ctypes.c_uint32:
         return ctypes.c_uint32.from_address(self._flags.data_ptr() + slot * 4)
@@ -131,7 +133,7 @@ class _CudaStreamOrdering:
                 retained.append(item)
         self._retained = retained
 
-    def retained_views(self) -> list[Any]:
+    def retained_transfers(self) -> list[_StreamTransfer]:
         with self._lock:
             return [
                 item[1]
@@ -139,9 +141,7 @@ class _CudaStreamOrdering:
                 if item[0] is None or not item[0].query()
             ]
 
-    def enqueue(
-        self, submit: Callable[[], Coroutine[Any, Any, None]], view: Any
-    ) -> None:
+    def enqueue(self, transfer: _StreamTransfer) -> None:
         with self._lock, torch.cuda.stream(self._stream):
             if self._closed:
                 raise RuntimeError("transport is closed")
@@ -158,16 +158,16 @@ class _CudaStreamOrdering:
 
             device = self._stream.device
 
-            async def transfer() -> None:
+            async def run() -> None:
                 try:
                     torch.cuda.set_device(device)
-                    await submit()
+                    await transfer.run()
                 except BaseException as error:
                     _fatal("CUDA stream transfer failed", error)
                 flag.value = 1
 
             def start() -> None:
-                self._loop.create_task(transfer())
+                self._loop.create_task(run())
 
             @_HostFn
             def callback(_: int) -> None:
@@ -206,7 +206,7 @@ class _CudaStreamOrdering:
             if not capturing:
                 retired = torch.cuda.Event()
                 retired.record(self._stream)
-            self._retained.append((retired, view, slot, callback))
+            self._retained.append((retired, transfer, slot, callback))
 
     def close(self) -> None:
         with self._lock:
