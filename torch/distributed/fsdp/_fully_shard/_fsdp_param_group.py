@@ -523,28 +523,22 @@ class FSDPParamGroup:
     def _get_parameter_major_output(self) -> torch.Tensor | None:
         if self._parameter_major_output is not None:
             return self._parameter_major_output
-        fsdp_params = self.fsdp_params
-        # The collective writes the unsharded data only of plain Shard(0)
-        # parameters, and a uint8-packed output cannot be viewed
-        if (
-            not self._all_gather_comm.supports_parameter_major_output
-            or self._use_post_forward_mesh
-            or len({p.param_dtype or p.orig_dtype for p in fsdp_params}) != 1
-            or any(
-                p.fsdp_placement.dim != 0
-                or hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather")
-                for p in fsdp_params
-            )
-        ):
+        comm, params = self._all_gather_comm, self.fsdp_params
+        if not comm.supports_parameter_major_output or self._use_post_forward_mesh:
             return None
+        # Parameters can view the output only where the collective writes their
+        # unsharded data: plain Shard(0) of one dtype (mixed dtypes pack as uint8)
+        dtypes = {p.param_dtype or p.orig_dtype for p in params}
+        if len(dtypes) != 1 or any(p.fsdp_placement.dim != 0 for p in params):
+            return None
+        if any(hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather") for p in params):
+            return None
+        (dtype,) = dtypes
         world_size = self._all_gather_process_group.size()
-        numels = [p._sharded_param_data.numel() * world_size for p in fsdp_params]
-        dtype = fsdp_params[0].param_dtype or fsdp_params[0].orig_dtype
+        numels = [p._sharded_param_data.numel() * world_size for p in params]
         # Allocated on the current stream, where the unsharded parameters are read
-        output = self._all_gather_comm.allocate(
-            (sum(numels),), dtype=dtype, device=self.device
-        )
-        for fsdp_param, view in zip(fsdp_params, torch.split(output, numels)):
+        output = comm.allocate((sum(numels),), dtype=dtype, device=self.device)
+        for fsdp_param, view in zip(params, torch.split(output, numels)):
             fsdp_param.all_gather_outputs = [view]
             fsdp_param.all_gather_outputs_owned_by_comm = True
         self._parameter_major_output = output
