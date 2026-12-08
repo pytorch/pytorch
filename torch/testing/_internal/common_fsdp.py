@@ -1605,6 +1605,12 @@ class FSDPTestContinuous(FSDPTestMixin, MultiProcContinuousTest):
         return DEVICE_TYPE
 
     @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type == "cpu" and cls.world_size == -2:
+            return DEVICE_COUNT
+        return super()._get_world_size(device_type)
+
+    @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
         # Set TORCH_NCCL_DESYNC_DEBUG=0 to disable the NCCL `workCleanupLoop()`,
         # which can cause unit test flakiness:
