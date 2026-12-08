@@ -131,6 +131,7 @@ def _test_gather_backward_one_dim(test_case, device, deterministic: bool = False
 
 # Runs dst.copy_(src) and reports whether the tiled CUDA transpose kernel was
 # dispatched. Dispatch is the performance contract the tiled-transpose tests pin.
+@torch.backends.python_native.cutedsl.disabled()
 def _copy_uses_tiled_transpose(dst, src):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         dst.copy_(src)
@@ -139,6 +140,7 @@ def _copy_uses_tiled_transpose(dst, src):
 
 
 # Runs dst.copy_(src) and reports whether the strided 16-byte chunk kernel ran.
+@torch.backends.python_native.cutedsl.disabled()
 def _copy_uses_strided_chunks(dst, src):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         dst.copy_(src)

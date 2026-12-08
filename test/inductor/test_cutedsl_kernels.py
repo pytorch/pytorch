@@ -1122,7 +1122,10 @@ class CuteDSLHOPTests(TestCase):
         )
         self.assertEqual(out, xt + 1)
 
-    def test_eager_launch_imports_neither_dynamo_nor_inductor(self):
+    @parametrize("hold_compile_lock", (False, True))
+    def test_eager_launch_imports_neither_dynamo_nor_inductor(
+        self, hold_compile_lock: bool
+    ) -> None:
         # This process has imported both, so the launch runs in a fresh one, from a
         # file since cute.jit reads the host function's source.
         import subprocess
@@ -1133,11 +1136,13 @@ class CuteDSLHOPTests(TestCase):
         program = textwrap.dedent(
             """\
             import sys
+            from contextlib import nullcontext
 
             import cuda.bindings.driver as cuda
             import cutlass
             import cutlass.cute as cute
             import torch
+            from torch._native.cutedsl.compile_lock import CUTEDSL_COMPILE_LOCK
             from torch._higher_order_ops.cutedsl_kernel_wrap import (
                 cutedsl_kernel_side_table as table,
                 cutedsl_kernel_wrapper_mutation,
@@ -1161,11 +1166,12 @@ class CuteDSLHOPTests(TestCase):
 
 
             x = torch.ones(1000, device="cuda")
-            cutedsl_kernel_wrapper_mutation(
-                kernel_idx=table.add_kernel(CuteDSLKernel(scale, ["mX"])),
-                constant_args_idx=table.add_constant_args({}),
-                kwargs={"mX": x, "n": 1000},
-            )
+            with CUTEDSL_COMPILE_LOCK if sys.argv[1] == "True" else nullcontext():
+                cutedsl_kernel_wrapper_mutation(
+                    kernel_idx=table.add_kernel(CuteDSLKernel(scale, ["mX"])),
+                    constant_args_idx=table.add_constant_args({}),
+                    kwargs={"mX": x, "n": 1000},
+                )
             loaded = sorted({"torch._dynamo", "torch._inductor"} & set(sys.modules))
             print(x.sum().item(), loaded)
             """
@@ -1174,7 +1180,7 @@ class CuteDSLHOPTests(TestCase):
             f.write(program)
             f.flush()
             proc = subprocess.run(
-                [sys.executable, f.name],
+                [sys.executable, f.name, str(hold_compile_lock)],
                 capture_output=True,
                 text=True,
                 check=False,
