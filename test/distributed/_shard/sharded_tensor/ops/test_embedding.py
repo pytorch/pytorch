@@ -259,7 +259,10 @@ class TestShardedEmbedding(_DeviceAwareDTensorContinuousTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardedEmbedding, globals(), except_for=["cpu"], allow_xpu=True
+    TestShardedEmbedding,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
