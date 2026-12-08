@@ -40,16 +40,6 @@ inline ::metal::
   return T(::metal::simd_product(detail::simd_type_t<T>(val)));
 }
 
-// Complex product reduction via shuffle, using c10::metal::mul for (a+bi)(c+di)
-// Uses simd_shuffle_and_fill_down with identity (1+0i) for inactive lanes.
-inline float2 simd_prod(float2 val) {
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = c10::metal::mul(
-        val, ::metal::simd_shuffle_and_fill_down(val, float2(1, 0), i));
-  }
-  return val;
-}
-
 // Extend simd_broadcast to 64-bit integral types using int2 trick
 template <
     typename T,
@@ -136,7 +126,7 @@ struct shuffle_sum {
 struct shuffle_prod {
   template <typename T>
   static T apply(T a, T b) {
-    return a * b;
+    return c10::metal::mul(a, b);
   }
 };
 } // namespace detail
@@ -148,6 +138,10 @@ inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
 
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_prod(T val) {
+  return simd_shuffle_reduce<detail::shuffle_prod>(val);
+}
+
+inline float2 simd_prod(float2 val) {
   return simd_shuffle_reduce<detail::shuffle_prod>(val);
 }
 
@@ -281,12 +275,8 @@ opmath_t<T> threadgroup_prod(
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    // Keep the whole first simdgroup active: the complex simd_prod shuffles
-    // from other lanes, and an inactive lane reads as 0, which zeroes the
-    // product. Lanes past nsimd multiply by the identity instead.
-    const auto nsimd = ceil_div(size, simdgroup_size);
-    if (idx < simdgroup_size) {
-      auto rc1 = simd_prod(idx < nsimd ? data[idx] : cast_to<opmath_t<T>>(1));
+    if (idx < ceil_div(size, simdgroup_size)) {
+      auto rc1 = simd_prod(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
       }
