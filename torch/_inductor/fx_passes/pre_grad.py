@@ -31,7 +31,11 @@ from ..pattern_matcher import (
     stable_topological_sort,
 )
 from ..utils import is_cpu_device, pass_execution_and_save
-from .group_batch_fusion import group_batch_fusion_passes, PRE_GRAD_FUSIONS
+from .group_batch_fusion import (
+    _normalize_devices,
+    group_batch_fusion_passes,
+    PRE_GRAD_FUSIONS,
+)
 from .misc_patterns import numpy_compat_normalization
 from .split_cat import PRE_GRAD_PATTERNS
 
@@ -322,12 +326,10 @@ def _resolve_pre_grad_fusion_options(
 
     resolved = {}
     for pass_name, options in fusion_options.items():
-        devices = options.get("devices")
-        if (
-            devices is not None
-            and isinstance(devices, (list, tuple, OrderedSet))
-            and example_device_types.isdisjoint(OrderedSet(devices))
-        ):
+        # Same normalization as the post-grad "devices" filter, so the two
+        # parsers accept the same values.
+        devices = _normalize_devices(options.get("devices"), pass_name)
+        if devices is not None and example_device_types.isdisjoint(devices):
             continue
         resolved[pass_name] = {k: v for k, v in options.items() if k != "devices"}
     return resolved
@@ -386,8 +388,8 @@ def pre_grad_passes(
                 if pass_name in PRE_GRAD_FUSIONS or pass_name == "normalization_pass":
                     continue
                 # skip auto-enabled fusion options that are not registered
-                # as pattern matcher passes (e.g., batch_linear_lhs when
-                # PRE_GRAD_FUSIONS is mocked by tests)
+                # as pattern matcher passes (e.g. an option that is only
+                # registered for the post-grad stage)
                 if pass_name not in PRE_GRAD_PATTERNS:
                     continue
                 pattern_matcher_pass = PRE_GRAD_PATTERNS[pass_name]
@@ -499,7 +501,9 @@ def remove_identity(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
     """
     graph = gm.graph
     work_done = False
-    for module_name, module in gm.named_modules():
+    # remove_duplicate=False so every attribute path to a shared Identity
+    # instance is visited, not just the first one.
+    for module_name, module in gm.named_modules(remove_duplicate=False):
         if type(module) is nn.Identity:
             for node in list(graph.find_nodes(op="call_module", target=module_name)):
                 if len(node.args) != 1:
