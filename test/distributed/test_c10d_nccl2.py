@@ -933,8 +933,9 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
         with dist._coalescing_manager(device=device):
             dist.send(sent, dst=(self.rank + 1) % ranks)
             self.assertEqual(dist.recv(received, src=src), src)
-            dist.all_to_all_single(exchanged, source)
+            work = dist.all_to_all_single(exchanged, source, async_op=True)
             # The launch is deferred, so the work has to keep the input alive.
+            work.block_current_stream()
             del source
             self.assertIsNotNone(source_ref())
             self.pg.allreduce_coalesced([reduced])
@@ -964,16 +965,21 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
-    def test_coalescing_error_closes_group(self, device) -> None:
+    @parametrize("backend", ["nccl2", "nccl-lazy"])
+    def test_coalescing_error_closes_group(self, device, backend) -> None:
         device = torch.device(torch.device(device).type, self.rank)
-        pg = dist.distributed_c10d._get_default_group()
+        pg = dist.new_group(backend=backend, device_id=device)
         tensor = torch.ones(32, device=device)
         invalid = torch.ones(4, 2, device=device).t()
         with self.assertRaisesRegex(ValueError, "body failed"):
             with dist._coalescing_manager(group=pg, device=device):
-                dist.all_reduce(tensor)
+                dist.all_reduce(tensor, group=pg)
                 raise ValueError("body failed")
         self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+        # The window is cancelled, so the next operation is launched.
+        dist.all_reduce(tensor, group=pg)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+        tensor.fill_(1)
         opts = AllreduceCoalescedOptions()
         opts.reduceOp = dist.ReduceOp.BAND
         with self.assertRaisesRegex(ValueError, "BAND"):
@@ -983,7 +989,7 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
         # As without a group, the tensors before the invalid one are reduced.
         with self.assertRaisesRegex(ValueError, "Tensors must be contiguous"):
             pg.allreduce_coalesced([tensor, invalid], AllreduceCoalescedOptions())
-        dist.all_reduce(tensor)
+        dist.all_reduce(tensor, group=pg)
         self.assertEqual(tensor, torch.full_like(tensor, self.world_size**2))
 
 
@@ -1016,17 +1022,22 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
     @parametrize("queued", [False, True])
-    def test_failed_window_abandons_group(self, queued) -> None:
+    @parametrize("nonblocking", [False, True])
+    def test_failed_window_drops_group(self, queued, nonblocking) -> None:
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
+        options = dist.ProcessGroupNCCL2.Options()
+        options.config.blocking = int(not nonblocking)
         dist.init_process_group(
             "nccl2",
+            pg_options=options,
             rank=self.rank,
             world_size=self.world_size,
             store=dist.FileStore(self.file_name, self.world_size),
             device_id=device,
         )
         pg = dist.distributed_c10d._get_default_group()
+        other = dist.new_group(device_id=device)
         tensor = torch.ones(4, device=device)
         work = None
         with self.assertRaisesRegex(RuntimeError, "Unsupported tensor data type"):
@@ -1036,12 +1047,19 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
                 # Raises after the native group is open.
                 dist.broadcast(tensor.short(), src=0)
         torch.cuda.synchronize(device)
-        # Nothing was launched, and the communicator is gone.
         self.assertEqual(tensor, torch.ones_like(tensor))
-        self.assertEqual(pg._get_backend(device).get_error(), ErrorType.COMM_ERROR)
         if work is not None:
             result = WorkResult(work.get_future_result().wait())
             self.assertEqual(result, WorkResult.COMM_ERROR)
+        # The native group is closed, so this thread's next operation launches.
+        dist.all_reduce(tensor, group=other)
+        self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+        # The communicator is lost only with operations the window had queued.
+        error = ErrorType.COMM_ERROR if queued else ErrorType.SUCCESS
+        self.assertEqual(pg._get_backend(device).get_error(), error)
+        if not queued:
+            dist.all_reduce(tensor)
+            self.assertEqual(tensor, torch.full_like(tensor, self.world_size**2))
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
@@ -1088,7 +1106,7 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
             pending = pg.allreduce([tensor]).get_future_result()
             self.assertEqual(WorkResult(_wait_done(issued)), WorkResult.TIMEOUT)
             torch.cuda.synchronize(device)
-            with self.assertRaisesRegex(dist.DistBackendError, "window was cancelled"):
+            with self.assertRaisesRegex(dist.DistBackendError, "was not launched"):
                 pg._end_coalescing(device)
             self.assertTrue(pending.done())
             self.assertEqual(WorkResult(pending.wait()), WorkResult.TIMEOUT)
@@ -1134,7 +1152,7 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
         queued_send = pg.send([tensor], (self.rank + 1) % self.world_size, 0)
         results = [w.get_future_result() for w in (work, queued_send)]
         pg.abort()
-        with self.assertRaisesRegex(dist.DistBackendError, "window was cancelled"):
+        with self.assertRaisesRegex(dist.DistBackendError, "was not launched"):
             pg._end_coalescing(device)
         torch.cuda.synchronize(device)
         for result in results:

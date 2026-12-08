@@ -267,9 +267,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
-  // Discard a window whose body raised. NCCL cannot remove operations from an
-  // open native group, so that group is abandoned with its communicator.
-  void cancelCoalescing() noexcept;
+  // Discard a window whose body raised: nothing it queued is launched. The
+  // communicator is aborted if it had queued anything.
+  void cancelCoalescing() noexcept override {
+    closeCoalescing();
+  }
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -654,6 +656,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       std::vector<c10::intrusive_ptr<WorkNCCL>> works,
       std::vector<at::Tensor> outputs);
   bool getGraphCaptureMode();
+  // Also opens the native group for the first operation of a coalescing window.
   cudaStream_t getOperationStream(bool async_op);
   void ensureTensorContiguous(const at::Tensor& tensor);
   void checkTensorDevice(const at::Tensor& tensor) const;

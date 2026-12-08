@@ -4088,6 +4088,10 @@ Args:
               &::c10d::Backend::endCoalescing,
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "_cancel_coalescing",
+              &::c10d::Backend::cancelCoalescing,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "supports_tensor_alloc",
               [](::c10d::Backend& self, c10::Device device) {
                 return self.supportsTensorAlloc(device.index());
@@ -4409,10 +4413,6 @@ supported.
       intrusive_ptr_no_gil_destructor_class_<::c10d::nccl2::ProcessGroupNCCL>(
           module, "ProcessGroupNCCL2", backend);
   processGroupNCCL2
-      .def(
-          "_cancel_coalescing",
-          &::c10d::nccl2::ProcessGroupNCCL::cancelCoalescing,
-          py::call_guard<py::gil_scoped_release>())
       .def_static(
           "get_build_nccl_version",
           [] { return std::make_tuple(NCCL_MAJOR, NCCL_MINOR, NCCL_PATCH); })

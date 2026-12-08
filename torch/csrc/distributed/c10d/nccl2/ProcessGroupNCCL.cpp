@@ -845,8 +845,8 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
   // we record the end event. Without the group wrapper, a non-blocking NCCL
   // comm may defer the kernel launch past the end-event record, so the event
   // can fire before the transfer completes and work.wait() returns with
-  // stale/partial data. Matches batch_op_issue and stock
-  // ProcessGroupNCCL::pointToPoint. (TorchComms fix D109625550.)
+  // stale/partial data. Matches stock ProcessGroupNCCL::pointToPoint.
+  // (TorchComms fix D109625550.)
   NCCL_CHECK(
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
   try {

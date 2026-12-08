@@ -526,6 +526,10 @@ bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
 }
 
 void WorkNCCL::synchronize() {
+  if (state_->queuedInGroup.load(std::memory_order_acquire)) {
+    // Not launched yet: the end event is premature and the inputs are in use.
+    return;
+  }
   synchronizeInternal();
   if (c10d::allow_inflight_collective_as_graph_input()) {
     c10d::unregister_work(
@@ -602,7 +606,7 @@ void WorkNCCL::failQueued() {
   const bool timed_out = state_->comm->getError() == ErrorType::TIMEOUT;
   state_->setTerminalStatus(
       timed_out ? WorkStatus::TIMEDOUT : WorkStatus::ERROR,
-      "NCCL coalescing window was cancelled");
+      "NCCL coalescing window closed without launching");
   state_->queuedInGroup = false;
   state_->releaseEphemeralTimeout();
   state_->publishResult();

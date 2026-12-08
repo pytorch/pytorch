@@ -3527,9 +3527,10 @@ def _coalescing_manager(
         >>> cm.wait()
 
     Operations issued in a device window may only launch when it closes, so
-    wait on the work the window returns rather than on theirs. If the window
-    fails, what it recorded is discarded. A backend that cannot cancel
-    operations already issued into a native group aborts its communicator.
+    wait on the work the window returns rather than on theirs. If the body
+    raises, a backend that supports cancellation launches none of the
+    operations the window queued. One that cannot remove them from a native
+    group aborts its communicator.
 
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
@@ -3553,11 +3554,7 @@ def _coalescing_manager(
         _finish_coalescing(group, device, async_ops, cm, op_list)
     except BaseException:
         if device:
-            backend = group._get_backend(device)
-            while is_gloo_available() and isinstance(backend, _ProcessGroupWrapper):
-                backend = backend.wrapped_pg
-            if hasattr(backend, "_cancel_coalescing"):
-                backend._cancel_coalescing()
+            group._get_backend(device)._cancel_coalescing()
         raise
 
 

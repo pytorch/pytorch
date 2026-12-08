@@ -1008,7 +1008,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::recv(
 void ProcessGroupNCCL::startCoalescing() {
   TORCH_CHECK(
       !coalescing_active_,
-      "startCoalescing called while a batch is already active");
+      "startCoalescing called while a coalescing window is already active");
   TORCH_CHECK(!time_estimate_active_, "Cannot coalesce during time estimation");
   coalescing_active_ = true;
 }
