@@ -17,6 +17,7 @@
 #include <ATen/cuda/cub.cuh>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <ATen/cuda/detail/KernelUtils.h>
+#include <ATen/cuda/detail/ROCmArch.h>
 
 #if defined(USE_ROCM)
 #include <rocprim/block/block_scan.hpp>
@@ -667,10 +668,70 @@ void launch(
 namespace warptopk {
 
 constexpr int MAX_WARP_TOPK_SLICE = 512;
+// Largest slice that should_use_warp_topk sends to the warp sort on every ROCm
+// GPU. Larger slices, up to MAX_WARP_TOPK_SLICE, take it only on gfx1250 and
+// only in place of mbtopk.
+constexpr int DEFAULT_MAX_WARP_TOPK_SLICE = 256;
+
+// Orders values by their radix key (TopKTypeConfig::convert), the order sbtopk
+// and mbtopk select in: unlike GTOp/LTOp it puts +0 above -0. The
+// sort_size > DEFAULT_MAX_WARP_TOPK_SLICE instantiations, which replace mbtopk
+// on gfx1250, sort with it so that they select the same elements.
+template <typename scalar_t, bool is_descending>
+struct RadixKeyOrder {
+  __device__ bool operator()(const scalar_t& lhs, const scalar_t& rhs) const {
+    const auto l = TopKTypeConfig<scalar_t>::convert(lhs);
+    const auto r = TopKTypeConfig<scalar_t>::convert(rhs);
+    return is_descending ? l > r : l < r;
+  }
+};
+
+// Writes the top-k of one slice in the order that sbtopk/mbtopk's gather
+// produces for an unsorted topk, which slices above
+// DEFAULT_MAX_WARP_TOPK_SLICE take on other GPUs: first the values that sort
+// strictly before the k-th value, by increasing index, then the lowest indices
+// of values equal to it. These are exactly the elements the stable sort
+// selected. Called by the single warp of the block that owns the slice.
+template <typename scalar_t, typename IndexType, bool is_descending, int WARP_SIZE, typename Scan,
+          typename InputIt, typename ValuesIt, typename IndicesIt>
+__device__ __forceinline__ void storeTopKInGatherOrder(
+    typename Scan::TempStorage& scan_storage,
+    scalar_t kth,
+    InputIt input,
+    IndexType slice_size,
+    IndexType k,
+    ValuesIt values,
+    IndicesIt indices) {
+  const RadixKeyOrder<scalar_t, is_descending> sorts_before;
+  IndexType written = 0;
+  // Pass 0 writes the values that sort before the k-th, pass 1 the ties with it.
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool ties = pass == 1;
+    for (IndexType base = 0; base < slice_size && written < k; base += WARP_SIZE) {
+      const IndexType idx = base + threadIdx.x;
+      scalar_t v{};
+      bool take = false;
+      if (idx < slice_size) {
+        v = input[idx];
+        take = ties ? !sorts_before(v, kth) && !sorts_before(kth, v) : sorts_before(v, kth);
+      }
+      int offset, total;
+      Scan(scan_storage).ExclusiveSum(take ? 1 : 0, offset, total);
+      // WARP_SYNC() is a no-op on ROCm; the block is a single warp, so a block
+      // barrier orders the reuse of the scan's temp storage.
+      __syncthreads();
+      if (take && written + offset < k) {
+        values[written + offset] = v;
+        indices[written + offset] = idx;
+      }
+      written += total;
+    }
+  }
+}
 
 // Comparator for sorting with TopK semantics
-// Note: For WarpMergeSort (comparison-based sorting), we use simple comparison operators
-// GTOp/LTOp instead of bitwise conversion. Bitwise conversion is only needed for radix sorting.
+// Note: The WarpMergeSort instantiations up to DEFAULT_MAX_WARP_TOPK_SLICE sort with
+// the comparison operators GTOp/LTOp; the larger ones sort with RadixKeyOrder.
 
 // Kernel using WarpMergeSort for small topK operations
 // See Note [warp merge sort WARP_SIZE template param]
@@ -686,6 +747,14 @@ __global__ void warpMergeSortTopK(
     IndexType topKWithinSliceStride,
     at::cuda::detail::TensorInfo<int64_t, IndexType> indices,
     IndexType indicesWithinSliceStride) {
+
+#if !(defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__))
+  if constexpr (sort_size > DEFAULT_MAX_WARP_TOPK_SLICE) {
+    // should_use_warp_topk sends slices above DEFAULT_MAX_WARP_TOPK_SLICE here on gfx1250 only.
+    CUDA_KERNEL_ASSERT_MSG(false, "warpMergeSortTopK above DEFAULT_MAX_WARP_TOPK_SLICE is gfx1250-only");
+    return;
+  }
+#endif
 
   // Find the slice this warp is working on
   const IndexType blockIndex = getLinearBlockId<IndexType>();
@@ -723,13 +792,16 @@ __global__ void warpMergeSortTopK(
   using Sort = cub::WarpMergeSort<scalar_t, items_per_thread, WARP_SIZE, int64_t>;
   using StoreKeys = cub::WarpStore<scalar_t, items_per_thread, cub::WARP_STORE_TRANSPOSE>;
   using StoreIndices = cub::WarpStore<int64_t, items_per_thread, cub::WARP_STORE_TRANSPOSE>;
+  using Scan = cub::WarpScan<int, WARP_SIZE>;
 
   __shared__ union {
     typename LoadKeys::TempStorage load_keys;
     typename Sort::TempStorage sort;
     typename StoreKeys::TempStorage store_keys;
     typename StoreIndices::TempStorage store_indices;
+    typename Scan::TempStorage scan;
   } tmp_storage[max_block_dim_y];
+  __shared__ scalar_t kth_value[max_block_dim_y];
 
   auto& warp_storage = tmp_storage[threadIdx.y];
 
@@ -748,13 +820,19 @@ __global__ void warpMergeSortTopK(
   //
   // Use has_infinity to pick a true "sorts-to-the-end" sentinel for each type:
   // infinity() for floats, lowest()/max() for integer types.
+  //
+  // The radix-key sort of the larger instantiations needs the padding to sort
+  // last by radix key: NaN, not infinity, has the largest key.
+  constexpr bool kRadixKeySort = sort_size > DEFAULT_MAX_WARP_TOPK_SLICE;
   const scalar_t invalid_value = is_descending
       ? (std::numeric_limits<scalar_t>::has_infinity
              ? -std::numeric_limits<scalar_t>::infinity()
              : std::numeric_limits<scalar_t>::lowest())
-      : (std::numeric_limits<scalar_t>::has_infinity
-             ? std::numeric_limits<scalar_t>::infinity()
-             : std::numeric_limits<scalar_t>::max());
+      : (kRadixKeySort && std::numeric_limits<scalar_t>::has_quiet_NaN
+             ? std::numeric_limits<scalar_t>::quiet_NaN()
+             : (std::numeric_limits<scalar_t>::has_infinity
+                    ? std::numeric_limits<scalar_t>::infinity()
+                    : std::numeric_limits<scalar_t>::max()));
 
   // Initialize indices for this slice in blocked arrangement
   // WARP_LOAD_TRANSPOSE uses blocked layout: thread t gets items [t*items_per_thread, t*items_per_thread+items_per_thread-1]
@@ -767,20 +845,41 @@ __global__ void warpMergeSortTopK(
   LoadKeys(warp_storage.load_keys).Load(input_iter, local_values, inputSliceSize, invalid_value);
   WARP_SYNC();
 
-  // Sort values with their indices using comparison-based sort
-  // For largest=true (descending), use GTOp to get larger values first
-  // For largest=false (ascending), use LTOp to get smaller values first
-  if constexpr (is_descending) {
+  // Sort values with their indices: by radix key above DEFAULT_MAX_WARP_TOPK_SLICE,
+  // otherwise GTOp (largest=true, larger values first) or LTOp (smaller first)
+  if constexpr (kRadixKeySort) {
+    Sort(warp_storage.sort).StableSort(
+        local_values, local_indices, RadixKeyOrder<scalar_t, is_descending>(), inputSliceSize, invalid_value);
+  } else if constexpr (is_descending) {
     Sort(warp_storage.sort).StableSort(local_values, local_indices, GTOp<scalar_t, true>(), inputSliceSize, invalid_value);
   } else {
     Sort(warp_storage.sort).StableSort(local_values, local_indices, LTOp<scalar_t, true>(), inputSliceSize, invalid_value);
   }
   WARP_SYNC();
 
-  // Store top-k results
-  StoreKeys(warp_storage.store_keys).Store(topK_iter, local_values, k);
-  WARP_SYNC();
-  StoreIndices(warp_storage.store_indices).Store(indices_iter, local_indices, k);
+  if constexpr (sort_size <= DEFAULT_MAX_WARP_TOPK_SLICE) {
+    // Store top-k results
+    StoreKeys(warp_storage.store_keys).Store(topK_iter, local_values, k);
+    WARP_SYNC();
+    StoreIndices(warp_storage.store_indices).Store(indices_iter, local_indices, k);
+  } else {
+    // storeTopKInGatherOrder's barriers run a slice-dependent number of times,
+    // which is safe only with one warp per block.
+    static_assert(max_block_dim_y == 1, "the gather-order store needs one warp per block");
+    // Broadcast the k-th value of the stable sort (blocked layout: thread t
+    // holds sorted positions [t * items_per_thread, (t + 1) * items_per_thread)).
+    #pragma unroll
+    for (int i = 0; i < items_per_thread; ++i) {
+      if (local_indices[i] < inputSliceSize && static_cast<IndexType>(threadIdx.x * items_per_thread + i) == k - 1) {
+        kth_value[threadIdx.y] = local_values[i];
+      }
+    }
+    // WARP_SYNC() is a no-op on ROCm; the block is a single warp, so a block
+    // barrier orders the LDS broadcast.
+    __syncthreads();
+    storeTopKInGatherOrder<scalar_t, IndexType, is_descending, WARP_SIZE, Scan>(
+        warp_storage.scan, kth_value[threadIdx.y], input_iter, inputSliceSize, k, topK_iter, indices_iter);
+  }
 }
 
 template <typename scalar_t, typename IndexType, int Dim>
@@ -1711,17 +1810,26 @@ bool should_use_multiblock(int64_t num_slices, int64_t slice_size) {
       (num_slices > 4000 && slice_size >= 400);
 }
 
-bool should_use_warp_topk(int64_t slice_size, int64_t k) {
+bool should_use_warp_topk(c10::DeviceIndex device_index, int64_t num_slices, int64_t slice_size, int64_t k) {
 #if !defined(USE_ROCM) || !HAS_WARP_MERGE_SORT()
   return false;
 #else
   if (slice_size <= 0 || k <= 0 || slice_size > warptopk::MAX_WARP_TOPK_SLICE) {
     return false;
   }
+  // On gfx1250 the multi-block radix select (mbtopk) is bound by same-address
+  // LDS atomics, and the warp sort is faster than it for every slice up to
+  // MAX_WARP_TOPK_SLICE, but not faster than the single-block sbtopk. So there
+  // the warp sort replaces mbtopk only. The warpMergeSortTopK instantiations
+  // above DEFAULT_MAX_WARP_TOPK_SLICE compile their bodies for gfx1250 and
+  // SPIR-V only; elsewhere they assert.
+  if (at::cuda::detail::is_gfx1250(device_index) && should_use_multiblock(num_slices, slice_size)) {
+    return true;
+  }
   // Use WarpMergeSort for small slices
   // WarpMergeSort has O(n log n) complexity and is efficient for small sizes
   // Conservative threshold: slice_size <= 256 shows consistent improvements
-  return slice_size <= 256;
+  return slice_size <= warptopk::DEFAULT_MAX_WARP_TOPK_SLICE;
 #endif
 }
 
@@ -1753,7 +1861,7 @@ void launch_gather_topk_kernel(
 
 #if defined(USE_ROCM) && HAS_WARP_MERGE_SORT()
 #define RUN_MB(INDEX_T, DIM)                                              \
-  if (should_use_warp_topk(sliceSize, k)) {                               \
+  if (should_use_warp_topk(self.device().index(), numInputSlices, sliceSize, k)) { \
     RUN_K(INDEX_T, DIM, warptopk::launch);                                \
   } else if (should_use_multiblock(numInputSlices, sliceSize)) {          \
     RUN_K(INDEX_T, DIM, mbtopk::launch);                                  \
