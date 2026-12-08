@@ -342,6 +342,10 @@ std::shared_ptr<c10::Allocator> ProcessGroupXCCL::getMemAllocator() {
 c10::intrusive_ptr<::c10d::Work> ProcessGroupXCCL::broadcast(
     std::vector<at::Tensor>& tensors,
     const ::c10d::BroadcastOptions& opts) {
+  static auto invalidArgument = [](const std::string& msg) {
+    C10_THROW_ERROR(ValueError, "ProcessGroupXCCL::broadcast: " + msg);
+  };
+  assertRootRank(invalidArgument, opts.rootRank, getSize());
   TORCH_CHECK(tensors.size() == 1, "Only single tensor supported");
   auto tensor = tensors.at(0);
   if (tensor.is_complex()) {
@@ -419,6 +423,10 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupXCCL::allreduce_coalesced(
 c10::intrusive_ptr<::c10d::Work> ProcessGroupXCCL::reduce(
     std::vector<at::Tensor>& tensors,
     const ::c10d::ReduceOptions& opts) {
+  static auto invalidArgument = [](const std::string& msg) {
+    C10_THROW_ERROR(ValueError, "ProcessGroupXCCL::reduce: " + msg);
+  };
+  assertRootRank(invalidArgument, opts.rootRank, getSize());
   TORCH_CHECK(tensors.size() == 1, "Only single tensor supported");
   auto tensor = tensors.at(0);
   if (tensor.is_complex()) {
