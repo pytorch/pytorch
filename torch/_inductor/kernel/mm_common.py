@@ -49,7 +49,7 @@ def blackwell_persistent_mm_grid(M: int, N: int, meta: dict[str, Any], *, cdiv, 
     if meta.get("TWO_CTAS", False):
         num_pid_m = (num_pid_m + 1) // 2 * 2
     num_tiles = num_pid_m * cdiv(N, meta["BLOCK_N"])
-    if meta.get("TILE_SCHEDULE", 0) == 2:
+    if meta.get("USE_CLC", False):
         # CLC: one CTA per tile; running CTAs take over pending CTAs' tiles.
         return (num_tiles, 1, 1)
     grid_size = min(meta["NUM_SMS"], num_tiles)
