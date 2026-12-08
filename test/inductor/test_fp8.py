@@ -34,6 +34,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     skipCUDAIf,
     skipMPS,
+    xfailOn,
 )
 from torch.testing._internal.common_quantized import (
     ceil_div,
@@ -58,6 +59,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_CPU,
     HAS_CUDA_AND_TRITON,
     HAS_TRITON,
+    HAS_XPU_AND_TRITON,
     is_big_gpu,
 )
 from torch.utils._sympy.symbol import SymT
@@ -224,7 +226,7 @@ class TestFP8Types(TestCase):
         self.assertIn("triton_helpers.fp8e4m3fn_to_float32", code)
         self.assertNotIn("'in_ptr0': '*fp8e4nv'", code)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @config.patch({"force_disable_caches": True})
     def test_float8_e4m3fn_uint8_storage_arithmetic_falls_back(self, device):
         bits = torch.arange(256, device=device, dtype=torch.uint8)
@@ -328,9 +330,12 @@ class TestFP8Types(TestCase):
         torch.testing.assert_close(y0_fp8, x, rtol=5e-1, atol=5e-1)
         torch.testing.assert_close(y1_fp8, x, rtol=5e-1, atol=5e-1)
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "Requires CUDA + Triton")
+    @unittest.skipIf(
+        not (HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON), "Requires CUDA/XPU + Triton"
+    )
     @skipIfRocm
-    @onlyCUDA
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6328")
+    @onlyOn(("cuda", "xpu"))
     def test_cuda_fp8_cast_fallback_for_unsupported_triton_dtype(self, device):
         def fp8_cast(x, dtype):
             return x.to(dtype=dtype)
@@ -2717,7 +2722,7 @@ class TestE8M0ToFloat(TestCase):
         (torch.float64, torch.float32, torch.float16, torch.bfloat16),
     )
     @parametrize("direct_input", (False, True))
-    @onlyOn(["cpu", "cuda", "mps"])
+    @onlyOn(["cpu", "cuda", "mps", "xpu"])
     def test_conversion(self, device, dtype, direct_input):
         if torch.device(device).type == "mps" and dtype is torch.float64:
             raise unittest.SkipTest("MPS does not support float64")
@@ -2745,7 +2750,7 @@ class TestE8M0ToFloat(TestCase):
             self.assertEqual(actual.view(torch.int32), expected.view(torch.int32))
 
     @parametrize("direct_input", (False, True))
-    @onlyOn(["cpu", "cuda", "mps"])
+    @onlyOn(["cpu", "cuda", "mps", "xpu"])
     def test_codegen(self, device, direct_input):
         raw = torch.tensor(
             [0, 1, 126, 127, 128, 129, 254, 255],
@@ -2771,7 +2776,7 @@ class TestE8M0ToFloat(TestCase):
         code_str = "\n".join(code)
         self.assertIn("4194304", code_str)
         self.assertIn("2139095041", code_str)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             self.assertIn("bitcast=True", code_str)
             self.assertNotIn("libdevice.ldexp", code_str)
         elif torch.device(device).type == "mps":
@@ -2900,6 +2905,7 @@ class TestE8M0Log2PatternBitManip(TestCase):
     software log2 near exact powers of 2 (gh-178045).
     """
 
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_pattern_fires_and_is_correct(self, device):
         """The log2+ceil pattern should be matched and produce correct uint8."""
         _misc_patterns_init(device)
@@ -2919,6 +2925,7 @@ class TestE8M0Log2PatternBitManip(TestCase):
         compiled_result = torch.compile(fn)(inp)
         self.assertEqual(compiled_result, eager_result)
 
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_correct_for_values_one_ulp_above_power_of_two(self, device):
         """Values 1 ULP above a power of 2 must produce the correct (higher) exponent.
 
@@ -2949,6 +2956,7 @@ class TestE8M0Log2PatternBitManip(TestCase):
         compiled_result = torch.compile(fn)(inp)
         self.assertEqual(compiled_result, expected)
 
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_regression_gh178045_encoding_correctness(self, device):
         """Regression for gh-178045: encoding must be correct for inputs near power-of-2.
 
@@ -3002,7 +3010,9 @@ class TestE8M0Log2PatternBitManip(TestCase):
 
 instantiate_device_type_tests(TestFP8Types, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestFP8Lowering, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
+instantiate_device_type_tests(
+    TestE8M0ToFloat, globals(), allow_mps=True, allow_xpu=True
+)
 instantiate_device_type_tests(
     TestE8M0Log2PatternBitManip, globals(), only_for=("xpu", "cuda"), allow_xpu=True
 )
