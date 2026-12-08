@@ -253,6 +253,13 @@ def _get_inds_with_external_users(region: Region, inds_unique: set[int]) -> None
                     inds_unique.add(ind)
 
 
+def _copy_example_value(src: Node, placeholder: Node) -> None:
+    # Placeholders of other Dynamo subgraphs carry example_value; consumers such as
+    # the AOTAutogradCache safety check rely on it to know an input is a Tensor.
+    if "example_value" in src.meta:
+        placeholder.meta["example_value"] = src.meta["example_value"]
+
+
 def _create_subgraph(
     region: Region,
     inds_with_external_users: list[int],
@@ -281,6 +288,7 @@ def _create_subgraph(
                 placeholder = subgraph.placeholder(
                     f"supgraph_input_{node.name}_flattened_{ind}"
                 )
+                _copy_example_value(region[ind], placeholder)
                 region_to_subgraph_node[region[ind]] = placeholder
                 flattened_getitem_nodes.add(region[ind])
             node_usage_to_tuple_elems[next(iter(usage_indices))] = (
@@ -288,6 +296,7 @@ def _create_subgraph(
             )
         else:
             placeholder = subgraph.placeholder(f"subgraph_input_{node.name}")
+            _copy_example_value(node, placeholder)
             region_to_subgraph_node[node] = placeholder
 
         external_node_usages.append(usage_indices)
