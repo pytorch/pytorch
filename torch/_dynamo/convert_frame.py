@@ -87,6 +87,7 @@ from torch.utils._traceback import CapturedTraceback, format_traceback_short
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
 from ._preserve_global_state import preserve_global_state
+from ._recompile_reasons import get_and_maybe_log_recompilation_reasons
 from ._torch_patcher import TorchPatcher
 from .backends.registry import _is_registered_backend
 from .bytecode_analysis import remove_dead_code
@@ -131,11 +132,7 @@ from .exc import (
     Unsupported,
     UserError,
 )
-from .guards import (
-    CheckFunctionManager,
-    get_and_maybe_log_recompilation_reasons,
-    GuardedCode,
-)
+from .guards import CheckFunctionManager, GuardedCode
 from .hooks import Hooks
 from .output_graph import CodeOptions, DynamoTracerOutput, OutputGraphCommon
 from .pgo import (
