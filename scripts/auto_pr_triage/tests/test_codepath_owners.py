@@ -227,7 +227,7 @@ class GroupArtifactTest(unittest.TestCase):
                 {
                     "path": "a.py",
                     "owners": ["@x", "@y"],
-                    "matched_rule": rule("autograd", "path_handles"),
+                    "matched_rule": rule("autograd", "one_of_owners"),
                 },
                 {
                     "path": "b.py",
@@ -237,7 +237,7 @@ class GroupArtifactTest(unittest.TestCase):
                 {
                     "path": "c.py",
                     "owners": ["@x", "@y"],
-                    "matched_rule": rule("autograd", "path_handles"),
+                    "matched_rule": rule("autograd", "one_of_owners"),
                 },
                 {
                     "path": "d.py",
@@ -252,7 +252,7 @@ class GroupArtifactTest(unittest.TestCase):
             [
                 {
                     "group": "autograd",
-                    "review_request": "path_handles",
+                    "review_request": "one_of_owners",
                     "owners": ["@x", "@y"],
                     "paths": ["a.py", "c.py"],
                 },
