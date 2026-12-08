@@ -109,7 +109,7 @@ jobs:
 
   rocm-periodic-dynamo-benchmarks-test:
     name: rocm-periodic-dynamo-benchmarks-test
-    uses: ./.github/workflows/_rocm-test.yml
+    uses: ./.github/workflows/_rocm-test-no-dind.yml
     needs: rocm-periodic-dynamo-benchmarks-build
     with:
       build-environment: ${{ needs.rocm-periodic-dynamo-benchmarks-build.outputs.build-environment }}
