@@ -253,9 +253,6 @@ test_failures = {
     # never triggered — the test calls torch.compile() directly and passes.
     # No TestFailure entry needed.
     "test_adaptive_avg_pool2d2_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
-    "test_linalg_eig_stride_consistency_dynamic_shapes": TestFailure(
-        ("cpu", "cuda", "xpu")
-    ),
     "test_adaptive_max_pool2d2_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     # Unsupported XPU configurations still fall back to ATen eager, so no
     # Triton kernel is generated.
