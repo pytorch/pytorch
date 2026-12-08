@@ -13,7 +13,10 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_quantized import (
     _f32_to_e8m0_rceil,
+    _f32_to_floatx_unpacked,
     compute_error,
+    FP4_EBITS,
+    FP4_MBITS,
     from_blocked,
     from_blocked_3d,
     from_blocked_format,
@@ -790,36 +793,22 @@ class TestMXFP8ReferenceNumerics(TestCase):
         self.assertEqual(qdata.stride(dim[-1]), 1)
         self.assertEqual(scales.stride(dim[-1]), 1)
 
-    @parametrize(
-        "is_square_scaling,is_scale_swizzled,error",
-        (
-            subtest(
-                (
-                    False,
-                    False,
-                    "dual mxfp8 quantization currently requires SWIZZLE_32_4_4",
-                ),
-                name="compact",
-            ),
-        ),
-    )
+    @parametrize("is_square_scaling", (False, True))
     @skipIfNoCuteDSL
     def test_to_mx_rceil_dual_unsupported_recipe(
-        self, is_square_scaling, is_scale_swizzled, error, device
+        self, is_square_scaling, device
     ):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("MXFP8 cast is not implemented on this platform")
         data_hp = torch.randn(64, 128, dtype=torch.bfloat16, device=device)
         # Dual quantization requires swizzled scales for both orientations.
-        with self.assertRaisesRegex(ValueError, error):
+        with self.assertRaisesRegex(
+            ValueError, "dual mxfp8 quantization currently requires SWIZZLE_32_4_4"
+        ):
             F.quantize_tensor_dual(
                 data_hp,
                 **_MXFP8_KWARGS,
-                swizzle_type=(
-                    SwizzleType.SWIZZLE_32_4_4
-                    if is_scale_swizzled
-                    else SwizzleType.NO_SWIZZLE
-                ),
+                swizzle_type=SwizzleType.NO_SWIZZLE,
                 scaling_type_use_square_block_size=is_square_scaling,
             )
 
@@ -1407,6 +1396,15 @@ class TestMXFP8ReferenceNumerics(TestCase):
 @instantiate_parametrized_tests
 class TestQuantizeTensorReference(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_fp4_nan_signs(self):
+        # Block-scale arithmetic can lose the input NaN sign, so test both signs directly.
+        input = torch.tensor([float("nan"), -float("nan")], dtype=torch.float32)
+        self.assertEqual(torch.signbit(input), torch.tensor([False, True]))
+        self.assertEqual(
+            _f32_to_floatx_unpacked(input, FP4_EBITS, FP4_MBITS),
+            torch.tensor([0x7, 0x7], dtype=torch.uint8),
+        )
 
     @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
     def test_mxfp4_reference_rounding(self, dtype):
