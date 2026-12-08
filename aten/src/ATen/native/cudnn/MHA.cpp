@@ -2551,10 +2551,12 @@ void run_cudnn_SDP_bprop_nestedtensor(
     dV.zero_();
     return;
   }
-  // cuDNN uses Q's ragged offsets for the packed dQ accumulator.
-  // TODO: Remove this copy when cuDNN uses the accumulator's own offsets.
+  // Before cuDNN 9.29, the packed dQ accumulator uses Q's ragged offsets, so
+  // Q must have dQ's layout. Check the loaded cuDNN rather than the pinned
+  // one: builds other than the pip wheels may load an older cuDNN.
   Tensor q_ = q;
-  if (q.strides() != dQ.strides()) {
+  if (q.strides() != dQ.strides() &&
+      at::detail::getCUDAHooks().versionRuntimeCuDNN() < 92900) {
     q_ = at::empty_like(dQ);
     q_.copy_(q);
   }
