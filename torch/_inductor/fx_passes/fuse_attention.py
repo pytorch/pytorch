@@ -964,6 +964,12 @@ def _sfdp_replacement_31(query, key, value, attn_mask, scale_factor):
     )
 
 
+def _sfdp_pattern_32(query, key, value, inv_scale):
+    scores = torch.matmul(query, key.transpose(-2, -1))
+    scores = torch.div(scores, inv_scale, rounding_mode=None)
+    return scores.softmax(dim=-1).matmul(value)
+
+
 @functools.lru_cache(None)
 def _warn_tf32_disabled() -> None:
     perf_hint_log.info(
@@ -1479,6 +1485,13 @@ def _get_sfdp_patterns(device: str):
                 [g_bs1(), g_bs1(), g_bs1(), m_bs1(), c()],
                 {},
                 _sfdp_extra_check(aten.mul.Tensor),
+            ),
+            (
+                _sfdp_pattern_32,
+                _sfdp_replacement_1,
+                [g(), g(), g()],
+                s,
+                _sfdp_extra_check(aten.div.Tensor_mode, reject_zero_scale=True),
             ),
         ]
         mask_fp32_patterns = ["pattern_16"]

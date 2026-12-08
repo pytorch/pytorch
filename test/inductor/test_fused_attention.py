@@ -2223,6 +2223,22 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                     },
                 )
 
+    def _test_sdpa_rewriter_32(self):
+        def dot_prod_attention(query, key, value):
+            scores = torch.matmul(query, key.transpose(-2, -1))
+            scores = torch.div(scores, math.sqrt(key.shape[-1]), rounding_mode=None)
+            return scores.softmax(dim=-1).matmul(value)
+
+        args = [torch.randn((4, 2, 16, 32), device=self.device) for _ in range(3)]
+        self._check_common(
+            dot_prod_attention,
+            args1=args,
+            expected_fused_attention_patterns={
+                False: "_sfdp_pattern_32_inference",
+                True: "_sfdp_pattern_32_training",
+            },
+        )
+
     def _test_sdpa_rewriter_28(self):
         def dot_prod_attention(
             qkv: torch.Tensor,
@@ -2715,6 +2731,9 @@ if RUN_CPU:
         )
         test_sdpa_rewriter_31_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
+        )
+        test_sdpa_rewriter_32_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_32
         )
 
     class SDPAPatternRewriterCpuDynamicTests(SDPAPatternRewriterCpuTests):
