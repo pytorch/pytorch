@@ -392,7 +392,7 @@ def _sfdp_replacement_14(query, key, value, attn_mask, inv_scale):
     )
 
 
-def _sfdp_pattern_15(query, key, value, attn_mask, inv_scale):
+def _sfdp_pattern_15_common(query, key, value, attn_mask, inv_scale, mask_fn):
     # for DistilBert
     # Permutations are needed to create clones in graph.
     # Ref: https://github.com/pytorch/pytorch/issues/119911
@@ -404,8 +404,57 @@ def _sfdp_pattern_15(query, key, value, attn_mask, inv_scale):
     scores = q @ k.transpose(-2, -1)
     scores = scores.div(inv_scale)
     fill_value = torch.full((), -float("inf"), dtype=query.dtype, device=query.device)
-    attn_mask = (attn_mask == 0).view((bs, 1, 1, k_len)).expand_as(scores)
+    attn_mask = mask_fn(attn_mask, bs, k_len, scores)
     return torch.softmax(scores.masked_fill(attn_mask, fill_value), dim=-1) @ v
+
+
+def _sfdp_pattern_15(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: (m == 0).view((bs, 1, 1, k_len)).expand_as(scores),
+    )
+
+
+def _sfdp_pattern_15_unsqueeze(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: (m == 0)
+        .unsqueeze(1)
+        .unsqueeze(1)
+        .expand_as(scores),
+    )
+
+
+def _sfdp_pattern_15_broadcast(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: (m == 0).view((bs, 1, 1, k_len)),
+    )
+
+
+def _sfdp_pattern_15_logical_not(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: torch.logical_not(m)
+        .view((bs, 1, 1, k_len))
+        .expand_as(scores),
+    )
 
 
 def _sfdp_replacement_15(query, key, value, attn_mask, inv_scale):
@@ -1286,6 +1335,27 @@ def _get_sfdp_patterns(device: str):
             ),
             (
                 _sfdp_pattern_15,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_15_unsqueeze,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_15_broadcast,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_15_logical_not,
                 _sfdp_replacement_15,
                 [g(), g(), g(), m_2d(), c()],
                 {},
