@@ -269,6 +269,22 @@ class XpuProfilerTest(TestCase):
             self.assertEqual(event.device_type, DeviceType.XPU)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_kernels_carry_their_torch_xpu_device_index(self):
+        """A kernel's device is its torch.xpu device index."""
+        for device in range(min(torch.xpu.device_count(), 2)):
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.XPU,
+                ]
+            ) as p:
+                torch.ones(8, 16, device=f"xpu:{device}").sum()
+                torch.xpu.synchronize(device)
+            kernels = [e for e in p.events() if e.activity_type == "kernel"]
+            self.assertTrue(kernels, "no kernel events captured")
+            self.assertEqual({e.device_index for e in kernels}, {device})
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_ac2g_flows_end_on_device(self):
         # ac2g = Async CPU-to-GPU: every CPU->GPU flow arrow starts at a host
         # launch and must end at the device op, so no flow may both start and
