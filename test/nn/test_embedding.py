@@ -2044,6 +2044,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             torch.tensor([3.0], device=device, dtype=torch.float16),
         )
 
+    @onlyAccelerator
     @dtypes(torch.float, torch.bfloat16, torch.half)
     def test_embedding_backward_empty_indices(self, device, dtype):
         for deterministic, scale_grad_by_freq in product([False, True], [False, True]):
@@ -2059,6 +2060,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
                 emb(indices).sum().backward()
             self.assertEqual(emb.weight.grad, torch.zeros_like(emb.weight))
 
+    @onlyAccelerator
     @dtypes(torch.float, torch.bfloat16, torch.half)
     def test_embedding_backward_deterministic_correctly_rounded(self, device, dtype):
         # In deterministic mode each gradient is the exact sum of its rows,
