@@ -447,6 +447,39 @@ class TestHub(TestCase):
                     hub._safe_extract_zip(cached_zipfile, hub_dir)
 
                 self.assertIn("directory traversal", str(cm.exception))
+        
+            def test_get_cache_or_reload_rejects_escaping_first_zip_entry(self):
+                """Regression test for https://github.com/pytorch/pytorch/issues/208433.
+                The first entry of the downloaded archive decides which directory
+                _get_cache_or_reload() removes before extraction. An entry such as
+                "../my_models/" used to be deleted via _remove_if_exists() before
+                _safe_extract_zip() could reject it, deleting a directory outside
+                the hub cache. The directory outside the cache must survive and
+                the load must fail with a ValueError.
+                """
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    hub_dir = os.path.join(tmpdir, "hub")
+                    torch.hub.set_dir(hub_dir)
+                    victim_dir = os.path.join(tmpdir, "my_models")
+                    os.makedirs(victim_dir)
+                    sentinel = os.path.join(victim_dir, "keep.txt")
+                    with open(sentinel, "w") as f:
+                        f.write("do not delete")
+                    def _fake_download(url, dst, progress=False):
+                        self._create_malicious_zip(dst, "../my_models/")
+                    with patch(
+                        "torch.hub.download_url_to_file", side_effect=_fake_download
+                    ):
+                        with self.assertRaises(ValueError) as cm:
+                            hub._get_cache_or_reload(
+                                "someowner/somerepo:main",
+                                force_reload=True,
+                                trust_repo=True,
+                                skip_validation=True,
+                            )
+                    self.assertIn("does not resolve", str(cm.exception))
+                    # The directory outside the cache must not have been deleted.
+self.assertTrue(os.path.exists(sentinel))
 
 
 if __name__ == "__main__":
