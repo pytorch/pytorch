@@ -4896,6 +4896,101 @@ class TestConvolutionNNCUDA(NNTestCase):
         atol = 5e-3 if dtype == torch.half else 5e-2
         self.assertEqual(gradref, x.grad, atol=atol, rtol=1e-3)
 
+    @dtypes(torch.float32, torch.bfloat16, torch.float16, torch.float64)
+    def test_conv1d_depthwise_vectorized_fast_path(self, device, dtype):
+        # Covers vectorized 1D CUDA depthwise fast paths (2 <= kW <= 8, odd/multi-tile
+        # widths, non-16B-aligned slices, bias, depthwise multiplier > 1, and bitwise
+        # determinism across forward/dX/dW). fp32 has them up to kW=6 and fp64 up to
+        # kW=4, so the larger kW also check the fallback.
+        rtol = {
+            torch.float64: 1e-10,
+            torch.float32: 1e-4,
+            torch.float16: 2e-2,
+            torch.bfloat16: 5e-2,
+        }[dtype]
+        atol = {
+            torch.float64: 1e-10,
+            torch.float32: 1e-4,
+            torch.float16: 2e-2,
+            torch.bfloat16: 1e-1,
+        }[dtype]
+
+        configs = [
+            (1, 64, 1, 2049, 4, 3, True, 0),
+            (1, 64, 1, 513, 4, 0, False, 3),  # padW=0 (TorchTitan GDN after F.pad)
+            (1, 64, 1, 257, 3, 1, False, 3),
+            (2, 64, 2, 260, 5, 2, True, 1),
+            (1, 64, 1, 513, 7, 3, False, 5),
+            (1, 64, 1, 300, 4, 6, False, 2),  # padW > kW
+            (1, 64, 1, 257, 2, 1, True, 1),
+            (2, 64, 1, 1023, 6, 5, False, 3),
+            (1, 64, 1, 513, 8, 7, True, 1),
+            (1, 1, 1, 7, 4, 3, True, 0),  # short W fallback
+        ]
+        for B, C, dm, W, kW, padW, use_bias, offset in configs:
+            outC = C * dm
+            raw = torch.randn(B * C * W + offset + 8, device=device, dtype=dtype)
+            x = (
+                raw[offset : offset + B * C * W]
+                .view(B, C, W)
+                .detach()
+                .requires_grad_(True)
+            )
+            w = torch.randn(outC, 1, kW, device=device, dtype=dtype, requires_grad=True)
+            b = (
+                torch.randn(outC, device=device, dtype=dtype, requires_grad=True)
+                if use_bias
+                else None
+            )
+            with torch.backends.cudnn.flags(enabled=False):
+                y = F.conv1d(x, w, b, stride=1, padding=padW, dilation=1, groups=C)
+                # Exercise non-16B-aligned grad_output as well
+                go_raw = torch.randn(y.numel() + offset + 8, device=device, dtype=dtype)
+                go = go_raw[offset : offset + y.numel()].view_as(y)
+                grads = torch.autograd.grad(y, (x, w, b) if use_bias else (x, w), go)
+
+                y2 = F.conv1d(x, w, b, stride=1, padding=padW, dilation=1, groups=C)
+                grads2 = torch.autograd.grad(y2, (x, w, b) if use_bias else (x, w), go)
+                self.assertTrue(torch.equal(y, y2))
+                for g1, g2 in zip(grads, grads2):
+                    self.assertTrue(torch.equal(g1, g2))
+
+            xr = x.detach().cpu().double().requires_grad_(True)
+            wr = w.detach().cpu().double().requires_grad_(True)
+            br = b.detach().cpu().double().requires_grad_(True) if use_bias else None
+            yr = F.conv1d(xr, wr, br, stride=1, padding=padW, dilation=1, groups=C)
+            gradsr = torch.autograd.grad(
+                yr, (xr, wr, br) if use_bias else (xr, wr), go.detach().cpu().double()
+            )
+            self.assertEqual(y.cpu().double(), yr, rtol=rtol, atol=atol)
+            self.assertEqual(grads[0].cpu().double(), gradsr[0], rtol=rtol, atol=atol)
+            self.assertEqual(
+                grads[1].cpu().double(),
+                gradsr[1],
+                rtol=rtol,
+                atol=atol * max(1.0, (B * W) ** 0.5),
+            )
+            if use_bias:
+                self.assertEqual(
+                    grads[2].cpu().double(),
+                    gradsr[2],
+                    rtol=rtol,
+                    atol=atol * max(1.0, (B * W) ** 0.5),
+                )
+
+        # Boundary Inf guard: out-of-bounds grad_output lanes must not produce
+        # Inf * 0 -> NaN in grad_weight when input[0] is Inf (padW=0).
+        x_inf = torch.ones(1, 64, 513, device=device, dtype=dtype)
+        x_inf[0, :, 0] = float("inf")
+        x_inf.requires_grad_(True)
+        w_inf = torch.ones(64, 1, 4, device=device, dtype=dtype, requires_grad=True)
+        with torch.backends.cudnn.flags(enabled=False):
+            y_inf = F.conv1d(x_inf, w_inf, padding=0, groups=64)
+            go_buf = torch.ones(y_inf.numel() + 5, device=device, dtype=dtype)
+            go_inf = go_buf[3 : 3 + y_inf.numel()].view_as(y_inf)
+            (gw_inf,) = torch.autograd.grad(y_inf, (w_inf,), go_inf)
+        self.assertTrue(torch.isfinite(gw_inf[:, :, 1:]).all())
+
 
 instantiate_device_type_tests(
     TestConvolutionNNDevice, globals(), allow_mps=True, allow_xpu=True

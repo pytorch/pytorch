@@ -10,6 +10,9 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/IndexingUtils.h>
 
+#include <cstring>
+#include <type_traits>
+
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
@@ -357,6 +360,471 @@ __global__ void conv_depthwise2d_grad_weight_kernel(
   }
 }
 
+#if !defined(USE_ROCM)
+// Vectorized 1D depthwise convolution fast paths (height == 1, kH == 1, dW == 1,
+// dilationW == 1, MIN_KW <= kW <= MAX_KW). Uses 128-bit aligned loads/stores with
+// warp-shuffle halo exchange and register barrel shifting so unaligned padding or
+// odd widths still achieve full coalesced bandwidth with zero shared memory in
+// forward/grad_input and deterministic reduction in grad_weight.
+
+template <typename scalar_t>
+struct Depthwise1DVecTraits {
+  // Values per 16-byte load: 8 for bf16/fp16, 4 for fp32, 2 for fp64.
+  static constexpr int VEC = 16 / sizeof(scalar_t);
+  // kW == 1 is a per-channel scale and keeps the 2D kernels.
+  static constexpr int MIN_KW = 2;
+  // A thread's VEC + kW - 1 inputs start up to VEC - 1 values into its 3 uint4
+  // loads, so kW <= VEC + 2. The cap of 8 bounds the kernel instances.
+  static constexpr int MAX_KW = VEC + 2 < 8 ? VEC + 2 : 8;
+};
+
+template <typename scalar_t, int VEC, int N_OUT>
+__device__ __forceinline__ void extract_shifted_window(
+    const uint4& v0,
+    const uint4& v1,
+    const uint4& v2,
+    int shift,
+    scalar_t (&out)[N_OUT]) {
+  static_assert(N_OUT <= 2 * VEC + 1, "N_OUT must fit within 3 * VEC after shifting");
+  alignas(16) scalar_t a[3 * VEC];
+  std::memcpy(a, &v0, sizeof(uint4));
+  std::memcpy(a + VEC, &v1, sizeof(uint4));
+  std::memcpy(a + 2 * VEC, &v2, sizeof(uint4));
+
+  if constexpr (VEC == 8) {
+    if (shift & 4) {
+      #pragma unroll
+      for (int i = 0; i < 20; ++i) a[i] = a[i + 4];
+    }
+    if (shift & 2) {
+      #pragma unroll
+      for (int i = 0; i < 18; ++i) a[i] = a[i + 2];
+    }
+    if (shift & 1) {
+      #pragma unroll
+      for (int i = 0; i < N_OUT; ++i) a[i] = a[i + 1];
+    }
+  } else if constexpr (VEC == 4) {
+    if (shift & 2) {
+      #pragma unroll
+      for (int i = 0; i < 10; ++i) a[i] = a[i + 2];
+    }
+    if (shift & 1) {
+      #pragma unroll
+      for (int i = 0; i < N_OUT; ++i) a[i] = a[i + 1];
+    }
+  } else if constexpr (VEC == 2) {
+    if (shift & 1) {
+      #pragma unroll
+      for (int i = 0; i < N_OUT; ++i) a[i] = a[i + 1];
+    }
+  }
+
+  #pragma unroll
+  for (int i = 0; i < N_OUT; ++i) {
+    out[i] = a[i];
+  }
+}
+
+template <typename scalar_t, int VEC>
+__device__ __forceinline__ uint4 load_vec_clamped(
+    const scalar_t* __restrict__ row,
+    int row_len,
+    int pos) {
+  uint4 v;
+  if (pos >= 0 && pos + VEC <= row_len) {
+    v = *reinterpret_cast<const uint4*>(row + pos);
+  } else {
+    alignas(16) scalar_t tmp[VEC];
+    #pragma unroll
+    for (int i = 0; i < VEC; ++i) {
+      int p = pos + i;
+      tmp[i] = (p >= 0 && p < row_len) ? row[p] : scalar_t(0);
+    }
+    std::memcpy(&v, tmp, sizeof(uint4));
+  }
+  return v;
+}
+
+template <typename scalar_t, int KW_STATIC, int BLOCK_THREADS = 256>
+__global__ __launch_bounds__(BLOCK_THREADS) void conv_depthwise1d_forward_kernel(
+    const scalar_t* __restrict__ input,
+    scalar_t* __restrict__ output,
+    const scalar_t* __restrict__ weight,
+    const scalar_t* __restrict__ bias,
+    bool biasEnabled,
+    int inputChannels,
+    int outputChannels,
+    int depthwiseMultiplier,
+    int inputWidth,
+    int outputWidth,
+    int padW) {
+  using acc_t = at::acc_type<scalar_t, true>;
+  constexpr int VEC = Depthwise1DVecTraits<scalar_t>::VEC;
+  constexpr int TILE_W = BLOCK_THREADS * VEC;
+
+  const int nc = blockIdx.x;
+  const int n = nc / outputChannels;
+  const int c = nc - n * outputChannels;
+  const int inputCh = (depthwiseMultiplier == 1) ? c : (c / depthwiseMultiplier);
+
+  const scalar_t* in_row =
+      input + (static_cast<int64_t>(n) * inputChannels + inputCh) * inputWidth;
+  scalar_t* out_row =
+      output + (static_cast<int64_t>(n) * outputChannels + c) * outputWidth;
+
+  const int out_lead =
+      static_cast<int>((reinterpret_cast<uintptr_t>(out_row) & 15) / sizeof(scalar_t));
+  const int w_tile = static_cast<int>(blockIdx.y) * TILE_W - out_lead;
+  const int global_w0 = w_tile + static_cast<int>(threadIdx.x) * VEC;
+
+  // Compute 16-byte alignment offset of in_row[w_tile - padW] without negative pointer arithmetic.
+  const int in_row_lead =
+      static_cast<int>((reinterpret_cast<uintptr_t>(in_row) & 15) / sizeof(scalar_t));
+  const int in_lead =
+      ((in_row_lead + ((w_tile - padW) % VEC)) % VEC + VEC) % VEC;
+  const int in_aligned_w0 = global_w0 - padW - in_lead;
+
+  const uint4 v0 = load_vec_clamped<scalar_t, VEC>(in_row, inputWidth, in_aligned_w0);
+
+  uint4 v1;
+  v1.x = __shfl_down_sync(0xffffffff, v0.x, 1);
+  v1.y = __shfl_down_sync(0xffffffff, v0.y, 1);
+  v1.z = __shfl_down_sync(0xffffffff, v0.z, 1);
+  v1.w = __shfl_down_sync(0xffffffff, v0.w, 1);
+
+  const int need_extra = in_lead + KW_STATIC - 1;
+  uint4 v2 = {0, 0, 0, 0};
+  if (need_extra > VEC) {
+    v2.x = __shfl_down_sync(0xffffffff, v0.x, 2);
+    v2.y = __shfl_down_sync(0xffffffff, v0.y, 2);
+    v2.z = __shfl_down_sync(0xffffffff, v0.z, 2);
+    v2.w = __shfl_down_sync(0xffffffff, v0.w, 2);
+  }
+
+  if (global_w0 >= outputWidth) {
+    return;
+  }
+
+  const int lane = threadIdx.x & 31;
+  if (lane == 31) {
+    v1 = load_vec_clamped<scalar_t, VEC>(in_row, inputWidth, in_aligned_w0 + VEC);
+  }
+  if (need_extra > VEC && lane >= 30) {
+    v2 = load_vec_clamped<scalar_t, VEC>(in_row, inputWidth, in_aligned_w0 + 2 * VEC);
+  }
+
+  scalar_t win_s[VEC + KW_STATIC - 1];
+  extract_shifted_window<scalar_t, VEC, VEC + KW_STATIC - 1>(v0, v1, v2, in_lead, win_s);
+
+  acc_t w_reg[KW_STATIC];
+  #pragma unroll
+  for (int kw = 0; kw < KW_STATIC; ++kw) {
+    w_reg[kw] = static_cast<acc_t>(weight[c * KW_STATIC + kw]);
+  }
+  const acc_t b_val = biasEnabled ? static_cast<acc_t>(bias[c]) : acc_t(0);
+
+  acc_t win[VEC + KW_STATIC - 1];
+  #pragma unroll
+  for (int i = 0; i < VEC + KW_STATIC - 1; ++i) {
+    win[i] = static_cast<acc_t>(win_s[i]);
+  }
+
+  alignas(16) scalar_t out_regs[VEC];
+  #pragma unroll
+  for (int j = 0; j < VEC; ++j) {
+    acc_t val = b_val;
+    #pragma unroll
+    for (int kw = 0; kw < KW_STATIC; ++kw) {
+      val += w_reg[kw] * win[j + kw];
+    }
+    out_regs[j] = static_cast<scalar_t>(val);
+  }
+
+  if (global_w0 >= 0 && global_w0 + VEC <= outputWidth) {
+    uint4 packed;
+    std::memcpy(&packed, out_regs, sizeof(uint4));
+    *reinterpret_cast<uint4*>(out_row + global_w0) = packed;
+  } else {
+    #pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      int gw = global_w0 + j;
+      if (gw >= 0 && gw < outputWidth) {
+        out_row[gw] = out_regs[j];
+      }
+    }
+  }
+}
+
+template <typename scalar_t, int KW_STATIC, int BLOCK_THREADS = 256>
+__global__ __launch_bounds__(BLOCK_THREADS) void conv_depthwise1d_backward_input_kernel(
+    const scalar_t* __restrict__ grad_output,
+    scalar_t* __restrict__ grad_input,
+    const scalar_t* __restrict__ weight,
+    int channels,
+    int inputWidth,
+    int outputWidth,
+    int padW) {
+  using acc_t = at::acc_type<scalar_t, true>;
+  constexpr int VEC = Depthwise1DVecTraits<scalar_t>::VEC;
+  constexpr int TILE_W = BLOCK_THREADS * VEC;
+
+  const int nc = blockIdx.x;
+  const int n = nc / channels;
+  const int c = nc - n * channels;
+
+  const scalar_t* go_row =
+      grad_output + (static_cast<int64_t>(n) * channels + c) * outputWidth;
+  scalar_t* gi_row =
+      grad_input + (static_cast<int64_t>(n) * channels + c) * inputWidth;
+
+  const int gi_lead =
+      static_cast<int>((reinterpret_cast<uintptr_t>(gi_row) & 15) / sizeof(scalar_t));
+  const int w_tile = static_cast<int>(blockIdx.y) * TILE_W - gi_lead;
+  const int global_w0 = w_tile + static_cast<int>(threadIdx.x) * VEC;
+
+  const int go_shift = padW - (KW_STATIC - 1);
+  const int go_row_lead =
+      static_cast<int>((reinterpret_cast<uintptr_t>(go_row) & 15) / sizeof(scalar_t));
+  const int go_lead =
+      ((go_row_lead + ((w_tile + go_shift) % VEC)) % VEC + VEC) % VEC;
+  const int go_aligned_w0 = global_w0 + go_shift - go_lead;
+
+  const uint4 v0 = load_vec_clamped<scalar_t, VEC>(go_row, outputWidth, go_aligned_w0);
+
+  uint4 v1;
+  v1.x = __shfl_down_sync(0xffffffff, v0.x, 1);
+  v1.y = __shfl_down_sync(0xffffffff, v0.y, 1);
+  v1.z = __shfl_down_sync(0xffffffff, v0.z, 1);
+  v1.w = __shfl_down_sync(0xffffffff, v0.w, 1);
+
+  const int need_extra = go_lead + KW_STATIC - 1;
+  uint4 v2 = {0, 0, 0, 0};
+  if (need_extra > VEC) {
+    v2.x = __shfl_down_sync(0xffffffff, v0.x, 2);
+    v2.y = __shfl_down_sync(0xffffffff, v0.y, 2);
+    v2.z = __shfl_down_sync(0xffffffff, v0.z, 2);
+    v2.w = __shfl_down_sync(0xffffffff, v0.w, 2);
+  }
+
+  if (global_w0 >= inputWidth) {
+    return;
+  }
+
+  const int lane = threadIdx.x & 31;
+  if (lane == 31) {
+    v1 = load_vec_clamped<scalar_t, VEC>(go_row, outputWidth, go_aligned_w0 + VEC);
+  }
+  if (need_extra > VEC && lane >= 30) {
+    v2 = load_vec_clamped<scalar_t, VEC>(go_row, outputWidth, go_aligned_w0 + 2 * VEC);
+  }
+
+  scalar_t win_s[VEC + KW_STATIC - 1];
+  extract_shifted_window<scalar_t, VEC, VEC + KW_STATIC - 1>(v0, v1, v2, go_lead, win_s);
+
+  acc_t w_reg[KW_STATIC];
+  #pragma unroll
+  for (int kw = 0; kw < KW_STATIC; ++kw) {
+    w_reg[kw] = static_cast<acc_t>(weight[c * KW_STATIC + kw]);
+  }
+
+  acc_t win[VEC + KW_STATIC - 1];
+  #pragma unroll
+  for (int i = 0; i < VEC + KW_STATIC - 1; ++i) {
+    win[i] = static_cast<acc_t>(win_s[i]);
+  }
+
+  alignas(16) scalar_t out_regs[VEC];
+  #pragma unroll
+  for (int j = 0; j < VEC; ++j) {
+    acc_t val(0);
+    #pragma unroll
+    for (int kw = 0; kw < KW_STATIC; ++kw) {
+      val += w_reg[kw] * win[j + (KW_STATIC - 1 - kw)];
+    }
+    out_regs[j] = static_cast<scalar_t>(val);
+  }
+
+  if (global_w0 >= 0 && global_w0 + VEC <= inputWidth) {
+    uint4 packed;
+    std::memcpy(&packed, out_regs, sizeof(uint4));
+    *reinterpret_cast<uint4*>(gi_row + global_w0) = packed;
+  } else {
+    #pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      int gw = global_w0 + j;
+      if (gw >= 0 && gw < inputWidth) {
+        gi_row[gw] = out_regs[j];
+      }
+    }
+  }
+}
+
+template <typename scalar_t, int KW_STATIC, int BLOCK_THREADS = 256>
+__global__ __launch_bounds__(BLOCK_THREADS) void conv_depthwise1d_grad_weight_kernel(
+    const scalar_t* __restrict__ grad_output,
+    const scalar_t* __restrict__ input,
+    scalar_t* __restrict__ grad_weight,
+    int batchSize,
+    int inputChannels,
+    int outputChannels,
+    int depthwiseMultiplier,
+    int inputWidth,
+    int outputWidth,
+    int padW) {
+  using acc_t = at::acc_type<scalar_t, true>;
+  constexpr int VEC = Depthwise1DVecTraits<scalar_t>::VEC;
+  constexpr int TILE_W = BLOCK_THREADS * VEC;
+  constexpr int NWARPS = BLOCK_THREADS / 32;
+
+  const int ch = blockIdx.x;
+  const int inputCh = (depthwiseMultiplier == 1) ? ch : (ch / depthwiseMultiplier);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+
+  acc_t grads[KW_STATIC];
+  #pragma unroll
+  for (int kw = 0; kw < KW_STATIC; ++kw) {
+    grads[kw] = acc_t(0);
+  }
+
+  for (int n = 0; n < batchSize; ++n) {
+    const scalar_t* in_row =
+        input + (static_cast<int64_t>(n) * inputChannels + inputCh) * inputWidth;
+    const scalar_t* go_row =
+        grad_output + (static_cast<int64_t>(n) * outputChannels + ch) * outputWidth;
+
+    const int go_lead =
+        static_cast<int>((reinterpret_cast<uintptr_t>(go_row) & 15) / sizeof(scalar_t));
+    const int in_row_lead =
+        static_cast<int>((reinterpret_cast<uintptr_t>(in_row) & 15) / sizeof(scalar_t));
+    const int in_lead =
+        ((in_row_lead + ((-go_lead - padW) % VEC)) % VEC + VEC) % VEC;
+    const int need_extra = in_lead + KW_STATIC - 1;
+
+    for (int w_tile = -go_lead; w_tile < outputWidth; w_tile += TILE_W) {
+      const int global_w0 = w_tile + static_cast<int>(threadIdx.x) * VEC;
+      const int in_aligned_w0 = global_w0 - padW - in_lead;
+
+      const uint4 v0 = load_vec_clamped<scalar_t, VEC>(in_row, inputWidth, in_aligned_w0);
+
+      uint4 v1;
+      v1.x = __shfl_down_sync(0xffffffff, v0.x, 1);
+      v1.y = __shfl_down_sync(0xffffffff, v0.y, 1);
+      v1.z = __shfl_down_sync(0xffffffff, v0.z, 1);
+      v1.w = __shfl_down_sync(0xffffffff, v0.w, 1);
+
+      uint4 v2 = {0, 0, 0, 0};
+      if (need_extra > VEC) {
+        v2.x = __shfl_down_sync(0xffffffff, v0.x, 2);
+        v2.y = __shfl_down_sync(0xffffffff, v0.y, 2);
+        v2.z = __shfl_down_sync(0xffffffff, v0.z, 2);
+        v2.w = __shfl_down_sync(0xffffffff, v0.w, 2);
+      }
+
+      if (global_w0 < outputWidth) {
+        if (lane == 31) {
+          v1 = load_vec_clamped<scalar_t, VEC>(in_row, inputWidth, in_aligned_w0 + VEC);
+        }
+        if (need_extra > VEC && lane >= 30) {
+          v2 = load_vec_clamped<scalar_t, VEC>(in_row, inputWidth, in_aligned_w0 + 2 * VEC);
+        }
+
+        const uint4 go_u4 = load_vec_clamped<scalar_t, VEC>(go_row, outputWidth, global_w0);
+        alignas(16) scalar_t go_raw[VEC];
+        std::memcpy(go_raw, &go_u4, sizeof(uint4));
+
+        scalar_t win_s[VEC + KW_STATIC - 1];
+        extract_shifted_window<scalar_t, VEC, VEC + KW_STATIC - 1>(v0, v1, v2, in_lead, win_s);
+        acc_t win[VEC + KW_STATIC - 1];
+        #pragma unroll
+        for (int i = 0; i < VEC + KW_STATIC - 1; ++i) {
+          win[i] = static_cast<acc_t>(win_s[i]);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+          int gw = global_w0 + j;
+          // Skip out-of-bounds gw instead of multiplying by 0 so Inf inputs
+          // outside valid taps never produce NaN.
+          if (gw >= 0 && gw < outputWidth) {
+            acc_t g = static_cast<acc_t>(go_raw[j]);
+            #pragma unroll
+            for (int kw = 0; kw < KW_STATIC; ++kw) {
+              grads[kw] += win[j + kw] * g;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  __shared__ acc_t warp_sums[KW_STATIC * NWARPS];
+  #pragma unroll
+  for (int kw = 0; kw < KW_STATIC; ++kw) {
+    acc_t v = grads[kw];
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(0xffffffff, v, offset);
+    }
+    if (lane == 0) {
+      warp_sums[kw * NWARPS + warp] = v;
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < KW_STATIC) {
+    acc_t total(0);
+    #pragma unroll
+    for (int w = 0; w < NWARPS; ++w) {
+      total += warp_sums[threadIdx.x * NWARPS + w];
+    }
+    grad_weight[ch * KW_STATIC + threadIdx.x] = static_cast<scalar_t>(total);
+  }
+}
+
+template <typename scalar_t>
+inline bool can_use_depthwise1d_fast(
+    int height,
+    int outputHeight,
+    int kH,
+    int padH,
+    int dH,
+    int dilationH,
+    int dW,
+    int dilationW,
+    int kW,
+    int width_for_tiles) {
+  using Traits = Depthwise1DVecTraits<scalar_t>;
+  constexpr int VEC = Traits::VEC;
+  constexpr int TILE_W = 256 * VEC;
+  if (!(height == 1 && outputHeight == 1 && kH == 1 && padH == 0 && dH == 1 &&
+        dilationH == 1 && dW == 1 && dilationW == 1)) {
+    return false;
+  }
+  if (kW < Traits::MIN_KW || kW > Traits::MAX_KW) {
+    return false;
+  }
+  // Require enough width so a 256-thread vectorized block is well utilized
+  // (avoids regressing very short decode lengths such as T <= 128 on SM90).
+  if (width_for_tiles < 256) {
+    return false;
+  }
+  const int64_t tiles_w = (static_cast<int64_t>(width_for_tiles) + VEC - 1 + TILE_W - 1) / TILE_W;
+  return tiles_w > 0 && tiles_w <= 65535;
+}
+
+// Calls fn(std::integral_constant<int, kW>{}) for MIN_KW <= kW <= MAX_KW.
+template <typename scalar_t, int KW = Depthwise1DVecTraits<scalar_t>::MIN_KW, typename Fn>
+inline void dispatch_depthwise1d_kw(int kW, const Fn& fn) {
+  if (kW == KW) {
+    fn(std::integral_constant<int, KW>{});
+  } else if constexpr (KW < Depthwise1DVecTraits<scalar_t>::MAX_KW) {
+    dispatch_depthwise1d_kw<scalar_t, KW + 1>(kW, fn);
+  }
+}
+#endif // !defined(USE_ROCM)
+
 void conv_depthwise2d_forward_out(
                   const Tensor &input,
                   const Tensor &output,
@@ -413,6 +881,37 @@ void conv_depthwise2d_forward_out(
 
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, input.scalar_type(),
                                   "conv_depthwise2d_forward_cuda", [&] {
+#if !defined(USE_ROCM)
+    if (can_use_depthwise1d_fast<scalar_t>(
+            height, outputHeight, kH, padH, dH, dilationH, dW, dilationW, kW, outputWidth)) {
+      constexpr int BLOCK = 256;
+      constexpr int VEC = Depthwise1DVecTraits<scalar_t>::VEC;
+      constexpr int TILE_W = BLOCK * VEC;
+      const int batchSize = in_sizes[0];
+      dim3 grid1d(
+          batchSize * static_cast<int>(outputChannels),
+          static_cast<int>((static_cast<int64_t>(outputWidth) + VEC - 1 + TILE_W - 1) / TILE_W));
+      dim3 block1d(BLOCK);
+      const scalar_t* bias_ptr = has_bias ? bias.const_data_ptr<scalar_t>() : nullptr;
+      dispatch_depthwise1d_kw<scalar_t>(kW, [&](auto kw_tag) {
+        constexpr int K = decltype(kw_tag)::value;
+        conv_depthwise1d_forward_kernel<scalar_t, K, BLOCK><<<grid1d, block1d, 0, stream>>>(
+            input.const_data_ptr<scalar_t>(),
+            output.mutable_data_ptr<scalar_t>(),
+            weight.const_data_ptr<scalar_t>(),
+            bias_ptr,
+            has_bias,
+            static_cast<int>(inputChannels),
+            static_cast<int>(outputChannels),
+            static_cast<int>(depthwiseMultiplier),
+            static_cast<int>(width),
+            static_cast<int>(outputWidth),
+            padW);
+      });
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+#endif
     // Create PackedTensorAccessor
     // Kernel currently relies upon all the Tensors to be contiguous, but we made
     // them contiguous above
@@ -500,6 +999,33 @@ void conv_depthwise2d_backward_out(
   const auto stream = c10::cuda::getCurrentCUDAStream();
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, grad_output.scalar_type(),
                                   "conv_depthwise2d_backward_cuda", [&] {
+#if !defined(USE_ROCM)
+    if (depthwiseMultiplier == 1 &&
+        can_use_depthwise1d_fast<scalar_t>(
+            height, outputHeight, kH, padH, dH, dilationH, dW, dilationW, kW, width)) {
+      constexpr int BLOCK = 256;
+      constexpr int VEC = Depthwise1DVecTraits<scalar_t>::VEC;
+      constexpr int TILE_W = BLOCK * VEC;
+      const int batchSize = in_sizes[0];
+      dim3 grid1d(
+          batchSize * inputChannels,
+          static_cast<int>((static_cast<int64_t>(width) + VEC - 1 + TILE_W - 1) / TILE_W));
+      dim3 block1d(BLOCK);
+      dispatch_depthwise1d_kw<scalar_t>(kW, [&](auto kw_tag) {
+        constexpr int K = decltype(kw_tag)::value;
+        conv_depthwise1d_backward_input_kernel<scalar_t, K, BLOCK><<<grid1d, block1d, 0, stream>>>(
+            grad_output.const_data_ptr<scalar_t>(),
+            grad_input.mutable_data_ptr<scalar_t>(),
+            weight.const_data_ptr<scalar_t>(),
+            inputChannels,
+            width,
+            outputWidth,
+            padW);
+      });
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+#endif
     auto grad_output_a = grad_output.packed_accessor32<const scalar_t, 4>();
     auto grad_input_a = grad_input.packed_accessor32<scalar_t, 4>();
     auto weight_a = weight.packed_accessor32<const scalar_t, 4>();
@@ -631,6 +1157,33 @@ void conv_depthwise2d_grad_weight_out(
 
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, grad_output.scalar_type(),
                                   "conv_depthwise2d_grad_weight_cuda", [&] {
+#if !defined(USE_ROCM)
+    // Require enough channels to saturate the 1-block-per-channel grid, and
+    // require outputWidth >= 256 (already enforced by can_use_depthwise1d_fast).
+    if (outputChannels >= 64 &&
+        can_use_depthwise1d_fast<scalar_t>(
+            height, outputHeight, kH, padH, dH, dilationH, dW, dilationW, kW, outputWidth)) {
+      constexpr int BLOCK = 256;
+      dim3 grid1d(outputChannels);
+      dim3 block1d(BLOCK);
+      dispatch_depthwise1d_kw<scalar_t>(kW, [&](auto kw_tag) {
+        constexpr int K = decltype(kw_tag)::value;
+        conv_depthwise1d_grad_weight_kernel<scalar_t, K, BLOCK><<<grid1d, block1d, 0, stream>>>(
+            grad_output.const_data_ptr<scalar_t>(),
+            input.const_data_ptr<scalar_t>(),
+            grad_weight.mutable_data_ptr<scalar_t>(),
+            batchSize,
+            inputChannels,
+            outputChannels,
+            depthwiseMultiplier,
+            width,
+            outputWidth,
+            padW);
+      });
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+#endif
     const auto grad_output_a = grad_output.packed_accessor32<const scalar_t, 4>();
     const auto input_a = input.packed_accessor32<const scalar_t, 4>();
     const auto grad_weight_a = grad_weight.packed_accessor32<scalar_t, 4>();
