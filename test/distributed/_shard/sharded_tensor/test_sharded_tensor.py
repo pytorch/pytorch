@@ -1455,6 +1455,15 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 class TestShardedTensorEnumerable(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        # Skip before spawning workers when this device has no communication
+        # backend compiled in (e.g. an XPU build without XCCL) instead of
+        # failing in init_pg.
+        backend = self.backend(self.device_type)
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"Backend {backend} is not available")
+        super().setUp()
+
     @with_comms
     @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_metadata(self, device):
@@ -1738,7 +1747,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         else:
             self.assertIsNone(full_tensor)
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_to_cpu(self, device):
         device_type = torch.device(device).type
@@ -1768,7 +1777,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         new_st_cpu = st_cpu.cpu()
         self.assertTrue(st_cpu is new_st_cpu)
 
-        # GPU sharded tensor to cpu
+        # Accelerator sharded tensor to cpu
         st = sharded_tensor.zeros(spec, h, w)
         # test ability to move st to CPU
         spec_before_move = st.sharding_spec()
@@ -1825,9 +1834,9 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         for meta in metas:
             self.assertEqual(str(meta.placement.device()), "cpu")
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    def test_sharded_tensor_to_cuda(self, device):
+    def test_sharded_tensor_to_accelerator(self, device):
         device_type = torch.device(device).type
         cpu_spec = ChunkShardingSpec(
             dim=0,
@@ -1849,27 +1858,29 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         )
         h, w = 10, 20
         # A copied conversion returns a new ShardedTensor whose shard data is
-        # copied on the same device (no cross-device movement).
-        st_cuda = sharded_tensor.zeros(spec, h, w)
-        new_st_cuda = st_cuda.to(torch.device(device_type, self.rank), copy=True)
-        self.assertTrue(st_cuda is not new_st_cuda)
-        self.assertEqual(st_cuda.local_tensor(), new_st_cuda.local_tensor())
-        self.assertEqual(
-            new_st_cuda.local_tensor().device, st_cuda.local_tensor().device
+        # copied even though the tensors stay on the same device.
+        st_dev = sharded_tensor.zeros(spec, h, w)
+        new_st_dev = st_dev.to(torch.device(device_type, self.rank), copy=True)
+        self.assertIsNot(st_dev, new_st_dev)
+        self.assertIsNot(st_dev.local_tensor(), new_st_dev.local_tensor())
+        self.assertNotEqual(
+            st_dev.local_tensor().data_ptr(), new_st_dev.local_tensor().data_ptr()
         )
+        self.assertEqual(st_dev.local_tensor(), new_st_dev.local_tensor())
+        self.assertEqual(new_st_dev.local_tensor().device, st_dev.local_tensor().device)
 
         # A same-device, same-dtype conversion without copy reuses the object.
-        self.assertIs(st_cuda, st_cuda.to(torch.device(device_type, self.rank)))
+        self.assertIs(st_dev, st_dev.to(torch.device(device_type, self.rank)))
 
         gloo_pg = dist.new_group(backend="gloo")
 
-        # CPU sharded tensor to GPU
+        # CPU sharded tensor to accelerator
         st_cpu = sharded_tensor.zeros(cpu_spec, h, w, process_group=gloo_pg)
-        # test ability to move st to GPU
+        # test ability to move st to the accelerator
         spec_before_move = st_cpu.sharding_spec()
-        new_st_gpu = st_cpu.to(torch.device(device_type, self.rank))
+        new_st_dev = st_cpu.to(torch.device(device_type, self.rank))
         # check the spec is still ChunkShardingSpec
-        spec_after_move = new_st_gpu.sharding_spec()
+        spec_after_move = new_st_dev.sharding_spec()
         self.assertIsInstance(spec_after_move, ChunkShardingSpec)
         # test specs before and after the move almost the same except placement device
         self.assertEqual(spec_before_move.dim, spec_after_move.dim)
@@ -1882,8 +1893,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(str(remote_device_before.device().type), "cpu")
             self.assertEqual(str(remote_device_after.device().type), device_type)
 
-        # ensure metadata also get changed to GPU
-        metas = new_st_gpu.metadata().shards_metadata
+        # ensure metadata also get changed to the accelerator
+        metas = new_st_dev.metadata().shards_metadata
         for meta in metas:
             self.assertEqual(str(meta.placement.device().type), device_type)
 
@@ -1901,11 +1912,9 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             ],
         )
         h, w = 10, 20
-        # CUDA sharded tensor should return a new ShardedTensor, but same
-        # local shards(no movements)
         st = sharded_tensor.zeros(spec, h, w)
-        # test same dtype, device return itself
-        st_self = st.to(dtype=st.dtype, device=f"{device_type}:{self.rank}")
+        # test same dtype and device return itself
+        st_self = st.to(dtype=st.dtype, device=device_type)
         self.assertTrue(st_self is st)
 
         # test dtype to
@@ -1916,44 +1925,44 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         st_cpu = st.to(device=torch.device("cpu"))
         self.assertFalse(st_cpu is st)
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
-        st_cuda = st_cpu.to(device=torch.device(device_type, self.rank))
-        self.assertEqual(st_cuda.local_tensor().device.type, device_type)
+        st_dev = st_cpu.to(device=torch.device(device_type))
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
         # non-kwarg device to
-        st_cuda = st_cpu.to(torch.device(device_type, self.rank))
-        self.assertEqual(st_cuda.local_tensor().device.type, device_type)
-        st_cpu = st_cuda.to(torch.device("cpu"))
+        st_dev = st_cpu.to(torch.device(device_type))
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
+        st_cpu = st_dev.to(torch.device("cpu"))
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
         # with string like device conversion
-        st_cpu = st_cuda.to("cpu")
+        st_cpu = st_dev.to("cpu")
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
-        st_cuda = st_cpu.to(f"{device_type}:{self.rank}")
-        self.assertEqual(st_cuda.local_tensor().device.type, device_type)
+        st_dev = st_cpu.to(device_type)
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
         # with int like device conversion
-        st_cpu = st_cuda.to("cpu")
+        st_cpu = st_dev.to("cpu")
         self.assertEqual(st_cpu.local_tensor().device.type, "cpu")
-        st_cuda = st_cpu.to(f"{device_type}:{self.rank}")
-        self.assertEqual(st_cuda.local_tensor().device.type, device_type)
+        st_dev = st_cpu.to(self.rank)
+        self.assertEqual(st_dev.local_tensor().device.type, device_type)
 
         # test tensor to
-        cuda_tensor = torch.randn(
+        dev_tensor = torch.randn(
             3, 4, dtype=torch.float16, device=f"{device_type}:{self.rank}"
         )
-        st_cuda = st.to(cuda_tensor)
-        self.assertFalse(st_cuda is st)
-        self.assertEqual(st_cuda.dtype, torch.float16)
+        st_dev = st.to(dev_tensor)
+        self.assertFalse(st_dev is st)
+        self.assertEqual(st_dev.dtype, torch.float16)
 
-        cuda_tensor = torch.randn(3, 4, dtype=torch.float16, device=f"{device_type}:2")
-        st_cuda = st.to(cuda_tensor)
-        self.assertEqual(st_cuda.dtype, torch.float16)
+        dev_tensor = torch.randn(3, 4, dtype=torch.float16, device=f"{device_type}:2")
+        st_dev = st.to(dev_tensor)
+        self.assertEqual(st_dev.dtype, torch.float16)
 
         # test dtype and device together
         st_cpu_16 = st.to("cpu", torch.float16)
         self.assertEqual(st_cpu_16.dtype, torch.float16)
         self.assertEqual(st_cpu_16.local_tensor().device.type, "cpu")
 
-        st_cuda_32 = st_cpu_16.to(f"{device_type}:{self.rank}", torch.float32)
-        self.assertEqual(st_cuda_32.dtype, torch.float32)
-        self.assertEqual(st_cuda_32.local_tensor().device.type, device_type)
+        st_dev_32 = st_cpu_16.to(device_type, torch.float32)
+        self.assertEqual(st_dev_32.dtype, torch.float32)
+        self.assertEqual(st_dev_32.local_tensor().device.type, device_type)
 
         # test pass additional process group
         gloo_pg = dist.new_group(backend="gloo")
@@ -1962,7 +1971,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         self.assertEqual(st_gloo.local_tensor().device.type, "cpu")
         self.assertEqual(st_gloo._process_group, gloo_pg)
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_device(self, device):
         device_type = torch.device(device).type
@@ -1976,8 +1985,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             ],
         )
         h, w = 10, 20
-        # CUDA sharded tensor should return a new ShardedTensor, but same
-        # local shards(no movements)
+        # Each rank owns a shard on its own accelerator device.
         st = sharded_tensor.zeros(spec, h, w)
         current_device = torch.device(device_type, self.rank)
         self.assertEqual(current_device, st.device)
@@ -2367,6 +2375,50 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
                 shard = remote_shard.to_here()
                 self.assertEqual((5, 5), shard.tensor.size())
+
+
+class TestShardedTensorOnCUDA(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_nccl()
+    @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
+    def test_sharded_tensor_cuda(self):
+        """ShardedTensor.cuda() is CUDA-specific, so it stays in a CUDA class."""
+        spec = ChunkShardingSpec(
+            dim=0,
+            placements=[f"rank:{rank}/cuda:{rank}" for rank in range(4)],
+        )
+        h, w = 10, 20
+
+        # Shards already on the current device: .cuda() returns a new
+        # ShardedTensor that shares the local tensors (no data movement).
+        st = sharded_tensor.zeros(spec, h, w)
+        new_st = st.cuda()
+        self.assertIsNot(st, new_st)
+        self.assertIs(st.local_tensor(), new_st.local_tensor())
+
+        # Only torch.contiguous_format or torch.preserve_format is supported.
+        with self.assertRaisesRegex(RuntimeError, "torch.contiguous_format"):
+            st.cuda(memory_format=torch.channels_last)
+
+        # An explicit device must not carry a device index.
+        with self.assertRaisesRegex(AssertionError, "Only device without device id"):
+            st.cuda(device=torch.device("cuda", (self.rank + 1) % self.world_size))
+
+        # CPU shards are moved to the current device of each rank.
+        cpu_spec = ChunkShardingSpec(
+            dim=0,
+            placements=[f"rank:{rank}/cpu" for rank in range(4)],
+        )
+        gloo_pg = dist.new_group(backend="gloo")
+        st_cpu = sharded_tensor.zeros(cpu_spec, h, w, process_group=gloo_pg)
+        new_st_cuda = st_cpu.cuda()
+        self.assertEqual(
+            new_st_cuda.local_tensor().device, torch.device("cuda", self.rank)
+        )
+        for meta in new_st_cuda.metadata().shards_metadata:
+            self.assertEqual(meta.placement.device().type, "cuda")
 
 
 class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
@@ -3607,7 +3659,10 @@ class TestCreateTensorNoProcessGroupMode(TestCase):
 
 
 instantiate_device_type_tests(
-    TestShardedTensorEnumerable, globals(), except_for="cpu", allow_xpu=True
+    TestShardedTensorEnumerable,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
