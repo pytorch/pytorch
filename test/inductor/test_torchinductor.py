@@ -20400,7 +20400,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                         nonlocal matmul_seen
 
                         if func is aten.mm.out:
-                            # Collecting on every op is too slow on Windows.
                             gc.collect()
                             matmul_seen = True
                             if len(inps) != 0:
