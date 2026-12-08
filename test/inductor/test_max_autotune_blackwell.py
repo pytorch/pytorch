@@ -1715,27 +1715,30 @@ class TestBlackwellAutoWSConfigs(TestCase):
         )
 
     @parametrize(
-        "shape,block_mn,two_ctas,expected",
+        "shape,block_mn,two_ctas,limit,expected",
         (
-            # 562.5k 128x64 tiles, ~3.8k per SM -> static
-            ((12_000_000, 384, 128), (128, 64), False, False),
+            # 562.5k 128x64 tiles, ~3.8k per SM -> static with a limit of 16
+            ((12_000_000, 384, 128), (128, 64), False, 16, False),
             # 1536 (2-CTA) and 768 tiles over 148 SMs -> CLC
-            ((5980, 8192, 4096), (128, 256), True, True),
-            ((5980, 8192, 4096), (256, 256), False, True),
+            ((5980, 8192, 4096), (128, 256), True, 16, True),
+            ((5980, 8192, 4096), (256, 256), False, 16, True),
             # exactly 16 tiles per SM still uses CLC; one more tile row does not
-            ((148 * 16 * 128, 128, 4096), (128, 128), False, True),
-            ((148 * 16 * 128 + 1, 128, 4096), (128, 128), False, False),
+            ((148 * 16 * 128, 128, 4096), (128, 128), False, 16, True),
+            ((148 * 16 * 128 + 1, 128, 4096), (128, 128), False, 16, False),
             # 2-CTA rounds an odd M-tile count up to even: 789 x 3 = 2367 tiles
             # would fit, 790 x 3 = 2370 does not; 788 x 3 = 2364 fits
-            ((789 * 128, 384, 4096), (128, 128), True, False),
-            ((788 * 128, 384, 4096), (128, 128), True, True),
+            ((789 * 128, 384, 4096), (128, 128), True, 16, False),
+            ((788 * 128, 384, 4096), (128, 128), True, 16, True),
+            # no limit (the default): CLC however many tiles per SM
+            ((12_000_000, 384, 128), (128, 64), False, None, True),
+            ((789 * 128, 384, 4096), (128, 128), True, None, True),
         ),
     )
     def test_clc_tile_schedule_max_tiles_per_sm(
-        self, shape, block_mn, two_ctas, expected
+        self, shape, block_mn, two_ctas, limit, expected
     ):
-        # CLC costs a fixed amount per tile, so many tiles per SM keep the static
-        # schedule (blackwell_persistent_clc_max_tiles_per_sm).
+        # CLC costs a fixed amount per tile, so with a limit set, more tiles per
+        # SM keep the static schedule (blackwell_persistent_clc_max_tiles_per_sm).
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -1757,7 +1760,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
                 {
                     "triton.blackwell_persistent_clc": True,
                     "triton.blackwell_persistent_clc_two_ctas": True,
-                    "triton.blackwell_persistent_clc_max_tiles_per_sm": 16,
+                    "triton.blackwell_persistent_clc_max_tiles_per_sm": limit,
                 }
             ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
@@ -1816,8 +1819,6 @@ class TestBlackwellAutoWSConfigs(TestCase):
                 {
                     "triton.blackwell_persistent_clc": enabled,
                     "triton.blackwell_persistent_clc_two_ctas": allow_two_ctas,
-                    # 4096^2 / 128^2 = 1024 tiles, far under the limit
-                    "triton.blackwell_persistent_clc_max_tiles_per_sm": 1 << 20,
                 }
             ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
