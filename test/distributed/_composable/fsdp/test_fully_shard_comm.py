@@ -4377,9 +4377,12 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             def release_output(self, output_tensor):
                 super().release_output(output_tensor)
                 i = self.i
-                if holders[i] is self:
-                    holders[i] = None
-                    last_uses[i] = torch.accelerator.current_stream().record_event()
+                if holders[i] is not self:
+                    raise RuntimeError(
+                        f"slot {i} is released by a group not holding it"
+                    )
+                holders[i] = None
+                last_uses[i] = torch.accelerator.current_stream().record_event()
 
         for i, block in enumerate(list(model)[:3]):
             block.set_custom_all_gather(SlotAllGather(i % 2))
@@ -4435,11 +4438,9 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
                     output.untyped_storage().data_ptr(),
                 )
         num_calls = [c.num_parameter_major_calls for c in comms]
-        num_releases = [c.num_releases for c in comms]
-        if shard_dim == 1:
-            self.assertEqual(num_calls + num_releases, [0] * 8)
-        else:
-            self.assertTrue(all(n > 0 for n in num_calls + num_releases))
+        # Every parameter-major all-gather is released exactly once
+        self.assertEqual([c.num_releases for c in comms], num_calls)
+        self.assertEqual(all(n > 0 for n in num_calls), shard_dim == 0)
 
     @skip_if_lt_x_gpu(2)
     def test_explicit_async_unshard(self):
@@ -4481,6 +4482,18 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         self._set_slot_comms(model)
         with self.assertRaisesRegex(RuntimeError, "leased by another group"):
             model(torch.randn(4, dim, device=device))
+
+    @skip_if_lt_x_gpu(2)
+    def test_set_comm_after_first_unshard_raises(self):
+        # The group keeps the layout it chose at its first unshard: rank-major
+        # here, then parameter-major
+        for set_comms_first in (False, True):
+            _, model, dim = self._models(shard_dim=0)
+            if set_comms_first:
+                self._set_comms(model)
+            model(torch.randn(4, dim, device=device)).sum().backward()
+            with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
+                model.set_custom_all_gather(self.GroupedAllGather())
 
     @skip_if_lt_x_gpu(2)
     def test_dropped_all_gather_releases_output(self):

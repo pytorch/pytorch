@@ -159,16 +159,28 @@ class AllGather(Comm):
 
     By default the output is rank-major: rank ``r``'s inputs fill the ``r``-th of
     ``group.size()`` equal chunks, the gather runs in place, and FSDP copies each
-    parameter out. A comm that sets ``supports_parameter_major_output`` can also
-    write a parameter-major output: each input's shards from every rank, back to
-    back. FSDP asks for it, by passing ``input_split_sizes``, for a group whose
-    parameters are all ``Shard(0)``, share one all-gather dtype and use neither
-    all-gather extensions nor ``reshard_after_forward`` as an int; other groups
-    get the rank-major call. For such a group, FSDP calls ``allocate`` once,
-    gathers into that output out of place every time, and makes the unsharded
-    parameters view it, so the memory stays the comm's. Set the comm before the
-    first unshard. An instance serves one group, but instances may share memory
-    between groups that are never unsharded at the same time.
+    parameter out.
+
+    A comm that sets ``supports_parameter_major_output`` can also write a
+    parameter-major output: for each input ``i`` in order, ``group.size()`` shards
+    of ``input_split_sizes[i]`` elements (this rank's padded shard), from rank 0 to
+    the last rank, so each parameter is the prefix of its slot. A group chooses
+    this layout for good at its first unshard if its parameters are all
+    ``Shard(0)``, share one all-gather dtype, and use neither all-gather
+    extensions nor ``reshard_after_forward`` as an int; other groups get the
+    rank-major call. For such a group, FSDP calls ``allocate`` once, and the
+    unsharded parameters view that output, which stays the comm's memory: FSDP
+    never frees it, so resharding saves memory only if the comm reuses it. Every
+    all-gather of the group passes the output and ``input_split_sizes`` and
+    gathers out of place, on FSDP's all-gather stream from its forward and
+    backward hooks and on the current stream for an explicit ``unshard()``; the
+    comm must issue all its writes to the output within ``__call__``. Set such a
+    comm before the first unshard.
+
+    A group holds its output from each ``__call__`` until the matching
+    ``release_output``, and FSDP may call ``__call__`` for one group, such as a
+    prefetch, while other groups hold theirs. A comm may give the same memory to
+    several groups only if their holds never overlap.
     """
 
     supports_parameter_major_output: bool = False
@@ -186,10 +198,11 @@ class AllGather(Comm):
 
     def release_output(self, output_tensor: torch.Tensor) -> None:
         """
-        FSDP no longer reads the parameter-major ``output_tensor`` once the current
-        stream reaches this call, on reshard or after dropping an unused
-        all-gather, so the comm may reuse its memory until the group's next
-        all-gather into it. FSDP skips it while the unsharded storage is kept (see
+        Ends the group's hold on its parameter-major ``output_tensor``, on reshard
+        or after dropping an unused all-gather. FSDP reads the output only before
+        the current stream reaches this call, so a comm that reuses the memory must
+        order its next write after that point, for example with an event recorded
+        here. FSDP skips this call while the unsharded storage is kept (see
         ``set_keep_unsharded_storage``).
         """
 

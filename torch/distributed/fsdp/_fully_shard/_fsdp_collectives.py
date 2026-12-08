@@ -365,19 +365,7 @@ def foreach_all_gather(
     all_gather_stream: torch.Stream,
     device: torch.device,
     all_gather_comm: AllGather,
-    parameter_major_output: torch.Tensor | None = None,
 ) -> AllGatherResult | None:
-    if parameter_major_output is not None:
-        return _parameter_major_all_gather(
-            fsdp_params,
-            group,
-            async_op,
-            all_gather_copy_in_stream,
-            all_gather_stream,
-            device,
-            all_gather_comm,
-            parameter_major_output,
-        )
     world_size, rank = group.size(), group.rank()
     device_handle = _get_device_handle(device.type)
     with device_handle.stream(all_gather_copy_in_stream):
@@ -444,9 +432,6 @@ def _parameter_major_all_gather(
         # Rank r's shards are not contiguous in a parameter-major output
         all_gather_input = torch.cat(all_gather_inputs)
     all_gather_stream.wait_stream(all_gather_copy_in_stream)
-    # The collective writes the unsharded parameters, which the current stream
-    # allocated and last read
-    all_gather_stream.wait_stream(device_handle.current_stream())
     # Keep the version counter that autograd checks on the unsharded parameters
     preserved = () if all_gather_output.is_inference() else (all_gather_output,)
     with (
