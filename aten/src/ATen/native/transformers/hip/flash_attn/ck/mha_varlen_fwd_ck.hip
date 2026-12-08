@@ -90,7 +90,7 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
 
     // attn_bias :(batch, nheads, max_seqlen_q, max_seqlen_k)
     // lse: (batch, nheads, max_seqlen_q)
-    // randval: (nheads, total_q, max_seqlen_k)
+    // randval: (nheads, total_q, max_seqlen_k), unpacked to 4-D before it is returned
 
     ck_tile::index_t total_q = q.size(0);
     ck_tile::index_t total_k = k.size(0);
@@ -184,6 +184,42 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
     args.drop_seed_offset = drop_seed_offset;
     set_fmha_fwd_block_scale_fields(args);
     return args;
+}
+
+// The CK group-mode kernel writes the dropout randval of sequence i, head h at
+// rows cu_seqlens_q[i] .. cu_seqlens_q[i+1] of the packed
+// {num_heads, total_q, max_seqlen_k} buffer, columns 0 .. len_k_i (seqused_k[i]
+// if given, else the cu_seqlens_k difference); the rest of each row is not
+// written. Return it the way the dense CK path and the other varlen backends do,
+// {batch_size, num_heads, max_seqlen_q, max_seqlen_k}, zero outside each
+// sequence. Device-side gather, debug path only.
+static at::Tensor unpack_varlen_dropout_randval(const at::Tensor& packed,
+                                                const at::Tensor& cu_seqlens_q,
+                                                const at::Tensor& cu_seqlens_k,
+                                                const std::optional<at::Tensor>& seqused_k,
+                                                int64_t batch_size,
+                                                int64_t max_seqlen_q) {
+    const int64_t num_heads = packed.size(0);
+    const int64_t total_q = packed.size(1);
+    const int64_t max_seqlen_k = packed.size(2);
+    auto out = at::zeros({batch_size, num_heads, max_seqlen_q, max_seqlen_k}, packed.options());
+    if (batch_size == 0 || total_q == 0 || max_seqlen_k == 0) {
+        return out;
+    }
+    const auto cu_q = cu_seqlens_q.to(at::kLong);
+    const auto cu_k = cu_seqlens_k.to(at::kLong);
+    const auto token = at::arange(total_q, cu_q.options());
+    // Sequence of each packed row: the number of sequence ends at or before it.
+    const auto seq = at::searchsorted(cu_q.slice(0, 1), token, /*out_int32=*/false, /*right=*/true);
+    const auto row = token.sub(cu_q.index_select(0, seq));
+    const auto seq_len_k = seqused_k.has_value() ? seqused_k->to(at::kLong)
+                                                 : cu_k.slice(0, 1).sub(cu_k.slice(0, 0, -1));
+    const auto len_k = seq_len_k.index_select(0, seq);
+    const auto col_unwritten =
+        at::arange(max_seqlen_k, cu_q.options()).unsqueeze(0).ge(len_k.unsqueeze(1));
+    const auto rows = packed.transpose(0, 1).masked_fill(col_unwritten.unsqueeze(1), 0);
+    out.index_put_({seq, at::indexing::Slice(), row}, rows);
+    return out;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -429,6 +465,10 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     if (head_size_og % 8 != 0) {
         out = out.index({"...", at::indexing::Slice(at::indexing::None, head_size_og)});
         if (out_.has_value()) { out_.value().copy_(out); }
+    }
+
+    if (return_dropout_randval) {
+        p = unpack_varlen_dropout_randval(p, cu_seqlens_q, cu_seqlens_k, seqused_k, batch_size, max_seqlen_q);
     }
 
     //return kludge -- TODO:: REMOVE
