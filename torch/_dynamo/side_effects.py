@@ -56,7 +56,7 @@ from .exc import (
     collapse_resume_frames,
     get_stack_above_dynamo,
     handle_observed_exception,
-    ObservedAttributeError,
+    ObservedException,
     unimplemented,
 )
 from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
@@ -360,9 +360,10 @@ class SideEffects:
         """Record an attribute mutation for deferred validation.
 
         Returns True if successfully deferred, False if we cannot read the
-        original value (tp_getattro_impl raises NotImplementedError, or the
-        attribute doesn't exist yet) or the original is not a python constant —
-        caller should fall back to check_allowed_side_effect.
+        original value (tp_getattro_impl raises NotImplementedError or an
+        observed exception, e.g. the attribute doesn't exist yet) or the
+        original is not a python constant — caller should fall back to
+        check_allowed_side_effect.
         """
         key = (id(item), name)
         if not value.is_python_constant():
@@ -381,7 +382,10 @@ class SideEffects:
                 original_vt = item.tp_getattro_impl(tx, name)  # type: ignore[arg-type]
             except NotImplementedError:
                 return False
-            except ObservedAttributeError:
+            except ObservedException:
+                # Python's setattr never does this read, so an error from it
+                # (a missing attribute, a user __getattr__ raising KeyError)
+                # must not reach user code.
                 handle_observed_exception(tx)
                 return False
             if not original_vt.is_python_constant():
