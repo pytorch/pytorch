@@ -18,7 +18,7 @@ namespace KINETO_NAMESPACE {
 
 class CuptiActivityProfiler : public GenericActivityProfiler {
  public:
-  CuptiActivityProfiler(CuptiActivityApi& cupti, bool cpuOnly);
+  CuptiActivityProfiler(CuptiActivityApi& cupti, bool hasDeviceToTrace);
   CuptiActivityProfiler(const CuptiActivityProfiler&) = delete;
   CuptiActivityProfiler& operator=(const CuptiActivityProfiler&) = delete;
   CuptiActivityProfiler(CuptiActivityProfiler&&) = delete;

@@ -101,10 +101,10 @@ std::ostream& operator<<(
   return oss;
 }
 
-GenericActivityProfiler::GenericActivityProfiler(bool cpuOnly)
+GenericActivityProfiler::GenericActivityProfiler(bool hasDeviceToTrace)
     : flushOverhead_{0, 0},
       setupOverhead_{0, 0},
-      deviceTracingLibraryUsable_{!cpuOnly} {}
+      deviceTracingLibraryUsable_{hasDeviceToTrace} {}
 GenericActivityProfiler::~GenericActivityProfiler() = default;
 
 void GenericActivityProfiler::transferCpuTrace(
