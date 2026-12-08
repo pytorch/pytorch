@@ -708,6 +708,11 @@ class ComboKernel(Kernel):
         """
         Only allow optimize_mask=True when 1) sequential dispatch is used,
         2) numels except x dimension are the same for each sub kernel.
+
+        override_index_dtype, if set, is the sub-kernel's index dtype, instead of one
+        chosen from its sizes. optimization_hint_overrides are size hints to generate it
+        with, instead of the example's. SIMDScheduling._create_combo_kernel sets both to
+        build the int32 and int64 versions of a combo kernel.
         """
         # Flattened dispatch: all dimensions derived from single pid
         if per_subkernel_blocks:
@@ -726,10 +731,9 @@ class ComboKernel(Kernel):
             # foreach kernels don't work with cooperative reductions
             override_cooperative_reduction=False,
             tiling_scores=tiling_scores,
+            override_index_dtype=override_index_dtype,
             optimization_hint_overrides=optimization_hint_overrides,
         )
-        if override_index_dtype is not None:
-            kwargs["override_index_dtype"] = override_index_dtype
         triton_kernel_cls.apply_feature_required_overrides(features, kwargs)
 
         return triton_kernel_cls(tiling, features=features, **kwargs)
