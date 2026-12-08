@@ -22,7 +22,8 @@ PyObject* guard_complete_hook = NULL;
 typedef struct {
   int active_dynamo_threads;
   // Whether disabled regions run in run-only mode (the eager_on_recompile
-  // stance). Only eval_frame.py's _set_stance writes it, under _stance_lock.
+  // stance). Only eval_frame.py's _set_stance writes it, under _stance_lock;
+  // readers are unsynchronized, so a stale read is possible (and benign).
   int disabled_region_run_only;
 } ModuleState;
 
@@ -665,7 +666,7 @@ static PyObject* set_disabled_region_run_only_py(
     PyObject* module,
     PyObject* run_only) {
   if (!PyBool_Check(run_only)) {
-    PyErr_SetString(PyExc_TypeError, "expected bool");
+    PyErr_SetString(PyExc_TypeError, "expected True/False");
     return NULL;
   }
   ((ModuleState*)PyModule_GetState(module))->disabled_region_run_only =
@@ -689,7 +690,7 @@ static PyObject* call_disabled_py(
     Py_ssize_t nargs,
     PyObject* kwnames) {
   if (nargs < 1) {
-    PyErr_SetString(PyExc_TypeError, "expected a callable");
+    PyErr_SetString(PyExc_TypeError, "missing callable argument");
     return NULL;
   }
   // Same transitions as the Python wrapper. Run-only mode goes through None
