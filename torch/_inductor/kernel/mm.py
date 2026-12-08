@@ -88,6 +88,7 @@ from .mm_common import (
     _use_small_mm_pointwise,
     blackwell_persistent_mm_grid,
     load_kernel_template,
+    maybe_realize_xpu_native_matmul_prologues,
     mm_args,
     mm_grid,
     persistent_mm_grid,
@@ -599,6 +600,7 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
     # are semantically equivalent to the `ops.mul` + `ops.reduction("sum")`
     # combination, but are lowered to `tl.dot` during the code generation phase.
     if use_native_matmul(mat1, mat2):
+        maybe_realize_xpu_native_matmul_prologues(mat1, mat2)
         mat1 = lowerings[aten.unsqueeze](mat1, -1)
         mat2 = lowerings[aten.unsqueeze](mat2, 0)
         args, kwargs = transform_args(

@@ -34,6 +34,7 @@ from .mm_common import (
     _is_static_problem,
     acc_type,
     is_batch_stride_largest_or_zero,
+    maybe_realize_xpu_native_matmul_prologues,
     mm_args,
     use_native_matmul,
     zero_addmm_input,
@@ -308,6 +309,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             mat2 = may_require_contiguous(mat2, meta_mat2)
 
     if use_native_matmul(mat1, mat2):
+        maybe_realize_xpu_native_matmul_prologues(mat1, mat2)
         mat1 = lowerings[aten.unsqueeze](mat1, -1)
         mat2 = lowerings[aten.unsqueeze](mat2, 1)
         args, kwargs = transform_args(
