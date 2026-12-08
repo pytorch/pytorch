@@ -25,7 +25,7 @@
     )}}
 
     num_pid_in_group = GROUP_M * grid_n
-    {%- if TILE_SCHEDULE == 2 %}
+    {%- if USE_CLC %}
     # CLC (Cluster Launch Control) tile schedule: the grid covers every tile; a
     # CTA that finishes a tile takes over a not-yet-launched CTA's tile, and
     # yields its SM to a pending higher-priority kernel (e.g. NCCL).
@@ -104,7 +104,7 @@
             )
             {%- endif %}
 
-        {%- if TILE_SCHEDULE == 2 %}
+        {%- if USE_CLC %}
         tile_id_c = tile_id
         {%- else %}
         tile_id_c += NUM_SMS
@@ -125,6 +125,6 @@
                 val_shape=("BLOCK_M", "BLOCK_N // EPILOGUE_SUBTILE"),
                 block_indexing=True
             )}}
-        {%- if TILE_SCHEDULE == 2 %}
+        {%- if USE_CLC %}
         sched = sched.advance()
         {%- endif %}

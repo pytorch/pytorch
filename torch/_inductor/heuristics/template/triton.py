@@ -24,7 +24,6 @@ from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
 from ...autows_utils import (
-    has_clc_tile_scheduler,
     has_smem_operand_ring_first,
     has_tile_prefetch_depth,
     has_two_ctas,
@@ -3589,20 +3588,15 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
-                # Let the autoWS memory planner grow the MMA operand ring before
-                # the epilogue staging ring, so a wide (e.g. fp32) epilogue ring
-                # cannot leave an operand buffer single-buffered.
                 "SMEM_OPERAND_RING_FIRST": bool(
                     use_meta_ws and ws and has_smem_operand_ring_first()
                 ),
-                "TILE_SCHEDULE": 2
-                if self._use_clc(
+                "USE_CLC": self._use_clc(
                     kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
-                )
-                else 0,
+                ),
             }
             out["TILE_PREFETCH_DEPTH"] = (
-                self._clc_tile_prefetch_depth() if out["TILE_SCHEDULE"] == 2 else 1
+                self._clc_tile_prefetch_depth() if out["USE_CLC"] else 1
             )
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
@@ -3627,7 +3621,6 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             config.triton.blackwell_persistent_clc
             and autows
             and op_name in ("mm", "addmm")
-            and has_clc_tile_scheduler()
         ):
             return False
         if template_kwargs.get("TWO_CTAS", False) and not (
@@ -3660,10 +3653,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         option)."""
         if not has_tile_prefetch_depth():
             return 1
-        # Triton accepts 1..64.
-        return min(
-            64, max(1, config.triton.blackwell_persistent_clc_tile_prefetch_depth)
-        )
+        return config.triton.blackwell_persistent_clc_tile_prefetch_depth
 
     @staticmethod
     def _autows_constraints_ok(

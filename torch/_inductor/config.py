@@ -2752,10 +2752,17 @@ class triton:
     # steps (mostly short-K configs; deeper stage counts come from the
     # EXHAUSTIVE search space), where the deeper tile-id pipeline hides the
     # per-tile CLC cost.
-    blackwell_persistent_clc_tile_prefetch_depth = int(
-        os.environ.get(
-            "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
-        )
+    # Triton accepts 1..64.
+    blackwell_persistent_clc_tile_prefetch_depth = min(
+        64,
+        max(
+            1,
+            int(
+                os.environ.get(
+                    "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
+                )
+            ),
+        ),
     )
 
     # Skip L1 cache for buffers that are used only once.  Disabled by default
