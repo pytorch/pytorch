@@ -647,6 +647,7 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
 class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_single_group_shard_dim0(self, device):
         """
@@ -671,6 +672,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             self._test_train_parity_single_group,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_single_group_shard_largest_dim(self, device):
         """
@@ -743,6 +745,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             self.assertEqual(outputs[0], outputs[1])
             check_sharded_parity(self, ref_model, model)
 
+    @onlyAccelerator
     @skipIfTorchInductor(msg="https://github.com/pytorch/pytorch/issues/148901")
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_multi_group_cpu_offload_eager(self, device):
@@ -771,6 +774,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             self._test_train_parity_multi_group,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     @compiled_fsdp_test(compile_compute_on_module=Transformer)
     def test_train_parity_multi_group_unshard_async_op(self, device):
@@ -796,6 +800,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             self._test_train_parity_multi_group,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_non_root_forward_backward(self, device):
         """
@@ -845,6 +850,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         self.assertEqual(ref_nonroot_loss, nonroot_loss)
         self.assertEqual(ref_model(inp).sum(), model(inp).sum())
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_multi_forward_module(self, device):
         """
@@ -894,6 +900,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 _optim.step()
             self.assertEqual(losses[0], losses[1])
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_explicit_prefetching(self, device):
         device_type = torch.device(device).type
@@ -980,6 +987,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         for ref_loss, loss in zip(ref_losses, losses):
             self.assertEqual(ref_loss, loss)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_shard_placement_fn_shard_largest_dim(self, device):
         device_type = torch.device(device).type
