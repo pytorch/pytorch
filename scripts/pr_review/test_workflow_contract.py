@@ -2966,8 +2966,6 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             # Stage A's appended system prompt, read by base-action.
             "INPUT_APPEND_SYSTEM_PROMPT",
             "IS_FORK",
-            # GITHUB_TOKEN, for post_review.py's edits of GitHub Actions' reviews.
-            "LEGACY_GH_TOKEN",
             "MAX_CHANGED_FILES",
             "MAX_DIFF_BYTES",
             "MERGE_BASE_SHA",
@@ -5285,8 +5283,8 @@ FALLBACK_RUN = (
 )
 
 
-class TestAnnounceHoldsOnlyTheTokens(unittest.TestCase):
-    """`announce` touches only automated reviews, with its tokens and nothing else.
+class TestAnnounceHoldsOnlyTheToken(unittest.TestCase):
+    """`announce` touches only automated reviews, with its token and nothing else.
 
     It runs beside the review job, so it must not become a second publisher:
     `bedrock` only for the App's key, no AWS step and no OIDC token (the
@@ -5361,8 +5359,8 @@ class TestAnnounceHoldsOnlyTheTokens(unittest.TestCase):
         self.assertIn("post_review.py --restore-pending", step)
 
 
-class TestWithdrawHoldsOnlyTheTokens(unittest.TestCase):
-    """`withdraw` dismisses change requests with its tokens and nothing else.
+class TestWithdrawHoldsOnlyTheToken(unittest.TestCase):
+    """`withdraw` dismisses change requests with its token and nothing else.
 
     Same shape as `announce`: `bedrock` only for the App's key, no AWS step,
     no direct API call, and only post_review.py's `--withdraw-opted-out` mode.
@@ -5464,8 +5462,7 @@ class TestReviewWritesUseTheAppToken(unittest.TestCase):
 
     GITHUB_TOKEN's budget is shared with every workflow in the repository.
     Each job mints the App token with pull-request write and falls back to
-    GITHUB_TOKEN; GITHUB_TOKEN also goes in as LEGACY_GH_TOKEN,
-    since only it may edit the reviews GitHub Actions posted.
+    GITHUB_TOKEN.
     """
 
     APP_TOKEN = TestPrepareReadsWithTheAppToken.APP_TOKEN
@@ -5493,7 +5490,7 @@ class TestReviewWritesUseTheAppToken(unittest.TestCase):
                 self.assertEqual(env_values(mints[0], "continue-on-error"), ["true"])
                 self.assertEqual(env_values(mints[0], "id"), ["app-token"])
 
-    def test_every_post_review_step_gets_both_tokens_after_the_mint(self):
+    def test_every_post_review_step_gets_the_app_token_after_the_mint(self):
         for job in self.JOBS:
             block = job_block(self.text, job)
             mint = steps_using(block, "actions/create-github-app-token")[0]
@@ -5502,10 +5499,6 @@ class TestReviewWritesUseTheAppToken(unittest.TestCase):
             for step in steps:
                 with self.subTest(job=job, step=step.split("\n", 1)[0]):
                     self.assertEqual(env_values(step, "GH_TOKEN"), [self.APP_TOKEN])
-                    self.assertEqual(
-                        env_values(step, "LEGACY_GH_TOKEN"),
-                        ["${{ secrets.GITHUB_TOKEN }}"],
-                    )
                     self.assertLess(block.index(mint.strip()), block.index(step))
 
     def test_publish_mints_before_any_step_that_can_fail(self):

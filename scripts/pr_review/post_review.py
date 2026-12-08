@@ -52,11 +52,7 @@ Invariants:
   one gets its body back, whichever run marked it). A notice that differs,
   such as one put back defused, is replaced. A change request it leaves
   standing stays after an opt-out until a maintainer dismisses it.
-- Reviews are posted with GH_TOKEN. Reviews by REVIEW_AUTHOR or any login in
-  AUTHORS are this workflow's, and every write to an existing
-  review or comment uses its author's token (LEGACY_GH_TOKEN for GitHub
-  Actions'): only the author may edit a review, and the PR review App may not
-  delete GitHub Actions' comments.
+- Reviews by REVIEW_AUTHOR or any login in AUTHORS are this workflow's.
 - API errors are warnings. The step fails only when an earlier change request
   may still stand after a clean verdict.
 """
@@ -64,7 +60,6 @@ Invariants:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import html
 import http.client
@@ -185,28 +180,15 @@ def _retry_after(headers) -> int | None:
 class GitHub:
     """The handful of REST and GraphQL calls this script makes."""
 
-    def __init__(self, token: str, repo: str, tokens: dict[str, str] | None = None):
-        self.token = self.default_token = token
+    def __init__(self, token: str, repo: str):
+        self.token = token
         self.repo = repo
-        # By login, the token that edits what that login posted, where it is
-        # not `token`; see `as_author`.
-        self.tokens = tokens or {}
         # Every comment any listed reply in this run answers: such a comment is
         # never deleted, even if a later listing misses the reply. One of the
         # deletion gates, with reactions and the thread's comment count.
         self.replies_seen: set[int] = set()
         # When set (time.monotonic()), no call starts or waits past it.
         self.deadline: float | None = None
-
-    @contextlib.contextmanager
-    def as_author(self, item: dict):
-        """Make the calls inside with the token of `item`'s author."""
-        saved = self.token
-        self.token = self.tokens.get(login(item), self.default_token)
-        try:
-            yield
-        finally:
-            self.token = saved
 
     def request(
         self, method: str, path: str, body: dict | None = None, idempotent=None
@@ -823,15 +805,14 @@ def retract(gh: GitHub, pr: int, review: dict) -> None:
     """
     if review.get("state") == "CHANGES_REQUESTED":
         try:
-            with gh.as_author(review):
-                gh.request(
-                    "PUT",
-                    f"/repos/{gh.repo}/pulls/{pr}/reviews/{review['id']}/dismissals",
-                    {
-                        "message": "Retracted: the PR changed while this review was posted.",
-                        "event": "DISMISS",
-                    },
-                )
+            gh.request(
+                "PUT",
+                f"/repos/{gh.repo}/pulls/{pr}/reviews/{review['id']}/dismissals",
+                {
+                    "message": "Retracted: the PR changed while this review was posted.",
+                    "event": "DISMISS",
+                },
+            )
         except GitHubError as exc:
             print(
                 f"::error::could not dismiss retracted review {review['id']}; "
@@ -860,16 +841,14 @@ def take_down(
         comments = pr_comments(gh, pr)
     kept = delete_unreplied(gh, pr, rid, comments, Budget(pause=BACKFILL_PAUSE))
     try:
-        with gh.as_author(review):
-            resolved = kept is not None and resolve_threads(gh, pr, kept)
+        resolved = kept is not None and resolve_threads(gh, pr, kept)
     except GitHubError as exc:
         warn(f"could not resolve the threads of review {rid}: {exc}")
         resolved = False
     if not resolved:
         warn(f"hiding review {rid} with some of its threads still open")
     try:
-        with gh.as_author(review):
-            gh.graphql(_MINIMIZE, {"id": review["node_id"]})
+        gh.graphql(_MINIMIZE, {"id": review["node_id"]})
         print(f"hid earlier automated review {rid} as outdated")
     except GitHubError as exc:
         warn(f"could not minimize review {rid}: {exc}")
@@ -977,12 +956,11 @@ def mark_pending(
         owner is not None and int(owner) >= int(run_id)
     ):
         return
-    with gh.as_author(newest):
-        gh.request(
-            "PUT",
-            f"/repos/{gh.repo}/pulls/{pr}/reviews/{newest['id']}",
-            {"body": pending(newest, run_id, sha, gh.repo)},
-        )
+    gh.request(
+        "PUT",
+        f"/repos/{gh.repo}/pulls/{pr}/reviews/{newest['id']}",
+        {"body": pending(newest, run_id, sha, gh.repo)},
+    )
     print(f"marked automated review {newest['id']} in progress")
 
 
@@ -1001,12 +979,11 @@ def restore_pending(gh: GitHub, pr: int, author: str, run_id: str) -> None:
             warn(f"review {r['id']} is marked in progress in a shape not ours")
             continue
         try:
-            with gh.as_author(r):
-                gh.request(
-                    "PUT",
-                    f"/repos/{gh.repo}/pulls/{pr}/reviews/{r['id']}",
-                    {"body": defuse_bot_commands(original)},
-                )
+            gh.request(
+                "PUT",
+                f"/repos/{gh.repo}/pulls/{pr}/reviews/{r['id']}",
+                {"body": defuse_bot_commands(original)},
+            )
             print(f"put back automated review {r['id']}")
         except GitHubError as exc:
             warn(f"could not put back review {r['id']}: {exc}")
@@ -1022,12 +999,11 @@ def fold(
     if budget is not None and not budget.take():
         return
     try:
-        with gh.as_author(review):
-            gh.request(
-                "PUT",
-                f"/repos/{gh.repo}/pulls/{pr}/reviews/{review['id']}",
-                {"body": folded(review, reason)},
-            )
+        gh.request(
+            "PUT",
+            f"/repos/{gh.repo}/pulls/{pr}/reviews/{review['id']}",
+            {"body": folded(review, reason)},
+        )
     except OutOfTime:
         raise
     except GitHubError as exc:
@@ -1112,8 +1088,7 @@ def delete_unreplied(
             kept.add(c["id"])
             continue
         try:
-            with gh.as_author(c):
-                gh.request("DELETE", f"/repos/{gh.repo}/pulls/comments/{c['id']}")
+            gh.request("DELETE", f"/repos/{gh.repo}/pulls/comments/{c['id']}")
         except OutOfTime:
             raise
         except GitHubError as exc:
@@ -1291,12 +1266,11 @@ def withdraw(
         return
     for r in standing:
         try:
-            with gh.as_author(r):
-                gh.request(
-                    "PUT",
-                    f"/repos/{gh.repo}/pulls/{pr}/reviews/{r['id']}/dismissals",
-                    {"message": message, "event": "DISMISS"},
-                )
+            gh.request(
+                "PUT",
+                f"/repos/{gh.repo}/pulls/{pr}/reviews/{r['id']}/dismissals",
+                {"message": message, "event": "DISMISS"},
+            )
             print(f"withdrew automated change request {r['id']}")
         except GitHubError as exc:
             warn(f"could not dismiss review {r['id']}: {exc}")
@@ -1361,12 +1335,11 @@ def notice_stands(gh: GitHub, pr: int, review: dict, body: str) -> bool:
     if pending_run(text) is None or unwrapped(text) != defuse_bot_commands(body):
         return False
     try:
-        with gh.as_author(review):
-            gh.request(
-                "PUT",
-                f"/repos/{gh.repo}/pulls/{pr}/reviews/{review['id']}",
-                {"body": body},
-            )
+        gh.request(
+            "PUT",
+            f"/repos/{gh.repo}/pulls/{pr}/reviews/{review['id']}",
+            {"body": body},
+        )
     except GitHubError as exc:
         warn(f"could not put back too-large notice {review['id']}: {exc}")
         return False
@@ -1569,12 +1542,11 @@ def hide_earlier(gh, pr, author, new):
         ):
             continue
         try:
-            with gh.as_author(old):
-                gh.request(
-                    "PUT",
-                    f"/repos/{gh.repo}/pulls/{pr}/reviews/{old['id']}/dismissals",
-                    {"message": REPLACED, "event": "DISMISS"},
-                )
+            gh.request(
+                "PUT",
+                f"/repos/{gh.repo}/pulls/{pr}/reviews/{old['id']}/dismissals",
+                {"message": REPLACED, "event": "DISMISS"},
+            )
         except GitHubError as exc:
             warn(f"could not dismiss replaced review {old['id']}: {exc}")
             standing.add(old["id"])
@@ -1620,12 +1592,7 @@ def main() -> int:
     )
     args = ap.parse_args()
     try:
-        legacy = os.environ.get("LEGACY_GH_TOKEN")
-        gh = GitHub(
-            os.environ["GH_TOKEN"],
-            os.environ["REPO"],
-            {DEFAULT_AUTHOR: legacy} if legacy else None,
-        )
+        gh = GitHub(os.environ["GH_TOKEN"], os.environ["REPO"])
         if args.too_large:
             return decline(
                 gh,

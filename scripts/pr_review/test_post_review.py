@@ -101,15 +101,10 @@ class FakeGitHub(GitHub):
         comments=None,
         files=(),
         poster=AUTHOR,
-        tokens=None,
     ):
-        super().__init__("token", "o/r", tokens)
+        super().__init__("token", "o/r")
         # The login new reviews are posted as.
         self.poster = poster
-        # (method, path, token) of every call, for which token made it.
-        self.used: list[tuple] = []
-        # Whether review-body edits and comment deletes need the author's token.
-        self.strict = False
         self.files = list(files)
         self.head = head
         self.labels = [{"name": n} for n in labels]
@@ -127,7 +122,6 @@ class FakeGitHub(GitHub):
 
     def request(self, method, path, body=None, idempotent=None):
         self.calls.append((method, path, body))
-        self.used.append((method, path, self.token))
         if method == "GET" and path == "/repos/o/r/pulls/1":
             return {"head": {"sha": self.head}}
         if method == "GET" and path.startswith("/repos/o/r/issues/1/labels"):
@@ -146,14 +140,12 @@ class FakeGitHub(GitHub):
             cid = int(path.split("/")[-1])
             if not any(c["id"] == cid for c in self.comments):
                 raise GitHubError(404, "Not Found")
-            self.refuse_unless_author(next(c for c in self.comments if c["id"] == cid))
             self.comments = [c for c in self.comments if c["id"] != cid]
             return None
         if method == "PUT" and re.fullmatch(r"/repos/o/r/pulls/1/reviews/\d+", path):
             rid = int(path.split("/")[-1])
             for r in self.reviews:
                 if r["id"] == rid:
-                    self.refuse_unless_author(r)
                     r["body"] = body["body"]
             return {}
         if method == "GET" and path.startswith("/repos/o/r/pulls/1/reviews"):
@@ -234,16 +226,6 @@ class FakeGitHub(GitHub):
         if method == "POST" and path == "/graphql":
             return {"data": {}}
         return None
-
-    def refuse_unless_author(self, item):
-        """When strict, refuse an edit or delete made with a token other than
-        the item's author's, as GitHub does."""
-        if not self.strict:
-            return
-        who = {self.default_token: self.poster}
-        who |= {token: name for name, token in self.tokens.items()}
-        if who.get(self.token) != post_review.login(item):
-            raise GitHubError(403, "Resource not accessible by integration")
 
     def writes(self, method=None):
         return [
@@ -2376,95 +2358,55 @@ class TestWorkflowWiring(unittest.TestCase):
 APP = "pytorch-pr-review[bot]"
 
 
-class TestEachWriteUsesItsAuthorsToken(unittest.TestCase):
-    """Reviews are posted with GH_TOKEN as the App; every write to an earlier
-    review or comment uses its author's token, so GitHub Actions' old reviews
-    are still edited with GITHUB_TOKEN (LEGACY_GH_TOKEN)."""
-
-    def gh(self, reviews, comments=None, tokens=None, poster=APP):
-        gh = FakeGitHub(
-            reviews=reviews,
-            comments=comments,
-            poster=poster,
-            tokens={AUTHOR: "legacy"} if tokens is None else tokens,
-        )
-        gh.strict = True
-        return gh
-
-    def writes_by_token(self, gh):
-        return [(m, p, t) for m, p, t in gh.used if m != "GET" and p != "/graphql"]
-
-    def graphql_tokens(self, gh, needle):
-        return [
-            t
-            for (m, p, t), (_, _, body) in zip(gh.used, gh.calls)
-            if p == "/graphql" and needle in body["query"]
-        ]
+class TestBothLogins(unittest.TestCase):
+    """New reviews come from the PR review App, or from GitHub Actions when
+    its token cannot be minted; reviews by either login are this workflow's."""
 
     def test_a_new_review_hides_earlier_ones_of_both_logins(self):
         for order in ((AUTHOR, APP), (APP, AUTHOR)):
             with self.subTest(order=order):
-                gh = self.gh(
-                    [old_review(5, author=order[0]), old_review(6, author=order[1])],
-                    [comment(50, 5, author=order[0]), comment(60, 6, author=order[1])],
+                gh = FakeGitHub(
+                    reviews=[
+                        old_review(5, author=order[0]),
+                        old_review(6, author=order[1]),
+                    ],
+                    comments=[
+                        comment(50, 5, author=order[0]),
+                        comment(60, 6, author=order[1]),
+                    ],
+                    poster=APP,
                 )
                 go(gh)
-                token = {AUTHOR: "legacy", APP: "token"}
-                writes = self.writes_by_token(gh)
-                self.assertIn(("POST", "/repos/o/r/pulls/1/reviews", "token"), writes)
-                for rid, cid, who in ((5, 50, order[0]), (6, 60, order[1])):
-                    self.assertIn(
-                        ("PUT", f"/repos/o/r/pulls/1/reviews/{rid}", token[who]), writes
-                    )
-                    self.assertIn(
-                        ("DELETE", f"/repos/o/r/pulls/comments/{cid}", token[who]),
-                        writes,
-                    )
+                self.assertEqual(sorted(folds(gh)), [5, 6])
+                self.assertEqual(sorted(deleted(gh)), [50, 60])
                 self.assertEqual(minimized(gh), ["N6", "N5"])
-                self.assertEqual(
-                    self.graphql_tokens(gh, "minimizeComment"),
-                    [token[order[1]], token[order[0]]],
-                )
-                self.assertEqual(gh.token, "token")
 
     def test_a_request_by_the_other_login_is_dismissed_before_it_is_hidden(self):
         """A newer request replaces only its own login's in the review
         decision, so the other login's would stand, hidden."""
-        for who, dismissals in ((AUTHOR, [("5", "legacy")]), (APP, [])):
-            with self.subTest(author=who):
-                gh = self.gh([old_review(5, author=who, state="CHANGES_REQUESTED")])
-                go(gh)
-                self.assertEqual(
-                    [
-                        (p.split("/")[7], t)
-                        for m, p, t in gh.used
-                        if p.endswith("/dismissals")
-                    ],
-                    dismissals,
+        for poster, who, dismissals in (
+            (APP, AUTHOR, ["5"]),
+            (APP, APP, []),
+            (AUTHOR, APP, ["5"]),
+        ):
+            with self.subTest(poster=poster, author=who):
+                gh = FakeGitHub(
+                    reviews=[old_review(5, author=who, state="CHANGES_REQUESTED")],
+                    poster=poster,
                 )
+                go(gh)
+                self.assertEqual(dismissed(gh), dismissals)
                 self.assertEqual(minimized(gh), ["N5"])
 
     def test_hidden_requests_by_the_other_login_are_dismissed_too(self):
         """A newer Actions request hides an older one without dismissing it;
         both are dismissed when an App request replaces them."""
         hidden = {**old_review(4, state="CHANGES_REQUESTED"), "minimized": True}
-        gh = self.gh([hidden, old_review(5, state="CHANGES_REQUESTED")])
+        gh = FakeGitHub(
+            reviews=[hidden, old_review(5, state="CHANGES_REQUESTED")], poster=APP
+        )
         go(gh)
-        self.assertEqual(
-            [(p.split("/")[7], t) for m, p, t in gh.used if p.endswith("/dismissals")],
-            [("4", "legacy"), ("5", "legacy")],
-        )
-        self.assertEqual(minimized(gh), ["N5"])
-
-    def test_an_actions_request_on_a_fallback_dismisses_an_app_request(self):
-        gh = self.gh(
-            [old_review(5, author=APP, state="CHANGES_REQUESTED")],
-            tokens={},
-            poster=AUTHOR,
-        )
-        with redirect_stdout(io.StringIO()):
-            go(gh)
-        self.assertEqual(dismissed(gh), ["5"])
+        self.assertEqual(dismissed(gh), ["4", "5"])
         self.assertEqual(minimized(gh), ["N5"])
 
     def test_a_request_that_cannot_be_dismissed_stays_visible(self):
@@ -2474,126 +2416,63 @@ class TestEachWriteUsesItsAuthorsToken(unittest.TestCase):
                     raise GitHubError(403, "forbidden")
                 return super().request(method, path, body, idempotent)
 
-        gh = Refusing(
-            reviews=[old_review(5, state="CHANGES_REQUESTED")],
-            poster=APP,
-            tokens={AUTHOR: "legacy"},
-        )
+        gh = Refusing(reviews=[old_review(5, state="CHANGES_REQUESTED")], poster=APP)
         with redirect_stdout(io.StringIO()) as out:
             go(gh)
         self.assertEqual((folds(gh), minimized(gh)), ([], []))
         self.assertIn("could not dismiss replaced review 5", out.getvalue())
 
-    def test_reads_use_the_app_token(self):
-        gh = self.gh([old_review(5)])
-        go(gh)
-        self.assertEqual({t for m, _, t in gh.used if m == "GET"}, {"token"})
-
     def test_a_clean_verdict_dismisses_requests_of_both_logins(self):
-        gh = self.gh(
-            [
+        gh = FakeGitHub(
+            reviews=[
                 old_review(5, state="CHANGES_REQUESTED"),
                 old_review(6, author=APP, state="CHANGES_REQUESTED"),
                 old_review(7, author="someone", state="CHANGES_REQUESTED"),
-            ]
+            ],
+            poster=APP,
         )
         self.assertEqual(go(gh, row(verdict="ready_for_human_review", findings=[])), 0)
-        self.assertEqual(
-            [(p.split("/")[7], t) for m, p, t in gh.used if p.endswith("/dismissals")],
-            [("5", "legacy"), ("6", "token")],
-        )
+        self.assertEqual(dismissed(gh), ["5", "6"])
 
-    def test_an_app_request_is_still_dismissed_on_a_fallback(self):
-        """With no App token, GH_TOKEN is GITHUB_TOKEN and nothing is legacy;
-        the App's standing request still counts and is still dismissed."""
-        gh = self.gh(
-            [old_review(6, author=APP, state="CHANGES_REQUESTED")],
-            tokens={},
-            poster=AUTHOR,
-        )
-        self.assertEqual(go(gh, row(verdict="ready_for_human_review", findings=[])), 0)
-        self.assertEqual(dismissed(gh), ["6"])
-
-    def test_on_a_fallback_app_reviews_are_still_hidden(self):
-        """GITHUB_TOKEN cannot fold the App's review or delete its comments,
-        but the run still posts, minimizes it, and succeeds."""
-        gh = self.gh([old_review(6, author=APP)], tokens={}, poster=AUTHOR)
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(go(gh), 0)
-        self.assertEqual(len(gh.posted()), 1)
-        self.assertEqual(minimized(gh), ["N6"])
-        self.assertIn(("PUT", "/repos/o/r/pulls/1/reviews/6", "token"), gh.used)
-        self.assertEqual(gh.reviews[0]["body"], MARKER + "\nold")
-
-    def test_mark_and_restore_use_the_marked_reviews_author(self):
-        for who, token in ((AUTHOR, "legacy"), (APP, "token")):
+    def test_mark_and_restore_reviews_of_both_logins(self):
+        for who in (AUTHOR, APP):
             with self.subTest(author=who):
-                gh = self.gh([old_review(5, author=who, body=MARKER + "\nverdict")])
-                post_review.mark_pending(gh, 1, SHA, APP, "77", "no automated review")
-                post_review.restore_pending(gh, 1, APP, "77")
-                self.assertEqual(
-                    [(m, t) for m, p, t in self.writes_by_token(gh)],
-                    [("PUT", token), ("PUT", token)],
+                gh = FakeGitHub(
+                    reviews=[old_review(5, author=who, body=MARKER + "\nverdict")]
                 )
+                post_review.mark_pending(gh, 1, SHA, APP, "77", "no automated review")
+                self.assertNotEqual(gh.reviews[0]["body"], MARKER + "\nverdict")
+                post_review.restore_pending(gh, 1, APP, "77")
                 self.assertEqual(gh.reviews[0]["body"], MARKER + "\nverdict")
 
     def test_opt_out_withdraws_requests_of_both_logins(self):
-        gh = self.gh(
-            [
+        gh = FakeGitHub(
+            reviews=[
                 old_review(5, state="CHANGES_REQUESTED"),
                 old_review(6, author=APP, state="CHANGES_REQUESTED"),
-            ]
+            ],
+            labels=["no automated review"],
         )
-        gh.labels = [{"name": "no automated review"}]
         post_review.withdraw_opted_out(gh, 1, APP, "no automated review")
-        self.assertEqual(
-            [(p.split("/")[7], t) for m, p, t in gh.used if p.endswith("/dismissals")],
-            [("5", "legacy"), ("6", "token")],
-        )
+        self.assertEqual(dismissed(gh), ["5", "6"])
 
-    def test_backfill_tidies_hidden_reviews_with_their_authors_token(self):
+    def test_backfill_tidies_hidden_reviews_of_both_logins(self):
         hidden = [
             {**old_review(5), "minimized": True},
             {**old_review(6, author=APP), "minimized": True},
         ]
-        gh = self.gh(hidden, [comment(50, 5), comment(60, 6, author=APP)])
+        gh = FakeGitHub(
+            reviews=hidden, comments=[comment(50, 5), comment(60, 6, author=APP)]
+        )
         post_review.backfill(gh, 1, APP, 999)
-        writes = self.writes_by_token(gh)
-        self.assertIn(("PUT", "/repos/o/r/pulls/1/reviews/5", "legacy"), writes)
-        self.assertIn(("PUT", "/repos/o/r/pulls/1/reviews/6", "token"), writes)
-        self.assertIn(("DELETE", "/repos/o/r/pulls/comments/50", "legacy"), writes)
-        self.assertIn(("DELETE", "/repos/o/r/pulls/comments/60", "token"), writes)
+        self.assertEqual(sorted(folds(gh)), [5, 6])
+        self.assertEqual(gh.comments, [])
 
     def test_a_human_review_with_the_marker_is_never_ours(self):
-        gh = self.gh([old_review(5, author="someone")])
+        gh = FakeGitHub(reviews=[old_review(5, author="someone")], poster=APP)
         go(gh)
         self.assertEqual(folds(gh), [])
         self.assertEqual(minimized(gh), [])
-
-    def test_the_token_comes_back_after_a_failed_write(self):
-        gh = GitHub("token", "o/r", {AUTHOR: "legacy"})
-        with self.assertRaises(RuntimeError):
-            with gh.as_author({"user": {"login": AUTHOR}}):
-                self.assertEqual(gh.token, "legacy")
-                raise RuntimeError
-        self.assertEqual(gh.token, "token")
-        with gh.as_author({"user": {"login": "someone"}}):
-            self.assertEqual(gh.token, "token")
-
-    def test_main_passes_the_legacy_token_when_set(self):
-        env = {"GH_TOKEN": "app", "REPO": "o/r", "PR_NUMBER": "1"}
-        for extra, tokens in (({}, {}), ({"LEGACY_GH_TOKEN": "gt"}, {AUTHOR: "gt"})):
-            with (
-                self.subTest(extra=extra),
-                mock.patch.dict(post_review.os.environ, {**env, **extra}, clear=True),
-                mock.patch.object(
-                    sys, "argv", ["post_review.py", "--withdraw-opted-out"]
-                ),
-                mock.patch.object(post_review, "withdraw_opted_out") as withdraw_,
-            ):
-                post_review.main()
-                gh = withdraw_.call_args.args[0]
-                self.assertEqual((gh.token, gh.tokens), ("app", tokens))
 
 
 if __name__ == "__main__":

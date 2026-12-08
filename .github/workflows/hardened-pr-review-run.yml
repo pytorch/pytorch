@@ -10,15 +10,15 @@ name: In Progress PR Review Run
 #            fetch the PR conversation (reads with the PR review App's token,
 #            GITHUB_TOKEN if it cannot be minted)
 #   announce marks the newest automated review in progress, or says the PR is
-#            too large to review (the PR review App's token, GITHUB_TOKEN for
-#            reviews GitHub Actions posted; no AWS, no PR code)
+#            too large to review (the PR review App's token, GITHUB_TOKEN if
+#            it cannot be minted; no AWS, no PR code)
 #   review   reads UNTRUSTED code; Bedrock + PutObject on the trace prefix only
 #   publish  verdict JSON -> S3, then posts it as a PR review (the too-large
 #            notice when `review` found the diff over MAX_DIFF_BYTES), or puts
 #            back the review `announce` marked; never runs PR code
 #   withdraw runs instead of the others when `no automated review` was added:
 #            dismisses the automated change requests still standing
-#            (tokens like `announce`)
+#            (token like `announce`)
 #
 # Nothing here changes a label. Dr. CI reads the verdict row and decides
 # `ready for review` from it together with CI status.
@@ -617,8 +617,7 @@ jobs:
 
       # Same App as `prepare`, with write access to pull requests, so reviews
       # are posted on the App's own API budget rather than GITHUB_TOKEN's
-      # shared one. GITHUB_TOKEN edits the reviews GitHub Actions posted, which
-      # the App may not, and posts if minting fails.
+      # shared one. GITHUB_TOKEN posts if minting fails.
       - name: Mint the PR review app token
         id: app-token
         continue-on-error: true
@@ -639,7 +638,6 @@ jobs:
         if: needs.prepare.outputs.too_large != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          LEGACY_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -653,7 +651,6 @@ jobs:
         if: needs.prepare.outputs.too_large == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          LEGACY_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -1452,7 +1449,6 @@ jobs:
         # See the docstring of post_review.py.
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          LEGACY_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -1464,7 +1460,6 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          LEGACY_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           RUN_ID: ${{ github.run_id }}
@@ -1510,7 +1505,6 @@ jobs:
       - name: Withdraw the automated change requests
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          LEGACY_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           OPT_OUT_LABEL: ${{ env.OPT_OUT_LABEL }}
