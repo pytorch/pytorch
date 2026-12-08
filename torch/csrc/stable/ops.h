@@ -10,6 +10,7 @@
 
 #include <torch/csrc/inductor/aoti_torch/generated/c_shim_aten.h>
 #include <torch/csrc/stable/c/shim.h>
+#include <torch/csrc/stable/dispatcher.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/version.h>
 #include <torch/headeronly/core/ScalarType.h>
@@ -43,13 +44,8 @@ inline torch::stable::Tensor empty_like(const torch::stable::Tensor& self) {
       torch::stable::detail::from(std::nullopt),
       torch::stable::detail::from(std::nullopt),
       torch::stable::detail::from(std::nullopt)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::empty_like", "", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::empty_like", "", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::empty_like", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -313,13 +309,8 @@ inline torch::stable::Tensor transpose(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim0),
       torch::stable::detail::from(dim1)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::transpose", "int", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::transpose", "int", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::transpose", "int", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -400,13 +391,8 @@ inline torch::stable::Tensor flatten(
       torch::stable::detail::from(self),
       torch::stable::detail::from(start_dim),
       torch::stable::detail::from(end_dim)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::flatten", "using_ints", stack.data(), TORCH_ABI_VERSION));
-#else
-  STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::flatten", "using_ints", stack.data()));
-#endif
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::flatten", "using_ints", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -428,13 +414,8 @@ inline torch::stable::Tensor unsqueeze(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dim)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::unsqueeze", "", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::unsqueeze", "", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::unsqueeze", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -456,13 +437,8 @@ inline torch::stable::Tensor squeeze(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dim)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::squeeze", "dim", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::squeeze", "dim", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::squeeze", "dim", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -490,13 +466,8 @@ inline torch::stable::Tensor select(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(index)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::select", "int", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::select", "int", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::select", "int", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -517,13 +488,8 @@ inline torch::stable::Tensor matmul(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::matmul", "", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::matmul", "", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::matmul", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -605,9 +571,120 @@ inline torch::stable::Tensor empty(
       torch::stable::detail::from(device),
       torch::stable::detail::from(pin_memory),
       torch::stable::detail::from(memory_format)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::empty", "memory_format", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::empty", "memory_format", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+}
+
+/// Stable version of the empty_strided op.
+///
+/// Creates an uninitialized tensor with the specified sizes and strides.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param size The size of each dimension of the output tensor.
+/// @param stride The stride of each dimension, in elements.
+/// @param dtype Optional scalar type for the tensor elements.
+/// @param layout Optional memory layout, which must be strided for this op.
+/// @param device Optional device to place the tensor on.
+/// @param pin_memory Optional flag to allocate the CPU tensor in pinned memory.
+/// @return A new uninitialized tensor with the specified properties.
+inline torch::stable::Tensor empty_strided(
+    torch::headeronly::IntHeaderOnlyArrayRef size,
+    torch::headeronly::IntHeaderOnlyArrayRef stride,
+    std::optional<torch::headeronly::ScalarType> dtype = std::nullopt,
+    std::optional<torch::headeronly::Layout> layout = std::nullopt,
+    std::optional<torch::stable::Device> device = std::nullopt,
+    std::optional<bool> pin_memory = std::nullopt) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  int32_t dtype_val = dtype
+      ? torch::stable::detail::to<int32_t>(torch::stable::detail::from(*dtype))
+      : 0;
+  int32_t layout_val = layout
+      ? torch::stable::detail::to<int32_t>(torch::stable::detail::from(*layout))
+      : 0;
+  int32_t device_type = device
+      ? torch::stable::detail::to<int32_t>(
+            torch::stable::detail::from(device->type()))
+      : 0;
+  int32_t pin_memory_val = pin_memory.value_or(false);
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_empty_strided(
+      size.data(),
+      static_cast<int64_t>(size.size()),
+      stride.data(),
+      static_cast<int64_t>(stride.size()),
+      dtype ? &dtype_val : nullptr,
+      layout ? &layout_val : nullptr,
+      device ? &device_type : nullptr,
+      device ? device->index() : 0,
+      pin_memory ? &pin_memory_val : nullptr,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 6> stack{
+      torch::stable::detail::from(size),
+      torch::stable::detail::from(stride),
+      torch::stable::detail::from(dtype),
+      torch::stable::detail::from(layout),
+      torch::stable::detail::from(device),
+      torch::stable::detail::from(pin_memory)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::empty_strided", "", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the slice.Tensor op.
+///
+/// Returns a view of the input tensor sliced along the specified dimension.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param dim The dimension to slice. Defaults to 0.
+/// @param start The inclusive start index. Defaults to the start of the
+/// dimension.
+/// @param end The exclusive end index. Defaults to the end of the dimension.
+/// @param step The positive step between elements. Defaults to 1.
+/// @return A sliced view of the input tensor.
+inline torch::stable::Tensor slice(
+    const torch::stable::Tensor& self,
+    int64_t dim = 0,
+    std::optional<int64_t> start = std::nullopt,
+    std::optional<int64_t> end = std::nullopt,
+    int64_t step = 1) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_slice_Tensor(
+      self.get(),
+      dim,
+      start ? &*start : nullptr,
+      end ? &*end : nullptr,
+      step,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 5> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(start),
+      torch::stable::detail::from(end),
+      torch::stable::detail::from(step)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::slice", "Tensor", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
 }
 
 /// Stable version of the reshape op.
@@ -627,8 +704,8 @@ inline torch::stable::Tensor reshape(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(shape)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::reshape", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::reshape", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -650,7 +727,7 @@ inline torch::stable::Tensor view(
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(size)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::view", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::view", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -671,8 +748,8 @@ inline torch::stable::Tensor view(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dtype)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::view", "dtype", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::view", "dtype", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -846,8 +923,8 @@ inline torch::stable::Tensor to(
       torch::stable::detail::from(non_blocking),
       torch::stable::detail::from(copy),
       torch::stable::detail::from(memory_format)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::to", "dtype_layout", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::to", "dtype_layout", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -899,8 +976,8 @@ inline torch::stable::Tensor contiguous(
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self),
       torch::stable::detail::from(memory_format)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::contiguous", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::contiguous", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1026,8 +1103,8 @@ inline torch::stable::Tensor sum(
       torch::stable::detail::from(dim),
       torch::stable::detail::from(keepdim),
       torch::stable::detail::from(dtype)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::sum", "dim_IntList", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::sum", "dim_IntList", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1058,8 +1135,8 @@ inline torch::stable::Tensor& sum_out(
       torch::stable::detail::from(keepdim),
       torch::stable::detail::from(dtype),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::sum", "IntList_out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::sum", "IntList_out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1176,8 +1253,8 @@ inline torch::stable::Tensor bitwise_and(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_and", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_and", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1197,8 +1274,8 @@ inline torch::stable::Tensor bitwise_or(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_or", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_or", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1218,8 +1295,8 @@ inline torch::stable::Tensor bitwise_left_shift(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_left_shift", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_left_shift", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1239,8 +1316,8 @@ inline torch::stable::Tensor bitwise_right_shift(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_right_shift", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_right_shift", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1261,8 +1338,8 @@ inline torch::stable::Tensor permute(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dims)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::permute", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::permute", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1287,8 +1364,8 @@ inline torch::stable::Tensor index_select(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(index)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::index_select", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::index_select", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1308,8 +1385,8 @@ inline torch::stable::Tensor floor_divide(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::floor_divide", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::floor_divide", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1328,8 +1405,8 @@ inline bool is_pinned(const torch::stable::Tensor& self) {
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self),
       torch::stable::detail::from(std::nullopt)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::is_pinned", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::is_pinned", "", stack.data()));
   return torch::stable::detail::to<bool>(stack[0]);
 }
 
@@ -1354,7 +1431,7 @@ inline std::tuple<torch::stable::Tensor, torch::stable::Tensor> sort(
       torch::stable::detail::from(dim),
       torch::stable::detail::from(descending)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::sort", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::sort", "", stack.data()));
   return std::make_tuple(
       torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
       torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
@@ -1384,8 +1461,8 @@ inline std::tuple<torch::stable::Tensor, torch::stable::Tensor> sort(
       torch::stable::detail::from(stable),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(descending)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::sort", "stable", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::sort", "stable", stack.data()));
   return std::make_tuple(
       torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
       torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
@@ -1407,8 +1484,8 @@ inline torch::stable::Tensor masked_select(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(mask)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::masked_select", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::masked_select", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1433,8 +1510,8 @@ inline torch::stable::Tensor& mm_out(
       torch::stable::detail::from(self),
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::mm", "out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::mm", "out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1464,8 +1541,8 @@ inline torch::stable::Tensor& mm_out(
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out_dtype),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::mm", "dtype_out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::mm", "dtype_out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1492,8 +1569,8 @@ inline torch::stable::Tensor& bmm_out(
       torch::stable::detail::from(self),
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bmm", "out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::bmm", "out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1523,8 +1600,8 @@ inline torch::stable::Tensor& bmm_out(
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out_dtype),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bmm", "dtype_out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::bmm", "dtype_out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1548,7 +1625,7 @@ inline torch::stable::Tensor flip(
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dims)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::flip", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::flip", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1586,14 +1663,505 @@ inline torch::stable::Tensor from_file(
       torch::stable::detail::from(layout),
       torch::stable::detail::from(device),
       torch::stable::detail::from(pin_memory)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::from_file", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::from_file", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+}
+
+/// Stable version of the roll op.
+///
+/// Shifts elements along the specified dimensions.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param shifts The shifts to apply.
+/// @param dims The dimensions to roll. An empty list rolls the flattened
+/// tensor.
+/// @return The rolled tensor.
+inline torch::stable::Tensor roll(
+    const torch::stable::Tensor& self,
+    torch::headeronly::IntHeaderOnlyArrayRef shifts,
+    torch::headeronly::IntHeaderOnlyArrayRef dims = {}) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_roll(
+      self.get(),
+      shifts.data(),
+      static_cast<int64_t>(shifts.size()),
+      dims.data(),
+      static_cast<int64_t>(dims.size()),
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 3> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(shifts),
+      torch::stable::detail::from(dims)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::roll", "", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the repeat_interleave.Tensor op.
+///
+/// Returns indices repeated according to the counts.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param repeats The repeat counts.
+/// @param output_size The optional total output size.
+/// @return The result tensor.
+inline torch::stable::Tensor repeat_interleave(
+    const torch::stable::Tensor& repeats,
+    std::optional<int64_t> output_size = std::nullopt) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_repeat_interleave_Tensor(
+      repeats.get(), output_size ? &*output_size : nullptr, &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 2> stack{
+      torch::stable::detail::from(repeats),
+      torch::stable::detail::from(output_size)};
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::repeat_interleave", "Tensor", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the repeat_interleave.self_Tensor op.
+///
+/// Repeats elements according to the supplied counts.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param repeats The repeat counts.
+/// @param dim The optional dimension to repeat.
+/// @param output_size The optional output size along the repeated dimension.
+/// @return The result tensor.
+inline torch::stable::Tensor repeat_interleave(
+    const torch::stable::Tensor& self,
+    const torch::stable::Tensor& repeats,
+    std::optional<int64_t> dim = std::nullopt,
+    std::optional<int64_t> output_size = std::nullopt) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_repeat_interleave_self_Tensor(
+      self.get(),
+      repeats.get(),
+      dim ? &*dim : nullptr,
+      output_size ? &*output_size : nullptr,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 4> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(repeats),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(output_size)};
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::repeat_interleave", "self_Tensor", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the repeat_interleave.self_int op.
+///
+/// Repeats each element along a dimension.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param repeats The number of repeats per element.
+/// @param dim The dimension to repeat. Defaults to the flattened input.
+/// @param output_size The optional output size along the repeated dimension.
+/// @return The tensor with repeated elements.
+inline torch::stable::Tensor repeat_interleave(
+    const torch::stable::Tensor& self,
+    int64_t repeats,
+    std::optional<int64_t> dim = std::nullopt,
+    std::optional<int64_t> output_size = std::nullopt) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_repeat_interleave_self_int(
+      self.get(),
+      repeats,
+      dim ? &*dim : nullptr,
+      output_size ? &*output_size : nullptr,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 4> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(repeats),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(output_size)};
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::repeat_interleave", "self_int", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the equal op.
+///
+/// Checks whether two tensors have the same shape and elements.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param other The tensor to compare with self.
+/// @return Whether the tensors are equal.
+inline bool equal(
+    const torch::stable::Tensor& self,
+    const torch::stable::Tensor& other) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  int32_t ret0 = 0;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      aoti_torch_aten_equal(self.get(), other.get(), &ret0));
+  return ret0 != 0;
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 2> stack{
+      torch::stable::detail::from(self), torch::stable::detail::from(other)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::equal", "", stack.data()));
+  return torch::stable::detail::to<bool>(stack[0]);
+#endif
+}
+
+/// Stable version of the nonzero op.
+///
+/// Finds the indices of nonzero elements.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @return A tensor of nonzero indices.
+inline torch::stable::Tensor nonzero(const torch::stable::Tensor& self) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_nonzero(self.get(), &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 1> stack{torch::stable::detail::from(self)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::nonzero", "", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the expand op.
+///
+/// Returns a broadcasted view of the input tensor. Exposed as a free
+/// function, consistent with other stable tensor operations.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param size The target sizes.
+/// @param implicit Whether the expansion is implicit. Defaults to false.
+/// @return The expanded view.
+inline torch::stable::Tensor expand(
+    const torch::stable::Tensor& self,
+    torch::headeronly::IntHeaderOnlyArrayRef size,
+    bool implicit = false) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_expand(
+      self.get(),
+      size.data(),
+      static_cast<int64_t>(size.size()),
+      implicit,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 3> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(size),
+      torch::stable::detail::from(implicit)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::expand", "", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the all.dim op.
+///
+/// Tests whether all elements along a dimension evaluate to true.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param dim The dimension to reduce.
+/// @param keepdim Whether to retain the reduced dimension.
+/// @return The result tensor.
+inline torch::stable::Tensor all(
+    const torch::stable::Tensor& self,
+    int64_t dim,
+    bool keepdim = false) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      aoti_torch_aten_all_dim(self.get(), dim, keepdim, &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 3> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(keepdim)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::all", "dim", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the all.dims op.
+///
+/// Tests whether all elements along the given dimensions evaluate to true.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param dim The dimensions to reduce. Nullopt reduces every dimension.
+/// @param keepdim Whether to retain the reduced dimensions.
+/// @return The result tensor.
+inline torch::stable::Tensor all(
+    const torch::stable::Tensor& self,
+    std::optional<torch::headeronly::IntHeaderOnlyArrayRef> dim,
+    bool keepdim = false) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  const int64_t* dim_data = dim ? dim->data() : nullptr;
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_all_dims(
+      self.get(),
+      dim ? &dim_data : nullptr,
+      dim ? static_cast<int64_t>(dim->size()) : 0,
+      keepdim,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 3> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(keepdim)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::all", "dims", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the all op.
+///
+/// Tests whether all elements evaluate to true.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @return The scalar result tensor.
+inline torch::stable::Tensor all(const torch::stable::Tensor& self) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_all(self.get(), &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 1> stack{torch::stable::detail::from(self)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::all", "", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the median op.
+///
+/// Computes the median of all elements.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @return The result tensor.
+inline torch::stable::Tensor median(const torch::stable::Tensor& self) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_median(self.get(), &ret0));
+  return torch::stable::Tensor(ret0);
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 1> stack{torch::stable::detail::from(self)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::median", "", stack.data()));
+  return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
+}
+
+/// Stable version of the median.dim op.
+///
+/// Computes the median along a dimension.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @param self The input tensor.
+/// @param dim The dimension to reduce.
+/// @param keepdim Whether to retain the reduced dimension. Defaults to false.
+/// @return The median values and their indices.
+inline std::tuple<torch::stable::Tensor, torch::stable::Tensor> median(
+    const torch::stable::Tensor& self,
+    int64_t dim,
+    bool keepdim = false) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  AtenTensorHandle ret0 = nullptr;
+  AtenTensorHandle ret1 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      aoti_torch_aten_median_dim(self.get(), dim, keepdim, &ret0, &ret1));
+  return std::make_tuple(
+      torch::stable::Tensor(ret0), torch::stable::Tensor(ret1));
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 3> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(keepdim)};
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::median", "dim", stack.data()));
+  return std::make_tuple(
+      torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
+      torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
+#endif
+}
+
+/// Stable version of the index_fill_.int_Tensor op.
+///
+/// Fills indexed positions along a dimension in place.
+///
+/// Minimum compatible version: PyTorch 2.10.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note Targeting PyTorch 2.16 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.15 use boxed dispatch.
+///
+/// @note Following torch::stable::fill_, this wrapper returns the tensor
+///       handle by value. The ATen C++ API returns a mutable tensor reference.
+///
+/// @param self The tensor to modify.
+/// @param dim The dimension to index.
+/// @param index The indices to fill.
+/// @param value The zero-dimensional tensor containing the fill value.
+/// @return The modified input tensor.
+inline torch::stable::Tensor index_fill_(
+    const torch::stable::Tensor& self,
+    int64_t dim,
+    const torch::stable::Tensor& index,
+    const torch::stable::Tensor& value) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_index_fill__int_Tensor(
+      self.get(), dim, index.get(), value.get()));
+  return self;
+#elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+  std::array<StableIValue, 4> stack{
+      torch::stable::detail::from(self),
+      torch::stable::detail::from(dim),
+      torch::stable::detail::from(index),
+      torch::stable::detail::from(value)};
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::index_fill_", "int_Tensor", stack.data()));
+  (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+  return self;
+#endif
 }
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+/// Stable version of the index_fill_.int_Scalar op.
+///
+/// Fills indexed positions along a dimension in place. The fill value is
+/// passed as a double. Use the tensor overload for complex values or
+/// integers that cannot be represented exactly as double.
+///
+/// Minimum compatible version: PyTorch 2.16.
+/// Build time minimum version: PyTorch 2.16.
+///
+/// @note The value parameter is typed as double
+///       API uses double for the Scalar parameter.
+///
+/// @note Following torch::stable::fill_, this wrapper returns the tensor
+///       handle by value. The ATen C++ API returns a mutable tensor reference.
+///
+/// @param self The tensor to modify.
+/// @param dim The dimension to index.
+/// @param index The indices to fill.
+/// @param value The real fill value.
+/// @return The modified input tensor.
+inline torch::stable::Tensor index_fill_(
+    const torch::stable::Tensor& self,
+    int64_t dim,
+    const torch::stable::Tensor& index,
+    double value) {
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_index_fill__int_Scalar(
+      self.get(), dim, index.get(), value));
+  return self;
+}
 
 /// Stable version of the add.Tensor op.
 ///
