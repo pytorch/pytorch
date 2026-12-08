@@ -2399,10 +2399,10 @@ class triton:
     """
 
     # With max-autotune, select a bounded two-stage OUTER plan directly for
-    # eligible Blackwell leading-dimension reductions.
+    # eligible Blackwell leading-dimension reductions. On by default.
     enable_experimental_large_output_outer_reductions = (
         os.environ.get(
-            "TORCHINDUCTOR_ENABLE_EXPERIMENTAL_LARGE_OUTPUT_OUTER_REDUCTIONS", "0"
+            "TORCHINDUCTOR_ENABLE_EXPERIMENTAL_LARGE_OUTPUT_OUTER_REDUCTIONS", "1"
         )
         == "1"
     )
