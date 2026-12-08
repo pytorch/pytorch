@@ -9,7 +9,7 @@ from typing import Any
 import sympy
 
 from torch._dynamo.utils import counters
-from torch._inductor.ir import MultiTemplateBuffer
+from torch._inductor.ir import Buffer, MultiTemplateBuffer
 from torch._inductor.metrics import get_metric_table, is_metric_table_enabled
 from torch.utils._ordered_set import OrderedSet
 
@@ -670,7 +670,15 @@ class ConditionalMultiKernel(MultiKernelBase):
     a multi-kernel; each emits its own launch inside its branch.
     """
 
-    def __init__(self, choices: list[tuple[sympy.Basic, Any]]):
+    def __init__(
+        self,
+        choices: list[tuple[sympy.Basic, Any]],
+        version_buffers: list[OrderedSet[str]] | None = None,
+    ):
+        """version_buffers: for each choice, the buffers that it writes but that
+        another choice keeps in registers (SIMDScheduling._version_only_buffers). The
+        graph does not allocate them; the choice's branch allocates them right before
+        its launch and frees them right after it."""
         if len(choices) < 2:
             raise AssertionError(f"expected at least 2 choices, got {choices}")
         if choices[-1][0] is not sympy.true:
@@ -683,6 +691,23 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
+        if version_buffers is None:
+            version_buffers = [OrderedSet() for _ in choices]
+        if len(version_buffers) != len(choices):
+            raise AssertionError(
+                f"expected one buffer set per choice: {version_buffers}"
+            )
+        for kernel, buffers in zip(self.kernels, version_buffers):
+            # Each buffer some choice removes but this one writes must be in buffers.
+            if missing := self.removed_buffers - kernel.removed_buffers - buffers:
+                raise AssertionError(f"{missing} are not allocated for {kernel}")
+        self.version_buffers = version_buffers
+
+    @property
+    def removed_buffers(self):
+        # A buffer that some choice removes is only used inside the kernel: the
+        # choices that write it allocate it themselves (version_buffers).
+        return OrderedSet[str]().union(*(k.removed_buffers for k in self.kernels))
 
     @property
     def kernel_name(self) -> str:
@@ -717,9 +742,18 @@ class ConditionalMultiKernel(MultiKernelBase):
         for ws in workspaces:
             wrapper.generate_workspace_allocation(ws)
         branches = []
-        for cond, kernel in self.choices:
+        for (cond, kernel), buffers in zip(
+            self.choices, self.version_buffers, strict=True
+        ):
             with wrapper.capture_lines() as lines:
+                for name in buffers:
+                    buffer = V.graph.get_buffer(name)
+                    if not isinstance(buffer, Buffer):
+                        raise AssertionError(f"expected a Buffer, got {buffer}")
+                    wrapper.writeline(wrapper.make_buffer_allocation(buffer))
                 kernel.call_kernel(kernel.kernel_name)
+                if buffers:
+                    wrapper.writeline(wrapper.make_free_by_names(list(buffers)))
             cond_str = (
                 None if cond is sympy.true else wrapper.codegen_python_sizevar(cond)
             )

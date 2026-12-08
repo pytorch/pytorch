@@ -6,6 +6,7 @@ import inspect
 import math
 import operator
 import os
+import re
 import sys
 import unittest
 
@@ -1292,11 +1293,12 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
     @onlyAccelerator
     def test_dual_index_dtype_same_buffers(self, device):
-        """The int32 and int64 kernels write the same buffers even when their hints
-        lead to different reduction choices. Forced here: only the kernel built with
-        the example's hints may be persistent. The looped one stores y and reloads it
-        after the amax, so it must keep y's buffer, which the persistent one would
-        remove; both then keep it."""
+        """The int32 and int64 kernels can make different reduction choices, forced
+        here: only the kernel built with the example's hints may be persistent. The
+        looped one writes y to memory and reads it back after the amax; the persistent
+        one keeps y in registers. The int32 kernel does not write y, and y is only
+        allocated in the int64 branch, right before its launch, and freed right after
+        it."""
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch._inductor.codegen.triton import TritonKernel
 
@@ -1338,19 +1340,32 @@ class TestInductorDynamic(DynamicShapesTestCase):
             torch._dynamo.mark_dynamic(x, 0)
             _, (code, *_) = run_and_get_code(compiled, x)
             num_tensor_args = {}
-            for rows in [256, 3]:
+            # Large and small inputs in both orders: y is allocated on every launch of
+            # the int64 kernel and on none of the int32 kernel.
+            for rows in [256, 3, 256, 3]:
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
                 with _record_tensor_args() as counts:
                     compiled(y)
                 num_tensor_args[rows] = counts
 
-        # The kernels really differ in persistence and were rebuilt keeping a buffer
-        # one of them would have removed; both get the same buffers.
+        # The kernels really differ in persistence, and neither was rebuilt to write
+        # the same buffers: the int32 kernel has one tensor argument less (y).
         self.assertIn("triton_per_", code)
         self.assertIn("triton_red_", code)
-        self.assertTrue(rebuilt_keeping)
-        self.assertEqual(num_tensor_args[3], num_tensor_args[256])
+        self.assertFalse(rebuilt_keeping)
+        self.assertEqual(len(num_tensor_args[3]), 1)
+        self.assertEqual(num_tensor_args[3][0] + 1, num_tensor_args[256][0])
+        # y is allocated and freed inside the int64 branch only.
+        branch = re.search(
+            r"\n( +)else:\n\1 +(buf\d+) = empty_strided_cuda\(.*?\n\1 +del \2\n",
+            code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(branch, code)
+        self.assertNotIn(
+            f"{branch.group(2)} = empty_strided_cuda", code[: branch.start()]
+        )
 
     @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
