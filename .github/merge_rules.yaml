@@ -739,6 +739,7 @@
 
 - name: Dynamo
   patterns:
+  - benchmarks/dynamo/**
   - torch/_dynamo/**
   - torch/csrc/dynamo/**
   - torch/_C/_dynamo/**
@@ -916,6 +917,7 @@
   - digantdesai
   - dolpm
   - drisspg
+  - dshi7
   - egienvalue
   - fegin
   - georgehong
@@ -932,7 +934,6 @@
   - jeanschmidt
   - jerryzh168
   - jhou-jpg
-  - jijunyan
   - joshuuuasu
   - kapilsh
   - karthickai
