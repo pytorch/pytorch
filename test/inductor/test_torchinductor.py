@@ -88,10 +88,13 @@ from torch.testing._internal.common_cuda import (
     _get_torch_cuda_version,
     _get_torch_rocm_version,
     IS_SM90,
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FP8_GROUPED_GEMM,
+    PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
+    PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+    PLATFORM_SUPPORTS_INT_MM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM80OrLater,
     SM90OrLater,
     TEST_CUDNN,
     tf32_on_and_off,
@@ -163,6 +166,7 @@ importlib.import_module("filelock")
 
 from torch._inductor import config, cpu_vec_isa, test_operators
 from torch._inductor.compile_fx import compile_fx, compile_fx_inner, FxCompileMode
+from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
 from torch._inductor.utils import has_torchvision_roi_align
 from torch.testing._internal.common_utils import slowTest
 from torch.testing._internal.inductor_utils import (  # noqa: F401
@@ -271,7 +275,11 @@ test_int_dtypes = [
     torch.int64,
 ]
 
-if SM80OrLater or torch.backends.mps.is_built() or GPU_TYPE in ("xpu", "mtia"):
+if (
+    PLATFORM_SUPPORTS_BF16
+    or torch.backends.mps.is_built()
+    or GPU_TYPE in ("xpu", "mtia")
+):
     test_dtypes.append(torch.bfloat16)
 
 
@@ -1548,6 +1556,24 @@ if torch.bfloat16 not in test_dtypes and not HAS_GPU:
     ]
 
 
+def _pdl_last_kernel_code(self: TestCase, middle, *args):
+    # A long pointwise chain, then `middle`, then a kernel that reads the
+    # chain's output and, through the padding, `middle`'s output
+    def fn(x, y, *args):
+        a = x
+        for _ in range(64):
+            a = torch.sin(a) * 1.5
+        b = middle(*args)
+        pb = torch.nn.functional.pad(b, (0, 4))
+        return a.flip(0)[:, None] * y + pb[None, :4], b
+
+    x = torch.randn(1024, device=GPU_TYPE)
+    y = torch.randn(1024, 4, device=GPU_TYPE)
+    result, (code,) = run_and_get_code(torch.compile(fn), x, y, *args)
+    self.assertEqual(result, fn(x, y, *args))
+    return code
+
+
 @instantiate_parametrized_tests
 class CommonTemplate:
     def is_dtype_supported(self, dtype: torch.dtype) -> bool:
@@ -1577,7 +1603,7 @@ class CommonTemplate:
             ),
         )
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -1621,7 +1647,7 @@ class CommonTemplate:
             )
             self.assertEqual(ref, res)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -1677,7 +1703,7 @@ class CommonTemplate:
             self.assertEqual(ref_tensor1, res_tensor1)
             self.assertEqual(ref_out_tensor1, res_out_tensor1)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -1718,7 +1744,7 @@ class CommonTemplate:
             for ref_value, res_value in zip(ref_value_list, res_value_list):
                 self.assertEqual(ref_value, res_value)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -1763,7 +1789,7 @@ class CommonTemplate:
 
                 self.assertEqual(ref_value, res_value)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -1811,7 +1837,7 @@ class CommonTemplate:
 
         self.assertTrue(kernel_lib_path in kernel_libs_abs_path)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -1885,7 +1911,7 @@ class CommonTemplate:
             self.assertEqual(len(ref_values), len(res_values))
             self.assertEqual(ref_values, res_values)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
@@ -2170,7 +2196,7 @@ class CommonTemplate:
 
         self.common(fn, [torch.linspace(-10, 10, 41)])
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
     def test_scatter_bf16(self):
         def fn(inp, src, index):
             return inp.scatter_add(0, index, src)
@@ -2831,7 +2857,7 @@ class CommonTemplate:
         b = make_tensor(64, low=0, dtype=torch.float32, device=self.device)
         self.common(fn, (x, b))
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Requires sm80")
     @skip_if_gpu_halide  # accuracy issue
     def test_split_cumsum_low_prec(self):
         if is_cpp_backend(self.device):
@@ -2904,7 +2930,7 @@ class CommonTemplate:
             )
             self.common(fn, (inp,), atol=1e-5, rtol=1e-4, check_lowp=False)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Requires sm80")
     @skip_if_gpu_halide  # accuracy issue
     def test_split_cumprod_low_prec(self):
         if is_cpp_backend(self.device):
@@ -3393,6 +3419,16 @@ class CommonTemplate:
         for i in inps:
             self.common(fn, (i,), check_lowp=False)
 
+    @parametrize("dtype", (torch.float32, torch.int32, torch.int64))
+    @parametrize("n", (125, 1025, 4000))
+    def test_sum_constant(self, dtype, n):
+        # https://github.com/pytorch/pytorch/issues/207478
+        def fn(x):
+            ones = torch.ones_like(x, dtype=dtype)
+            return ones.sum(), ones.sum(-1), torch.full_like(x, -1.0).prod(-1)
+
+        self.common(fn, (torch.rand(3, n),), check_lowp=False)
+
     def test_sum_dtype(self):
         sum_dtype = torch.double if self.device != "mps" else torch.bfloat16
 
@@ -3795,7 +3831,7 @@ class CommonTemplate:
 
         self.common(fn, (torch.randn(4, 1, 4),))
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Requires sm80")
     @skip_if_gpu_halide  # https://github.com/halide/Halide/issues/8311
     def test_dist_bf16(self):
         def fn(a, b):
@@ -5457,7 +5493,7 @@ for dtype in (torch.int32, torch.int64):
         self.common(fn, (a2, b2))
 
     @skipIfPy312  # segfaults
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm(self):
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
@@ -5472,7 +5508,7 @@ for dtype in (torch.int32, torch.int64):
         )
 
     @skipIfPy312  # segfaults
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm2(self):
         def fn(a, b, scale, bias):
             return torch.mm(a, b.to(a.dtype)) * scale + bias
@@ -5489,7 +5525,7 @@ for dtype in (torch.int32, torch.int64):
         )
 
     @skipIfPy312  # segfaults
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm3(self):
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
@@ -9154,7 +9190,7 @@ for dtype in (torch.int32, torch.int64):
     def test_infinitely_differentiable_gelu_backward_bfloat16(self):
         if self.device != "cuda":
             raise unittest.SkipTest("requires CUDA")
-        if not SM80OrLater:
+        if not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("uses bfloat16 which requires SM >= 80")
 
         def fn(grad, self):
@@ -18822,7 +18858,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(fn(x), torch.tensor(15, device=self.device))
         self.common(fn, (x,))
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
     @parametrize("dtype_x, dtype_y", dtypeview_dtype_pairs)
     def test_dtypeview(self, dtype_x, dtype_y):
         if TEST_WITH_ASAN:
@@ -18942,7 +18978,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         actual = torch.compile(fn)(x)
         self.assertEqual(ref, actual)
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
     @skip_if_gpu_halide  # https://github.com/halide/Halide/issues/8311
     def test_bfloat16_to_int16(self):
         def fn(a, b):
@@ -21776,6 +21812,167 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @requires_cuda_and_triton
     @skip_if_cpu
     @skipCUDAIf(not SM90OrLater or TEST_WITH_ROCM, "PDL requires NVIDIA sm90+")
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    @config.patch({"triton.enable_pdl": True})
+    def test_pdl_kernel_after_possibly_empty_kernel_waits(self):
+        # Launchers skip a kernel with an empty grid, so the sin chain may
+        # still be running: the last kernel must wait before loading
+        def nonzero_exp(m):
+            return torch.nonzero(m).float().flatten().exp()  # u0 elements
+
+        def oblivious_exp(w):
+            return (w * 2).exp()  # w.size(0) may be 0 without a recompile
+
+        def nonzero_mm_exp_sum(m, k):
+            # the mm with u0 rows launches nothing before the exp-sum kernel
+            nz = torch.nonzero(m).float()
+            return ((nz.expand(-1, 8) + 1) @ k).exp().sum(1)
+
+        m = torch.zeros(16, device=GPU_TYPE, dtype=torch.bool)
+        w = torch.randn(3, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(w, 0)
+        k = torch.randn(8, 8, device=GPU_TYPE)
+        for middle, args, kernel in [
+            (nonzero_exp, (m,), "def triton_poi_fused__to_copy_exp"),
+            (oblivious_exp, (w,), "def triton_poi_fused_exp"),
+            (nonzero_mm_exp_sum, (m, k), "def triton_per_fused_exp_sum"),
+        ]:
+            with self.subTest(middle.__name__):
+                code = _pdl_last_kernel_code(self, middle, *args)
+                FileCheck().check(kernel).check("def triton_").check_not(
+                    "tl.load"
+                ).check("gdc_wait").run(code)
+
+    @requires_cuda_and_triton
+    @skip_if_cpu
+    @skipCUDAIf(not SM90OrLater or TEST_WITH_ROCM, "PDL requires NVIDIA sm90+")
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    @config.patch({"triton.enable_pdl": True})
+    def test_pdl_kernel_after_nonempty_kernel_overlaps(self):
+        # The middle kernel always launches and waits, so the sin chain has
+        # finished and its output can be loaded before the wait
+        def nonzero_plus_one_exp(m):
+            nz = torch.nonzero(m).float().flatten()
+            return torch.cat([nz, nz.new_ones(1)]).exp()  # 1 + u0 elements
+
+        def guarded_difference_exp(v, u):
+            torch._check(v.size(0) > u.size(0))
+            return v[: v.size(0) - u.size(0)].exp()
+
+        def guarded_slice_exp(v, u):
+            # v.size(0) - u.size(0) elements, which Dynamo guards to be >= 2
+            return v[u.size(0) :].exp()
+
+        def checked_ne_slice_exp(v, u):
+            # v.size(0) - u.size(0) elements, nonzero only because of the
+            # != check
+            torch._check(v.size(0) >= u.size(0))
+            torch._check(v.size(0) != u.size(0))
+            return v[u.size(0) :].exp()
+
+        def checked_unbacked_difference_exp(m5, m2):
+            # u0 - u1 elements, nonzero only because of the check
+            nz = torch.nonzero(m5).float().flatten()
+            u1 = torch.nonzero(m2).size(0)
+            torch._check(nz.size(0) > u1)
+            return nz.narrow(0, 0, nz.size(0) - u1).exp()
+
+        def nonzero_sum(m):
+            # reduces u0 rows into one element, so it launches whatever u0 is
+            return torch.nonzero(m).float().sum(0)
+
+        def native_matmul_row_sum(a, b):
+            # the row reduction runs in the matmul kernel
+            return (a @ b).sum(1) + 1
+
+        m = torch.zeros(16, device=GPU_TYPE, dtype=torch.bool)
+        v = torch.randn(64, device=GPU_TYPE)
+        u = torch.randn(8, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(v, 0)
+        torch._dynamo.mark_dynamic(u, 0)
+        m5 = torch.arange(16, device=GPU_TYPE) < 5
+        m2 = torch.arange(16, device=GPU_TYPE) < 2
+        # small integers keep the TF32 dot exact; the row epilogue needs
+        # static sizes
+        a = torch.randint(-3, 4, (64, 32), device=GPU_TYPE).float()
+        b = torch.randint(-3, 4, (32, 16), device=GPU_TYPE).float()
+        torch._dynamo.mark_static(a)
+        torch._dynamo.mark_static(b)
+        native = {"triton.native_matmul": True}
+        for middle, args, kernel, patches in [
+            (nonzero_plus_one_exp, (m,), "def triton_poi_fused__to_copy_cat_exp", {}),
+            (guarded_difference_exp, (v, u), "def triton_poi_fused_exp_slice", {}),
+            (guarded_slice_exp, (v, u), "def triton_poi_fused_exp_slice", {}),
+            (checked_ne_slice_exp, (v, u), "def triton_poi_fused_exp_slice", {}),
+            (
+                checked_unbacked_difference_exp,
+                (m5, m2),
+                "def triton_poi_fused__to_copy_exp_slice_view",
+                {},
+            ),
+            (nonzero_sum, (m,), "def triton_red_fused__to_copy_sum", {}),
+            (native_matmul_row_sum, (a, b), "def triton_per_fused_add_mm_sum", native),
+        ]:
+            with self.subTest(middle.__name__), config.patch(patches):
+                code = _pdl_last_kernel_code(self, middle, *args)
+                FileCheck().check(kernel).check("def triton_").check("tl.load").check(
+                    "gdc_wait"
+                ).run(code)
+
+    @requires_cuda_and_triton
+    @skip_if_cpu
+    @skipCUDAIf(not SM90OrLater or TEST_WITH_ROCM, "PDL requires NVIDIA sm90+")
+    @torch._dynamo.config.patch(
+        canonicalize_output_graph_node_order=False,
+        capture_dynamic_output_shape_ops=True,
+    )
+    @config.patch({"triton.enable_pdl": True})
+    def test_pdl_kernel_after_folded_reduction_waits(self):
+        if not config.triton.mix_order_reduction:
+            raise unittest.SkipTest("needs a mix order reduction")
+        if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
+            # The child fails to codegen the mix order reduction
+            # (https://github.com/pytorch/pytorch/issues/204471), and
+            # codegen_mix_order_reduction is not among the metrics sent back
+            # to the parent.
+            self.skipTest("mix order reduction under subprocess compile")
+
+        def f(x, y, w, m=None, k=None):
+            nz = None if m is None else torch.nonzero(m).float()
+            a = x.sum(dim=1)
+            t = y.cos()
+            for _ in range(4):
+                t = torch.sin(t) * 1.5
+            qs = t.sum(dim=1)
+            # an mm with u0 rows launches nothing before the folded node
+            e = () if nz is None else ((nz.expand(-1, 8) + 1) @ k,)
+            b = x.sum(dim=0)  # final reduction folded into a's kernel
+            return a, b, qs[:, None] * w, *e
+
+        # requires_grad orders b's final reduction after the kernel computing qs
+        x = torch.randn(32768, 768, device=GPU_TYPE, requires_grad=True)
+        y = torch.randn(128, 1024, device=GPU_TYPE)
+        w = torch.randn(16, device=GPU_TYPE)
+        m = torch.zeros(16, device=GPU_TYPE, dtype=torch.bool)
+        k = torch.randn(8, 8, device=GPU_TYPE)
+        for name, args in [("no_extern", (x, y, w)), ("empty_mm", (x, y, w, m, k))]:
+            with self.subTest(name):
+                torch._inductor.metrics.reset()
+                # dynamic shapes also compile the backward up front
+                act, (code, *_) = run_and_get_code(torch.compile(f), *args)
+                self.assertTrue(same(f(*args), act, tol=1e-3))
+                self.assertEqual(1, torch._inductor.metrics.codegen_mix_order_reduction)
+                # b's final reduction emits no launch, so the last kernel's
+                # predecessor is the one computing qs: it must wait before
+                # loading qs
+                FileCheck().check("def triton_poi_fused_mul").check_not(
+                    "tl.load"
+                ).check("gdc_wait").run(code)
+
+    @requires_cuda_and_triton
+    @skip_if_cpu
+    @skipCUDAIf(not SM90OrLater or TEST_WITH_ROCM, "PDL requires NVIDIA sm90+")
     @config.patch(
         {
             "triton.enable_pdl": True,
@@ -22166,6 +22363,32 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         w2 = torch.randn(128, 64, device=self.device)
         w3 = torch.randn(64, 128, device=self.device)
         self.common(fn, (a, b, w1, w2, w3), check_lowp=False)
+
+    # Reductions of 3136, 1024 and 8 elements. Dynamic shapes because that is where MPS
+    # reliably applied the in-place running-stat update more than once.
+    @parametrize("shape", ((16, 512, 14, 14), (4, 512, 16, 16), (2, 64, 2, 2)))
+    @skip_if_halide  # Can only unroll for loops over a constant extent
+    @torch._dynamo.config.patch(assume_static_by_default=False)
+    def test_batch_norm_train_running_stats(self, shape):
+        def fn(x, running_mean, running_var, weight, bias):
+            out = F.batch_norm(
+                x, running_mean, running_var, weight, bias, training=True
+            )
+            return out, running_mean, running_var
+
+        c = shape[1]
+        self.common(
+            fn,
+            (
+                # Non-zero mean exposes duplicate EMA updates on running_mean
+                torch.randn(shape) + 1.0,
+                torch.zeros(c),
+                torch.ones(c),
+                torch.ones(c),
+                torch.zeros(c),
+            ),
+            check_lowp=False,
+        )
 
     # end of class CommonTemplate - add new tests here
 
@@ -23250,7 +23473,7 @@ if RUN_GPU:
                 )
                 torch._inductor.aot_compile(traced, inputs)
 
-        @skipCUDAIf(not SM90OrLater, "Requires sm90")
+        @skipCUDAIf(not has_grouped_mm_triton_support(), "Requires sm90")
         @requires_cuda_and_triton
         @config.patch(implicit_fallbacks=True)
         @parametrize("backend", ["cublaslt", "cutlass"])
@@ -24593,7 +24816,8 @@ if RUN_GPU:
                 ).run(code)
 
         @skipCUDAIf(
-            not SM90OrLater, "uses bfloat16 atomic add instrs which requires SM >= 90"
+            not PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
+            "uses bfloat16 atomic add instrs which requires SM >= 90",
         )
         def test_bf16_atomic_add(self):
             def fn(output, indices, values):
@@ -25206,7 +25430,8 @@ if RUN_GPU:
             for a, e in zip(actual, expected):
                 torch.testing.assert_close(a, e)
 
-        @unittest.skipIf(not SM90OrLater, "TMA requires SM90+")
+        # ROCm ran this test before SM90OrLater became NVIDIA-only; keep it running.
+        @unittest.skipIf(not SM90OrLater and not TEST_WITH_ROCM, "TMA requires SM90+")
         @config.patch(
             {
                 "triton.use_tensor_descriptor": True,
