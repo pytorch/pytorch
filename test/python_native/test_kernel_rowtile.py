@@ -97,8 +97,7 @@ class TestKernelRowTile(TestCase):
     @parametrize("name", ("sum", "mean", "nansum"))
     def test_tma_rows_of_negative_zeros_sum_to_positive_zero(self, name):
         """TMA rows fold leaves, which keep -0.0; ATen's 0.0 + x gives +0.0."""
-        if not rt.tma_ok(128, 4, 65536, torch.device("cuda")):
-            self.skipTest("TMA path not applicable on this device")
+        self.assertTrue(rt.tma_ok(128, 4, 65536, torch.device("cuda")))
         ops = {"sum": T.SumOps, "mean": T.MeanOps, "nansum": T.NanSumOps}
         op = ops[name](acc=cutlass.Float32)
         x = -torch.zeros(65536, 128, device="cuda")
