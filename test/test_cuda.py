@@ -2763,6 +2763,11 @@ except RuntimeError as e:
             torch.cuda.empty_cache()
             torch.cuda.set_per_process_memory_fraction(orig_fraction, dev)
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     @slowTest
     def test_multinomial_invalid_probs_cuda(self):
         self._spawn_test_multinomial_invalid_probs_cuda([1.0, -1.0, 1.0])
@@ -2770,6 +2775,11 @@ except RuntimeError as e:
         self._spawn_test_multinomial_invalid_probs_cuda([1.0, -inf, 1.0])
         self._spawn_test_multinomial_invalid_probs_cuda([1.0, 1.0, nan])
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     @slowTest
     def test_index_out_of_bounds_exception_cuda(self):
         # Test that indexing out of bounds causes assert
@@ -3329,6 +3339,11 @@ raise RuntimeError("device assert did not fire")
             self.assertEqual(stash[0], torch.full_like(a, 6))
             self.assertEqual(stash[1], torch.full_like(a, 6))
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     def test_fixed_cuda_assert_async(self):
         with self.assertRaisesRegex(
             RuntimeError, "Boolean value of Tensor with no values is ambiguous"
