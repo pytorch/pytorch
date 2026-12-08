@@ -5796,6 +5796,10 @@ skipped_tests.add("test_needs_input_grad_setter_roundtrip_num_inputs_25")
 # DTensor backward calls a skipped global-shape helper under compiled autograd.
 skipped_tests.add("test_compile_dtensor_local_tensor_act_backward_passthrough")
 
+# Compiled autograd breaks this test's backward on every OS (the inductor kernel
+# calls .item() on a Python int): https://github.com/pytorch/pytorch/issues/177751
+skipped_tests.add("test_dtensor_requires_grad_intermediate_backward")
+
 test_autograd = load_test_module("test_autograd")
 test_custom_ops = load_test_module("test_custom_ops")
 test_higher_order_ops = load_test_module("dynamo/test_higher_order_ops")
