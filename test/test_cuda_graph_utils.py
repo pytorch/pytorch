@@ -247,8 +247,11 @@ class TestMarkKernels(TestCase):
         graph.register_capture_end_hook(hook)
         with torch.cuda.graph(graph, enable_annotations=True):
             with mark_kernels("zero"):
+                raw_stream = torch.cuda.current_stream().cuda_stream
                 for b in bufs:
-                    b.zero_()
+                    _check_cuda_bindings(
+                        driver.cuMemsetD8Async(b.data_ptr(), 0, b.nbytes, raw_stream)
+                    )
 
         nodes = _get_graph_nodes(graph.raw_cuda_graph())
         self.assertEqual(len(nodes), len(bufs))

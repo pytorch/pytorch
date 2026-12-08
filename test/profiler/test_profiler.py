@@ -5866,6 +5866,7 @@ class TestMetadataJsonFormatCUDA(TestCase):
                 self.assertNotIn("__amd_rocclr_", act.name())
 
     @parametrize("numel", [5, 1024])
+    @torch.backends.python_native.cutedsl.disabled()
     def test_runtime_memsets_are_not_kernels(self, numel):
         # zero_() on a dense tensor calls cudaMemsetAsync, which ROCm
         # implements with fill kernels.  They must be reported as memsets that
@@ -5882,6 +5883,7 @@ class TestMetadataJsonFormatCUDA(TestCase):
             if act.type() == "kernel":
                 self.assertNotIn("__amd_rocclr_", act.name())
 
+    @torch.backends.python_native.cutedsl.disabled()
     def test_runtime_memsets_have_flows(self):
         # The memset API call must start an async CPU->GPU flow that ends on
         # each of its gpu_memset events.

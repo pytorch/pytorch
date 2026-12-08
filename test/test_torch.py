@@ -131,6 +131,7 @@ def _test_gather_backward_one_dim(test_case, device, deterministic: bool = False
 
 # Runs dst.copy_(src) and reports whether the tiled CUDA transpose kernel was
 # dispatched. Dispatch is the performance contract the tiled-transpose tests pin.
+@torch.backends.python_native.cutedsl.disabled()
 def _copy_uses_tiled_transpose(dst, src):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         dst.copy_(src)
@@ -139,6 +140,7 @@ def _copy_uses_tiled_transpose(dst, src):
 
 
 # Runs dst.copy_(src) and reports whether the strided 16-byte chunk kernel ran.
+@torch.backends.python_native.cutedsl.disabled()
 def _copy_uses_strided_chunks(dst, src):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         dst.copy_(src)
@@ -8352,6 +8354,7 @@ class TestTorchCUDA(TestCase):
 
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
+    @torch.backends.python_native.cutedsl.disabled()
     def test_zero_dense_emits_memset(self, device):
         base = torch.ones(64, 96, device=device)
         with torch.profiler.profile() as prof:
@@ -8361,6 +8364,7 @@ class TestTorchCUDA(TestCase):
         self.assertTrue(any("Memset" in name for name in names), names)
 
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    @torch.backends.python_native.cutedsl.disabled()
     def test_zero_strided_emits_fill_kernel(self, device):
         base = torch.ones(64, 96, device=device)
         with torch.profiler.profile() as prof:
@@ -8390,6 +8394,7 @@ class TestTorchCUDA(TestCase):
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @dtypes(torch.bfloat16, torch.half)
+    @torch.backends.python_native.cutedsl.disabled()
     def test_reduced_type_float_copy_emits_vectorized_kernel(self, device, dtype):
         src = make_tensor((1024, 1024), dtype=dtype, device=device)
         torch.cuda.synchronize()
@@ -8403,6 +8408,7 @@ class TestTorchCUDA(TestCase):
     @parametrize("src_dtype,dst_dtype", [(torch.int32, torch.int64),
                                          (torch.bool, torch.int64),
                                          (torch.bool, torch.float64)])
+    @torch.backends.python_native.cutedsl.disabled()
     def test_converting_copy_emits_vectorized_kernel(self, device, src_dtype, dst_dtype):
         if src_dtype == torch.bool:
             src = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, device=device).view(torch.bool)

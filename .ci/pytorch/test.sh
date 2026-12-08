@@ -700,6 +700,21 @@ test_python_smoke_b200() {
   # The CuTeDSL linear_cross_entropy and quantize_tensor OpInfo variants exist
   # only where the CuTeDSL runtime does, so they are collected nowhere else.
   time env OPINFO_RESTRICT_TO_DSL=cutedsl python test/run_test.py --include test_ops -k "linear_cross_entropy or quantize_tensor" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  local pointwise_opinfo_filter
+  pointwise_opinfo_filter="$(cd test && python - <<'PY'
+from torch._native.ops.pointwise.table import POINTWISE_DEF_TABLE
+from torch.testing._internal.common_methods_invocations import op_db
+
+names = {row.aten.split('.')[0] for row in POINTWISE_DEF_TABLE}
+names.update(('arange', 'linspace', 'full', 'full_like', 'fill', 'zero', 'copy', '_to_copy', 'zeros', 'zeros_like', 'ones', 'ones_like'))
+selected = {op.formatted_name for op in op_db if op.aten_name in names or op.name.replace('.', '_') in names}
+selected.update(('arange', 'linspace', 'full', 'fill', 'zero', 'copy', 'to'))
+print(' or '.join([f'_{name}_' for name in sorted(selected)] + ['test_copy', 'test_to']))
+PY
+)"
+  time env TORCH_DISABLE_NATIVE_JIT=0 TORCH_DISABLE_NATIVE_AOT=1 PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda python test/run_test.py \
+    --include test_ops test_ops_gradients test_unary_ufuncs test_binary_ufuncs test_tensor_creation_ops test_torch \
+    -k "$pointwise_opinfo_filter" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   # The linear_cross_entropy variants' expectations live outside test_ops too:
   # two xfails in test_ops_gradients.py and nine TestOperatorsDevice entries in the
   # shared skip tuple. An expectation that never runs rots into an unexpected

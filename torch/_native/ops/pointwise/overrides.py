@@ -552,7 +552,7 @@ def _to_copy_cond(
     if memory_format not in (None, torch.preserve_format, torch.contiguous_format):
         return False
     dst = x.dtype if dtype is None else dtype
-    # Rowvec preserves input gaps; _to_copy allocates contiguous output.
+    # Only contiguous inputs are admitted; preserve_format keeps singleton strides.
     return dst != x.dtype and _conv_serveable(x, dst) and x.is_contiguous()
 
 
@@ -1038,6 +1038,12 @@ def _linspace_out_impl(
 
 
 def register_pointwise_overrides() -> None:
+    if (
+        not cu.runtime_available()
+        or cu.check_native_jit_disabled()
+        or not cu._version_is_ok()
+    ):
+        return
     for row in POINTWISE_DEF_TABLE:
         for variant in POINTWISE_VARIANTS:
             if row.skip_out_variant and variant == "out":
