@@ -3127,16 +3127,16 @@ def _int64_kernel_hint_overrides(
     return None
 
 
-class _DualIndexDtypePlan(NamedTuple):
-    """How to build the int32 and int64 versions of one launch: a kernel, or the
-    sub-kernels of a combo kernel (see SIMDScheduling._dual_index_dtype_plan)."""
+class _ComboDualIndexDtypePlan(NamedTuple):
+    """How to build the int32 and int64 versions of a combo kernel (see
+    SIMDScheduling._combo_dual_index_dtype_plan)."""
 
     # The int32 version is valid when this holds.
     int32_condition: sympy.Expr
-    # For each kernel of the launch, whether its int32 fit is unknown:
+    # For each sub-kernel, whether its int32 fit is unknown:
     # - unknown: int32 indexing in the int32 version, int64 in the int64 version.
-    # - known (only a sub-kernel of a combo kernel, e.g. a static one): the same
-    #   index dtype in both versions, chosen from its sizes.
+    # - known (e.g. a static sub-kernel): the same index dtype in both versions,
+    #   chosen from its sizes.
     unknown: list[bool]
     # The hints to build the int64 version with.
     int64_hints: dict[sympy.Symbol, int] | None
@@ -5053,14 +5053,13 @@ class SIMDScheduling(BaseScheduling):
         V.graph.removed_buffers |= kernel.removed_buffers
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
 
-    def _dual_index_dtype_plan(
+    def _combo_dual_index_dtype_plan(
         self, features: list[SIMDKernelFeatures]
-    ) -> _DualIndexDtypePlan | None:
-        """For one launch of the kernels of features (a kernel, or the sub-kernels
-        of a combo kernel): how to build its int32 and int64 versions, or None if a
-        single version suffices. That is the case when every kernel's int32 conditions
-        are empty or None: select_index_dtype then picks int32 or int64 without a
-        guard."""
+    ) -> _ComboDualIndexDtypePlan | None:
+        """For a combo kernel with the sub-kernels of features: how to build its int32
+        and int64 versions, or None if a single version suffices. That is the case
+        when every sub-kernel's int32 conditions are empty or None: select_index_dtype
+        then picks int32 or int64 without a guard."""
         if not self._should_build_int32_and_int64():
             return None
         conditions = [f.int32_index_conditions() for f in features]
@@ -5068,7 +5067,7 @@ class SIMDScheduling(BaseScheduling):
         if not any(unknown):
             return None
         all_conditions = [c for conds in conditions if conds for c in conds]
-        return _DualIndexDtypePlan(
+        return _ComboDualIndexDtypePlan(
             sympy.And(*all_conditions),
             unknown,
             _int64_kernel_hint_overrides(all_conditions),
@@ -5183,14 +5182,17 @@ class SIMDScheduling(BaseScheduling):
         """
         node_schedule = kernel_features.node_schedule
         final_kernel: SIMDKernel | MultiKernelBase
-        if (plan := self._dual_index_dtype_plan([kernel_features])) is not None:
+        # Empty or None conditions: select_index_dtype picks int32 or int64 without a
+        # guard, so a single kernel suffices.
+        if self._should_build_int32_and_int64() and (
+            int32_conditions := kernel_features.int32_index_conditions()
+        ):
+            int64_hints = _int64_kernel_hint_overrides(int32_conditions)
             build = functools.partial(
                 self._create_node_schedule_kernel, kernel_features
             )
             int32_kernel = build(torch.int32)
-            int64_kernel = build(
-                torch.int64, optimization_hint_overrides=plan.int64_hints
-            )
+            int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
             keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
             if keep is not None:
                 # Rebuild only the kernels that remove a buffer in keep; a discarded
@@ -5203,14 +5205,17 @@ class SIMDScheduling(BaseScheduling):
                     discarded += len(leaf_kernels(int64_kernel))
                     int64_kernel = build(
                         torch.int64,
-                        optimization_hint_overrides=plan.int64_hints,
+                        optimization_hint_overrides=int64_hints,
                         must_keep_buffers=keep,
                     )
                 # pyrefly: ignore [bad-assignment]
                 metrics.generated_kernel_count -= discarded
             self._check_same_graph_effects([int32_kernel, int64_kernel])
             final_kernel = ConditionalMultiKernel(
-                [(plan.int32_condition, int32_kernel), (sympy.true, int64_kernel)]
+                [
+                    (sympy.And(*int32_conditions), int32_kernel),
+                    (sympy.true, int64_kernel),
+                ]
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
@@ -5840,19 +5845,22 @@ class SIMDScheduling(BaseScheduling):
                 kernel.must_keep_buffers.update(must_keep_buffers)
             return kernel
 
-        plan = (
-            None
-            if only_gen_src_code
-            else self._dual_index_dtype_plan([node_info.features])
+        # Empty or None conditions: select_index_dtype picks int32 or int64 without a
+        # guard, so a single kernel suffices.
+        int32_conditions = (
+            node_info.features.int32_index_conditions()
+            if self._should_build_int32_and_int64()
+            else None
         )
-        if plan is None:
+        if not int32_conditions or only_gen_src_code:
             kernel = create()
             self.process_kernel(kernel, node_info.node_schedule, only_gen_src_code)
             with V.set_kernel_handler(kernel):
                 return [kernel.codegen_kernel()], kernel
 
         sizevars = V.graph.sizevars
-        versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
+        int64_hints = _int64_kernel_hint_overrides(int32_conditions)
+        versions = [(torch.int32, None), (torch.int64, int64_hints)]
 
         def build(
             version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
@@ -5886,7 +5894,7 @@ class SIMDScheduling(BaseScheduling):
             ):
                 src_codes.append(kernel.codegen_kernel())
         return src_codes, ConditionalMultiKernel(
-            [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
+            [(sympy.And(*int32_conditions), kernels[0]), (sympy.true, kernels[1])]
         )
 
     def _probe_subkernel_heuristic(self, node_info: NodeInfo) -> tuple[list[Any], Any]:
@@ -6241,7 +6249,7 @@ class SIMDScheduling(BaseScheduling):
         node_schedule_map: dict[Any, NodeInfo],
         enable_autotune: bool,
         mixed_sizes: bool,
-        plan: _DualIndexDtypePlan,
+        plan: _ComboDualIndexDtypePlan,
     ) -> tuple[list[str], ConditionalMultiKernel]:
         """The int32 and int64 versions of a combo kernel, per plan, and their
         sources. Both are built before the graph effects are applied, once: the
@@ -6528,7 +6536,7 @@ class SIMDScheduling(BaseScheduling):
                 if len(fusion_pns) >= 2 and not only_gen_src_code:
                     if not per_subkernel_blocks:
                         features = [node_schedule_map[pn].features for pn in fusion_pns]
-                        plan = self._dual_index_dtype_plan(features)
+                        plan = self._combo_dual_index_dtype_plan(features)
                     elif config.dual_index_dtype_kernels:
                         # TODO: support it. Both of its paths pick each sub-kernel's
                         # blocks from the example's sizes: the no-bench path could pick
