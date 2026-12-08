@@ -709,10 +709,10 @@ class ComboKernel(Kernel):
         Only allow optimize_mask=True when 1) sequential dispatch is used,
         2) numels except x dimension are the same for each sub kernel.
 
-        override_index_dtype forces the sub-kernel's index dtype instead of choosing
-        it from its sizes, and optimization_hint_overrides replaces the hints it reads
-        while being generated; SIMDScheduling._create_combo_kernel passes both to
-        build the int32 and int64 versions of a dual combo kernel.
+        override_index_dtype, if set, is the sub-kernel's index dtype, instead of one
+        chosen from its sizes. optimization_hint_overrides are size hints to generate it
+        with, instead of the example's. SIMDScheduling._create_combo_kernel sets both to
+        build the int32 and int64 versions of a combo kernel.
         """
         # Flattened dispatch: all dimensions derived from single pid
         if per_subkernel_blocks:
