@@ -191,7 +191,11 @@ class TestMarkKernels(TestCase):
         big = torch.randn(8192, 8192, device="cuda")
         graph = torch.cuda.CUDAGraph(keep_graph=True)
 
-        with torch.cuda.graph(graph, enable_annotations=True):
+        # The CuTeDSL sum override, on by default on some GPUs, records no memset.
+        with (
+            torch.backends.python_native.cutedsl.disabled(),
+            torch.cuda.graph(graph, enable_annotations=True),
+        ):
             with mark_kernels("reduction"):
                 _ = torch.sum(big)
 
