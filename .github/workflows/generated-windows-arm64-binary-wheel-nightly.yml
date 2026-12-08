@@ -51,43 +51,23 @@ jobs:
       curr_ref_type: ${{ github.ref_type }}
       check_experiments: lf,wincanary,wincanarylf
 
-  wheel-build:
-    name: ${{ matrix.build_name }}-build
+  wheel-cpu-build:
+    name: wheel-cpu-build
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     runs-on: "windows-11-arm64-preview"
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - desired_python: "3.11"
-            desired_cuda: "cpu"
-            gpu_arch_version: ""
-            gpu_arch_type: "cpu"
-            build_name: "wheel-py3_11-cpu"
-            pytorch_extra_install_requirements: ""
-          - desired_python: "3.12"
-            desired_cuda: "cpu"
-            gpu_arch_version: ""
-            gpu_arch_type: "cpu"
-            build_name: "wheel-py3_12-cpu"
-            pytorch_extra_install_requirements: ""
-          - desired_python: "3.13"
-            desired_cuda: "cpu"
-            gpu_arch_version: ""
-            gpu_arch_type: "cpu"
-            build_name: "wheel-py3_13-cpu"
-            pytorch_extra_install_requirements: ""
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: wheel
-      DESIRED_CUDA: ${{ matrix.desired_cuda }}
-      GPU_ARCH_VERSION: ${{ matrix.gpu_arch_version }}
-      GPU_ARCH_TYPE: ${{ matrix.gpu_arch_type }}
+      DESIRED_CUDA: cpu
+      GPU_ARCH_VERSION: ""
+      GPU_ARCH_TYPE: cpu
       SKIP_ALL_TESTS: 1
-      DESIRED_PYTHON: ${{ matrix.desired_python }}
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: ${{ matrix.pytorch_extra_install_requirements }}
+      DESIRED_PYTHONS: "3.11 3.12 3.13 3.14 3.14t 3.15 3.15t"
+      BUILD_NAME_PREFIX: "wheel-py"
+      BUILD_NAME_SUFFIX: "-cpu"
+      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: ""
     steps:
       - name: Populate binary env
         shell: cmd
@@ -109,10 +89,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
-      - name: Bootstrap Python
-        shell: cmd
-        run: |
-          ".ci/pytorch/windows/arm64/bootstrap_python.bat"
       - name: Bootstrap APL
         shell: cmd
         run: |
@@ -137,18 +113,55 @@ jobs:
         shell: bash
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_windows_build.sh"
+      # One artifact per built Python; names must match what the test and
+      # upload matrices below download.
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
-        if: always()
         with:
-          name: ${{ matrix.build_name }}
+          name: wheel-py3_11-cpu
           retention-days: 14
           if-no-files-found: error
-          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}"
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_11-cpu"
+      - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: wheel-py3_12-cpu
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_12-cpu"
+      - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: wheel-py3_13-cpu
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_13-cpu"
+      - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: wheel-py3_14-cpu
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_14-cpu"
+      - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: wheel-py3_14t-cpu
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_14t-cpu"
+      - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: wheel-py3_15-cpu
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_15-cpu"
+      - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: wheel-py3_15t-cpu
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_15t-cpu"
 
-  wheel-test:
+  wheel-cpu-test:
     name: ${{ matrix.build_name }}-test
     if: ${{ github.repository_owner == 'pytorch' }}
-    needs: [get-label-type, wheel-build]
+    needs: [get-label-type, wheel-cpu-build]
     runs-on: "windows-11-arm64-preview"
     timeout-minutes: 360
     strategy:
@@ -172,6 +185,30 @@ jobs:
             gpu_arch_version: ""
             gpu_arch_type: "cpu"
             build_name: "wheel-py3_13-cpu"
+            runs_on: "windows-11-arm64-preview"
+          - desired_python: "3.14"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_14-cpu"
+            runs_on: "windows-11-arm64-preview"
+          - desired_python: "3.14t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_14t-cpu"
+            runs_on: "windows-11-arm64-preview"
+          - desired_python: "3.15"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_15-cpu"
+            runs_on: "windows-11-arm64-preview"
+          - desired_python: "3.15t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_15t-cpu"
             runs_on: "windows-11-arm64-preview"
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
@@ -202,9 +239,11 @@ jobs:
         run: |
           ".ci/pytorch/windows/arm64/bootstrap_apl.bat"
       - name: Bootstrap Python
-        shell: cmd
+        shell: bash
+        env:
+          PYTHON_ARCH: arm64
         run: |
-          ".ci/pytorch/windows/arm64/bootstrap_python.bat"
+          source .ci/wheel/windows/set_desired_python.sh
       - name: Bootstrap Rust
         shell: cmd
         run: |
@@ -223,13 +262,13 @@ jobs:
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_windows_test.sh"
 
-  wheel-upload:
+  wheel-cpu-upload:
     name: ${{ matrix.build_name }}-upload
-    if: ${{ !cancelled() && needs.get-label-type.result == 'success' && github.repository_owner == 'pytorch' }}
+    if: ${{ github.repository_owner == 'pytorch' }}
     permissions:
       id-token: write
       contents: read
-    needs: [get-label-type, wheel-test]
+    needs: [get-label-type, wheel-cpu-test]
     uses: ./.github/workflows/_binary-upload.yml
     strategy:
       fail-fast: false
@@ -250,6 +289,26 @@ jobs:
             gpu_arch_version: ""
             gpu_arch_type: "cpu"
             build_name: "wheel-py3_13-cpu"
+          - desired_python: "3.14"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_14-cpu"
+          - desired_python: "3.14t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_14t-cpu"
+          - desired_python: "3.15"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_15-cpu"
+          - desired_python: "3.15t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu"
+            build_name: "wheel-py3_15t-cpu"
     with:
       PYTORCH_ROOT: /pytorch
       PACKAGE_TYPE: wheel
@@ -268,7 +327,7 @@ jobs:
   libtorch-arm64-cpu-shared-with-deps-release-extract:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs:
-      - wheel-build
+      - wheel-cpu-build
     runs-on: "mt-l-x86iavx512-16-128"
     container:
       image: python:3.11
