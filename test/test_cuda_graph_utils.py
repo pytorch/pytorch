@@ -222,6 +222,43 @@ class TestMarkKernels(TestCase):
             )
             self.assertEqual(annotations[tools_id], [{"name": "reduction"}])
 
+    def test_rewritten_memset_nodes_keep_annotations(self):
+        """``rewrite_small_memsets`` replaces small memset nodes with fill kernels; a
+        ``mark_kernels`` annotation recorded on the memset follows the replacement node."""
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        # Skip only where the hook is documented not to exist.
+        if torch.version.hip is not None or not torch.cuda._utils._HAS_CUDA_BINDINGS:
+            self.skipTest("rewrite_small_memsets needs a CUDA build with cuda-bindings")
+        from torch.cuda._utils import _ensure_cuda_version
+
+        try:
+            _ensure_cuda_version(13020, "")
+        except RuntimeError:
+            self.skipTest(
+                "rewrite_small_memsets needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+            )
+        hook = torch.cuda.graphs.rewrite_small_memsets()
+        memset_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+        bufs = [torch.ones(152, device="cuda") for _ in range(3)]  # 608 B each
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        graph.register_capture_end_hook(hook)
+        with torch.cuda.graph(graph, enable_annotations=True):
+            with mark_kernels("zero"):
+                for b in bufs:
+                    b.zero_()
+
+        nodes = _get_graph_nodes(graph.raw_cuda_graph())
+        self.assertEqual(len(nodes), len(bufs))
+        annotations = get_kernel_annotations()
+        for node in nodes:
+            self.assertNotEqual(_get_node_type(node), memset_type)
+            tools_id = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(node))
+            self.assertIn(tools_id, annotations)
+            self.assertEqual(annotations[tools_id], [{"name": "zero"}])
+
     @unittest.skipIf(
         not source_node_ids_available(),
         "annotation_config={'key_by': 'source'} needs a CUDA driver >= 13.4",
