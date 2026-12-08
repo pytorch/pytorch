@@ -89,6 +89,21 @@ class ReplicateTest(MultiProcContinuousTest):
     def backend_str(cls, device) -> str:
         return dist.get_default_backend_for_device(torch.device(device).type)
 
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        # Bind each worker to its rank device on the injected backend: the
+        # tests place tensors with the unindexed device type, which follows
+        # the current device, so without this binding every rank would land
+        # on device 0. Variant classes carry device_type as a plain string;
+        # non-variant subclasses (the CPU role) expose it as a property,
+        # hence the normalization.
+        device_type = cls.device_type
+        if isinstance(device_type, property):
+            device_type = device_type.fget(cls)
+        if device_type != "cpu":
+            torch.get_device_module(device_type).set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
     def _compare_module(self, mod, replicate_mod, device):
         local_batch_size = 1
         global_batch_size = self.world_size * local_batch_size
@@ -176,7 +191,6 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
     )
     @skip_if_lt_x_gpu(2)
     def test_replicate_move_args_kwargs_to_device(self, device):
-        torch.get_device_module(torch.device(device).type).set_device(self.rank)
         class MyNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -195,7 +209,6 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/179854")
     @skip_if_lt_x_gpu(2)
     def test_replicate_ignore_module(self, device):
-        torch.get_device_module(torch.device(device).type).set_device(self.rank)
         # Seed ensures diff input and thus different local grads across ranks.
         torch.manual_seed(self.rank)
         model = Net().to(torch.device(device).type)
@@ -223,7 +236,6 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/179746")
     @skip_if_lt_x_gpu(2)
     def test_replicate_device_id(self, device):
-        torch.get_device_module(torch.device(device).type).set_device(self.rank)
         model = Net().to(torch.device(device).type)
         model_replica1 = deepcopy(model)
         model_replica2 = deepcopy(model)
@@ -257,7 +269,6 @@ class ReplicateFullyShardInit(ReplicateTest):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/179810")
     @skip_if_lt_x_gpu(2)
     def test_replicate_fully_shard_init(self, device):
-        torch.get_device_module(torch.device(device).type).set_device(self.rank)
         class ToyModel(nn.Module):
             def __init__(self, dim: int):
                 super().__init__()
