@@ -28,6 +28,16 @@ def _as_int64(value: int) -> int:
     return ((value + 2**63) % 2**64) - 2**63
 
 
+def _wrap_scalar_as_float64(
+    value: float | torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    # Wrap as float64 to match the scalar overloads. torch.full fills on device,
+    # avoiding torch.tensor's host-to-device copy.
+    if isinstance(value, torch.Tensor):
+        return value
+    return torch.full((), value, dtype=torch.float64, device=device)
+
+
 def key(
     seed: int, *, device: torch.device | None = None, impl: str = "philox4x32-10"
 ) -> torch.Tensor:
@@ -109,10 +119,10 @@ def split(key: torch.Tensor, num: int = 2) -> torch.Tensor:
 def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     r"""Deterministically derive a new key by folding in an integer value.
 
-    ``data`` may be a Python ``int`` or a single-item ``uint64`` tensor on the
-    same device as ``key``. Note that passing ``data`` as a tensor prevents it
-    from being baked into a captured CUDA graph, so the graph can be replayed
-    with a different value without recapture.
+    ``data`` may be a Python ``int`` or a single-item ``uint64`` or ``int64``
+    tensor on the same device as ``key``. Note that passing ``data`` as a
+    tensor prevents it from being baked into a captured CUDA graph, so the graph
+    can be replayed with a different value without recapture.
 
     Equivalent to ``split(key, data + 1)[data]``, but more efficient when
     only a single derived key is needed. Useful for associating a key with
@@ -124,13 +134,10 @@ def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
-        data (int or Tensor): The value to fold into the key, interpreted as
-            uint64. An ``int`` must be within the inclusive range
-            ``[-0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff]``. Negative inputs
-            are remapped to positive values with the formula
-            ``0x1_0000_0000_0000_0000 + data``. A tensor must have dtype
-            ``uint64``, contain a single value, and reside on the same device
-            as ``key``.
+        data (int or Tensor): The value to fold in, within
+            ``[-2**63, 2**64 - 1]``. A value gives the same key whether passed
+            as an ``int``, ``uint64``, or ``int64``; negative values are
+            treated as ``2**64 + data``.
 
     Returns:
         A new key tensor with the same shape as ``key``.
@@ -162,8 +169,8 @@ def normal_(
     key: torch.Tensor,
     result: torch.Tensor,
     *,
-    mean: float = 0.0,
-    std: float = 1.0,
+    mean: float | torch.Tensor = 0.0,
+    std: float | torch.Tensor = 1.0,
 ) -> torch.Tensor:
     r"""Fill ``result`` in-place with normal random values from a PRNG key.
 
@@ -175,12 +182,19 @@ def normal_(
     dimensions of ``result`` must be broadcastable with ``*batch`` and each key
     independently generates its slice of the output.
 
+    Gradients flow to tensor ``mean`` / ``std`` as for a reparameterized sample
+    (like :meth:`torch.distributions.Distribution.rsample`).
+
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
         result (Tensor): The output tensor to fill in-place.
-        mean (float): Mean of the normal distribution. Default: ``0.0``.
-        std (float): Standard deviation of the normal distribution. Default: ``1.0``.
+        mean (float or Tensor): Mean of the normal distribution. A
+            floating-point tensor must broadcast to ``result`` and gives a mean
+            per element. Default: ``0.0``.
+        std (float or Tensor): Standard deviation of the normal distribution.
+            A floating-point tensor must broadcast to ``result`` and gives a
+            standard deviation per element. Default: ``1.0``.
 
     Returns:
         ``result``, filled with normal random values.
@@ -191,14 +205,19 @@ def normal_(
         >>> result = torch.empty(1000, device="cuda")  # doctest: +SKIP
         >>> torch.func._random.normal_(key, result)  # doctest: +SKIP
     """
-    return torch.ops.aten._philox_normal_(result, key, mean, std)
+    if not isinstance(mean, torch.Tensor) and not isinstance(std, torch.Tensor):
+        return torch.ops.aten._philox_normal_(result, key, mean, std)
+
+    mean = _wrap_scalar_as_float64(mean, result.device)
+    std = _wrap_scalar_as_float64(std, result.device)
+    return torch.ops.aten._philox_normal_.Tensor(result, key, mean, std)
 
 
 def normal(
     key: torch.Tensor,
     *shape: tuple[int, ...],
-    mean: float = 0.0,
-    std: float = 1.0,
+    mean: float | torch.Tensor = 0.0,
+    std: float | torch.Tensor = 1.0,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     r"""Generate normally distributed random values from a PRNG key.
@@ -212,12 +231,19 @@ def normal(
     dimensions of ``shape`` must be broadcastable with ``*batch`` and each key
     independently generates its slice of the output.
 
+    Gradients flow to tensor ``mean`` / ``std`` as for a reparameterized sample
+    (like :meth:`torch.distributions.Distribution.rsample`).
+
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
         *shape (int): The desired output shape.
-        mean (float): Mean of the normal distribution. Default: ``0.0``.
-        std (float): Standard deviation of the normal distribution. Default: ``1.0``.
+        mean (float or Tensor): Mean of the normal distribution. A
+            floating-point tensor must broadcast to ``shape`` and gives a mean
+            per element. Default: ``0.0``.
+        std (float or Tensor): Standard deviation of the normal distribution.
+            A floating-point tensor must broadcast to ``shape`` and gives a
+            standard deviation per element. Default: ``1.0``.
         dtype (:class:`torch.dtype`, optional): The desired dtype. Default: ``torch.float32``.
 
     Returns:
@@ -281,13 +307,8 @@ def uniform_(
     if not isinstance(low, torch.Tensor) and not isinstance(high, torch.Tensor):
         return torch.ops.aten._philox_uniform_(result, key, low, high)
 
-    def wrap_scalar(bound):
-        # float64 matches the scalar overload's double rounding.
-        if isinstance(bound, torch.Tensor):
-            return bound
-        return torch.tensor(bound, dtype=torch.float64, device=result.device)
-
-    low, high = wrap_scalar(low), wrap_scalar(high)
+    low = _wrap_scalar_as_float64(low, result.device)
+    high = _wrap_scalar_as_float64(high, result.device)
     return torch.ops.aten._philox_uniform_.Tensor(result, key, low, high)
 
 
@@ -340,6 +361,105 @@ def uniform(
     # pyrefly: ignore [no-matching-overload]
     result = torch.empty(shape, dtype=dtype, device=key.device)
     return uniform_(key, result, low=low, high=high)
+
+
+def shard_normal_(
+    key: torch.Tensor,
+    result: torch.Tensor,
+    global_shape: Sequence[int | torch.SymInt],
+    global_offset: Sequence[int | torch.SymInt],
+    *,
+    mean: float = 0.0,
+    std: float = 1.0,
+) -> torch.Tensor:
+    r"""Fill ``result`` in-place with its region of a global normal tensor.
+
+    ``result`` is treated as the region at ``global_offset`` of a tensor of
+    shape ``global_shape`` (e.g. a shard of a parameter), and is filled with
+    exactly the values that
+    ``normal(key, global_shape, mean=mean, std=std, dtype=result.dtype)``
+    would produce there, without generating the rest of the global tensor.
+
+    ``result`` must be a single rectangular region of the global tensor. For a
+    placement that gives a rank several separate chunks (e.g. a strided shard),
+    call this once per chunk.
+
+    Args:
+        key (Tensor): An unbatched PRNG key returned by :func:`key`,
+            :func:`split`, or :func:`fold_in`.
+        result (Tensor): The output tensor to fill in-place.
+        global_shape (sequence of int): Shape of the global tensor.
+        global_offset (sequence of int): Index of ``result``'s first element
+            within the global tensor, one entry per dim.
+        mean (float): Mean of the normal distribution. Default: ``0.0``.
+        std (float): Standard deviation of the normal distribution.
+            Default: ``1.0``.
+
+    Returns:
+        ``result``, filled with normal random values.
+
+    Example::
+
+        >>> key = torch.func._random.key(42, device="cuda")  # doctest: +SKIP
+        >>> # Rows 512:1024 of a (1024, 4096) parameter.
+        >>> shard = torch.empty(512, 4096, device="cuda")  # doctest: +SKIP
+        >>> torch.func._random.shard_normal_(  # doctest: +SKIP
+        ...     key, shard, (1024, 4096), (512, 0)
+        ... )
+    """
+    return torch.ops.aten._philox_normal_shard_(
+        result, key, global_shape, global_offset, mean, std
+    )
+
+
+def shard_uniform_(
+    key: torch.Tensor,
+    result: torch.Tensor,
+    global_shape: Sequence[int | torch.SymInt],
+    global_offset: Sequence[int | torch.SymInt],
+    *,
+    low: float = 0.0,
+    high: float = 1.0,
+) -> torch.Tensor:
+    r"""Fill ``result`` in-place with its region of a global uniform tensor.
+
+    ``result`` is treated as the region at ``global_offset`` of a tensor of
+    shape ``global_shape`` (e.g. a shard of a parameter), and is filled with
+    exactly the values that
+    ``uniform(key, global_shape, low=low, high=high, dtype=result.dtype)``
+    would produce there, without generating the rest of the global tensor.
+
+    ``result`` must be a single rectangular region of the global tensor. For a
+    placement that gives a rank several separate chunks (e.g. a strided shard),
+    call this once per chunk.
+
+    Args:
+        key (Tensor): An unbatched PRNG key returned by :func:`key`,
+            :func:`split`, or :func:`fold_in`.
+        result (Tensor): The output tensor to fill in-place.
+        global_shape (sequence of int): Shape of the global tensor.
+        global_offset (sequence of int): Index of ``result``'s first element
+            within the global tensor, one entry per dim.
+        low (float): Lower bound (inclusive) of the uniform distribution.
+            Default: ``0.0``.
+        high (float): Upper bound (exclusive) of the uniform distribution.
+            Default: ``1.0``.
+
+    Returns:
+        ``result``, filled with uniform random values.
+
+    Example::
+
+        >>> key = torch.func._random.key(42, device="cuda")  # doctest: +SKIP
+        >>> # Columns 2048:4096 of a (1024, 4096) parameter.
+        >>> shard = torch.empty(1024, 2048, device="cuda")  # doctest: +SKIP
+        >>> torch.func._random.shard_uniform_(  # doctest: +SKIP
+        ...     key, shard, (1024, 4096), (0, 2048)
+        ... )
+    """
+    return torch.ops.aten._philox_uniform_shard_(
+        result, key, global_shape, global_offset, low, high
+    )
 
 
 def randint_(

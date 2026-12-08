@@ -5,6 +5,7 @@
 #include <ATen/cuda/StatelessPhilox4x32.cuh>
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/cuda/detail/OffsetCalculator.cuh>
 #include <ATen/native/CanUse32BitIndexMath.h>
@@ -16,11 +17,15 @@
 #include <type_traits>
 
 #ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/_philox_normal_native.h>
+#include <ATen/ops/_philox_normal_shard_native.h>
 #include <ATen/ops/_philox_randint_native.h>
 #include <ATen/ops/_philox_uniform_native.h>
+#include <ATen/ops/_philox_uniform_shard_native.h>
+#include <ATen/ops/empty.h>
 #endif
 
 namespace at::native {
@@ -162,35 +167,27 @@ void philox_distribution_kernel(
     const char* op_name,
     Tensor& self, const Tensor& key,
     const sample_t& sample_func, const param_t& param_func) {
-  TORCH_CHECK(key.scalar_type() == kUInt64,
-      op_name, ": key must have dtype uint64, got ",
-      key.scalar_type());
-  TORCH_CHECK(self.device() == key.device(),
-      op_name, ": self and key must be on the same device, got ",
-      self.device(), " and ", key.device());
-  TORCH_CHECK(key.dim() >= 1 && key.size(-1) == 2,
-      op_name, ": key must have shape (2,) or (*batch, 2), got shape ",
-      key.sizes());
-  if (key.dim() > 1) {
-    TORCH_CHECK(key.dim() == self.dim() + 1,
-        op_name, ": batched key must have ndim == output ndim + 1, "
-        "got key shape ", key.sizes(), " with output shape ", self.sizes());
-    auto key_batch = key.sizes().slice(0, self.dim());
-    TORCH_CHECK(is_expandable_to(key_batch, self.sizes()),
-        op_name, ": key batch shape ", key_batch,
-        " is not broadcastable with output shape ", self.sizes());
-  }
+  philox_check_gen_args(op_name, self, key);
 
   if (self.numel() == 0) {
     return;
   }
 
-  // Ensure contiguous, aligned output for vectorized stores. Clone if needed
-  // to ensure alignment; the result is copied back into self afterwards.
+  // Vectorized stores need a contiguous, aligned output.
   constexpr int vec_bytes = elems_per_call<scalar_t> * sizeof(scalar_t);
-  auto output = self.contiguous();
-  if (reinterpret_cast<uintptr_t>(output.data_ptr()) % vec_bytes != 0) {
-    output = output.clone();
+  bool aligned = reinterpret_cast<uintptr_t>(self.data_ptr()) % vec_bytes == 0;
+  Tensor output = self.is_contiguous() && aligned ? self : at::empty(self.sizes(), self.options());
+
+  // The kernels read each (seed, offset) pair from adjacent elements, and the
+  // single-key kernel loads it with ld_vec<16>, which needs 16-byte alignment.
+  // OffsetCalculator<1> computes key offsets in 32 bits. A key read in place
+  // must not share memory with output, and assert_no_overlap can't detect
+  // overlap with a non-dense key.
+  auto key_span = at::detail::computeStorageNbytes(key.sizes(), key.strides(), 1);
+  auto key_in = key.stride(-1) == 1 && key_span <= INT32_MAX ? key : key.contiguous();
+  bool misaligned = key.dim() == 1 && reinterpret_cast<uintptr_t>(key_in.const_data_ptr()) % 16 != 0;
+  if (misaligned || key_in.is_alias_of(output)) {
+    key_in = key_in.clone();
   }
 
   constexpr int block_size = 256;
@@ -201,11 +198,10 @@ void philox_distribution_kernel(
     int64_t num_chunks = (self.numel() + epc - 1) / epc;
     int num_blocks = static_cast<int>((num_chunks + block_size - 1) / block_size);
 
-    auto key_contig = key.contiguous();
     philox_single_key_kernel<scalar_t>
         <<<num_blocks, block_size, 0, at::cuda::getCurrentCUDAStream()>>>(
         output.mutable_data_ptr<scalar_t>(),
-        key_contig.data_ptr<uint64_t>(),
+        key_in.const_data_ptr<uint64_t>(),
         self.numel(), sample_func, param_func);
   } else {
     // === Launch batched (multiple) key kernel ===
@@ -229,7 +225,7 @@ void philox_distribution_kernel(
     for (int64_t i = 0; i < key_dims; i++) {
       int64_t dim = key_dims - 1 - i;
       oc_sizes[i] = self.size(dim);
-      oc_strides[i] = key.size(dim) > 1 ? key.stride(dim) : 0;
+      oc_strides[i] = key_in.size(dim) > 1 ? key_in.stride(dim) : 0;
     }
     const int64_t* oc_strides_ptr = oc_strides.data();
     auto key_offset_calc = OffsetCalculator<1>(
@@ -243,10 +239,109 @@ void philox_distribution_kernel(
     philox_multi_key_kernel<scalar_t>
         <<<num_blocks, block_size, 0, at::cuda::getCurrentCUDAStream()>>>(
         output.mutable_data_ptr<scalar_t>(),
-        key.const_data_ptr<uint64_t>(),
+        key_in.const_data_ptr<uint64_t>(),
         num_keys, elems_per_key,
         sample_func, param_func, key_offset_calc);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  if (output.data_ptr() != self.data_ptr()) {
+    self.copy_(output);
+  }
+}
+
+// Shard kernel: one thread per (run, chunk), where chunk indexes the Philox
+// calls overlapping a run. Run element i is global element start + i, which is
+// value (start + i) % epc of the call at offset + (start + i) / epc. Each run's
+// start is computed from run_calc, so no per-run keys are materialized.
+template <typename scalar_t, typename sample_t, typename param_t>
+__global__ void philox_shard_kernel(
+    scalar_t* __restrict__ output,
+    const uint64_t* __restrict__ key,
+    int64_t run_len,
+    int64_t chunks_per_run,
+    int64_t total_threads,
+    uint64_t base,
+    OffsetCalculator<2, uint64_t> run_calc,
+    sample_t sample_func,
+    param_t param_func) {
+  constexpr int epc = elems_per_call<scalar_t>;
+  int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= total_threads) return;
+  int64_t run = tid / chunks_per_run;
+  int64_t chunk = tid % chunks_per_run;
+  auto run_offsets = run_calc.get(run);
+  uint64_t start = base + run_offsets[0];
+  // Run position of this call's first value; negative when the run starts
+  // mid-call.
+  int64_t pos = chunk * epc - static_cast<int64_t>(start % epc);
+  if (pos >= run_len) return;
+
+  auto key_vec = memory::ld_vec<16>(key);
+  auto* key_vals = reinterpret_cast<const uint64_t*>(&key_vec);
+  auto sample = sample_func(
+      key_vals[0], key_vals[1] + start / epc + static_cast<uint64_t>(chunk));
+
+  int64_t idx = run * run_len + pos;
+  scalar_t* out = output + static_cast<int64_t>(run_offsets[1]) + pos;
+  constexpr int vec_bytes = epc * sizeof(scalar_t);
+  if (pos >= 0 && pos + epc <= run_len && reinterpret_cast<uintptr_t>(out) % vec_bytes == 0) {
+    memory::Vec<vec_bytes> v;
+    auto* vals = reinterpret_cast<scalar_t*>(&v);
+    #pragma unroll
+    for (int j = 0; j < epc; j++) {
+      vals[j] = param_func((&sample.x)[j], idx + j);
+    }
+    memory::st_vec<vec_bytes>(out, v);
+  } else {
+    for (int j = 0; j < epc; j++) {
+      if (pos + j >= 0 && pos + j < run_len) {
+        out[j] = param_func((&sample.x)[j], idx + j);
+      }
+    }
+  }
+}
+
+// Fills self with its region of the global tensor that key would fill, without
+// generating the rest of the global tensor.
+template <typename scalar_t, typename sample_t, typename param_t>
+void philox_shard_kernel_launch(
+    const char* op_name,
+    Tensor& self, const Tensor& key,
+    IntArrayRef global_shape, IntArrayRef global_offset,
+    const sample_t& sample_func, const param_t& param_func) {
+  auto layout = philox_shard_layout(op_name, self, key, global_shape, global_offset);
+  if (self.numel() == 0) {
+    return;
+  }
+
+  constexpr int epc = elems_per_call<scalar_t>;
+  // Misaligned stores fall back to scalar writes in the kernel.
+  Tensor output = layout.needs_buffer ? at::empty(self.sizes(), self.options()) : self;
+
+  const auto grid_dims = static_cast<int64_t>(layout.grid_sizes.size());
+  TORCH_CHECK(grid_dims <= MAX_DIMS,
+      op_name, ": shards support at most ", MAX_DIMS, " dims outside a contiguous run, got ",
+      grid_dims);
+  const int64_t* grid_strides[] = {layout.grid_strides.data(), layout.out_grid_strides.data()};
+  auto run_calc = OffsetCalculator<2, uint64_t>(
+      static_cast<int>(grid_dims), layout.grid_sizes.data(), grid_strides);
+  // Enough calls to cover a run starting at any position within a call.
+  int64_t chunks_per_run = (layout.run_len + 2 * epc - 2) / epc;
+  int64_t total_threads = layout.num_runs * chunks_per_run;
+  constexpr int block_size = 256;
+  int num_blocks = static_cast<int>((total_threads + block_size - 1) / block_size);
+  auto key_contig = key.contiguous();
+  // ld_vec<16> needs 16-byte alignment, which a key slice may not have.
+  if (reinterpret_cast<uintptr_t>(key_contig.data_ptr()) % 16 != 0) {
+    key_contig = key_contig.clone();
+  }
+  philox_shard_kernel<scalar_t>
+      <<<num_blocks, block_size, 0, at::cuda::getCurrentCUDAStream()>>>(
+      output.mutable_data_ptr<scalar_t>(),
+      key_contig.const_data_ptr<uint64_t>(),
+      layout.run_len, chunks_per_run, total_threads, layout.base, run_calc,
+      sample_func, param_func);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   if (output.data_ptr() != self.data_ptr()) {
@@ -286,6 +381,15 @@ __device__ __forceinline__ auto uniform_sample(uint64_t seed, uint64_t offset) {
   }
 }
 
+template <typename scalar_t>
+__device__ __forceinline__ auto normal_sample(uint64_t seed, uint64_t offset) {
+  if constexpr (std::is_same_v<scalar_t, double>) {
+    return box_muller_double(philox_4x32(seed, offset));
+  } else {
+    return box_muller_float(philox_4x32(seed, offset));
+  }
+}
+
 } // anonymous namespace
 
 Tensor& _philox_uniform_cuda_(
@@ -315,15 +419,13 @@ Tensor& _philox_uniform_tensor_cuda_(
   TORCH_CHECK(self.is_floating_point(),
       "_philox_uniform_: self must be a floating point tensor, got ",
       self.scalar_type());
-  philox_check_bound("_philox_uniform_", "low", low, self);
-  philox_check_bound("_philox_uniform_", "high", high, self);
+  auto lo = philox_prepare_bound("_philox_uniform_", "low", low, self, self.scalar_type()).expand(self.sizes());
+  auto hi = philox_prepare_bound("_philox_uniform_", "high", high, self, self.scalar_type()).expand(self.sizes());
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, self.scalar_type(), "_philox_uniform_", [&] {
     auto sample_func = [] __device__ (uint64_t seed, uint64_t offset) {
       return uniform_sample<scalar_t>(seed, offset);
     };
-    auto lo = low.to(self.scalar_type()).expand(self.sizes());
-    auto hi = high.to(self.scalar_type()).expand(self.sizes());
     const scalar_t* lo_ptr = lo.const_data_ptr<scalar_t>();
     const scalar_t* hi_ptr = hi.const_data_ptr<scalar_t>();
     auto index_type = canUse32BitIndexMath(lo) && canUse32BitIndexMath(hi) ? kInt : kLong;
@@ -342,6 +444,30 @@ Tensor& _philox_uniform_tensor_cuda_(
   return self;
 }
 
+Tensor& _philox_uniform_shard_cuda_(
+    Tensor& self, const Tensor& key, IntArrayRef global_shape,
+    IntArrayRef global_offset, double low, double high) {
+  TORCH_CHECK(self.is_floating_point(),
+      "_philox_uniform_shard_: self must be a floating point tensor, got ",
+      self.scalar_type());
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, self.scalar_type(), "_philox_uniform_shard_", [&] {
+    auto sample_func = [] __device__ (uint64_t seed, uint64_t offset) {
+      return uniform_sample<scalar_t>(seed, offset);
+    };
+    auto lo = static_cast<scalar_t>(low);
+    auto hi = static_cast<scalar_t>(high);
+    auto param_func = [lo, hi] __device__ (auto rand, int64_t /*idx*/) {
+      return static_cast<scalar_t>(
+          at::transformation::uniform_real(rand, lo, hi));
+    };
+    philox_shard_kernel_launch<scalar_t>(
+        "_philox_uniform_shard_", self, key, global_shape, global_offset,
+        sample_func, param_func);
+  });
+  return self;
+}
+
 Tensor& _philox_normal_cuda_(
     Tensor& self, const Tensor& key, double mean, double stddev) {
   TORCH_CHECK(self.is_floating_point(),
@@ -350,26 +476,72 @@ Tensor& _philox_normal_cuda_(
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, self.scalar_type(), "_philox_normal_", [&] {
     using compute_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
-    auto sample_func = []() {
-      if constexpr (std::is_same_v<scalar_t, double>) {
-        return [] __device__ (uint64_t seed, uint64_t offset) {
-          return box_muller_double(philox_4x32(seed, offset));
-        };
-      } else {
-        return [] __device__ (uint64_t seed, uint64_t offset) {
-          return box_muller_float(philox_4x32(seed, offset));
-        };
-      }
-    }();
-
+    auto sample_func = [] __device__ (uint64_t seed, uint64_t offset) {
+      return normal_sample<scalar_t>(seed, offset);
+    };
     auto mu = static_cast<compute_t>(mean);
     auto sigma = static_cast<compute_t>(stddev);
     auto param_func = [mu, sigma] __device__ (compute_t rand, int64_t /*idx*/) {
       return static_cast<scalar_t>(rand * sigma + mu);
     };
-
     philox_distribution_kernel<scalar_t>(
         "_philox_normal_", self, key, sample_func, param_func);
+  });
+  return self;
+}
+
+Tensor& _philox_normal_tensor_cuda_(
+    Tensor& self, const Tensor& key, const Tensor& mean, const Tensor& std) {
+  TORCH_CHECK(self.is_floating_point(),
+      "_philox_normal_: self must be a floating point tensor, got ",
+      self.scalar_type());
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, self.scalar_type(), "_philox_normal_", [&] {
+    using compute_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+    auto sample_func = [] __device__ (uint64_t seed, uint64_t offset) {
+      return normal_sample<scalar_t>(seed, offset);
+    };
+    // Like the scalar overload, the parameters keep compute_t precision.
+    constexpr auto compute_dtype = c10::CppTypeToScalarType<compute_t>::value;
+    auto mu = philox_prepare_bound("_philox_normal_", "mean", mean, self, compute_dtype).expand(self.sizes());
+    auto sigma = philox_prepare_bound("_philox_normal_", "std", std, self, compute_dtype).expand(self.sizes());
+    const compute_t* mu_ptr = mu.const_data_ptr<compute_t>();
+    const compute_t* sigma_ptr = sigma.const_data_ptr<compute_t>();
+    auto index_type = canUse32BitIndexMath(mu) && canUse32BitIndexMath(sigma) ? kInt : kLong;
+    AT_DISPATCH_INDEX_TYPES(index_type, "_philox_normal_", [&] {
+      using calc_index_t = std::make_unsigned_t<index_t>;
+      auto calc = make_bounds_offset_calculator<calc_index_t>(mu, sigma);
+      auto param_func = [mu_ptr, sigma_ptr, calc] __device__ (compute_t rand, int64_t idx) {
+        auto offsets = calc.get(static_cast<calc_index_t>(idx));
+        return static_cast<scalar_t>(rand * sigma_ptr[offsets[1]] + mu_ptr[offsets[0]]);
+      };
+      philox_distribution_kernel<scalar_t>(
+          "_philox_normal_", self, key, sample_func, param_func);
+    });
+  });
+  return self;
+}
+
+Tensor& _philox_normal_shard_cuda_(
+    Tensor& self, const Tensor& key, IntArrayRef global_shape,
+    IntArrayRef global_offset, double mean, double stddev) {
+  TORCH_CHECK(self.is_floating_point(),
+      "_philox_normal_shard_: self must be a floating point tensor, got ",
+      self.scalar_type());
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, self.scalar_type(), "_philox_normal_shard_", [&] {
+    using compute_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+    auto sample_func = [] __device__ (uint64_t seed, uint64_t offset) {
+      return normal_sample<scalar_t>(seed, offset);
+    };
+    auto mu = static_cast<compute_t>(mean);
+    auto sigma = static_cast<compute_t>(stddev);
+    auto param_func = [mu, sigma] __device__ (compute_t rand, int64_t /*idx*/) {
+      return static_cast<scalar_t>(rand * sigma + mu);
+    };
+    philox_shard_kernel_launch<scalar_t>(
+        "_philox_normal_shard_", self, key, global_shape, global_offset,
+        sample_func, param_func);
   });
   return self;
 }
