@@ -54,6 +54,7 @@ from torch.testing._internal.common_utils import (
     IS_LINUX,
     parametrize,
     subtest,
+    TEST_MPS,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
@@ -84,40 +85,68 @@ class OpaqueScaleFactor(CustomClassBase):
 register_custom_class(OpaqueScaleFactor, typ="constant", hoist=True)
 
 
+def common(
+    test_case,
+    fn,
+    args,
+    expected_matches,
+    expected_nodes,
+    additional_check=lambda code: None,
+    reference_in_float=False,
+):
+    counters.clear()
+    torch.manual_seed(42)
+    if reference_in_float:
+        ref_inputs = pytree.tree_map_only(
+            torch.Tensor, lambda x: x.to(torch.float32), args
+        )
+    else:
+        ref_inputs = args
+    expected = fn(*ref_inputs)
+    torch.manual_seed(42)
+    actual, codes = run_and_get_code(torch.compile(fn), *args)
+    if len(codes) == 1:
+        codes = codes[0]
+    torch.testing.assert_close(actual, expected, check_dtype=not reference_in_float)
+
+    test_case.assertEqual(
+        counters["inductor"]["pattern_matcher_count"], expected_matches
+    )
+    test_case.assertEqual(counters["inductor"]["pattern_matcher_nodes"], expected_nodes)
+    additional_check(codes)
+    counters.clear()
+
+
+def _test_mixed_impl(
+    fn,
+    args,
+    mixed_mm_expected,
+    fallback_mixed_mm_expected,
+    rtol=None,
+    atol=None,
+):
+    torch._dynamo.reset()
+    counters.clear()
+    ref = fn(*args)
+    test, (code,) = run_and_get_code(torch.compile(fn), *args)
+    torch.testing.assert_close(ref, test, rtol=rtol, atol=atol)
+
+    if mixed_mm_expected:
+        FileCheck().check("k_idx").check(".to(").check("tl.dot").run(code)
+    else:
+        if "extern_kernels.mm" not in code:
+            FileCheck().check("k_idx").check_not(".to(").check("tl.dot").run(code)
+
+    if fallback_mixed_mm_expected:
+        extern_mm = "extern_kernels.mm" in code
+        FileCheck().check("def call").check(".run").check(
+            "triton_tem" if not extern_mm else "extern_kernels.mm"
+        ).run(code)
+
+
 @instantiate_parametrized_tests
 class TestPatternMatcher(TestCase):
     device_type = GPU_TYPE
-
-    def common(
-        self,
-        fn,
-        args,
-        expected_matches,
-        expected_nodes,
-        additional_check=lambda code: None,
-        reference_in_float=False,
-    ):
-        counters.clear()
-        torch.manual_seed(42)
-        if reference_in_float:
-            ref_inputs = pytree.tree_map_only(
-                torch.Tensor, lambda x: x.to(torch.float32), args
-            )
-        else:
-            ref_inputs = args
-        expected = fn(*ref_inputs)
-        torch.manual_seed(42)
-        actual, codes = run_and_get_code(torch.compile(fn), *args)
-        if len(codes) == 1:
-            codes = codes[0]
-        torch.testing.assert_close(actual, expected, check_dtype=not reference_in_float)
-
-        self.assertEqual(
-            counters["inductor"]["pattern_matcher_count"], expected_matches
-        )
-        self.assertEqual(counters["inductor"]["pattern_matcher_nodes"], expected_nodes)
-        additional_check(codes)
-        counters.clear()
 
     @inductor_config.patch(max_autotune_gemm=True)
     def test_mm_plus_mm(self):
@@ -140,7 +169,7 @@ class TestPatternMatcher(TestCase):
             ),
         ]
         for args in fusible_args_list:
-            self.common(fn, args, 1, 3)
+            common(self, fn, args, 1, 3)
 
         # if not fusible, it can only match add(mm())
         unfusible_args_list = [
@@ -159,7 +188,7 @@ class TestPatternMatcher(TestCase):
             ),
         ]
         for args in unfusible_args_list:
-            self.common(fn, args, 1, 2)
+            common(self, fn, args, 1, 2)
 
     def _test_fused_int_mm_mul_impl(self, fn, args, fused_int_mm_mul_expected=True):
         torch._dynamo.reset()
@@ -339,33 +368,6 @@ class TestPatternMatcher(TestCase):
         )
         self._test_fused_int_mm_mul_impl(fn1, args1, True)
 
-    def _test_mixed_impl(
-        self,
-        fn,
-        args,
-        mixed_mm_expected,
-        fallback_mixed_mm_expected,
-        rtol=None,
-        atol=None,
-    ):
-        torch._dynamo.reset()
-        counters.clear()
-        ref = fn(*args)
-        test, (code,) = run_and_get_code(torch.compile(fn), *args)
-        torch.testing.assert_close(ref, test, rtol=rtol, atol=atol)
-
-        if mixed_mm_expected:
-            FileCheck().check("k_idx").check(".to(").check("tl.dot").run(code)
-        else:
-            if "extern_kernels.mm" not in code:
-                FileCheck().check("k_idx").check_not(".to(").check("tl.dot").run(code)
-
-        if fallback_mixed_mm_expected:
-            extern_mm = "extern_kernels.mm" in code
-            FileCheck().check("def call").check(".run").check(
-                "triton_tem" if not extern_mm else "extern_kernels.mm"
-            ).run(code)
-
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
         {
@@ -400,7 +402,7 @@ class TestPatternMatcher(TestCase):
         ]
 
         for args in args_list:
-            self._test_mixed_impl(fn, args, True, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
@@ -424,7 +426,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(256, 256, dtype=dtype_left, device=GPU_TYPE),
             torch.randint(low, high, (256, 256), dtype=dtype_right, device=GPU_TYPE),
         )
-        self._test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
+        _test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
@@ -456,7 +458,7 @@ class TestPatternMatcher(TestCase):
         ]
 
         for args in args_list:
-            self._test_mixed_impl(fn, args, True, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
@@ -494,7 +496,7 @@ class TestPatternMatcher(TestCase):
         ]
 
         for args in args_list:
-            self._test_mixed_impl(fn, args, True, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
@@ -507,7 +509,7 @@ class TestPatternMatcher(TestCase):
             torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=GPU_TYPE),
         )
         # will no max autotune, will not generate fused template
-        self._test_mixed_impl(fn, args, False, True)
+        _test_mixed_impl(fn, args, False, True)
 
         with inductor_config.patch(
             {
@@ -517,17 +519,7 @@ class TestPatternMatcher(TestCase):
                 "max_autotune_gemm": True,
             }
         ):
-            self._test_mixed_impl(fn, args, True, False)
-
-    def test_mixed_mm_cpu(self):
-        def fn(a, b):
-            return torch.mm(a, b.to(a.dtype))
-
-        args = (
-            torch.randn(8, 8),
-            torch.randint(-128, 127, (8, 8), dtype=torch.int8),
-        )
-        self._test_mixed_impl(fn, args, False, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @parametrize(
         "case",
@@ -577,63 +569,6 @@ class TestPatternMatcher(TestCase):
 
         self.assertEqual(compiled_fn(x), test_fn(x))
         self.assertEqual(counters["inductor"]["partial_reduction_reuse"], 1)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
-
-        x = torch.randn(64, 32768, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_no_match(self):
-        def test_fn(x):
-            return torch.std(x, dim=-1) + torch.var(x, dim=-1, correction=0)
-
-        x = torch.randn(64, 32768, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_keepdim(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1, keepdim=True) + torch.std(
-                x, dim=-1, keepdim=True
-            )
-
-        x = torch.randn(64, 32768, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_different_dim(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1), torch.std(x, dim=0)
-
-        x = torch.randn(64, 128, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_float32(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
-
-        x = torch.randn(64, 128, dtype=torch.float32)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
 
     def test_addmm(self):
         def fn(a, b, c):
@@ -698,76 +633,6 @@ class TestPatternMatcher(TestCase):
         torch.testing.assert_close(a2, e2)
         # the addmm patterns don't declare alpha, so they must not match
         self.assertEqual(counters["inductor"]["pattern_matcher_count"], 0)
-
-    def test_undeclared_non_default_kwarg_blocks_match(self):
-        add, div = torch.ops.aten.add, torch.ops.aten.div
-        undeclared = CallFunction(add, KeywordArg("x"), KeywordArg("y"))
-        declared = CallFunction(add, KeywordArg("x"), KeywordArg("y"), alpha=Arg())
-        div_pattern = CallFunction(div, KeywordArg("x"), KeywordArg("y"))
-
-        def matches(pattern, op, **kwargs):
-            gm = make_fx(lambda x, y: op(x, y, **kwargs))(
-                torch.randn(2), torch.randn(2)
-            )
-            node = next(n for n in gm.graph.nodes if n.op == "call_function")
-            return bool(pattern.match(node))
-
-        self.assertTrue(matches(undeclared, add))
-        # make_fx drops kwargs equal to their default, so build alpha=1 by hand
-        graph = torch.fx.Graph()
-        x, y = graph.placeholder("x"), graph.placeholder("y")
-        explicit = graph.call_function(add.Tensor, (x, y), {"alpha": 1})
-        self.assertTrue(undeclared.match(explicit))
-        self.assertFalse(matches(undeclared, add, alpha=2))
-        self.assertTrue(matches(declared, add, alpha=2))
-        # rounding_mode is Optional with no schema default, so None is the default
-        self.assertTrue(matches(div_pattern, div, rounding_mode=None))
-        self.assertFalse(matches(div_pattern, div, rounding_mode="floor"))
-        # strided layout and unpinned memory are equivalent to their None default
-        empty_op = torch.ops.aten.empty.memory_format
-        empty = CallFunction(empty_op, Arg())
-        for k, v, ok in (
-            ("layout", torch.strided, True),
-            ("layout", torch.sparse_coo, False),
-            ("pin_memory", False, True),
-            ("pin_memory", True, False),
-        ):
-            node = graph.call_function(empty_op, ([2],), {k: v})
-            self.assertEqual(bool(empty.match(node)), ok)
-        # without a schema, any undeclared kwarg blocks the match
-        torch_add = CallFunction(torch.add, KeywordArg("x"), KeywordArg("y"))
-        self.assertTrue(torch_add.match(graph.call_function(torch.add, (x, y))))
-        node = graph.call_function(torch.add, (x, y), {"alpha": 1})
-        self.assertFalse(torch_add.match(node))
-
-    def test_failed_match_drops_traceback(self):
-        # A FailedMatch raised mid-match (here: one KeywordArg bound to two
-        # different nodes) is returned to the caller. Its traceback would hold
-        # the matcher frames and, via f_back, the whole calling stack (e.g. the
-        # real tensors of a backward that triggered compilation) in a cycle.
-        add = torch.ops.aten.add.Tensor
-        pattern = CallFunction(add, KeywordArg("x"), KeywordArg("x"))
-        graph = torch.fx.Graph()
-        x, y = graph.placeholder("x"), graph.placeholder("y")
-        m = pattern.match(graph.call_function(add, (x, y)))
-        self.assertFalse(m)
-        self.assertEqual(str(m), "kwarg mismatch: x")
-        self.assertIsNone(m.__traceback__)
-
-    def test_auto_functionalized_default_kwarg_matches(self):
-        # functionalization passes defaulted args too; patterns written against
-        # auto_functionalized usually omit them
-        lib = self.enterContext(torch.library._scoped_library("pm_af", "FRAGMENT"))
-        lib.define("quant(Tensor! result, Tensor input, int[]? group_shape=None) -> ()")
-        op = torch.ops.pm_af.quant.default
-        af = torch.ops.higher_order.auto_functionalized
-        pattern = CallFunction(af, op, result=KeywordArg("r"), input=KeywordArg("i"))
-        graph = torch.fx.Graph()
-        r, i = graph.placeholder("r"), graph.placeholder("i")
-        for group_shape, ok in ((None, True), ([1, 128], False)):
-            kwargs = {"result": r, "input": i, "group_shape": group_shape}
-            node = graph.call_function(af, (op,), kwargs)
-            self.assertEqual(bool(pattern.match(node)), ok)
 
     def test_addcdiv_fma_keeps_add_alpha(self):
         # https://github.com/pytorch/pytorch/issues/199839
@@ -907,7 +772,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 32, device=GPU_TYPE),
             torch.randn(2, 16, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 3)
+        common(self, fn, args, 1, 3)
 
         args = [
             torch.randn(2, 8, device=GPU_TYPE),
@@ -934,7 +799,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 8, device=GPU_TYPE),
             torch.randn(2, 16, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 3)
+        common(self, fn, args, 1, 3)
 
     # called in test_gpu_cpp_wrapper
     test_cat_slice_cat_xpu = test_cat_slice_cat_cuda
@@ -1318,6 +1183,1632 @@ class TestPatternMatcher(TestCase):
 
     # Constant folding was explicitly turned off due to issue #108388
     # Turn it back on for test
+    def test_splitwithsizes_cat(self):
+        # Good case
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 1)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
+            return cat**2
+
+        args = [
+            torch.randn(2, 32, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 4)
+
+        # Not all getitems are passed to cat
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 8, 16], 1)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            getitem_2 = split_with_sizes[2]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
+            return cat**2 + getitem_2
+
+        args = [
+            torch.randn(2, 32, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # Different dimensions  (TODO this case should be handled by replacing with a reshape)
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                a, [8, 8, 8, 8], 1
+            )
+            cat = torch.ops.aten.cat.default(split_with_sizes, 0)
+            return cat**2
+
+        args = [
+            torch.randn(2, 32, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # https://github.com/pytorch/pytorch/issues/99686.
+        def fn(a):
+            x = torch.ops.aten.split_with_sizes.default(a, [3, 2, 3], dim=1)
+            cat = torch.ops.aten.cat.default([x[1], x[0], x[2]], dim=1)
+            return cat
+
+        args = [
+            torch.randn(1, 8, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+    def test_cat_splitwithsizes(self):
+        # good case
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 3, 5], 1
+            )
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(2, 2, device=GPU_TYPE),
+            torch.randn(2, 3, device=GPU_TYPE),
+            torch.randn(2, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 2)
+
+        # cat node has other users
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 3, 5], 1
+            )
+            return [s**2 for s in split_with_sizes] + [cat**3]
+
+        args = [
+            torch.randn(2, 2, device=GPU_TYPE),
+            torch.randn(2, 3, device=GPU_TYPE),
+            torch.randn(2, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # cat and split dims are different
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 3, 5], 0
+            )
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(10, 2, device=GPU_TYPE),
+            torch.randn(10, 3, device=GPU_TYPE),
+            torch.randn(10, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # cat and split lengths are different
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(cat, [5, 5], 1)
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(2, 2, device=GPU_TYPE),
+            torch.randn(2, 3, device=GPU_TYPE),
+            torch.randn(2, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # cat input sizes and split sizes are different
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 5, 3], 1
+            )
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(2, 2, device=GPU_TYPE),
+            torch.randn(2, 3, device=GPU_TYPE),
+            torch.randn(2, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+    def test_cat_splitwithsizes_negative_dim(self):
+        # cat on dim=1, split on dim=-1 name the same axis on a 2D input:
+        # the pair must be eliminated exactly as with positive dims (#196905).
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 3, 5], -1
+            )
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(2, 2, device=GPU_TYPE),
+            torch.randn(2, 3, device=GPU_TYPE),
+            torch.randn(2, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 2)
+
+        # the mirror: cat dim negative, split dim positive
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], -1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 3, 5], 1
+            )
+            return [s**2 for s in split_with_sizes]
+
+        common(self, fn, args, 1, 2)
+
+        # negative dims on both sides, on a 3D input where the normalization
+        # has to use the real rank
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], -2)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [2, 3, 5], -2
+            )
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(2, 2, 4, device=GPU_TYPE),
+            torch.randn(2, 3, 4, device=GPU_TYPE),
+            torch.randn(2, 5, 4, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 2)
+
+        # a true mismatch still rejects: on 3D, cat dim=-1 (axis 2) vs split
+        # dim=1, with the cat input count and split sizes in agreement so the
+        # dims are the only thing that can reject
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], -1)
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(
+                cat, [0, 0, 0], 1
+            )
+            return [s**2 for s in split_with_sizes]
+
+        args = [
+            torch.randn(4, 0, 2, device=GPU_TYPE),
+            torch.randn(4, 0, 3, device=GPU_TYPE),
+            torch.randn(4, 0, 5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # eager cat accepts any dim when every input is a legacy (0,) empty;
+        # the out-of-range dim must not crash extra_check
+        def fn(a, b):
+            cat = torch.ops.aten.cat.default([a, b], 1)
+            return torch.ops.aten.split_with_sizes.default(cat, [0, 0], 0)
+
+        args = [
+            torch.empty(0, device=GPU_TYPE),
+            torch.empty(0, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # a dim left at its default shows up as None in the graph; that
+        # default is 0 and must match an explicit cat(dim=0)
+        def fn(a, b, c):
+            cat = torch.ops.aten.cat.default([a, b, c], 0)
+            return torch.split_with_sizes(cat, [2, 3, 5])
+
+        args = [
+            torch.randn(2, device=GPU_TYPE),
+            torch.randn(3, device=GPU_TYPE),
+            torch.randn(5, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 2)
+
+        # a legacy 1D empty riding along in the cat inputs has a lower rank
+        # than the cat output; the extra_check must decline the match instead
+        # of indexing it on the canonical dim and raising
+        def fn(a, b):
+            cat = torch.ops.aten.cat.default([a, b], 1)
+            return torch.ops.aten.split_with_sizes.default(cat, [0, 0], -1)
+
+        args = [
+            torch.empty(0, device=GPU_TYPE),
+            torch.empty(2, 0, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+    def test_splitwithsizes_cat_negative_dim(self):
+        # the sibling direction: split on dim=1, cat on dim=-1 is the same
+        # axis and must pass through the same as positive dims (#196905).
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 1)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
+            return cat**2
+
+        args = [
+            torch.randn(2, 32, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 4)
+
+        # negative dims on both sides also match
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], -1)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
+            return cat**2
+
+        common(self, fn, args, 1, 4)
+
+        # cat dim -1 vs split dim 0 is a true mismatch and must not collapse
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [1, 1], 0)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
+            return cat**2
+
+        args = [
+            torch.randn(2, 32, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+        # all-legacy-empty cat keeps rank 1 while the dim stays out of range;
+        # extra_check must compare raw rather than raise
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [0, 0], 0)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
+            return cat**2
+
+        args = [
+            torch.empty(0, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+    def test_splitwithsizes_cat_omitted_dim(self):
+        # dim defaults to 0 for both ops and aot autograd does not fill in
+        # defaults, so an omitted dim traces to a different arity. Both sides
+        # omitted must collapse exactly like the explicit case.
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24])
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1])
+            return cat**2
+
+        args = [
+            torch.randn(32, 2, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 1, 4)
+
+        # only the split dim omitted: the default 0 must match an explicit
+        # cat(dim=0)
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24])
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], 0)
+            return cat**2
+
+        common(self, fn, args, 1, 4)
+
+        # only the cat dim omitted
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 0)
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1])
+            return cat**2
+
+        common(self, fn, args, 1, 4)
+
+        # split's default dim 0 against an explicit cat dim 1 is a true
+        # mismatch and must not collapse
+        def fn(a):
+            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [16, 16])
+            getitem = split_with_sizes[0]
+            getitem_1 = split_with_sizes[1]
+            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
+            return cat**2
+
+        args = [
+            torch.randn(32, 32, device=GPU_TYPE),
+        ]
+        common(self, fn, args, 0, 0)
+
+    @inductor_config.patch(fx_graph_remote_cache=False)
+    def test_match_with_mutation(self):
+        counter = 0
+        test_pass = PatternMatcherPass(pass_name="test")
+
+        @register_graph_pattern(
+            CallFunction(
+                torch.add, KeywordArg("x"), CallFunction(torch.sin, KeywordArg("x"))
+            ),
+            pass_dict=test_pass,
+        )
+        def _test(match, x):
+            nonlocal counter
+            counter += 1
+
+        def fn0(x, y):
+            a = torch.sin(x)
+            b = torch.add(x, a)
+            return b
+
+        def fn1(x, y):
+            a = torch.sin(x)
+            x.copy_(y)
+            b = torch.add(x, a)
+            return b
+
+        def fn2(x, y):
+            a = torch.sin(x)
+            with torch.no_grad():
+                b = torch.add(x, a)
+            return b
+
+        def fn3(x, y):
+            a = torch.sin(x)
+            with torch.autocast(GPU_TYPE):
+                b = torch.add(x, a)
+            return b
+
+        def fn4(x, y):
+            a = torch.sin(x)
+            torch.manual_seed(1234)
+            b = torch.add(x, a)
+            return b
+
+        def fn5(x, y):
+            a = torch.sin(x)
+            torch.add(y, 1, out=x)
+            b = torch.add(x, a)
+            return b
+
+        args = [
+            torch.randn(5, 5, device=GPU_TYPE),
+            torch.randn(5, 5, device=GPU_TYPE),
+        ]
+
+        with (
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pre_grad.config.pre_grad_fusion_options",
+                {"test": {}},
+            ),
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pre_grad.PRE_GRAD_FUSIONS",
+                [],
+            ),
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pre_grad.PRE_GRAD_PATTERNS",
+                {"test": test_pass},
+            ),
+        ):
+            for fn in (fn0, fn1, fn2, fn3, fn4, fn5):
+                counter = 0
+                expected = fn(*copy.deepcopy(args))
+                actual = torch.compile(fn)(*copy.deepcopy(args))
+                # should not match
+                self.assertEqual(counter, int(fn is fn0))
+                torch.testing.assert_close(actual, expected)
+
+    def test_unfuse_bias_addmm(self):
+        args = [
+            torch.randn(20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        @torch.compile()
+        def fn(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b)
+
+        _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        FileCheck().check("extern_kernels.addmm(").run(code[0])
+
+        @torch.compile()
+        def fn2(inp, a, b):
+            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
+
+        _, (code) = run_and_get_code(fn2, args[0], args[1], args[2])
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+        @torch.compile()
+        def fn2(inp, a, b):
+            return torch.nn.functional.gelu(
+                torch.ops.aten.addmm(inp, a, b).unsqueeze(0)
+            )
+
+        # hit the view path
+        _, (code) = run_and_get_code(fn2, args[0], args[1], args[2])
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+    @parametrize("op", (torch.addmm, torch.baddbmm))
+    @parametrize("device", ("cuda", "xpu", "mps"))
+    @parametrize("beta", (0, 1))
+    def test_unfuse_bias_zero_beta(self, op, device, beta):
+        def fn(inp, a, b):
+            return op(inp, a, b, beta=beta).relu()
+
+        mat_shape = (4, 4) if op is torch.addmm else (2, 4, 4)
+        with torch._subclasses.FakeTensorMode():
+            args = (
+                torch.empty(4, device=device),
+                torch.empty(mat_shape, device=device),
+                torch.empty(mat_shape, device=device),
+            )
+            gm = make_fx(fn)(*args)
+            patterns = torch._inductor.fx_passes.post_grad.pass_patterns[2]
+            # beta == 0 stays fused so the lowering drops the ignored input.
+            self.assertEqual(patterns.apply(gm), int(beta != 0))
+
+    def test_unfuse_broadcast_bias_baddbmm(self):
+        args = [
+            torch.randn(4, 1, 8, device=GPU_TYPE),
+            torch.randn(4, 6, 5, device=GPU_TYPE),
+            torch.randn(4, 5, 8, device=GPU_TYPE),
+        ]
+
+        @torch.compile()
+        def fn(inp, a, b):
+            return torch.ops.aten.baddbmm(inp, a, b)
+
+        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        self.assertEqual(actual, torch.baddbmm(*args))
+        FileCheck().check("extern_kernels.baddbmm(").run(code[0])
+
+        @torch.compile()
+        def fn2(inp, a, b):
+            return torch.nn.functional.gelu(torch.ops.aten.baddbmm(inp, a, b))
+
+        actual, (code) = run_and_get_code(fn2, args[0], args[1], args[2])
+        self.assertEqual(actual, torch.nn.functional.gelu(torch.baddbmm(*args)))
+        FileCheck().check_not("extern_kernels.baddbmm(").check(
+            "extern_kernels.bmm("
+        ).run(code[0])
+
+        @torch.compile()
+        def fn3(inp, a, b):
+            inp = inp.expand(4, 6, 8)
+            return torch.ops.aten.baddbmm(inp, a, b).relu()
+
+        actual, (code) = run_and_get_code(fn3, args[0], args[1], args[2])
+        expanded_bias = args[0].expand(4, 6, 8)
+        self.assertEqual(expanded_bias.stride(1), 0)
+        self.assertEqual(actual, torch.baddbmm(expanded_bias, args[1], args[2]).relu())
+        FileCheck().check_not("extern_kernels.baddbmm(").check(
+            "extern_kernels.bmm("
+        ).run(code[0])
+
+    def test_unfuse_broadcast_bias_baddbmm_alpha_beta(self):
+        args = [
+            torch.randn(4, 1, 8, device=GPU_TYPE),
+            torch.randn(4, 6, 5, device=GPU_TYPE),
+            torch.randn(4, 5, 8, device=GPU_TYPE),
+        ]
+
+        @torch.compile()
+        def fn(inp, a, b):
+            return torch.nn.functional.relu(
+                torch.ops.aten.baddbmm(inp, a, b, alpha=0.8, beta=0.2)
+            )
+
+        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        expected = torch.nn.functional.relu(
+            torch.baddbmm(args[0], args[1], args[2], alpha=0.8, beta=0.2)
+        )
+        self.assertEqual(actual, expected)
+        FileCheck().check_not("extern_kernels.baddbmm(").check(
+            "extern_kernels.bmm("
+        ).run(code[0])
+
+    def test_preserve_accumulator_addmm_with_pointwise(self):
+        args = [
+            torch.randn(10, 20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        @torch.compile()
+        def fn(inp, a, b):
+            inp = torch.sin(inp)
+            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
+
+        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        self.assertEqual(
+            actual, torch.nn.functional.gelu(torch.addmm(torch.sin(args[0]), *args[1:]))
+        )
+        FileCheck().check("extern_kernels.addmm(").run(code[0])
+
+    def test_unfuse_same_shape_leaf_bias_addmm(self):
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bias = torch.nn.Parameter(torch.randn(10, 20, device=GPU_TYPE))
+
+            def forward(self, a, b):
+                return (torch.mm(a, b) + self.bias).relu()
+
+        mod = Mod()
+        args = [
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        actual, (code) = run_and_get_code(torch.compile(mod), args[0], args[1])
+        self.assertEqual(actual, mod(*args))
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+    def test_unfuse_expanded_bias_addmm(self):
+        args = [
+            torch.randn(20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        @torch.compile()
+        def fn(bias, a, b):
+            bias = bias.unsqueeze(0).expand(10, 20)
+            return torch.ops.aten.addmm(bias, a, b).relu()
+
+        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        bias = args[0].unsqueeze(0).expand(10, 20)
+        self.assertEqual(bias.stride(0), 0)
+        self.assertEqual(actual, torch.addmm(bias, args[1], args[2]).relu())
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+    @parametrize("inplace", [False, True])
+    def test_accumulator_addmm_loop_does_not_delay_pointwise(self, inplace):
+        def fn(x, ws):
+            buf = torch.zeros_like(x)
+            for w in ws:
+                if inplace:
+                    buf.addmm_(w, w)
+                else:
+                    buf = torch.addmm(buf, w, w)
+                buf = torch.cos(buf)
+            return buf
+
+        args = [
+            torch.randn(32, 32, device=GPU_TYPE),
+            [torch.randn(32, 32, device=GPU_TYPE) for _ in range(3)],
+        ]
+
+        actual, (code) = run_and_get_code(torch.compile(fn), args[0], args[1])
+        self.assertEqual(actual, fn(*args))
+        self.assertEqual(code[0].count("extern_kernels.addmm("), 3)
+        self.assertNotIn("extern_kernels.mm(", code[0])
+
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @inductor_config.patch(
+        {
+            "fx_graph_remote_cache": False,
+            "keep_addmm_fused_for_half_dtypes": True,
+        }
+    )
+    def test_unfuse_bias_addmm_half_dtypes(self, dtype):
+        args = [
+            torch.randn(20, device=GPU_TYPE, dtype=dtype),
+            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
+            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
+        ]
+
+        # addmm with pointwise consumer should not be unfused for half dtypes
+        # to avoid precision loss from extra truncation at the mm output
+        @torch.compile()
+        def fn(inp, a, b):
+            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
+
+        _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        FileCheck().check("extern_kernels.addmm(").run(code[0])
+
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @inductor_config.patch(
+        {
+            "fx_graph_remote_cache": False,
+            "keep_addmm_fused_for_half_dtypes": False,
+        }
+    )
+    def test_unfuse_bias_addmm_half_dtypes_when_flag_disabled(self, dtype):
+        args = [
+            torch.randn(20, device=GPU_TYPE, dtype=dtype),
+            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
+            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
+        ]
+
+        @torch.compile()
+        def fn(inp, a, b):
+            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
+
+        _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @inductor_config.patch(
+        {
+            "fx_graph_remote_cache": False,
+            "keep_addmm_fused_for_half_dtypes": True,
+        }
+    )
+    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast_numerics(self, dtype):
+        # Verify that unfusing a narrowing-cast bias produces results whose
+        # RMSE vs fp64 stays within 3x of eager's RMSE (the torchbench
+        # accuracy check threshold for half dtypes).
+        torch.manual_seed(42)
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linears = torch.nn.ModuleList(
+                    [torch.nn.Linear(256, 256) for _ in range(8)]
+                )
+                for l in self.linears:
+                    l.bias.data = torch.randn(256, device=GPU_TYPE) * 0.01 + 1.0
+                    l.weight.data *= 0.1
+
+            def forward(self, x):
+                for l in self.linears:
+                    x = l(x) + x  # residual add is pointwise use
+                return x
+
+        model = Model().to(GPU_TYPE)
+        x = torch.randn(32, 256, device=GPU_TYPE)
+
+        def rmse(a, b):
+            return torch.sqrt(torch.mean((a.float() - b.float()) ** 2)).item()
+
+        # fp64 ground truth
+        model_fp64 = Model().double().to(GPU_TYPE)
+        model_fp64.load_state_dict(
+            {k: v.double() for k, v in model.state_dict().items()}
+        )
+        with torch.no_grad():
+            fp64_ref = model_fp64(x.double())
+
+        # Eager under AMP
+        with torch.no_grad(), torch.autocast(GPU_TYPE, dtype=dtype):
+            eager_out = model(x)
+
+        # Compiled under AMP
+        torch._dynamo.reset()
+        compiled = torch.compile(model)
+        with torch.no_grad(), torch.autocast(GPU_TYPE, dtype=dtype):
+            compiled_out = compiled(x)
+
+        eager_err = rmse(fp64_ref, eager_out)
+        compiled_err = rmse(fp64_ref, compiled_out)
+        # compiled should not be significantly worse than eager
+        self.assertLessEqual(compiled_err, 3.0 * eager_err + 1e-4)
+
+    def test_addmm_alpha_beta_with_pointwise(self):
+        # Test that addmm with alpha/beta != 1 is unfused correctly with pointwise ops
+        # See https://github.com/pytorch/pytorch/issues/167313
+        x = torch.rand(2, device=GPU_TYPE)
+        a = torch.rand(2, 3, device=GPU_TYPE)
+        b = torch.rand(3, 2, device=GPU_TYPE)
+
+        def f(x, a, b):
+            return torch.nn.functional.relu(torch.addmm(x, a, b, alpha=0.8, beta=0.2))
+
+        fc = torch.compile(f)
+
+        expected = f(x, a, b)
+        actual = fc(x, a, b)
+
+        # The compiled version should produce the same result as eager
+        torch.testing.assert_close(actual, expected)
+
+        # Verify that addmm is unfused (should not use extern_kernels.addmm)
+        # The pattern should be replaced with beta * x + alpha * (a @ b)
+        _, (code) = run_and_get_code(fc, x, a, b)
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+        # Test with alpha=1, beta=1 (default) - should also unfuse
+        def f_default(x, a, b):
+            return torch.nn.functional.relu(torch.addmm(x, a, b))
+
+        fc_default = torch.compile(f_default)
+        expected_default = f_default(x, a, b)
+        actual_default = fc_default(x, a, b)
+
+        torch.testing.assert_close(actual_default, expected_default)
+
+        # Should unfuse and not use extern_kernels.addmm
+        _, (code) = run_and_get_code(fc_default, x, a, b)
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+    @xfailIfSM89
+    @inductor_config.patch(
+        {
+            "triton.unique_kernel_names": "original_aten",
+            "fx_graph_remote_cache": False,
+            "max_autotune_gemm_backends": "TRITON",
+        }
+    )
+    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
+    def test_original_aten_preserved_split_addmm(self):
+        # bias addmm -> elementwise should be decomposed into
+        # mm -> add -> elementwise.
+        def fn(x, y, z):
+            return torch.addmm(z, x, y).sin()
+
+        args = [
+            torch.randn(16, 24, device=GPU_TYPE),
+            torch.randn(24, 32, device=GPU_TYPE),
+            torch.randn(32, device=GPU_TYPE),
+        ]
+
+        counters.clear()
+
+        opt_fn = torch.compile(fn, mode="max-autotune")
+        ret, code = run_and_get_code(opt_fn, *args)
+        self.assertEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+        # The mm kernel should use a template (because we set max_autotune_gemm_backends = TRITON).
+        # Its name should contain `addmm` because `addmm` was the original aten op where the mm came from.
+        FileCheck().check_not("extern_kernels.addmm(").check(
+            "def triton_tem_fused_addmm"
+        ).run(code[0])
+
+    @inductor_config.patch(fx_graph_remote_cache=False)
+    def test_match_equivalent_function_invocations1(self):
+        counter = 0
+        test_pass = PatternMatcherPass()
+
+        args = [
+            torch.randn(20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        def f0(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b)
+
+        def f1(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b, beta=1.0)
+
+        def f2(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b, beta=1.0, alpha=1.0)
+
+        # This graph pattern should successfully match all of the above functions
+        @register_graph_pattern(
+            CallFunction(
+                torch.ops.aten.addmm,
+                Arg(),
+                Arg(),
+                Arg(),
+                beta=KeywordArg("beta"),
+                alpha=KeywordArg("alpha"),
+            ),
+            pass_dict=test_pass,
+        )
+        def addmm_replacement(match: Match, inp, mat1, mat2, beta, alpha):
+            nonlocal counter
+            counter += 1
+
+            def repl(inp, x1, x2):
+                return (x1 @ x2) * alpha + inp * beta
+
+            with V.fake_mode:
+                match.replace_by_example(repl, [inp, mat1, mat2])
+
+        with unittest.mock.patch(
+            "torch._inductor.fx_passes.post_grad.pass_patterns",
+            torch._inductor.fx_passes.post_grad.pass_patterns + [test_pass],
+        ):
+            for fn in (f0, f1, f2):
+                counter = 0
+                expected = fn(*copy.deepcopy(args))
+                opt_fn = torch.compile(fn)
+                actual, (code) = run_and_get_code(opt_fn, args[0], args[1], args[2])
+                # pattern should match
+                self.assertEqual(counter, 1)
+                self.assertEqual(actual, expected)
+                # addmm should be replaced
+                FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
+    @inductor_config.patch(fx_graph_remote_cache=False)
+    def test_replace_by_example_in_pre_grad(self):
+        counter = 0
+        test_pass = PatternMatcherPass()
+
+        args = [
+            torch.randn(20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        def fn(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b)
+
+        # This graph pattern should successfully match all of the above functions
+        @register_graph_pattern(
+            CallFunction(
+                torch.ops.aten.addmm,
+                Arg(),
+                Arg(),
+                Arg(),
+                beta=KeywordArg("beta"),
+                alpha=KeywordArg("alpha"),
+            ),
+            pass_dict=test_pass,
+        )
+        def addmm_replacement(match: Match, inp, mat1, mat2, beta, alpha):
+            nonlocal counter
+            counter += 1
+
+            def repl(inp, x1, x2):
+                return (x1 @ x2) * alpha + inp * beta
+
+            match.replace_by_example(repl, [inp, mat1, mat2])
+
+        with inductor_config.patch(
+            pre_grad_custom_pass=lambda *args: test_pass.apply(*args),
+            pre_grad_pass_timing="early",
+        ):
+            counter = 0
+            expected = fn(*copy.deepcopy(args))
+            opt_fn = torch.compile(fn)
+            actual, (code) = run_and_get_code(opt_fn, args[0], args[1], args[2])
+            # pattern should match
+            self.assertEqual(counter, 1)
+            self.assertEqual(actual, expected)
+
+    def test_addmm_dtype_mismatch(self):
+        a = torch.nn.Linear(1024, 1024, bias=False).to(GPU_TYPE)
+        a = a.to(dtype=torch.float16)
+
+        w = torch.randn(1024, 1024, device=GPU_TYPE)
+
+        def func():
+            x = torch.ones(1024, 1024, device=GPU_TYPE, dtype=torch.float16)
+            x = a(x)
+            x = x + w
+            return x
+
+        actual, (code) = run_and_get_code(torch.compile(func))
+        self.assertEqual(actual, func())
+        FileCheck().check_not("addmm").run(code[0])
+
+    def test_replace_mul_zero(self):
+        def test(x, y):
+            return x + (y * 0)
+
+        # For integer dtypes, x * 0 is uniformly 0, so the multiply is folded
+        # away entirely and no kernel needs to run.
+        xi = torch.randint(0, 10, [256], device=GPU_TYPE)
+        yi = torch.randint(0, 10, [256], device=GPU_TYPE)
+        out, code = run_and_get_code(torch.compile(test), xi, yi)
+        FileCheck().check_not(".run").run(code[0])
+        self.assertEqual(out, test(xi, yi))
+
+        # For floating point dtypes, x * 0 must NOT be folded to 0: nan * 0 == nan
+        # and (+/-inf) * 0 == nan, so the multiply has to run to match eager.
+        xf = torch.rand([8], device=GPU_TYPE)
+        yf = torch.tensor(
+            [float("nan"), float("inf"), float("-inf"), 0.0, 1.0, -1.0, 2.0, -3.0],
+            device=GPU_TYPE,
+        )
+        out, code = run_and_get_code(torch.compile(test), xf, yf)
+        FileCheck().check(".run").run(code[0])
+        self.assertEqual(out, test(xf, yf))
+
+    @inductor_config.patch(fx_graph_remote_cache=False)
+    def test_match_equivalent_function_invocations2(self):
+        counter = 0
+        test_pass = PatternMatcherPass()
+
+        args = [
+            torch.randn(20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        def f0(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b)
+
+        def f1(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b, beta=1.0)
+
+        def f2(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b, beta=1.0, alpha=1.0)
+
+        # This graph pattern should only match f0
+        @register_graph_pattern(
+            CallFunction(torch.ops.aten.addmm, Arg(), Arg(), Arg()),
+            pass_dict=test_pass,
+        )
+        def addmm_replacement(match: Match, inp, mat1, mat2):
+            nonlocal counter
+            counter += 1
+
+            def repl(inp, x1, x2):
+                return x1 @ x2 + inp
+
+            with V.fake_mode:
+                match.replace_by_example(repl, [inp, mat1, mat2])
+
+        with unittest.mock.patch(
+            "torch._inductor.fx_passes.post_grad.pass_patterns",
+            torch._inductor.fx_passes.post_grad.pass_patterns + [test_pass],
+        ):
+            for fn in (f0, f1, f2):
+                counter = 0
+                expected = fn(*copy.deepcopy(args))
+                actual = torch.compile(fn)(*copy.deepcopy(args))
+                self.assertEqual(counter, 1)
+                torch.testing.assert_close(actual, expected)
+
+    @inductor_config.patch(fx_graph_remote_cache=False)
+    def test_match_equivalent_function_invocations3(self):
+        counter = 0
+        test_pass = PatternMatcherPass()
+
+        args = [
+            torch.randn(20, device=GPU_TYPE),
+            torch.randn(10, 15, device=GPU_TYPE),
+            torch.randn(15, 20, device=GPU_TYPE),
+        ]
+
+        def f0(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b)
+
+        def f1(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b, beta=1.0)
+
+        def f2(inp, a, b):
+            return torch.ops.aten.addmm(inp, a, b, beta=1.0, alpha=1.0)
+
+        # This graph pattern should only match f1
+        @register_graph_pattern(
+            CallFunction(
+                torch.ops.aten.addmm, Arg(), Arg(), Arg(), beta=KeywordArg("beta")
+            ),
+            pass_dict=test_pass,
+        )
+        def addmm_replacement(match: Match, inp, mat1, mat2, beta):
+            nonlocal counter
+            counter += 1
+
+            def repl(inp, x1, x2):
+                return x1 @ x2 + inp
+
+            with V.fake_mode:
+                match.replace_by_example(repl, [inp, mat1, mat2])
+
+        with unittest.mock.patch(
+            "torch._inductor.fx_passes.post_grad.pass_patterns",
+            torch._inductor.fx_passes.post_grad.pass_patterns + [test_pass],
+        ):
+            for fn in (f0, f1, f2):
+                counter = 0
+                expected = fn(*copy.deepcopy(args))
+                actual = torch.compile(fn)(*copy.deepcopy(args))
+                self.assertEqual(counter, 1)
+                torch.testing.assert_close(actual, expected)
+
+    def test_mutation_op_matching(self):
+        def check(type, func_name, args, kwargs, expect=True):
+            if type not in ["call_function", "call_method"]:
+                raise AssertionError
+            graph = torch.fx.Graph()
+            getattr(graph, type)(func_name, args, kwargs)
+            res = is_mutation_op(next(iter(graph.nodes)))
+            if expect:
+                self.assertTrue(res)
+            else:
+                self.assertFalse(res)
+
+        t = torch.randn(1)
+        check("call_function", torch._C._set_grad_enabled, (False,), {})
+        check("call_method", "copy_", (t, t), {})
+        check("call_method", "relu_", (t,), {})
+        check("call_function", torch.manual_seed, (0,), {})
+        check("call_function", torch.ops.aten.set_.source_Tensor, (t, t), {})
+        check(
+            "call_function",
+            torch.amp.autocast_mode._enter_autocast,
+            (GPU_TYPE, None, True, None),
+            {},
+        )
+        check("call_function", torch.amp.autocast_mode._exit_autocast, (None,), {})
+        check(
+            "call_function",
+            torch.ops._c10d_functional.all_gather_into_tensor_out,
+            (t, 2, "0"),
+            {"out": t},
+        )
+        check("call_function", torch.ops.inductor.resize_storage_bytes_, (t, 0), {})
+        check(
+            "call_function",
+            torch.ops.inductor.resize_storage_bytes_.default,
+            (t, 0),
+            {},
+        )
+        check(
+            "call_function",
+            torch.ops.fsdp.split_with_sizes_copy,
+            (t, [64, 128, 8, 8]),
+            {"dim": 1, "out": [t, t, t, t]},
+        )
+        check("call_function", torch.ops.fsdp.copy_, (t, t), {})
+        check(
+            "call_function", torch.ops.aten.__rshift__.Scalar, (t, 2), {}, expect=False
+        )
+        check(
+            "call_function",
+            torch.ops._c10d_functional.all_gather_into_tensor,
+            (t, 2, "0"),
+            {},
+            expect=False,
+        )
+
+        @torch.library.custom_op("vllm::fused_rms_norm_quant_static", mutates_args=[])
+        def fused_rms_norm_quant_static(out: torch.Tensor, input: torch.Tensor) -> None:
+            pass
+
+        check(
+            "call_function",
+            torch.ops.vllm.fused_rms_norm_quant_static,
+            (t, t),
+            {},
+            expect=False,
+        )
+
+    def test_fwd_only_generate_original_aten_meta(self):
+        def f(x):
+            return torch.ops.aten.sigmoid(x)
+
+        sample_input = torch.randn(3, 5, device=GPU_TYPE)
+        gm_with_meta = fwd_only(f, args=[sample_input])
+        sigmoid_nodes = gm_with_meta.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sigmoid.default
+        )
+        self.assertEqual(len(sigmoid_nodes), 1)
+        self.assertTrue("original_aten" in sigmoid_nodes[0].meta)
+
+    def test_fwd_only_uses_get_decomp_fn(self):
+        """fwd_only traces the pattern graph using the table from get_decomp_fn."""
+
+        def fn(x):
+            return F.gelu(x)
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+
+        # Default: gelu decomposes into erf/mul/add primitives.
+        gm = fwd_only(fn, args=[x])
+        targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
+        self.assertNotIn(aten.gelu.default, targets)
+        self.assertIn(aten.erf.default, targets)
+
+        # Empty decomp table: gelu stays intact as aten.gelu.default.
+        gm_nodec = fwd_only(fn, args=[x], get_decomp_fn=dict)
+        targets_nodec = {
+            n.target for n in gm_nodec.graph.nodes if n.op == "call_function"
+        }
+        self.assertIn(aten.gelu.default, targets_nodec)
+        self.assertNotIn(aten.erf.default, targets_nodec)
+
+    def test_register_replacement_get_decomp_fn(self):
+        """A pattern registered with get_decomp_fn matches graphs traced with
+        the same decomposition table, and does not match graphs traced with a
+        different one."""
+
+        def gelu_pattern(x):
+            return F.gelu(x)
+
+        def gelu_double(x):
+            return F.gelu(x) * 2.0
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+
+        # Pattern traced without decompositions: stored as aten.gelu.default.
+        my_patterns = PatternMatcherPass()
+        register_replacement(
+            gelu_pattern,
+            gelu_double,
+            [x],
+            fwd_only,
+            my_patterns,
+            get_decomp_fn=dict,
+        )
+
+        # Graph where gelu is also not decomposed: pattern should match once.
+        gm_nodec = make_fx(gelu_pattern, {})(x)
+        self.assertEqual(my_patterns.apply(gm_nodec.graph), 1)
+
+        # Graph where gelu is decomposed (default decomps): no match.
+        gm_decomposed = fwd_only(gelu_pattern, args=[x])
+        self.assertEqual(my_patterns.apply(gm_decomposed.graph), 0)
+
+    @inductor_config.patch(is_predispatch=True)
+    def test_remove_noop_pass_with_remove_passes(self):
+        def fn_with_noop(x):
+            batch_size, dim = x.shape
+            y = x.view(batch_size, dim)
+            return y + 1
+
+        def count_view_ops(graph_module):
+            count = 0
+            for node in graph_module.graph.nodes:
+                if node.op == "call_function" and node.target in [
+                    torch.ops.aten.view.default,
+                    torch.ops.aten.reshape.default,
+                ]:
+                    count += 1
+            return count
+
+        device = GPU_TYPE if HAS_GPU else "cpu"
+        input_tensor = torch.randn(8, 16, device=device)
+
+        with inductor_config.patch(remove_pre_grad_passes=None):
+            compiled_fn_default = torch.compile(fn_with_noop, fullgraph=True)
+            result_default = compiled_fn_default(input_tensor)
+
+        with inductor_config.patch(remove_pre_grad_passes="remove_noop"):
+            compiled_fn_skip_noop = torch.compile(fn_with_noop, fullgraph=True)
+            result_skip_noop = compiled_fn_skip_noop(input_tensor)
+
+        expected = fn_with_noop(input_tensor)
+        torch.testing.assert_close(result_default, expected)
+        torch.testing.assert_close(result_skip_noop, expected)
+
+        from torch._inductor.fx_passes.pre_grad import pre_grad_passes
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        with inductor_config.patch(
+            is_predispatch=True, pattern_matcher=True, remove_pre_grad_passes=None
+        ):
+            gm_default = make_fx(fn_with_noop)(input_tensor)
+            gm_default_processed = pre_grad_passes(
+                gm_default, [input_tensor], add_passes=None, remove_passes=None
+            )
+            view_count_default = count_view_ops(gm_default_processed)
+
+        with inductor_config.patch(
+            is_predispatch=True,
+            pattern_matcher=True,
+            remove_pre_grad_passes="remove_noop",
+        ):
+            gm_skip_noop = make_fx(fn_with_noop)(input_tensor)
+            gm_skip_noop_processed = pre_grad_passes(
+                gm_skip_noop,
+                [input_tensor],
+                add_passes=None,
+                remove_passes="remove_noop",
+            )
+            view_count_skip_noop = count_view_ops(gm_skip_noop_processed)
+
+        self.assertGreaterEqual(
+            view_count_skip_noop,
+            view_count_default,
+            lambda msg: (
+                f"{msg}\nExpected view count with remove_noop disabled ({view_count_skip_noop}) "
+                f"to be >= view count with remove_noop enabled ({view_count_default})"
+            ),
+        )
+
+    def test_empty_like_pattern_matching(self):
+        def pattern(x):
+            y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+            z = y * 2
+            return x + z
+
+        def replacement(x):
+            return x * 3
+
+        my_patterns = PatternMatcherPass()
+        inputs = [torch.randn(4, 4, device=GPU_TYPE)]
+        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
+
+        count = 0
+
+        def custom_pass(graph: torch.fx.Graph):
+            nonlocal count
+            count = my_patterns.apply(graph)
+            return count
+
+        def replacement(x):
+            return x * 3
+
+        my_patterns = PatternMatcherPass()
+        inputs = [torch.randn(4, 4, device=GPU_TYPE)]
+        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
+
+        def fn(x):
+            y = torch.empty_like(x)
+            z = y * 2
+            return x + z
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, fullgraph=True, options={"post_grad_custom_post_pass": custom_pass}
+        )
+
+        result = compiled_fn(x)
+        self.assertEqual(result, x * 3)
+        self.assertEqual(count, 1)
+
+    def test_register_replacement_single_tensor_input(self):
+        def pattern(x):
+            return x + 1
+
+        def replacement(x):
+            return x - 1
+
+        my_patterns = PatternMatcherPass()
+
+        # Single tensor should fail fast instead of reaching tracing logic.
+        example_input = torch.randn(4, 4, device=GPU_TYPE, requires_grad=True)
+        with self.assertRaisesRegex(
+            TypeError,
+            f"example_inputs must be a list or tuple, got {type(example_input)}",
+        ):
+            register_replacement(
+                pattern, replacement, example_input, fwd_only, my_patterns
+            )
+
+    def _inject_test_metadata(self, graph):
+        """Inject identifiable metadata on all call_function nodes for testing."""
+        for node in graph.nodes:
+            if node.op == "call_function":
+                node.meta["stack_trace"] = f"trace_for_{node.name}"
+                node.meta["nn_module_stack"] = {"test": ("m", "M")}
+                node.meta["_numeric_debug_handle"] = 42
+                node.meta["custom"] = {"test_key": "test_value"}
+
+    def test_metadata_propagation_register_replacement(self):
+        """Verify metadata from matched nodes transfers to replacement nodes."""
+
+        def pattern(x, y):
+            return x + y
+
+        def replacement(x, y):
+            return x * y
+
+        my_patterns = PatternMatcherPass()
+        inputs = [
+            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=GPU_TYPE),
+        ]
+        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
+
+        def custom_pass(graph: torch.fx.Graph):
+            self._inject_test_metadata(graph)
+            # _transfer_meta runs inside replace_with_graph for
+            # each old->new pair to propagate metadata fields
+            my_patterns.apply(graph)
+
+        def fn(x, y):
+            return x + y
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+        y = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, options={"post_grad_custom_post_pass": custom_pass}
+        )
+        compiled_fn(x, y)
+
+    def test_metadata_propagation_register_replacement_multinode(self):
+        """Verify metadata propagation for multi-node patterns."""
+
+        def pattern(x, y):
+            tmp = x + y
+            return tmp * 2
+
+        def replacement(x, y):
+            return (x + y) * 3
+
+        my_patterns = PatternMatcherPass()
+        inputs = [
+            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=GPU_TYPE),
+        ]
+        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
+
+        def custom_pass(graph: torch.fx.Graph):
+            self._inject_test_metadata(graph)
+            my_patterns.apply(graph)
+
+        def fn(x, y):
+            tmp = x + y
+            return tmp * 2
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+        y = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, options={"post_grad_custom_post_pass": custom_pass}
+        )
+        compiled_fn(x, y)
+
+    def test_metadata_propagation_graph_pattern_replace_by_example(self):
+        """Verify metadata propagation for replace_by_example (single-node match)."""
+
+        test_pass = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
+            pass_dict=test_pass,
+        )
+        def add_to_mul(match: Match, x, y):
+            def repl(a, b):
+                return a * b
+
+            with V.fake_mode:
+                match.replace_by_example(repl, [x, y])
+
+        def custom_pass(graph: torch.fx.Graph):
+            self._inject_test_metadata(graph)
+            test_pass.apply(graph)
+
+        def fn(x, y):
+            return x + y
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+        y = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, options={"post_grad_custom_post_pass": custom_pass}
+        )
+        compiled_fn(x, y)
+
+    def test_replace_by_example_returns_inserted_nodes(self):
+        test_pass = PatternMatcherPass()
+        replacement_targets = []
+
+        @register_graph_pattern(
+            CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
+            pass_dict=test_pass,
+        )
+        def add_to_mul_add(match: Match, x, y):
+            def repl(a, b):
+                prod = a * b
+                return prod + b
+
+            with V.fake_mode:
+                replacement_nodes = match.replace_by_example(repl, [x, y])
+
+            replacement_targets.extend(
+                node.target for node in replacement_nodes if node.op == "call_function"
+            )
+
+        def custom_pass(graph: torch.fx.Graph):
+            test_pass.apply(graph)
+
+        def fn(x, y):
+            return x + y
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+        y = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, options={"post_grad_custom_post_pass": custom_pass}
+        )
+        self.assertEqual(compiled_fn(x, y), x * y + y)
+        self.assertEqual(replacement_targets, [aten.mul.Tensor, aten.add.Tensor])
+
+    def test_metadata_propagation_replace_by_example_multinode(self):
+        """Verify metadata propagation for replace_by_example with a multi-node
+        match.  The output node should inherit metadata from the matched output
+        node via replace_with_graph's replace() inner function."""
+
+        test_pass = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(
+                aten.mul.Tensor,
+                CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
+                KeywordArg("z"),
+            ),
+            pass_dict=test_pass,
+        )
+        def add_mul_to_sub(match: Match, x, y, z):
+            def repl(a, b, c):
+                return (a - b) * c
+
+            with V.fake_mode:
+                match.replace_by_example(repl, [x, y, z])
+
+        def custom_pass(graph: torch.fx.Graph):
+            self._inject_test_metadata(graph)
+            test_pass.apply(graph)
+
+        def fn(x, y, z):
+            return (x + y) * z
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+        y = torch.randn(4, 4, device=GPU_TYPE)
+        z = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, options={"post_grad_custom_post_pass": custom_pass}
+        )
+        compiled_fn(x, y, z)
+
+    def test_metadata_propagation_lowering_pattern(self):
+        """Verify metadata propagation for LoweringPatternEntry.apply.
+
+        LoweringPatternEntry uses _transfer_meta to copy _COPY_META_FIELDS
+        and stack_trace from the matched node to the replacement.
+        """
+        from torch._inductor.pattern_matcher import _transfer_meta
+
+        test_pass = PatternMatcherPass()
+
+        counter = 0
+
+        @register_graph_pattern(
+            CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
+            pass_dict=test_pass,
+        )
+        def manual_lowering(match: Match, x, y):
+            nonlocal counter
+            # Manually exercise the LoweringPatternEntry code path:
+            # create a replacement node, propagate meta, and replace
+            node = match.output_node()
+            graph = match.graph
+            with graph.inserting_before(node):
+                replacement = graph.call_function(aten.mul.Tensor, (x, y))
+                _transfer_meta(replacement.meta, node)
+                node.replace_all_uses_with(replacement)
+            match.erase_nodes()
+            counter += 1
+
+        def custom_pass(graph: torch.fx.Graph):
+            self._inject_test_metadata(graph)
+            test_pass.apply(graph)
+
+        def fn(x, y):
+            return x + y
+
+        x = torch.randn(4, 4, device=GPU_TYPE)
+        y = torch.randn(4, 4, device=GPU_TYPE)
+
+        compiled_fn = torch.compile(
+            fn, options={"post_grad_custom_post_pass": custom_pass}
+        )
+        compiled_fn(x, y)
+        self.assertEqual(counter, 1)
+
+
+@instantiate_parametrized_tests
+class TestPatternMatcherGeneric(TestCase):
+
+    def test_mixed_mm_cpu(self):
+        def fn(a, b):
+            return torch.mm(a, b.to(a.dtype))
+
+        args = (
+            torch.randn(8, 8),
+            torch.randint(-128, 127, (8, 8), dtype=torch.int8),
+        )
+        _test_mixed_impl(fn, args, False, False)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
+
+        x = torch.randn(64, 32768, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_no_match(self):
+        def test_fn(x):
+            return torch.std(x, dim=-1) + torch.var(x, dim=-1, correction=0)
+
+        x = torch.randn(64, 32768, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_keepdim(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1, keepdim=True) + torch.std(
+                x, dim=-1, keepdim=True
+            )
+
+        x = torch.randn(64, 32768, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_different_dim(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1), torch.std(x, dim=0)
+
+        x = torch.randn(64, 128, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_float32(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
+
+        x = torch.randn(64, 128, dtype=torch.float32)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
+
+    def test_undeclared_non_default_kwarg_blocks_match(self):
+        add, div = torch.ops.aten.add, torch.ops.aten.div
+        undeclared = CallFunction(add, KeywordArg("x"), KeywordArg("y"))
+        declared = CallFunction(add, KeywordArg("x"), KeywordArg("y"), alpha=Arg())
+        div_pattern = CallFunction(div, KeywordArg("x"), KeywordArg("y"))
+
+        def matches(pattern, op, **kwargs):
+            gm = make_fx(lambda x, y: op(x, y, **kwargs))(
+                torch.randn(2), torch.randn(2)
+            )
+            node = next(n for n in gm.graph.nodes if n.op == "call_function")
+            return bool(pattern.match(node))
+
+        self.assertTrue(matches(undeclared, add))
+        # make_fx drops kwargs equal to their default, so build alpha=1 by hand
+        graph = torch.fx.Graph()
+        x, y = graph.placeholder("x"), graph.placeholder("y")
+        explicit = graph.call_function(add.Tensor, (x, y), {"alpha": 1})
+        self.assertTrue(undeclared.match(explicit))
+        self.assertFalse(matches(undeclared, add, alpha=2))
+        self.assertTrue(matches(declared, add, alpha=2))
+        # rounding_mode is Optional with no schema default, so None is the default
+        self.assertTrue(matches(div_pattern, div, rounding_mode=None))
+        self.assertFalse(matches(div_pattern, div, rounding_mode="floor"))
+        # strided layout and unpinned memory are equivalent to their None default
+        empty_op = torch.ops.aten.empty.memory_format
+        empty = CallFunction(empty_op, Arg())
+        for k, v, ok in (
+            ("layout", torch.strided, True),
+            ("layout", torch.sparse_coo, False),
+            ("pin_memory", False, True),
+            ("pin_memory", True, False),
+        ):
+            node = graph.call_function(empty_op, ([2],), {k: v})
+            self.assertEqual(bool(empty.match(node)), ok)
+        # without a schema, any undeclared kwarg blocks the match
+        torch_add = CallFunction(torch.add, KeywordArg("x"), KeywordArg("y"))
+        self.assertTrue(torch_add.match(graph.call_function(torch.add, (x, y))))
+        node = graph.call_function(torch.add, (x, y), {"alpha": 1})
+        self.assertFalse(torch_add.match(node))
+
+    def test_failed_match_drops_traceback(self):
+        # A FailedMatch raised mid-match (here: one KeywordArg bound to two
+        # different nodes) is returned to the caller. Its traceback would hold
+        # the matcher frames and, via f_back, the whole calling stack (e.g. the
+        # real tensors of a backward that triggered compilation) in a cycle.
+        add = torch.ops.aten.add.Tensor
+        pattern = CallFunction(add, KeywordArg("x"), KeywordArg("x"))
+        graph = torch.fx.Graph()
+        x, y = graph.placeholder("x"), graph.placeholder("y")
+        m = pattern.match(graph.call_function(add, (x, y)))
+        self.assertFalse(m)
+        self.assertEqual(str(m), "kwarg mismatch: x")
+        self.assertIsNone(m.__traceback__)
+
+    def test_auto_functionalized_default_kwarg_matches(self):
+        # functionalization passes defaulted args too; patterns written against
+        # auto_functionalized usually omit them
+        lib = self.enterContext(torch.library._scoped_library("pm_af", "FRAGMENT"))
+        lib.define("quant(Tensor! result, Tensor input, int[]? group_shape=None) -> ()")
+        op = torch.ops.pm_af.quant.default
+        af = torch.ops.higher_order.auto_functionalized
+        pattern = CallFunction(af, op, result=KeywordArg("r"), input=KeywordArg("i"))
+        graph = torch.fx.Graph()
+        r, i = graph.placeholder("r"), graph.placeholder("i")
+        for group_shape, ok in ((None, True), ([1, 128], False)):
+            kwargs = {"result": r, "input": i, "group_shape": group_shape}
+            node = graph.call_function(af, (op,), kwargs)
+            self.assertEqual(bool(pattern.match(node)), ok)
+
     @inductor_config.patch(joint_graph_constant_folding=True)
     def test_pointless_cumsum(self):
         def fn1():
@@ -1429,333 +2920,6 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(result, fn(x))
         self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
-    def test_splitwithsizes_cat(self):
-        # Good case
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 1)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
-            return cat**2
-
-        args = [
-            torch.randn(2, 32, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 4)
-
-        # Not all getitems are passed to cat
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 8, 16], 1)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            getitem_2 = split_with_sizes[2]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
-            return cat**2 + getitem_2
-
-        args = [
-            torch.randn(2, 32, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # Different dimensions  (TODO this case should be handled by replacing with a reshape)
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                a, [8, 8, 8, 8], 1
-            )
-            cat = torch.ops.aten.cat.default(split_with_sizes, 0)
-            return cat**2
-
-        args = [
-            torch.randn(2, 32, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # https://github.com/pytorch/pytorch/issues/99686.
-        def fn(a):
-            x = torch.ops.aten.split_with_sizes.default(a, [3, 2, 3], dim=1)
-            cat = torch.ops.aten.cat.default([x[1], x[0], x[2]], dim=1)
-            return cat
-
-        args = [
-            torch.randn(1, 8, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-    def test_cat_splitwithsizes(self):
-        # good case
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 3, 5], 1
-            )
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 2)
-
-        # cat node has other users
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 3, 5], 1
-            )
-            return [s**2 for s in split_with_sizes] + [cat**3]
-
-        args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # cat and split dims are different
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 3, 5], 0
-            )
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(10, 2, device=GPU_TYPE),
-            torch.randn(10, 3, device=GPU_TYPE),
-            torch.randn(10, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # cat and split lengths are different
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(cat, [5, 5], 1)
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # cat input sizes and split sizes are different
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 5, 3], 1
-            )
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-    def test_cat_splitwithsizes_negative_dim(self):
-        # cat on dim=1, split on dim=-1 name the same axis on a 2D input:
-        # the pair must be eliminated exactly as with positive dims (#196905).
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 3, 5], -1
-            )
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 2)
-
-        # the mirror: cat dim negative, split dim positive
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], -1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 3, 5], 1
-            )
-            return [s**2 for s in split_with_sizes]
-
-        self.common(fn, args, 1, 2)
-
-        # negative dims on both sides, on a 3D input where the normalization
-        # has to use the real rank
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], -2)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [2, 3, 5], -2
-            )
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(2, 2, 4, device=GPU_TYPE),
-            torch.randn(2, 3, 4, device=GPU_TYPE),
-            torch.randn(2, 5, 4, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 2)
-
-        # a true mismatch still rejects: on 3D, cat dim=-1 (axis 2) vs split
-        # dim=1, with the cat input count and split sizes in agreement so the
-        # dims are the only thing that can reject
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], -1)
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(
-                cat, [0, 0, 0], 1
-            )
-            return [s**2 for s in split_with_sizes]
-
-        args = [
-            torch.randn(4, 0, 2, device=GPU_TYPE),
-            torch.randn(4, 0, 3, device=GPU_TYPE),
-            torch.randn(4, 0, 5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # eager cat accepts any dim when every input is a legacy (0,) empty;
-        # the out-of-range dim must not crash extra_check
-        def fn(a, b):
-            cat = torch.ops.aten.cat.default([a, b], 1)
-            return torch.ops.aten.split_with_sizes.default(cat, [0, 0], 0)
-
-        args = [
-            torch.empty(0, device=GPU_TYPE),
-            torch.empty(0, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # a dim left at its default shows up as None in the graph; that
-        # default is 0 and must match an explicit cat(dim=0)
-        def fn(a, b, c):
-            cat = torch.ops.aten.cat.default([a, b, c], 0)
-            return torch.split_with_sizes(cat, [2, 3, 5])
-
-        args = [
-            torch.randn(2, device=GPU_TYPE),
-            torch.randn(3, device=GPU_TYPE),
-            torch.randn(5, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 2)
-
-        # a legacy 1D empty riding along in the cat inputs has a lower rank
-        # than the cat output; the extra_check must decline the match instead
-        # of indexing it on the canonical dim and raising
-        def fn(a, b):
-            cat = torch.ops.aten.cat.default([a, b], 1)
-            return torch.ops.aten.split_with_sizes.default(cat, [0, 0], -1)
-
-        args = [
-            torch.empty(0, device=GPU_TYPE),
-            torch.empty(2, 0, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-    def test_splitwithsizes_cat_negative_dim(self):
-        # the sibling direction: split on dim=1, cat on dim=-1 is the same
-        # axis and must pass through the same as positive dims (#196905).
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 1)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
-            return cat**2
-
-        args = [
-            torch.randn(2, 32, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 4)
-
-        # negative dims on both sides also match
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], -1)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
-            return cat**2
-
-        self.common(fn, args, 1, 4)
-
-        # cat dim -1 vs split dim 0 is a true mismatch and must not collapse
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [1, 1], 0)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
-            return cat**2
-
-        args = [
-            torch.randn(2, 32, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-        # all-legacy-empty cat keeps rank 1 while the dim stays out of range;
-        # extra_check must compare raw rather than raise
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [0, 0], 0)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
-            return cat**2
-
-        args = [
-            torch.empty(0, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
-    def test_splitwithsizes_cat_omitted_dim(self):
-        # dim defaults to 0 for both ops and aot autograd does not fill in
-        # defaults, so an omitted dim traces to a different arity. Both sides
-        # omitted must collapse exactly like the explicit case.
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24])
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1])
-            return cat**2
-
-        args = [
-            torch.randn(32, 2, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 1, 4)
-
-        # only the split dim omitted: the default 0 must match an explicit
-        # cat(dim=0)
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24])
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], 0)
-            return cat**2
-
-        self.common(fn, args, 1, 4)
-
-        # only the cat dim omitted
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 0)
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1])
-            return cat**2
-
-        self.common(fn, args, 1, 4)
-
-        # split's default dim 0 against an explicit cat dim 1 is a true
-        # mismatch and must not collapse
-        def fn(a):
-            split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [16, 16])
-            getitem = split_with_sizes[0]
-            getitem_1 = split_with_sizes[1]
-            cat = torch.ops.aten.cat.default([getitem, getitem_1], 1)
-            return cat**2
-
-        args = [
-            torch.randn(32, 32, device=GPU_TYPE),
-        ]
-        self.common(fn, args, 0, 0)
-
     def test_symint_pattern_matching(self):
         import torch._inductor.config as config
         from torch._inductor.pattern_matcher import (
@@ -1826,83 +2990,6 @@ class TestPatternMatcher(TestCase):
             FileCheck().check("sym_size_int").check_same("num_users=2").check_same(
                 "target=torch.ops.aten.sym_size"
             ).run(str(saved_graph))
-
-    @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_with_mutation(self):
-        counter = 0
-        test_pass = PatternMatcherPass(pass_name="test")
-
-        @register_graph_pattern(
-            CallFunction(
-                torch.add, KeywordArg("x"), CallFunction(torch.sin, KeywordArg("x"))
-            ),
-            pass_dict=test_pass,
-        )
-        def _test(match, x):
-            nonlocal counter
-            counter += 1
-
-        def fn0(x, y):
-            a = torch.sin(x)
-            b = torch.add(x, a)
-            return b
-
-        def fn1(x, y):
-            a = torch.sin(x)
-            x.copy_(y)
-            b = torch.add(x, a)
-            return b
-
-        def fn2(x, y):
-            a = torch.sin(x)
-            with torch.no_grad():
-                b = torch.add(x, a)
-            return b
-
-        def fn3(x, y):
-            a = torch.sin(x)
-            with torch.autocast(GPU_TYPE):
-                b = torch.add(x, a)
-            return b
-
-        def fn4(x, y):
-            a = torch.sin(x)
-            torch.manual_seed(1234)
-            b = torch.add(x, a)
-            return b
-
-        def fn5(x, y):
-            a = torch.sin(x)
-            torch.add(y, 1, out=x)
-            b = torch.add(x, a)
-            return b
-
-        args = [
-            torch.randn(5, 5, device=GPU_TYPE),
-            torch.randn(5, 5, device=GPU_TYPE),
-        ]
-
-        with (
-            unittest.mock.patch(
-                "torch._inductor.fx_passes.pre_grad.config.pre_grad_fusion_options",
-                {"test": {}},
-            ),
-            unittest.mock.patch(
-                "torch._inductor.fx_passes.pre_grad.PRE_GRAD_FUSIONS",
-                [],
-            ),
-            unittest.mock.patch(
-                "torch._inductor.fx_passes.pre_grad.PRE_GRAD_PATTERNS",
-                {"test": test_pass},
-            ),
-        ):
-            for fn in (fn0, fn1, fn2, fn3, fn4, fn5):
-                counter = 0
-                expected = fn(*copy.deepcopy(args))
-                actual = torch.compile(fn)(*copy.deepcopy(args))
-                # should not match
-                self.assertEqual(counter, int(fn is fn0))
-                torch.testing.assert_close(actual, expected)
 
     def test_mutation_region_ids_update_after_replacement_adds_mutation(self):
         insert_mutation_pass = PatternMatcherPass()
@@ -2136,390 +3223,6 @@ class TestPatternMatcher(TestCase):
         self.assertIn("return (buf0, )", code[0])
         self.assertNotIn("async_compile.cpp", code[0])
 
-    def test_unfuse_bias_addmm(self):
-        args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        @torch.compile()
-        def fn(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b)
-
-        _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        FileCheck().check("extern_kernels.addmm(").run(code[0])
-
-        @torch.compile()
-        def fn2(inp, a, b):
-            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
-
-        _, (code) = run_and_get_code(fn2, args[0], args[1], args[2])
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-        @torch.compile()
-        def fn2(inp, a, b):
-            return torch.nn.functional.gelu(
-                torch.ops.aten.addmm(inp, a, b).unsqueeze(0)
-            )
-
-        # hit the view path
-        _, (code) = run_and_get_code(fn2, args[0], args[1], args[2])
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    @parametrize("op", (torch.addmm, torch.baddbmm))
-    @parametrize("device", ("cuda", "xpu", "mps"))
-    @parametrize("beta", (0, 1))
-    def test_unfuse_bias_zero_beta(self, op, device, beta):
-        def fn(inp, a, b):
-            return op(inp, a, b, beta=beta).relu()
-
-        mat_shape = (4, 4) if op is torch.addmm else (2, 4, 4)
-        with torch._subclasses.FakeTensorMode():
-            args = (
-                torch.empty(4, device=device),
-                torch.empty(mat_shape, device=device),
-                torch.empty(mat_shape, device=device),
-            )
-            gm = make_fx(fn)(*args)
-            patterns = torch._inductor.fx_passes.post_grad.pass_patterns[2]
-            # beta == 0 stays fused so the lowering drops the ignored input.
-            self.assertEqual(patterns.apply(gm), int(beta != 0))
-
-    def test_unfuse_broadcast_bias_baddbmm(self):
-        args = [
-            torch.randn(4, 1, 8, device=GPU_TYPE),
-            torch.randn(4, 6, 5, device=GPU_TYPE),
-            torch.randn(4, 5, 8, device=GPU_TYPE),
-        ]
-
-        @torch.compile()
-        def fn(inp, a, b):
-            return torch.ops.aten.baddbmm(inp, a, b)
-
-        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        self.assertEqual(actual, torch.baddbmm(*args))
-        FileCheck().check("extern_kernels.baddbmm(").run(code[0])
-
-        @torch.compile()
-        def fn2(inp, a, b):
-            return torch.nn.functional.gelu(torch.ops.aten.baddbmm(inp, a, b))
-
-        actual, (code) = run_and_get_code(fn2, args[0], args[1], args[2])
-        self.assertEqual(actual, torch.nn.functional.gelu(torch.baddbmm(*args)))
-        FileCheck().check_not("extern_kernels.baddbmm(").check(
-            "extern_kernels.bmm("
-        ).run(code[0])
-
-        @torch.compile()
-        def fn3(inp, a, b):
-            inp = inp.expand(4, 6, 8)
-            return torch.ops.aten.baddbmm(inp, a, b).relu()
-
-        actual, (code) = run_and_get_code(fn3, args[0], args[1], args[2])
-        expanded_bias = args[0].expand(4, 6, 8)
-        self.assertEqual(expanded_bias.stride(1), 0)
-        self.assertEqual(actual, torch.baddbmm(expanded_bias, args[1], args[2]).relu())
-        FileCheck().check_not("extern_kernels.baddbmm(").check(
-            "extern_kernels.bmm("
-        ).run(code[0])
-
-    def test_unfuse_broadcast_bias_baddbmm_alpha_beta(self):
-        args = [
-            torch.randn(4, 1, 8, device=GPU_TYPE),
-            torch.randn(4, 6, 5, device=GPU_TYPE),
-            torch.randn(4, 5, 8, device=GPU_TYPE),
-        ]
-
-        @torch.compile()
-        def fn(inp, a, b):
-            return torch.nn.functional.relu(
-                torch.ops.aten.baddbmm(inp, a, b, alpha=0.8, beta=0.2)
-            )
-
-        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        expected = torch.nn.functional.relu(
-            torch.baddbmm(args[0], args[1], args[2], alpha=0.8, beta=0.2)
-        )
-        self.assertEqual(actual, expected)
-        FileCheck().check_not("extern_kernels.baddbmm(").check(
-            "extern_kernels.bmm("
-        ).run(code[0])
-
-    def test_preserve_accumulator_addmm_with_pointwise(self):
-        args = [
-            torch.randn(10, 20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        @torch.compile()
-        def fn(inp, a, b):
-            inp = torch.sin(inp)
-            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
-
-        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        self.assertEqual(
-            actual, torch.nn.functional.gelu(torch.addmm(torch.sin(args[0]), *args[1:]))
-        )
-        FileCheck().check("extern_kernels.addmm(").run(code[0])
-
-    def test_unfuse_same_shape_leaf_bias_addmm(self):
-        class Mod(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.bias = torch.nn.Parameter(torch.randn(10, 20, device=GPU_TYPE))
-
-            def forward(self, a, b):
-                return (torch.mm(a, b) + self.bias).relu()
-
-        mod = Mod()
-        args = [
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        actual, (code) = run_and_get_code(torch.compile(mod), args[0], args[1])
-        self.assertEqual(actual, mod(*args))
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    def test_addmm_fusion_extra_check_without_beta_kwarg(self):
-        graph = torch.fx.Graph()
-        inp = graph.placeholder("inp")
-        mat1 = graph.placeholder("mat1")
-        mat2 = graph.placeholder("mat2")
-        mm = graph.call_function(torch.ops.aten.mm.default, (mat1, mat2))
-        mm_plus_inp = graph.call_function(torch.ops.aten.add.Tensor, (mm, inp))
-        graph.call_function(torch.ops.aten.relu.default, (mm_plus_inp,))
-        inp_plus_mm = graph.call_function(torch.ops.aten.add.Tensor, (inp, mm))
-        graph.call_function(torch.ops.aten.relu.default, (inp_plus_mm,))
-
-        mps_device = torch.device("mps")
-        with torch._subclasses.FakeTensorMode():
-            inp.meta["val"] = torch.empty(10, 20, device=mps_device)
-            mat1.meta["val"] = torch.empty(10, 15, device=mps_device)
-            mat2.meta["val"] = torch.empty(15, 20, device=mps_device)
-            mm_plus_inp.meta["val"] = torch.empty(10, 20, device=mps_device)
-            inp_plus_mm.meta["val"] = torch.empty(10, 20, device=mps_device)
-
-        for output in (mm_plus_inp, inp_plus_mm):
-            match = types.SimpleNamespace(
-                args=[mat1, mat2],
-                kwargs={"inp": inp},
-                output_node=lambda output=output: output,
-            )
-            self.assertTrue(
-                torch._inductor.fx_passes.post_grad.should_prefer_unfused_addmm(match)
-            )
-
-    def test_unfuse_expanded_bias_addmm(self):
-        args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        @torch.compile()
-        def fn(bias, a, b):
-            bias = bias.unsqueeze(0).expand(10, 20)
-            return torch.ops.aten.addmm(bias, a, b).relu()
-
-        actual, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        bias = args[0].unsqueeze(0).expand(10, 20)
-        self.assertEqual(bias.stride(0), 0)
-        self.assertEqual(actual, torch.addmm(bias, args[1], args[2]).relu())
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    @parametrize("inplace", [False, True])
-    def test_accumulator_addmm_loop_does_not_delay_pointwise(self, inplace):
-        def fn(x, ws):
-            buf = torch.zeros_like(x)
-            for w in ws:
-                if inplace:
-                    buf.addmm_(w, w)
-                else:
-                    buf = torch.addmm(buf, w, w)
-                buf = torch.cos(buf)
-            return buf
-
-        args = [
-            torch.randn(32, 32, device=GPU_TYPE),
-            [torch.randn(32, 32, device=GPU_TYPE) for _ in range(3)],
-        ]
-
-        actual, (code) = run_and_get_code(torch.compile(fn), args[0], args[1])
-        self.assertEqual(actual, fn(*args))
-        self.assertEqual(code[0].count("extern_kernels.addmm("), 3)
-        self.assertNotIn("extern_kernels.mm(", code[0])
-
-    @parametrize("dtype", [torch.bfloat16, torch.float16])
-    @inductor_config.patch(
-        {
-            "fx_graph_remote_cache": False,
-            "keep_addmm_fused_for_half_dtypes": True,
-        }
-    )
-    def test_unfuse_bias_addmm_half_dtypes(self, dtype):
-        args = [
-            torch.randn(20, device=GPU_TYPE, dtype=dtype),
-            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
-            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
-        ]
-
-        # addmm with pointwise consumer should not be unfused for half dtypes
-        # to avoid precision loss from extra truncation at the mm output
-        @torch.compile()
-        def fn(inp, a, b):
-            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
-
-        _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        FileCheck().check("extern_kernels.addmm(").run(code[0])
-
-    @parametrize("dtype", [torch.bfloat16, torch.float16])
-    @inductor_config.patch(
-        {
-            "fx_graph_remote_cache": False,
-            "keep_addmm_fused_for_half_dtypes": False,
-        }
-    )
-    def test_unfuse_bias_addmm_half_dtypes_when_flag_disabled(self, dtype):
-        args = [
-            torch.randn(20, device=GPU_TYPE, dtype=dtype),
-            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
-            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
-        ]
-
-        @torch.compile()
-        def fn(inp, a, b):
-            return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
-
-        _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    @parametrize("dtype", [torch.bfloat16, torch.float16])
-    @inductor_config.patch(
-        {
-            "fx_graph_remote_cache": False,
-            "keep_addmm_fused_for_half_dtypes": True,
-        }
-    )
-    @unittest.skipIf(
-        GPU_TYPE != "xpu",
-        "narrowing-cast unfuse is XPU-only; CUDA/ROCm keep addmm fused",
-    )
-    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast(self, dtype):
-        # When bias is fp32 and cast to a half dtype (e.g. AMP), unfusing
-        # lets the Triton pointwise kernel load the fp32 bias directly,
-        # preserving precision instead of truncating before fused addmm.
-        bias_fp32 = torch.randn(20, device=GPU_TYPE, dtype=torch.float32)
-        args = [
-            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
-            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
-        ]
-
-        @torch.compile()
-        def fn(bias, a, b):
-            bias_half = bias.to(dtype)
-            return torch.nn.functional.gelu(torch.ops.aten.addmm(bias_half, a, b))
-
-        _, (code) = run_and_get_code(fn, bias_fp32, args[0], args[1])
-        # Should be unfused (mm, not addmm) because bias is a narrowing cast
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    @parametrize("dtype", [torch.bfloat16, torch.float16])
-    @inductor_config.patch(
-        {
-            "fx_graph_remote_cache": False,
-            "keep_addmm_fused_for_half_dtypes": True,
-        }
-    )
-    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast_numerics(self, dtype):
-        # Verify that unfusing a narrowing-cast bias produces results whose
-        # RMSE vs fp64 stays within 3x of eager's RMSE (the torchbench
-        # accuracy check threshold for half dtypes).
-        torch.manual_seed(42)
-
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linears = torch.nn.ModuleList(
-                    [torch.nn.Linear(256, 256) for _ in range(8)]
-                )
-                for l in self.linears:
-                    l.bias.data = torch.randn(256, device=GPU_TYPE) * 0.01 + 1.0
-                    l.weight.data *= 0.1
-
-            def forward(self, x):
-                for l in self.linears:
-                    x = l(x) + x  # residual add is pointwise use
-                return x
-
-        model = Model().to(GPU_TYPE)
-        x = torch.randn(32, 256, device=GPU_TYPE)
-
-        def rmse(a, b):
-            return torch.sqrt(torch.mean((a.float() - b.float()) ** 2)).item()
-
-        # fp64 ground truth
-        model_fp64 = Model().double().to(GPU_TYPE)
-        model_fp64.load_state_dict(
-            {k: v.double() for k, v in model.state_dict().items()}
-        )
-        with torch.no_grad():
-            fp64_ref = model_fp64(x.double())
-
-        # Eager under AMP
-        with torch.no_grad(), torch.autocast(GPU_TYPE, dtype=dtype):
-            eager_out = model(x)
-
-        # Compiled under AMP
-        torch._dynamo.reset()
-        compiled = torch.compile(model)
-        with torch.no_grad(), torch.autocast(GPU_TYPE, dtype=dtype):
-            compiled_out = compiled(x)
-
-        eager_err = rmse(fp64_ref, eager_out)
-        compiled_err = rmse(fp64_ref, compiled_out)
-        # compiled should not be significantly worse than eager
-        self.assertLessEqual(compiled_err, 3.0 * eager_err + 1e-4)
-
-    def test_addmm_alpha_beta_with_pointwise(self):
-        # Test that addmm with alpha/beta != 1 is unfused correctly with pointwise ops
-        # See https://github.com/pytorch/pytorch/issues/167313
-        x = torch.rand(2, device=GPU_TYPE)
-        a = torch.rand(2, 3, device=GPU_TYPE)
-        b = torch.rand(3, 2, device=GPU_TYPE)
-
-        def f(x, a, b):
-            return torch.nn.functional.relu(torch.addmm(x, a, b, alpha=0.8, beta=0.2))
-
-        fc = torch.compile(f)
-
-        expected = f(x, a, b)
-        actual = fc(x, a, b)
-
-        # The compiled version should produce the same result as eager
-        torch.testing.assert_close(actual, expected)
-
-        # Verify that addmm is unfused (should not use extern_kernels.addmm)
-        # The pattern should be replaced with beta * x + alpha * (a @ b)
-        _, (code) = run_and_get_code(fc, x, a, b)
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-        # Test with alpha=1, beta=1 (default) - should also unfuse
-        def f_default(x, a, b):
-            return torch.nn.functional.relu(torch.addmm(x, a, b))
-
-        fc_default = torch.compile(f_default)
-        expected_default = f_default(x, a, b)
-        actual_default = fc_default(x, a, b)
-
-        torch.testing.assert_close(actual_default, expected_default)
-
-        # Should unfuse and not use extern_kernels.addmm
-        _, (code) = run_and_get_code(fc_default, x, a, b)
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
     def test_serialized_patterns_up_to_date(self):
         import torch.utils._pytree as pytree
         from torch._inductor.fx_passes import joint_graph
@@ -2565,228 +3268,6 @@ class TestPatternMatcher(TestCase):
                 # of search_fn).
                 self.assertTrue(pattern.pattern_eq(precompiled.search_fn_pattern))
 
-    @xfailIfSM89
-    @inductor_config.patch(
-        {
-            "triton.unique_kernel_names": "original_aten",
-            "fx_graph_remote_cache": False,
-            "max_autotune_gemm_backends": "TRITON",
-        }
-    )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_original_aten_preserved_split_addmm(self):
-        # bias addmm -> elementwise should be decomposed into
-        # mm -> add -> elementwise.
-        def fn(x, y, z):
-            return torch.addmm(z, x, y).sin()
-
-        args = [
-            torch.randn(16, 24, device=GPU_TYPE),
-            torch.randn(24, 32, device=GPU_TYPE),
-            torch.randn(32, device=GPU_TYPE),
-        ]
-
-        counters.clear()
-
-        opt_fn = torch.compile(fn, mode="max-autotune")
-        ret, code = run_and_get_code(opt_fn, *args)
-        self.assertEqual(counters["inductor"]["pattern_matcher_count"], 1)
-
-        # The mm kernel should use a template (because we set max_autotune_gemm_backends = TRITON).
-        # Its name should contain `addmm` because `addmm` was the original aten op where the mm came from.
-        FileCheck().check_not("extern_kernels.addmm(").check(
-            "def triton_tem_fused_addmm"
-        ).run(code[0])
-
-    @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_equivalent_function_invocations1(self):
-        counter = 0
-        test_pass = PatternMatcherPass()
-
-        args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        def f0(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b)
-
-        def f1(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b, beta=1.0)
-
-        def f2(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b, beta=1.0, alpha=1.0)
-
-        # This graph pattern should successfully match all of the above functions
-        @register_graph_pattern(
-            CallFunction(
-                torch.ops.aten.addmm,
-                Arg(),
-                Arg(),
-                Arg(),
-                beta=KeywordArg("beta"),
-                alpha=KeywordArg("alpha"),
-            ),
-            pass_dict=test_pass,
-        )
-        def addmm_replacement(match: Match, inp, mat1, mat2, beta, alpha):
-            nonlocal counter
-            counter += 1
-
-            def repl(inp, x1, x2):
-                return (x1 @ x2) * alpha + inp * beta
-
-            with V.fake_mode:
-                match.replace_by_example(repl, [inp, mat1, mat2])
-
-        with unittest.mock.patch(
-            "torch._inductor.fx_passes.post_grad.pass_patterns",
-            torch._inductor.fx_passes.post_grad.pass_patterns + [test_pass],
-        ):
-            for fn in (f0, f1, f2):
-                counter = 0
-                expected = fn(*copy.deepcopy(args))
-                opt_fn = torch.compile(fn)
-                actual, (code) = run_and_get_code(opt_fn, args[0], args[1], args[2])
-                # pattern should match
-                self.assertEqual(counter, 1)
-                self.assertEqual(actual, expected)
-                # addmm should be replaced
-                FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_replace_by_example_in_pre_grad(self):
-        counter = 0
-        test_pass = PatternMatcherPass()
-
-        args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        def fn(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b)
-
-        # This graph pattern should successfully match all of the above functions
-        @register_graph_pattern(
-            CallFunction(
-                torch.ops.aten.addmm,
-                Arg(),
-                Arg(),
-                Arg(),
-                beta=KeywordArg("beta"),
-                alpha=KeywordArg("alpha"),
-            ),
-            pass_dict=test_pass,
-        )
-        def addmm_replacement(match: Match, inp, mat1, mat2, beta, alpha):
-            nonlocal counter
-            counter += 1
-
-            def repl(inp, x1, x2):
-                return (x1 @ x2) * alpha + inp * beta
-
-            match.replace_by_example(repl, [inp, mat1, mat2])
-
-        with inductor_config.patch(
-            pre_grad_custom_pass=lambda *args: test_pass.apply(*args),
-            pre_grad_pass_timing="early",
-        ):
-            counter = 0
-            expected = fn(*copy.deepcopy(args))
-            opt_fn = torch.compile(fn)
-            actual, (code) = run_and_get_code(opt_fn, args[0], args[1], args[2])
-            # pattern should match
-            self.assertEqual(counter, 1)
-            self.assertEqual(actual, expected)
-
-    def test_addmm_dtype_mismatch(self):
-        a = torch.nn.Linear(1024, 1024, bias=False).to(GPU_TYPE)
-        a = a.to(dtype=torch.float16)
-
-        w = torch.randn(1024, 1024, device=GPU_TYPE)
-
-        def func():
-            x = torch.ones(1024, 1024, device=GPU_TYPE, dtype=torch.float16)
-            x = a(x)
-            x = x + w
-            return x
-
-        actual, (code) = run_and_get_code(torch.compile(func))
-        self.assertEqual(actual, func())
-        FileCheck().check_not("addmm").run(code[0])
-
-    def test_replace_mul_zero(self):
-        def test(x, y):
-            return x + (y * 0)
-
-        # For integer dtypes, x * 0 is uniformly 0, so the multiply is folded
-        # away entirely and no kernel needs to run.
-        xi = torch.randint(0, 10, [256], device=GPU_TYPE)
-        yi = torch.randint(0, 10, [256], device=GPU_TYPE)
-        out, code = run_and_get_code(torch.compile(test), xi, yi)
-        FileCheck().check_not(".run").run(code[0])
-        self.assertEqual(out, test(xi, yi))
-
-        # For floating point dtypes, x * 0 must NOT be folded to 0: nan * 0 == nan
-        # and (+/-inf) * 0 == nan, so the multiply has to run to match eager.
-        xf = torch.rand([8], device=GPU_TYPE)
-        yf = torch.tensor(
-            [float("nan"), float("inf"), float("-inf"), 0.0, 1.0, -1.0, 2.0, -3.0],
-            device=GPU_TYPE,
-        )
-        out, code = run_and_get_code(torch.compile(test), xf, yf)
-        FileCheck().check(".run").run(code[0])
-        self.assertEqual(out, test(xf, yf))
-
-    @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_equivalent_function_invocations2(self):
-        counter = 0
-        test_pass = PatternMatcherPass()
-
-        args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        def f0(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b)
-
-        def f1(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b, beta=1.0)
-
-        def f2(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b, beta=1.0, alpha=1.0)
-
-        # This graph pattern should only match f0
-        @register_graph_pattern(
-            CallFunction(torch.ops.aten.addmm, Arg(), Arg(), Arg()),
-            pass_dict=test_pass,
-        )
-        def addmm_replacement(match: Match, inp, mat1, mat2):
-            nonlocal counter
-            counter += 1
-
-            def repl(inp, x1, x2):
-                return x1 @ x2 + inp
-
-            with V.fake_mode:
-                match.replace_by_example(repl, [inp, mat1, mat2])
-
-        with unittest.mock.patch(
-            "torch._inductor.fx_passes.post_grad.pass_patterns",
-            torch._inductor.fx_passes.post_grad.pass_patterns + [test_pass],
-        ):
-            for fn in (f0, f1, f2):
-                counter = 0
-                expected = fn(*copy.deepcopy(args))
-                actual = torch.compile(fn)(*copy.deepcopy(args))
-                self.assertEqual(counter, 1)
-                torch.testing.assert_close(actual, expected)
-
     def test_input_output_same(self):
         def pattern(x, y):
             out1 = torch.add(x, y)
@@ -2821,54 +3302,6 @@ class TestPatternMatcher(TestCase):
 
         self.assertTrue("aten.add.default" not in code)
         self.assertTrue("aten.mul.default" not in code)
-
-    @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_equivalent_function_invocations3(self):
-        counter = 0
-        test_pass = PatternMatcherPass()
-
-        args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
-        ]
-
-        def f0(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b)
-
-        def f1(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b, beta=1.0)
-
-        def f2(inp, a, b):
-            return torch.ops.aten.addmm(inp, a, b, beta=1.0, alpha=1.0)
-
-        # This graph pattern should only match f1
-        @register_graph_pattern(
-            CallFunction(
-                torch.ops.aten.addmm, Arg(), Arg(), Arg(), beta=KeywordArg("beta")
-            ),
-            pass_dict=test_pass,
-        )
-        def addmm_replacement(match: Match, inp, mat1, mat2, beta):
-            nonlocal counter
-            counter += 1
-
-            def repl(inp, x1, x2):
-                return x1 @ x2 + inp
-
-            with V.fake_mode:
-                match.replace_by_example(repl, [inp, mat1, mat2])
-
-        with unittest.mock.patch(
-            "torch._inductor.fx_passes.post_grad.pass_patterns",
-            torch._inductor.fx_passes.post_grad.pass_patterns + [test_pass],
-        ):
-            for fn in (f0, f1, f2):
-                counter = 0
-                expected = fn(*copy.deepcopy(args))
-                actual = torch.compile(fn)(*copy.deepcopy(args))
-                self.assertEqual(counter, 1)
-                torch.testing.assert_close(actual, expected)
 
     def test_stable_topological_sort(self):
         def fn1(a, b):
@@ -2906,35 +3339,35 @@ class TestPatternMatcher(TestCase):
         x = torch.randn(10, 10)
         scale = 1e6
         inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 3)
-        self.common(mul_softmax, (scale, x), 1, 3)
-        self.common(div_softmax, (x, inv_scale), 1, 3)
+        common(self, mul_softmax, (x, scale), 1, 3)
+        common(self, mul_softmax, (scale, x), 1, 3)
+        common(self, div_softmax, (x, inv_scale), 1, 3)
 
         scale = torch.randn(10) * 1e6
         inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 3)
-        self.common(mul_softmax, (scale, x), 1, 3)
-        self.common(div_softmax, (x, inv_scale), 1, 3)
+        common(self, mul_softmax, (x, scale), 1, 3)
+        common(self, mul_softmax, (scale, x), 1, 3)
+        common(self, div_softmax, (x, inv_scale), 1, 3)
 
         scale = torch.randn(1, 10) * 1e6
         inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 3)
-        self.common(mul_softmax, (scale, x), 1, 3)
-        self.common(div_softmax, (x, inv_scale), 1, 3)
+        common(self, mul_softmax, (x, scale), 1, 3)
+        common(self, mul_softmax, (scale, x), 1, 3)
+        common(self, div_softmax, (x, inv_scale), 1, 3)
 
         # Test matching with type promotion
         x = torch.randn(10, 10, dtype=torch.bfloat16)
         scale = torch.randn(10, dtype=torch.bfloat16) * 1e6
         inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 4, reference_in_float=True)
-        self.common(mul_softmax, (scale, x), 1, 4, reference_in_float=True)
-        self.common(div_softmax, (x, inv_scale), 1, 4, reference_in_float=True)
+        common(self, mul_softmax, (x, scale), 1, 4, reference_in_float=True)
+        common(self, mul_softmax, (scale, x), 1, 4, reference_in_float=True)
+        common(self, div_softmax, (x, inv_scale), 1, 4, reference_in_float=True)
 
         # No match if scale changes in softmax dim
         scale = torch.randn(10, 10)
-        self.common(mul_softmax, (x, scale), 0, 0)
-        self.common(mul_softmax, (scale, x), 0, 0)
-        self.common(div_softmax, (x, scale), 0, 0)
+        common(self, mul_softmax, (x, scale), 0, 0)
+        common(self, mul_softmax, (scale, x), 0, 0)
+        common(self, div_softmax, (x, scale), 0, 0)
 
     @inductor_config.patch(fx_graph_cache=False)
     def test_scaled_softmax_nonfinite_matches_eager(self):
@@ -2993,74 +3426,6 @@ class TestPatternMatcher(TestCase):
         self.assertTrue(torch.isnan(actual[0, 0]).item())
         self.assertEqual(actual[1, 0].item(), float("-inf"))
         self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
-
-    def test_mutation_op_matching(self):
-        def check(type, func_name, args, kwargs, expect=True):
-            if type not in ["call_function", "call_method"]:
-                raise AssertionError
-            graph = torch.fx.Graph()
-            getattr(graph, type)(func_name, args, kwargs)
-            res = is_mutation_op(next(iter(graph.nodes)))
-            if expect:
-                self.assertTrue(res)
-            else:
-                self.assertFalse(res)
-
-        t = torch.randn(1)
-        check("call_function", torch._C._set_grad_enabled, (False,), {})
-        check("call_method", "copy_", (t, t), {})
-        check("call_method", "relu_", (t,), {})
-        check("call_function", torch.manual_seed, (0,), {})
-        check("call_function", torch.ops.aten.set_.source_Tensor, (t, t), {})
-        check(
-            "call_function",
-            torch.amp.autocast_mode._enter_autocast,
-            (GPU_TYPE, None, True, None),
-            {},
-        )
-        check("call_function", torch.amp.autocast_mode._exit_autocast, (None,), {})
-        check(
-            "call_function",
-            torch.ops._c10d_functional.all_gather_into_tensor_out,
-            (t, 2, "0"),
-            {"out": t},
-        )
-        check("call_function", torch.ops.inductor.resize_storage_bytes_, (t, 0), {})
-        check(
-            "call_function",
-            torch.ops.inductor.resize_storage_bytes_.default,
-            (t, 0),
-            {},
-        )
-        check(
-            "call_function",
-            torch.ops.fsdp.split_with_sizes_copy,
-            (t, [64, 128, 8, 8]),
-            {"dim": 1, "out": [t, t, t, t]},
-        )
-        check("call_function", torch.ops.fsdp.copy_, (t, t), {})
-        check(
-            "call_function", torch.ops.aten.__rshift__.Scalar, (t, 2), {}, expect=False
-        )
-        check(
-            "call_function",
-            torch.ops._c10d_functional.all_gather_into_tensor,
-            (t, 2, "0"),
-            {},
-            expect=False,
-        )
-
-        @torch.library.custom_op("vllm::fused_rms_norm_quant_static", mutates_args=[])
-        def fused_rms_norm_quant_static(out: torch.Tensor, input: torch.Tensor) -> None:
-            pass
-
-        check(
-            "call_function",
-            torch.ops.vllm.fused_rms_norm_quant_static,
-            (t, t),
-            {},
-            expect=False,
-        )
 
     def test_multioutput_register_replacement(self):
         @torch.library.custom_op(
@@ -3263,139 +3628,6 @@ class TestPatternMatcher(TestCase):
                 self.assertEqual(node.meta["recompute"], old.meta["recompute"])
                 self.assertEqual(node.meta["ac_graph_id"], old.meta["ac_graph_id"])
 
-    def test_fwd_only_generate_original_aten_meta(self):
-        def f(x):
-            return torch.ops.aten.sigmoid(x)
-
-        sample_input = torch.randn(3, 5, device=GPU_TYPE)
-        gm_with_meta = fwd_only(f, args=[sample_input])
-        sigmoid_nodes = gm_with_meta.graph.find_nodes(
-            op="call_function", target=torch.ops.aten.sigmoid.default
-        )
-        self.assertEqual(len(sigmoid_nodes), 1)
-        self.assertTrue("original_aten" in sigmoid_nodes[0].meta)
-
-    def test_fwd_only_uses_get_decomp_fn(self):
-        """fwd_only traces the pattern graph using the table from get_decomp_fn."""
-
-        def fn(x):
-            return F.gelu(x)
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-
-        # Default: gelu decomposes into erf/mul/add primitives.
-        gm = fwd_only(fn, args=[x])
-        targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
-        self.assertNotIn(aten.gelu.default, targets)
-        self.assertIn(aten.erf.default, targets)
-
-        # Empty decomp table: gelu stays intact as aten.gelu.default.
-        gm_nodec = fwd_only(fn, args=[x], get_decomp_fn=dict)
-        targets_nodec = {
-            n.target for n in gm_nodec.graph.nodes if n.op == "call_function"
-        }
-        self.assertIn(aten.gelu.default, targets_nodec)
-        self.assertNotIn(aten.erf.default, targets_nodec)
-
-    def test_register_replacement_get_decomp_fn(self):
-        """A pattern registered with get_decomp_fn matches graphs traced with
-        the same decomposition table, and does not match graphs traced with a
-        different one."""
-
-        def gelu_pattern(x):
-            return F.gelu(x)
-
-        def gelu_double(x):
-            return F.gelu(x) * 2.0
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-
-        # Pattern traced without decompositions: stored as aten.gelu.default.
-        my_patterns = PatternMatcherPass()
-        register_replacement(
-            gelu_pattern,
-            gelu_double,
-            [x],
-            fwd_only,
-            my_patterns,
-            get_decomp_fn=dict,
-        )
-
-        # Graph where gelu is also not decomposed: pattern should match once.
-        gm_nodec = make_fx(gelu_pattern, {})(x)
-        self.assertEqual(my_patterns.apply(gm_nodec.graph), 1)
-
-        # Graph where gelu is decomposed (default decomps): no match.
-        gm_decomposed = fwd_only(gelu_pattern, args=[x])
-        self.assertEqual(my_patterns.apply(gm_decomposed.graph), 0)
-
-    @inductor_config.patch(is_predispatch=True)
-    def test_remove_noop_pass_with_remove_passes(self):
-        def fn_with_noop(x):
-            batch_size, dim = x.shape
-            y = x.view(batch_size, dim)
-            return y + 1
-
-        def count_view_ops(graph_module):
-            count = 0
-            for node in graph_module.graph.nodes:
-                if node.op == "call_function" and node.target in [
-                    torch.ops.aten.view.default,
-                    torch.ops.aten.reshape.default,
-                ]:
-                    count += 1
-            return count
-
-        device = GPU_TYPE if HAS_GPU else "cpu"
-        input_tensor = torch.randn(8, 16, device=device)
-
-        with inductor_config.patch(remove_pre_grad_passes=None):
-            compiled_fn_default = torch.compile(fn_with_noop, fullgraph=True)
-            result_default = compiled_fn_default(input_tensor)
-
-        with inductor_config.patch(remove_pre_grad_passes="remove_noop"):
-            compiled_fn_skip_noop = torch.compile(fn_with_noop, fullgraph=True)
-            result_skip_noop = compiled_fn_skip_noop(input_tensor)
-
-        expected = fn_with_noop(input_tensor)
-        torch.testing.assert_close(result_default, expected)
-        torch.testing.assert_close(result_skip_noop, expected)
-
-        from torch._inductor.fx_passes.pre_grad import pre_grad_passes
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        with inductor_config.patch(
-            is_predispatch=True, pattern_matcher=True, remove_pre_grad_passes=None
-        ):
-            gm_default = make_fx(fn_with_noop)(input_tensor)
-            gm_default_processed = pre_grad_passes(
-                gm_default, [input_tensor], add_passes=None, remove_passes=None
-            )
-            view_count_default = count_view_ops(gm_default_processed)
-
-        with inductor_config.patch(
-            is_predispatch=True,
-            pattern_matcher=True,
-            remove_pre_grad_passes="remove_noop",
-        ):
-            gm_skip_noop = make_fx(fn_with_noop)(input_tensor)
-            gm_skip_noop_processed = pre_grad_passes(
-                gm_skip_noop,
-                [input_tensor],
-                add_passes=None,
-                remove_passes="remove_noop",
-            )
-            view_count_skip_noop = count_view_ops(gm_skip_noop_processed)
-
-        self.assertGreaterEqual(
-            view_count_skip_noop,
-            view_count_default,
-            lambda msg: (
-                f"{msg}\nExpected view count with remove_noop disabled ({view_count_skip_noop}) "
-                f"to be >= view count with remove_noop enabled ({view_count_default})"
-            ),
-        )
-
     def test_bound_method_pattern_matcher(self):
         class ReluSumPattern:
             def __init__(self, e: float):
@@ -3462,48 +3694,6 @@ class TestPatternMatcher(TestCase):
         fn_replaced_result = fn_replaced(*x)
         self.assertEqual(count, 1)
         self.assertEqual(fn_result, fn_replaced_result)
-
-    def test_empty_like_pattern_matching(self):
-        def pattern(x):
-            y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
-            z = y * 2
-            return x + z
-
-        def replacement(x):
-            return x * 3
-
-        my_patterns = PatternMatcherPass()
-        inputs = [torch.randn(4, 4, device=GPU_TYPE)]
-        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
-
-        count = 0
-
-        def custom_pass(graph: torch.fx.Graph):
-            nonlocal count
-            count = my_patterns.apply(graph)
-            return count
-
-        def replacement(x):
-            return x * 3
-
-        my_patterns = PatternMatcherPass()
-        inputs = [torch.randn(4, 4, device=GPU_TYPE)]
-        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
-
-        def fn(x):
-            y = torch.empty_like(x)
-            z = y * 2
-            return x + z
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-
-        compiled_fn = torch.compile(
-            fn, fullgraph=True, options={"post_grad_custom_post_pass": custom_pass}
-        )
-
-        result = compiled_fn(x)
-        self.assertEqual(result, x * 3)
-        self.assertEqual(count, 1)
 
     def test_get_attr_tensor_constant_pattern_matching(self):
         def pattern(x):
@@ -3688,34 +3878,6 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(gm(x), replacement(x))
         self.assertFalse(any(n.op == "get_attr" for n in gm.graph.nodes))
 
-    def test_register_replacement_single_tensor_input(self):
-        def pattern(x):
-            return x + 1
-
-        def replacement(x):
-            return x - 1
-
-        my_patterns = PatternMatcherPass()
-
-        # Single tensor should fail fast instead of reaching tracing logic.
-        example_input = torch.randn(4, 4, device=GPU_TYPE, requires_grad=True)
-        with self.assertRaisesRegex(
-            TypeError,
-            f"example_inputs must be a list or tuple, got {type(example_input)}",
-        ):
-            register_replacement(
-                pattern, replacement, example_input, fwd_only, my_patterns
-            )
-
-    def _inject_test_metadata(self, graph):
-        """Inject identifiable metadata on all call_function nodes for testing."""
-        for node in graph.nodes:
-            if node.op == "call_function":
-                node.meta["stack_trace"] = f"trace_for_{node.name}"
-                node.meta["nn_module_stack"] = {"test": ("m", "M")}
-                node.meta["_numeric_debug_handle"] = 42
-                node.meta["custom"] = {"test_key": "test_value"}
-
     def test_replace_random_pass_preserves_stack_trace_on_rng_prims(self):
         def fn(x):
             return x + torch.randn(x.shape, device=x.device)
@@ -3825,220 +3987,69 @@ class TestPatternMatcher(TestCase):
         self.assertFalse(matched)
         self.assertEqual(guards, [])
 
-    def test_metadata_propagation_register_replacement(self):
-        """Verify metadata from matched nodes transfers to replacement nodes."""
 
-        def pattern(x, y):
-            return x + y
+@unittest.skipUnless(TEST_MPS, "requires MPS")
+class TestPatternMatcherOnlyMPS(TestCase):
 
-        def replacement(x, y):
-            return x * y
+    def test_addmm_fusion_extra_check_without_beta_kwarg(self):
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        mat1 = graph.placeholder("mat1")
+        mat2 = graph.placeholder("mat2")
+        mm = graph.call_function(torch.ops.aten.mm.default, (mat1, mat2))
+        mm_plus_inp = graph.call_function(torch.ops.aten.add.Tensor, (mm, inp))
+        graph.call_function(torch.ops.aten.relu.default, (mm_plus_inp,))
+        inp_plus_mm = graph.call_function(torch.ops.aten.add.Tensor, (inp, mm))
+        graph.call_function(torch.ops.aten.relu.default, (inp_plus_mm,))
 
-        my_patterns = PatternMatcherPass()
-        inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
-        ]
-        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
+        mps_device = torch.device("mps")
+        with torch._subclasses.FakeTensorMode():
+            inp.meta["val"] = torch.empty(10, 20, device=mps_device)
+            mat1.meta["val"] = torch.empty(10, 15, device=mps_device)
+            mat2.meta["val"] = torch.empty(15, 20, device=mps_device)
+            mm_plus_inp.meta["val"] = torch.empty(10, 20, device=mps_device)
+            inp_plus_mm.meta["val"] = torch.empty(10, 20, device=mps_device)
 
-        def custom_pass(graph: torch.fx.Graph):
-            self._inject_test_metadata(graph)
-            # _transfer_meta runs inside replace_with_graph for
-            # each old->new pair to propagate metadata fields
-            my_patterns.apply(graph)
-
-        def fn(x, y):
-            return x + y
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
-
-        compiled_fn = torch.compile(
-            fn, options={"post_grad_custom_post_pass": custom_pass}
-        )
-        compiled_fn(x, y)
-
-    def test_metadata_propagation_register_replacement_multinode(self):
-        """Verify metadata propagation for multi-node patterns."""
-
-        def pattern(x, y):
-            tmp = x + y
-            return tmp * 2
-
-        def replacement(x, y):
-            return (x + y) * 3
-
-        my_patterns = PatternMatcherPass()
-        inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
-        ]
-        register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
-
-        def custom_pass(graph: torch.fx.Graph):
-            self._inject_test_metadata(graph)
-            my_patterns.apply(graph)
-
-        def fn(x, y):
-            tmp = x + y
-            return tmp * 2
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
-
-        compiled_fn = torch.compile(
-            fn, options={"post_grad_custom_post_pass": custom_pass}
-        )
-        compiled_fn(x, y)
-
-    def test_metadata_propagation_graph_pattern_replace_by_example(self):
-        """Verify metadata propagation for replace_by_example (single-node match)."""
-
-        test_pass = PatternMatcherPass()
-
-        @register_graph_pattern(
-            CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
-            pass_dict=test_pass,
-        )
-        def add_to_mul(match: Match, x, y):
-            def repl(a, b):
-                return a * b
-
-            with V.fake_mode:
-                match.replace_by_example(repl, [x, y])
-
-        def custom_pass(graph: torch.fx.Graph):
-            self._inject_test_metadata(graph)
-            test_pass.apply(graph)
-
-        def fn(x, y):
-            return x + y
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
-
-        compiled_fn = torch.compile(
-            fn, options={"post_grad_custom_post_pass": custom_pass}
-        )
-        compiled_fn(x, y)
-
-    def test_replace_by_example_returns_inserted_nodes(self):
-        test_pass = PatternMatcherPass()
-        replacement_targets = []
-
-        @register_graph_pattern(
-            CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
-            pass_dict=test_pass,
-        )
-        def add_to_mul_add(match: Match, x, y):
-            def repl(a, b):
-                prod = a * b
-                return prod + b
-
-            with V.fake_mode:
-                replacement_nodes = match.replace_by_example(repl, [x, y])
-
-            replacement_targets.extend(
-                node.target for node in replacement_nodes if node.op == "call_function"
+        for output in (mm_plus_inp, inp_plus_mm):
+            match = types.SimpleNamespace(
+                args=[mat1, mat2],
+                kwargs={"inp": inp},
+                output_node=lambda output=output: output,
+            )
+            self.assertTrue(
+                torch._inductor.fx_passes.post_grad.should_prefer_unfused_addmm(match)
             )
 
-        def custom_pass(graph: torch.fx.Graph):
-            test_pass.apply(graph)
 
-        def fn(x, y):
-            return x + y
+@instantiate_parametrized_tests
+@unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
+class TestPatternMatcherOnlyXPU(TestCase):
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @inductor_config.patch(
+        {
+            "fx_graph_remote_cache": False,
+            "keep_addmm_fused_for_half_dtypes": True,
+        }
+    )
+    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast(self, dtype):
+        # When bias is fp32 and cast to a half dtype (e.g. AMP), unfusing
+        # lets the Triton pointwise kernel load the fp32 bias directly,
+        # preserving precision instead of truncating before fused addmm.
+        bias_fp32 = torch.randn(20, device="xpu", dtype=torch.float32)
+        args = [
+            torch.randn(10, 15, device="xpu", dtype=dtype),
+            torch.randn(15, 20, device="xpu", dtype=dtype),
+        ]
 
-        compiled_fn = torch.compile(
-            fn, options={"post_grad_custom_post_pass": custom_pass}
-        )
-        self.assertEqual(compiled_fn(x, y), x * y + y)
-        self.assertEqual(replacement_targets, [aten.mul.Tensor, aten.add.Tensor])
+        @torch.compile()
+        def fn(bias, a, b):
+            bias_half = bias.to(dtype)
+            return torch.nn.functional.gelu(torch.ops.aten.addmm(bias_half, a, b))
 
-    def test_metadata_propagation_replace_by_example_multinode(self):
-        """Verify metadata propagation for replace_by_example with a multi-node
-        match.  The output node should inherit metadata from the matched output
-        node via replace_with_graph's replace() inner function."""
-
-        test_pass = PatternMatcherPass()
-
-        @register_graph_pattern(
-            CallFunction(
-                aten.mul.Tensor,
-                CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
-                KeywordArg("z"),
-            ),
-            pass_dict=test_pass,
-        )
-        def add_mul_to_sub(match: Match, x, y, z):
-            def repl(a, b, c):
-                return (a - b) * c
-
-            with V.fake_mode:
-                match.replace_by_example(repl, [x, y, z])
-
-        def custom_pass(graph: torch.fx.Graph):
-            self._inject_test_metadata(graph)
-            test_pass.apply(graph)
-
-        def fn(x, y, z):
-            return (x + y) * z
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
-        z = torch.randn(4, 4, device=GPU_TYPE)
-
-        compiled_fn = torch.compile(
-            fn, options={"post_grad_custom_post_pass": custom_pass}
-        )
-        compiled_fn(x, y, z)
-
-    def test_metadata_propagation_lowering_pattern(self):
-        """Verify metadata propagation for LoweringPatternEntry.apply.
-
-        LoweringPatternEntry uses _transfer_meta to copy _COPY_META_FIELDS
-        and stack_trace from the matched node to the replacement.
-        """
-        from torch._inductor.pattern_matcher import _transfer_meta
-
-        test_pass = PatternMatcherPass()
-
-        counter = 0
-
-        @register_graph_pattern(
-            CallFunction(aten.add.Tensor, KeywordArg("x"), KeywordArg("y")),
-            pass_dict=test_pass,
-        )
-        def manual_lowering(match: Match, x, y):
-            nonlocal counter
-            # Manually exercise the LoweringPatternEntry code path:
-            # create a replacement node, propagate meta, and replace
-            node = match.output_node()
-            graph = match.graph
-            with graph.inserting_before(node):
-                replacement = graph.call_function(aten.mul.Tensor, (x, y))
-                _transfer_meta(replacement.meta, node)
-                node.replace_all_uses_with(replacement)
-            match.erase_nodes()
-            counter += 1
-
-        def custom_pass(graph: torch.fx.Graph):
-            self._inject_test_metadata(graph)
-            test_pass.apply(graph)
-
-        def fn(x, y):
-            return x + y
-
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
-
-        compiled_fn = torch.compile(
-            fn, options={"post_grad_custom_post_pass": custom_pass}
-        )
-        compiled_fn(x, y)
-        self.assertEqual(counter, 1)
+        _, (code) = run_and_get_code(fn, bias_fp32, args[0], args[1])
+        # Should be unfused (mm, not addmm) because bias is a narrowing cast
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
 
 @inductor_config.patch(fx_graph_cache=False)
@@ -4311,6 +4322,10 @@ class TestPatternMatcherLogging(LoggingTestCase):
             count2 = sum(counters.get(counter_key, {}).values())
 
             self.assertEqual(accumulated_count, count1 + count2)
+
+
+@inductor_config.patch(fx_graph_cache=False)
+class TestPatternMatcherLoggingGeneric(LoggingTestCase):
 
     def test_list_tensor_pattern_replacement(self):
         with torch.library._scoped_library("_test_pm_list", "FRAGMENT") as lib:
