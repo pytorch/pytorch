@@ -1506,13 +1506,13 @@ class FxGraphHashDetails:
 
     @classmethod
     def _hashable_output_metadata(cls, node: torch.fx.Node) -> tuple[Any, ...]:
-        """Leaves of the node's output metadata; values without a cache-pickler reducer
-        become their type name.
+        """Leaves of the node's output metadata. Non-fake tensors become their
+        metadata; leaves outside the allowlist below become their type name.
 
             (FakeTensor, 3, FakeScriptObject) -> (FakeTensor, 3, "FakeScriptObject")
+            (meta Tensor,)                    -> (("Tensor", TensorMetadata),)
         """
         hashable = (
-            torch.Tensor,
             torch.SymInt,
             torch.SymBool,
             int,
@@ -1523,10 +1523,18 @@ class FxGraphHashDetails:
             torch.dtype,
             torch.device,
         )
-        return tuple(
-            leaf if isinstance(leaf, hashable) else type(leaf).__qualname__
-            for leaf in torch.utils._pytree.tree_leaves(cls._tensor_metadata(node))
-        )
+        leaves: list[Any] = []
+        for leaf in torch.utils._pytree.tree_leaves(cls._tensor_metadata(node)):
+            if isinstance(leaf, torch.Tensor) and not is_fake(leaf):
+                # The cache pickler hashes a non-fake tensor's data, and a meta
+                # tensor has none. The key needs only its metadata.
+                metadata = extract_tensor_metadata_for_cache_key(leaf)
+                leaves.append((type(leaf).__qualname__, metadata))
+            elif isinstance(leaf, (torch.Tensor, *hashable)):
+                leaves.append(leaf)
+            else:
+                leaves.append(type(leaf).__qualname__)
+        return tuple(leaves)
 
     @classmethod
     def _custom_op_output_metadata(
@@ -1545,13 +1553,17 @@ class FxGraphHashDetails:
 
         for op in ops:
             if isinstance(op, torch._ops.OpOverloadPacket):
-                overloads = op.op_overloads()
+                # A packet's overloads share its namespace; reading it here avoids
+                # building an OpOverload for every overload name.
+                namespace = op._qualified_op_name.split("::", 1)[0]
             elif isinstance(op, torch._ops.OpOverload):
-                overloads = [op]
+                namespace = op.namespace
             else:
                 continue
 
-            if not all(torch._library.utils.is_builtin(o) for o in overloads):
+            # Same namespaces as torch._library.utils.is_builtin. Their metas ship
+            # with torch, so torch_key() already keys them.
+            if namespace not in ("aten", "prim", "prims"):
                 return str(op), cls._hashable_output_metadata(node)
         return None
 
@@ -1783,14 +1795,21 @@ class FxGraphHashDetails:
         # gm's reduce function hashes code, not node meta, but a custom op's fake
         # decides the sizes and strides the rest of the graph is compiled against,
         # so key on the outputs it produced.
-        self.custom_op_output_metadata: list[tuple[str, tuple[Any, ...]]] = []
+        # TODO: AOTAutogradCache builds this from Dynamo's graph, which lacks ops that
+        # run only in a custom op's backward (register_autograd). A change to such an
+        # op's fake still hits: the ops first appear in the joint graph, traced after
+        # the cache lookup.
+        custom_op_output_metadata: list[tuple[str, tuple[Any, ...]]] = []
         if gm is not None:
             for module in gm.modules():
                 if not isinstance(module, torch.fx.GraphModule):
                     continue
                 for node in module.graph.nodes:
                     if (entry := self._custom_op_output_metadata(node)) is not None:
-                        self.custom_op_output_metadata.append(entry)
+                        custom_op_output_metadata.append(entry)
+        if custom_op_output_metadata:
+            # Unset when empty, so graphs without custom ops add nothing to the key.
+            self.custom_op_output_metadata = custom_op_output_metadata
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
         # This device index is usually already encoded by the device of the inputs
