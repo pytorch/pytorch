@@ -3686,6 +3686,22 @@ def effective_provenance_tracking_level() -> int:
     return trace.provenance_tracking_level
 
 
+class kernel_fx_capture:
+    # Enable non-invasive per-kernel minimal FX subgraph capture from
+    # GraphLowering.orig_gm via post-memory-plan wrapper checkpoints.
+    enabled: bool = os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE", "0") == "1"
+    # Output directory for captured repro.py + data_step_*.pth (defaults to cache_dir).
+    output_dir: str | None = os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE_DIR", None)
+    # Optional regex/substring filter on kernel name; None captures all steps.
+    kernel_filter: str | None = os.environ.get(
+        "TORCHINDUCTOR_KERNEL_FX_CAPTURE_FILTER", None
+    )
+    # Save runtime boundary input/output tensor snapshots alongside repro.py.
+    save_tensors: bool = (
+        os.environ.get("TORCHINDUCTOR_KERNEL_FX_CAPTURE_SAVE_TENSORS", "1") == "1"
+    )
+
+
 _save_config_ignore: list[str] = [
     # workaround: "Can't pickle <function ...>"
     "trace.upload_tar",
@@ -3708,6 +3724,7 @@ _cache_config_ignore_prefix: list[str] = [
     "trace",
     # uses absolute path
     "cutlass.cutlass_dir",
+    "kernel_fx_capture.output_dir",
     # not relevant
     "worker_start_method",
     "compile_threads",
