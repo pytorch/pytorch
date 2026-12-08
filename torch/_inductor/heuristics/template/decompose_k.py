@@ -16,7 +16,14 @@ from ...kernel.decompose_k import (
     effective_two_ctas,
 )
 from ...kernel_inputs import KernelInputs, MMKernelInputs
-from ...utils import get_k_splits, use_triton_blackwell_tma_template
+from ...runtime.hints import DeviceProperties
+from ...utils import (
+    ceildiv,
+    get_k_splits,
+    get_num_sms,
+    rocm_gfx_arch,
+    use_triton_blackwell_tma_template,
+)
 from ...virtualized import V
 from .base import TemplateConfigHeuristics
 from .gemm import GemmMaxAutotuneTemplateConfigHeuristics
@@ -30,6 +37,63 @@ from .triton import (
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    import torch
+
+
+def decompose_k_split_bounds(device: torch.device) -> tuple[int, int]:
+    """Return (min_output_tiles, max_workspace_bytes) for decompose-K splits.
+
+    0 means unbounded. Tuned by timing every legal split against ATen on B200,
+    H100 and MI350X and checking that no split that beat ATen gets filtered out.
+    """
+    device_properties = DeviceProperties.create(device)
+    if device_properties.type == "hip":
+        # gfx950: winning splits use up to 64 MiB of FP32 workspace, and none had
+        # fewer than 32 split x output tiles. Other ROCm targets are untuned and
+        # unbounded.
+        if rocm_gfx_arch() == "gfx950":
+            return 32, 64 * 1024 * 1024
+        return 0, 0
+    if device_properties.type != "cuda":
+        return 0, 0
+    if (device_properties.major or 0) >= 10:
+        # SM100+: ensure splits fill at least one wave, assuming two CTAs per output
+        # tile (decompose_k_min_output_tile_size).
+        # get_num_sms() leaves out the SM carveout, which the partial kernel's grid
+        # doesn't get either.
+        return (get_num_sms() + 1) // 2, 0
+    # SM90 and earlier: prune splits that use more than 8 MiB of FP32 workspace (no
+    # split that beat ATen used more than ~5 MiB) or launch fewer than 8 output tiles.
+    return 8, 8 * 1024 * 1024
+
+
+def filter_decompose_k_splits(
+    k_splits: list[int],
+    m: int,
+    n: int,
+    tile_size: int,
+    min_output_tiles: int,
+    max_workspace_bytes: int,
+) -> list[int]:
+    """Drop split choices that rarely win: too few output tiles or a large workspace.
+
+    Only removes candidates, and never all of them.
+    """
+    fits = [
+        split
+        for split in k_splits
+        if max_workspace_bytes <= 0 or split * m * n * 4 <= max_workspace_bytes
+    ]
+    output_tiles = ceildiv(m, tile_size) * ceildiv(n, tile_size)
+    kept = [split for split in fits if split * output_tiles >= min_output_tiles]
+    if kept:
+        return kept
+    # Rather than dropping decompose-K, keep the split closest to the tile bound that
+    # fits the workspace, else the one with the least workspace.
+    if fits:
+        return [max(fits)]
+    return [min(k_splits)] if k_splits else []
 
 
 @register_template_heuristic(decompose_k_subgraph_template.uid, None, op_name="mm")
@@ -83,12 +147,27 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             for backend in config.triton.decompose_k_bmm_backends.split(",")
         )
         k_splits = get_k_splits(m, n, k)
+        tile_size = config.triton.decompose_k_min_output_tile_size
+        if (
+            tile_size > 0
+            and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
+            and all(not isinstance(x, sympy.Expr) or x.is_number for x in (m, n, k))
+        ):
+            min_output_tiles, max_workspace_bytes = decompose_k_split_bounds(
+                kernel_inputs.device()
+            )
+            k_splits = filter_decompose_k_splits(
+                k_splits,
+                int(m),
+                int(n),
+                tile_size,
+                min_output_tiles,
+                max_workspace_bytes,
+            )
         exact_k_splits = [
             k_split
             for k_split in k_splits
-            if V.graph.sizevars.statically_known_true(
-                sympy.Eq(sympy.Mod(k, k_split), 0)
-            )
+            if V.graph.sizevars.statically_known_multiple_of(k, k_split)
         ]
 
         if "ATEN" in bmm_backends:
@@ -106,7 +185,9 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         # tcgen05 cannot lower never reach codegen. Checked before the guarded
         # TMA checks so a layout no config supports installs no guards.
         a_row_major = mat1.get_stride()[1] == 1
-        allow_tf32 = mm_allow_tf32(m, n, k, mat1.get_device().type)
+        # Without a dtype this is a guard-free lower bound; the exact check,
+        # matching the partial kernel, runs on the specialized sizes below.
+        allow_tf32 = mm_allow_tf32(m, n, k, mat1.get_device())
         if not any(
             blackwell_tma_mma_layout_supported(
                 mat1.get_dtype(), allow_tf32, a_row_major, partial_config.block_m
@@ -138,7 +219,10 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             )
         dtype_size = mat1.get_dtype().itemsize
         # Re-evaluated on the now-specialized sizes, which can only enable TF32.
-        allow_tf32 = mm_allow_tf32(m_hint, n_hint, k_hint, mat1.get_device().type)
+        # Same arguments as the partial kernel's ALLOW_TF32, so both agree.
+        allow_tf32 = mm_allow_tf32(
+            m_hint, n_hint, k_hint, mat1.get_device(), mat1.get_dtype()
+        )
         config_indices = [
             config_index
             for config_index in config_indices

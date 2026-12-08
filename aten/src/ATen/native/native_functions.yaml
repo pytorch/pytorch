@@ -5858,7 +5858,7 @@
 - func: hash_tensor.out(Tensor self, int[1] dim=[], *, bool keepdim=False, int mode=0, Tensor(a!) out) -> Tensor(a!)
   structured: True
   dispatch:
-    CPU, CUDA: hash_tensor_out
+    CPU, CUDA, XPU: hash_tensor_out
 
 - func: sum_to_size(Tensor self, SymInt[] size) -> Tensor
   variants: method
@@ -6621,6 +6621,13 @@
     CUDA: _philox_normal_cuda_
   autogen: _philox_normal, _philox_normal.out
 
+- func: _philox_normal_.Tensor(Tensor(a!) self, Tensor key, Tensor mean, Tensor std) -> Tensor(a!)
+  variants: function, method
+  dispatch:
+    CPU: _philox_normal_tensor_cpu_
+    CUDA: _philox_normal_tensor_cuda_
+  autogen: _philox_normal.Tensor, _philox_normal.Tensor_out
+
 - func: _philox_uniform_(Tensor(a!) self, Tensor key, float low=0, float high=1) -> Tensor(a!)
   variants: function, method
   dispatch:
@@ -6922,9 +6929,10 @@
   device_check: NoCheck   # TensorIterator
   variants: method, function
   dispatch:
-    CPU, MPS, XPU: zero_
+    CPU, MPS: zero_
     CUDA: zero_cuda_
     Meta: zero_meta_
+    XPU: zero_xpu_
     SparseCPU, SparseCUDA, SparseMPS, SparseMeta, SparseXPU: zero_sparse_
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: zero_sparse_csr_
     MkldnnCPU: mkldnn_zero_
@@ -7173,6 +7181,7 @@
   variants: function
   dispatch:
     CUDA: _scaled_addmm_cuda_out
+    XPU: _scaled_addmm_xpu_out
   tags: needs_exact_strides
 
 - func: _scaled_grouped_mm(Tensor self, Tensor mat2, Tensor scale_a, Tensor scale_b, Tensor? offs=None, Tensor? bias=None, Tensor? scale_result=None, ScalarType? out_dtype=None, bool use_fast_accum=False) -> Tensor
@@ -9842,35 +9851,39 @@
 
 - func: histogram.bins_tensor_out(Tensor self, Tensor bins, *, Tensor? weight=None, bool density=False, Tensor(a!) hist, Tensor(b!) bin_edges) -> (Tensor(a!) hist, Tensor(b!) bin_edges)
   dispatch:
+    Meta: histogram_out_meta
     CPU, MPS, XPU: histogram_out
 
 - func: histogram.bins_tensor(Tensor self, Tensor bins, *, Tensor? weight=None, bool density=False) -> (Tensor hist, Tensor bin_edges)
   variants: method, function
   dispatch:
+    Meta: histogram_meta
     CPU, MPS, XPU: histogram
 
 - func: histogram.bin_ct_out(Tensor self, int bins=100, *, float[]? range=None, Tensor? weight=None, bool density=False, Tensor(a!) hist, Tensor(b!) bin_edges) -> (Tensor(a!) hist, Tensor(b!) bin_edges)
   dispatch:
+    Meta: histogram_out_meta
     CPU, MPS, XPU: histogram_out
 
 - func: histogram.bin_ct(Tensor self, int bins=100, *, float[]? range=None, Tensor? weight=None, bool density=False) -> (Tensor hist, Tensor bin_edges)
   variants: method, function
   dispatch:
+    Meta: histogram_bin_ct_meta
     CPU, MPS, XPU: histogram
 
 - func: _histogramdd_bin_edges(Tensor self, int[] bins, *, float[]? range=None, Tensor? weight=None, bool density=False) -> Tensor[]
   dispatch:
-    CPU, MPS: histogramdd_bin_edges
+    CPU, MPS, XPU: histogramdd_bin_edges
   autogen: _histogramdd_bin_edges.out
 
 - func: _histogramdd_from_bin_cts(Tensor self, int[] bins, *, float[]? range=None, Tensor? weight=None, bool density=False) -> Tensor
   dispatch:
-    CPU, MPS: _histogramdd
+    CPU, MPS, XPU: _histogramdd
   autogen: _histogramdd_from_bin_cts.out
 
 - func: _histogramdd_from_bin_tensors(Tensor self, Tensor[] bins, *, Tensor? weight=None, bool density=False) -> Tensor
   dispatch:
-    CPU, MPS: _histogramdd
+    CPU, MPS, XPU: _histogramdd
   autogen: _histogramdd_from_bin_tensors.out
 
 - func: histogramdd(Tensor self, int[] bins, float[]? range=None, Tensor? weight=None, bool density=False) -> (Tensor hist, Tensor[] bin_edges)
@@ -15281,12 +15294,15 @@
     CPU, NestedTensorCPU: _fused_sdp_choice_cpp
     CUDA, NestedTensorCUDA: _fused_sdp_choice_cuda
     XPU: _fused_sdp_choice_xpu
+    MPS: _fused_sdp_choice_mps
   tags: nondeterministic_seeded
 
 - func: _scaled_dot_product_attention_math(Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, Tensor? dropout_mask=None, *, float? scale=None, bool enable_gqa=False) -> (Tensor, Tensor)
   variants: function
   tags: nondeterministic_seeded
 
+# Despite the name, this runs the fused Metal kernels, which MPS now exposes through
+# _scaled_dot_product_efficient_attention; it is kept for AOTI shim and serialization BC.
 - func: _scaled_dot_product_attention_math_for_mps(Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, Tensor? dropout_mask=None, *, float? scale=None, bool enable_gqa=False) -> (Tensor, Tensor)
   dispatch:
     MPS: _scaled_dot_product_attention_math_mps
@@ -15340,6 +15356,7 @@
   dispatch:
     CUDA: _scaled_dot_product_efficient_attention_cuda
     XPU: _scaled_dot_product_efficient_attention_xpu
+    MPS: _scaled_dot_product_efficient_attention_mps
     NestedTensorCUDA: _scaled_dot_product_efficient_attention_nestedtensor_cuda
   tags: nondeterministic_seeded
 
@@ -15348,6 +15365,7 @@
   dispatch:
     CUDA: _scaled_dot_product_efficient_attention_backward_cuda
     XPU: _scaled_dot_product_efficient_attention_backward_xpu
+    MPS: _scaled_dot_product_efficient_attention_backward_mps
   tags: nondeterministic_seeded
 
 - func: _scaled_dot_product_cudnn_attention(Tensor query, Tensor key, Tensor value, Tensor? attn_bias, bool compute_log_sumexp, float dropout_p=0.0, bool is_causal=False, bool return_debug_mask=False, *, float? scale=None) -> (Tensor output, Tensor logsumexp, Tensor cum_seq_q, Tensor cum_seq_k, SymInt max_q, SymInt max_k, Tensor philox_seed, Tensor philox_offset, Tensor debug_attn_mask)
