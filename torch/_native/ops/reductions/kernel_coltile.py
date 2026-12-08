@@ -496,7 +496,8 @@ def reduce_ordered_col(
     allow_split lets rows the planner splits (past _K_TWO_KERNEL_THRESHOLD batches) run
     as split plans; looped plans of more than one batch still decline. Split plans also
     decline for inputs outside _ORDERED_SPLIT_DTYPES, Int32 partial-index overflow and
-    over _MAX_NPAR partitions.
+    over _MAX_NPAR partitions. Looped plans leave the dtype check to callers
+    (kernel_general's _ORDERED_COL_DTYPES).
     """
     if not x.is_cuda:
         raise AssertionError(f"want a CUDA input, got {x.device}")
@@ -527,7 +528,7 @@ def reduce_ordered_col(
     # R = 8193-16384 (fp32). The indexed tree takes 0.3-0.75 s, so cap replays at
     # tile.MAX_UNROLL leaves (looped rows up to 8192). Split plans replay exactly
     # tile.MAX_UNROLL leaves per warp, so they fit with no headroom.
-    # Plans past one planner batch always exceed the cap.
+    # Looped plans of more than one planner batch always exceed the cap.
     if sum(b[2] for b in plan.batches) * WARP * plan.vec > tile.MAX_UNROLL:
         return None
     split = plan.shape == "split"
