@@ -537,6 +537,17 @@ class TestStandaloneInductor(TestCase):
             self.assertIn("-gencode arch=compute_86,code=sm_86", cmake_contents)
             self.assertIn("-gencode arch=compute_90,code=sm_90", cmake_contents)
 
+    @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx90a"})
+    @mock.patch("torch.cuda.get_arch_list", return_value=["gfx_default"])
+    def test_rocm_target_archs_from_config(self, _get_arch_list):
+        from torch._inductor.rocm_multiarch_utils import get_rocm_target_archs
+
+        archs = ["gfx942", "gfx950"]
+        with config.patch({"aot_inductor.multi_arch_kernel_targets": archs}):
+            self.assertEqual(get_rocm_target_archs(), archs)
+        with mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": ""}):
+            self.assertEqual(get_rocm_target_archs(), ["gfx_default"])
+
     def test_aoti_cuda_save_kernel_recompiles_for_target_arch(self):
         from torch._inductor.runtime.triton_heuristics import (
             CachingAutotuner,
