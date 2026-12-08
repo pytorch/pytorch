@@ -759,6 +759,21 @@ def canonicalize_dim(rank: int, idx: int, wrap_scalar: bool = True) -> int:
     return _idx
 
 
+# Mirrors zero_numel_check_dims in aten/src/ATen/native/ReduceOpsUtils.h.
+# `> 0` rather than `!= 0` so unbacked sizes get narrowed to >= 1.
+def zero_numel_check_dims(a: TensorLikeType, dim: int, fn_name: str) -> None:
+    if a.ndim == 0:
+        torch._check_index(
+            dim == 0 or dim == -1,
+            lambda: f"{fn_name}: Expected reduction dim -1 or 0 for scalar but got {dim}",
+        )
+    else:
+        torch._check_index(
+            a.shape[dim] > 0,
+            lambda: f"{fn_name}: Expected reduction dim {dim} to have non-zero size.",
+        )
+
+
 # Takes a dimension or sequence of dimensions and "wraps" them,
 # mapping negative offsets to positive ones
 @overload
@@ -2062,13 +2077,15 @@ def suggest_memory_format(x: TensorLikeType) -> torch.memory_format:
     return torch.contiguous_format
 
 
-def upsample_output_memory_format(input: TensorLikeType) -> torch.memory_format:
-    # Mirrors at::native::upsample::output_memory_format (bilinear, bicubic and lanczos): for a
-    # uint8 CPU input, suggest_memory_format() also requires the stride of a size-1 batch dimension
+def upsample_output_memory_format(
+    input: TensorLikeType, *, allow_single_channel: bool = True
+) -> torch.memory_format:
+    # Mirrors at::native::upsample::output_memory_format. For a uint8 CPU
+    # input, suggest_memory_format() also requires the stride of a size-1 batch dimension
     # to fit the layout, so e.g. `hwc.permute(2, 0, 1)[None]` is reported as contiguous; retry with a
     # batch stride that fits any layout.
     from torch._subclasses.fake_tensor import maybe_get_fake_device
-    from torch.fx.experimental.symbolic_shapes import guard_or_false
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
     memory_format = suggest_memory_format(input)
     # Inside a fake tensor's meta function, input.device is "meta".
@@ -2079,6 +2096,7 @@ def upsample_output_memory_format(input: TensorLikeType) -> torch.memory_format:
         or input.dtype != torch.uint8
         or input.ndim != 4
         or not guard_or_false(input.shape[0] == 1)
+        or (not allow_single_channel and guard_or_true(input.shape[1] == 1))
     ):
         return memory_format
     strides = list(input.stride())
