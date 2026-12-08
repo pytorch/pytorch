@@ -60,7 +60,6 @@ from torch.testing._internal.inductor_utils import (
     HAS_CUDA_AND_TRITON,
     HAS_GPU_AND_TRITON,
     HAS_XPU_AND_TRITON,
-    is_big_gpu,
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._triton import has_triton_tma_device
