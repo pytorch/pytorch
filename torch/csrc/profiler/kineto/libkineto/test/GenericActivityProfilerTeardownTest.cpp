@@ -41,12 +41,19 @@ void runSyncTraceLeavingStaleState(
 
 // Records the order of the device hooks. `busy` makes acquireGpuTracing()
 // fail, as a device tracing library that cannot be used right now.
+// `loseGpuOnEnable` makes enableGpuTracing() find that there is no usable
+// library after all.
 class RecordingGpuProfiler : public GenericActivityProfiler {
  public:
   RecordingGpuProfiler() : GenericActivityProfiler(/*cpuOnly=*/false) {}
 
   bool busy{false};
+  bool loseGpuOnEnable{false};
   std::vector<std::string> events;
+
+  bool hasMetadata(const std::string& key) const {
+    return metadata_.count(key) != 0;
+  }
 
  protected:
   bool acquireGpuTracing() override {
@@ -56,11 +63,29 @@ class RecordingGpuProfiler : public GenericActivityProfiler {
   void releaseGpuTracing() override {
     events.emplace_back("release");
   }
-  void clearGpuActivities() override {
-    events.emplace_back("clear");
+  void setMaxGpuBufferSize(int64_t /*size*/) override {
+    events.emplace_back("buffer_size");
   }
   void enableGpuTracing() override {
     events.emplace_back("enable");
+    if (loseGpuOnEnable) {
+      gpuTracingSupported_ = false;
+    }
+  }
+  void disableGpuTracing() override {
+    events.emplace_back("disable");
+  }
+  void clearGpuActivities() override {
+    events.emplace_back("clear");
+  }
+  void processGpuActivities(ActivityLogger& /*logger*/) override {
+    events.emplace_back("process");
+  }
+  void synchronizeGpuDevice() override {
+    events.emplace_back("synchronize");
+  }
+  void onResetTraceData() override {
+    events.emplace_back("on_reset");
   }
 };
 
@@ -101,43 +126,96 @@ TEST_F(GenericActivityProfilerTeardownTest, RedundantProcessTraceIsNoOp) {
   profiler.processTrace(logger); // must not crash
 }
 
-// The device library must be acquired before anything else in configure()
-// touches it, and released only at the end of the trace: a release during
-// configure() would hand it back to a teardown that the trace just cancelled.
+// The device library must be acquired before any other device hook runs, and
+// released only at the end of the trace, not by the reset inside configure().
 TEST_F(GenericActivityProfilerTeardownTest, AcquiresFirstAndReleasesLast) {
   RecordingGpuProfiler profiler;
+  const std::vector<std::string> configureHooks{
+      "acquire", "clear", "on_reset", "buffer_size", "enable"};
+  const std::vector<std::string> resetHooks{"clear", "on_reset", "release"};
 
   profiler.configure(*cfg_, system_clock::now());
-  EXPECT_EQ(
-      profiler.events,
-      (std::vector<std::string>{"acquire", "clear", "enable"}));
+  EXPECT_EQ(profiler.events, configureHooks);
 
   profiler.events.clear();
   profiler.reset();
-  EXPECT_EQ(profiler.events, (std::vector<std::string>{"clear", "release"}));
+  EXPECT_EQ(profiler.events, resetHooks);
 }
 
-// If the device library cannot be acquired, the trace makes no other call into
-// it, and the next trace tries again.
+// If the device library cannot be acquired, the trace says so in its
+// metadata and makes no other call into the library, and the next trace
+// tries again.
 TEST_F(GenericActivityProfilerTeardownTest, FailedAcquireSkipsGpuForOneTrace) {
   RecordingGpuProfiler profiler;
   profiler.busy = true;
 
   profiler.configure(*cfg_, system_clock::now());
   EXPECT_EQ(profiler.events, (std::vector<std::string>{"acquire"}));
+  EXPECT_TRUE(profiler.hasMetadata("gpu_tracing_busy"));
 
   profiler.events.clear();
-
   profiler.reset();
-  EXPECT_EQ(profiler.events, (std::vector<std::string>{"release"}));
+  EXPECT_TRUE(profiler.events.empty());
 
   profiler.busy = false;
-  profiler.events.clear();
-
   profiler.configure(*cfg_, system_clock::now());
   EXPECT_EQ(
       profiler.events,
-      (std::vector<std::string>{"acquire", "clear", "enable"}));
+      (std::vector<std::string>{
+          "acquire", "clear", "on_reset", "buffer_size", "enable"}));
+  EXPECT_FALSE(profiler.hasMetadata("gpu_tracing_busy"));
 
+  profiler.events.clear();
   profiler.reset();
+  EXPECT_EQ(
+      profiler.events,
+      (std::vector<std::string>{"clear", "on_reset", "release"}));
+}
+
+// A trace can be reset more than once, for example when it is cancelled from
+// two threads. Only the first reset releases.
+TEST_F(GenericActivityProfilerTeardownTest, ReleasesOncePerAcquire) {
+  RecordingGpuProfiler profiler;
+  profiler.configure(*cfg_, system_clock::now());
+
+  profiler.events.clear();
+  profiler.reset();
+  EXPECT_EQ(
+      profiler.events,
+      (std::vector<std::string>{"clear", "on_reset", "release"}));
+
+  profiler.events.clear();
+  profiler.reset();
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"clear", "on_reset"}));
+}
+
+// The release follows from the acquire, not from whether the profiler still
+// traces the GPU at reset: here GPU support is lost after the acquire.
+TEST_F(GenericActivityProfilerTeardownTest, ReleasesAfterGpuSupportIsLost) {
+  RecordingGpuProfiler profiler;
+  profiler.loseGpuOnEnable = true;
+  profiler.configure(*cfg_, system_clock::now());
+
+  profiler.events.clear();
+  profiler.reset();
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"release"}));
+}
+
+// A trace that is configured again without a reset keeps its claim: the
+// library is not acquired a second time, and is released once.
+TEST_F(GenericActivityProfilerTeardownTest, ClaimCarriesOverWithoutReset) {
+  RecordingGpuProfiler profiler;
+  profiler.configure(*cfg_, system_clock::now());
+
+  profiler.events.clear();
+  profiler.configure(*cfg_, system_clock::now());
+  EXPECT_EQ(
+      profiler.events,
+      (std::vector<std::string>{"clear", "on_reset", "buffer_size", "enable"}));
+
+  profiler.events.clear();
+  profiler.reset();
+  EXPECT_EQ(
+      profiler.events,
+      (std::vector<std::string>{"clear", "on_reset", "release"}));
 }
