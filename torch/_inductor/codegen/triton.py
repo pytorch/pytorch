@@ -7799,7 +7799,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     else:
                         num_stages = ""
                     unroll = (
-                        self._reduction_loop_unroll_hint(tree)
+                        self._reduction_loop_unroll_hint(tree, bool(partitioned))
                         if level == len(loop_trees) - 1
                         else ""
                     )
@@ -8082,12 +8082,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             """
         ).format(V.graph.device_ops.import_get_raw_stream_as("get_raw_stream"))
 
-    def _reduction_loop_unroll_hint(self, tree: IterationRangesRoot, /) -> str:
+    def _reduction_loop_unroll_hint(
+        self, tree: IterationRangesRoot, partitioned: bool, /
+    ) -> str:
         """
         Unroll hint for the innermost reduction loop. When the block does not
         divide a static reduction size, Triton cannot prove the loop's bounds
-        mask is always true, the compiled loop stays rolled, and a small tile
-        then leaves each thread with a single load in flight. The condition is
+        mask is always true, the compiled loop stays rolled once it is long
+        enough (with Triton 3.8 and 3.9, from about 18 iterations of
+        R0_BLOCK=1024 with 8 warps), and a small tile then leaves each thread
+        with a single load in flight. The condition is
         a constexpr, so configs whose block divides the size keep LLVM's own
         unrolling, large tiles, which already issue several loads per thread,
         are left alone, and loops with fewer than `factor` full blocks are not
@@ -8098,15 +8102,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         register pressure more than it helps.
         """
         factor = config.triton.reduction_loop_unroll_factor
-        # Cooperative and split-as-grid reductions are excluded for correctness,
-        # not speed: their loop runs from rsplit_start to rsplit_end, which can
-        # be empty with rsplit_start > rsplit_end, and Triton's unrolled
-        # tl.range then still runs iterations. Triton < 3.3 rejects
-        # loop_unroll_factor=None.
+        # Partitioned (cooperative and split-as-grid) reductions are excluded for
+        # correctness, not speed: their loop runs from rsplit_start to
+        # rsplit_end, which can be empty with rsplit_start > rsplit_end, and
+        # Triton's unrolled tl.range then still runs iterations. Triton < 3.3
+        # rejects loop_unroll_factor=None.
         if (
             factor <= 1
-            or self.cooperative_reduction
-            or self.split_as_grid_reduction is not None
+            or partitioned
             or torch.version.hip
             or V.graph.get_current_device_or_throw().type != "cuda"
             or get_triton_version() < (3, 3)
@@ -8121,9 +8124,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if not isinstance(numel, (sympy.Integer, int)):
             return ""
         numel = int(numel)
-        # Every power-of-two block that fits divides a power-of-two size, so
-        # the condition could never hold; keep the header unchanged instead.
-        if numel & (numel - 1) == 0:
+        # The condition needs a power-of-two block of at most max_tile that
+        # does not divide numel, so at least twice numel's largest power-of-two
+        # divisor, and `factor` such blocks. When no block can meet it (powers
+        # of two, multiples of max_tile, small sizes), keep the header
+        # unchanged instead of emitting a condition that is never true.
+        max_tile = 1024
+        lowbit = numel & -numel
+        if lowbit >= max_tile or numel < factor * 2 * lowbit:
             return ""
         block = tree.block_size_str()
         tile = " * ".join(
@@ -8132,7 +8140,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Triton 3.3 accepts only two operands per boolean operator.
         return (
             f", loop_unroll_factor={factor} if ({numel} % {block}"
-            f" and {numel} >= {factor} * {block}) and {tile} <= 1024 else None"
+            f" and {numel} >= {factor} * {block}) and {tile} <= {max_tile} else None"
         )
 
     def _get_heuristic(self):

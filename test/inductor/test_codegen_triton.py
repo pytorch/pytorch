@@ -76,7 +76,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
-from torch.utils._triton import has_triton_package
+from torch.utils._triton import get_triton_version, has_triton_package
 
 
 if has_triton_package():
@@ -237,6 +237,16 @@ if has_triton_package():
         @triton.jit
         def _test_transitive_jit_alias_kernel(x):
             return transitive_jit_alias(x)
+
+
+# Inductor emits the reduction loop unroll hint only on CUDA with Triton >= 3.3.
+requires_loop_unroll_hint = unittest.skipUnless(
+    HAS_GPU_AND_TRITON
+    and GPU_TYPE == "cuda"
+    and not torch.version.hip
+    and get_triton_version() >= (3, 3),
+    "requires CUDA and Triton >= 3.3",
+)
 
 
 class _FixedConfigChoices(InductorChoices):
@@ -421,10 +431,7 @@ class TestCodegenTriton(InductorTestCase):
         self.assertTrue(torch.isnan(actual_max[2]).item())
         self.assertIn("tl.where", " ".join(code))
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     def test_reduction_loop_unroll_factor(self):
         def fn(x):
             return x.sum(dim=0)
@@ -447,6 +454,11 @@ class TestCodegenTriton(InductorTestCase):
                     {
                         "split_reductions": False,
                         "triton.reduction_loop_unroll_factor": factor,
+                        # One config, so that the launched one is known.
+                        "max_autotune": False,
+                        "max_autotune_pointwise": False,
+                        "max_autotune_reduction": False,
+                        "coordinate_descent_tuning": False,
                     }
                 ),
                 patch.object(CachingAutotuner, "precompile", capture_precompile),
@@ -471,10 +483,7 @@ class TestCodegenTriton(InductorTestCase):
             else:
                 self.assertNotIn("loop_unroll_factor", loop_headers[0])
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "split_reductions": False,
@@ -498,10 +507,7 @@ class TestCodegenTriton(InductorTestCase):
         self.assertNotIn("loop_unroll_factor", r0_headers[0])
         self.assertIn("loop_unroll_factor=8 if (250 % R1_BLOCK", r1_headers[0])
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "split_reductions": False,
@@ -545,10 +551,7 @@ class TestCodegenTriton(InductorTestCase):
             else:
                 self.assertNotIn("loop_unroll_factor", loop_headers[0])
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "split_reductions": False,
@@ -573,10 +576,7 @@ class TestCodegenTriton(InductorTestCase):
         for header in loop_headers:
             self.assertIn("loop_unroll_factor=8 if (17920 % R0_BLOCK", header)
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "split_reductions": False,
@@ -610,10 +610,7 @@ class TestCodegenTriton(InductorTestCase):
             else:
                 self.assertNotIn("loop_unroll_factor", loop_headers[0])
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "split_reductions": False,
@@ -647,10 +644,7 @@ class TestCodegenTriton(InductorTestCase):
                 expected,
             )
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {"split_reductions": False, "triton.reduction_loop_unroll_factor": 8}
     )
@@ -679,10 +673,7 @@ class TestCodegenTriton(InductorTestCase):
             else:
                 self.assertNotIn("loop_unroll_factor", loop_headers[0])
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
@@ -702,10 +693,7 @@ class TestCodegenTriton(InductorTestCase):
         self.assertIn("tl.range(rsplit_start, rsplit_end", code)
         self.assertNotIn("loop_unroll_factor", code)
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
@@ -729,28 +717,35 @@ class TestCodegenTriton(InductorTestCase):
         for header in partitioned:
             self.assertNotIn("loop_unroll_factor", header)
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch(
         {"split_reductions": False, "triton.reduction_loop_unroll_factor": 8}
     )
-    def test_reduction_loop_unroll_factor_skips_power_of_two(self):
+    def test_reduction_loop_unroll_factor_skips_unsatisfiable_sizes(self):
+        # No power-of-two block of at most 1024 that leaves `factor` full blocks
+        # fails to divide a power of two (16384), a multiple of 1024 (18432),
+        # or 3584 (512 * 7: blocks of 1024 leave 3 full blocks), so their
+        # headers stay as without the hint; 17920 gets it.
         def fn(x):
             return x.sum(dim=1)
 
-        x = torch.randn(64, 16384, device=GPU_TYPE)
-        actual, codes = run_and_get_code(torch.compile(fn), x)
-        self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
-        code = "\n".join(codes)
-        self.assertRegex(code, r"for r0_offset in tl\.range\(")
-        self.assertNotIn("loop_unroll_factor", code)
+        for size, hinted in (
+            (16384, False),
+            (18432, False),
+            (3584, False),
+            (17920, True),
+        ):
+            torch._dynamo.reset()
+            x = torch.randn(64, size, device=GPU_TYPE)
+            actual, codes = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
+            code = "\n".join(codes)
+            if hinted:
+                self.assertIn(f"loop_unroll_factor=8 if ({size} % R0_BLOCK", code)
+            else:
+                self.assertNotIn("loop_unroll_factor", code)
 
-    @unittest.skipUnless(
-        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
-        "requires CUDA and Triton",
-    )
+    @requires_loop_unroll_hint
     @inductor_config.patch({"triton.reduction_loop_unroll_factor": 8})
     def test_reduction_loop_unroll_factor_dynamic_size(self):
         def fn(x):
