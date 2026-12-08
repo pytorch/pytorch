@@ -7731,6 +7731,31 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(fn(x), (x + 10, "RuntimeError"))
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_list_contains_tensor_equality(self):
+        def fn(x, y):
+            return x in [y]
+
+        x = torch.zeros(3)
+        y = torch.ones(3)
+        with self.assertRaisesRegex(RuntimeError, "Boolean value of Tensor"):
+            fn(x, y)
+        with self.assertRaisesRegex(RuntimeError, "Boolean value of Tensor"):
+            torch.compile(fn, backend="eager")(x, y)
+
+        for capture_scalar_outputs in (False, True):
+            with torch._dynamo.config.patch(
+                capture_scalar_outputs=capture_scalar_outputs
+            ):
+                opt_fn = torch.compile(fn, backend="eager")
+                rhs = torch.ones(1)
+                cases = ((torch.ones(1), rhs), (torch.zeros(1), rhs))
+                for lhs, rhs in cases:
+                    result = opt_fn(lhs, rhs)
+                    self.assertEqual(result, fn(lhs, rhs))
+                    self.assertIs(type(result), bool)
+
+        self.assertIs(torch.compile(fn, backend="eager")(x, x), True)
+
     def test_builtin_type_dict_mappingproxy_identity(self):
         def fn(x):
             first = list.__dict__
