@@ -104,7 +104,7 @@ std::ostream& operator<<(
 GenericActivityProfiler::GenericActivityProfiler(bool cpuOnly)
     : flushOverhead_{0, 0},
       setupOverhead_{0, 0},
-      gpuTracingSupported_{!cpuOnly} {}
+      deviceTracingLibraryUsable_{!cpuOnly} {}
 GenericActivityProfiler::~GenericActivityProfiler() = default;
 
 void GenericActivityProfiler::transferCpuTrace(
@@ -691,8 +691,8 @@ void GenericActivityProfiler::stopTraceInternal(
 void GenericActivityProfiler::resetInternal() {
   acceptCpuTraces_ = false;
   resetTraceData();
-  // Not shouldTraceGpu(): gpuTracingSupported_ and config_ can change after
-  // the acquire, and a trace can be reset more than once.
+  // Not shouldTraceGpu(): deviceTracingLibraryUsable_ and config_ can change
+  // after the acquire, and a trace can be reset more than once.
   const bool held = gpuTracingClaim_ == GpuTracingClaim::Held;
   gpuTracingClaim_ = GpuTracingClaim::None;
 
