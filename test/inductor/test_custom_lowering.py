@@ -21,7 +21,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import ops
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import skipIfRocm
+from torch.testing._internal.common_utils import skipIfRocm, skipIfXpu
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -265,6 +265,9 @@ class TestCustomLowering(InductorTestCase):
 
     @requires_gpu()
     @skipIfRocm
+    @skipIfXpu(
+        msg="inline asm emits CUDA PTX; XPU needs Intel vISA, intel/torch-xpu-ops#6050"
+    )
     @skipIf(GPU_TYPE == "mps", "Not applicable to MPS")
     def test_tanh_approx(self):
         def fn(inp):
@@ -279,6 +282,9 @@ class TestCustomLowering(InductorTestCase):
 
     @requires_gpu()
     @skipIfRocm
+    @skipIfXpu(
+        msg="inline asm emits CUDA PTX; XPU needs Intel vISA, intel/torch-xpu-ops#6050"
+    )
     @skipIf(GPU_TYPE == "mps", "Not applicable to MPS")
     def test_reused_inline_asm_realized(self):
         def fn(inp):
@@ -293,6 +299,9 @@ class TestCustomLowering(InductorTestCase):
         self.assertEqual("\n".join(code).count(TANH_APPROX_ASM.split("\n")[0]), 1)
 
     @requires_gpu()
+    @skipIfXpu(
+        msg="inline asm emits CUDA PTX; XPU needs Intel vISA, intel/torch-xpu-ops#6050"
+    )
     @skipIf(GPU_TYPE == "mps", "Not applicable to MPS")
     def test_multi_inp_asm(self):
         def fn(a, b):
