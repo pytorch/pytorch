@@ -20040,30 +20040,29 @@ A.last
         self.assertEqual(fn(t), expected)
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
 
-        # Rebinding the materialized sourceless cell remains unsupported.
+        # The method rebinds state, so the class statement graph breaks.
         with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Write to immutable cell"
+            torch._dynamo.exc.Unsupported, "Invalid call to __build_class__"
         ):
             compiled_fn(t)
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_unbound_name(self):
         # The methods close over names that are only bound after the class
-        # is created: the class itself and `count`.
+        # is created: the class itself and `count`. (A method that rebinds
+        # such a name makes the class statement graph break, see
+        # test_build_class_closure_method_rebinds_name.)
         def fn(t):
             class C:
                 def same(self):
                     return isinstance(self, C)
 
-                def bump(self):
-                    nonlocal count
-                    count += 1
+                def get(self):
+                    return count
 
-            count = 0
+            count = 2
             obj = C()
-            obj.bump()
-            obj.bump()
-            return t + count, obj.same(), C.__name__
+            return t + obj.get(), obj.same(), C.__name__
 
         t = torch.tensor(0.0)
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -20705,6 +20704,74 @@ A.last
         torch._dynamo.reset()
         compiled_fn = torch.compile(fn, backend="eager")
         self.assertEqual(compiled_fn(t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_method_rebinds_name(self):
+        # A method rebinds a name of the enclosing function. It runs outside
+        # the tracer, so the cell must be neither linked nor copied: each
+        # call's class needs its own cell, and the method's stores must reach
+        # it. The class statement graph breaks instead.
+        def unbound(t):
+            class Counter:
+                def bump(self):
+                    nonlocal count
+                    count += 1
+                    return count
+
+            count = 0
+            return t + 1, Counter
+
+        def bound(t):
+            count = 0
+
+            class Counter:
+                def bump(self):
+                    nonlocal count
+                    count += 1
+                    return count
+
+            return t + 1, Counter
+
+        def run(f, t):
+            _, c1 = f(t)
+            a = c1()
+            out = [a.bump(), a.bump()]
+            _, c2 = f(t)
+            return out + [a.bump(), c2().bump()]
+
+        t = torch.tensor(0.0)
+        for fn in (unbound, bound):
+            torch._dynamo.reset()
+            expected = run(fn, t)
+            self.assertEqual(expected, [1, 2, 3, 1])
+            with self.assertRaises(torch._dynamo.exc.Unsupported):
+                torch.compile(fn, backend="eager", fullgraph=True)(t)
+            torch._dynamo.reset()
+            self.assertEqual(run(torch.compile(fn, backend="eager"), t), expected)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_closure_init_subclass_rebinds_name(self):
+        # __init_subclass__ runs for real when D is built and rebinds count.
+        def fn(t):
+            class Base:
+                def __init_subclass__(cls):
+                    nonlocal count
+                    count += 1
+
+            count = 0
+
+            class D(Base):
+                pass
+
+            return t + count
+
+        t = torch.tensor(0.0)
+        expected = fn(t)
+        self.assertEqual(expected, t + 1)
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            torch.compile(fn, backend="eager", fullgraph=True)(t)
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(fn, backend="eager")(t), expected)
 
     @unittest.expectedFailure
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)

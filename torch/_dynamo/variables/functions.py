@@ -181,6 +181,20 @@ def _nested_freevars(code: types.CodeType) -> set[str]:
     return names
 
 
+def _cell_stores(code: types.CodeType) -> set[str]:
+    """Free variables of `code` that it, or code nested in it at any depth,
+    rebinds or deletes (STORE_DEREF / DELETE_DEREF via nonlocal)."""
+    names = {
+        inst.argval
+        for inst in dis.get_instructions(code)
+        if inst.opname in ("STORE_DEREF", "DELETE_DEREF")
+    }
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _cell_stores(const)
+    return names & set(code.co_freevars)
+
+
 # Raised when get_function() cannot convert a nested function to a Python function.
 class ClosureConversionError(NotImplementedError):
     pass
@@ -2613,14 +2627,18 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             kept_names = (
                 _nested_freevars(code) if len(_converting) == 1 else code.co_freevars
             )
-            # Names the class body itself rebinds when it runs for real. Those
-            # stores bypass the tracer, so such cells are never linked: they
-            # are copied, or, if still empty, the class statement graph breaks.
-            body_stores = {
-                inst.argval
-                for inst in dis.get_instructions(code)
-                if inst.opname in ("STORE_DEREF", "DELETE_DEREF")
-            }
+            # Names the class body, or a function it creates (a method,
+            # __init_subclass__), rebinds when it runs for real. Those stores
+            # bypass the tracer, so such cells are never linked: they are
+            # copied, or, if still empty, the class statement graph breaks.
+            # A copy loses the stores of a function created by the class
+            # body, which may run after the class is built, so for those
+            # names the class statement graph breaks too.
+            body_stores = _cell_stores(code)
+            nested_stores: set[str] = set()
+            for const in code.co_consts:
+                if isinstance(const, types.CodeType):
+                    nested_stores |= _cell_stores(const)
 
             for name, cell_var in zip(code.co_freevars, self.closure.items):  # type: ignore[attr-defined]
                 # A class body can close over a name that is only bound after
@@ -2636,6 +2654,11 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 contents = (
                     cell_var._current_contents(tx) if allow_sourced_cells else None
                 )
+                if contents is not None and name in nested_stores:
+                    # (An empty cell graph breaks in load_cell below.)
+                    raise ClosureConversionError(
+                        "closure cell is rebound by a function the class body creates"
+                    )
                 if (
                     allow_sourced_cells
                     and name not in body_stores
