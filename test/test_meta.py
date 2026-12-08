@@ -29,7 +29,6 @@ from torch.testing._internal.common_utils import (
     parametrize,
     instantiate_parametrized_tests,
     xfailIfTorchDynamo,
-    skipIfXpu,
 )
 from torch.testing._internal.common_device_type import (
     ops,
@@ -1595,10 +1594,9 @@ class TestMeta(_TestMetaBase):
 
 
 @unMarkDynamoStrictTest
-class TestMetaCudaRef(_TestMetaBase):
-    # Tests whose reference stride/output comes from the CUDA kernel, so the
-    # whole class is restricted to CUDA via only_for='cuda'.
-    hw_classification = HardwareClassification.CUDA
+class TestMetaDeviceType(_TestMetaBase):
+    # Tests whose reference stride/output comes from the accelerator kernel.
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @skipIfCrossRef
     @suppress_warnings
@@ -1626,7 +1624,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('_foreach_lerp', dtypes=integral_types_and(b8)),
     ))
     @ops(dispatch_meta_ops, dtypes=OpDTypes.any_common_cpu_cuda_one)
-    # Only test on CUDA, as CUDA kernel's stride is the reference
+    # Only test on accelerators, whose kernel stride is the reference
     def test_dispatch_symbolic_meta_outplace_all_strides(self, device, dtype, op):
         self._run_dispatch_meta_test(device, dtype, op, symbolic_meta=True, inplace=False, all_stride_variants=True)
 
@@ -1651,7 +1649,7 @@ class TestMetaCudaRef(_TestMetaBase):
     ))
     @ops(dispatch_meta_inplace_ops, dtypes=OpDTypes.any_common_cpu_cuda_one)
     @skip_inplace_promotion
-    # Only test on CUDA, as CUDA kernel's stride is the reference
+    # Only test on accelerators, whose kernel stride is the reference
     def test_dispatch_symbolic_meta_inplace_all_strides(self, device, dtype, op):
         self._run_dispatch_meta_test(device, dtype, op, symbolic_meta=True, inplace=True, all_stride_variants=True)
 
@@ -1673,7 +1671,7 @@ class TestMetaCudaRef(_TestMetaBase):
         [op for op in binary_ufuncs if "_scaled_mm" not in op.name and op.get_op() not in meta_dispatch_early_skips],
         allowed_dtypes=(torch.float32,),
     )
-    # Only test on CUDA, as CUDA kernel's stride is the reference
+    # Only test on accelerators, whose kernel stride is the reference
     def test_binary_ufuncs_mixed_dtype(self, device, dtype, op):
         make_arg = partial(
             make_tensor,
@@ -1721,7 +1719,7 @@ class TestMetaCore(TestCase):
     # Device-agnostic meta tests. Tests here may use the CPU eager kernel as the
     # reference; CPU is treated as the baseline device, not a hardware-specific
     # accelerator, so a CPU reference does not couple these tests to hardware.
-    # CUDA-referenced tests live in TestMetaCudaRef instead.
+    # Accelerator-referenced tests live in TestMetaDeviceType instead.
     hw_classification = HardwareClassification.GENERIC
 
     def test_empty_quantized(self):
@@ -2696,7 +2694,6 @@ class TestMetaKernelRegistrations(TestCase):
             )
             self.assertEqual(result, expected)
 
-    @skipIfXpu(msg="https://github.com/pytorch/pytorch/issues/181490")
     @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     def test_padded_dense_to_jagged_total_L_zero(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -3040,7 +3037,7 @@ class TestMetaKernelRegistrations(TestCase):
 
 
 instantiate_device_type_tests(TestMeta, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestMetaCudaRef, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
+instantiate_device_type_tests(TestMetaDeviceType, globals(), except_for=("cpu",), allow_xpu=True)
 
 
 def print_op_str_if_not_supported(op_str):
