@@ -5045,14 +5045,14 @@ class SIMDScheduling(BaseScheduling):
         only_gen_src_code: bool,
     ) -> None:
         """Apply the effects that generating one of generate_combo_kernel_code's
-        subkernel_nodes has on the rest of the graph. Each of those nodes is a group of
-        fused nodes that becomes one kernel: a sub-kernel of one of the combo kernels
-        they are split into, or a kernel of its own.
+        subkernel_nodes has outside the kernel itself. Each of those nodes is a group
+        of fused nodes that becomes one kernel: a sub-kernel of one of the combo
+        kernels they are split into, or a kernel of its own.
         - mark_run writes the allocation of each node's outputs to the wrapper code
           (`buf0 = empty_strided_cuda(...)`, or a reuse of an input buffer that the
           kernel writes in place);
         - V.graph records the buffers the kernel no longer writes, e.g. intermediates
-          that stay in registers.
+          that stay in registers, so later code does not allocate or free them.
         This must happen once per launch: when a combo kernel is built in an int32 and
         an int64 version, both are built first, _check_same_graph_effects checks that
         they have the same effects, and this runs once."""
