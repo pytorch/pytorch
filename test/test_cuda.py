@@ -4831,11 +4831,20 @@ torch.cuda.synchronize()
         self.addCleanup(patcher.stop)
         return hook
 
+    def _memset_zero(self, buf: torch.Tensor, raw_stream: int) -> None:
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        _check_cuda_bindings(
+            drv.cuMemsetD8Async(buf.data_ptr(), 0, buf.nbytes, raw_stream)
+        )
+
     def _capture_zeroing_graph(self, bufs, hook=None, add_one=False, **graph_kwargs):
-        # zero_() on a dense tensor records a cudaMemsetAsync, i.e. a memset node.
         def body():
+            raw_stream = torch.cuda.current_stream().cuda_stream
             for b in bufs:
-                b.zero_()
+                self._memset_zero(b, raw_stream)
                 if add_one:
                     b.add_(1)
 
@@ -4925,7 +4934,7 @@ torch.cuda.synchronize()
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
     def test_graph_rewrite_small_memsets_cross_stream_dependencies(self):
-        # producer on stream A -> zero_ on stream B -> consumer on A: the rewritten
+        # producer on stream A -> memset on stream B -> consumer on A: the rewritten
         # node must keep both the incoming and the outgoing cross-stream edges. The
         # replayed values cannot show a dropped edge (it only makes the result
         # timing-dependent), so the topology is compared on the graph itself.
@@ -4954,7 +4963,7 @@ torch.cuda.synchronize()
                 src.mul_(2)  # producer
                 s_b.wait_stream(s_a)
                 with torch.cuda.stream(s_b):
-                    buf.zero_()  # memset on the side stream
+                    self._memset_zero(buf, s_b.cuda_stream)
                 s_a.wait_stream(s_b)
                 out.copy_(src + buf)  # consumer: 2 * src + 0
         torch.cuda.current_stream().wait_stream(s_a)
@@ -5035,7 +5044,7 @@ torch.cuda.synchronize()
         s = torch.cuda.Stream()
         with torch.cuda.graph(g, stream=s):
             for b in bufs:
-                b.zero_()
+                self._memset_zero(b, s.cuda_stream)
             (err,) = drv.cuStreamWriteValue32(s.cuda_stream, flag.data_ptr(), 1, 0)
         if err != drv.CUresult.CUDA_SUCCESS:
             self.skipTest(f"cuStreamWriteValue32 not available: {err}")
@@ -5105,9 +5114,9 @@ torch.cuda.synchronize()
 
         bufs = [torch.ones(152, device="cuda") for _ in range(4)]
         with Recorder():
-            g = self._capture_zeroing_graph(bufs, hook)
+            g = self._capture_zeroing_graph(bufs, hook, add_one=True)
         self.assertEqual(self._memset_node_count(g), 0)
-        self.assertTrue(any("zero_" in name for name in seen), seen)
+        self.assertTrue(any("add_" in name for name in seen), seen)
         self.assertFalse(any("fill" in name for name in seen), seen)
 
         # Input liveness: use a memset whose destination dispatch never saw (the

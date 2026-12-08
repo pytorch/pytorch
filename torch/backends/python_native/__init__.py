@@ -1,25 +1,34 @@
-"""
+r"""
 User-facing API for controlling DSL operation overrides.
 
 The torch.backends.python_native module provides control over DSL (Domain Specific Language)
 operation overrides defined in torch._native. This allows users to selectively enable or disable
 high-performance implementations from various DSLs like Triton and CuteDSL.
 
-The module supports both coarse-grained control (entire DSLs) and fine-grained control
-(individual operations or dispatch keys). All control operations support context managers
-for temporary state changes.
+CuTeDSL pointwise, copy/factory and RNG JIT overrides register at import with
+supported dependencies and versions. Eligible SM10.x calls use them by default;
+floating-point results may differ from ATen within operator tolerances.
+
+DSL, operation and dispatch-key controls filter conditional registered overrides,
+including native implementations; embedded AOT and unconditional implementations
+are unaffected.
+Operation symbols match exact entries from ``get_dsl_operations``, including overload names.
+``disabled()`` also masks all optional native AOT kernels while active.
+Use numeric 0/1 for environment flags. Before import,
+``TORCH_DISABLE_NATIVE_JIT=1`` skips DSL JIT registration; native Python overrides
+are unaffected. ``TORCH_DISABLE_NATIVE_AOT=1`` disables optional native AOT.
 
 Example usage::
 
     import torch.backends.python_native as pn
 
     # DSL-level control
-    pn.triton.enabled = False  # Disable all triton ops
-    pn.cutedsl.enabled = True  # Enable all cutedsl ops
+    pn.triton.enabled = False  # Disable Triton JIT overrides
+    pn.cutedsl.enabled = True  # Enable CuTeDSL JIT overrides
 
     # Individual operation control
-    pn.disable_operations("scaled_mm")  # Disable specific op across all DSLs
-    pn.enable_operations("scaled_mm")  # Re-enable specific op
+    pn.disable_operations("add.Tensor")  # Disable this overload across DSLs
+    pn.enable_operations("add.Tensor")  # Re-enable this overload
 
     # Context manager support
     with pn.triton.disabled():
@@ -165,31 +174,19 @@ class DSLController:
             self.disable()
 
     def disable(self):
-        """Disable all operations for this DSL."""
+        r"""Disable this DSL's conditional registered overrides."""
         dsl_module = _get_dsl_module(self._dsl_name)
         dsl_module.deregister_op_overrides()
 
     def enable(self):
-        """Re-enable all operations for this DSL."""
+        r"""Re-enable this DSL's conditional registered overrides."""
         reenable_op_overrides = _get_registry_functions()[1]
         reenable_op_overrides(enable_dsl_names=self._dsl_name)
 
     @contextmanager
     def disabled(self):
-        """Context manager to temporarily disable DSL.
-
-        Also masks the native-AOT kernel stubs (kernels AOT-compiled
-        from this DSL and embedded in the aten kernels themselves) so
-        code inside the block sees stock aten behavior, e.g. for
-        reference computations in tests.
-
-        Two things stay active by design, because for them the override IS
-        the implementation and masking would change results rather than
-        performance: overrides registered with
-        `unconditional_override=True`, and ops whose AOT declaration sets
-        UNCONDITIONAL. A reference computation that must bypass those too
-        has to nest torch._native._unconditional_masked().
-        """
+        r"""Temporarily disable this DSL's conditional overrides
+        and all optional native AOT."""
         from torch import _native
 
         original_state = self.enabled
@@ -259,12 +256,9 @@ class PythonNativeModule(PropModule):
 
         Example::
 
-            # Disable scaled matrix multiply across all DSLs
-            torch.backends.python_native.disable_operations("scaled_mm")
-
             # Disable multiple operations
             torch.backends.python_native.disable_operations(
-                "scaled_mm", "flash_attention"
+                "add.Tensor", "add_.Tensor", "add.out"
             )
         """
         deregister_op_overrides = _get_registry_functions()[0]
@@ -280,7 +274,7 @@ class PythonNativeModule(PropModule):
 
             # Re-enable previously disabled operations
             torch.backends.python_native.enable_operations(
-                "scaled_mm", "flash_attention"
+                "add.Tensor", "add_.Tensor", "add.out"
             )
         """
         reenable_op_overrides = _get_registry_functions()[1]
@@ -294,8 +288,8 @@ class PythonNativeModule(PropModule):
 
         Example::
 
-            # Disable all native operations on CUDA
-            torch.backends.python_native.disable_dispatch_keys("CUDA")
+            # Disable dense and quantized conditional CUDA overrides
+            torch.backends.python_native.disable_dispatch_keys("CUDA", "QuantizedCUDA")
         """
         deregister_op_overrides = _get_registry_functions()[0]
         deregister_op_overrides(disable_dispatch_keys=list(dispatch_keys))
@@ -308,8 +302,8 @@ class PythonNativeModule(PropModule):
 
         Example::
 
-            # Re-enable native operations on CUDA
-            torch.backends.python_native.enable_dispatch_keys("CUDA")
+            # Re-enable dense and quantized conditional CUDA overrides
+            torch.backends.python_native.enable_dispatch_keys("CUDA", "QuantizedCUDA")
         """
         reenable_op_overrides = _get_registry_functions()[1]
         reenable_op_overrides(enable_dispatch_keys=list(dispatch_keys))
@@ -323,10 +317,10 @@ class PythonNativeModule(PropModule):
 
         Example::
 
-            with torch.backends.python_native.operations_disabled("scaled_mm"):
-                # scaled_mm is disabled across all DSLs
+            with torch.backends.python_native.operations_disabled("add.Tensor"):
+                # This overload's conditional overrides are disabled
                 result = model(input)
-            # scaled_mm is automatically re-enabled here
+            # The previous filter state is restored here
         """
         filter_state = _get_filter_state()
         previously_disabled_ops = {
