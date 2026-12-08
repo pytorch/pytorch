@@ -154,6 +154,7 @@ from .object_protocol import (
     ternary_op,
     type_implements_mp_length,
     type_implements_sq_length,
+    type_implements_sq_repeat,
     vt_identity_compare,
 )
 from .sets import (
@@ -331,6 +332,9 @@ def _calls_user_binop(a: VariableTracker, b: VariableTracker) -> bool:
     if type(tensor) is not TensorVariable or tensor.python_type() not in plain_types:
         return False
     cls = user.python_type()
+    # Tensor.__index__ makes ``int_tensor * seq`` a sequence repeat by a traced count.
+    if type_implements_sq_repeat(cls):
+        return False
     return not issubclass(
         cls, (torch.Tensor, int, float, complex)
     ) and not has_torch_function(user)

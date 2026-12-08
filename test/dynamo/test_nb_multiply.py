@@ -2,6 +2,7 @@
 
 """Tests for the * and *= operators in PyTorch Dynamo (nb_multiply slot)."""
 
+import collections
 import enum
 import operator
 import random
@@ -786,6 +787,52 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
                         self.assertEqual(
                             len(compiled_mode.funcs), len(eager_mode.funcs)
                         )
+
+    def test_user_defined_truediv_tensor_falls_back_to_rmul(self):
+        # Tensor.__rtruediv__ is ``self.reciprocal() * other``, so eager runs __rmul__
+        class RMulOnly:
+            def __init__(self, t):
+                self.t = t
+
+            def __rmul__(self, other):
+                return RMulOnly(other * self.t)
+
+        def div(b, x):
+            y = x + 1
+            try:
+                return (b / y).t
+            except TypeError:
+                return y
+
+        def idiv(b, x):
+            y = x + 1
+            try:
+                b /= y
+                return b.t
+            except TypeError:
+                return y
+
+        for fn in (div, idiv):
+            with self.subTest(fn=fn.__name__):
+                args = (RMulOnly(torch.full((3,), 2.0)), torch.ones(3))
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt_fn(*args), fn(*args))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_int_tensor_mul_sequence_subclass(self):
+        # Tensor.__index__ makes ``int_tensor * seq`` a sequence repeat
+        class ListSub(list):
+            pass
+
+        def fn(x, b):
+            return x * b
+
+        for b in (ListSub([1]), collections.namedtuple("NT", "a b")(1, 2)):
+            with self.subTest(b=type(b).__name__):
+                torch._dynamo.reset()
+                args = (torch.tensor(2), b)
+                opt_fn = torch.compile(fn, backend="eager")
+                self.assertEqual(opt_fn(*args), fn(*args))
 
 
 instantiate_parametrized_tests(TestNbMultiply)

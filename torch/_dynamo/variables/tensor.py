@@ -2907,9 +2907,19 @@ class TensorVariable(VariableTracker):
         # ``operator.truediv`` on tensors goes through ``_handle_insert_op_in_graph``
         # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
         # a user-defined operand, which gets NotImplemented.
+        from .builder import SourcelessBuilder, wrap_fx_proxy
+
+        if (
+            reverse
+            and isinstance(other, variables.UserDefinedObjectVariable)
+            and not isinstance(other, ConstantVariable)
+        ):
+            # Tensor.__rtruediv__ is ``self.reciprocal() * other``, which can call
+            # other.__rmul__, so trace its Python implementation.
+            rtruediv = SourcelessBuilder.create(tx, torch.Tensor.__rtruediv__)
+            return rtruediv.call_function(tx, [self, other], {})
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
-        from .builder import wrap_fx_proxy
 
         lhs, rhs = (other, self) if reverse else (self, other)
         return wrap_fx_proxy(
