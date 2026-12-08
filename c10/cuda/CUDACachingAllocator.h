@@ -6,7 +6,9 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/ArrayRef.h>
 #include <c10/util/Exception.h>
+#include <c10/util/FunctionRef.h>
 #include <c10/util/Registry.h>
 
 #include <atomic>
@@ -14,9 +16,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace c10 {
 
@@ -110,6 +114,79 @@ using OomRejectionObserver = std::function<void(
     size_t alloc_size,
     size_t total_allocated,
     size_t device_total)>;
+
+struct ReclaimContext {
+  c10::DeviceIndex device;
+  cudaStream_t stream;
+  size_t requested_size;
+  // Preflight rounded allocation size; extending a same-stream expandable
+  // segment may map fewer new bytes than alloc_size.
+  size_t alloc_size;
+  size_t total_reserved;
+  std::optional<size_t> allowed_memory_maximum;
+  // Valid only for the duration of the reclaim hook invocation.
+  const DeviceStats* stats{nullptr};
+};
+
+struct ReclaimCandidate {
+  size_t id;
+  cudaStream_t stream;
+  size_t size;
+  size_t reclaimable_bytes;
+  size_t age;
+  bool is_expandable;
+  bool is_small_pool;
+  bool is_whole_segment;
+};
+
+struct ReclaimCandidateOptions {
+  bool include_small_pool{true};
+  bool include_expandable{true};
+};
+
+// Non-owning lazy candidate getter passed to PreAllocReclaimHook.
+// Returning early from the hook based on ReclaimContext skips scanning block
+// pools and incurs no heap allocation. Both the getter and any returned
+// ArrayRef are valid only for the duration of the hook call.
+class ReclaimCandidateGetter {
+ public:
+  using Fn =
+      c10::function_ref<c10::ArrayRef<ReclaimCandidate>(ReclaimCandidateOptions)>;
+
+  explicit ReclaimCandidateGetter(Fn fn) : fn_(fn) {}
+
+  ReclaimCandidateGetter(const ReclaimCandidateGetter&) = delete;
+  ReclaimCandidateGetter& operator=(const ReclaimCandidateGetter&) = delete;
+
+  c10::ArrayRef<ReclaimCandidate> operator()(
+      ReclaimCandidateOptions options = {}) const {
+    return fn_(options);
+  }
+
+ private:
+  Fn fn_;
+};
+
+using AllocFailReclaimHook = std::function<std::vector<size_t>(
+    const ReclaimContext&,
+    c10::ArrayRef<ReclaimCandidate>)>;
+
+// Pre-alloc reclaim hook contract:
+// - Runs on get_free_block misses before alloc_block, under the per-device
+//   allocator mutex. Invocations on different devices may run concurrently.
+// - Must not acquire the GIL or re-enter the caching allocator (malloc, free,
+//   emptyCache, set*ReclaimHook).
+// - ReclaimContext::stats, ReclaimCandidateGetter, and returned ArrayRef views
+//   are valid only during the call.
+// - Unmapping an expandable donor calls cudaStreamSynchronize on its stream on
+//   the allocation path; reclaiming a donor on the allocating stream unmaps
+//   and immediately remaps.
+// - When set, overrides built-in garbage_collection_threshold; passing nullptr
+//   removes the hook and restores built-in GC if configured.
+// - Skipped while a CUDA graph capture is active on the device.
+using PreAllocReclaimHook = std::function<std::vector<size_t>(
+    const ReclaimContext&,
+    const ReclaimCandidateGetter&)>;
 
 struct ShareableHandle {
   ptrdiff_t offset;
@@ -279,6 +356,18 @@ class CUDAAllocator : public DeviceAllocator {
   }
   virtual void attachOutOfMemoryObserver(OutOfMemoryObserver observer) = 0;
   virtual void attachOomRejectionObserver(OomRejectionObserver observer) = 0;
+  virtual void setAllocFailReclaimHook(AllocFailReclaimHook /*hook*/) {
+    TORCH_WARN_ONCE(
+        name(),
+        " does not support alloc-fail reclaim hooks; the hook is ignored.");
+  }
+  virtual void setPreAllocReclaimHook(PreAllocReclaimHook hook) {
+    if (hook) {
+      TORCH_WARN_ONCE(
+          name(),
+          " does not support pre-alloc reclaim hooks; the hook is ignored.");
+    }
+  }
 
   // Attached AllocatorTraceTracker callbacks will be called while the
   // per-device allocator lock is held. Any additional locks taken from within
@@ -548,6 +637,14 @@ inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
 
 inline void attachOomRejectionObserver(OomRejectionObserver observer) {
   get()->attachOomRejectionObserver(std::move(observer));
+}
+
+inline void setAllocFailReclaimHook(AllocFailReclaimHook hook) {
+  get()->setAllocFailReclaimHook(std::move(hook));
+}
+
+inline void setPreAllocReclaimHook(PreAllocReclaimHook hook) {
+  get()->setPreAllocReclaimHook(std::move(hook));
 }
 
 inline void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
