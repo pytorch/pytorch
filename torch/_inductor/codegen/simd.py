@@ -3129,7 +3129,7 @@ def _int64_kernel_hint_overrides(
 
 class _ComboDualIndexDtypePlan(NamedTuple):
     """How to build the int32 and int64 versions of a combo kernel (see
-    SIMDScheduling._combo_dual_index_dtype_plan)."""
+    SIMDScheduling.generate_combo_kernel_code)."""
 
     # The int32 version is valid when this holds.
     int32_condition: sympy.Expr
@@ -5053,26 +5053,6 @@ class SIMDScheduling(BaseScheduling):
         V.graph.removed_buffers |= kernel.removed_buffers
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
 
-    def _combo_dual_index_dtype_plan(
-        self, features: list[SIMDKernelFeatures]
-    ) -> _ComboDualIndexDtypePlan | None:
-        """For a combo kernel with the sub-kernels of features: how to build its int32
-        and int64 versions, or None if a single version suffices. That is the case
-        when every sub-kernel's int32 conditions are empty or None: select_index_dtype
-        then picks int32 or int64 without a guard."""
-        if not self._should_build_int32_and_int64():
-            return None
-        conditions = [f.int32_index_conditions() for f in features]
-        unknown = [bool(conds) for conds in conditions]
-        if not any(unknown):
-            return None
-        all_conditions = [c for conds in conditions if conds for c in conds]
-        return _ComboDualIndexDtypePlan(
-            sympy.And(*all_conditions),
-            unknown,
-            _int64_kernel_hint_overrides(all_conditions),
-        )
-
     def _collect_config_patches(self, node_schedule: list[Any]) -> dict[str, Any]:
         """Collect and merge config_patches from all operations in the node schedule.
 
@@ -6245,72 +6225,6 @@ class SIMDScheduling(BaseScheduling):
                 )
         return kernel
 
-    def _build_dual_combo_kernel(
-        self,
-        fusion_pns: list[Any],
-        node_schedule_map: dict[Any, NodeInfo],
-        enable_autotune: bool,
-        mixed_sizes: bool,
-        plan: _ComboDualIndexDtypePlan,
-    ) -> tuple[list[str], ConditionalMultiKernel]:
-        """The int32 and int64 versions of a combo kernel, per plan, and their
-        sources. Both are built before the graph effects are applied, once: the
-        sub-kernels of a combo kernel are independent, so they do not depend on each
-        other's effects. Both use the tilings in node_schedule_map, picked from the
-        example's hints: the partition into combo kernels groups sub-kernels by their
-        tilings (their number of dimensions and, without
-        combo_kernel_allow_mixed_sizes, their y size), so the int64 version cannot
-        pick other ones."""
-        versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
-
-        def build(
-            version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
-            keep: list[OrderedSet[str] | None] | None = None,
-        ) -> Any:
-            dtype, hints = version
-            return self._create_combo_kernel(
-                fusion_pns,
-                node_schedule_map,
-                enable_autotune,
-                mixed_sizes,
-                per_subkernel_blocks=False,
-                index_dtypes=[dtype if u else None for u in plan.unknown],
-                hint_overrides=hints,
-                must_keep_buffers=keep,
-            )
-
-        kernels = [build(version) for version in versions]
-        keep = [
-            self._union_must_keep_buffers([k.sub_kernels[i] for k in kernels])
-            for i in range(len(fusion_pns))
-        ]
-        if any(k is not None for k in keep):
-            # Rebuild only the versions with a sub-kernel that removes a buffer in
-            # keep; a discarded build is not a generated kernel.
-            for i, version in enumerate(versions):
-                if not all(
-                    buffers is None or self._keeps_all(sub_kernel, buffers)
-                    for sub_kernel, buffers in zip(
-                        kernels[i].sub_kernels, keep, strict=True
-                    )
-                ):
-                    kernels[i] = build(version, keep)
-                    # pyrefly: ignore [bad-assignment]
-                    metrics.generated_kernel_count -= 1
-        for i, pn in enumerate(fusion_pns):
-            self._check_same_graph_effects([k.sub_kernels[i] for k in kernels])
-            self._apply_combo_kernel_graph_effects(
-                kernels[0].sub_kernels[i], node_schedule_map[pn].node_schedule, False
-            )
-        MultiKernelBase.merge_workspaces_inplace(kernels)
-        src_codes = []
-        for kernel, (_, hints) in zip(kernels, versions):
-            with V.graph.sizevars.optimization_hint_overrides(hints):
-                src_codes.append(kernel.codegen_kernel())
-        return src_codes, ConditionalMultiKernel(
-            [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
-        )
-
     @staticmethod
     def _combo_launch_candidates(winners: list[Any]) -> list[Any]:
         """Deduplicate the subkernels' winner launch configs (non-block kwargs + num_warps +
@@ -6352,6 +6266,93 @@ class SIMDScheduling(BaseScheduling):
             raise AssertionError(
                 f"expected self.kernel_type to subclass TritonKernel, "
                 f"got {self.kernel_type}"
+            )
+
+        def combo_dual_index_dtype_plan(
+            features: list[SIMDKernelFeatures],
+        ) -> _ComboDualIndexDtypePlan | None:
+            """For a combo kernel with the sub-kernels of features: how to build its int32
+            and int64 versions, or None if a single version suffices. That is the case
+            when every sub-kernel's int32 conditions are empty or None: select_index_dtype
+            then picks int32 or int64 without a guard."""
+            if not self._should_build_int32_and_int64():
+                return None
+            conditions = [f.int32_index_conditions() for f in features]
+            unknown = [bool(conds) for conds in conditions]
+            if not any(unknown):
+                return None
+            all_conditions = [c for conds in conditions if conds for c in conds]
+            return _ComboDualIndexDtypePlan(
+                sympy.And(*all_conditions),
+                unknown,
+                _int64_kernel_hint_overrides(all_conditions),
+            )
+
+        def build_dual_combo_kernel(
+            fusion_pns: list[Any],
+            node_schedule_map: dict[Any, NodeInfo],
+            enable_autotune: bool,
+            mixed_sizes: bool,
+            plan: _ComboDualIndexDtypePlan,
+        ) -> tuple[list[str], ConditionalMultiKernel]:
+            """The int32 and int64 versions of a combo kernel, per plan, and their
+            sources. Both are built before the graph effects are applied, once: the
+            sub-kernels of a combo kernel are independent, so they do not depend on each
+            other's effects. Both use the tilings in node_schedule_map, picked from the
+            example's hints: the partition into combo kernels groups sub-kernels by their
+            tilings (their number of dimensions and, without
+            combo_kernel_allow_mixed_sizes, their y size), so the int64 version cannot
+            pick other ones."""
+            versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
+
+            def build(
+                version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
+                keep: list[OrderedSet[str] | None] | None = None,
+            ) -> Any:
+                dtype, hints = version
+                return self._create_combo_kernel(
+                    fusion_pns,
+                    node_schedule_map,
+                    enable_autotune,
+                    mixed_sizes,
+                    per_subkernel_blocks=False,
+                    index_dtypes=[dtype if u else None for u in plan.unknown],
+                    hint_overrides=hints,
+                    must_keep_buffers=keep,
+                )
+
+            kernels = [build(version) for version in versions]
+            keep = [
+                self._union_must_keep_buffers([k.sub_kernels[i] for k in kernels])
+                for i in range(len(fusion_pns))
+            ]
+            if any(k is not None for k in keep):
+                # Rebuild only the versions with a sub-kernel that removes a buffer in
+                # keep; a discarded build is not a generated kernel.
+                for i, version in enumerate(versions):
+                    if not all(
+                        buffers is None or self._keeps_all(sub_kernel, buffers)
+                        for sub_kernel, buffers in zip(
+                            kernels[i].sub_kernels, keep, strict=True
+                        )
+                    ):
+                        kernels[i] = build(version, keep)
+                        # pyrefly: ignore [bad-assignment]
+                        metrics.generated_kernel_count -= 1
+            for i, pn in enumerate(fusion_pns):
+                self._check_same_graph_effects([k.sub_kernels[i] for k in kernels])
+                self._apply_combo_kernel_graph_effects(
+                    kernels[0].sub_kernels[i],
+                    node_schedule_map[pn].node_schedule,
+                    False,
+                )
+            MultiKernelBase.merge_workspaces_inplace(kernels)
+            src_codes = []
+            for kernel, (_, hints) in zip(kernels, versions):
+                with V.graph.sizevars.optimization_hint_overrides(hints):
+                    src_codes.append(kernel.codegen_kernel())
+            return src_codes, ConditionalMultiKernel(
+                [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
             )
 
         fused_node_lists = [node.get_nodes() for node in subkernel_nodes]
@@ -6538,7 +6539,7 @@ class SIMDScheduling(BaseScheduling):
                 if len(fusion_pns) >= 2 and not only_gen_src_code:
                     if not per_subkernel_blocks:
                         features = [node_schedule_map[pn].features for pn in fusion_pns]
-                        plan = self._combo_dual_index_dtype_plan(features)
+                        plan = combo_dual_index_dtype_plan(features)
                     elif config.dual_index_dtype_kernels:
                         # TODO: support it. Both of its paths pick each sub-kernel's
                         # blocks from the example's sizes: the no-bench path could pick
@@ -6549,7 +6550,7 @@ class SIMDScheduling(BaseScheduling):
                             "combo_kernel_per_subkernel_blocks"
                         )
                 if plan is not None:
-                    src_codes, kernel = self._build_dual_combo_kernel(
+                    src_codes, kernel = build_dual_combo_kernel(
                         fusion_pns,
                         node_schedule_map,
                         enable_autotune,
