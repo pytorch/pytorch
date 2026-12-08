@@ -107,6 +107,8 @@ jobs:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: ${{ inputs.PACKAGE_TYPE }}
       DESIRED_CUDA: ${{ inputs.DESIRED_CUDA }}
+      # CUDA 13.5.1 is published on PyPI before it reaches the nightly wheel index.
+      PIP_EXTRA_INDEX_URL: ${{ inputs.DESIRED_CUDA == 'cu135' && 'https://pypi.org/simple' || '' }}
       GPU_ARCH_VERSION: ${{ inputs.GPU_ARCH_VERSION }}
       GPU_ARCH_TYPE: ${{ inputs.GPU_ARCH_TYPE }}
       DOCKER_IMAGE: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST }}pytorch/${{ inputs.DOCKER_IMAGE }}:${{ inputs.DOCKER_IMAGE_TAG_PREFIX }}
