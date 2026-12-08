@@ -4,6 +4,7 @@ import torch._dynamo.test_case
 import unittest.mock
 import os
 import contextlib
+import functools
 import torch._logging
 import torch._logging._internal
 from contextlib import AbstractContextManager
@@ -77,24 +78,27 @@ def kwargs_to_settings(**kwargs):
 # that the logs are setup correctly and capturing the correct records.
 def make_logging_test(**kwargs):
     def wrapper(fn):
+        # Preserve the signature so instantiate_device_type_tests can detect
+        # and inject the device parameter.
+        @functools.wraps(fn)
         @inductor_config.patch({"fx_graph_cache": False})
-        def test_fn(self):
+        def test_fn(self, *args, **fn_kwargs):
 
             torch._dynamo.reset()
             records = []
             # run with env var
             if len(kwargs) == 0:
                 with self._handler_watcher(records):
-                    fn(self, records)
+                    fn(self, *args, records=records, **fn_kwargs)
             else:
                 with log_settings(kwargs_to_settings(**kwargs)), self._handler_watcher(records):
-                    fn(self, records)
+                    fn(self, *args, records=records, **fn_kwargs)
 
             # run with API
             torch._dynamo.reset()
             records.clear()
             with log_api(**kwargs), self._handler_watcher(records):
-                fn(self, records)
+                fn(self, *args, records=records, **fn_kwargs)
 
 
         return test_fn
