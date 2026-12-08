@@ -6801,7 +6801,8 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         SM75 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 5)
 
         if TEST_WITH_ROCM:
-            _test(17, k, n, use_transpose_a, use_transpose_b, True)
+            for m in (1, 8, 16, 17):
+                _test(m, k, n, use_transpose_a, use_transpose_b, True)
         else:
             if not use_transpose_a and use_transpose_b:
                 if SM80OrLater or SM70 or SM75:
@@ -6840,9 +6841,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         def _gen_pair(m, k, n):
             return genf_int(m, k), genf_int(k, n)
 
-        self.assertRaisesRegex(RuntimeError,
-                               r"self.size\(0\) needs to be greater than 16, but got 16",
-                               lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
+        if TEST_WITH_ROCM:
+            self.assertEqual(torch._int_mm(*_gen_pair(0, 8, 32)).shape, (0, 32))
+        else:
+            self.assertRaisesRegex(RuntimeError,
+                                   r"self.size\(0\) needs to be greater than 16, but got 16",
+                                   lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
         self.assertRaisesRegex(RuntimeError,
                                r"self.size\(1\) needs to be greater than 0 and a multiple of 8, but got 7",
                                lambda: torch._int_mm(*_gen_pair(17, 7, 32)))
@@ -10212,6 +10216,83 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             self.assertEqual(C.shape, (128, 96))
 
     @skipIfRocm
+    @dtypes(torch.bfloat16)
+    @parametrize("allow_splitk", [True, False])
+    @parametrize("wildcard", [False, True])
+    def test_cublaslt_cached_solution_respects_reduction_flags_tunableop(self, device, dtype, allow_splitk, wildcard):
+        if not torch.cuda.is_bf16_supported():
+            raise unittest.SkipTest("bfloat16 not supported on this CUDA device")
+
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        # Tuning under the default flags offers split-K solutions for this
+        # shape, including ones that reduce in bf16.
+        m, n, k = 64, 64, 8192
+        with tempfile.TemporaryDirectory() as results_dir:
+            script = textwrap.dedent(
+                f"""
+                import torch
+                torch.cuda.tunable.set_filename({os.path.join(results_dir, "results.csv")!r}, False)
+                torch.cuda.tunable.set_cublaslt_requested_algo_count(32)
+                torch.cuda.tunable.set_max_tuning_iterations(1)
+                torch.cuda.tunable.set_rotating_buffer_size(0)
+                torch.cuda.tunable.enable(True)
+                A = torch.randn({m}, {k}, device={device!r}, dtype={dtype})
+                B = torch.randn({k}, {n}, device={device!r}, dtype={dtype})
+                torch.mm(A, B)
+                """
+            )
+            env = dict(os.environ, PYTORCH_TUNABLEOP_VERBOSE="3", PYTORCH_TUNABLEOP_VERBOSE_FILENAME="out")
+            log = subprocess.run(
+                [sys.executable, "-c", script], capture_output=True, text=True, env=env,
+                cwd=os.path.dirname(__file__), check=True
+            ).stdout
+        (op_sig, params_sig), = parse_tunable_log(log)
+
+        def forbidden(name):
+            splitk, red = map(int, re.search(r"_splitk_(\d+)_red_(\d+)_", name).groups())
+            # Without reduced precision only red_2 (COMPUTE_TYPE) split-K is allowed, and
+            # without split-K no reduction scheme is.
+            return splitk > 1 and red not in ((0, 2) if allow_splitk else (0,))
+
+        # Candidates that failed to run during tuning would fall back on any build.
+        unsupported = set(re.findall(r"unsupported .* (Gemm_Cublaslt_\S+)", log))
+        names = sorted(n for n in set(re.findall(r"Gemm_Cublaslt_\S+", log)) - unsupported if forbidden(n))
+        if not names:
+            raise unittest.SkipTest(f"cuBLASLt offered no candidate that the flags forbid:\n{log}")
+        params_key = re.sub(r"\d+", "*", params_sig) if wildcard else params_sig
+
+        prev_bf16 = (
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+        )
+        with self._tunableop_ctx(), blas_library_context("cublaslt"):
+            torch.cuda.tunable.tuning_enable(False)
+            try:
+                torch.cuda.tunable.wildcard_fallback_enable(wildcard)
+                with open(torch.cuda.tunable.get_filename(), "w") as file:
+                    file.writelines(f"Validator,{key},{value}\n" for key, value in torch.cuda.tunable.get_validators())
+                    file.write(f"{op_sig},{params_key},{names[0]},0.1\n")
+                self.assertTrue(torch.cuda.tunable.read_file())
+
+                A = torch.randn(m, k, device=device, dtype=dtype)
+                B = torch.randn(k, n, device=device, dtype=dtype)
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, allow_splitk)
+                # The forbidden solution must be rejected in favor of the untuned path.
+                warning = f"TunableOp: the cuBLASLt solution {re.escape(names[0])} uses a reduction scheme"
+                with self.assertWarnsOnceRegex(UserWarning, warning):
+                    out = torch.mm(A, B)
+                torch.cuda.tunable.enable(False)
+                ref = torch.mm(A, B)
+            finally:
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_bf16
+                torch.cuda.tunable.wildcard_fallback_enable(False)
+        self.assertEqual(out, ref, atol=0, rtol=0, msg=names[0])
+
+    @skipIfRocm
     @dtypes(torch.half)
     def test_cuda_graph_capture_skips_first_tuning_tunableop(self, device, dtype):
         with self._tunableop_ctx():
@@ -11502,6 +11583,92 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
                 torch.cuda.tunable.set_numerical_check_tolerances(True, 1e-5, -1e5)
             with self.assertRaisesRegex(RuntimeError, r"positive"):
                 torch.cuda.tunable.set_numerical_check_tolerances(True, -1e-5, -1e5)
+
+    @dtypes(torch.float16)
+    def test_reuse_pass_flags_python_binding_tunableop(self, device, dtype):
+        # The nearest-match and record-borrowed helpers are private and driven
+        # from Inductor, so this is the only coverage the bindings get. Both
+        # must default to off: an ordinary run never borrows a neighbour's
+        # solution, and never writes results outside a tuning pass.
+        with self._tunableop_ctx():
+            self.assertFalse(torch.cuda.tunable._nearest_match_is_enabled())
+            self.assertFalse(torch.cuda.tunable._record_borrowed_is_enabled())
+
+            # Both are process-global, so a failure between enabling and
+            # disabling them would leave them on for every later test in this
+            # process. The restore has to survive a failed assertion.
+            try:
+                torch.cuda.tunable._nearest_match_enable(True)
+                torch.cuda.tunable._record_borrowed_enable(True)
+                self.assertTrue(torch.cuda.tunable._nearest_match_is_enabled())
+                self.assertTrue(torch.cuda.tunable._record_borrowed_is_enabled())
+            finally:
+                torch.cuda.tunable._nearest_match_enable(False)
+                torch.cuda.tunable._record_borrowed_enable(False)
+
+            self.assertFalse(torch.cuda.tunable._nearest_match_is_enabled())
+            self.assertFalse(torch.cuda.tunable._record_borrowed_is_enabled())
+
+            with self.assertRaisesRegex(RuntimeError, r"bool"):
+                torch.cuda.tunable._nearest_match_enable("yes")
+            with self.assertRaisesRegex(RuntimeError, r"bool"):
+                torch.cuda.tunable._record_borrowed_enable("yes")
+
+    @dtypes(torch.float16)
+    def test_reuse_pass_kill_switch_tunableop(self, device, dtype):
+        # Setting either var to 0 forces borrowing off for the process. Both are
+        # read into a function-local static, so a fresh process is the only way
+        # to exercise them.
+        #
+        # Covers the query accessors. The same kill switch inside LookupNearest
+        # and RecordBorrowed is covered by the EnvKillSwitch case in
+        # cuda_tunable_nearest_test.cpp, which needs no Python binding.
+        import os
+        import subprocess
+        import sys
+
+        script = (
+            "import torch\n"
+            "torch.cuda.tunable._nearest_match_enable(True)\n"
+            "torch.cuda.tunable._record_borrowed_enable(True)\n"
+            "print(torch.cuda.tunable._nearest_match_is_enabled(),\n"
+            "      torch.cuda.tunable._record_borrowed_is_enabled())\n"
+        )
+
+        def run(env_overrides):
+            env = os.environ.copy()
+            # Clear both first: inheriting one already set in the ambient
+            # environment would silently invalidate the control case below.
+            env.pop("PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED", None)
+            env.pop("PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED", None)
+            env.update(env_overrides)
+            out = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=os.path.dirname(__file__),
+                check=True,
+            ).stdout.split()
+            return out[-2], out[-1]
+
+        # Control: without the env vars the enable calls take effect, so a
+        # False below is the kill switch and not some unrelated failure.
+        self.assertEqual(run({}), ("True", "True"))
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "0"}), ("False", "True")
+        )
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED": "0"}), ("True", "False")
+        )
+        # Only "0" vetoes. 1 means "leave it to the pass", which is what the
+        # script then enables, and an unparsable value warns and does the same.
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "1"}), ("True", "True")
+        )
+        self.assertEqual(
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "no"}), ("True", "True")
+        )
 
     @dtypes(torch.float16, torch.float32)
     def test_numerical_check_accuracy_tunableop(self, device, dtype):
@@ -13281,6 +13448,14 @@ class TestGroupedMM(TestCase):
         b = storage.as_strided((2, 8, 8), (2 * stride, 8, 1))
         offs = torch.tensor([1, 2], device=device, dtype=torch.int32)
         self.grouped_mm_helper(a, b, offs, backward=False)
+
+    def test__int8_mm_large_m(self, device):
+        a = torch.randint(-8, 8, (2048, 2048), dtype=torch.float32, device=device)
+        b_int8pack = torch.randint(-128, 128, (2048, 2048), dtype=torch.int8, device=device)
+        b_scales = torch.randint(1, 4, (2048,), dtype=torch.float32, device=device)
+        ref = torch.mm(a.cpu(), b_int8pack.cpu().float().t()) * b_scales.cpu()
+        for _ in range(20):
+            self.assertEqual(torch._weight_int8pack_mm(a, b_int8pack, b_scales), ref)
 
 instantiate_device_type_tests(TestLinalgDevice, globals())
 instantiate_device_type_tests(TestLinalgSVD, globals(), allow_mps=True)
