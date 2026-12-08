@@ -30,6 +30,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.inductor_utils import (
+    GPU_TYPE,
     platform_supports_tensor_descriptor,
     requires_block_ptr,
 )
@@ -629,7 +630,10 @@ class TestNestedLaneSplits(NestedLaneTestCase):
 
 
 # The inline asm strings are PTX or AMDGCN.
-instantiate_device_type_tests(TestNestedAsmLaneInputs, globals(), only_for="cuda")
+# combine_inputs_asm() also has a vISA branch for Intel GPUs.
+instantiate_device_type_tests(
+    TestNestedAsmLaneInputs, globals(), only_for=GPU_TYPE, allow_xpu=True
+)
 
 instantiate_device_type_tests(
     TestRecursiveLaneSplit, globals(), except_for="cpu", allow_xpu=True
