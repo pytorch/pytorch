@@ -584,7 +584,7 @@ class TestTorchDeviceType(TestCase):
             fake.data_ptr()
         self.assertFalse(torch._C._has_storage_data(fake))
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyOn(("cuda", "xpu"))
     @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "COW requires allocation stream metadata")
     def test_has_storage_data_ignores_cow_read_check_in_cuda_graph_capture(self, device):
