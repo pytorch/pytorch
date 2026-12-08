@@ -45,6 +45,7 @@ from torch._prims_common import (
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     get_computation_dtype,
     is_boolean_dtype,
+    is_channels_last_contiguous_or_false,
     is_float_dtype,
     is_integer_dtype,
     Number,
@@ -71,6 +72,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
 from .decomposition import decompositions, get_decompositions
+from .dependencies import Dep, index_vars_squeeze, MemoryDep
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -2659,6 +2661,11 @@ def cat(inputs, dim=0):
             any(should_lower_cat_input(inp) for inp in inputs) and pointwise_uses
         )
 
+        def is_unrealized_pointwise(x):
+            if isinstance(x, (TensorBox, ir.StorageBox)):
+                return is_unrealized_pointwise(unwrap_tensor(x))
+            return isinstance(x, ir.Pointwise)
+
         # horizontal fuse in case all inputs will require a copy kernel anyway.
         # only horizontally fuse pointwise kernels
 
@@ -2686,11 +2693,6 @@ def cat(inputs, dim=0):
             # cat and should not make rotated a multi-consumer input.
             cat_input_nodes = OrderedSet(input_nodes)
 
-            def is_unrealized_pointwise(x):
-                if isinstance(x, (TensorBox, ir.StorageBox)):
-                    return is_unrealized_pointwise(unwrap_tensor(x))
-                return isinstance(x, ir.Pointwise)
-
             for arg, ir_input in zip(input_nodes, inputs):
                 if not hasattr(arg, "users") or len(arg.users) <= 1:
                     continue
@@ -2714,8 +2716,214 @@ def cat(inputs, dim=0):
 
         has_multi_consumers = any_input_has_multi_consumers()
 
+        def realized_by_all_users(node: torch.fx.Node) -> bool:
+            # Views and getitem whose first argument is `node` pass it on. Outputs, ops
+            # like mm and ops with no lowering (they become fallback kernels) realize it.
+            # A view with no users realizes nothing.
+            if not node.users:
+                return False
+
+            for user in node.users:
+                if user.op == "output" or user.target in needs_realized_inputs:
+                    continue
+
+                if not isinstance(user.target, torch._ops.OpOverload):
+                    passes_cat_on = user.target is operator.getitem
+                elif user.target not in lowerings:
+                    continue
+                else:
+                    passes_cat_on = user.target.is_view
+
+                if not (
+                    passes_cat_on
+                    and bool(user.args)
+                    and user.args[0] is node
+                    and realized_by_all_users(user)
+                ):
+                    return False
+
+            return True
+
+        def stores_fuse_on_shared_reads() -> bool:
+            """True if ConcatKernel's stores are expected to fuse into one kernel.
+
+            Example: SwiGLU backward, gate, up and dy [T, F], `cat([d_gate, d_up], 1)`
+
+                pointwise_cat:  1 kernel over [T, 2F], 5 loads, 1 store
+                ConcatKernel:   1 kernel over [T, F], 3 loads, 2 stores
+
+                cat -> mm, cat -> output                ConcatKernel
+                cat -> sum, cat -> add, copy_(cat)      pointwise_cat, fused into the user
+                a, b = x.chunk(2); cat([a + 1, b * 2])  pointwise_cat, no identical read
+                cat([x * s, y * s]), s of shape [F]     pointwise_cat, s is broadcast
+                cat([x + y.t(), x * 2])                 pointwise_cat, y.t() is transposed
+                cat([x.t().sin(), x.t().cos()])         ConcatKernel, same loads
+                cat([x.t().sin(), silu(x.t())])         pointwise_cat, 1 vs 2 loads
+
+            Inputs join through identical full-size deps (same buffer and index) of
+            at least `score_fusion_memory_threshold` bytes, as the scheduler needs.
+            """
+            # Batch-invariant mode keeps pointwise_cat: the byte gates below and a
+            # sibling reduction joining the stores depend on the batch size.
+            if (
+                config.batch_invariant
+                or not is_triton(inputs[0])
+                or recombined
+                or len(inputs) > config.max_fusion_size
+                or not realized_by_all_users(V.current_node)
+            ):
+                return False
+
+            size = inputs[0].get_size()
+            if not all(
+                is_unrealized_pointwise(inp)
+                and V.graph.sizevars.statically_known_list_equals(inp.get_size(), size)
+                for inp in inputs
+            ):
+                return False
+
+            # ConcatKernel stores channels-last if an input is, and then a cat output
+            # that is not channels-last costs a copy.
+            def is_channels_last(node: torch.fx.node.Argument) -> bool:
+                return (
+                    isinstance(node, torch.fx.Node)
+                    and "val" in node.meta
+                    and is_channels_last_contiguous_or_false(node.meta["val"])
+                )
+
+            fx_inputs = V.current_node.args[0]
+            if (
+                isinstance(fx_inputs, list)
+                and any(is_channels_last(arg) for arg in fx_inputs)
+                and not is_channels_last(V.current_node)
+            ):
+                return False
+
+            # Indirect reads (x[idx]) match by index text, not by the loaded elements.
+            all_reads = [inp.get_reads() for inp in inputs]
+            reads_per_input = [
+                OrderedSet(dep for dep in reads if not dep.is_indirect())
+                for reads in all_reads
+            ]
+
+            def is_row_major(dep: Dep) -> bool:
+                if not isinstance(dep, MemoryDep):
+                    return True
+                strides = V.graph.sizevars.stride_hints(dep.index, dep.var_names)
+                # `abs` in this module is the aten.abs lowering.
+                nonzero = [operator.abs(stride) for stride in strides if stride != 0]
+                return nonzero == sorted(nonzero, reverse=True)
+
+            def load_strides(inp: TensorBox) -> list[list[int]]:
+                """Strides of each of `inp`'s loads, in load order, repeats included.
+
+                Example: x of shape [128, 64], so x.t() has strides [1, 64]
+
+                    x.t().sin()   -> [[1, 64]]
+                    silu(x.t())   -> [[1, 64], [1, 64]]
+                """
+                loader_args, var_ranges = index_vars_squeeze(size)
+                strides = []
+
+                class RecordLoadStrides(V.MockHandler):  # type: ignore[name-defined]
+                    def load(self, name: str, index: sympy.Expr) -> str:
+                        index = sympy.sympify(index)
+                        strides.append(
+                            V.graph.sizevars.stride_hints(index, [*var_ranges])
+                        )
+                        return super().load(name, index)
+
+                with (
+                    V.set_ops_handler(RecordLoadStrides()),
+                    patch.object(ir.FlexibleLayout, "allow_indexing", True),
+                ):
+                    inp.make_loader()(*loader_args)
+                return strides
+
+            # Every input must get the same loop order and tiling, so the scheduler
+            # matches their reads without reordering loops. Row-major reads give that.
+            # Otherwise the inputs must load with the same strides in the same order:
+            # `pick_loop_order` votes once per load; tiling breaks ties by read order.
+            if not all(is_row_major(dep) for dep in itertools.chain(*reads_per_input)):
+                # A gather's index (x[idx]) has no strides to compare.
+                if any(dep.is_indirect() for dep in itertools.chain(*all_reads)):
+                    return False
+
+                first_load_strides = load_strides(inputs[0])
+                if any(load_strides(inp) != first_load_strides for inp in inputs[1:]):
+                    return False
+
+            # Broadcast reads ([F] scale) don't join inputs: they save too little for
+            # Scheduler.can_fusion_increase_peak_memory, which then refuses the fusion.
+            numel = sympy_product(size)
+            full_reads_per_input = [
+                OrderedSet(
+                    dep
+                    for dep in reads
+                    if V.graph.sizevars.statically_known_equals(dep.get_numel(), numel)
+                )
+                for reads in reads_per_input
+            ]
+
+            # Grow one fused group as the scheduler does: an input joins once it
+            # shares enough identical reads with the inputs already in the group.
+            group_reads, *pending_reads = full_reads_per_input
+            while pending_reads:
+                shared_bytes = [
+                    sum(V.graph.get_dep_size_hint(dep) for dep in group_reads & reads)
+                    for reads in pending_reads
+                ]
+                if max(shared_bytes) < config.score_fusion_memory_threshold:
+                    return False
+                joining = shared_bytes.index(max(shared_bytes))
+                group_reads = group_reads | pending_reads.pop(joining)
+
+            # Scheduler.can_fusion_increase_peak_memory refuses a fusion that keeps
+            # private computed buffers alive with over 32x as many elements as the
+            # bytes the fusion shares.
+            # TODO: check shared bytes per input pair; a 3+-input cat where inputs
+            # share different tensors with each partner can still split if each
+            # reads a narrow slice of a large single-use buffer.
+            names_per_input = [
+                OrderedSet(dep.name for dep in reads) for reads in all_reads
+            ]
+            for index in range(len(inputs)):
+                other_reads = OrderedSet(
+                    dep
+                    for other_index, other in enumerate(reads_per_input)
+                    if other_index != index
+                    for dep in other
+                )
+                shared_with_others = sum(
+                    V.graph.get_dep_size_hint(dep)
+                    for dep in full_reads_per_input[index] & other_reads
+                )
+                other_names = OrderedSet(
+                    name
+                    for other_index, names in enumerate(names_per_input)
+                    if other_index != index
+                    for name in names
+                )
+                # Graph inputs (not in name_to_buffer) can't be reused by the scheduler.
+                private_numel = sum(
+                    V.graph.sizevars.optimization_hint(
+                        V.graph.get_numel(name), fallback=0
+                    )
+                    for name in names_per_input[index] - other_names
+                    if name in V.graph.name_to_buffer
+                )
+                if private_numel > 32 * shared_with_others:
+                    return False
+
+            # Count every read buffer, gathered tables included, as the scheduler does.
+            max_buffers = config.max_fusion_unique_io_buffers
+            read_names = OrderedSet(dep.name for reads in all_reads for dep in reads)
+            return max_buffers is None or len(read_names) + len(inputs) <= max_buffers
+
         horizontal_fuse_cat = (
-            all(should_lower_cat_input(inp) for inp in inputs) and not fusable_reduction
+            all(should_lower_cat_input(inp) for inp in inputs)
+            and not fusable_reduction
+            and not stores_fuse_on_shared_reads()
         )
 
         if not has_multi_consumers and (fuse_pointwise_use or horizontal_fuse_cat):
