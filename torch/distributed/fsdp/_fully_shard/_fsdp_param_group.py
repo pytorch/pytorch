@@ -526,19 +526,19 @@ class FSDPParamGroup:
             )
 
     def _init_parameter_major_output(self) -> torch.Tensor | None:
-        comm, mesh_info = self._all_gather_comm, self.mesh_info
-        if (
-            not comm.supports_parameter_major_output
-            or self._use_post_forward_mesh
-            or not isinstance(mesh_info, FSDPMeshInfo)
-            or mesh_info.shard_mesh_size == 1
-            # Built from FSDP's own storage at the first all-gather
-            or hasattr(self.fsdp_params[0], "_unsharded_param")
-        ):
+        comm, params, mesh_info = (
+            self._all_gather_comm,
+            self.fsdp_params,
+            self.mesh_info,
+        )
+        if not comm.supports_parameter_major_output or self._use_post_forward_mesh:
             return None
+        if not isinstance(mesh_info, FSDPMeshInfo) or mesh_info.shard_mesh_size == 1:
+            return None  # FSDP never calls the all-gather comm
+        if hasattr(params[0], "_unsharded_param"):
+            return None  # already built from FSDP's own storage
         # Parameters can view the output only where the collective writes their
         # unsharded data: plain Shard(0) of one dtype (mixed dtypes pack as uint8)
-        params = self.fsdp_params
         dtypes = {p.param_dtype or p.orig_dtype for p in params}
         if len(dtypes) != 1 or any(p.fsdp_placement.dim != 0 for p in params):
             return None
