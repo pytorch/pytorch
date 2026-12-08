@@ -2,6 +2,7 @@
 
 import contextlib
 import functools
+import gc
 import hashlib
 import json
 import math
@@ -48,6 +49,7 @@ from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
+from torch._inductor.runtime.benchmarking import InductorBenchmarker
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -2095,11 +2097,25 @@ class TestCachingAutotunerPlugin(TestCase):
         self.assertEqual(revived._plugins, [])
 
 
+class _FakeCudaTensor(torch.Tensor):
+    # A CPU tensor that reports a CUDA device, to run the CPU-copy rule without a GPU.
+    @property
+    # pyrefly: ignore [bad-override]
+    def device(self):
+        return torch.device("cuda")
+
+
 class TestArgumentCloneAndRestore(TestCase):
+    """Autotuning keeps mutated args intact: GPU clones, or a CPU copy and restore."""
+
     # Our tensor is large enough. If a unexpected copy happens, the
     # peak memory increase should be larger than tolerance and the test
     # will fail.
     MEM_TOLERANCE = int(256 * 1e6)
+
+    # L2 flush buffer of the benchmarker that _cpu_copies_per_bench pins.
+    # _make_kernel_args sizes the kernel args from it.
+    FLUSH_BUFFER_SIZE = 64 * 1024 * 1024
 
     def _create_caching_autotuner(self):
         args = TestTritonHeuristics._get_cos_kernel_caching_autotuner_args()
@@ -2174,6 +2190,282 @@ class TestArgumentCloneAndRestore(TestCase):
         self.assertTrue(arg.storage_offset() > 0)
 
         self._do_test(arg)
+
+    @staticmethod
+    def _make_autotuner_with_three_configs(mutated_arg_names):
+        args = TestTritonHeuristics._get_cos_kernel_caching_autotuner_args()
+        args["configs"] = [
+            triton.Config({"XBLOCK": 16}, num_warps=1),
+            triton.Config({"XBLOCK": 32}, num_warps=1),
+            triton.Config({"XBLOCK": 64}, num_warps=2),
+        ]
+        args["mutated_arg_names"] = mutated_arg_names
+        args["inductor_meta"] = {**args["inductor_meta"], "grid_type": "Grid1D"}
+        autotuner = CachingAutotuner(**args)
+        autotuner.precompile()
+        return autotuner
+
+    @classmethod
+    def _make_kernel_args(cls, in_ptr0_size=3 / 4, out_ptr0_size=3 / 4):
+        """Make the cos kernel's args, sized as fractions of FLUSH_BUFFER_SIZE.
+
+        Example: the defaults (3/4, 3/4) -> each tensor fits in the flush buffer; the two
+        together don't.
+        """
+        in_ptr0, out_ptr0 = (
+            torch.randn(
+                int(cls.FLUSH_BUFFER_SIZE * size) // 4,
+                dtype=torch.float32,
+                device=GPU_TYPE,
+            )
+            for size in (in_ptr0_size, out_ptr0_size)
+        )
+        return in_ptr0, out_ptr0, 16
+
+    @classmethod
+    def _cpu_copies_per_bench(cls, autotuner, run):
+        """Run `run()` with no room for a GPU clone under the peak memory, and list each
+        bench() call that launched the kernel, with the mutated args it restored from a
+        CPU copy instead of cloning, in order. The last entry is what its timing used.
+
+        Example: [(config0, [["in_ptr0"], []]), (config1, [[]])] means config 0 first
+        restored in_ptr0 from CPU, then was timed with a clone, like config 1.
+        """
+        records = []
+        bench = autotuner.bench
+        maybe_clone_args = autotuner.maybe_clone_args
+
+        def record_bench(launcher, *args, **kwargs):
+            # Stays empty if bench() skips the config without launching it.
+            records.append((launcher.config, []))
+            return bench(launcher, *args, **kwargs)
+
+        def record_clone(exclude, *args, **kwargs):
+            copies_per_call = records[-1][1]
+            if not copies_per_call or copies_per_call[-1] != sorted(exclude):
+                copies_per_call.append(sorted(exclude))
+            return maybe_clone_args(exclude, *args, **kwargs)
+
+        # Pin the flush buffer size: it depends on the GPU and on the benchmarker that
+        # config.use_experimental_benchmarker picks.
+        benchmarker = InductorBenchmarker()
+        benchmarker.__dict__["L2_cache_size"] = cls.FLUSH_BUFFER_SIZE
+
+        # Free garbage first: freeing it after the reset would make room under the peak.
+        gc.collect()
+        torch.get_device_module(GPU_TYPE).reset_peak_memory_stats()
+        with (
+            patch("torch._inductor.runtime.triton_heuristics.benchmarker", benchmarker),
+            patch.object(autotuner, "bench", record_bench),
+            patch.object(autotuner, "maybe_clone_args", record_clone),
+        ):
+            run()
+        return [(config, copies) for config, copies in records if copies]
+
+    @requires_gpu_with_enough_memory(1e9)
+    def test_configs_timed_with_same_copies_of_mutated_args(self):
+        # Each benchmark raises the peak memory (its L2 flush buffer), which makes room
+        # to clone args that the first benchmarked config restored from a CPU copy.
+        # arg_sizes: in_ptr0 and out_ptr0, as fractions of the flush buffer.
+        for case, mutated_arg_names, arg_sizes, first_config_spills, cpu_copies in (
+            ("one arg", ["in_ptr0"], (3 / 4, 3 / 4), False, []),
+            ("two args", ["in_ptr0", "out_ptr0"], (3 / 4, 3 / 4), False, []),
+            # in_ptr0 never fits next to the flush buffer and the out_ptr0 clone.
+            (
+                "two args of different sizes",
+                ["in_ptr0", "out_ptr0"],
+                (5 / 4, 3 / 4),
+                False,
+                ["in_ptr0"],
+            ),
+            ("first config spills registers", ["in_ptr0"], (3 / 4, 3 / 4), True, []),
+        ):
+            num_timed_configs = 2 if first_config_spills else 3
+            with self.subTest(case):
+                autotuner = self._make_autotuner_with_three_configs(mutated_arg_names)
+                if first_config_spills:
+                    autotuner.launchers[0].n_spills = 10**6
+                kernel_args = self._make_kernel_args(*arg_sizes)
+
+                records = self._cpu_copies_per_bench(
+                    autotuner, lambda: autotuner.benchmark_all_configs(*kernel_args)
+                )
+                first_copies = records[0][1][0]
+                timed_copies = [copies[-1] for _, copies in records]
+                # The first config that launches has no room, so it starts from CPU copies.
+                self.assertEqual(first_copies, mutated_arg_names)
+                # Every config is timed with the same CPU copies.
+                self.assertEqual(timed_copies, [cpu_copies] * num_timed_configs)
+
+    @requires_gpu_with_enough_memory(1e9)
+    def test_coordinate_descent_compares_timings_with_same_copies(self):
+        # Coordinate descent compares a new config with its baseline, whose timing
+        # benchmark_all_configs may have cached.
+        neighbour = triton.Config({"XBLOCK": 128}, num_warps=4)
+        for benchmark_all_configs_first in (False, True):
+            with self.subTest(benchmark_all_configs_first=benchmark_all_configs_first):
+                autotuner = self._make_autotuner_with_three_configs(["in_ptr0"])
+                baseline = autotuner.launchers[0].config
+                kernel_args = self._make_kernel_args()
+
+                def autotune(func, baseline_config, baseline_timing):
+                    for config in (baseline_config, neighbour):
+                        autotuner.coordesc_tuner.call_func(func, config)
+                    return baseline_config
+
+                def run():
+                    if benchmark_all_configs_first:
+                        autotuner.benchmark_all_configs(*kernel_args)
+                    with patch.object(autotuner.coordesc_tuner, "autotune", autotune):
+                        autotuner._coordinate_descent_tuning(
+                            autotuner.launchers[0], *kernel_args
+                        )
+
+                records = self._cpu_copies_per_bench(autotuner, run)
+                self.assertEqual(records[0][1][0], ["in_ptr0"])
+                # The last bench of a config produced the timing coordinate descent used.
+                timed_copies = {
+                    triton_config_to_hashable(config): copies[-1]
+                    for config, copies in records
+                }
+                self.assertEqual(
+                    timed_copies[triton_config_to_hashable(baseline)],
+                    timed_copies[triton_config_to_hashable(neighbour)],
+                )
+
+    @requires_gpu_with_enough_memory(1e9)
+    def test_benchmark_all_configs_with_fewer_than_two_configs(self):
+        # One bench() call and one CPU snapshot per config. bench() still times the
+        # one config twice: with the CPU copy, then with a clone.
+        for num_launchers in (0, 1):
+            with self.subTest(num_launchers=num_launchers):
+                autotuner = self._make_autotuner_with_three_configs(["in_ptr0"])
+                autotuner.launchers = autotuner.launchers[:num_launchers]
+                kernel_args = self._make_kernel_args()
+                snapshots = []
+                copy_args_to_cpu = autotuner.copy_args_to_cpu_if_needed
+
+                def record_snapshot(*args, **kwargs):
+                    cpu_copies = copy_args_to_cpu(*args, **kwargs)
+                    if cpu_copies:
+                        snapshots.append(sorted(cpu_copies))
+                    return cpu_copies
+
+                with patch.object(
+                    autotuner, "copy_args_to_cpu_if_needed", record_snapshot
+                ):
+                    records = self._cpu_copies_per_bench(
+                        autotuner, lambda: autotuner.benchmark_all_configs(*kernel_args)
+                    )
+                self.assertEqual(len(records), num_launchers)
+                self.assertEqual(snapshots, [["in_ptr0"]] * num_launchers)
+
+    @staticmethod
+    def _bench_with_fake_memory(arg_sizes, num_configs=1, timing=1.0, busy_reads=False):
+        """Run bench() on CPU once per config, with fake memory counters and a fake
+        benchmarker that runs the kernel once next to a 128-byte flush buffer.
+        busy_reads: every other read of the memory in use sees 1 KiB more (no room).
+
+        Example: arg_sizes [100, 100] (bytes) returns the args each benchmark restored
+        from a CPU copy, per config, and the args copied to CPU, in order:
+            [[["in_out_ptr0", "in_out_ptr1"], ["in_out_ptr1"], []]],
+            ["in_out_ptr0", "in_out_ptr1"]
+        """
+        arg_names = [f"in_out_ptr{i}" for i in range(len(arg_sizes))]
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.fn = types.SimpleNamespace(arg_names=arg_names)
+        autotuner.mutated_arg_names = arg_names
+        autotuner.reset_to_zero_arg_names = []
+        autotuner.optimize_mem = True
+        autotuner.custom_kernel = False
+        autotuner.inductor_meta = {}
+        autotuner.device_props = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+        autotuner.benchmark_failure_reasons = {}
+        autotuner.get_device_interface = MagicMock()
+        args = [
+            torch.zeros(size, dtype=torch.int8).as_subclass(_FakeCudaTensor)
+            for size in arg_sizes
+        ]
+
+        memory = types.SimpleNamespace(allocated=0, peak=0, num_reads=0)
+        cpu_copies_per_benchmark = []
+        copied_to_cpu = []
+
+        def memory_allocated():
+            memory.num_reads += 1
+            busy = busy_reads and memory.num_reads % 2 == 1
+            return memory.allocated + (1024 if busy else 0)
+
+        # The real copy pins host memory, which needs a GPU.
+        def copy_args_to_cpu(*args, **kwargs):
+            without_room = autotuner._mutated_args_without_clone_room(*args, **kwargs)
+            copied_to_cpu.extend(name for name, _ in without_room)
+            return {name: (arg, arg.clone()) for name, arg in without_room}
+
+        def clone_args(cpu_copies, *args, **kwargs):
+            cpu_copies_per_benchmark[-1].append(sorted(cpu_copies))
+            clones_size = sum(
+                arg.nbytes
+                for name, arg in zip(arg_names, args)
+                if name not in cpu_copies
+            )
+            memory.peak = max(memory.peak, memory.allocated + clones_size)
+            return CachingAutotuner.maybe_clone_args(
+                autotuner, cpu_copies, *args, **kwargs
+            )
+
+        def benchmark(fn, device, **kwargs):
+            if len(cpu_copies_per_benchmark[-1]) > 10:
+                raise RuntimeError("bench() keeps timing the same config")
+            memory.allocated += 128
+            memory.peak = max(memory.peak, memory.allocated)
+            fn()
+            memory.allocated -= 128
+            return timing
+
+        autotuner.copy_args_to_cpu_if_needed = copy_args_to_cpu
+        autotuner.maybe_clone_args = clone_args
+        with (
+            patch.multiple(
+                "torch.accelerator",
+                current_accelerator=lambda: torch.device("cuda"),
+                memory_allocated=memory_allocated,
+                max_memory_allocated=lambda: memory.peak,
+            ),
+            patch(
+                "torch._inductor.runtime.triton_heuristics.benchmarker.benchmark",
+                benchmark,
+            ),
+        ):
+            for _ in range(num_configs):
+                cpu_copies_per_benchmark.append([])
+                autotuner.bench(MagicMock(n_spills=None), *args)
+        return cpu_copies_per_benchmark, copied_to_cpu
+
+    def test_bench_with_fake_memory_counters(self):
+        # Arg sizes are in bytes, next to the fake benchmarker's 128-byte flush buffer.
+        with self.subTest("args of different sizes, three configs"):
+            cpu_copies, _ = self._bench_with_fake_memory([150, 60], num_configs=3)
+            # in_out_ptr0 never fits next to the flush buffer and the in_out_ptr1 clone.
+            timed_copies = [per_config[-1] for per_config in cpu_copies]
+            self.assertEqual(timed_copies, [["in_out_ptr0"]] * 3)
+
+        with self.subTest("memory in use changes between reads"):
+            cpu_copies, _ = self._bench_with_fake_memory([60], busy_reads=True)
+            self.assertEqual(cpu_copies, [[["in_out_ptr0"], []]])
+
+        with self.subTest("invalid config"):
+            cpu_copies, _ = self._bench_with_fake_memory([60], timing=float("inf"))
+            self.assertEqual(cpu_copies, [[["in_out_ptr0"]]])
+
+        with self.subTest("fewer CPU copies reuse the first snapshot"):
+            cpu_copies, copied_to_cpu = self._bench_with_fake_memory([100, 100])
+            self.assertEqual(
+                cpu_copies, [[["in_out_ptr0", "in_out_ptr1"], ["in_out_ptr1"], []]]
+            )
+            self.assertEqual(copied_to_cpu, ["in_out_ptr0", "in_out_ptr1"])
 
 
 class TestDumpLaunchTensors(TestCase):
