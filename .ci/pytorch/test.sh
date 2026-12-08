@@ -460,14 +460,14 @@ test_editable() {
   python -m pip uninstall -y torch
   git submodule sync && git submodule update --init --recursive
   time WERROR=1 python -m pip install --no-build-isolation --no-deps -v -e .
-  sccache --show-stats || true
+  print_sccache_stats
   # From test/, where the checkout is not on sys.path: the Python sources must still come
   # from the checkout and the extension module from the install tree.
   (cd test && python -c 'import os, sys, torch; real = os.path.realpath; print(torch.__file__, torch._C.__file__); sys.exit(0 if real(torch.__file__) == real("../torch/__init__.py") and "/build/install/" in real(torch._C.__file__) else "torch is not installed editable")')
   # Suites that resolve installed files (helpers, cpp_extension, package data) plus the
-  # public-API import sweep. test_fx and test_license are here for #195891: the torchbind
-  # library is still found only through the build/lib fallback and the dist-info license
-  # test skips itself, so both start testing the layout once that issue is fixed.
+  # public-API import sweep. test_fx (torchbind test library) and test_license (dist-info
+  # licenses) exercise the lookups fixed for #195891 but would not fail if they regressed:
+  # find_library_location falls back to build/lib and the dist-info test skips itself.
   # The list is the point of the job, so TD must not trim it.
   export NO_TD=1
   time python test/run_test.py --include \
@@ -2549,17 +2549,9 @@ EOF
   # shellcheck disable=SC1091
   . venv/bin/activate
 
-  local fetch_submodules="${REPO_DIR}/.github/actions/checkout-pytorch/fetch-submodules.sh"
-
   # build torch at the base commit to generate a base function schema for comparison
   git reset --hard "${SHA_TO_COMPARE}"
-  git submodule sync
-  # The base commit may predate fetch-submodules.sh.
-  if [[ -f "${fetch_submodules}" ]]; then
-    bash "${fetch_submodules}" tree:0
-  else
-    git submodule update --init --recursive
-  fi
+  git submodule sync && git submodule update --init --recursive
   echo "::group::Installing Torch From Base Commit"
   python -m pip install -r requirements.txt
   # shellcheck source=./common-build.sh
@@ -2574,7 +2566,7 @@ EOF
   python dump_all_function_schemas.py --filename nightly_schemas.txt
 
   git reset --hard "${SHA1}"
-  git submodule sync && bash "${fetch_submodules}" tree:0
+  git submodule sync && git submodule update --init --recursive
   deactivate
   rm -r "${REPO_DIR}/venv" "${REPO_DIR}/base_dist"
   pip show torch

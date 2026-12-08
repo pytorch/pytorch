@@ -117,7 +117,7 @@ from .exc import (
     UserError,
 )
 from .funcname_cache import get_funcname
-from .guards import GuardBuilder, install_guard
+from .guards import GuardBuilder, install_guard, strip_local_scope
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
@@ -227,6 +227,7 @@ from .variables.object_protocol import (
     pyexception_class_check,
     pyexception_instance_check,
     pyiter_send,
+    pyobject_format,
     pysequence_contains,
     type_is_immutable,
 )
@@ -4473,41 +4474,13 @@ class InstructionTranslatorBase(
             return
 
         value = self._convert_value(value, flags & 0x03)
-
-        # For plain f"{obj}" (no conversion, empty format spec, default
-        # __format__), eagerly evaluate str() via generic_str to capture
-        # the current symbolic state.  This avoids deferring to
-        # StringFormatVariable whose reconstruct runs before mutations
-        # are replayed in the epilogue.
-        # Skip when __format__ is overridden since format(obj, "") may
-        # differ from str(obj) in that case.
-        if (
-            (flags & 0x03) == 0
-            and fmt_spec.is_python_constant()
-            and fmt_spec.as_python_constant() == ""
-        ):
-            realized = value.realize()
-            try:
-                py_type = realized.python_type()
-            except NotImplementedError:
-                py_type = None
-            if py_type is not None and py_type.__format__ is object.__format__:
-                try:
-                    from .variables.object_protocol import generic_str
-
-                    str_result = generic_str(self, realized)
-                    self.push(str_result)
-                    return
-                except Unsupported:
-                    if self.output.should_exit:
-                        raise
-
-        fmt_var = VariableTracker.build(
-            self, "{:" + fmt_spec.as_python_constant() + "}"
-        )
-
-        format_fn = VariableTracker.build(self, str.format)
-        self.call_function(format_fn, [fmt_var, value], {})
+        try:
+            self.push(pyobject_format(self, value, fmt_spec))
+        except Unsupported:
+            if self.output.should_exit:
+                raise
+            fmt = "{:" + fmt_spec.as_python_constant() + "}"
+            self.push(variables.StringFormatVariable.create(self, fmt, [value], {}))
 
     @break_graph_if_unsupported(
         push=True,
@@ -4673,9 +4646,33 @@ class InstructionTranslatorBase(
                     except NotImplementedError:
                         pass
                 if observes_order:
-                    v.install_dict_order_guard(self)
+                    name = strip_local_scope(v.source.name) if v.source else "mapping"
+                    v.install_dict_order_guard(
+                        self,
+                        recompile_hint=(
+                            f"`{name}` was expanded into keyword arguments for a "
+                            "receiver that can observe **kwargs order or the order "
+                            "of argument errors. Reordering the same names changes "
+                            "that observed sequence, even though valid ordinary "
+                            "named parameters still bind by name. If possible, "
+                            "pass the arguments explicitly, such as "
+                            '`target(x, a=d["a"])` instead of expanding `**d`; '
+                            "otherwise preserve the mapping's key order."
+                        ),
+                    )
                 else:
-                    v.install_dict_keys_match_guard()
+                    name = strip_local_scope(v.source.name) if v.source else "mapping"
+                    v.install_dict_keys_match_guard(
+                        recompile_hint=(
+                            f"`{name}` was expanded into keyword arguments for this "
+                            "call. An added or removed name can change argument "
+                            "binding or its errors, so the old call cannot be "
+                            "reused. This receiver binds ordinary named parameters "
+                            "by name and does not observe keyword order; if "
+                            "possible, pass the arguments explicitly, such as "
+                            '`target(x, a=d["a"])` instead of expanding `**d`.'
+                        )
+                    )
                 side_effects = self.output.side_effects
                 if any(
                     cls in side_effects
