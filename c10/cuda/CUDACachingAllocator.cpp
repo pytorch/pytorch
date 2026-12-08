@@ -1385,9 +1385,6 @@ struct PrivatePool {
   // cudaMalloc_count drop to zero, we can delete this PrivatePool from
   // graph_pools.
   int cudaMalloc_count{0};
-  // While set, an allocation routed here that finds no free block is served
-  // as if no pool were routed; see setNoGrow.
-  bool no_grow{false};
   // Instead of maintaining private BlockPools here, I could stuff all blocks
   // (private or no) into the top-level large_blocks and small_blocks, and
   // distinguish private blocks by adding a "pool id" check above the stream
@@ -1609,6 +1606,18 @@ class DeviceCachingAllocator {
   // whether they came from graph_pools or one of the BlockPools above.
   ska::flat_hash_set<Block*> active_blocks;
 
+  struct AllocationScope {
+    explicit AllocationScope(std::function<bool(cudaStream_t)> filter)
+        : filter(std::move(filter)) {}
+    bool operator()(cudaStream_t stream) const {
+      return filter(stream);
+    }
+    std::function<bool(cudaStream_t)> filter;
+    // Set by beginBorrowFromPool: allocations routed by this scope search the
+    // pool's free blocks under this stream.
+    std::optional<cudaStream_t> borrow_stream;
+  };
+
   // Active pool-diversion scopes. Each entry routes allocations matching
   // its filter into a private mempool. Populated by beginAllocateToPool /
   // endAllocateToPool from any caller that wants such routing — including
@@ -1617,8 +1626,7 @@ class DeviceCachingAllocator {
   // try_mempool_fallback. Note: a non-empty list does NOT imply an active
   // CUDA stream capture; for that, see capture_tracker_ below.
   // Most of the time it's empty, so malloc can short-circuit on the hot path.
-  std::vector<std::pair<MempoolId_t, std::function<bool(cudaStream_t)>>>
-      allocation_scopes_;
+  std::vector<std::pair<MempoolId_t, AllocationScope>> allocation_scopes_;
 
   // Graph-specific capture state. CCA retains ownership of allocator Blocks.
   CUDAGraphMemory::CaptureTracker capture_tracker_;
@@ -1924,17 +1932,20 @@ class DeviceCachingAllocator {
     prepare_for_malloc(context, stream, has_active_captures);
 
     size_t size = round_size(orig_size);
-    auto& pool = get_pool(size, stream);
+    std::optional<cudaStream_t> borrow_stream;
+    auto& pool = get_pool(size, stream, &borrow_stream);
     const size_t alloc_size = get_allocation_size(size);
     bool active_user_pool =
         pool.owner_PrivatePool && pool.owner_PrivatePool->allocator();
+    // A borrowed pool's free blocks are searched under its stream.
+    cudaStream_t search_stream = borrow_stream.value_or(block_reuse_stream);
     // The expandable segments are only active on the default pool.
     bool is_expandable_segments_active =
         CUDAAllocatorConfig::expandable_segments() && !active_user_pool;
     AllocParams params(
         device_id,
         size,
-        block_reuse_stream,
+        search_stream,
         &pool,
         alloc_size,
         is_expandable_segments_active);
@@ -1947,10 +1958,9 @@ class DeviceCachingAllocator {
         // Trigger callbacks and retry search
         || (trigger_free_memory_callbacks(params) && get_free_block(params));
 
-    // A no-grow pool's allocation that finds no free block is served as if no
-    // pool were routed.
-    if (!block_found && pool.owner_PrivatePool &&
-        pool.owner_PrivatePool->no_grow) {
+    // A borrowed pool's allocation that finds no free block is allocated as if
+    // no pool were routed: a borrow never grows the pool.
+    if (!block_found && borrow_stream) {
       BlockPool& default_pool =
           size <= kSmallSize ? small_blocks : large_blocks;
       params = AllocParams(
@@ -2338,6 +2348,14 @@ class DeviceCachingAllocator {
     bool active_pool = params.pool->owner_PrivatePool;
     if (!active_pool) {
       for (MempoolId_t mempool_id : use_on_oom_pools) {
+        // Allocations are already routed to it (e.g. it is borrowed): routing
+        // to it again would fail.
+        if (std::any_of(
+                allocation_scopes_.begin(),
+                allocation_scopes_.end(),
+                [&](const auto& entry) { return entry.first == mempool_id; })) {
+          continue;
+        }
         auto tid = std::this_thread::get_id();
         auto filter = [tid](cudaStream_t) {
           return std::this_thread::get_id() == tid;
@@ -3406,67 +3424,44 @@ class DeviceCachingAllocator {
     no_split_pools.insert(mempool_id);
   }
 
-  void setNoGrow(MempoolId_t mempool_id, bool no_grow) {
+  // See CUDAAllocator::beginBorrowFromPool.
+  void beginBorrowFromPool(
+      MempoolId_t mempool_id,
+      cudaStream_t pool_stream,
+      std::function<bool(cudaStream_t)> filter) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    auto it = graph_pools.find(mempool_id);
-    TORCH_CHECK(it != graph_pools.end(), "setNoGrow: unknown pool");
-    it->second->no_grow = no_grow;
-  }
-
-  size_t setPoolStream(MempoolId_t mempool_id, cudaStream_t stream) {
-    auto context = maybeGatherContext(RecordContext::STATE);
-    std::lock_guard<std::recursive_mutex> lock(mutex);
-    // A capture may be allocating from the pool under its current stream.
     TORCH_CHECK(
         !capture_tracker_.hasActiveCaptures(),
-        "setPoolStream: not allowed while a CUDA graph capture is underway");
+        "beginBorrowFromPool: not allowed while a CUDA graph capture is underway");
     auto it = graph_pools.find(mempool_id);
-    TORCH_CHECK(it != graph_pools.end(), "setPoolStream: unknown pool");
-    // A block freed while another stream still used it (recordStream) waits
-    // on an event, in no free list: wait for those uses, so it is free and
-    // moves with its segment.
-    if (!cuda_events.empty()) {
-      synchronize_and_free_events(context, it->second.get());
+    TORCH_CHECK(it != graph_pools.end(), "beginBorrowFromPool: unknown pool");
+    TORCH_CHECK(
+        it->second->use_count > 0,
+        "beginBorrowFromPool: the pool has been released");
+    TORCH_CHECK(
+        !it->second->allocator(),
+        "beginBorrowFromPool: a pool with a custom allocator can't be borrowed");
+    for (const auto& [pool_id, scope] : allocation_scopes_) {
+      TORCH_CHECK(
+          pool_id != mempool_id,
+          "beginBorrowFromPool: the pool is already borrowed or allocated to");
     }
-    size_t free_bytes = 0;
-    for (BlockPool* pool :
-         {&it->second->small_blocks, &it->second->large_blocks}) {
-      free_bytes += retag_segments_with_free_blocks(*pool, stream);
-    }
-    return free_bytes;
+    beginAllocateToPool(mempool_id, std::move(filter));
+    allocation_scopes_.back().second.borrow_stream = pool_stream;
   }
 
-  // Moves the mapped blocks of every segment of `pool` that has a free block
-  // to `stream`. Blocks of a segment share a stream (try_merge_blocks doesn't
-  // check it), so whole segments move. Unmapped blocks and expandable
-  // segments keep theirs: they are only used to grow the pool. Returns the
-  // bytes of the free blocks.
-  size_t retag_segments_with_free_blocks(BlockPool& pool, cudaStream_t stream) {
-    const std::vector<Block*> free_blocks(
-        pool.blocks.begin(), pool.blocks.end());
-    size_t free_bytes = 0;
-    for (Block* block : free_blocks) {
-      pool.erase_from_blocks(block);
-      free_bytes += block->size;
-    }
-    for (Block* block : free_blocks) {
-      if (block->stream == stream) {
-        continue; // its segment is done
-      }
-      Block* head = block;
-      while (head->prev) {
-        head = head->prev;
-      }
-      for (Block* b = head; b; b = b->next) {
-        if (b->mapped) {
-          b->stream = stream;
-        }
-      }
-    }
-    for (Block* block : free_blocks) {
-      pool.insert_into_blocks(block);
-    }
-    return free_bytes;
+  // See CUDAAllocator::endBorrowFromPool.
+  void endBorrowFromPool(MempoolId_t mempool_id) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto it = std::find_if(
+        allocation_scopes_.begin(),
+        allocation_scopes_.end(),
+        [&](const auto& entry) { return entry.first == mempool_id; });
+    TORCH_CHECK(
+        it != allocation_scopes_.end() && it->second.borrow_stream,
+        "endBorrowFromPool: the pool isn't borrowed");
+    endAllocateToPool(mempool_id);
+    releasePool(mempool_id);
   }
 
   // See Note [Interaction with CUDA graph capture]
@@ -4270,7 +4265,12 @@ class DeviceCachingAllocator {
         cudaStreamCaptureStatusNone;
   }
 
-  BlockPool& get_pool(size_t size, cudaStream_t stream) {
+  // If a private pool is routed and `borrow_stream` isn't null, sets
+  // *borrow_stream to the borrow stream of the scope that routed it, if any.
+  BlockPool& get_pool(
+      size_t size,
+      cudaStream_t stream,
+      std::optional<cudaStream_t>* borrow_stream = nullptr) {
     // allocation_scopes_ tracks active mempool diversions (real captures or
     // user-managed pools via use_mem_pool / NCCL registration / inductor
     // warmup). When non-empty we route allocations into the matching private
@@ -4281,6 +4281,9 @@ class DeviceCachingAllocator {
         if (scope(stream)) {
           auto it1 = graph_pools.find(pool_id);
           TORCH_INTERNAL_ASSERT(it1 != graph_pools.end());
+          if (borrow_stream) {
+            *borrow_stream = scope.borrow_stream;
+          }
           if (size <= kSmallSize) {
             return it1->second->small_blocks;
           } else {
@@ -5747,19 +5750,20 @@ class NativeCachingAllocator : public CUDAAllocator {
     device_allocator[device]->setNoSplit(std::move(mempool_id));
   }
 
-  void setNoGrow(c10::DeviceIndex device, MempoolId_t mempool_id, bool no_grow)
-      override {
-    assertValidDevice(device);
-    device_allocator[device]->setNoGrow(std::move(mempool_id), no_grow);
-  }
-
-  size_t setPoolStream(
+  void beginBorrowFromPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      cudaStream_t stream) override {
+      cudaStream_t pool_stream,
+      std::function<bool(cudaStream_t)> filter) override {
     assertValidDevice(device);
-    return device_allocator[device]->setPoolStream(
-        std::move(mempool_id), stream);
+    device_allocator[device]->beginBorrowFromPool(
+        std::move(mempool_id), pool_stream, std::move(filter));
+  }
+
+  void endBorrowFromPool(c10::DeviceIndex device, MempoolId_t mempool_id)
+      override {
+    assertValidDevice(device);
+    device_allocator[device]->endBorrowFromPool(std::move(mempool_id));
   }
 
   // CUDAGraph interactions
