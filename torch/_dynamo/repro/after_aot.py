@@ -569,11 +569,18 @@ import triton.language as tl
         """
         ).strip()
 
+    custom_op_imports = ""
+    if not stable_output:
+        custom_op_imports = "".join(
+            f"torch.ops.load_library({path!r})\n"
+            for path in sorted(torch.ops.loaded_libraries)
+        )
+
     model_str = textwrap.dedent(
         f"""
 {generate_env_vars_string(stable_output=stable_output)}
 import torch
-from torch import tensor, device
+{custom_op_imports}from torch import tensor, device
 import torch.fx as fx
 from torch._dynamo.testing import rand_strided
 import math

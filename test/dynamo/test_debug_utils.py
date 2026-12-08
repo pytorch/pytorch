@@ -149,6 +149,32 @@ class TestDebugUtils(TestCase):
                 exec(compile(imports, f"<{name}>", "exec"), namespace)
                 self.assertEqual(eval("math.floor(3 / 2)", namespace), 1)
 
+    def test_after_aot_repro_loads_custom_op_libraries(self):
+        from torch._dynamo.repro.after_aot import generate_compiler_repro_string
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        args = [torch.ones(1)]
+
+        with patch.object(torch.ops, "loaded_libraries", set()):
+            source = generate_compiler_repro_string(gm, args)
+        self.assertNotIn("torch.ops.load_library(", source)
+
+        libraries = {"/tmp/libb.so", "/tmp/liba.so"}
+        with patch.object(torch.ops, "loaded_libraries", libraries):
+            source = generate_compiler_repro_string(gm, args)
+            stable_source = generate_compiler_repro_string(
+                gm, args, stable_output=True
+            )
+
+        self.assertIn(
+            """import torch
+torch.ops.load_library('/tmp/liba.so')
+torch.ops.load_library('/tmp/libb.so')
+from torch import tensor, device""",
+            source,
+        )
+        self.assertNotIn("torch.ops.load_library(", stable_source)
+
     def test_cast_model_to_fp64_dtype_args(self):
         # Test that dtype arguments are converted to fp64
 
