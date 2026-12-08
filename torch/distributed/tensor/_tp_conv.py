@@ -6,14 +6,21 @@ from typing import cast
 import torch
 import torch.distributed as dist
 import torch.distributed.tensor._api as dtensor
+from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._op_schema import OpInfo, OutputSharding
+from torch.distributed.tensor.placement_types import _is_shard_like
 
 
 aten = torch.ops.aten
 
 
-def _requires_data_exchange(padding, dim_map) -> bool:
-    # Data exchange is not need if only sharded across batch dim
-    if all(x == -1 for x in dim_map[1:]):
+# TODO: Remove or repair the halo exchange path. The registered conv strategies never
+# select it: they only shard the batch dim, or the last dim if padding[-1] == 0. Its
+# backward also loses grad_input, as _ring_send_recv_aggregate doesn't return it.
+def _requires_data_exchange(padding, spec: DTensorSpec) -> bool:
+    # Data exchange is not need if only sharded across batch dim. Check placements
+    # since dim_map can't represent a batch dim sharded over several mesh dims.
+    if all(p.dim == 0 for p in spec.placements if _is_shard_like(p)):
         return False
     # TODO: whether there requires data exchange is currently determined by padding
     return padding[-1] != 0
@@ -110,7 +117,7 @@ def tp_convolution(
     op_call: torch._ops.OpOverload,
     local_tensor_args: tuple[object, ...],
     local_tensor_kwargs: dict[str, object],
-    dim_map: list[int],
+    spec: DTensorSpec,
 ) -> object:
     if op_call != aten.convolution.default:
         raise AssertionError
@@ -126,7 +133,7 @@ def tp_convolution(
     if not isinstance(padding, list):
         raise AssertionError
 
-    if not _requires_data_exchange(padding, dim_map):
+    if not _requires_data_exchange(padding, spec):
         local_results = op_call(*local_tensor_args, **local_tensor_kwargs)
         return local_results
     else:
@@ -171,7 +178,7 @@ def tp_convolution_backward(
     op_call: torch._ops.OpOverload,
     local_tensor_args: tuple[object, ...],
     local_tensor_kwargs: dict[str, object],
-    dim_map: list[int],
+    spec: DTensorSpec,
 ) -> object:
     if op_call != aten.convolution_backward.default:
         raise AssertionError
@@ -188,7 +195,7 @@ def tp_convolution_backward(
     if not isinstance(padding, list):
         raise AssertionError
 
-    if not _requires_data_exchange(padding, dim_map):
+    if not _requires_data_exchange(padding, spec):
         local_results = op_call(*local_tensor_args, **local_tensor_kwargs)
         return local_results
     else:
@@ -246,6 +253,33 @@ def tp_convolution_backward(
         return local_results
 
 
+def _propagate(op_info: OpInfo) -> OutputSharding:
+    dtensor.DTensor._op_dispatcher.sharding_propagator.propagate(op_info)
+    if op_info.output_sharding is None:
+        raise AssertionError("output sharding should not be None")
+    return op_info.output_sharding
+
+
+def _redistribute_inputs(op_info: OpInfo, output_sharding: OutputSharding) -> None:
+    # output_spec is only valid for inputs placed as in redistribute_schema
+    if output_sharding.needs_redistribute:
+        if output_sharding.redistribute_schema is None:
+            raise AssertionError("redistribute schema should not be None")
+        # _dispatch imports this module, so import it here to avoid a cycle
+        from torch.distributed.tensor._dispatch import (
+            _ignore_fresh_unbacked_symbols_for_dtensor_tracing,
+        )
+
+        with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
+            output_sharding.output_spec
+        ):
+            dtensor.DTensor._op_dispatcher.redistribute_local_args(
+                op_info,
+                output_sharding.redistribute_schema,
+                output_sharding.use_val_from_redistribute_schema,
+            )
+
+
 def convolution_handler(
     op_call: torch._ops.OpOverload,
     args: tuple[object, ...],
@@ -253,12 +287,8 @@ def convolution_handler(
 ) -> object:
     # extract local tensor and sharding infos to an OpInfo
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
-
-    # sharding propagation
-    dtensor.DTensor._op_dispatcher.sharding_propagator.propagate(op_info)
-    output_sharding = op_info.output_sharding
-    if output_sharding is None:
-        raise AssertionError("output sharding should not be None")
+    output_sharding = _propagate(op_info)
+    _redistribute_inputs(op_info, output_sharding)
     output_spec = output_sharding.output_spec
     if not isinstance(output_spec, dtensor.DTensorSpec):
         raise AssertionError
@@ -268,7 +298,7 @@ def convolution_handler(
         op_call,
         tuple(op_info.local_args),
         op_info.local_kwargs,
-        output_spec.dim_map,
+        output_spec,
     )
 
     return dtensor.DTensor._op_dispatcher.wrap(local_results, output_spec)
@@ -279,26 +309,43 @@ def convolution_backward_handler(
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> object:
-    # Redistribute grad_output tensor to the same placement as input tensor
-    # pyrefly: ignore [bad-assignment]
-    args = list(args)
+    grad_output, input = args[0], args[1]
     if not (
-        isinstance(args[0], dtensor.DTensor) and isinstance(args[1], dtensor.DTensor)
+        isinstance(grad_output, dtensor.DTensor) and isinstance(input, dtensor.DTensor)
     ):
         raise AssertionError
-    # pyrefly: ignore [unsupported-operation]
-    args[0] = args[0].redistribute(args[1].device_mesh, args[1].placements)
-    args = tuple(args)
+    if grad_output.device_mesh != input.device_mesh:
+        raise ValueError(
+            f"{op_call}: grad_output and input must be on the same mesh, got "
+            f"{grad_output.device_mesh} and {input.device_mesh}"
+        )
+    # Sharding propagation compares placements but not shard_order, so a non-default
+    # order would pair the wrong local shards and give wrong gradients.
+    for arg in args[:3]:
+        if isinstance(arg, dtensor.DTensor):
+            spec = arg._spec
+            if spec.shard_order is not None and spec.shard_order != (
+                DTensorSpec.compute_default_shard_order(spec.placements)
+            ):
+                raise NotImplementedError(
+                    f"{op_call} does not support a non-default shard_order, got {spec}"
+                )
+
+    # Redistribute grad_output to the input's placements. Skip a Partial input: no
+    # backward strategy takes Partial, so propagation places both.
+    if not any(p.is_partial() for p in input.placements):
+        grad_output = grad_output.redistribute(input.device_mesh, input.placements)
+        args = (grad_output, *args[1:])
 
     # extract local tensor and sharding infos to an OpInfo
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
-
-    # sharding propagation
-    dtensor.DTensor._op_dispatcher.sharding_propagator.propagate(op_info)
-    output_sharding = op_info.output_sharding
-    if output_sharding is None:
-        raise AssertionError("output sharding should not be None")
-    if not isinstance(op_info.flat_args_schema[0], dtensor.DTensorSpec):
+    output_sharding = _propagate(op_info)
+    _redistribute_inputs(op_info, output_sharding)
+    schema = output_sharding.redistribute_schema or op_info.schema
+    if schema is None:
+        raise AssertionError("op schema should not be None")
+    grad_output_spec = schema.args_schema[0]
+    if not isinstance(grad_output_spec, DTensorSpec):
         raise AssertionError
 
     # local propagation
@@ -306,7 +353,7 @@ def convolution_backward_handler(
         op_call,
         tuple(op_info.local_args),
         op_info.local_kwargs,
-        op_info.flat_args_schema[0].dim_map,
+        grad_output_spec,
     )
 
     return dtensor.DTensor._op_dispatcher.wrap(
