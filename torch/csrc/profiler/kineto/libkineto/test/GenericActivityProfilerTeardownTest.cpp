@@ -69,7 +69,7 @@ class RecordingGpuProfiler : public GenericActivityProfiler {
   void enableGpuTracing() override {
     events.emplace_back("enable");
     if (loseGpuOnEnable) {
-      gpuTracingSupported_ = false;
+      deviceTracingLibraryUsable_ = false;
     }
   }
   void disableGpuTracing() override {

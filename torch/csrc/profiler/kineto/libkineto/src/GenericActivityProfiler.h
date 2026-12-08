@@ -464,7 +464,8 @@ class GenericActivityProfiler {
   // enabled, and the trace config allows device tracing, which can change
   // with every trace. It does not say whether the trace got the library.
   bool wantsGpuTracing() const {
-    return gpuTracingSupported_ && config_ && config_->deviceTracingEnabled();
+    return deviceTracingLibraryUsable_ && config_ &&
+        config_->deviceTracingEnabled();
   }
 
   // Whether the current trace uses the device tracing library: it asks for
@@ -521,7 +522,7 @@ class GenericActivityProfiler {
 
   // False when the profiler has no GPU support. See shouldTraceGpu for the
   // per-trace decision.
-  bool gpuTracingSupported_{true};
+  bool deviceTracingLibraryUsable_{true};
   // What came of asking for the device tracing library for the current
   // trace.
   enum class GpuTracingClaim : uint8_t {
