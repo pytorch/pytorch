@@ -49,7 +49,9 @@ on:
       runs_on:
         required: false
         type: string
-        default: linux.rocm.gpu.mi350.1
+        # This job starts the builder image with docker run, so it needs a
+        # runner with a Docker daemon (not the no-dind mi350.1 job-pod runners).
+        default: linux.rocm.gpu.gfx950.1
       timeout-minutes:
         required: false
         type: number
