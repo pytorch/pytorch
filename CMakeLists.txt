@@ -1078,8 +1078,8 @@ endif()
 IF(USE_ROCM AND ("gfx942" IN_LIST PYTORCH_ROCM_ARCH OR "gfx950" IN_LIST PYTORCH_ROCM_ARCH))
   message(WARNING "Setting USE_MSLK for gfx942/gfx950 to ON by default, doing ROCM build")
   set(USE_MSLK_DEFAULT ON)
-elseif(USE_CUDA AND "$ENV{TORCH_CUDA_ARCH_LIST}" MATCHES "10.0" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND NOT WIN32)
-  message(STATUS "Setting USE_MSLK to ON by default , doing CUDA build for SM100a")
+elseif(USE_CUDA AND "$ENV{TORCH_CUDA_ARCH_LIST}" MATCHES "10.0|11.0" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND NOT WIN32)
+  message(STATUS "Setting USE_MSLK to ON by default , doing CUDA build for SM100a/SM110a")
   set(USE_MSLK_DEFAULT ON)
 else()
   set(USE_MSLK_DEFAULT OFF)
@@ -1255,8 +1255,8 @@ if(NOT MSVC)
   # aarch64 C++ stack unwinding uses frame-pointer chain walking, so frame
   # pointers must be present in all build types.  The cost is negligible on
   # aarch64 (31 GPRs vs x86-64's 16, so dedicating x29 rarely spills).
-  # Elsewhere, and for leaf functions (only external profilers walk those),
-  # keep them in debug-style builds.
+  # Debug and RelWithDebInfo builds also keep them on other architectures, and
+  # in leaf functions, so external profilers can walk the stack.
   include(CheckCompilerFlag)
   macro(_append_frame_pointer_flag _flag _suffix)
     append_c_flag_if_supported("${_flag}" CMAKE_C_FLAGS${_suffix})

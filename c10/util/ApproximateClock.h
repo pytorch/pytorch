@@ -20,12 +20,6 @@
 #define C10_RDTSC __builtin_ia32_rdtsc
 #endif
 #endif
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && \
-    !defined(_M_ARM64EC) && !defined(__CUDACC__)
-// MSVC defines none of the macros above and has no __has_builtin. Declare the
-// intrinsic as <intrin.h> does instead of including it, for the same reason.
-extern "C" unsigned __int64 __rdtsc();
-#define C10_RDTSC __rdtsc
 #elif defined(__aarch64__) && !defined(__CUDACC__) && !defined(__HIPCC__)
 #define C10_ARMTSC
 #elif defined(__riscv) && (__riscv_xlen == 64) && !defined(__CUDACC__) && \
