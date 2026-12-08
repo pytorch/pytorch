@@ -1616,6 +1616,129 @@ class TestUnbackedSymints(InductorTestCase):
         )
         self.assertEqual(asserts, [sympy.Eq(1, u0)])
 
+    @parametrize("op_name", ["slice_scatter", "diagonal_scatter", "select_scatter"])
+    def test_scatter_backward_unbacked_overlapping_base(self, device, op_name):
+        # Backward of *_scatter after a reduction produces an expanded grad_output
+        # with zero stride on a size>1 dim; _scatter_meta_output must fall back to
+        # clone() even when another dim is unbacked.
+        torch.manual_seed(0)
+        if op_name == "slice_scatter":
+            x_shape, s_shape = (4, 13, 33), (4, 6, 33)
+
+            def fn(a, b):
+                return torch.slice_scatter(a, b, dim=1, start=0, end=6).sum(dim=1)
+
+        elif op_name == "diagonal_scatter":
+            x_shape, s_shape = (3, 5, 5), (3, 5)
+
+            def fn(a, b):
+                return torch.diagonal_scatter(a, b, 0, dim1=1, dim2=2).sum()
+
+        else:
+            x_shape, s_shape = (4, 5, 8), (4, 8)
+
+            def fn(a, b):
+                return torch.select_scatter(a, b, dim=1, index=2).sum(dim=1)
+
+        compiled = torch.compile(fn, fullgraph=True)
+        for batch in (x_shape[0], x_shape[0] + 2):
+            x_ref = torch.randn(
+                (batch, *x_shape[1:]), device=device, requires_grad=True
+            )
+            s_ref = torch.randn(
+                (batch, *s_shape[1:]), device=device, requires_grad=True
+            )
+            x_cmp = x_ref.detach().clone().requires_grad_(True)
+            s_cmp = s_ref.detach().clone().requires_grad_(True)
+            torch._dynamo.decorators.mark_unbacked(x_cmp, 0)
+            torch._dynamo.decorators.mark_unbacked(s_cmp, 0)
+
+            out_ref = fn(x_ref, s_ref)
+            grad = torch.randn_like(out_ref)
+            out_ref.backward(grad)
+
+            out_cmp = compiled(x_cmp, s_cmp)
+            out_cmp.backward(grad)
+
+            self.assertEqual(out_cmp, out_ref)
+            self.assertEqual(x_cmp.grad, x_ref.grad)
+            self.assertEqual(s_cmp.grad, s_ref.grad)
+
+    def test_scatter_forward_unbacked_expanded_dim_and_stride_preservation(
+        self, device
+    ):
+        # Base expanded along the unbacked dim itself has stride 0 on a dim whose
+        # size may exceed 1, so _scatter_meta_output must fall back to clone().
+        def fn_slice(base_row, src):
+            base = base_row.expand(src.size(0), 8)
+            return torch.slice_scatter(base, src, dim=1, start=0, end=4)
+
+        def fn_select(base_row, src):
+            base = base_row.expand(src.size(0), 8)
+            return torch.select_scatter(base, src, dim=1, index=2)
+
+        def fn_diag(base_row, src):
+            base = base_row.expand(src.size(0), 4, 4)
+            return torch.diagonal_scatter(base, src, 0, dim1=1, dim2=2)
+
+        for fn, row_shape, src_tail in [
+            (fn_slice, (1, 8), (4,)),
+            (fn_select, (1, 8), ()),
+            (fn_diag, (1, 4, 4), (4,)),
+        ]:
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, fullgraph=True)
+            for batch in (4, 1, 0):
+                base_row = torch.randn(row_shape, device=device)
+                src = torch.arange(
+                    batch * (src_tail[0] if src_tail else 1),
+                    dtype=torch.float32,
+                    device=device,
+                ).view((batch, *src_tail))
+                torch._dynamo.decorators.mark_unbacked(src, 0)
+                ref = fn(base_row, src)
+                got = compiled(base_row, src)
+                self.assertEqual(got, ref)
+                self.assertTrue(got.is_contiguous())
+
+        # Non-overlapping non-contiguous unbacked bases must still preserve strides.
+        torch._dynamo.reset()
+
+        def fn_preserve_transposed(x, src):
+            torch._check(x.size(0) == src.size(0))
+            return torch.slice_scatter(x.transpose(1, 2), src, dim=2, start=0, end=2)
+
+        x_t = torch.randn(4, 8, 4, device=device)
+        s_t = torch.randn(4, 4, 2, device=device)
+        torch._dynamo.decorators.mark_unbacked(x_t, 0)
+        torch._dynamo.decorators.mark_unbacked(s_t, 0)
+        ref_t = fn_preserve_transposed(x_t, s_t)
+        got_t = torch.compile(fn_preserve_transposed, fullgraph=True)(x_t, s_t)
+        self.assertEqual(got_t, ref_t)
+        self.assertEqual(got_t.stride(), ref_t.stride())
+
+        # Benign zero-stride on a static size-1 dim must not force an extra clone.
+        # Use a non-dense stride-2 last dim so self.clone() would collapse strides
+        # to (4, 4, 1) while clone_preserve_strides preserves (8, 0, 2).
+        torch._dynamo.reset()
+
+        def fn_preserve_size1_zero_stride(x, src):
+            torch._check(x.size(0) == src.size(0))
+            base = x.unsqueeze(1).expand(x.size(0), 2, 8)[:, :1, ::2]
+            return torch.slice_scatter(base, src, dim=2, start=0, end=2)
+
+        x_s1 = torch.randn(4, 8, device=device)
+        s_s1 = torch.randn(4, 1, 2, device=device)
+        torch._dynamo.decorators.mark_unbacked(x_s1, 0)
+        torch._dynamo.decorators.mark_unbacked(s_s1, 0)
+        ref_s1 = fn_preserve_size1_zero_stride(x_s1, s_s1)
+        self.assertEqual(ref_s1.stride(), (8, 0, 2))
+        got_s1 = torch.compile(fn_preserve_size1_zero_stride, fullgraph=True)(
+            x_s1, s_s1
+        )
+        self.assertEqual(got_s1, ref_s1)
+        self.assertEqual(got_s1.stride(), ref_s1.stride())
+
 
 instantiate_device_type_tests(TestUnbackedSymints, globals(), allow_xpu=True)
 
