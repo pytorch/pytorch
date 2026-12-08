@@ -93,10 +93,11 @@ def make_mxfp4_semantic_cases(
 
         elif name in ("mixed_nan", "mixed_inf", "mixed_negative_inf", "all_nan"):
             # A NaN or either infinity sign makes the shared scale NaN, invalidating the block.
-            # FP4 has no NaN, so all resulting NaNs become +6, including finite neighboring ones.
+            # FP4 has no NaN, so negative, zero, and positive finite neighbors also become +6.
             if name == "all_nan":
                 block.fill_(float("nan"))
             else:
+                block.copy_(torch.arange(-16, 16, dtype=input_dtype, device=device))
                 block[0] = {
                     "mixed_nan": float("nan"),
                     "mixed_inf": float("inf"),
