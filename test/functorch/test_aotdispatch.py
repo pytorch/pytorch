@@ -15050,16 +15050,6 @@ class MockFXGraphCache:
         return gm, {}
 
 
-# The following tests fail in strict caching mode (i.e. they bypass or
-# cache miss instead of cache hitting). They will be fixed in the PRs above this.
-FAILING_CACHE_TESTS = (
-    # BypassAOTAutogradCache: unsupported nodes
-    "test_backward_mutation_data",  # Custom Autograd Function
-    # "test_backward_mutation_metadata",  # Custom Autograd Function
-    "test_input_output_aliase_custom_autograd_function",
-)
-
-
 class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):
     """
     In memory version of FXGraphCache so we can isolate testing for FXGraphCache
@@ -15133,7 +15123,6 @@ class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):
             )
 
 
-@xfail_inherited_tests(FAILING_CACHE_TESTS)
 class TestAOTAutogradWithCache(_AOTAutogradCacheMixin, TestAOTAutogradWithDynamo):
     """
     In memory version of FXGraphCache so we can isolate testing for FXGraphCache
