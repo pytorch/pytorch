@@ -55,30 +55,8 @@ inline bool check_flash_attention_datatype(
     sdp_params const& params,
     bool debug) {
   constexpr auto supported_dtypes =
-      std::to_array<at::ScalarType>({at::kBFloat16, at::kHalf});
-
-  const auto query_dtype = params.query.dtype();
-  if (!(query_dtype == params.key.dtype() &&
-        query_dtype == params.value.dtype() &&
-        (std::find(
-             supported_dtypes.begin(), supported_dtypes.end(), query_dtype) !=
-         supported_dtypes.end()))) {
-    if (debug) {
-      TORCH_WARN(
-          "FlashAttentionXPU expected query, key, and value to all be of dtype: {",
-          "bfloat16, half",
-          "}. Got ",
-          "Query dtype: ",
-          params.query.dtype(),
-          ", Key dtype: ",
-          params.key.dtype(),
-          ", and Value dtype: ",
-          params.value.dtype(),
-          " instead.");
-    }
-    return false;
-  }
-  return true;
+      std::to_array<at::ScalarType>({at::kHalf, at::kBFloat16});
+  return check_tensor_dtype(params, supported_dtypes, debug);
 }
 
 inline bool check_flash_attention_head_dim_size(
@@ -144,7 +122,7 @@ inline bool check_flash_causal_non_square_seqlens(
     if (!TORCH_GUARD_OR_FALSE(query_seq_len.sym_eq(key_seq_len))) {
       if (debug) {
         TORCH_WARN(
-            "Flash attention XPU does not support the is_causal flag when seqlen_q != seqlen_k. ",
+            "Flash attention does not support the is_causal flag when seqlen_q != seqlen_k. ",
             "Got seqlen_q: ",
             query_seq_len,
             " seqlen_k: ",

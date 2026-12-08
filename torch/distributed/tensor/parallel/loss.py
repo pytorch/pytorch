@@ -196,7 +196,7 @@ def _propagate_tensor_meta(
 # with all_reduce manually inserted to perform distributed computation.
 def _log_softmax(x, dim, half_to_float, mesh, mesh_dim):
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
