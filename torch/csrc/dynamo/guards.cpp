@@ -3311,7 +3311,7 @@ class DUAL_LEVEL_MATCH : public LeafGuard {
   bool _check() {
     // Interned once; PyObject_GetAttrString builds a new string every call.
     static PyObject* current_level_name =
-        PyUnicode_InternFromString("_current_level");
+        THPUtils_internString("_current_level");
     PyObject* current_level = PyObject_GetAttr(
         forward_ad_module.ptr(), current_level_name); // new ref
     if (current_level == nullptr) {
