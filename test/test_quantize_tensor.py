@@ -786,36 +786,22 @@ class TestMXFP8ReferenceNumerics(TestCase):
         self.assertEqual(qdata.stride(dim[-1]), 1)
         self.assertEqual(scales.stride(dim[-1]), 1)
 
-    @parametrize(
-        "is_square_scaling,is_scale_swizzled,error",
-        (
-            subtest(
-                (
-                    False,
-                    False,
-                    "dual mxfp8 quantization currently requires SWIZZLE_32_4_4",
-                ),
-                name="compact",
-            ),
-        ),
-    )
+    @parametrize("is_square_scaling", (False, True))
     @skipIfNoCuteDSL
     def test_to_mx_rceil_dual_unsupported_recipe(
-        self, is_square_scaling, is_scale_swizzled, error, device
+        self, is_square_scaling, device
     ):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("MXFP8 cast is not implemented on this platform")
         data_hp = torch.randn(64, 128, dtype=torch.bfloat16, device=device)
         # Dual quantization requires swizzled scales for both orientations.
-        with self.assertRaisesRegex(ValueError, error):
+        with self.assertRaisesRegex(
+            ValueError, "dual mxfp8 quantization currently requires SWIZZLE_32_4_4"
+        ):
             F.quantize_tensor_dual(
                 data_hp,
                 **_MXFP8_KWARGS,
-                swizzle_type=(
-                    SwizzleType.SWIZZLE_32_4_4
-                    if is_scale_swizzled
-                    else SwizzleType.NO_SWIZZLE
-                ),
+                swizzle_type=SwizzleType.NO_SWIZZLE,
                 scaling_type_use_square_block_size=is_square_scaling,
             )
 
