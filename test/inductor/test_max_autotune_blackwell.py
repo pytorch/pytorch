@@ -6,7 +6,6 @@ import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor import config
 from torch._inductor.autows_utils import (
-    has_clc_tile_scheduler,
     has_meta_ws,
     has_two_ctas,
     meta_ws_enabled,
@@ -210,8 +209,8 @@ class TestMaxAutotuneBlackwell(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @unittest.skipIf(
-        not (has_meta_ws() and has_clc_tile_scheduler()),
-        "Needs Meta Triton autoWS with the CLC tile scheduler",
+        not has_meta_ws(),
+        "Needs Meta Triton autoWS",
     )
     @parametrize("two_ctas", (False, True))
     def test_blackwell_persistent_tma_clc_tile_schedule(self, two_ctas):
@@ -234,7 +233,7 @@ class TestMaxAutotuneBlackwell(TestCase):
                 "triton.blackwell_persistent_clc_two_ctas": two_ctas,
                 "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
                 "test_configs.autotune_choice_desc_regex": (
-                    f"(?=.*TILE_SCHEDULE=2)(?=.*TWO_CTAS={two_ctas})"
+                    f"(?=.*USE_CLC=True)(?=.*TWO_CTAS={two_ctas})"
                 ),
             }
         ):
@@ -1747,10 +1746,6 @@ class TestBlackwellAutoWSConfigs(TestCase):
                 }
             ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
-            mock.patch(
-                "torch._inductor.heuristics.template.triton.has_clc_tile_scheduler",
-                return_value=True,
-            ),
             mock.patch.object(
                 MMKernelInputs, "mnk_hinted", return_value=(4096, 4096, k)
             ),
@@ -1781,7 +1776,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
             and (not two_ctas or allow_two_ctas)
         )
         self.assertEqual(len(configs), 1)
-        self.assertEqual(configs[0]["TILE_SCHEDULE"], 2 if expected else 0)
+        self.assertEqual(configs[0]["USE_CLC"], expected)
 
 
 @instantiate_parametrized_tests
