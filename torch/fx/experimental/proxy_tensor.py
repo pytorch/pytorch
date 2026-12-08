@@ -15,7 +15,7 @@ import operator
 import threading
 import typing
 import typing_extensions
-from collections import defaultdict, OrderedDict
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import _GeneratorContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass, field
@@ -59,13 +59,16 @@ from torch._logging import trace_structured
 from torch._ops import HigherOrderOperator, OpOverload
 from torch._subclasses.fake_impls import fast_detach
 from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
     FakeTensor,
     FakeTensorMode,
     get_plain_tensors,
     in_kernel_invocation_manager,
     is_fake,
     is_fake_tensor,
+    maybe_get_fake_dispatch_keys,
     maybe_get_fake_mode,
+    maybe_get_real_tensor,
     track_fake_tensor_for_export,
     unset_fake_temporarily,
 )
@@ -578,6 +581,24 @@ def _sympy_handlers() -> dict[type[sympy.Expr], Callable[..., Any]]:
         elif v == "pow_by_natural":
             handlers[k] = operator.pow
 
+    # int / int and the rounding functions (e.g. math.ceil(s0 / 32), as in
+    # the efficient-attention meta's padded logsumexp) have no operator.*
+    # equivalent in interp's handlers, so map them to the Python callables
+    # SymNode traces them as.
+    from torch.utils._sympy.functions import (
+        CeilToInt,
+        FloorToInt,
+        IntTrueDiv,
+        RoundToInt,
+        TruncToInt,
+    )
+
+    handlers[IntTrueDiv] = operator.truediv
+    handlers[CeilToInt] = math.ceil
+    handlers[FloorToInt] = math.floor
+    handlers[TruncToInt] = math.trunc
+    handlers[RoundToInt] = round
+
     # sympy.Add is n-ary (e.g. Add(a, b, c)) but operator.add is binary.
     # torch.sym_sum handles n-ary integer addition and accepts both
     # sym_sum([a, b, c]) and sym_sum(a, b, c).
@@ -715,30 +736,40 @@ def snapshot_fake(val: Tensor, include_real: bool = False) -> Tensor | None:
     # have no storage and outlive their level. Record a view of the fake tensor
     # they wrap, with the sizes, strides and storage offset the wrapper reports,
     # so passes still see which storage it aliases. Functorch is disabled so
-    # that an outer jvp does not wrap the view again. A wrapped tensor subclass,
-    # such as DTensor, may not support that view, so it keeps its wrapper.
+    # that an outer jvp does not wrap the view again. Sparse tensors and
+    # wrapped subclasses such as DTensor keep their wrapper.
     inner = _unwrap_functorch(val)
-    # The view below is built from a Python FakeTensor's fields, as fast_detach
-    # does, so a C++ fake keeps its wrapper.
-    fake = inner if isinstance(inner, FakeTensor) else None  # noqa: ISINSTANCE_FAKE_TENSOR
+    fake_mode = maybe_get_fake_mode(inner) if is_fake_tensor(inner) else None
     # A value whose real tensor is kept, such as a placeholder of a cond branch
     # inside vmap under real tensor propagation, keeps its wrapper as before,
     # which carries the real tensor. Its real view would need the real layout
     # at each functorch level, while the view below uses the fake one.
-    if fake is not None and not (include_real and fake.real_tensor is not None):
+    if (
+        fake_mode is not None
+        and not is_sparse_any(inner)
+        and not (include_real and maybe_get_real_tensor(inner) is not None)
+    ):
         # The view is made on the meta tensor inside the fake tensor, as
         # fast_detach does, so real tensor propagation does not also run it on
         # the real tensor, which has no storage for it when the batch is empty.
         with torch._C._DisableFuncTorch():
-            with no_python_dispatcher(), in_kernel_invocation_manager(fake.fake_mode):
+            with no_python_dispatcher(), in_kernel_invocation_manager(fake_mode):
                 view = torch.ops.aten.as_strided.default(
-                    torch.ops.aten.detach.default(fake),
+                    torch.ops.aten.detach.default(inner),
                     val.shape,
                     val.stride(),
                     val.storage_offset(),
                 )
+            dispatch_keys = maybe_get_fake_dispatch_keys(inner)
+            if isinstance(fake_mode, CppFakeTensorMode):
+                return fake_mode.fake_tensor_converter.from_meta_and_device(
+                    fake_mode, view, inner.device, dispatch_keys=dispatch_keys
+                )
             return FakeTensor(
-                fake.fake_mode, view, fake.device, dispatch_keys=fake.dispatch_keys
+                fake_mode,
+                view,
+                inner.device,
+                dispatch_keys=dispatch_keys,
             )
     return val.detach()
 
@@ -1308,9 +1339,9 @@ def _coor_current_device_index_impl() -> int:
 def _coor_current_device_index_fake() -> torch.SymInt:
     from torch.fx.experimental.symbolic_shapes import constrain_range
 
-    # Unbacked, but not a size, so not ctx.new_dynamic_size(): that files the
-    # symbol under ShapeEnv.size_like, whose size-oblivious reasoning assumes a
-    # value is never 0 or 1 -- here, that this rank is never cuda:0 or cuda:1.
+    # Allocate directly so device-index reads work even when
+    # allow_dynamic_output_shape_ops is disabled; ctx.new_dynamic_size()
+    # requires that permission.
     ctx = torch.library.get_ctx()
     index = ctx._shape_env.create_unbacked_symint()
     constrain_range(index, min=0)  # an accelerator index is non-negative
@@ -2134,6 +2165,9 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
         # enter_autocast node. So we have to save the enter autocast node here, and assign it
         # to the exit_autocast call_function node.
         self.enter_autocast_nodes: list[torch.fx.Node] = []
+        # Autocasts entered during pre-dispatch tracing and not exited yet.
+        # Only the latest one can exit, so each exit pairs with its enter node.
+        self.entered_autocasts: list[torch.amp.autocast_mode.autocast] = []
 
     def __torch_function__(
         self,
@@ -2642,32 +2676,37 @@ class _ModuleStackTracer(PythonKeyTracer):
         scope_root: Module,
         *,
         autowrap_modules: tuple[types.ModuleType, ...] = (),
+        parent: _ModuleStackTracer | None = None,
     ) -> None:
         super().__init__(autowrap_modules=autowrap_modules)
         self.record_stack_traces = not fx.config.do_not_emit_stack_traces
         self._record_forward_stack_traces_only = True
         self.scope_root = scope_root
-        self.enable_attr_proxy = False
-        self.submodule_paths = {}
-        for name, m in self.scope_root.named_modules(remove_duplicate=False):
-            if m in self.submodule_paths:
-                log.info(
-                    "Shared module found between %s and %s, AttrProxy is enabled.",
-                    self.submodule_paths[m],
-                    name,
-                )
-                self.enable_attr_proxy = True
-            else:
-                self.submodule_paths[m] = name
-
         self.proxy_paths: WeakKeyDictionary[_AttrProxy, str] = WeakKeyDictionary()
         self.attr_proxy_map: WeakKeyDictionary[Module, _AttrProxy] = WeakKeyDictionary()
         self.proxy_modules: WeakKeyDictionary[_AttrProxy, Module] = WeakKeyDictionary()
         self.counter = 0
 
-        self.module_id_cache = defaultdict(list)
-        for name, mod in self.scope_root.named_modules(remove_duplicate=False):
-            self.module_id_cache[id(mod)].append(name)
+        if parent is not None:
+            # HOP sub-tracers are created while the parent is mid-trace, so its maps
+            # are still set and describe the same scope_root.
+            if parent.scope_root is not scope_root:
+                raise AssertionError("sub-tracer must share its parent's scope_root")
+            self.enable_attr_proxy = parent.enable_attr_proxy
+            self.submodule_paths = parent.submodule_paths
+        else:
+            self.enable_attr_proxy = False
+            self.submodule_paths = {}
+            for name, m in self.scope_root.named_modules(remove_duplicate=False):
+                if m in self.submodule_paths:
+                    log.info(
+                        "Shared module found between %s and %s, AttrProxy is enabled.",
+                        self.submodule_paths[m],
+                        name,
+                    )
+                    self.enable_attr_proxy = True
+                else:
+                    self.submodule_paths[m] = name
 
         # Build a wrapper around _AttrProxy to provide the tracer. We can't
         # store it on _AttrProxy itself because we mimic the underlying class
@@ -3024,7 +3063,7 @@ class _MakefxTracer:
         # and configurations. After tracing, their states should be cleaned except for shape_env.
         # Remember to specify how to initialize it from user inputs and from parent tracer whenever
         # adding new modes in _MakefxTracer.
-        self.fake_tensor_mode: FakeTensorMode | None = None
+        self.fake_tensor_mode: FakeTensorMode | CppFakeTensorMode | None = None
         self.proxy_mode: nullcontext[None] | ProxyTorchDispatchMode = nullcontext()
         self.proxy_function_mode: nullcontext[None] | PreDispatchTorchFunctionMode = (
             nullcontext()
@@ -3074,7 +3113,7 @@ class _MakefxTracer:
 
     def _restore_modes(
         self,
-        prev_fake_tensor_mode: FakeTensorMode | None,
+        prev_fake_tensor_mode: FakeTensorMode | CppFakeTensorMode | None,
         prev_proxy_mode: nullcontext[None] | ProxyTorchDispatchMode,
         prev_proxy_function_mode: nullcontext[None] | PreDispatchTorchFunctionMode,
         prev_fx_tracer: PythonKeyTracer | None,
@@ -3113,9 +3152,7 @@ class _MakefxTracer:
             if self.tracing_mode == "fake":
                 import torch._dynamo
 
-                fake_tensor_mode = torch._guards.require_python_fake_mode(
-                    torch._dynamo.utils.detect_fake_mode(args)
-                )
+                fake_tensor_mode = torch._dynamo.utils.detect_fake_mode(args)
                 if fake_tensor_mode is None:
                     import torch._functorch.config as _config
 
@@ -3143,9 +3180,7 @@ class _MakefxTracer:
             elif self.tracing_mode == "symbolic":
                 import torch._dynamo
 
-                fake_tensor_mode = torch._guards.require_python_fake_mode(
-                    torch._dynamo.utils.detect_fake_mode(args)
-                )
+                fake_tensor_mode = torch._dynamo.utils.detect_fake_mode(args)
                 if fake_tensor_mode is None:
                     shape_env = ShapeEnv()
                     import torch._functorch.config as _config
@@ -3209,7 +3244,9 @@ class _MakefxTracer:
                 if type(parent_tracer) is PythonKeyTracer:
                     return PythonKeyTracer()
                 elif type(parent_tracer) is _ModuleStackTracer:
-                    return _ModuleStackTracer(parent_tracer.scope_root)
+                    return _ModuleStackTracer(
+                        parent_tracer.scope_root, parent=parent_tracer
+                    )
                 else:
                     raise RuntimeError(
                         f"Unexpected tracer type: {type(parent_tracer)}."
@@ -3375,6 +3412,12 @@ class _MakefxTracer:
             stack.enter_context(self.proxy_function_mode)
             stack.enter_context(self.torch_fn_metadata_mode)
             stack.enter_context(proxy_mode)
+            if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
+                # Restore the autocast state the trace started with, also after
+                # an error. A Dynamo graph has no finally block, so an error can
+                # leave a replayed autocast open, and the state it saved is stale
+                # once a torch.autocast block around it has exited.
+                stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
             stack.enter_context(disable_autocast_cache())
             stack.enter_context(_set_make_fx_tracer(self))
 
@@ -3683,7 +3726,7 @@ def _set_unbacked_bindings(out: object, out_proxy: _NestedProxys) -> None:
     # will fail.  Very strange, it probably isn't right for them to be using
     # two fake modes there...
     fake_mode = typing.cast(
-        "FakeTensorMode | None",
+        "FakeTensorMode | CppFakeTensorMode | None",
         torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE),
     )
     if fake_mode and fake_mode.shape_env:

@@ -1,7 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import copy
 import io
-import unittest
 
 import torch
 import torch.distributed as dist
@@ -62,14 +61,11 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         minimum = getattr(method, "_min_gpus_required", 1)
         if self.world_size < minimum:
             self.skipTest(f"requires at least {minimum} {self.device_type} devices")
-        super().setUp()
-
-    @classmethod
-    def backend_str(cls):
         try:
-            return dist.get_default_backend_for_device(cls.device_type)
+            self.backend_str(self.device_type)
         except ValueError as error:
-            raise unittest.SkipTest(str(error)) from error
+            self.skipTest(str(error))
+        super().setUp()
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -351,9 +347,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         self.assertTrue(torch.equal(sd["k"].cpu(), cpu_sd["k"]))
 
 
-class TestCreateCpuStateDictStorageOffset(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
+class _CpuStateDictStorageOffsetBase(TestCase):
     def setUp(self):
         super().setUp()
         dist.init_process_group(backend="fake", rank=0, world_size=1, store=FakeStore())
@@ -362,31 +356,64 @@ class TestCreateCpuStateDictStorageOffset(TestCase):
         super().tearDown()
         dist.destroy_process_group()
 
-    @parametrize("offset", [0, 4])
-    def test_create_and_copy_cpu_state_dict(self, offset):
+    def _check_create_and_copy(self, offset, *, pin_memory):
         mesh = init_device_mesh("cpu", (1,))
         a, b = torch.arange(12.0), torch.arange(12.0) + 100
+        two_tensor = TwoTensor(a[offset : offset + 4], b[offset : offset + 4])
         state_dict = {
             "dtensor": DTensor.from_local(
                 a[offset : offset + 4], mesh, [Shard(0)], run_check=False
             ),
-            "two_tensor": TwoTensor(a[offset : offset + 4], b[offset : offset + 4]),
+            "two_tensor": two_tensor,
+            "dtensor_of_two_tensor": DTensor.from_local(
+                two_tensor, mesh, [Shard(0)], run_check=False
+            ),
         }
-        cpu_state_dict = _create_cpu_state_dict(state_dict)
+        cpu_state_dict = _create_cpu_state_dict(state_dict, pin_memory=pin_memory)
+        dt_local = cpu_state_dict["dtensor_of_two_tensor"].to_local()
         self.assertIs(type(cpu_state_dict["dtensor"]), DTensor)
         self.assertIs(type(cpu_state_dict["two_tensor"]), TwoTensor)
+        self.assertIs(type(dt_local), TwoTensor)
+        if pin_memory:
+            self.assertTrue(cpu_state_dict["dtensor"].to_local().is_pinned())
+            self.assertTrue(cpu_state_dict["two_tensor"].a.is_pinned())
+            self.assertTrue(cpu_state_dict["two_tensor"].b.is_pinned())
+            self.assertTrue(dt_local.a.is_pinned())
+            self.assertTrue(dt_local.b.is_pinned())
 
         _copy_state_dict(state_dict, cpu_state_dict)
         self.assertEqual(
             cpu_state_dict["dtensor"].to_local(), state_dict["dtensor"].to_local()
         )
-        self.assertEqual(cpu_state_dict["two_tensor"].a, state_dict["two_tensor"].a)
-        self.assertEqual(cpu_state_dict["two_tensor"].b, state_dict["two_tensor"].b)
+        self.assertEqual(cpu_state_dict["two_tensor"].a, two_tensor.a)
+        self.assertEqual(cpu_state_dict["two_tensor"].b, two_tensor.b)
+        dt_local = cpu_state_dict["dtensor_of_two_tensor"].to_local()
+        self.assertEqual(dt_local.a, two_tensor.a)
+        self.assertEqual(dt_local.b, two_tensor.b)
+
+
+class TestCreateCpuStateDictStorageOffset(_CpuStateDictStorageOffsetBase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("offset", [0, 4])
+    def test_create_and_copy_cpu_state_dict(self, offset):
+        self._check_create_and_copy(offset, pin_memory=False)
+
+
+class TestCreatePinnedCpuStateDictStorageOffset(_CpuStateDictStorageOffsetBase):
+    hw_classification = HardwareClassification.CPU
+
+    @parametrize("offset", [0, 4])
+    def test_create_and_copy_cpu_state_dict(self, offset):
+        if not torch.accelerator.is_available():
+            self.skipTest("pin_memory requires an accelerator")
+        self._check_create_and_copy(offset, pin_memory=True)
 
 
 instantiate_parametrized_tests(TestCreateCpuStateDictStorageOffset)
+instantiate_parametrized_tests(TestCreatePinnedCpuStateDictStorageOffset)
 instantiate_device_type_tests(
-    TestStateDictUtils, globals(), except_for="cpu", allow_xpu=True
+    TestStateDictUtils, globals(), except_for=["cpu"], allow_xpu=True
 )
 if __name__ == "__main__":
     run_tests()
