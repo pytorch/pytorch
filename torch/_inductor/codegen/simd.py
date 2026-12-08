@@ -5805,6 +5805,8 @@ class SIMDScheduling(BaseScheduling):
         ConditionalMultiKernel, which launches an int32 or an int64 version after a
         size check; the source code of both is returned."""
 
+        # create only makes the kernel object, with its settings: index dtype, size
+        # hints, and buffers it must write. The kernel has no code yet.
         def create(
             index_dtype: torch.dtype | None = None,
             hints: dict[sympy.Symbol, int] | None = None,
@@ -5855,6 +5857,11 @@ class SIMDScheduling(BaseScheduling):
         int64_hints = _int64_kernel_hint_overrides(int32_conditions)
         versions = [(torch.int32, None), (torch.int64, int64_hints)]
 
+        # build makes one version: it calls create with that version's index dtype and
+        # size hints, then generates the kernel's body from the nodes. That is where the
+        # kernel decides which buffers it can keep in registers instead of writing them.
+        # build changes nothing outside the kernel: _apply_combo_kernel_graph_effects
+        # does that once, after all versions are built.
         def build(
             version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
             must_keep_buffers: OrderedSet[str] | None = None,
@@ -6333,6 +6340,11 @@ class SIMDScheduling(BaseScheduling):
             combo_kernel_allow_mixed_sizes, the same y size."""
             versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
 
+            # build makes one version of the combo kernel: _create_combo_kernel creates
+            # the ComboKernel and generates each sub-kernel's body with that version's
+            # index dtypes and size hints. It changes nothing outside the kernel:
+            # _apply_combo_kernel_graph_effects does that once, after both versions are
+            # built.
             def build(
                 version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
                 keep: list[OrderedSet[str] | None] | None = None,
