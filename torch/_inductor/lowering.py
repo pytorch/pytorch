@@ -9495,18 +9495,9 @@ def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
 def _foreach_clamp_lowering(
     self: list[TensorBox], min=None, max=None
 ) -> list[TensorBox]:
-    realize_outputs = (
-        len(V.graph.current_node.users) == 0
-        or V.graph.current_node.target in inplace_foreach_ops
-        or cur_node_has_non_foreach_users()
-    )
-    groups = group_foreach_args((t,) for t in self)
-    return foreach_group_loop(
-        groups,
-        len(self),
-        lambda args: _clamp_scalar_lowering(args[0], min=min, max=max),
-        realize_outputs,
-    )
+    return make_foreach_pointwise(
+        functools.partial(_clamp_scalar_lowering, min=min, max=max)
+    )(self)
 
 
 foreach_clamp = _register_foreach_lowering(
