@@ -44,8 +44,8 @@ set CUDNN_FOLDER=cudnn-windows-x86_64-9.28.1.4_cuda13-archive
 goto cuda_download
 
 :cuda135
-set CUDA_INSTALL_VERSION=13.5.0
-set CUDA_INSTALL_EXE=cuda_13.5.0_windows_x86_64.exe
+set CUDA_INSTALL_VERSION=13.5.1
+set CUDA_INSTALL_EXE=cuda_13.5.1_windows_x86_64.exe
 set "ARGS="
 set CUDNN_FOLDER=cudnn-windows-x86_64-9.28.1.4_cuda13-archive
 goto cuda_download
