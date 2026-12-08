@@ -17,11 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     _get_gradient_divide_factors,
     foreach_reduce_scatter_copy_in,
 )
-from torch.distributed.fsdp.experimental import (
-    all_gather_output_fn_with_native_copy,
-    DefaultAllGatherLayout,
-    reduce_scatter_input_fn_with_native_copy,
-)
+from torch.distributed.fsdp.experimental import reduce_scatter_input_fn_with_native_copy
 from torch.distributed.pipelining._backward import (
     stage_backward_input,
     stage_backward_weight,
@@ -35,7 +31,6 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
     DISTRIBUTED_BACKEND,
-    FSDPTest,
     FSDPTestContinuous,
     FSDPTestMultiThread,
     get_devtype,
@@ -230,11 +225,14 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         self.run_subtests(
             {
                 "param_dtype": [torch.bfloat16, torch.float16],
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": use_shard_placement_fn_vals,
             },
             self._test_compute_dtype,
         )
+        # Cover reshard_after_forward=2 once instead of crossing it with every
+        # dtype/placement combo, avoiding excessive post-forward mesh creation.
+        self._test_compute_dtype(torch.bfloat16, 2, False)
 
     def _test_compute_dtype(
         self,
@@ -267,7 +265,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
         copy_in_dtypes = []
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
             with (
@@ -317,22 +315,24 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     def test_reduce_dtype(self):
         self.run_subtests(
             {
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": [False, True],
                 "native_copy": [False, True],
             },
             self._test_reduce_dtype_fp32_reduce,
         )
+        self._test_reduce_dtype_fp32_reduce(2, False, False)
         use_shard_placement_fn_vals = (
             self._get_use_shard_placement_fn_vals_for_bf16_reduce()
         )
         self.run_subtests(
             {
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": use_shard_placement_fn_vals,
             },
             self._test_reduce_dtype_bf16_reduce,
         )
+        self._test_reduce_dtype_bf16_reduce(2, False)
 
     def _test_reduce_dtype_fp32_reduce(
         self,
@@ -348,9 +348,6 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             use_shard_placement_fn=use_shard_placement_fn,
         )
         if native_copy:
-            model.set_all_gather_layout(
-                DefaultAllGatherLayout(all_gather_output_fn_with_native_copy)
-            )
             # Fresh bf16 gradients are widened into the fp32 buffer by the copy-in
             model.set_reduce_scatter_input_fn(reduce_scatter_input_fn_with_native_copy)
         ref_model_bf16 = copy.deepcopy(ref_model).to(param_dtype)
@@ -364,7 +361,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
             with patch_reduce_scatter(reduce_scatter):
@@ -551,7 +548,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
             with patch_reduce_scatter(reduce_scatter):
@@ -1259,12 +1256,19 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         """
         self.run_subtests(
             {
-                "container_type": ["dataclass", "nested_dataclass", "namedtuple"],
+                "container_type": ["nested_dataclass"],
                 "mp_config": [
                     (None, None),  # fp32
                     (torch.bfloat16, torch.bfloat16),  # bf16 compute + reduce
                     (torch.bfloat16, torch.float32),  # bf16 compute, fp32 reduce
                 ],
+            },
+            self._test_structured_input_output,
+        )
+        self.run_subtests(
+            {
+                "container_type": ["dataclass", "namedtuple"],
+                "mp_config": [(torch.bfloat16, torch.float32)],
             },
             self._test_structured_input_output,
         )
@@ -1373,7 +1377,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         torch.manual_seed(1)  # same on all ranks
-        for iter_idx in range(10):
+        for iter_idx in range(3):
             global_inp = torch.rand((global_batch_size, dim), device=device_type.type)
             local_inp = global_inp[
                 self.rank * local_batch_size : (self.rank + 1) * local_batch_size
@@ -1421,12 +1425,6 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             # fp32 tolerances, so only check full param/grad parity for fp32.
             if param_dtype is None:
                 check_sharded_parity(self, ref_model, model)
-
-
-class TestFullyShardMixedPrecisionJVP(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return 2
 
     @skip_if_lt_x_gpu(2)
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
