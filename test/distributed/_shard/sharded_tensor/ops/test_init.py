@@ -136,7 +136,10 @@ class TestShardedTensorNNInit(_DeviceAwareDTensorContinuousTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardedTensorNNInit, globals(), except_for=["cpu"], allow_xpu=True
+    TestShardedTensorNNInit,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
