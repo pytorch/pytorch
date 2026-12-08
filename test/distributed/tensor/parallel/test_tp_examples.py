@@ -522,11 +522,13 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         test_setup = [
             (2, (8, channel_size), (8,)),  # calling aten.nll_loss_forward
             (3, (8, channel_size, 12), (8, 12)),  # calling aten.nll_loss2d_forward
+            (4, (8, channel_size, 6, 5), (8, 6, 5)),  # calling aten.nll_loss2d_forward
         ]
         weight = torch.rand(channel_size, device=self.device_type)
         for input_ndim, input_size, target_size in test_setup:
             x = torch.rand(*input_size, device=self.device_type, requires_grad=True)
             target = torch.randint(channel_size, target_size, device=self.device_type)
+            target.view(-1)[0] = -100  # default ignore_index
 
             shard_dims = list(range(input_ndim))
             reductions = ["none", "mean", "sum"]
