@@ -224,6 +224,11 @@
 - test/distributed/**/*mem*
 - test/distributed/**/*mem*/**
 
+"ciflow/distributed-rdma":
+- torch/distributed/_transport/**
+- test/distributed/test_transport_*
+- test/distributed/transport_test_utils.py
+
 "ciflow/docker":
 - .ci/docker/**
 - .github/workflows/docker-builds.yml
