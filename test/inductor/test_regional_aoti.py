@@ -1874,6 +1874,178 @@ class RegionCompileTest(TestCase):
         self.assertEqual(out, torch.full((2,), 2.0, device=device))
 
 
+class _RuntimeBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 4)
+        self.register_buffer("scale", torch.full((4,), 2.0))
+
+    def forward(self, x):
+        return self.lin(x) * self.scale
+
+
+class _RuntimeModel(nn.Module):
+    def __init__(self, block):
+        super().__init__()
+        self.pre = nn.Linear(4, 4)
+        self.block = block
+        self.alias = block
+
+    def forward(self, x):
+        return self.alias(self.block(self.pre(x)))
+
+
+class RegionRuntimeTest(TestCase):
+    """``_install_package`` makes calls of a region run its compiled package."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls._packages = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmpdir.cleanup()
+        super().tearDownClass()
+
+    def _package(self, device):
+        """Package compiled once per device for ``_RuntimeBlock``."""
+        if device not in self._packages:
+            batch = torch.export.Dim("batch", min=1, max=16)
+            region = _captured_region(
+                _RuntimeBlock().to(device),
+                ((torch.randn(2, 4, device=device),), {}),
+                config=RegionConfig(dynamic_shapes={"x": {0: batch}}),
+            )
+            self._packages[device] = regional_aoti._compile_region(
+                region,
+                regional_aoti._export_region(region),
+                os.path.join(self._tmpdir.name, f"{device}.pt2"),
+            )
+        return self._packages[device]
+
+    def _compiled_model(self, device):
+        """A model whose block runs the package, an eager copy, and a hook counter."""
+        model = _RuntimeModel(_RuntimeBlock()).to(device).eval()
+        eager = copy.deepcopy(model)
+        regional_aoti._install_package(model.block, self._package(device), name="block")
+        eager_calls = []
+        model.block.register_forward_pre_hook(lambda *_: eager_calls.append(1))
+        return model, eager, eager_calls
+
+    def test_eval_calls_run_the_package(self, device):
+        model, eager, eager_calls = self._compiled_model(device)
+        with torch.no_grad():
+            for size in (1, 7):
+                x = torch.randn(size, 4, device=device)
+                self.assertEqual(model(x), eager(x))
+        self.assertEqual(eager_calls, [])
+
+    def test_training_mode_runs_the_region_eagerly(self, device):
+        model, eager, eager_calls = self._compiled_model(device)
+        model.train()
+        x = torch.randn(3, 4, device=device)
+
+        out = model(x)
+
+        self.assertEqual(out, eager(x))
+        self.assertEqual(len(eager_calls), 2)
+        out.sum().backward()
+        self.assertIsNotNone(model.block.lin.weight.grad)
+        with torch.no_grad():
+            model(x)
+        self.assertEqual(len(eager_calls), 4)
+
+    def test_calls_that_need_autograd_run_the_region_eagerly(self, device):
+        model, _, eager_calls = self._compiled_model(device)
+        x = torch.randn(3, 4, device=device)
+
+        self.assertTrue(model(x).requires_grad)
+        self.assertEqual(len(eager_calls), 2)
+        model.requires_grad_(False)
+        self.assertFalse(model(x).requires_grad)
+        self.assertEqual(len(eager_calls), 2)
+
+    def test_package_reads_the_current_state(self, device):
+        model, eager, _ = self._compiled_model(device)
+        state = {
+            "block.lin.weight": torch.randn(4, 4, device=device),
+            "block.scale": torch.full((4,), 5.0, device=device),
+        }
+        model.load_state_dict(state, strict=False)
+        eager.load_state_dict(state, strict=False)
+        with torch.no_grad():
+            model.block.lin.bias.add_(1)
+            eager.block.lin.bias.add_(1)
+            x = torch.randn(3, 4, device=device)
+            self.assertEqual(model(x), eager(x))
+
+    def test_module_keeps_its_names_and_class(self, device):
+        model, eager, _ = self._compiled_model(device)
+
+        self.assertEqual(list(model.state_dict()), list(eager.state_dict()))
+        self.assertEqual(
+            [n for n, _ in model.named_parameters()],
+            [n for n, _ in eager.named_parameters()],
+        )
+        self.assertIs(model.get_submodule("block.lin"), model.block.lin)
+        self.assertIsInstance(model.block, _RuntimeBlock)
+        self.assertEqual(type(model.block).__name__, "Compiled_RuntimeBlock")
+
+    def test_deepcopy_shares_the_package(self, device):
+        model, eager, _ = self._compiled_model(device)
+
+        replica = copy.deepcopy(model)
+
+        self.assertIs(replica.block._aoti_package, model.block._aoti_package)
+        self.assertIsNot(replica.block.lin.weight, model.block.lin.weight)
+        self.assertIs(replica.alias, replica.block)
+        with torch.no_grad():
+            x = torch.randn(3, 4, device=device)
+            self.assertEqual(replica(x), eager(x))
+
+    def test_pickling_is_rejected(self, device):
+        model, _, _ = self._compiled_model(device)
+        with self.assertRaisesRegex(RuntimeError, r"save its state_dict\(\)"):
+            pickle.dumps(model)
+
+    def test_remove_package_restores_the_module(self, device):
+        model, eager, eager_calls = self._compiled_model(device)
+
+        regional_aoti._remove_package(model.block)
+
+        self.assertIs(type(model.block), _RuntimeBlock)
+        self.assertFalse(hasattr(model.block, "_aoti_package"))
+        with torch.no_grad():
+            x = torch.randn(3, 4, device=device)
+            self.assertEqual(model(x), eager(x))
+        self.assertEqual(len(eager_calls), 2)
+
+    def test_load_failure_leaves_the_module_unchanged(self, device):
+        block = _RuntimeBlock().to(device)
+        missing = os.path.join(self._tmpdir.name, "missing.pt2")
+        with self.assertRaisesRegex(
+            regional_aoti.AOTIRegionLoadError, "Region 'block' failed to load"
+        ):
+            regional_aoti._install_package(block, missing, name="block")
+        self.assertIs(type(block), _RuntimeBlock)
+
+    def test_runtime_failure_is_wrapped(self, device):
+        model, _, _ = self._compiled_model(device)
+        with (
+            torch.no_grad(),
+            self.assertRaisesRegex(
+                regional_aoti.AOTIRegionRuntimeError,
+                "Region 'block' failed in its compiled package",
+            ) as caught,
+        ):
+            model.block(torch.randn(3, 5, device=device))
+        self.assertIsNotNone(caught.exception.__cause__)
+
+
 class RegionCaptureCUDATest(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -1941,6 +2113,7 @@ instantiate_parametrized_tests(RegionCaptureTest)
 instantiate_parametrized_tests(RegionContractTest)
 instantiate_parametrized_tests(RegionExportTest)
 instantiate_device_type_tests(RegionCompileTest, globals())
+instantiate_device_type_tests(RegionRuntimeTest, globals())
 instantiate_device_type_tests(RegionCaptureCUDATest, globals(), only_for="cuda")
 
 
