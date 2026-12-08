@@ -175,7 +175,10 @@ class TestShardingPlan(ShardedTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardingPlan, globals(), except_for=["cpu"], allow_xpu=True
+    TestShardingPlan,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
