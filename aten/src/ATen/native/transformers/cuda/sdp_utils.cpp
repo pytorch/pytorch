@@ -817,7 +817,7 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
       TORCH_GUARD_OR_TRUE(s_k.sym_lt(128))) {
     if (debug) {
       TORCH_WARN(
-          "cuDNN SDPA on SM100 can produce NaNs in the query gradient with "
+          "cuDNN SDPA on SM100/103 can produce NaNs in the query gradient with "
           "an attention mask, head dimensions of 256, and fewer than 128 keys.");
     }
     return false;
