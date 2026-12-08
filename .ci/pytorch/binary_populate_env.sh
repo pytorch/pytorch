@@ -133,6 +133,24 @@ if [[ "$PACKAGE_TYPE" =~ .*wheel.* && -n "$PYTORCH_BUILD_VERSION" && "$PYTORCH_B
     fi
 fi
 
+# Set triton via PYTORCH_EXTRA_INSTALL_REQUIREMENTS for Windows ROCm wheels. The
+# Windows triton-rocm wheel is built from triton-windows, which has no
+# free-threaded build.
+if [[ "$PACKAGE_TYPE" =~ .*wheel.* && -n "$PYTORCH_BUILD_VERSION" && "$PYTORCH_BUILD_VERSION" =~ .*rocm.* && ( "${OSTYPE}" == "msys" || "${OSTYPE}" == "cygwin" ) && "${DESIRED_PYTHON}" != *t ]]; then
+    TRITON_VERSION=$(cat $PYTORCH_ROOT/.github/ci_commit_pins/triton_windows_version.txt)
+    WINDOWS_TRITON_CONSTRAINT="platform_system == 'Windows' and python_version < '3.16'"
+    TRITON_REQUIREMENT="${TRITON_ROCM_PKG}~=${TRITON_VERSION}; ${WINDOWS_TRITON_CONSTRAINT}"
+    if [[ "${TRITON_PIN_TO_SHORTHASH}" == "1" && "$PYTORCH_BUILD_VERSION" =~ .*dev.* ]]; then
+        TRITON_SHORTHASH=$(cut -c1-8 $PYTORCH_ROOT/.github/ci_commit_pins/triton-windows.txt)
+        TRITON_REQUIREMENT="${TRITON_ROCM_PKG}==${TRITON_VERSION}+git${TRITON_SHORTHASH}; ${WINDOWS_TRITON_CONSTRAINT}"
+    fi
+    if [[ -z "${PYTORCH_EXTRA_INSTALL_REQUIREMENTS:-}" ]]; then
+        export PYTORCH_EXTRA_INSTALL_REQUIREMENTS="${TRITON_REQUIREMENT}"
+    else
+        export PYTORCH_EXTRA_INSTALL_REQUIREMENTS="${PYTORCH_EXTRA_INSTALL_REQUIREMENTS} | ${TRITON_REQUIREMENT}"
+    fi
+fi
+
 # Set triton via PYTORCH_EXTRA_INSTALL_REQUIREMENTS for triton xpu package
 if [[ "$PACKAGE_TYPE" =~ .*wheel.* && -n "$PYTORCH_BUILD_VERSION" && "$PYTORCH_BUILD_VERSION" =~ .*xpu.* ]]; then
     TRITON_VERSION=$(cat $PYTORCH_ROOT/.ci/docker/triton_xpu_version.txt)
