@@ -13399,6 +13399,103 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
             f"but got {blocks_no_split} vs {blocks_split}",
         )
 
+    @staticmethod
+    def _pool_reserved(pool):
+        return sum(seg["total_size"] for seg in pool.snapshot())
+
+    @staticmethod
+    def _in_pool(t, pool):
+        return any(
+            seg["address"] <= t.data_ptr() < seg["address"] + seg["total_size"]
+            for seg in pool.snapshot()
+        )
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_borrow_from_pool(self):
+        # While borrowed, allocations on the borrowing stream take the pool's
+        # free blocks, which keep the pool's stream. A miss is allocated as if
+        # no pool were routed.
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.stream(s1), torch.cuda.use_mem_pool(pool):
+            ptr = torch.empty(nelem, device="cuda").data_ptr()
+            small_ptr = torch.empty(256, device="cuda").data_ptr()
+        reserved = self._pool_reserved(pool)
+        use_count = pool.use_count()
+
+        with torch.cuda.stream(s2):
+            torch._C._cuda_beginBorrowFromPool(device, pool.id, s1.cuda_stream)
+            try:
+                self.assertEqual(pool.use_count(), use_count + 1)
+                held = torch.empty(nelem, device="cuda")
+                small = torch.empty(256, device="cuda")
+                big = torch.empty(4 * nelem, device="cuda")
+            finally:
+                torch._C._cuda_endBorrowFromPool(device, pool.id)
+        self.assertEqual(pool.use_count(), use_count)
+        self.assertEqual(held.data_ptr(), ptr)
+        self.assertEqual(small.data_ptr(), small_ptr)
+        self.assertFalse(self._in_pool(big, pool))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+        self.assertEqual({seg["stream"] for seg in pool.snapshot()}, {s1.cuda_stream})
+
+        # After the borrow, allocations on s2 don't touch the pool, and the
+        # freed block is the pool's again, under s1.
+        del held
+        with torch.cuda.stream(s2):
+            self.assertFalse(self._in_pool(torch.empty(nelem, device="cuda"), pool))
+        with torch.cuda.stream(s1), torch.cuda.use_mem_pool(pool):
+            self.assertEqual(torch.empty(nelem, device="cuda").data_ptr(), ptr)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_borrow_from_pool_errors(self):
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        stream = torch.cuda.current_stream().cuda_stream
+        with self.assertRaisesRegex(RuntimeError, "isn't borrowed"):
+            torch._C._cuda_endBorrowFromPool(device, pool.id)
+        torch._C._cuda_beginBorrowFromPool(device, pool.id, stream)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "already borrowed"):
+                torch._C._cuda_beginBorrowFromPool(device, pool.id, stream)
+        finally:
+            torch._C._cuda_endBorrowFromPool(device, pool.id)
+        with torch.cuda.use_mem_pool(pool):
+            use_count = pool.use_count()
+            with self.assertRaisesRegex(
+                RuntimeError, "already borrowed or allocated to"
+            ):
+                torch._C._cuda_beginBorrowFromPool(device, pool.id, stream)
+            with self.assertRaisesRegex(RuntimeError, "isn't borrowed"):
+                torch._C._cuda_endBorrowFromPool(device, pool.id)
+            self.assertEqual(pool.use_count(), use_count)
+
+        with self.assertRaisesRegex(RuntimeError, "unknown pool"):
+            torch._C._cuda_beginBorrowFromPool(device, (123456, 654321), stream)
+        released = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(released):
+            keep = torch.empty(16, device="cuda")
+        released_id = released.id
+        del released
+        with self.assertRaisesRegex(RuntimeError, "has been released"):
+            torch._C._cuda_beginBorrowFromPool(device, released_id, stream)
+        del keep
+
+        x = torch.ones(16, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            y = x * 2
+            with self.assertRaisesRegex(
+                RuntimeError, "not allowed while a CUDA graph capture"
+            ):
+                torch._C._cuda_beginBorrowFromPool(
+                    device, pool.id, torch.cuda.current_stream().cuda_stream
+                )
+        g.replay()
+        self.assertEqual(y, x * 2)
+
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     @unittest.skipIf(EXPANDABLE_SEGMENTS, "not supported by expandable segments")
     @serialTest()
