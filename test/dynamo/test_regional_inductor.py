@@ -17,7 +17,11 @@ from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.testing import _testing_capture_invoke_subgraph_inductor_compile_gms
 from torch._functorch._aot_autograd.autograd_cache import BundledCompiledForward
 from torch._guards import detect_fake_mode
-from torch._higher_order_ops.invoke_subgraph import get_invoke_subgraph_compile_options
+from torch._higher_order_ops.effects import with_effects
+from torch._higher_order_ops.invoke_subgraph import (
+    get_invoke_subgraph_compile_options,
+    invoke_subgraph,
+)
 from torch._inductor.output_code import RegionalOutputCode
 from torch._inductor.test_case import run_tests
 from torch._inductor.utils import run_and_get_code, run_fw_bw_and_get_code
@@ -25,6 +29,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import GraphPickler
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.regional_inductor import (
+    _can_canonicalize_submod,
     _canonicalize_submod_for_cache,
     regional_inductor,
 )
@@ -355,8 +360,9 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
             self.assertEqual(opt_s(x[:6], y[:10]), sym_fn(x[:6], y[:10]))
         self.assertEqual(spy_compile.call_count, 2)
 
-        # BypassAOTAutogradCache fallback: fx_graph_cache=False, freezing=True,
-        # torch.cond, and shape_env=None must fall back cleanly instead of raising.
+        # BypassAOTAutogradCache fallback: freezing=True, torch.cond, and
+        # shape_env=None must fall back cleanly instead of raising.
+        # fx_graph_cache=False still deduplicates.
         def plain_two_regions(x):
             with fx_traceback.annotate({"compile_with_inductor": 0}):
                 a = x * 2 + 1
@@ -366,13 +372,21 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
             return b
 
         x_small = torch.randn(8, 16)
-        with torch._inductor.config.patch(fx_graph_cache=False):
+        with (
+            torch._inductor.config.patch(fx_graph_cache=False),
+            mock.patch.object(
+                torch._inductor,
+                "standalone_compile",
+                wraps=torch._inductor.standalone_compile,
+            ) as spy_compile,
+        ):
             opt_nocache = torch.compile(
                 plain_two_regions,
                 backend=aot_eager_regional_inductor(serialize=False),
                 fullgraph=True,
             )
             self.assertEqual(opt_nocache(x_small), plain_two_regions(x_small))
+        self.assertEqual(spy_compile.call_count, 1)
 
         with (
             torch.no_grad(),
@@ -644,6 +658,119 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
         ) as spy_compile:
             self.assertEqual(opt(x, y), two_regions(x, y))
         self.assertEqual(spy_compile.call_count, 2)
+
+    def test_dedup_skips_as_strided_with_storage_offset(self):
+        """as_strided's storage_offset counts from the input's storage start, so regions
+        reading views at different offsets compile separately."""
+
+        def fn(b0, b1):
+            # Same code in both regions; the views start at storage_offset 0 and 2.
+            vx, vy = b0[0:8], b1[2:10]
+            with fx_traceback.annotate(
+                {"compile_with_inductor": {"inductor_region": 0}}
+            ):
+                a = vx.as_strided((4,), (1,), 2) + 1.0
+            with fx_traceback.annotate(
+                {"compile_with_inductor": {"inductor_region": 1}}
+            ):
+                b = vy.as_strided((4,), (1,), 2) + 1.0
+            return a, b
+
+        b0, b1 = torch.arange(12.0), torch.arange(12.0) * 10
+        for force_disable_caches in (False, True):
+            with self.subTest(force_disable_caches=force_disable_caches):
+                torch._dynamo.reset()
+                opt = torch.compile(
+                    fn,
+                    backend=aot_eager_regional_inductor(serialize=False),
+                    fullgraph=True,
+                )
+                with (
+                    torch.compiler.config.patch(
+                        force_disable_caches=force_disable_caches
+                    ),
+                    mock.patch.object(
+                        torch._inductor,
+                        "standalone_compile",
+                        wraps=torch._inductor.standalone_compile,
+                    ) as spy_compile,
+                ):
+                    self.assertEqual(opt(b0, b1), fn(b0, b1))
+                self.assertEqual(spy_compile.call_count, 2)
+
+    def test_dedup_cache_key_error_compiles_without_dedup_unless_strict(self):
+        """A region whose cache key raises compiles without dedup, as AOTAutogradCache.load
+        does; strict_autograd_cache raises the error."""
+
+        def two_regions(x):
+            with fx_traceback.annotate({"compile_with_inductor": 0}):
+                a = x * 2 + 1
+            m = torch.sin(a)
+            with fx_traceback.annotate({"compile_with_inductor": 1}):
+                b = m * 2 + 1
+            return b
+
+        x = torch.randn(8, 16)
+        # The cache key expects a CustomPartitionerFn and raises on a plain function.
+        with torch._inductor.config.patch(
+            custom_partitioner_fn=lambda gm, inputs, **kwargs: (gm, gm)
+        ):
+            opt = torch.compile(
+                two_regions,
+                backend=aot_eager_regional_inductor(serialize=False),
+                fullgraph=True,
+            )
+            self.assertEqual(opt(x), two_regions(x))
+
+            torch._dynamo.reset()
+            with torch._functorch.config.patch(strict_autograd_cache=True):
+                opt_strict = torch.compile(
+                    two_regions,
+                    backend=aot_eager_regional_inductor(serialize=False),
+                    fullgraph=True,
+                )
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.BackendCompilerFailed,
+                    "Expected CustomPartitionerFn",
+                ):
+                    opt_strict(x)
+
+    def test_dedup_skips_side_effects_in_hops_and_container_inputs(self):
+        """A mutation inside a HOP subgraph, with_effects, or a container input skips canonicalization."""
+        inner = torch.fx.Graph()
+        inner_x = inner.placeholder("x")
+        inner.output((inner.call_function(torch.ops.aten.add_.Tensor, (inner_x, 1.0)),))
+        hop_graph = torch.fx.Graph()
+        hop_x = hop_graph.placeholder("x")
+        subgraph = hop_graph.get_attr("subgraph_0")
+        hop_graph.output(
+            (hop_graph.call_function(invoke_subgraph, (subgraph, "subgraph_0", hop_x)),)
+        )
+        hop_gm = torch.fx.GraphModule(
+            {"subgraph_0": torch.fx.GraphModule({}, inner)}, hop_graph
+        )
+        self.assertFalse(_can_canonicalize_submod(hop_gm, [torch.ones(4)]))
+
+        effects_graph = torch.fx.Graph()
+        token = effects_graph.placeholder("token")
+        effects_graph.output(
+            (
+                effects_graph.call_function(
+                    with_effects, (token, torch.ops.aten._print.default, "hi")
+                ),
+            )
+        )
+        effects_gm = torch.fx.GraphModule({}, effects_graph)
+        self.assertFalse(_can_canonicalize_submod(effects_gm, [torch.ones(0)]))
+
+        add_graph = torch.fx.Graph()
+        add_x = add_graph.placeholder("x")
+        add_graph.output(
+            (add_graph.call_function(torch.ops.aten.add.Tensor, (add_x, 1.0)),)
+        )
+        add_gm = torch.fx.GraphModule({}, add_graph)
+        self.assertTrue(_can_canonicalize_submod(add_gm, [torch.ones(4)]))
+        self.assertFalse(_can_canonicalize_submod(add_gm, [[torch.ones(4)]]))
 
     @parametrize("serialize", [False, True])
     def test_invoke_subgraph(self, serialize):
