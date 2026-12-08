@@ -772,6 +772,9 @@ class TestBenchmarker(TestCase):
                 _bench, "get_interface_for_device", return_value=FakeDeviceInterface()
             ),
             patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
+            # the timings are only filtered for HIP on Windows
+            patch.object(_bench.torch._utils, "IS_WINDOWS", True),
+            patch.object(_bench.torch.version, "hip", "7.2"),
         ):
             result = FakeInductorBenchmarker().benchmark_gpu(
                 lambda: None,

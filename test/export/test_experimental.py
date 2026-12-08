@@ -1980,7 +1980,7 @@ def forward(self, arg0_1):
         self.assertIs(leaves[n_regular], offset)
 
         # Leaves must all pass check_user_input_output
-        from torch._dynamo.eval_frame import check_user_input_output
+        from torch._dynamo._export_signature import check_user_input_output
         from torch._dynamo.exc import UserErrorType
 
         check_user_input_output(leaves, UserErrorType.INVALID_INPUT)

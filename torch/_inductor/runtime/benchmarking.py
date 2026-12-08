@@ -156,7 +156,7 @@ def may_distort_benchmarking_result(fn: Callable[..., Any]) -> Callable[..., Any
 
 
 def may_ban_benchmarking() -> None:
-    if torch._inductor.config.deterministic:
+    if torch._inductor.config.deterministic_mode_enabled():
         raise RuntimeError("""In the deterministic mode of Inductor, we will avoid those
         benchmarkings that would cause non-deterministic results. Only benchmarkings in the vetted
         scenarios are allowed. Examples include autotuning for triton configs of pointwise kernels.
@@ -658,12 +658,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
     def get_event_pairs_min_timing(
         self: Self, event_pairs: list[tuple[Any, Any]]
     ) -> float:
-        """Get the minimum timing, in milliseconds, for a group of event pairs.
-
-        Non-positive timings are invalid and skipped (HIP on Windows can report
-        them, see #193658). Returns inf if no timing is valid.
-        """
+        """Get the minimum timing, in milliseconds, for a group of event pairs."""
         timings = [start.elapsed_time(end) for start, end in event_pairs]
+        if not (torch._utils.IS_WINDOWS and torch.version.hip):
+            return min(timings)
+        # HIP event timers on Windows can report non-positive elapsed times;
+        # drop them so a bogus sample cannot win an autotune ranking.
         return min((t for t in timings if t > 0), default=float("inf"))
 
     @may_distort_benchmarking_result
@@ -779,7 +779,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         estimated_timing = self.get_event_pairs_min_timing(event_pairs)
 
         # adjust `benchmark_iters` to fit in the maximum benchmarking duration
-        if estimated_timing < float("inf"):
+        if 0 < estimated_timing < float("inf"):
             benchmark_iters = max(
                 min(benchmark_iters, int(max_benchmark_duration // estimated_timing)), 1
             )
@@ -905,7 +905,7 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
             end_event.record()
         device_interface.synchronize()
         estimated_ms = self.get_event_pairs_min_timing(event_pairs)
-        if estimated_ms < float("inf"):
+        if 0 < estimated_ms < float("inf"):
             rep = max(min(rep, int(max_benchmark_duration / estimated_ms)), 1)
 
         # Light memory warmup: flush the cache into a steady state before
