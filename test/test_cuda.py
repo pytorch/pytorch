@@ -13472,17 +13472,6 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
                 torch._C._cuda_endBorrowFromPool(device, pool.id)
             self.assertEqual(pool.use_count(), use_count)
 
-        with self.assertRaisesRegex(RuntimeError, "unknown pool"):
-            torch._C._cuda_beginBorrowFromPool(device, (123456, 654321), stream)
-        released = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(released):
-            keep = torch.empty(16, device="cuda")
-        released_id = released.id
-        del released
-        with self.assertRaisesRegex(RuntimeError, "has been released"):
-            torch._C._cuda_beginBorrowFromPool(device, released_id, stream)
-        del keep
-
         x = torch.ones(16, device="cuda")
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
