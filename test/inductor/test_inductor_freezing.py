@@ -753,7 +753,9 @@ class OptimizeForInferenceTemplate(TestCase):
         # With coordinate descent tuning, an M=1 mm decomposes into mul + sum
         # computed in fp32. Freezing must not store an fp32 copy of the bf16
         # weight, which doubles the bytes read per call.
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
         mod = (
             torch.nn.Linear(64, 128, bias=False)
@@ -776,7 +778,9 @@ class OptimizeForInferenceTemplate(TestCase):
     def test_widened_weight_feeding_mm_stays_folded(self):
         # When the consumer is a matmul, folding the upcast is worth it: the
         # frozen fp32 weight saves a cast kernel on every call.
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
         mod = (
             torch.nn.Linear(64, 128, bias=False)
@@ -800,7 +804,9 @@ class OptimizeForInferenceTemplate(TestCase):
         # Only views and casts are cheap to recompute; non-cast pointwise
         # chains (e.g. -exp(a_log.float()) broadcast over the input) must stay
         # folded as an fp32 constant.
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
 
         class Mod(torch.nn.Module):
@@ -825,7 +831,9 @@ class OptimizeForInferenceTemplate(TestCase):
         self.assertEqual(_frozen_param_dtypes(code[0]), ["float32"])
 
     def test_complex_view_of_widened_buffer(self):
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
 
         class RotaryEmbedding(torch.nn.Module):
@@ -854,7 +862,9 @@ class OptimizeForInferenceTemplate(TestCase):
     def test_fallback_pointwise_user_stays_folded(self):
         # Pointwise ops that fall back to ATen cannot fuse the cast, so the
         # widened constant must stay folded.
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
 
         class Mod(torch.nn.Module):
@@ -881,7 +891,9 @@ class OptimizeForInferenceTemplate(TestCase):
     @torch._inductor.config.patch(freezing_discard_parameters=False)
     def test_aoti_freezing_nested_widened_buffer(self):
         # AOTI keeps dotted qualnames like "sub.bias" on get_attr nodes.
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
 
         class Sub(torch.nn.Module):
@@ -926,7 +938,9 @@ class OptimizeForInferenceTemplate(TestCase):
     def test_aoti_runtime_constant_folding_folds_widenings(self):
         # Under use_runtime_constant_folding, split_const_gm materializes the
         # fp32 copy anyway, so keeping the cast would only retain both copies.
-        if self.device == GPU_TYPE and not SM80OrLater:
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
             raise unittest.SkipTest("requires bf16 support")
 
         class Mod(torch.nn.Module):
