@@ -4484,16 +4484,20 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             model(torch.randn(4, dim, device=device))
 
     @skip_if_lt_x_gpu(2)
-    def test_set_comm_after_first_unshard_raises(self):
-        # The group keeps the layout it chose at its first unshard: rank-major
-        # here, then parameter-major
-        for set_comms_first in (False, True):
-            _, model, dim = self._models(shard_dim=0)
-            if set_comms_first:
-                self._set_comms(model)
-            model(torch.randn(4, dim, device=device)).sum().backward()
-            with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
-                model.set_custom_all_gather(self.GroupedAllGather())
+    def test_set_comm_after_lazy_init(self):
+        # Groups keep the layout chosen at lazy init: a parameter-major comm set
+        # later gets rank-major calls
+        ref_model, model, dim = self._models(shard_dim=0)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        comms = self._set_comms(model)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        self.assertEqual([c.num_parameter_major_calls for c in comms], [0] * 4)
+        # A comm whose output the unsharded parameters view cannot be replaced
+        _, model, dim = self._models(shard_dim=0)
+        self._set_comms(model)
+        model(torch.randn(4, dim, device=device)).sum().backward()
+        with self.assertRaisesRegex(RuntimeError, "Cannot replace"):
+            model.set_custom_all_gather(self.GroupedAllGather())
 
     @skip_if_lt_x_gpu(2)
     def test_dropped_all_gather_releases_output(self):

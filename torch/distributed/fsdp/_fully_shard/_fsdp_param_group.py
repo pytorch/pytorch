@@ -329,19 +329,16 @@ class FSDPParamGroup:
         # Holds the all-gather output buffer, sync objects, and metadata
         self._all_gather_result: AllGatherResult | None = None
         # The all-gather comm's parameter-major output, which the unsharded
-        # parameters view (see AllGather), chosen once at the first unshard
+        # parameters view (see AllGather), chosen at the first lazy init
         self._parameter_major_output: torch.Tensor | None = None
-        self._all_gather_layout_chosen = False
-        # Recorded on the current stream after the last read of the parameter-major
-        # output; the next all-gather into it waits for this
-        self._parameter_major_output_read_event: torch.Event | None = None
         # Holds the reduce-scatter/all-reduce view-out CUDA event that marks the end of
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
         self._post_reduce_event: torch.Event | None = None
-        # Holds the reshard-after-forward CUDA event when resharding to a
-        # different world size, which should be waited on in the next unshard
-        self._reshard_after_forward_event: torch.Event | None = None
+        # Recorded in the default stream after work on data that the next unshard's
+        # all-gather streams read or write: parameters resharded to a different
+        # world size, or the parameter-major output
+        self._unshard_wait_event: torch.Event | None = None
 
         # Gradients awaiting all-reduce (HSDP or replication), in reduction dtype.
         self._partial_reduce_output: torch.Tensor | None = None
@@ -408,7 +405,8 @@ class FSDPParamGroup:
         # other parameters (e.g. loaded from the state dict).
         if not hasattr(self.comm_ctx, "device_handle"):
             self.comm_ctx.device_handle = _get_device_handle(self.device.type)
-        if self.is_sharded and not self._reset_sharded_params:
+        first_lazy_init = self.is_sharded and not self._reset_sharded_params
+        if first_lazy_init:
             for fsdp_param in self.fsdp_params:
                 fsdp_param.reset_sharded_param()
                 fsdp_param._init_extensions()  # allow monkey patch after init
@@ -419,6 +417,9 @@ class FSDPParamGroup:
         # Initialize mixed precision attributes lazily in case the user changes
         # the parameter dtypes after construction time but before forward
         self._init_mp_dtypes()
+        if first_lazy_init:
+            # Before any unshard builds the unsharded parameters
+            self._parameter_major_output = self._init_parameter_major_output()
         self._init_reduce_scatter_param_order()
         self._register_state_dict_hooks()
 
@@ -488,13 +489,9 @@ class FSDPParamGroup:
             and self._training_state == TrainingState.PRE_BACKWARD
         ):
             return
-        if self._reshard_after_forward_event is not None:
-            # Resharded parameter data is allocated in the default stream and
-            # used in the all-gather streams
-            self.comm_ctx.wait_all_gather_streams_on_event(
-                self._reshard_after_forward_event
-            )
-            self._reshard_after_forward_event = None
+        if self._unshard_wait_event is not None:
+            self.comm_ctx.wait_all_gather_streams_on_event(self._unshard_wait_event)
+            self._unshard_wait_event = None
 
         if isinstance(self.mesh_info, FSDPMeshInfo):
             world_size = self._all_gather_process_group.size()
@@ -514,9 +511,6 @@ class FSDPParamGroup:
 
             return
 
-        if not self._all_gather_layout_chosen:
-            self._parameter_major_output = self._init_parameter_major_output()
-            self._all_gather_layout_chosen = True
         with record_function(self._with_fqn("FSDP::all_gather")):
             args = (
                 self.fsdp_params,
@@ -527,37 +521,38 @@ class FSDPParamGroup:
                 self._all_gather_comm,
             )
             output = self._parameter_major_output
-            if output is None:
-                self._all_gather_result = foreach_all_gather(*args)
-            else:
-                # The collective writes the unsharded parameters after their last read
-                self.comm_ctx.wait_all_gather_streams_on_event(
-                    self._parameter_major_output_read_event
-                )
-                self._all_gather_result = _parameter_major_all_gather(*args, output)
+            self._all_gather_result = (
+                foreach_all_gather(*args)
+                if output is None
+                else _parameter_major_all_gather(*args, output)
+            )
 
     def _init_parameter_major_output(self) -> torch.Tensor | None:
-        comm, params = self._all_gather_comm, self.fsdp_params
-        if not comm.supports_parameter_major_output or self._use_post_forward_mesh:
+        comm, mesh_info = self._all_gather_comm, self.mesh_info
+        if (
+            not comm.supports_parameter_major_output
+            or self._use_post_forward_mesh
+            or not isinstance(mesh_info, FSDPMeshInfo)
+            or mesh_info.shard_mesh_size == 1
+        ):
             return None
         # Parameters can view the output only where the collective writes their
         # unsharded data: plain Shard(0) of one dtype (mixed dtypes pack as uint8)
+        params = self.fsdp_params
         dtypes = {p.param_dtype or p.orig_dtype for p in params}
         if len(dtypes) != 1 or any(p.fsdp_placement.dim != 0 for p in params):
             return None
         if any(hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather") for p in params):
             return None
         (dtype,) = dtypes
-        world_size = self._all_gather_process_group.size()
+        world_size = mesh_info.shard_mesh_size
         numels = [p._sharded_param_data.numel() * world_size for p in params]
         # Allocated on the current stream, where the unsharded parameters are read
         output = comm.allocate((sum(numels),), dtype=dtype, device=self.device)
         for fsdp_param, view in zip(params, torch.split(output, numels)):
             fsdp_param.all_gather_outputs = [view]
             fsdp_param.all_gather_outputs_owned_by_comm = True
-        self._parameter_major_output_read_event = (
-            self.device_handle.current_stream().record_event()
-        )
+        self._unshard_wait_event = self.device_handle.current_stream().record_event()
         return output
 
     @_disable_functorch_if_active
@@ -665,9 +660,9 @@ class FSDPParamGroup:
                 return
             if self._use_post_forward_mesh:
                 self._to_sharded_post_forward()
-                self._reshard_after_forward_event = self.device_handle.Event()
-                if self._reshard_after_forward_event is not None:
-                    self._reshard_after_forward_event.record()
+                self._unshard_wait_event = self.device_handle.Event()
+                if self._unshard_wait_event is not None:
+                    self._unshard_wait_event.record()
                 return
         self._to_sharded()
 
@@ -691,11 +686,9 @@ class FSDPParamGroup:
         ):
             current_stream.wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
-        if self._reshard_after_forward_event is not None:
-            self.comm_ctx.wait_all_gather_streams_on_event(
-                self._reshard_after_forward_event
-            )
-            self._reshard_after_forward_event = None
+        if self._unshard_wait_event is not None:
+            self.comm_ctx.wait_all_gather_streams_on_event(self._unshard_wait_event)
+            self._unshard_wait_event = None
         for fsdp_param in self.fsdp_params:
             fsdp_param.sharded_param.grad = None
             leaf = getattr(fsdp_param, "_unsharded_param", None)
@@ -1201,9 +1194,7 @@ class FSDPParamGroup:
     def _release_parameter_major_output(self) -> None:
         if self._parameter_major_output is None:
             return
-        self._parameter_major_output_read_event = (
-            self.device_handle.current_stream().record_event()
-        )
+        self._unshard_wait_event = self.device_handle.current_stream().record_event()
         if not any(p.keep_unsharded_storage for p in self.fsdp_params):
             self._all_gather_comm.release_output(self._parameter_major_output)
 
