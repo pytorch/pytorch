@@ -3,6 +3,7 @@
 #include <c10/util/Exception.h>
 #include <sycl/sycl.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <string>
@@ -11,6 +12,46 @@
 
 namespace c10::xpu {
 
+inline const char* syclErrorName(const std::error_code& code) {
+  if (code.category() != sycl::sycl_category()) {
+    return "unknown";
+  }
+  switch (static_cast<sycl::errc>(code.value())) {
+    case sycl::errc::success:
+      return "success";
+    case sycl::errc::runtime:
+      return "runtime";
+    case sycl::errc::kernel:
+      return "kernel";
+    case sycl::errc::accessor:
+      return "accessor";
+    case sycl::errc::nd_range:
+      return "nd_range";
+    case sycl::errc::event:
+      return "event";
+    case sycl::errc::kernel_argument:
+      return "kernel_argument";
+    case sycl::errc::build:
+      return "build";
+    case sycl::errc::invalid:
+      return "invalid";
+    case sycl::errc::memory_allocation:
+      return "memory_allocation";
+    case sycl::errc::platform:
+      return "platform";
+    case sycl::errc::profiling:
+      return "profiling";
+    case sycl::errc::feature_not_supported:
+      return "feature_not_supported";
+    case sycl::errc::kernel_not_supported:
+      return "kernel_not_supported";
+    case sycl::errc::backend_mismatch:
+      return "backend_mismatch";
+    default:
+      return "unknown";
+  }
+}
+
 [[noreturn]] inline void c10_xpu_check_implementation(
     const std::error_code& code,
     const std::string& message,
@@ -18,8 +59,9 @@ namespace c10::xpu {
   throw c10::AcceleratorError(
       location,
       static_cast<int32_t>(code.value()),
-      std::string("SYCL error [") + code.category().name() + ":" +
-          std::to_string(code.value()) + "]: " + message);
+      std::string("SYCL exception [") + code.category().name() + ":" +
+          syclErrorName(code) + "(" + std::to_string(code.value()) + ")]: " +
+          message);
 }
 
 template <typename Func>
@@ -38,24 +80,44 @@ inline decltype(auto) withSyclErrorTranslation(
 }
 
 static inline sycl::async_handler asyncHandler =
-    [](const sycl::exception_list& errors) {
-      auto error_it = errors.begin();
-      if (error_it == errors.end()) {
+    [](const sycl::exception_list& el) {
+      if (el.size() == 0) {
         return;
       }
-
-      const auto primary = *error_it;
-      for (++error_it; error_it != errors.end(); ++error_it) {
+      std::error_code primary_code;
+      bool has_primary_code = false;
+      std::size_t error_index = 0;
+      for (const auto& error_ptr : el) {
+        ++error_index;
         try {
-          std::rethrow_exception(*error_it);
-        } catch (const std::exception& error) {
-          TORCH_WARN("Additional asynchronous SYCL error: ", error.what());
-        } catch (...) {
+          std::rethrow_exception(error_ptr);
+        } catch (const sycl::exception& error) {
+          if (!has_primary_code) {
+            primary_code = error.code();
+            has_primary_code = true;
+          }
           TORCH_WARN(
-              "Additional asynchronous SYCL error: unknown exception type");
+              "Asynchronous SYCL error [",
+              error_index,
+              "/",
+              el.size(),
+              "] [",
+              error.code().category().name(),
+              ":",
+              syclErrorName(error.code()),
+              "(",
+              error.code().value(),
+              ")]: ",
+              error.what());
         }
       }
-      std::rethrow_exception(primary);
+      throw sycl::exception(
+          primary_code,
+          c10::str(
+              el.size(),
+              el.size() == 1 ? " asynchronous SYCL error was reported. "
+                     : " asynchronous SYCL errors were reported. ",
+              "See preceding warnings for details."));
     };
 
 } // namespace c10::xpu

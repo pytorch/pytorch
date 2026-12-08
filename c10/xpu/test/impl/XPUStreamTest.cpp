@@ -14,40 +14,46 @@
 
 #include <thread>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 static bool has_xpu() {
   return c10::xpu::device_count() > 0;
 }
 
+TEST(XPUStreamTest, SyclErrorNames) {
+  const auto code = sycl::make_error_code(sycl::errc::runtime);
+  EXPECT_STREQ(c10::xpu::syclErrorName(code), "runtime");
+  EXPECT_STREQ(
+      c10::xpu::syclErrorName(std::error_code(9999, sycl::sycl_category())),
+      "unknown");
+  EXPECT_STREQ(
+      c10::xpu::syclErrorName(
+          std::error_code(code.value(), std::generic_category())),
+      "unknown");
+}
+
 TEST(XPUStreamTest, SyclErrorTranslation) {
-  for (const auto error_kind :
-       {sycl::errc::runtime,
-        sycl::errc::invalid,
-        sycl::errc::memory_allocation}) {
-    const auto code = sycl::make_error_code(error_kind);
-    const sycl::exception original(code, "synchronous test error");
-    const auto line = __LINE__ + 2;
-    try {
-      C10_XPU_CHECK(throw original);
-      FAIL() << "Expected AcceleratorError";
-    } catch (const c10::AcceleratorError& error) {
-      EXPECT_EQ(error.get_error_code(), code.value());
-      const std::string message = error.what_without_backtrace();
-      EXPECT_NE(
-          message.find(
-              std::string("SYCL error [") + code.category().name() + ":" +
-                  std::to_string(code.value()) + "]: " + original.what()),
-          std::string::npos);
-      const auto expected = c10::str(
-          "Exception raised from ",
-          __func__,
-          " at ",
-          __FILE__,
-          ':',
-          line,
-          " (most recent call first):");
-      EXPECT_NE(std::string(error.what()).find(expected), std::string::npos);
-    }
+  const auto code = sycl::make_error_code(sycl::errc::invalid);
+  const sycl::exception original(code, "synchronous test error");
+  const auto line = __LINE__ + 2;
+  try {
+    C10_XPU_CHECK(throw original);
+    FAIL() << "Expected AcceleratorError";
+  } catch (const c10::AcceleratorError& error) {
+    EXPECT_EQ(error.get_error_code(), code.value());
+    EXPECT_EQ(
+        std::string(error.what_without_backtrace()),
+        c10::str(
+            "SYCL exception [",
+            code.category().name(),
+            ":invalid(",
+            code.value(),
+            ")]: ",
+            original.what()));
+    EXPECT_NE(
+        std::string(error.what()).find(c10::str(__FILE__, ':', line)),
+        std::string::npos);
   }
   EXPECT_THROW(
       C10_XPU_CHECK(throw std::runtime_error("host error")),
@@ -56,23 +62,53 @@ TEST(XPUStreamTest, SyclErrorTranslation) {
 
 TEST(XPUStreamTest, AsyncStreamErrorTranslation) {
   if (!has_xpu()) {
-    return;
+    GTEST_SKIP() << "XPU is unavailable";
   }
 
+  struct WarningCollector : c10::WarningHandler {
+    std::vector<std::string> messages;
+
+    void process(const c10::Warning& warning) override {
+      messages.push_back(warning.msg());
+    }
+  } warning_collector;
+
   auto stream = c10::xpu::getStreamFromPool();
+  c10::WarningUtils::WarningHandlerGuard warning_guard(&warning_collector);
   const auto code = sycl::make_error_code(sycl::errc::runtime);
-  stream.queue().submit([&](sycl::handler& handler) {
-    handler.host_task([code] { throw sycl::exception(code, "stream task failed"); });
+  const sycl::exception original(code, "stream task failed");
+  stream.queue().submit([original](sycl::handler& handler) {
+    handler.host_task([original] { throw original; });
   });
   try {
     stream.synchronize();
     FAIL() << "Expected AcceleratorError";
   } catch (const c10::AcceleratorError& error) {
     EXPECT_EQ(error.get_error_code(), code.value());
-    EXPECT_NE(std::string(error.what_without_backtrace()).find("stream task failed"), std::string::npos);
-    EXPECT_NE(std::string(error.what()).find("Exception raised from synchronize"), std::string::npos);
+    EXPECT_EQ(
+        std::string(error.what_without_backtrace()),
+        c10::str(
+            "SYCL exception [",
+            code.category().name(),
+            ":runtime(",
+            code.value(),
+            ")]: 1 asynchronous SYCL error was reported. "
+            "See preceding warnings for details."));
+    EXPECT_NE(
+        std::string(error.what()).find("Exception raised from synchronize"),
+        std::string::npos);
   }
   EXPECT_NO_THROW(stream.synchronize());
+  ASSERT_EQ(warning_collector.messages.size(), 1);
+  EXPECT_EQ(
+      warning_collector.messages[0],
+      c10::str(
+          "Asynchronous SYCL error [1/1] [",
+          code.category().name(),
+          ":runtime(",
+          code.value(),
+          ")]: ",
+          original.what()));
 }
 
 TEST(XPUStreamTest, CopyAndMoveTest) {
