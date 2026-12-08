@@ -10,6 +10,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace pytorch_flash {
 
@@ -556,17 +557,21 @@ mha_varlen_bwd_ck(const at::Tensor &dout,                   // total_q x num_hea
                 p_dropout,
                 drop_seed_offset);
 
-        // Group mode requires both callbacks on newer AITER (kernel-managed dq scratch
-        // and pinned-host staging for the async metadata pipeline). The device workspace
-        // pointer must stay valid until aiter::mha_bwd returns, so keep its backing
-        // tensor alive in this scope; the pinned buffer's lifetime is owned by the
-        // returned shared_ptr (aiter extends it across the stream). No-ops on older AITER.
-        at::Tensor workspace;
-        auto workspace_alloc = [&workspace, opts](size_t bytes, bool zero_init) -> void* {
-            workspace = zero_init
+        // Group mode requires both callbacks on newer AITER. Device scratch: every pointer
+        // workspace_alloc hands out is used by kernels queued before aiter::mha_bwd
+        // returns, so each allocation is kept until this scope ends (reusing one tensor
+        // would free an earlier buffer that a later allocation could alias; freeing at
+        // scope end is safe, the caching allocator is stream-ordered). Pinned host:
+        // aiter requires the callback in group mode, but the current
+        // fmha_bwd_launcher::prepare_workspace_async overload ignores it (metadata is
+        // built on the device); the returned shared_ptr owns the buffer. No-ops on older
+        // AITER.
+        std::vector<at::Tensor> workspaces;
+        auto workspace_alloc = [&workspaces, opts](size_t bytes, bool zero_init) -> void* {
+            workspaces.push_back(zero_init
                             ? at::zeros({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte))
-                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte));
-            return workspace.data_ptr();
+                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte)));
+            return workspaces.back().data_ptr();
         };
         auto pinned_host_alloc = [](size_t bytes) -> std::shared_ptr<void> {
             auto t = std::make_shared<at::Tensor>(at::empty(

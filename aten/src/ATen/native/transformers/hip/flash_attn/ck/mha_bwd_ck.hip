@@ -10,6 +10,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace pytorch_flash {
 
@@ -536,20 +537,24 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
                 p_dropout,
                 drop_seed_offset);
 
-        // Device scratch allocator for newer AITER (kernel-managed dq workspace). The
-        // returned pointer must stay valid until aiter::mha_bwd returns, so keep the
-        // backing tensor alive in this scope. No-op against older AITER (field absent).
-        at::Tensor workspace;
-        auto workspace_alloc = [&workspace, opts](size_t bytes, bool zero_init) -> void* {
-            workspace = zero_init
+        // Device scratch allocator for newer AITER (kernel-managed dq workspace). Every
+        // pointer it hands out is used by kernels queued before aiter::mha_bwd returns,
+        // so each allocation is kept until this scope ends: reusing one tensor would
+        // free an earlier buffer that a later allocation could then alias. Freeing at
+        // scope end is safe, the caching allocator is stream-ordered. No-op against
+        // older AITER (field absent).
+        std::vector<at::Tensor> workspaces;
+        auto workspace_alloc = [&workspaces, opts](size_t bytes, bool zero_init) -> void* {
+            workspaces.push_back(zero_init
                             ? at::zeros({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte))
-                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte));
-            return workspace.data_ptr();
+                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte)));
+            return workspaces.back().data_ptr();
         };
-        // Required even in batch mode: the launcher stages dq-accumulation metadata via a
-        // host workspace and H2D-copies it, so prepare_workspace_async needs a pinned
-        // buffer. The returned shared_ptr owns the lifetime (aiter extends it across the
-        // stream). No-op against older AITER (field absent).
+        // Pinned-host staging allocator. aiter passes it to
+        // fmha_bwd_launcher::prepare_workspace_async, whose current overload ignores it
+        // (the metadata is built on the device), but aiter still requires it to be set
+        // in group mode. The returned shared_ptr owns the buffer. No-op against older
+        // AITER (field absent).
         auto pinned_host_alloc = [](size_t bytes) -> std::shared_ptr<void> {
             auto t = std::make_shared<at::Tensor>(at::empty(
                 {static_cast<int64_t>(bytes)},
