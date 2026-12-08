@@ -167,7 +167,10 @@ class TestShardedTensorBinaryOps(ShardedTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardedTensorBinaryOps, globals(), except_for=["cpu"], allow_xpu=True
+    TestShardedTensorBinaryOps,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
