@@ -501,8 +501,8 @@ void GenericActivityProfiler::configure(
   resetTraceData();
 
   if (gpuTracingClaim_ == GpuTracingClaim::Busy) {
-    LOG(WARNING) << "GPU tracing library is in use; this trace records CPU "
-                    "activities only";
+    LOG(WARNING) << "GPU tracing library is in use; this trace skips the "
+                    "profiler's own GPU tracing. Child profilers still run.";
     addMetadata("gpu_tracing_busy", "1");
   }
 
