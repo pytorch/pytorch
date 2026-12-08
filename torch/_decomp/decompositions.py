@@ -1793,6 +1793,7 @@ def native_group_norm_backward(
     # Return all-zero grads, matching eager, like native_layer_norm_backward
     # does for empty inputs.
     from torch.fx.experimental.symbolic_shapes import statically_known_true
+    
     if statically_known_true(HxW == 0):
         d_input = input.new_zeros(input.shape) if output_mask[0] else None
         d_gamma = input.new_zeros((C,)) if output_mask[1] else None
