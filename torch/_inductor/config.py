@@ -1468,7 +1468,8 @@ developer_warnings = is_fbcode() or is_nightly_or_source
 # This pattern matches a special usage of scatter
 # 1. It's applied to a constant tensor
 # 2. The index tensor has size 1 in the scatter dimension (scatter_add into zeros
-#    allows more; see _MAX_SCATTER_INDICES in fx_passes/joint_graph.py)
+#    and scatter of a tensor src allow more on GPU in deterministic mode; see
+#    fx_passes/joint_graph.py)
 # Optimize full+scatter (and scatter_add into zeros) into a pointwise where
 # kernel for more fusion opportunities and lower peak memory.
 optimize_scatter_upon_const_tensor = (

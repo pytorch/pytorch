@@ -1386,8 +1386,8 @@ def scatter_upon_const_tensor(
     """
     Match the pattern of full+scatter into a pointwise operation in joint graph.
 
-    TODO: Support tensor values for aten.scatter.src as well (scatter_add into
-    zeros is handled by scatter_add_upon_zeros below).
+    Tensor values (aten.scatter.src) are handled by scatter_src_upon_const_tensor,
+    and scatter_add into zeros by scatter_add_upon_zeros below.
     TODO: Support k > 1 indices per row once the scheduler can decide whether the
     mask fuses into a consumer; standalone, k > 1 wheres lose to ATen's scatter.
     """
@@ -1424,6 +1424,111 @@ def scatter_upon_const_tensor(
     # replace the scatter operation with pointwise equivalent
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
+
+
+# Limits of scatter_src_upon_const_tensor for more than one index per row: each index
+# adds a where to the kernel, and each output compares itself with every index.
+_MAX_SCATTER_SRC_INDICES = 16
+_MAX_SCATTER_SRC_COMPARES = 2**17
+
+
+def scatter_src_upon_const_tensor_extra_check(match: Match) -> bool:
+    # On CPU, the wheres run slower than ATen's scatter on long rows.
+    selector_ft = match.kwargs["selector"].meta["val"]
+    if not is_gpu(selector_ft.device.type):
+        return False
+
+    # Slice i of src must hold index i's value, so src and selector need the same shape.
+    src_ft = match.kwargs["src"].meta["val"]
+    if src_ft.dim() != selector_ft.dim() or not all(
+        statically_known_true(src_sz == selector_sz)
+        for src_sz, selector_sz in zip(src_ft.shape, selector_ft.shape)
+    ):
+        return False
+
+    # Each output compares itself with every index of its row, so with several indices
+    # Inductor's scatter (fill + indirect store) is often faster. But its stores race on
+    # a repeated index, and ATen's deterministic scatter sorts the indices (~30 kernels).
+    # Past _MAX_SCATTER_SRC_COMPARES (e.g. 8 indices on 32k-long rows), the sort wins.
+    deterministic = config.deterministic_mode_enabled() or config.batch_invariant
+    max_indices = _MAX_SCATTER_SRC_INDICES if deterministic else 1
+    if not scatter_upon_const_tensor_extra_check(match, max_indices=max_indices):
+        return False
+
+    # The shared check makes num_indices an int.
+    dim = match.kwargs["dim"]
+    num_indices = selector_ft.size(dim)
+    length = match.kwargs["shape"][dim]
+    if isinstance(length, torch.fx.Node):
+        length = length.meta["val"]
+    return num_indices == 1 or statically_known_true(
+        num_indices * length <= _MAX_SCATTER_SRC_COMPARES
+    )
+
+
+@register_graph_pattern(
+    CallFunction(
+        aten.scatter.src,
+        CallFunction(
+            aten.full,
+            KeywordArg("shape"),
+            KeywordArg("background_val"),
+            # the replacement takes src's dtype; scatter requires it to match the full's
+            dtype=Ignored(),
+            # the replacement takes its device from selector; scatter requires it
+            # to match the full's
+            device=Ignored(),
+        ),
+        KeywordArg("dim"),
+        KeywordArg("selector"),
+        KeywordArg("src"),
+    ),
+    # pyrefly: ignore [bad-argument-type]
+    pass_dict=patterns,
+    extra_check=scatter_src_upon_const_tensor_extra_check,
+)
+def scatter_src_upon_const_tensor(
+    match: Match, shape, background_val, dim, selector, src
+):
+    """Replace full + scatter with a tensor src by one where per index along dim.
+
+    Example (backward of topk(k=2) over experts):
+        full([T, E], 0).scatter(-1, index[T, 2], grad[T, 2])
+        -> where(index[:, 1:2] == arange(E), grad[:, 1:2],
+                 where(index[:, 0:1] == arange(E), grad[:, 0:1], 0))
+
+    The wheres fuse into the consumer and need no sort in deterministic mode. When a
+    row repeats an index, its later entry wins, as in deterministic scatter.
+    """
+    from torch._inductor import metrics
+
+    # pyrefly: ignore  # bad-assignment
+    metrics.num_matches_for_scatter_src_upon_const_tensor += 1
+
+    def repl_fn(shape, background_val, selector, src):
+        length = shape[dim]
+        view_shape = [1] * len(shape)
+        view_shape[dim] = length
+        # int64 positions. With int32 ones, the gather below is half the index's size,
+        # so the partitioner computes it in the forward and saves it: one more kernel
+        # (topk(8) router fwd+bwd on GB300: 10.9 -> 12.3 us).
+        positions = torch.arange(length, device=selector.device, dtype=torch.int64)
+        positions = positions.view(*view_shape)
+
+        # Gathering selector from the positions returns the same values while keeping
+        # scatter's out-of-bounds error check.
+        selector = torch.gather(positions.expand(shape), dim, selector)
+
+        # Make the fill in src's dtype, as aten.full does. A Python float fill would
+        # promote an int src to float and lose its low bits.
+        result = torch.full((), background_val, dtype=src.dtype, device=src.device)
+        for i in range(selector.size(dim)):
+            mask = selector.narrow(dim, i, 1) == positions
+            result = torch.where(mask, src.narrow(dim, i, 1), result)
+        return result
+
+    # pyrefly: ignore [bad-argument-type]
+    match.replace_by_example(repl_fn, [shape, background_val, selector, src])
 
 
 def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
