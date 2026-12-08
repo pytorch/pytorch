@@ -119,45 +119,32 @@ inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
   return simd_broadcast(val, 0);
 }
 
+// Shuffling from an inactive lane (partial simdgroup) yields 0, so skip those
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_prod(T val) {
+  const auto lane = ::metal::simd_prefix_exclusive_sum(1u);
+  const auto nactive = ::metal::simd_sum(1u);
   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val *= as_type<T>(
+    const auto rc = as_type<T>(
         ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
+    val *= lane + i < nactive ? rc : 1;
   }
   return simd_broadcast(val, 0);
 }
 
-// Fill value for shuffle_and_fill_down must be the op's identity (the fill
-// is contributed by lanes whose shuffle target is past simdgroup_size).
-//
-// NOTE: callers with fewer than simdgroup_size active lanes still risk
-// corruption -- an active lane reading from an in-range but inactive lane
-// gets undefined data (0 in practice on Apple Silicon), not the fill.
-// Round up the dispatched thread count to a multiple of simdgroup_size
-// and have padding threads load the op identity before calling this.
+// Two 32-bit hardware reductions, which unlike shuffles skip inactive lanes
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_max(T val) {
-  const auto fill = as_type<int2>(::metal::numeric_limits<long>::lowest());
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = ::metal::max(
-        val,
-        as_type<T>(
-            ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
-  }
-  return simd_broadcast(val, 0);
+  const auto hi = ::metal::simd_max(int(val >> 32));
+  const auto lo = ::metal::simd_max(int(val >> 32) == hi ? uint(val) : 0u);
+  return long(hi) << 32 | lo;
 }
 
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_min(T val) {
-  const auto fill = as_type<int2>(::metal::numeric_limits<long>::max());
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = ::metal::min(
-        val,
-        as_type<T>(
-            ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
-  }
-  return simd_broadcast(val, 0);
+  const auto hi = ::metal::simd_min(int(val >> 32));
+  const auto lo = ::metal::simd_min(int(val >> 32) == hi ? uint(val) : ~0u);
+  return long(hi) << 32 | lo;
 }
 
 // argmin/argmax helpers using simd_ballot
@@ -275,9 +262,9 @@ opmath_t<T> threadgroup_prod(
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    // Keep the whole first simdgroup active: the long and complex simd_prod
-    // shuffle from other lanes, and an inactive lane reads as 0, which zeroes
-    // the product. Lanes past nsimd multiply by the identity instead.
+    // Keep the whole first simdgroup active: the complex simd_prod shuffles
+    // from other lanes, and an inactive lane reads as 0, which zeroes the
+    // product. Lanes past nsimd multiply by the identity instead.
     const auto nsimd = ceil_div(size, simdgroup_size);
     if (idx < simdgroup_size) {
       auto rc1 = simd_prod(idx < nsimd ? data[idx] : cast_to<opmath_t<T>>(1));
@@ -298,13 +285,8 @@ T threadgroup_max(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    // Whole first simdgroup must stay active: simd_max<long> reads its
-    // neighbours' registers, and inactive lanes yield undefined data (0 in
-    // practice), not the op identity. Clamping the index re-reads the last
-    // partial instead, which max is idempotent over.
-    const auto nsimd = (size + simdgroup_size - 1) / simdgroup_size;
-    if (idx < simdgroup_size) {
-      auto rc1 = simd_max(data[::metal::min(idx, nsimd - 1)]);
+    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+      auto rc1 = simd_max(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
       }
@@ -322,9 +304,8 @@ T threadgroup_min(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    const auto nsimd = (size + simdgroup_size - 1) / simdgroup_size;
-    if (idx < simdgroup_size) {
-      auto rc1 = simd_min(data[::metal::min(idx, nsimd - 1)]);
+    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+      auto rc1 = simd_min(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
       }
