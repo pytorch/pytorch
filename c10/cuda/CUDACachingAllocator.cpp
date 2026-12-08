@@ -2348,14 +2348,6 @@ class DeviceCachingAllocator {
     bool active_pool = params.pool->owner_PrivatePool;
     if (!active_pool) {
       for (MempoolId_t mempool_id : use_on_oom_pools) {
-        // Allocations are already routed to it (e.g. it is borrowed): routing
-        // to it again would fail.
-        if (std::any_of(
-                allocation_scopes_.begin(),
-                allocation_scopes_.end(),
-                [&](const auto& entry) { return entry.first == mempool_id; })) {
-          continue;
-        }
         auto tid = std::this_thread::get_id();
         auto filter = [tid](cudaStream_t) {
           return std::this_thread::get_id() == tid;
