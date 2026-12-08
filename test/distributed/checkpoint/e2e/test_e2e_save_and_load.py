@@ -405,8 +405,6 @@ class TestCheckpointOrderingAndOverwrite(DTensorContinuousTestBase):
 
     @classmethod
     def backend_str(cls, device):
-        if device == "cpu":
-            return "gloo"
         backend = dist.get_default_backend_for_device(device)
         return f"cpu:gloo,{device}:{backend}"
 
