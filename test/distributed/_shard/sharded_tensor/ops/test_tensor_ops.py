@@ -135,8 +135,12 @@ class TestTensorOps(ShardedTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestTensorOps, globals(), except_for=["cpu"], allow_xpu=True
+    TestTensorOps,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
+
 
 if __name__ == "__main__":
     run_tests()
