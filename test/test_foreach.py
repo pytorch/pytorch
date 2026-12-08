@@ -52,38 +52,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
     TestCase,
 )
-from torch.testing._internal.opinfo.core import OpInfo, SampleInput
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
-
-
-def sample_inputs_foreach_clamp(op, device, dtype, requires_grad=False, **kwargs):
-    for bounds in (
-        (0.0, 0.5),
-        (1.0, -1.0),
-        (None, 0.5),
-        (0.0, None),
-        (float("nan"), 0.5),
-    ):
-        # Exercise both the vectorized loop and a tail, with empty entries.
-        tensors = [
-            torch.tensor(
-                [-2, -0.5, -0.0, 0.0, 0.5, 2, float("inf"), float("nan")],
-                device=device,
-                dtype=dtype,
-            ),
-            make_tensor((9,), device=device, dtype=dtype),
-            make_tensor((0,), device=device, dtype=dtype),
-        ]
-        yield SampleInput(tensors, args=bounds)
-
-
-foreach_clamp_op = OpInfo(
-    "_foreach_clamp",
-    dtypes=floating_types_and(torch.half, torch.bfloat16),
-    sample_inputs_func=sample_inputs_foreach_clamp,
-    inplace_variant=torch._foreach_clamp_,
-    supports_out=False,
-)
 
 
 _BOOL_SUB_ERR_MSG = "Subtraction, the `-` operator"
@@ -231,6 +200,7 @@ class TestForeachDevice(TestCase):
             if op.method_variant is not None:
                 wrapped_op(
                     (sample.input, *sample.args),
+                    **sample.kwargs,
                     device=device,
                     expect_fastpath=True,
                     zero_size=True,
@@ -240,6 +210,7 @@ class TestForeachDevice(TestCase):
                 with InplaceForeachVersionBumpCheck(self, sample.input):
                     inplace_op(
                         (sample.input, *sample.args),
+                        **sample.kwargs,
                         device=device,
                         expect_fastpath=True,
                         zero_size=True,
@@ -937,57 +908,16 @@ class TestForeachDevice(TestCase):
             scalar_self_arg=False,
         )
 
-    @ops([foreach_clamp_op])
-    def test_foreach_clamp(self, device, dtype, op):
-        for sample in op.sample_inputs(device, dtype):
-            tensors, bounds = sample.input, sample.args
-            expected = [tensor.clamp(*bounds) for tensor in tensors]
-            actual = op(tensors, *bounds)
-            self.assertEqual(actual, expected)
-            self.assertEqual(actual[0].signbit(), expected[0].signbit())
-            versions = [tensor._version for tensor in tensors]
-            self.assertIs(op.inplace_variant(tensors, *bounds), tensors)
-            self.assertEqual(
-                [tensor._version for tensor in tensors], [v + 1 for v in versions]
-            )
-            self.assertEqual(tensors, expected)
-            self.assertEqual(tensors[0].signbit(), expected[0].signbit())
-
-    def test_foreach_clamp_fallback(self, device):
-        x = make_tensor((16,), device=device, dtype=torch.float32)
-        views = [x[:-1], x[1:]]
-        expected = x.clamp(-0.5, 0.5)
-        torch._foreach_clamp_(views, -0.5, 0.5)
-        self.assertEqual(x, expected)
-
-        neg_view = torch._neg_view(x)
-        self.assertEqual(
-            torch._foreach_clamp([neg_view], 0.0, 0.25), [neg_view.clamp(0.0, 0.25)]
-        )
-        with self.assertRaisesRegex(RuntimeError, "mutable TensorLists with negation"):
-            torch._foreach_clamp_([neg_view], 0.0, 0.25)
-
-        int_tensors = [torch.tensor([-2, 0, 2], device=device)]
-        self.assertEqual(
-            torch._foreach_clamp(int_tensors, -1, 1),
-            [int_tensors[0].clamp(-1, 1)],
-        )
-
-        tensors = [x[::2], torch.tensor([-2, 2], device=device)]
-        expected = [tensor.clamp(-0.25, 0.25) for tensor in tensors]
-        self.assertEqual(torch._foreach_clamp(tensors, -0.25, 0.25), expected)
-
-    @parametrize("inplace", [False, True])
-    def test_foreach_clamp_autograd(self, device, inplace):
-        x = torch.tensor([-1.0, -0.5, 0.0, 0.5, 1.0], device=device, requires_grad=True)
-        y = [x.clone()]
-        if inplace:
-            torch._foreach_clamp_(y, -0.5, 0.5)
-        else:
-            y = torch._foreach_clamp(y, -0.5, 0.5)
-        (actual,) = torch.autograd.grad(y[0].sum(), x)
-        (expected,) = torch.autograd.grad(x.clamp(-0.5, 0.5).sum(), x)
-        self.assertEqual(actual, expected)
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_foreach_clamp_signed_zero(self, device, dtype):
+        base = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device, dtype=dtype)
+        for bounds in ((0.0, 0.5), (0.0, None), (None, 0.0)):
+            expected = base.clamp(*bounds)
+            (actual,) = torch.foreach.clamp([base], min=bounds[0], max=bounds[1])
+            self.assertEqual(actual.signbit(), expected.signbit())
+            mut = [base.clone()]
+            torch.foreach.clamp_(mut, min=bounds[0], max=bounds[1])
+            self.assertEqual(mut[0].signbit(), expected.signbit())
 
     # note: Below three tests (postfixed with `_tensors_on_different_devices`)
     # checks whether foreach works with lists of tensors on different devices
@@ -1433,17 +1363,17 @@ class TestForeachDevice(TestCase):
         )
         sample.input[0].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
         sample.input[1].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
 
         _tensors = [
             t.detach().clone().requires_grad_(i == 0)
             for i, t in enumerate(sample.input)
         ]
         tensors = [t.clone() for t in _tensors]
-        inplace_op(tensors, *sample.args)
+        inplace_op(tensors, *sample.args, **sample.kwargs)
         self.assertIsNotNone(tensors[0].grad_fn)
         self.assertIsNone(tensors[1].grad_fn)
 
@@ -2085,11 +2015,11 @@ class TestForeachDevice(TestCase):
                 # Call `clone` to avoid inplace modifications likewise
                 # `torch.testing._internal.common_utils.TestGradients._get_safe_inplace`
                 def inplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     op.inplace_variant(
                         tuple(t.clone() for t in tensorlist), *sample.args, **kwargs
                     )
@@ -2099,11 +2029,11 @@ class TestForeachDevice(TestCase):
             else:
 
                 def outplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     return op.method_variant(tensorlist, *sample.args, **kwargs)
 
                 func = outplace_func
@@ -2145,11 +2075,11 @@ class TestForeachDevice(TestCase):
 
                 _inputs = [t.detach().clone().requires_grad_() for t in sample.input]
                 inputs = [t.clone() for t in _inputs]
-                kwargs = (
-                    {"alpha": sample.kwargs["alpha"]}
-                    if "alpha" in sample.kwargs
-                    else {}
-                )
+                kwargs = {
+                    k: v
+                    for k, v in sample.kwargs.items()
+                    if k in ("alpha", "min", "max")
+                }
                 op.inplace_variant(inputs, *sample.args, **kwargs)
 
                 self.assertEqual(len({t.grad_fn for t in inputs}), len(inputs))
@@ -2425,6 +2355,10 @@ class TestForeachPublicAPI(TestCase):
                 r"pow\(\) got some positional-only arguments passed as keyword arguments: 'input, exponent'",
             ):
                 torch.foreach.pow(input=inputs, exponent=2)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp(inputs, -0.5, 1.0)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp_(inputs, -0.5, 1.0)
 
         self.assertEqual(seen, [])
 
@@ -2464,34 +2398,6 @@ class TestForeachPublicAPI(TestCase):
             self.assertIs(result, inputs)
         self.assertEqual(result[0], torch.full((1,), 1.0))
         self.assertEqual(seen, [op_packet.Tensor])
-
-    @skipIfTorchDynamo("torch.compile does not work with foreach torch function")
-    def test_clamp_public_api(self):
-        seen = []
-
-        class CaptureMode(torch.overrides.TorchFunctionMode):
-            def __torch_function__(self, func, types, args=(), kwargs=None):
-                seen.append(func)
-                return "handled"
-
-        inputs = [torch.tensor([-2.0, 0.5, 2.0]), torch.tensor([-1.0, 3.0])]
-        self.assertEqual(
-            torch.foreach.clamp(inputs, min=-0.5, max=1.0),
-            torch._foreach_clamp(inputs, min=-0.5, max=1.0),
-        )
-        inplace_inputs = [t.clone() for t in inputs]
-        self.assertIs(
-            torch.foreach.clamp_(inplace_inputs, min=-0.5, max=1.0), inplace_inputs
-        )
-        self.assertEqual(inplace_inputs, [t.clamp(-0.5, 1.0) for t in inputs])
-        with self.assertRaisesRegex(TypeError, "positional argument"):
-            torch.foreach.clamp(inputs, -0.5, 1.0)
-        with self.assertRaisesRegex(TypeError, "positional argument"):
-            torch.foreach.clamp_(inplace_inputs, -0.5, 1.0)
-        with CaptureMode():
-            self.assertEqual(torch.foreach.clamp(inputs, min=0.0), "handled")
-            self.assertEqual(torch.foreach.clamp_(inputs, max=1.0), "handled")
-        self.assertEqual(seen, [torch.foreach.clamp, torch.foreach.clamp_])
 
 
 instantiate_parametrized_tests(TestForeachPublicAPI)
