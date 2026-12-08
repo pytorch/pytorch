@@ -889,6 +889,41 @@ class TestMatmulCuda(InductorTestCase):
         self.assertEqual(out_alpha0, bias.expand(m, n), atol=0, rtol=0)
 
     @onlyCUDA
+    @skipIfRocm(msg="the Split-K bias workaround is cuBLASLt-only")
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_cublaslt_bias_splitk_intermediate_rounding_tunableop(self, device, dtype):
+        if int(dict(torch.cuda.tunable.get_validators())["CUBLASLT_VERSION"]) >= 130601:
+            self.skipTest("cuBLASLt adds the bias before rounding A @ B")
+        # TunableOp's cuBLASLt candidates always use the bias epilogue, so for the shapes and
+        # data of the test above no Split-K candidate may even be tried. The verbose log lists
+        # the tried candidates, and its level is read once per process, hence the subprocess.
+        script = f"""
+import os
+import torch
+
+torch.cuda.tunable.set_filename(os.devnull)
+torch.cuda.tunable.set_rotating_buffer_size(0)
+torch.cuda.tunable.set_max_tuning_iterations(1)
+torch.cuda.tunable.enable(True)
+dtype = {dtype}
+w0, w1, bias_val, expected = (
+    (40960.0, 40960.0, -65504.0, 16416.0) if dtype == torch.float16 else (16384.0, 16512.0, -32768.0, 128.0)
+)
+for m, n, k in ((1, 5, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15)):
+    x = torch.ones(m, k, device="cuda", dtype=dtype)
+    w = torch.zeros(n, k, device="cuda", dtype=dtype)
+    w[:, 0], w[:, -1] = w0, w1
+    bias = torch.full((n,), bias_val, device="cuda", dtype=dtype)
+    print("EXACT", bool((torch.nn.functional.linear(x, w, bias) == expected).all()))
+"""
+        env = {**os.environ, "PYTORCH_TUNABLEOP_VERBOSE": "3", "PYTORCH_TUNABLEOP_VERBOSE_FILENAME": "out"}
+        out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True).stdout
+        tried = [line.rsplit(" ", 1)[1] for line in out.splitlines() if "tuning using" in line and "GemmAndBiasTunableOp" in line]
+        self.assertGreater(len(tried), 0, out)
+        self.assertEqual([c for c in tried if "_splitk_" in c and "_splitk_1_" not in c], [])
+        self.assertEqual(out.count("EXACT True"), 3, out)
+
+    @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
     @toleranceOverride({torch.float16: xtol(atol=1e-4, rtol=1e-4),
                         torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
