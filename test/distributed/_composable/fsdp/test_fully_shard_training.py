@@ -2091,6 +2091,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             return 4
         return min(4, torch.get_device_module(self.device_type).device_count())
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_with_shared_params(self, device):
         device_type = torch.device(device).type
@@ -2137,6 +2138,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 _optim.step()
             self.assertEqual(losses[0], losses[1])
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_shared_params_uneven_shard(self, device):
         """
@@ -2205,6 +2207,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             )
         model.tok_embeddings.reshard()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_shared_params_separate_fsdp_groups_error(self, device):
         """
@@ -2233,6 +2236,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         with self.assertRaisesRegex(ValueError, "already managed by another"):
             model(ids)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_layer_by_layer_shard_no_false_positive(self, device):
         """
@@ -2275,6 +2279,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         out = model(x)
         out.sum().backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_hsdp(self, device):
         device_type = torch.device(device).type
@@ -2391,6 +2396,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             check_sharded_parity(self, ref_model, model)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization(self, device):
         device_type = torch.device(device).type
@@ -2458,6 +2464,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             for group in fsdp_state._fsdp_param_groups:
                 self.assertFalse(group.is_unsharded)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_respects_gradient_sync(self, device):
         device_type = torch.device(device).type
@@ -2485,6 +2492,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_requires_root(self, device):
         device_type = torch.device(device).type
@@ -2499,6 +2507,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         with self.assertRaisesRegex(RuntimeError, "must be called on the root"):
             model(torch.randn(4, 8, device=device_type))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_call_order(self, device):
         device_type = torch.device(device).type
@@ -2523,6 +2532,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         model.finalize_backward()
         model.finalize_backward()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_validation_recovery(self, device):
         device_type = torch.device(device).type
@@ -2557,6 +2567,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         self.assertIsNone(state._comm_ctx.active_gradient_reduction)
         model.finalize_backward(async_op=True).wait()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     @parametrize("initial_mode", [False, True])
     def test_manual_backward_finalization_mode_is_fixed(self, device, initial_mode):
@@ -2587,6 +2598,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         self.assertIsNone(state._state_ctx.manual_backward_finalization_active)
         model.set_manual_backward_finalization(not initial_mode)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_partial_group(self, device):
         device_type = torch.device(device).type
@@ -2624,6 +2636,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_with_reshard_after_backward(self, device):
         device_type = torch.device(device).type
@@ -2715,6 +2728,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_before_first_forward(self, device):
         device_type = torch.device(device).type
@@ -2725,6 +2739,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         handle.wait()
         handle.wait()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async(self, device):
         device_type = torch.device(device).type
@@ -2819,6 +2834,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         wait_stream.synchronize()
         self.assertTrue(torch.isfinite(grad_norm))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_invalidates_handle_on_reset(self, device):
         device_type = torch.device(device).type
@@ -2848,6 +2864,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         active_handle.wait()
         self.assertFalse(state._state_ctx.gradient_reduction_pending)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_rejects_shared_context_overlap(self, device):
         device_type = torch.device(device).type
@@ -2975,6 +2992,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsInstance(param, DTensor)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     def test_manual_backward_finalization_rejects_partial_all_reduce(self, device):
         device_type = torch.device(device).type
@@ -3008,6 +3026,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             model.finalize_backward()
         model.reset_iter_state()
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_gradient_accumulation(self, device):
         """
@@ -3212,6 +3231,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 # gradient accumulation with and without communication
                 _optim.zero_grad(set_to_none=(iter_idx % 2))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_1f1b_microbatching(self, device):
         device_type = torch.device(device).type
