@@ -4117,6 +4117,59 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             exact_stride=True,
         )
 
+    @config.patch({"eager_numerics.division_rounding": False})
+    def test_div_feeding_floor_or_int_cast_matches_eager(self):
+        # Triton's fp32 division can be one ulp off eager's correctly rounded
+        # division, which changes the result once it is floored or cast to an
+        # integer.
+        def floor_div(x, y):
+            return torch.floor(x / (y + 1e-6) * 100.0)
+
+        def int_div(x, y):
+            return (x / y * 100.0).to(torch.int64)
+
+        def view_then_floor(x, y):
+            return torch.floor((x / y).view(-1, 1) * 100.0)
+
+        def bucketize_div(x, y, boundaries):
+            return torch.bucketize(x / y, boundaries)
+
+        def plain_div(x, y):
+            return x / y * 2.0
+
+        xs = torch.arange(0, 2001, device=self.device, dtype=torch.float32)
+        xs = xs.repeat_interleave(400)
+        ys = torch.arange(1, 401, device=self.device, dtype=torch.float32).repeat(2001)
+
+        out, (code,) = run_and_get_code(torch.compile(floor_div), xs, ys)
+        self.assertEqual(out, floor_div(xs, ys), atol=0, rtol=0)
+        self.assertIn("div_rn", code)
+        out, (code,) = run_and_get_code(torch.compile(int_div), xs, ys)
+        self.assertEqual(out, int_div(xs, ys), atol=0, rtol=0)
+        self.assertIn("div_rn", code)
+        self.assertEqual(
+            torch.compile(floor_div, dynamic=True)(xs, ys),
+            floor_div(xs, ys),
+            atol=0,
+            rtol=0,
+        )
+        self.assertEqual(
+            torch.compile(view_then_floor)(xs, ys),
+            view_then_floor(xs, ys),
+            atol=0,
+            rtol=0,
+        )
+        boundaries = torch.arange(0, 2000, device=self.device) / 100.0
+        self.assertEqual(
+            torch.compile(bucketize_div)(xs, ys, boundaries),
+            bucketize_div(xs, ys, boundaries),
+            atol=0,
+            rtol=0,
+        )
+        # A division that is not rounded afterwards keeps the fast path.
+        _, (code,) = run_and_get_code(torch.compile(plain_div), xs, ys)
+        self.assertNotIn("div_rn", code)
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests

@@ -8420,6 +8420,71 @@ def get_constant_value(x: ir.IRNode) -> ir.Constant | None:
     return None
 
 
+_TRUE_DIV_TARGETS = OrderedSet(
+    [aten.div.Tensor, aten.true_divide.Tensor, prims.div.default]
+)
+# Ops that carry a quotient's rounding error forward to a rounding op.
+_ROUNDING_PASSTHROUGH = OrderedSet(
+    [
+        aten.div.Tensor,
+        aten.mul.Tensor,
+        aten.add.Tensor,
+        aten.sub.Tensor,
+        aten.neg.default,
+        aten.clamp.default,
+        aten.clamp_min.default,
+        aten.clamp_max.default,
+        aten.maximum.default,
+        aten.minimum.default,
+        aten.where.self,
+        aten.abs.default,
+    ]
+)
+_ROUNDING_OPS = OrderedSet(
+    [
+        aten.floor.default,
+        aten.ceil.default,
+        aten.trunc.default,
+        aten.round.default,
+        aten.bucketize.Tensor,
+        aten.searchsorted.Tensor,
+    ]
+)
+
+
+def _is_int_cast(node: torch.fx.Node) -> bool:
+    return node.target is prims.convert_element_type.default and is_integer_dtype(
+        node.args[1]
+    )
+
+
+def _quotient_feeds_rounding() -> bool:
+    """True if the FX node being lowered is a true division whose result reaches
+    floor/ceil/trunc/round/bucketize/searchsorted or an integer cast, through
+    views and the pointwise ops in _ROUNDING_PASSTHROUGH."""
+    node = getattr(V.graph, "current_node", None)
+    if node is None or node.target not in _TRUE_DIV_TARGETS:
+        return False
+    seen = OrderedSet([node])
+    frontier = list(node.users)
+    for _ in range(8):
+        nxt = []
+        for user in frontier:
+            if user in seen or user.op != "call_function":
+                continue
+            seen.add(user)
+            if user.target in _ROUNDING_OPS or _is_int_cast(user):
+                return True
+            if user.target in _ROUNDING_PASSTHROUGH or (
+                isinstance(user.target, torch._ops.OpOverload) and is_view(user.target)
+            ):
+                nxt.extend(user.users)
+        if not nxt:
+            return False
+        frontier = nxt
+    return False
+
+
 # NOTE: prims.div maps to a / b in C, so performs truncation division on
 #   integer inputs and true division for floating and complex inputs.
 @register_lowering([prims.div], broadcast=True)
@@ -8439,6 +8504,12 @@ def div_prim(a, b):
         else:
             reciprocal = 1.0 / divisor.value
         return mul(a, reciprocal)
+
+    # Triton's fp32 division is approximate (up to 2 ulp). Eager's division is
+    # correctly rounded, and the difference changes the result once the quotient
+    # is floored, truncated or cast to an integer, so use div_rn there.
+    if is_triton(a) and _quotient_feeds_rounding():
+        return _div_rn(a, b)
 
     def fn(*args):
         return ops.truediv(*args)
