@@ -2552,6 +2552,8 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         Check some conditions that would preclude caching and raise BypassFxGraphCache
         to bypass in case caching is not possible.
         """
+        if config.kernel_fx_capture.enabled:
+            raise BypassFxGraphCache("kernel FX subgraph capture is enabled")
         shape_env = FxGraphCache._get_shape_env() if require_shape_env else None
         CacheabilityValidator(
             gm,

@@ -663,6 +663,7 @@ class GraphLowering(torch.fx.Interpreter):
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)
         self.buffer_layout_constraints: dict[str, ir.FixedLayout] = {}
+        self._fx_capture_env: dict[torch.fx.Node, object] = {}
 
         self.low_precision_codegen_ops: OrderedSet[str] = OrderedSet()
         # more aggressive prologue fusion
@@ -2385,6 +2386,8 @@ class GraphLowering(torch.fx.Interpreter):
                         result.realize()
 
         assign_origin_node(result, n)
+        if config.kernel_fx_capture.enabled:
+            self._fx_capture_env[n] = result
         self.register_users_of(result)
 
         new_unbacked_defs = OrderedSet[sympy.Symbol]()
