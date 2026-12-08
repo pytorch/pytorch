@@ -294,7 +294,7 @@ T threadgroup_max(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+    if (idx < ceil_div(size, simdgroup_size)) {
       auto rc1 = simd_max(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
@@ -313,7 +313,7 @@ T threadgroup_min(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+    if (idx < ceil_div(size, simdgroup_size)) {
       auto rc1 = simd_min(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
