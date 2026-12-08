@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import contextvars
 import functools
-import logging
-import os
 import threading
+import warnings
 from typing import Any, TYPE_CHECKING, TypeGuard
 from typing_extensions import Self
 
@@ -16,9 +15,11 @@ from . import _gpu_trace
 
 
 if TYPE_CHECKING:
+    import logging
     from collections.abc import Callable
     from types import TracebackType
 
+    from . import _POOL_HANDLE
     from .graphs import _GraphPool
 
 
@@ -30,37 +31,72 @@ __all__ = [
     "is_in_breakable_graph",
 ]
 
-logger: logging.Logger = logging.getLogger(__name__)
+# cudaErrorStreamCaptureUnjoined; same value on HIP.
+_STREAM_CAPTURE_UNJOINED_ERROR = 904
 
 _current_breakable_graph_ctx: contextvars.ContextVar[breakable_graph | None] = (
     contextvars.ContextVar("current_breakable_graph_ctx", default=None)
 )
 
+_active_captures: set[breakable_graph] = set()
+_active_captures_lock: threading.Lock = threading.Lock()
+
+
+def _active_ctx() -> breakable_graph | None:
+    # Contexts copied during a capture keep the object after it ends.
+    ctx = _current_breakable_graph_ctx.get()
+    return ctx if ctx is not None and ctx._token is not None else None
+
+
+def _capturing_into_breakable_graph() -> bool:
+    # Identifies the capture, so this also works on forked side streams.
+    if not (torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()):
+        return False
+    try:
+        graph = torch._C._CUDAGraph.get_currently_capturing_graph()
+    except RuntimeError:  # Capture not started by a CUDAGraph.
+        return False
+    with _active_captures_lock:
+        return any(c._current_graph is graph for c in _active_captures)
+
+
+def _name(fn: Callable[..., Any]) -> str:
+    return getattr(fn, "__qualname__", None) or repr(fn)
+
 
 def is_in_breakable_graph() -> bool:
     r"""is_in_breakable_graph() -> bool
 
-    Return ``True`` inside :class:`~torch.cuda.breakable_graph`, including its
-    eager breaks. Return ``False`` during replay or outside capture.
+    Whether a :class:`~torch.cuda.breakable_graph` capture is active in the
+    current context.
     """
-    return _current_breakable_graph_ctx.get() is not None
+    return _active_ctx() is not None
 
 
-# Opt-in debug mode (read once at import). When on, the GPU-trace callbacks
-# below track side-stream fork/join so an unjoined-stream error can name the
-# offending stream id(s); it never changes capture behavior.
-_DEBUG: bool = os.environ.get("TORCH_BREAKABLE_CUDA_GRAPHS_DEBUG", "0") == "1"
+# Off-by-default logging artifact. Its side-stream tracking enables GPU tracing,
+# which is irreversible and slows the whole process.
+_LOG_ARTIFACT = "breakable_cuda_graphs"
+_debug_log: logging.Logger | None = None
+
+
+def _debug_logger() -> logging.Logger | None:
+    if not torch._logging._internal.log_state.is_artifact_enabled(_LOG_ARTIFACT):
+        return None
+    global _debug_log
+    if _debug_log is None:
+        _debug_log = torch._logging.getArtifactLogger(__name__, _LOG_ARTIFACT)
+    return _debug_log
 
 
 def _on_event_record(event_id: int, stream_id: int) -> None:
-    ctx = _current_breakable_graph_ctx.get()
-    if ctx is not None and _DEBUG:
+    ctx = _active_ctx()
+    if ctx is not None and ctx._debug_log is not None:
         ctx._event_to_stream_id[event_id] = stream_id
 
 
 def _on_event_wait(event_id: int, stream_id: int) -> None:
-    ctx = _current_breakable_graph_ctx.get()
-    if ctx is None or not _DEBUG:
+    ctx = _active_ctx()
+    if ctx is None or ctx._debug_log is None:
         return
 
     recording_stream_id = ctx._event_to_stream_id.get(event_id)
@@ -100,10 +136,19 @@ def _is_cuda_tensor(x: object) -> TypeGuard[torch.Tensor]:
     return isinstance(x, torch.Tensor) and x.is_cuda
 
 
+def _is_plain_strided_tensor(x: torch.Tensor) -> bool:
+    # issubclass, not isinstance: isinstance(x, Parameter) is also true for
+    # tensor subclasses such as DTensor wrapped as parameters.
+    return (
+        type(x) is torch.Tensor or issubclass(type(x), torch.nn.Parameter)
+    ) and x.layout == torch.strided
+
+
 def _make_replay_tensor_alias(x: object) -> object:
     if not _is_cuda_tensor(x):
         return x
-    # TODO: Replace with torch._from_blob once pytorch/pytorch#185850 lands.
+    # Alias the whole storage to keep the view's storage offset and size;
+    # torch._from_blob cannot express that.
     us = x.untyped_storage()
     data_ptr = us.data_ptr()
     nbytes = us.nbytes()
@@ -123,101 +168,136 @@ def _make_replay_tensor_alias(x: object) -> object:
     return alias
 
 
+def _call_returning_none(
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    result = fn(*args, **kwargs)
+    if result is not None:
+        raise TypeError(
+            f"`{_name(fn)}` must return None, got {type(result).__name__}. "
+            "Write results into caller-owned tensors or state instead."
+        )
+
+
 def no_graph(
     fn: Callable[..., Any] | None = None,
     *,
     enable: bool = True,
-    capture_stub: Callable[..., Any] | None = None,
+    on_capture: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-    r"""no_graph(fn=None, *, enable=True, capture_stub=None) -> Callable
+    r"""no_graph(fn=None, *, enable=True, on_capture=None) -> Callable
 
-    Run a function eagerly inside a :class:`~torch.cuda.breakable_graph` capture.
+    Run a function eagerly between the CUDA graph segments of a
+    :class:`~torch.cuda.breakable_graph`.
 
-    Calls to a decorated function end the current CUDA graph segment, execute the
-    function normally, record it as an eager replay step, and then begin a new
-    graph segment. Outside ``breakable_graph`` capture, the wrapper calls the
-    original function directly.
+    During capture, a call ends the current segment and is recorded, not run;
+    replay runs it between the surrounding segments with the same arguments.
+    Outside a breakable capture, the function is called directly (under
+    :class:`torch.cuda.graph`, captured inline). Only the function reruns on
+    replay; surrounding Python code runs once, at capture. Warm up eagerly
+    before capturing.
 
-    Decorated functions must not return CUDA tensors. A CUDA tensor returned from
-    an eager function cannot be safely reused across replays because its storage
-    may move or be reused. Write CUDA outputs into pre-allocated buffers passed as
-    arguments instead. Returning a CUDA tensor, including one nested in a tuple,
-    list, or dict, raises :class:`RuntimeError` during capture. Scalars and CPU
-    tensors are allowed.
+    The function must return ``None`` and write CUDA results into tensors
+    allocated before the call. Replay passes non-owning aliases of CUDA tensor
+    arguments: tensors created before the capture must stay alive, without
+    ``resize_`` or ``set_``, while the graph may be replayed.
 
-    CUDA argument buffers must remain valid until replay finishes. Python values
-    and CPU tensors returned during capture are not updated by replay; control
-    flow in subsequent graph segments is fixed during capture.
-
-    Can be used as ``@no_graph`` or ``@no_graph(enable=True)``. Passing
-    ``enable=False`` leaves the function unchanged. ``capture_stub`` can replace
-    the function body during capture; replay still calls the original function.
-    The stub receives the same arguments and must follow the same return-value
-    restrictions as the decorated function. Its return value is used by the
-    remainder of the capture pass, so it must also be compatible with how the
-    caller uses the real function's return value.
-
-    If the enclosing :class:`breakable_graph` was given a ``barrier_fn``, it runs
-    at capture between ending the preceding segment and calling the decorated
-    function.
+    CUDA tensor arguments must be plain strided tensors or ``nn.Parameter`` and,
+    under grad mode, must not require grad: breaks are not differentiable.
 
     Args:
-        fn: Function to decorate. Leave as ``None`` when using the configured
-            form, e.g. ``@no_graph(enable=...)``.
-        enable: Whether to apply the eager-break wrapper. When ``False``,
-            ``fn`` is returned unchanged.
-        capture_stub: Optional callable used instead of ``fn`` during capture
-            only. Useful when the real eager body is expensive or contains
-            rank-coupled work whose results are not needed while constructing
-            the surrounding graph segments.
+        fn: Function to decorate, or ``None`` for ``@no_graph(...)``.
+        enable: If ``False``, return ``fn`` unchanged.
+        on_capture: Called with ``fn``'s arguments at the break during capture
+            only, e.g. to set host state that captured code after the break
+            reads. Must return ``None``.
     """
 
-    if capture_stub is not None and not callable(capture_stub):
-        raise TypeError(f"`capture_stub` must be callable, got {type(capture_stub)}")
+    if on_capture is not None and not callable(on_capture):
+        raise TypeError(f"`on_capture` must be callable, got {type(on_capture)}")
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         if not enable:
             return fn
 
         @functools.wraps(fn)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            ctx = _current_breakable_graph_ctx.get()
-            if ctx is None or ctx._graph_ctx is None:
-                return fn(*args, **kwargs)
-
-            ctx._end_segment()
-
-            # Segment finalization can take different amounts of host time across
-            # distributed ranks. Re-align them before rank-coupled eager work.
-            if ctx._barrier_fn is not None:
-                ctx._barrier_fn()
-
-            capture_fn = capture_stub if capture_stub is not None else fn
-            captured_result = capture_fn(*args, **kwargs)
-
-            result_leaves, _ = torch.utils._pytree.tree_flatten(captured_result)
-            if any(_is_cuda_tensor(leaf) for leaf in result_leaves):
+        def wrapper(*args: Any, **kwargs: Any) -> None:
+            ctx = _active_ctx()
+            if ctx is None:
+                # Under other captures, e.g. torch.cuda.graph, run inline.
+                if _capturing_into_breakable_graph():
+                    raise RuntimeError(
+                        f"`{_name(fn)}` was called into a breakable_graph "
+                        "capture from a thread that did not enter it, e.g. an "
+                        "autograd worker."
+                    )
+                _call_returning_none(fn, args, kwargs)
+                return
+            if ctx._owner_thread != threading.get_ident():
                 raise RuntimeError(
-                    f"`{fn.__qualname__}` is decorated with `@no_graph` but "
-                    f"returns one or more CUDA tensors. A CUDA tensor returned "
-                    f"from an eager function cannot be safely reused across "
-                    f"replays; write results into a pre-allocated buffer passed "
-                    f"in as an argument instead."
+                    f"`{_name(fn)}` was called from a thread other than the "
+                    "one that entered breakable_graph."
+                )
+            if ctx._failed:
+                raise RuntimeError(
+                    f"`{_name(fn)}` was called after this breakable_graph "
+                    "capture failed."
+                )
+            if ctx._graph_ctx is None:
+                # Called from an on_capture hook, between segments.
+                _call_returning_none(fn, args, kwargs)
+                return
+
+            # Ending the segment elsewhere would leave the capture stream capturing.
+            if torch.cuda.current_stream() != ctx._capture_stream:
+                raise RuntimeError(
+                    f"`{_name(fn)}` must be called on the breakable_graph capture "
+                    "stream."
+                )
+            leaves = torch.utils._pytree.tree_leaves((args, kwargs))
+            # Replay aliases only preserve plain strided tensors.
+            for leaf in leaves:
+                if (
+                    isinstance(leaf, torch.Tensor)
+                    and leaf.is_cuda
+                    and not _is_plain_strided_tensor(leaf)
+                ):
+                    raise TypeError(
+                        f"`{_name(fn)}` got a {type(leaf).__name__} with "
+                        f"layout {leaf.layout}; graph breaks take plain strided "
+                        "CUDA tensors or nn.Parameter."
+                    )
+            # Autograd cannot record a body that does not run during capture.
+            if torch.is_grad_enabled() and any(
+                isinstance(leaf, torch.Tensor) and leaf.requires_grad for leaf in leaves
+            ):
+                raise RuntimeError(
+                    f"`{_name(fn)}` got a tensor that requires grad; graph "
+                    "breaks are not differentiable. Capture under torch.no_grad()."
                 )
 
-            # Store non-owning views of CUDA argument buffers. Eager segments are
-            # kept for replay, so retaining the original tensors would extend
-            # their lifetimes and can prevent the allocator from reusing those
-            # buffers in later graph segments.
-            replay_args = torch.utils._pytree.tree_map(_make_replay_tensor_alias, args)
-            replay_kwargs = torch.utils._pytree.tree_map(
-                _make_replay_tensor_alias, kwargs
-            )
+            # Any error between segments fails the capture, even if caught.
+            try:
+                ctx._end_segment()
 
-            ctx._insert_eager(fn, replay_args, replay_kwargs)
-            ctx._begin_segment()
+                if on_capture is not None:
+                    _call_returning_none(on_capture, args, kwargs)
 
-            return captured_result
+                # Non-owning aliases, so replay steps do not extend lifetimes.
+                replay_args = torch.utils._pytree.tree_map(
+                    _make_replay_tensor_alias, args
+                )
+                replay_kwargs = torch.utils._pytree.tree_map(
+                    _make_replay_tensor_alias, kwargs
+                )
+
+                ctx._insert_eager(fn, replay_args, replay_kwargs)
+                if ctx._debug_log is not None:
+                    ctx._debug_log.debug("graph break at %s", _name(fn))
+                ctx._begin_segment()
+            except BaseException:
+                ctx._failed = True
+                raise
 
         return wrapper
 
@@ -230,18 +310,14 @@ def no_graph(
 def force_no_graph() -> None:
     r"""force_no_graph() -> None
 
-    Split the current :class:`~torch.cuda.breakable_graph` segment without eager work.
-
-    Outside breakable capture, this function does nothing.
+    Insert a break without eager work, e.g. to isolate a failing part of a
+    capture. No-op outside a :class:`~torch.cuda.breakable_graph` capture.
     """
 
 
 class _EagerSegment:
-    r"""Eager replay step stored alongside captured CUDA graph segments.
-
-    Holds a no-graph function plus non-owning argument-buffer views, and exposes
-    the same ``replay()`` / ``reset()`` methods as :class:`torch.cuda.CUDAGraph`
-    so :class:`BreakableCUDAGraph` can replay all segments uniformly.
+    r"""Eager replay step: a ``no_graph`` function and non-owning aliases of its
+    arguments, with ``replay()``/``reset()`` like :class:`torch.cuda.CUDAGraph`.
     """
 
     __slots__ = ("fn", "args", "kwargs")
@@ -254,100 +330,97 @@ class _EagerSegment:
         self.kwargs = kwargs
 
     def replay(self) -> None:
-        self.fn(*self.args, **self.kwargs)
+        _call_returning_none(self.fn, self.args, self.kwargs)
 
     def reset(self) -> None:
-        # No captured graph state to free; the args are non-owning pins.
+        # Nothing to free; the args are non-owning aliases.
         pass
 
 
 class BreakableCUDAGraph:
-    r"""BreakableCUDAGraph(*, pool=None)
+    r"""BreakableCUDAGraph()
 
-    Capture output from :class:`~torch.cuda.breakable_graph` that can be replayed.
-
-    A sequence starts empty. Passing it to :class:`breakable_graph` appends CUDA
-    graph segments and eager ``@no_graph`` segments as capture progresses. Call
-    :meth:`replay` to re-execute the captured sequence, or :meth:`reset` to drop
-    all captured segments and reuse the object.
-
-    Args:
-        pool (optional): CUDA graph memory pool handle or :class:`~torch.cuda.MemPool`.
-            Pass ``other.pool()`` to share a pool with another sequence;
-            otherwise a pool is created lazily on first use.
+    Replayable result of a :class:`~torch.cuda.breakable_graph` capture. Like
+    :class:`torch.cuda.CUDAGraph`, holds at most one capture; call :meth:`reset`
+    before capturing again.
 
     .. warning::
         This API is in prototype and may change in future releases.
     """
 
-    def __init__(self, *, pool: _GraphPool | None = None) -> None:
-        self._pool = pool
+    def __init__(self) -> None:
         self._segments: list[torch.cuda.CUDAGraph | _EagerSegment] = []
+        self._pool: _GraphPool | None = None
+        self._captured = False
 
-    def _append_graph(self) -> torch.cuda.CUDAGraph:
-        g = torch.cuda.CUDAGraph()
-        self._segments.append(g)
-        return g
+    def pool(self) -> _POOL_HANDLE:
+        r"""Return the capture's memory pool, e.g. to pass as ``pool=``.
 
-    def pool(self) -> _GraphPool:
-        r"""Return the memory pool shared by all captured graph segments.
-
-        See :ref:`Graph memory management<graph-memory-management>` for pool
-        sharing constraints. Calling :meth:`reset` preserves this pool.
+        Requires a successful capture that was not reset.
         """
-        if self._pool is None:
-            self._pool = torch.cuda.graph_pool_handle()
-        return self._pool
+        if not self._captured:
+            raise RuntimeError(
+                "Called BreakableCUDAGraph.pool() without a preceding successful "
+                "capture."
+            )
+        pool_id = torch.cuda.graphs._get_pool_id(self._pool)
+        if pool_id is None:
+            raise AssertionError("expected the captured sequence to have a pool")
+        return pool_id
 
     def replay(self) -> None:
-        r"""Replay captured CUDA graph segments and eager functions in order.
+        r"""Replay the captured sequence.
 
-        External CUDA input and output buffers must remain alive, at their
-        captured addresses, until replay completes.
+        Requires a successful capture that was not reset.
         """
+        if not self._captured:
+            raise RuntimeError(
+                "Called BreakableCUDAGraph.replay() without a preceding successful "
+                "capture."
+            )
         for segment in self._segments:
             segment.replay()
 
     def reset(self) -> None:
-        r"""Release captured segments and eager functions, preserving the memory pool."""
+        r"""Release the captured sequence, also after a failed capture."""
         for segment in self._segments:
             segment.reset()
         self._segments.clear()
+        self._pool = None
+        self._captured = False
 
 
 class breakable_graph:
-    r"""breakable_graph(cuda_graph, *, stream=None, capture_error_mode="global", barrier_fn=None)
+    r"""breakable_graph(cuda_graph, *, pool=None, stream=None, capture_error_mode="global")
 
-    Capture CUDA work as multiple graph segments with eager breaks.
+    Like :class:`torch.cuda.graph`, but calls to :func:`no_graph` functions split
+    the capture into graph segments with eager steps between them.
 
-    This context manager behaves like :class:`torch.cuda.graph`, except calls to
-    functions decorated with :func:`no_graph` run eagerly and split capture into
-    separate CUDA graph segments. The resulting segments are appended to the
-    provided :class:`BreakableCUDAGraph`, which can then replay the full sequence.
+    Capture only records: neither segments nor eager functions run until
+    :meth:`BreakableCUDAGraph.replay`. Without breaks, this is equivalent to
+    :class:`torch.cuda.graph`. The capture stream stays current throughout.
 
-    Usual :ref:`CUDA graph constraints<cuda-graph-semantics>` apply within each
-    segment. Side streams must join the capture stream before an eager break
-    or the end of the context. Set ``TORCH_BREAKABLE_CUDA_GRAPHS_DEBUG=1`` before
-    importing PyTorch to include unjoined stream IDs in errors.
+    * Join side streams back into the capture stream before each break and
+      before exit, e.g. ``torch.cuda.current_stream().wait_stream(side)``. No
+      host synchronization is needed.
+    * Call :func:`no_graph` functions on the capture stream.
+    * Call breaks from the thread that entered the capture; for backward
+      through breaks, use ``torch.autograd.set_multithreading_enabled(False)``.
+    * Captures cannot be nested or overlap across threads.
+    * Capturing again, also after a failure, requires
+      :meth:`BreakableCUDAGraph.reset`.
 
-    Nested breakable captures are not supported. Reset a graph before capturing
-    a replacement sequence; captures otherwise append to the existing sequence.
-
-    For concurrent captures from multiple threads with no-graph regions, use
-    ``thread_local`` capture error mode and separate streams per thread.
+    ``TORCH_LOGS="breakable_cuda_graphs"`` logs capture steps and names unjoined
+    streams in errors. It enables GPU tracing, which slows CUDA event and
+    allocator calls for the rest of the process.
 
     Args:
-        cuda_graph: Breakable CUDA graph that receives captured graph segments
-            and eager no-graph segments.
-        stream: Optional side stream to use for capture. Matches the ``stream``
-            argument of :class:`torch.cuda.graph`.
-        capture_error_mode: CUDA stream-capture error mode forwarded to
-            :class:`torch.cuda.graph`.
-        barrier_fn: Optional zero-argument callable run before each eager break,
-            after the preceding graph segment has ended. Runs during capture
-            only, not on replay. This can re-align distributed ranks before an
-            eager break containing rank-coupled work. Its return value is
-            discarded.
+        cuda_graph: Graph that receives the captured sequence.
+        pool (optional): Memory pool for all segments, as in
+            :class:`torch.cuda.graph`, e.g. ``other.pool()``. Defaults to a new
+            pool.
+        stream (optional): Capture stream, as in :class:`torch.cuda.graph`.
+        capture_error_mode (optional): As in :class:`torch.cuda.graph`.
 
     Examples::
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
@@ -374,27 +447,29 @@ class breakable_graph:
         self,
         cuda_graph: BreakableCUDAGraph,
         *,
+        pool: _GraphPool | None = None,
         stream: torch.cuda.Stream | None = None,
         capture_error_mode: str = "global",
-        barrier_fn: Callable[[], Any] | None = None,
     ) -> None:
-        if barrier_fn is not None and not callable(barrier_fn):
-            raise TypeError(f"`barrier_fn` must be callable, got {type(barrier_fn)}")
         self._cuda_graph = cuda_graph
+        self._pool = pool
         self._stream = stream
         self._capture_error_mode = capture_error_mode
-        self._barrier_fn = barrier_fn
+        self._owner_thread: int | None = None
+        self._capture_pool: _GraphPool | None = None
+        self._capture_stream: torch.cuda.Stream | None = None
+        self._capture_stream_id: int | None = None
+        self._stream_ctx: torch.cuda.StreamContext | None = None
         self._graph_ctx: torch.cuda.graph | None = None
+        self._current_graph: torch.cuda.CUDAGraph | None = None
+        self._failed = False
         self._token: contextvars.Token[breakable_graph | None] | None = None
-        self._capturing_stream: torch.cuda.Stream | None = None
-        self._capturing_stream_id: int | None = None
+        self._debug_log: logging.Logger | None = None
         self._forked_stream_ids: set[int] = set()
         self._event_to_stream_id: dict[int, int] = {}
-        if _DEBUG:
-            _ensure_gpu_trace()
 
     def _is_capturing_stream_id(self, stream_id: int) -> bool:
-        return stream_id == self._capturing_stream_id
+        return stream_id == self._capture_stream_id
 
     def _insert_eager(
         self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -404,53 +479,93 @@ class breakable_graph:
         self._cuda_graph._segments.append(_EagerSegment(fn, args, kwargs))
 
     def _begin_segment(self) -> None:
-        g = self._cuda_graph._append_graph()
+        g = torch.cuda.CUDAGraph()
         graph_ctx = torch.cuda.graph(
             g,
-            pool=self._cuda_graph.pool(),
-            stream=self._stream,
+            pool=self._capture_pool,
+            stream=self._capture_stream,
             capture_error_mode=self._capture_error_mode,
         )
         graph_ctx.__enter__()
         self._graph_ctx = graph_ctx
+        self._current_graph = g
 
     def _end_segment(self) -> None:
+        graph_ctx, g = self._graph_ctx, self._current_graph
+        self._graph_ctx = None
+        self._current_graph = None
         try:
-            graph_ctx = self._graph_ctx
-            if graph_ctx is None:
+            if graph_ctx is None or g is None:
                 raise AssertionError("expected an active CUDA graph segment")
             graph_ctx.__exit__(None, None, None)
-        except RuntimeError as e:
-            # cudaErrorStreamCaptureUnjoined has no typed code; match its message
-            # and re-raise anything else unchanged.
-            text = str(e).lower()
-            if "unjoined" not in text and "not joined" not in text:
+        except torch.AcceleratorError as e:
+            if getattr(e, "error_code", None) != _STREAM_CAPTURE_UNJOINED_ERROR:
                 raise
             msg = (
-                "CUDA graph capture failed because a "
-                "side stream was not joined back to the capturing stream before "
-                "entering an @no_graph function or leaving breakable_graph. "
-                "Join the side stream before ending the graph segment."
+                "CUDA graph capture failed: a side stream was not joined back to "
+                "the capture stream before a break or the end of breakable_graph."
             )
-            if _DEBUG and self._forked_stream_ids:
+            if self._debug_log is not None and self._forked_stream_ids:
                 msg += (
                     f" Unjoined side-stream id(s): {sorted(self._forked_stream_ids)}."
                 )
             raise RuntimeError(msg) from e
         finally:
-            self._graph_ctx = None
-            if _DEBUG:
-                self._event_to_stream_id.clear()
+            self._event_to_stream_id.clear()
+        # Only successfully captured segments join the sequence.
+        self._cuda_graph._segments.append(g)
+
+    def _default_capture_stream(self) -> torch.cuda.Stream:
+        # Same stream torch.cuda.graph uses when none is given.
+        if torch.cuda.graph.default_capture_stream is None:
+            torch.cuda.graph.default_capture_stream = torch.cuda.Stream()
+        return torch.cuda.graph.default_capture_stream
 
     def __enter__(self) -> Self:
-        if _current_breakable_graph_ctx.get() is not None:
+        if _active_ctx() is not None:
             raise RuntimeError("nested breakable_graph captures are not supported")
-        self._begin_segment()
-        if _DEBUG:
-            self._capturing_stream = torch.cuda.current_stream()
-            self._capturing_stream_id = self._capturing_stream.cuda_stream
+        if self._cuda_graph._captured or self._cuda_graph._segments:
+            raise RuntimeError(
+                "BreakableCUDAGraph already owns a captured sequence; call reset() "
+                "first."
+            )
+        capture_stream = (
+            self._stream if self._stream is not None else self._default_capture_stream()
+        )
+        stream_ctx = torch.cuda.stream(capture_stream)
+        self._capture_pool = (
+            self._pool if self._pool is not None else torch.cuda.graph_pool_handle()
+        )
+        self._capture_stream = capture_stream
+        self._owner_thread = threading.get_ident()
+        self._debug_log = _debug_logger()
+        if self._debug_log is not None:
+            _ensure_gpu_trace()
+        # __exit__ does not run if __enter__ raises; undo setup here.
+        stream_ctx.__enter__()
+        try:
+            self._begin_segment()
+        except BaseException:
+            stream_ctx.__exit__(None, None, None)
+            self._release_capture_state()
+            raise
+        self._stream_ctx = stream_ctx
+        self._capture_stream_id = capture_stream.cuda_stream
+        with _active_captures_lock:
+            _active_captures.add(self)
         self._token = _current_breakable_graph_ctx.set(self)
         return self
+
+    def _release_capture_state(self) -> None:
+        self._graph_ctx = None
+        self._current_graph = None
+        self._owner_thread = None
+        self._capture_pool = None
+        self._capture_stream = None
+        self._failed = False
+        self._event_to_stream_id.clear()
+        self._forked_stream_ids.clear()
+        self._debug_log = None
 
     def __exit__(
         self,
@@ -459,23 +574,40 @@ class breakable_graph:
         exc_tb: TracebackType | None,
     ) -> bool:
         try:
-            # _graph_ctx is None if an exception occurred during a no-graph
-            # region (after _end_segment but before _begin_segment).
             graph_ctx = self._graph_ctx
-            if graph_ctx is not None:
-                if exc_type is not None:
-                    # An exception is already unwinding; close best-effort and
-                    # don't mask it with a cleanup error.
+            if exc_type is not None or self._failed:
+                # Close best-effort; never mask an unwinding exception with an
+                # Exception from cleanup.
+                if graph_ctx is not None:
                     try:
                         graph_ctx.__exit__(exc_type, exc_val, exc_tb)
-                    except RuntimeError as e:
-                        logger.warning("CUDA graph cleanup failed: %s", e)
-                else:
-                    self._end_segment()
+                    except Exception as e:
+                        if exc_type is None:
+                            raise
+                        warnings.warn(
+                            f"breakable_graph cleanup failed: {e}", stacklevel=2
+                        )
+                if exc_type is None:
+                    raise RuntimeError(
+                        "breakable_graph capture failed; an exception was caught "
+                        "inside the capture context."
+                    )
+            elif graph_ctx is not None:
+                self._end_segment()
+                self._cuda_graph._pool = self._capture_pool
+                self._cuda_graph._captured = True
+                if self._debug_log is not None:
+                    self._debug_log.debug(
+                        "captured %d segments", len(self._cuda_graph._segments)
+                    )
         finally:
-            self._graph_ctx = None
-            if _DEBUG:
-                self._event_to_stream_id.clear()
+            if self._stream_ctx is not None:
+                self._stream_ctx.__exit__(exc_type, exc_val, exc_tb)
+                self._stream_ctx = None
+            with _active_captures_lock:
+                _active_captures.discard(self)
+            self._capture_stream_id = None
+            self._release_capture_state()
             if self._token is not None:
                 _current_breakable_graph_ctx.reset(self._token)
                 self._token = None

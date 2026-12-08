@@ -142,10 +142,9 @@ used for their results.
 ### Breakable CUDA graphs
 
 {class}`torch.cuda.BreakableCUDAGraph` captures a sequence of CUDA graphs separated
-by eager Python functions. Use {class}`torch.cuda.breakable_graph` for capture,
-and decorate functions that must run eagerly with {func}`torch.cuda.no_graph`.
-The graph's `replay()` method launches graph segments and calls eager functions
-in their captured order. A capture without breaks produces one CUDA graph.
+by eager Python functions. Capture with {class}`torch.cuda.breakable_graph` and
+mark functions that must run eagerly with {func}`torch.cuda.no_graph`.
+`replay()` runs graph segments and eager functions in captured order.
 
 ```python
 @torch.cuda.no_graph
@@ -179,28 +178,51 @@ static_input.fill_(5)
 g.replay()
 ```
 
-Eager functions must write CUDA outputs into preallocated argument buffers;
-returning CUDA tensors, including tensors nested in containers, raises during
-capture. CUDA inputs and outputs must keep their captured addresses valid until
-replay completes. Python values and CPU tensors returned during capture are
-allowed, but subsequent graph segments use their capture-time values.
+As with {class}`torch.cuda.graph`, capture only records; nothing runs until
+`replay()`. Warm up eagerly first. Code around eager functions runs once, at
+capture.
 
-Side streams must join the capture stream before each eager break and before
-leaving the capture context. Set `TORCH_BREAKABLE_CUDA_GRAPHS_DEBUG=1` before
-importing PyTorch to include unjoined stream IDs in capture errors.
+Eager functions must return `None` and write CUDA results into tensors allocated
+before the call, like `static_output` above. Replay does not keep their CUDA
+arguments alive: tensors created before the capture must stay alive with the
+same storage while the graph may be replayed. Arguments must be plain strided
+tensors or `nn.Parameter`, and must not require grad in grad mode.
 
-All segments share a graph memory pool. Pass `pool=other_graph.pool()` to
-{class}`torch.cuda.BreakableCUDAGraph` to share across sequences, subject to the
-usual {ref}`graph memory management constraints <graph-memory-management>`.
-`reset()` clears the segments and preserves the pool. Nested captures are not
-supported; reset the graph before capturing a replacement sequence.
+Join side streams back into the capture stream before each eager function and
+before the capture ends, e.g. `torch.cuda.current_stream().wait_stream(side)`.
+This is a stream dependency, not a host synchronization. Call eager functions
+on the capture stream.
 
-{func}`torch.cuda.force_no_graph` inserts a break without eager work.
-`@torch.cuda.no_graph(capture_stub=...)` substitutes a callable during capture
-while replay calls the original function. The stub receives the same arguments
-and must follow the same output restrictions. An optional `barrier_fn` passed to
-{class}`torch.cuda.breakable_graph` runs after each graph segment ends and before
-its eager function, during capture only.
+A capture belongs to the thread that entered it. If backward reaches an eager
+function, run it with `torch.autograd.set_multithreading_enabled(False)`. Under
+other captures, such as {class}`torch.cuda.graph`, eager functions are captured
+inline.
+
+All segments share one memory pool; pass `pool=other.pool()` to
+{class}`torch.cuda.breakable_graph` to share it with another capture. As with
+{class}`torch.cuda.CUDAGraph`, `replay()` and `pool()` need a successful
+capture, and capturing again needs `reset()` first.
+
+`no_graph(on_capture=...)` runs a hook at the break during capture only. Use it
+to set host state that captured code after the break reads:
+
+```python
+def select_layer(layer_id, out):
+    attention_backend.layer_id = layer_id
+
+
+@torch.cuda.no_graph(on_capture=select_layer)
+def eager_attention(layer_id, out):
+    attention_backend.layer_id = layer_id
+    attention_backend.run(out)
+```
+
+{func}`torch.cuda.force_no_graph` inserts a break without eager work, e.g. to
+narrow down which part of a capture fails.
+
+`TORCH_LOGS="breakable_cuda_graphs"` logs capture steps and names unjoined
+streams in errors. It enables GPU tracing, which slows CUDA event and allocator
+calls for the rest of the process.
 
 ```{eval-rst}
 .. autosummary::
