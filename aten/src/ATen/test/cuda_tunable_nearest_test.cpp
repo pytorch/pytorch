@@ -2,25 +2,26 @@
 
 #include <cstdio>
 #include <fstream>
+#include <memory>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/tunable/GemmCommon.h>
 #include <ATen/cuda/tunable/GemmLdRules.h>
 #include <ATen/cuda/tunable/Tunable.h>
+#include <c10/util/Exception.h>
 #include <c10/util/env.h>
 #include <c10/util/tempfile.h>
 
-// Manager-level coverage for LookupNearest / RecordBorrowed. Unlike
-// cuda_tunable_ld_rules_test.cpp (header-only, no ATen), this drives the real
-// TuningResultsManager through getTuningContext(). No GEMM is launched -- the
-// logic under test is all CPU -- but reaching the context at all needs a
-// device, so those tests skip without one. See TunableNearestTest below.
-//
-// Each test uses a fresh TuningResultsManager and saves/restores the global
-// context flags it touches, so tests do not leak flag state into each other.
+// Coverage for tuning-result validation and LookupNearest / RecordBorrowed.
+// Validation tests use isolated local contexts. Manager tests use
+// getTuningContext() and save/restore the global flags they touch.
+// No GEMM is launched, but using either context queries the device,
+// so these tests skip without one. The parser tests need no device.
 
 using at::cuda::tunable::getTuningContext;
+using at::cuda::tunable::OK;
 using at::cuda::tunable::ResultEntry;
+using at::cuda::tunable::TuningContext;
 using at::cuda::tunable::TuningResultsManager;
 
 namespace {
@@ -109,11 +110,11 @@ void SeedDonor(TuningResultsManager& mgr) {
 
 } // namespace
 
-// Constructing the TuningContext builds the results validator, which queries
-// the current device. Without a usable one that is a segfault inside
+// Using the TuningContext's results validator queries the current device.
+// Without a usable one that is a segfault inside
 // c10::cuda::get_cuda_error_help rather than a clean error, so skip instead of
-// crashing the binary. Every test below reaches getTuningContext(); the
-// TunableNearestParse suite does not and stays unguarded.
+// crashing the binary. Tests using a local or global TuningContext share
+// this guard; the TunableNearestParse suite needs no context and stays unguarded.
 class TunableNearestTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -122,6 +123,122 @@ class TunableNearestTest : public ::testing::Test {
     }
   }
 };
+
+class TunableLoadResultsTest : public TunableNearestTest {
+ protected:
+  void SetUp() override {
+    TunableNearestTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    context_ = std::make_unique<TuningContext>();
+    context_->SetFilename(results_file_.name, /*insert_device_ordinal=*/false);
+  }
+
+  c10::TempFile results_file_ = c10::make_tempfile("tunable-load-");
+  std::unique_ptr<TuningContext> context_;
+};
+
+TEST_F(TunableLoadResultsTest, LoadValidResults) {
+  auto results = context_->GetTuningResults();
+  EXPECT_EQ(context_->LoadTuningResults(results), OK);
+
+  results.results["op"].emplace("existing", ResultEntry("original", 1.0));
+  ASSERT_EQ(context_->LoadTuningResults(results), OK);
+
+  // Loading valid results preserves the first entry for an existing key.
+  results.results["op"].at("existing") = ResultEntry("replacement", 2.0);
+  results.results["op"].emplace("new", ResultEntry("new_kernel", 3.0));
+  ASSERT_EQ(context_->LoadTuningResults(results), OK);
+
+  const auto loaded = context_->GetTuningResults();
+  ASSERT_EQ(loaded.results.size(), 1);
+  const auto& kernels = loaded.results.at("op");
+  ASSERT_EQ(kernels.size(), 2);
+  EXPECT_EQ(kernels.at("existing").GetKey(), "original");
+  EXPECT_DOUBLE_EQ(kernels.at("existing").GetTime(), 1.0);
+  EXPECT_EQ(kernels.at("new").GetKey(), "new_kernel");
+  EXPECT_DOUBLE_EQ(kernels.at("new").GetTime(), 3.0);
+}
+
+enum class InvalidValidators {
+  Mismatched,
+  MissingMandatory,
+  Unknown,
+  MissingDevice
+};
+
+class TunableInvalidResultsTest
+    : public TunableLoadResultsTest,
+      public ::testing::WithParamInterface<InvalidValidators> {};
+
+TEST_P(TunableInvalidResultsTest, RejectsWithoutChangingResults) {
+  auto results = context_->GetTuningResults();
+  results.results["op"].emplace("existing", ResultEntry("original", 1.0));
+  context_->GetTuningResultsManager().Load(results.results);
+
+  switch (GetParam()) {
+    case InvalidValidators::Mismatched:
+      results.validators.at("PT_VERSION") = "invalid-version";
+      break;
+    case InvalidValidators::MissingMandatory:
+      results.validators.erase("PT_VERSION");
+      break;
+    case InvalidValidators::Unknown:
+      results.validators.emplace("UNKNOWN_VALIDATOR", "unknown");
+      break;
+    case InvalidValidators::MissingDevice:
+#ifndef USE_ROCM
+      results.validators.erase("CUDA_DEVICE");
+#else
+      results.validators.erase("GCN_ARCH_NAME");
+#endif
+      break;
+  }
+  results.results["op"].emplace("new", ResultEntry("invalid_kernel", 2.0));
+  results.results["other_op"].emplace("new", ResultEntry("invalid_kernel", 3.0));
+
+  ASSERT_EQ(
+      context_->GetTuningResultsValidator().ValidateAll(results.validators),
+      at::cuda::tunable::FAIL);
+  try {
+    context_->LoadTuningResults(results);
+    GTEST_FAIL() << "Expected tuning results validation to fail";
+  } catch (const c10::Error& error) {
+    EXPECT_NE(
+        std::string(error.what_without_backtrace()).find(
+            "TunableOp: tuning results failed validation"),
+        std::string::npos)
+        << error.what_without_backtrace();
+  }
+
+  const auto loaded = context_->GetTuningResults();
+  ASSERT_EQ(loaded.results.size(), 1);
+  const auto& kernels = loaded.results.at("op");
+  ASSERT_EQ(kernels.size(), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidValidators,
+    TunableInvalidResultsTest,
+    ::testing::Values(
+        InvalidValidators::Mismatched,
+        InvalidValidators::MissingMandatory,
+        InvalidValidators::Unknown,
+        InvalidValidators::MissingDevice),
+    ([](const ::testing::TestParamInfo<InvalidValidators>& info) {
+      switch (info.param) {
+        case InvalidValidators::Mismatched:
+          return "Mismatched";
+        case InvalidValidators::MissingMandatory:
+          return "MissingMandatory";
+        case InvalidValidators::Unknown:
+          return "Unknown";
+        case InvalidValidators::MissingDevice:
+          return "MissingDevice";
+      }
+      return "Invalid";
+    }));
 
 TEST_F(TunableNearestTest, LookupNearestIgnoresPolicyFlags) {
   // Calling LookupNearest is itself the opt-in: dispatch never reaches it, so
