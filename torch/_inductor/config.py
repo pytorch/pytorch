@@ -2740,6 +2740,13 @@ class triton:
     blackwell_persistent_clc_two_ctas = (
         os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS", "0") == "1"
     )
+    # If set, keep the static schedule when there are more than this many tiles
+    # per SM (CLC adds a fixed cost per tile). None (default): no limit.
+    blackwell_persistent_clc_max_tiles_per_sm: int | None = (
+        int(os.environ["TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM"])
+        if "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM" in os.environ
+        else None
+    )
 
     # Skip L1 cache for buffers that are used only once.  Disabled by default
     skip_l1_cache = os.environ.get("TORCHINDUCTOR_SKIP_L1", "0") == "1"

@@ -3608,8 +3608,11 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         """Whether to schedule this autoWS config's tiles with CLC
         (config.triton.blackwell_persistent_clc). The CLC loop needs the autoWS
         while loop; only mm/addmm are validated; a single K tile has no K loop
-        to pipeline under it, and 2-CTA configs are opt-in
-        (blackwell_persistent_clc_two_ctas)."""
+        to pipeline under it, 2-CTA configs are opt-in
+        (blackwell_persistent_clc_two_ctas), and if
+        blackwell_persistent_clc_max_tiles_per_sm is set, more tiles per SM
+        keep the static schedule (decided at the size hint, so a dynamic M is
+        judged by its hint)."""
         if not (
             config.triton.blackwell_persistent_clc
             and autows
@@ -3620,8 +3623,20 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             config.triton.blackwell_persistent_clc_two_ctas
         ):
             return False
-        k = kernel_inputs.mnk_hinted()[2]
-        return k > template_kwargs["BLOCK_K"]
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return False
+        m, n, k = kernel_inputs.mnk_hinted()
+        if k <= template_kwargs["BLOCK_K"]:
+            return False
+        limit = config.triton.blackwell_persistent_clc_max_tiles_per_sm
+        if limit is None:
+            return True
+        tiles_m = math.ceil(m / template_kwargs["BLOCK_M"])
+        if template_kwargs.get("TWO_CTAS", False):
+            tiles_m = (tiles_m + 1) // 2 * 2
+        tiles = tiles_m * math.ceil(n / template_kwargs["BLOCK_N"])
+        num_sms = get_num_sms(two_ctas=template_kwargs.get("TWO_CTAS", False))
+        return tiles <= limit * num_sms
 
     @staticmethod
     def _autows_constraints_ok(
