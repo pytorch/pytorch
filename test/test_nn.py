@@ -11625,32 +11625,6 @@ class TestNNDeviceType(NNTestCase):
 
     @onlyCUDA
     @skipCUDAIfNotRocm
-    @parametrize_test("channels", [2, 257])
-    @parametrize_test("mode", [0, 2])
-    @parametrize_test("axis", [0, 1])
-    @parametrize_test("input_requires_grad", [False, True])
-    def test_grid_sample_2d_backward_rocm_channel_partials(
-            self, device, channels, mode, axis, input_requires_grad):
-        # The constant channel contributes zero, but inserting its individual
-        # taps into a flat FP32 sum can erase the ramp from the first channel.
-        inp = torch.zeros(1, channels, 2, 2, device=device, dtype=torch.bfloat16)
-        inp[:, 0, :, 1] = 1
-        inp[:, -1] = 2. ** 26
-        grad_output = torch.zeros(1, channels, 1, 1, device=device, dtype=inp.dtype)
-        grad_output[:, [0, -1]] = 1
-        grid = torch.zeros(1, 1, 1, 2, device=device, dtype=inp.dtype)
-        expected = torch.zeros_like(grid)
-        # The bicubic ramp contributes 1.55859375 in FP32, rounded at the store.
-        expected[..., axis] = 1 if mode == 0 else 1.5625
-        if axis == 1:
-            inp = inp.transpose(2, 3)
-        inp = inp.contiguous(memory_format=torch.channels_last)
-        grad_grid = torch.ops.aten.grid_sampler_2d_backward(
-            grad_output, inp, grid, mode, 0, False, [input_requires_grad, True])[1]
-        self.assertEqual(grad_grid, expected, atol=0, rtol=0)
-
-    @onlyCUDA
-    @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16)
     def test_grid_sample_2d_backward_rocm_masked_taps(self, device, dtype):
         # These half-pixel samples have exact tap weights and no valid tap at

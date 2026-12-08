@@ -540,10 +540,6 @@ namespace {
 #else
     constexpr bool kRocmLowPrecision = false;
 #endif
-    // Match the per-channel grouping planned for the ROCm channel-lane kernel.
-    // Taps that cancel within one channel preserve the running sum. Cross-channel
-    // sums can still lose precision.
-    constexpr bool kChannelPartials = kRocmLowPrecision;
     // Exclude FP32 and FP64 to preserve their instruction sequences and FMA contraction.
     constexpr bool kOverlapBilinearLoads = kRocmLowPrecision;
 
@@ -624,8 +620,6 @@ namespace {
         for (index_t c = 0; c < C; ++c, inp_ptr_NC += inp_sC, NC_offset += gInp_sC, gOut_ptr_NCHW += gOut_sC) {
           const scalar_t gOut = *gOut_ptr_NCHW;
           const acc_t gOut_acc = gOut;
-          acc_t gx = kChannelPartials ? acc_t(0) : gix;
-          acc_t gy = kChannelPartials ? acc_t(0) : giy;
 
           if (input_requires_grad) {
             // calculate and set grad_input. See Note [Passing pointer and offset to fastAtomicAdd].
@@ -647,38 +641,36 @@ namespace {
             const acc_t ne_val = inp_ptr_NC[in_ne ? iy_ne * inp_sH + ix_ne * inp_sW : 0];
             const acc_t sw_val = inp_ptr_NC[in_sw ? iy_sw * inp_sH + ix_sw * inp_sW : 0];
             const acc_t se_val = inp_ptr_NC[in_se ? iy_se * inp_sH + ix_se * inp_sW : 0];
-            gx -= in_nw ? nw_val * dy_s * gOut_acc : acc_t(0);
-            gy -= in_nw ? nw_val * dx_e * gOut_acc : acc_t(0);
-            gx += in_ne ? ne_val * dy_s * gOut_acc : acc_t(0);
-            gy -= in_ne ? ne_val * dx_w * gOut_acc : acc_t(0);
-            gx -= in_sw ? sw_val * dy_n * gOut_acc : acc_t(0);
-            gy += in_sw ? sw_val * dx_e * gOut_acc : acc_t(0);
-            gx += in_se ? se_val * dy_n * gOut_acc : acc_t(0);
-            gy += in_se ? se_val * dx_w * gOut_acc : acc_t(0);
+            gix -= in_nw ? nw_val * dy_s * gOut_acc : acc_t(0);
+            giy -= in_nw ? nw_val * dx_e * gOut_acc : acc_t(0);
+            gix += in_ne ? ne_val * dy_s * gOut_acc : acc_t(0);
+            giy -= in_ne ? ne_val * dx_w * gOut_acc : acc_t(0);
+            gix -= in_sw ? sw_val * dy_n * gOut_acc : acc_t(0);
+            giy += in_sw ? sw_val * dx_e * gOut_acc : acc_t(0);
+            gix += in_se ? se_val * dy_n * gOut_acc : acc_t(0);
+            giy += in_se ? se_val * dx_w * gOut_acc : acc_t(0);
           } else {
             if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
               acc_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
-              gx -= nw_val * dy_s * gOut_acc;
-              gy -= nw_val * dx_e * gOut_acc;
+              gix -= nw_val * dy_s * gOut_acc;
+              giy -= nw_val * dx_e * gOut_acc;
             }
             if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
               acc_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
-              gx += ne_val * dy_s * gOut_acc;
-              gy -= ne_val * dx_w * gOut_acc;
+              gix += ne_val * dy_s * gOut_acc;
+              giy -= ne_val * dx_w * gOut_acc;
             }
             if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
               acc_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
-              gx -= sw_val * dy_n * gOut_acc;
-              gy += sw_val * dx_e * gOut_acc;
+              gix -= sw_val * dy_n * gOut_acc;
+              giy += sw_val * dx_e * gOut_acc;
             }
             if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
               acc_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
-              gx += se_val * dy_n * gOut_acc;
-              gy += se_val * dx_w * gOut_acc;
+              gix += se_val * dy_n * gOut_acc;
+              giy += se_val * dx_w * gOut_acc;
             }
           }
-          gix = kChannelPartials ? gix + gx : gx;
-          giy = kChannelPartials ? giy + gy : gy;
         }
 
         // assuming grad_grid is contiguous
@@ -740,8 +732,6 @@ namespace {
         for (index_t c = 0; c < C; ++c, gOut_ptr_NCHW += gOut_sC, NC_offset += gInp_sC, inp_ptr_NC+= inp_sC) {
           const scalar_t gOut = *gOut_ptr_NCHW;
           const acc_t gOut_acc = gOut;
-          acc_t gx = kChannelPartials ? acc_t(0) : gix;
-          acc_t gy = kChannelPartials ? acc_t(0) : giy;
 
           #pragma unroll 4
           for (index_t i = 0; i < 4; ++i) {
@@ -762,12 +752,10 @@ namespace {
               acc_t val = get_value_bounded<scalar_t>(inp_ptr_NC, ix_nw - 1 + i, iy_nw - 1 + j,
                 inp_W, inp_H, inp_sW, inp_sH, padding_mode, align_corners);
 
-              gx -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut_acc;
-              gy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut_acc;
+              gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut_acc;
+              giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut_acc;
             }
           }
-          gix = kChannelPartials ? gix + gx : gx;
-          giy = kChannelPartials ? giy + gy : gy;
         }
 
         scalar_t *gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;

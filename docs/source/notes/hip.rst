@@ -398,7 +398,6 @@ grid-gradient contributions in FP32. The returned gradient has the grid's
 dtype. Compared with earlier releases, small channel contributions can
 accumulate more accurately and FP16 intermediates can exceed the FP16
 range before the final rounding. Extreme BF16 values can still overflow FP32.
-CUDA also uses FP32 for these gradients, although the order of summation
-can give different results.
+CUDA also uses FP32 for these gradients.
 For 3D inputs, trilinear grid gradients accumulate in the input dtype and
 bicubic grid gradients use FP32 for FP16 and BF16.
