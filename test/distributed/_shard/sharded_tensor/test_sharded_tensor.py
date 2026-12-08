@@ -6,7 +6,6 @@ import itertools
 import math
 import pickle
 import sys
-from functools import wraps
 
 import torch
 import torch.distributed as dist
@@ -1453,19 +1452,6 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         self.assertEqual(0, len(sharded_tensor.api._sharded_tensor_map))
 
 
-def _skip_if_tensorpipe_cannot_send_tensors(func):
-    # TensorPipe registers tensor converters for CPU and CUDA only, so the
-    # remote-shard checks that move a Shard over RPC cannot run on other
-    # accelerators.
-    @wraps(func)
-    def wrapper(self, device, *args, **kwargs):
-        if torch.device(device).type != "cuda":
-            self.skipTest("TensorPipe RPC only transfers CPU and CUDA tensors")
-        return func(self, device, *args, **kwargs)
-
-    return wrapper
-
-
 class TestShardedTensorEnumerable(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -1554,7 +1540,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         st = sharded_tensor.empty(spec, 10, 10, pin_memory=True, init_rrefs=True)
         self.assertTrue(st.is_pinned())
 
-    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -1621,7 +1606,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         self.assertEqual(3, len(remote_shards))
 
@@ -1629,8 +1615,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(1, len(shards))
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2094,7 +2078,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
-    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2150,7 +2133,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         if self.rank <= 1:
             self.assertEqual(1, len(remote_shards))
@@ -2162,10 +2146,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
-    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2220,7 +2201,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         if self.rank == 1 or self.rank == 3:
             self.assertEqual(1, len(remote_shards))
@@ -2232,10 +2214,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
-    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2306,7 +2285,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         if self.rank <= 1:
             self.assertEqual(1, len(remote_shards))
@@ -2317,10 +2297,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(2, len(shards))
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
-    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2387,7 +2364,8 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
-        # Validate remote shards.
+        # Validate remote shards. to_here() needs TensorPipe, so it runs in
+        # TestShardedTensorRemoteShardsOnCUDA.
         remote_shards = st.remote_shards()
         self.assertEqual(3, len(remote_shards))
 
@@ -2395,8 +2373,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(1, len(shards))
             for remote_shard in shards:
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
-                shard = remote_shard.to_here()
-                self.assertEqual((5, 5), shard.tensor.size())
 
 
 class TestShardedTensorOnCUDA(ShardedTensorTestBase):
@@ -2453,6 +2429,100 @@ class TestShardedTensorOnCUDA(ShardedTensorTestBase):
             self.assertEqual(str(remote_device_after.device().type), "cuda")
         for meta in new_st_cuda.metadata().shards_metadata:
             self.assertEqual(meta.placement.device().type, "cuda")
+
+
+class TestShardedTensorRemoteShardsOnCUDA(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_nccl()
+    @skipIfRocm
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    def test_remote_shards(self):
+        """TensorPipe only transfers CPU and CUDA tensors, so to_here() runs here."""
+
+        def spec(offsets, placements):
+            return EnumerableShardingSpec(
+                [
+                    ShardMetadata(
+                        shard_offsets=offsets[i],
+                        shard_sizes=[5, 5],
+                        placement=placements[i],
+                    )
+                    for i in range(len(placements))
+                ]
+            )
+
+        def check_remote_shards(st):
+            for rpc_rank, shards in st.remote_shards().items():
+                for remote_shard in shards:
+                    self.assertEqual(rpc_rank, remote_shard.owner().id)
+                    self.assertEqual((5, 5), remote_shard.to_here().tensor.size())
+
+        grid_offsets = [(0, 0), (0, 5), (5, 0), (5, 5)]
+
+        # Evenly placed shards.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec(grid_offsets, [f"rank:{rank}/cuda:{rank}" for rank in range(4)]),
+                10,
+                10,
+                init_rrefs=True,
+            )
+        )
+
+        # Partial world size: only ranks 0 and 1 own shards.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec([(0, 0), (5, 0)], ["rank:0/cuda:0", "rank:1/cuda:1"]),
+                10,
+                5,
+                init_rrefs=True,
+            )
+        )
+
+        # Multiple local shards on the same rank.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec(
+                    grid_offsets,
+                    [
+                        "rank:0/cuda:0",
+                        "rank:1/cuda:1",
+                        "rank:0/cuda:0",
+                        "rank:1/cuda:1",
+                    ],
+                ),
+                10,
+                10,
+                init_rrefs=True,
+            )
+        )
+
+        # RPC worker names instead of rank names.
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec(
+                    grid_offsets,
+                    [f"worker{rank}/cuda:{rank}" for rank in range(4)],
+                ),
+                10,
+                10,
+                init_rrefs=True,
+            )
+        )
+
+        # A process group that excludes rank 0.
+        pg = dist.new_group(ranks=[1, 2, 3])
+        check_remote_shards(
+            sharded_tensor.empty(
+                spec([(0, 0), (5, 0)], ["rank:1/cuda:1", "rank:3/cuda:3"]),
+                10,
+                5,
+                process_group=pg,
+                init_rrefs=True,
+            )
+        )
 
 
 class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
