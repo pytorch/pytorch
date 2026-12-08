@@ -5357,23 +5357,18 @@ class ShapeEnv:
         dynamic_sizes = symbolic_context.dynamic_sizes  # type: ignore[attr-defined]
         dynamic_strides = symbolic_context.dynamic_strides  # type: ignore[attr-defined]
 
-        # TODO: make this configurable from outside symbolic_context; we made a symbolic_context
-        # decision here where if all sizes are static, we are going to
-        # specialize all of the inner strides/offset too. We don't have to
-        # do this, and arguably we should ALWAYS allow for dynamic offset,
-        # this is cheap.
-        # A zero offset stays static so Inductor can prove the input aligned
-        # (see Note: [Input Alignment handling in Inductor]). Any other offset
-        # gets its own [0, inf] symbol: offsets have no 0/1 semantics and are
-        # unrelated to sizes, so 0/1 specialization or duck sizing would only
-        # add recompiles.
+        # If all sizes are static, the offset is specialized too. Otherwise a
+        # zero offset stays static so Inductor can prove the input aligned (see
+        # Note: [Input Alignment handling in Inductor]), and any other offset
+        # gets its own [0, inf] symbol: offset 1 has no special meaning and
+        # offsets are unrelated to sizes, so specializing on 1 or duck sizing
+        # would only add recompiles.
+        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
         dynamic_offset = (
             DimDynamic.STATIC
-            if ex_storage_offset == 0
-            or all(r == DimDynamic.STATIC for r in dynamic_sizes)
+            if ex_storage_offset == 0 or are_sizes_static
             else DimDynamic.DYNAMIC
         )
-        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
 
         if len(dynamic_sizes) != dim:
             raise AssertionError(f"{len(dynamic_sizes)} != {dim}")
@@ -5439,8 +5434,7 @@ class ShapeEnv:
             dynamic_dim=dynamic_offset,
             symbolic_context=symbolic_context,
         )
-        if isinstance(offset_expr, sympy.Symbol):
-            self._update_var_to_range(offset_expr, ValueRanges(0, int_oo))
+        self._constrain_range(offset_expr, 0, int_oo)
         sym_storage_offset = self.create_symintnode(
             offset_expr,
             hint=ex_storage_offset,

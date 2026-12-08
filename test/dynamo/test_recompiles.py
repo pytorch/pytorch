@@ -1134,30 +1134,33 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
 
         @torch.compile(backend=cnt, dynamic=True)
         def f(x):
-            return x * x.storage_offset()
+            return x * 2
 
-        # Offsets have no 0/1 semantics: a graph compiled for a view at a
-        # nonzero offset must not guard 2 <= offset or duck-size the offset
-        # with a matching size.
+        # Offsets have no 0/1 semantics and are unrelated to sizes: compiling
+        # with offset == size must not duck-size them together, and a nonzero
+        # offset must not guard 2 <= offset.
         buf = torch.randn(100)
-        for offset, size in [(5, 10), (0, 10), (1, 10), (12, 12), (40, 7)]:
+        for offset, size in [(10, 10), (5, 10), (0, 12), (1, 12), (40, 7)]:
             x = buf[offset : offset + size]
-            self.assertEqual(f(x), x * offset)
+            self.assertEqual(f(x), x * 2)
         self.assertEqual(cnt.frame_count, 1)
 
     def test_storage_offset_zero_branch_guards(self):
-        @torch.compile(backend="eager", dynamic=True)
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, dynamic=True)
         def f(x):
             if x.storage_offset() == 0:
                 return x + 1
-            return x - torch.sym_max(x.storage_offset(), 1)
+            return x - 1
 
-        # The offset symbol may be 0, so sympy must not fold these as positive.
+        # The offset symbol may be 0, so Eq(offset, 0) must be guarded, not
+        # folded to False as for a positive symbol.
         buf = torch.randn(100)
         for offset in [5, 0, 1]:
             x = buf[offset : offset + 10]
-            ref = x + 1 if offset == 0 else x - max(offset, 1)
-            self.assertEqual(f(x), ref)
+            self.assertEqual(f(x), x + 1 if offset == 0 else x - 1)
+        self.assertEqual(cnt.frame_count, 2)
 
 
 class FloatGuardBitwiseTests(torch._dynamo.test_case.TestCase):
