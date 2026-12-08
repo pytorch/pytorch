@@ -5136,8 +5136,8 @@ class TestSDPAAccelerator(NNTestCase):
     @parametrize("mask_type", ["bool", "additive"])
     @parametrize("seq_len_kv", [2, 127])
     def test_cudnn_attention_short_kv_mask_grad_206817(self, device, dtype, mask_type, seq_len_kv):
-        if torch.cuda.get_device_capability(device) != (10, 0) or not _cudnn_supports_d256_attention():
-            self.skipTest("requires SM100 with cuDNN > 9.22.0")
+        if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)) or not _cudnn_supports_d256_attention():
+            self.skipTest("requires SM100/SM103 with cuDNN > 9.22.0")
 
         q = torch.randn(1, 1, 129, 256, device=device, dtype=dtype, requires_grad=True)
         k = torch.randn(1, 1, 128, 256, device=device, dtype=dtype, requires_grad=True)
