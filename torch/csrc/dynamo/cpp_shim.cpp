@@ -12,7 +12,8 @@ struct _PytorchRecordFunctionState {
 // Returns nullptr when nothing would record the call, which is every call
 // while profiling is off, so that path allocates nothing.
 _PytorchRecordFunctionState* _pytorch_record_function_enter(const char* name) {
-  auto callbacks = at::getStepCallbacksUnlessEmpty(at::RecordScope::FUNCTION);
+  auto callbacks =
+      at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION);
   if (!callbacks) {
     return nullptr;
   }
