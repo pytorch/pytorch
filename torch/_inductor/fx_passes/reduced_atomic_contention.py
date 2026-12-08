@@ -15,6 +15,10 @@ Algorithm:
      after gating out-of-range indices to P * dim_size.
   3. Sum across the partition axis and add the result to the original input.
 
+On CUDA builds with dynamic write counts, P is computed symbolically per call
+(single graph, no extra Dynamo guards or recompiles): P drops to 1 when a call
+falls below the contention gates or memory cap.
+
 With partitioned_scatter_fp32_accumulation, narrow float partials accumulate in
 fp32 and round once at the output: more accurate than the narrow atomics of the
 unpartitioned lowering and independent of P, for more temporary memory.
@@ -26,6 +30,7 @@ import math
 import operator
 from collections import defaultdict
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 
 import torch
@@ -43,8 +48,11 @@ from torch._inductor.pattern_matcher import (
     stable_topological_sort,
 )
 from torch._logging import getArtifactLogger
+from torch.fx.experimental import _config as fx_config
 from torch.fx.experimental.symbolic_shapes import (
+    has_free_unbacked_symbols,
     optimization_hint,
+    statically_known_false,
     statically_known_true,
     sym_eq,
 )
@@ -64,6 +72,11 @@ _CUDA_DEFAULT_MAX_PARTITIONS = 16
 
 def _cuda_tuning() -> bool:
     return config._partitioned_scatter_cuda()
+
+
+def _runtime_partitions_enabled() -> bool:
+    # fx_wrapper invokes Triton JIT, which specializes size=1 arguments.
+    return _cuda_tuning() and not config.fx_wrapper
 
 
 _INDEX_PUT_TARGETS = (aten.index_put.default, aten.index_put_.default)
@@ -156,6 +169,7 @@ class ScatterCandidate:
     # Full indices list for index_put with >= 2 index tensors.
     indices: "list[fx.Node | None] | None" = None
     dynamic_output: bool = False
+    runtime_partitions: bool = False
     hint_partitions: int = 0
 
 
@@ -353,7 +367,26 @@ def _evaluate_candidate(
         _record_skip(ctx, "dynamic_no_hint", node_name)
         return None
 
+    # A dynamic output whose size has no static upper bound within the buffer cap
+    # could grow arbitrarily at runtime and OOM even at P=1. Only rewrite when
+    # its symbolic range fits min_partitions copies in the cap (or under non-CUDA
+    # static-P tuning).
     dynamic_output = isinstance(input_meta["numel"], torch.SymInt)
+    if dynamic_output and _cuda_tuning():
+        min_p = 1 << max(0, config.partitioned_scatter_min_partitions - 1).bit_length()
+        max_bytes = config.partitioned_scatter_max_buffer_mib << 20
+        bounded = statically_known_true(
+            min_p * input_meta["numel"] * acc_dtype.itemsize <= max_bytes
+        )
+        if (
+            not _runtime_partitions_enabled()
+            or not bounded
+            or has_free_unbacked_symbols(
+                (input_meta["numel"], slots, writes, index_meta["numel"])
+            )
+        ):
+            _record_skip(ctx, "dynamic_output", node_name)
+            return None
 
     if output_size == 0 or index_size == 0 or index_numel == 0 or values_numel == 0:
         _record_skip(ctx, "zero_size", node_name)
@@ -634,6 +667,8 @@ def _resolve_numel(numel: Any) -> int | None:
         hint = optimization_hint(numel)
         if hint is None:
             return None
+        if _runtime_partitions_enabled():
+            return hint
         return hint * 2  # 2× safety margin for dynamic shapes
     return int(numel)
 
@@ -691,7 +726,8 @@ def _validate_memory(match: Match, ctx: ScatterPassContext, force: bool) -> bool
                 f"copy_bytes={copy_bytes} max_bytes={max_bytes}",
             )
             return False
-        num_partitions = hint_partitions
+        if not candidate.dynamic_output:
+            num_partitions = hint_partitions
 
     candidate.num_partitions = num_partitions
     candidate.hint_partitions = hint_partitions
@@ -724,7 +760,7 @@ def _as_dtype(tensor, dtype: torch.dtype):
 
 
 def _expanded_zeros(
-    input_tensor, scatter_dim: int, num_partitions: int, acc_dtype: torch.dtype
+    input_tensor, scatter_dim: int, num_partitions: Any, acc_dtype: torch.dtype
 ):
     """Zero buffer holding one copy of the output per partition along scatter_dim."""
     expanded_shape = list(input_tensor.shape)
@@ -763,7 +799,7 @@ def _sum_partitions(
     scattered_buffer,
     expanded_shape: list,
     scatter_dim: int,
-    num_partitions: int,
+    num_partitions: Any,
     dim_size,
     dtype,
 ):
@@ -788,6 +824,100 @@ def _partition_ids(operation_ids, num_partitions: Any, row_sizes: list[Any]):
     return torch.ops.aten.bitwise_and.Scalar(operation_ids, num_partitions - 1)
 
 
+def _at_least(value: Any, threshold: Any) -> Any:
+    """Return 1 if value >= max(threshold, 1) else 0 without installing a guard."""
+    threshold = torch.sym_max(threshold, 1)
+    value = torch.sym_max(value, 0)
+    if statically_known_true(value >= threshold):
+        return 1
+    if statically_known_false(value >= threshold):
+        return 0
+    return torch.sym_min(1, value // threshold)
+
+
+def _runtime_partitions(
+    candidate: ScatterCandidate,
+    writes: Any,
+    slots: Any,
+    output_numel: Any,
+    traffic: tuple[Any, Any] | None = None,
+) -> Any:
+    """Compute P symbolically per call on CUDA (single graph, no guards).
+
+    Drops P to 1 when runtime sizes fall below the contention gates or cap so
+    the workspace allocates only 1 copy instead of num_partitions copies.
+    """
+    num_partitions = candidate.num_partitions
+    if num_partitions < 2:
+        return num_partitions
+
+    passed: Any = 1
+    if not config.partitioned_scatter_force:
+        min_index = max(1, config.partitioned_scatter_min_index_size)
+        ratio = config.partitioned_scatter_min_contention_ratio
+        if ratio == math.inf:
+            return 1
+        if math.isnan(ratio) or ratio <= 0:
+            contended: Any = 0
+        else:
+            frac = Fraction(ratio).limit_denominator(1 << 10)
+            contended = (
+                frac.numerator * slots + frac.denominator - 1
+            ) // frac.denominator
+        threshold = torch.sym_max(min_index, contended)
+        if (
+            isinstance(writes, torch.SymInt) or isinstance(threshold, torch.SymInt)
+        ) and not has_free_unbacked_symbols((writes, threshold)):
+            passed = _at_least(writes, threshold)
+
+    capped: Any = num_partitions
+    if isinstance(output_numel, torch.SymInt) and not has_free_unbacked_symbols(
+        output_numel
+    ):
+        copy_bytes = output_numel * candidate.acc_dtype.itemsize
+        max_bytes = config.partitioned_scatter_max_buffer_mib << 20
+        min_p = 1 << max(0, config.partitioned_scatter_min_partitions - 1).bit_length()
+        capped = 1
+        step = 1
+        while 2 * step <= num_partitions:
+            capped = capped + step * _at_least(max_bytes, 2 * step * copy_bytes)
+            step *= 2
+        if min_p > 2:
+            capped = 1 + (capped - 1) * _at_least(capped, min_p)
+
+    if (
+        traffic is not None
+        and not config.partitioned_scatter_force
+        and not has_free_unbacked_symbols(traffic)
+        and any(isinstance(x, torch.SymInt) for x in traffic)
+    ):
+        t_writes, t_slots = traffic
+        t_cap: Any = 1
+        step = 1
+        while 2 * step <= num_partitions:
+            t_cap = t_cap + step * _at_least(t_writes, 2 * step * t_slots)
+            step *= 2
+        capped = torch.sym_min(capped, t_cap)
+
+    count = 1 + (capped - 1) * passed
+    if isinstance(count, torch.SymInt) and count.node.maybe_as_int() is None:
+        candidate.runtime_partitions = True
+        return count
+    return int(count)
+
+
+def _replace(match: Match, repl: Any, example_args: list[Any]) -> None:
+    """Trace repl into the graph; use size-oblivious reasoning for symbolic P."""
+    if not _runtime_partitions_enabled():
+        # pyrefly: ignore [bad-argument-type]
+        match.replace_by_example(repl, example_args)
+        return
+    # pyrefly: ignore [missing-attribute]
+    with fx_config.patch(backed_size_oblivious=True):
+        # pyrefly: ignore [bad-argument-type]
+        match.replace_by_example(repl, example_args)
+
+
 def _commit(ctx: ScatterPassContext, candidate: ScatterCandidate) -> None:
     """Charge this scatter's overhead so later candidates see a smaller budget."""
     if ctx.memory is not None:
@@ -800,6 +930,8 @@ def _commit(ctx: ScatterPassContext, candidate: ScatterCandidate) -> None:
     counters["inductor"]["partitioned_scatter_applied"] += 1
     if candidate.indices is not None:
         counters["inductor"]["partitioned_scatter_applied_multi_index"] += 1
+    if candidate.runtime_partitions:
+        counters["inductor"]["partitioned_scatter_runtime_partitions"] += 1
 
 
 def _create_replacement(
@@ -812,7 +944,6 @@ def _create_replacement(
     Inductor's standard bounds checks and negative wrapping.
     """
     candidate = ctx.candidates[match.output_node()]
-    num_partitions = candidate.num_partitions
     scatter_dim = candidate.scatter_dim
     acc_dtype = candidate.acc_dtype
     is_index_add = match.output_node().target is _INDEX_ADD_TARGET
@@ -835,6 +966,16 @@ def _create_replacement(
                 raise AssertionError("index shapes no longer broadcast statically")
             index_shape = broadcast
         num_operations = _prod(index_shape)
+        slots = _prod(input_tensor.shape[d] for d in positions)
+
+        num_partitions: Any = candidate.num_partitions
+        if _runtime_partitions_enabled():
+            num_partitions = _runtime_partitions(
+                candidate,
+                writes=num_operations,
+                slots=slots,
+                output_numel=input_tensor.numel(),
+            )
 
         operation_ids = torch.ops.prims.iota.default(
             num_operations,
@@ -904,8 +1045,7 @@ def _create_replacement(
         repl = scatter  # type: ignore[assignment]
         example_args = [input_tensor, values, mask_node, *index_nodes]
 
-    # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl, example_args)
+    _replace(match, repl, example_args)
     _commit(ctx, candidate)
 
 
@@ -914,7 +1054,6 @@ def _create_scatter_reduce_replacement(
 ) -> None:
     """Replace a high-contention scatter_add / scatter_reduce(sum)."""
     candidate = ctx.candidates[match.output_node()]
-    num_partitions = candidate.num_partitions
     scatter_dim = candidate.scatter_dim
     index_node = candidate.index_node
     acc_dtype = candidate.acc_dtype
@@ -926,6 +1065,16 @@ def _create_scatter_reduce_replacement(
 
         # Writes only collide along scatter_dim, so partition on that position.
         num_operations = index.shape[scatter_dim]
+        num_partitions: Any = candidate.num_partitions
+        if _runtime_partitions_enabled():
+            num_partitions = _runtime_partitions(
+                candidate,
+                writes=num_operations,
+                slots=dim_size,
+                output_numel=input_tensor.numel(),
+                traffic=(index.numel(), input_tensor.numel()),
+            )
+
         operation_ids = torch.ops.prims.iota.default(
             num_operations,
             start=0,
@@ -975,8 +1124,7 @@ def _create_scatter_reduce_replacement(
             input_tensor.dtype,
         )
 
-    # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl, [input_tensor, index_node, values])
+    _replace(match, repl, [input_tensor, index_node, values])
     _commit(ctx, candidate)
 
 
