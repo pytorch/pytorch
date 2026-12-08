@@ -1258,7 +1258,8 @@ template <
 C10_HIDDEN inline Vectorized<T> operator~(const Vectorized<T>& a) {
   using int_t = int_same_size_t<T>;
   // All bits are 1.
-  Vectorized<T> ones(torch::headeronly::bit_cast<T>((int_t)(~(int_t)0)));
+  Vectorized<T> ones(
+      torch::headeronly::bit_cast<T>((int_t)(~(int_t)0))); // All bits are 1
   return a ^ ones;
 }
 
