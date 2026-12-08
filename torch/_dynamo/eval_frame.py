@@ -346,7 +346,9 @@ class _FailOnRecompileCallback:
             _debug_get_cache_entry_list,
             _debug_get_precompile_entries,
         )
-        from torch._dynamo.guards import get_and_maybe_log_recompilation_reasons
+        from torch._dynamo._recompile_reasons import (
+            get_and_maybe_log_recompilation_reasons,
+        )
 
         message = (
             self._message_prefix
