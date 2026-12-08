@@ -335,10 +335,10 @@ class FSDPParamGroup:
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
         self._post_reduce_event: torch.Event | None = None
-        # Recorded on the current stream at reshard, and when the parameter-major
-        # output is allocated; the next unshard's all-gather streams wait on it
-        # before using data or memory the current stream last touched
-        self._reshard_event: torch.Event | None = None
+        # Holds the reshard-after-forward CUDA event when resharding to a
+        # different world size, which should be waited on in the next unshard;
+        # also recorded after allocating and releasing a parameter-major output
+        self._reshard_after_forward_event: torch.Event | None = None
 
         # Gradients awaiting all-reduce (HSDP or replication), in reduction dtype.
         self._partial_reduce_output: torch.Tensor | None = None
@@ -416,7 +416,8 @@ class FSDPParamGroup:
         # Initialize mixed precision attributes lazily in case the user changes
         # the parameter dtypes after construction time but before forward
         self._init_mp_dtypes()
-        if self._parameter_major_output is None:
+        # A pending all-gather already chose the layout it will be copied out with
+        if self._parameter_major_output is None and self._all_gather_result is None:
             self._parameter_major_output = self._init_parameter_major_output()
         self._init_reduce_scatter_param_order()
         self._register_state_dict_hooks()
@@ -487,9 +488,13 @@ class FSDPParamGroup:
             and self._training_state == TrainingState.PRE_BACKWARD
         ):
             return
-        if self._reshard_event is not None:
-            self.comm_ctx.wait_all_gather_streams_on_event(self._reshard_event)
-            self._reshard_event = None
+        if self._reshard_after_forward_event is not None:
+            # Resharded parameter data is allocated in the default stream and
+            # used in the all-gather streams
+            self.comm_ctx.wait_all_gather_streams_on_event(
+                self._reshard_after_forward_event
+            )
+            self._reshard_after_forward_event = None
 
         if isinstance(self.mesh_info, FSDPMeshInfo):
             world_size = self._all_gather_process_group.size()
@@ -527,7 +532,9 @@ class FSDPParamGroup:
 
     def _init_parameter_major_output(self) -> torch.Tensor | None:
         comm, mesh_info = self._all_gather_comm, self.mesh_info
-        if not comm.supports_parameter_major_output or self._use_post_forward_mesh:
+        # set_custom_all_gather accepts comms that do not subclass AllGather
+        supported = getattr(comm, "supports_parameter_major_output", False)
+        if not supported or self._use_post_forward_mesh:
             return None
         if not isinstance(mesh_info, FSDPMeshInfo) or mesh_info.shard_mesh_size == 1:
             return None  # FSDP never calls the all-gather comm
@@ -544,12 +551,22 @@ class FSDPParamGroup:
         (dtype,) = dtypes
         world_size = mesh_info.shard_mesh_size
         numels = [p._sharded_param_data.numel() * world_size for p in params]
+        numel = sum(numels)
         # Allocated on the current stream, where the unsharded parameters are read
-        output = comm.allocate((sum(numels),), dtype=dtype, device=self.device)
+        output = comm.allocate((numel,), dtype=dtype, device=self.device)
+        layout = (output.shape, output.stride(), output.dtype, output.device)
+        if layout != ((numel,), (1,), dtype, self.device):
+            raise ValueError(
+                f"A parameter-major all-gather output must be a contiguous {dtype} "
+                f"tensor of shape ({numel},) on {self.device}, but allocate returned "
+                f"(shape, stride, dtype, device) {layout}"
+            )
         for fsdp_param, view in zip(params, torch.split(output, numels)):
             fsdp_param.all_gather_outputs = [view]
             fsdp_param.all_gather_outputs_owned_by_comm = True
-        self._reshard_event = self.device_handle.current_stream().record_event()
+        self._reshard_after_forward_event = (
+            self.device_handle.current_stream().record_event()
+        )
         return output
 
     @_disable_functorch_if_active
@@ -657,9 +674,9 @@ class FSDPParamGroup:
                 return
             if self._use_post_forward_mesh:
                 self._to_sharded_post_forward()
-                self._reshard_event = self.device_handle.Event()
-                if self._reshard_event is not None:
-                    self._reshard_event.record()
+                self._reshard_after_forward_event = self.device_handle.Event()
+                if self._reshard_after_forward_event is not None:
+                    self._reshard_after_forward_event.record()
                 return
         self._to_sharded()
 
@@ -682,9 +699,11 @@ class FSDPParamGroup:
         ):
             current_stream.wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
-        if self._reshard_event is not None:
-            self.comm_ctx.wait_all_gather_streams_on_event(self._reshard_event)
-            self._reshard_event = None
+        if self._reshard_after_forward_event is not None:
+            self.comm_ctx.wait_all_gather_streams_on_event(
+                self._reshard_after_forward_event
+            )
+            self._reshard_after_forward_event = None
         for fsdp_param in self.fsdp_params:
             fsdp_param.sharded_param.grad = None
             leaf = getattr(fsdp_param, "_unsharded_param", None)
@@ -1189,7 +1208,9 @@ class FSDPParamGroup:
     def _release_parameter_major_output(self) -> None:
         if self._parameter_major_output is None:
             return
-        self._reshard_event = self.device_handle.current_stream().record_event()
+        self._reshard_after_forward_event = (
+            self.device_handle.current_stream().record_event()
+        )
         if not any(p.keep_unsharded_storage for p in self.fsdp_params):
             self._all_gather_comm.release_output(self._parameter_major_output)
 

@@ -4485,12 +4485,54 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_set_comm_after_lazy_init(self):
         # Groups keep the layout chosen at lazy init: a parameter-major comm set
-        # later gets rank-major calls
+        # later gets rank-major calls, also through an explicit unshard that
+        # re-runs lazy init after the unsharded parameters exist
         ref_model, model, dim = self._models(shard_dim=0)
         self._assert_parity(ref_model, model, dim, num_iters=1)
         comms = self._set_comms(model)
+        model.unshard()
+        model.reshard()
         self._assert_parity(ref_model, model, dim, num_iters=1)
         self.assertEqual([c.num_parameter_major_calls for c in comms], [0] * 4)
+        # ... or while an explicit unshard of the root is pending
+        ref_model, model, dim = self._models(shard_dim=0)
+        handle = model.unshard(async_op=True)
+        comms = self._set_comms(model)
+        model.unshard()
+        handle.wait()
+        model.reshard()
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        num_calls = [c.num_parameter_major_calls for c in comms]
+        self.assertEqual(num_calls[-1], 0)
+        self.assertTrue(all(n > 0 for n in num_calls[:-1]))
+
+    @skip_if_lt_x_gpu(2)
+    def test_noncontiguous_output_raises(self):
+        _, model, dim = self._models(shard_dim=0)
+
+        class StridedAllGather(self.GroupedAllGather):
+            def allocate(self, size, *, dtype, device):
+                return torch.empty((*size, 2), dtype=dtype, device=device)[..., 0]
+
+        model.set_custom_all_gather(StridedAllGather())
+        with self.assertRaisesRegex(ValueError, "must be a contiguous"):
+            model(torch.randn(4, dim, device=device))
+
+    @skip_if_lt_x_gpu(2)
+    def test_comm_without_all_gather_base_class(self):
+        class PlainAllGather:
+            def allocate(self, size, *, dtype, device):
+                return torch.empty(*size, dtype=dtype, device=device)
+
+            def __call__(self, output_tensor, input_tensor, group, async_op=False):
+                return dist.all_gather_into_tensor(
+                    output_tensor, input_tensor, group=group, async_op=async_op
+                )
+
+        ref_model, model, dim = self._models(shard_dim=0)
+        comm: Any = PlainAllGather()
+        model.set_custom_all_gather(comm)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
 
     @skip_if_lt_x_gpu(2)
     def test_dropped_all_gather_releases_output(self):

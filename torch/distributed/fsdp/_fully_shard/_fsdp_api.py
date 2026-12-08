@@ -169,7 +169,8 @@ class AllGather(Comm):
     are all ``Shard(0)``, share one all-gather dtype, and use neither all-gather
     extensions nor ``reshard_after_forward`` as an int chooses this layout for
     good; other groups get the rank-major call. For such a group, FSDP calls
-    ``allocate`` once, and the unsharded parameters view that output, which stays
+    ``allocate`` once, on the current stream, for a contiguous 1-D output of the
+    requested size, dtype and device; the unsharded parameters view it, and it stays
     the comm's memory: FSDP never frees it, so resharding saves memory only if the
     comm reuses it. Every all-gather of the group passes the output and
     ``input_split_sizes`` and gathers out of place, on FSDP's all-gather stream
