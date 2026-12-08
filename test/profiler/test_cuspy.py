@@ -3465,6 +3465,148 @@ def _graph_node_created_key():
     return int(CallbackDomain.RESOURCE), int(CallbackIdResource.GRAPHNODE_CREATED)
 
 
+class TestDriverMemoryAnalysis(TestCase):
+    def event(self, action, module="libnccl.so.2", **fields):
+        return dict(
+            {
+                "action": action,
+                "result": 0,
+                "context_id": 1,
+                "frames": [{"module": module, "name": ""}],
+            },
+            **fields,
+        )
+
+    def analyze(self, events, segments=()):
+        snapshot = {
+            "cuda_driver_history": {"version": 1, "events": events, "errors": 0},
+            "segments": list(segments),
+        }
+        return torch.cuda.memory._analyze_driver_history(snapshot)
+
+    def test_mappings_and_handle_reuse(self):
+        event = self.event
+        events = [
+            event("reserve", addr=100, size=128),
+            event("create", handle=7, size=64, device=0),
+            event("map", handle=7, addr=100, size=64),
+            event("map", handle=7, addr=200, size=64),
+            event("release", handle=7),
+            event("create", handle=7, size=32, device=1),
+            event("retain", handle=8, addr=100),
+            event("unmap", addr=110, size=40),
+            event("import", handle=9),
+            event("map", handle=9, addr=1000, size=512),
+            event("release", handle=9),
+        ]
+        segments = [
+            {"device": 0, "address": 100, "total_size": 16},
+            {"device": 1, "address": 200, "total_size": 64},
+        ]
+
+        def by_location():
+            report = self.analyze(events, segments)
+            self.assertFalse(report["unmatched_events"])
+            return {(r["location"], r["location_id"]): r for r in report["rows"]}
+
+        rows = by_location()
+        self.assertEqual(rows["device", 0]["backed_bytes"], 64)
+        self.assertEqual(rows["device", 0]["mapped_bytes"], 88)
+        self.assertEqual(rows["device", 0]["mapped_outside_allocator_bytes"], 78)
+        self.assertEqual(rows["device", 1]["backed_bytes"], 32)
+        self.assertEqual(rows["imported", None]["mapped_bytes"], 512)
+        self.assertNotIn("backed_bytes", rows["imported", None])
+        self.assertEqual(rows["unknown", None]["reserved_address_bytes"], 128)
+        events.extend(
+            [
+                event("unmap", addr=100, size=10),
+                event("unmap", addr=150, size=14),
+                event("unmap", addr=200, size=64),
+                event("address_free", addr=100, size=128),
+            ]
+        )
+        self.assertEqual(by_location()["device", 0]["backed_bytes"], 64)
+        events.append(event("release", handle=8))
+        self.assertNotIn("backed_bytes", by_location()["device", 0])
+
+    def test_direct_ranges_and_failures(self):
+        e = self.event
+        events = [
+            e("alloc", addr=100, size=1024, width=1, height=2, pitch=512, device=1),
+            e("alloc", addr=100, size=8, context_id=2, device=0),
+            e("free", addr=100, context_id=2),
+            e("free", addr=2),
+            e("alloc", size=2**62, device=1, result=2),
+            e(
+                "pool_create",
+                pool=123,
+                api="cuMemPoolCreate",
+                allocation_type=2,
+                location_type=1,
+                location_id=0,
+            ),
+            e("alloc", pool=123, addr=2048, size=32, context_device=1),
+            e("pool_device", pool=99, api="cuDeviceGetDefaultMemPool", device=0),
+            e("alloc", pool=99, addr=2100, size=64, context_device=1),
+            e("alloc", pool=345, addr=4200, size=99, context_device=1),
+            e(
+                "pool_create",
+                pool=321,
+                api="cuMemPoolCreate",
+                location_type=1,
+                location_id=0,
+            ),
+            e("alloc", pool=321, addr=4500, size=3, device=0),
+            e("alloc", stream=34, addr=5000, size=2, device=0),
+        ]
+        report = self.analyze(
+            events, [{"device": 1, "address": 200, "total_size": 100}]
+        )
+        rows = {(r["location"], r["location_id"]): r for r in report["rows"]}
+        self.assertEqual(report["unmatched_events"], {"free": 1})
+        row = rows["device", 1]
+        self.assertEqual(
+            (
+                row["direct_requested_bytes"],
+                row["direct_live_bytes"],
+                row["direct_outside_allocator_bytes"],
+                row["failed_calls"],
+            ),
+            (2, 1024, 924, 1),
+        )
+        self.assertEqual(rows["managed", None]["direct_live_bytes"], 32)
+        self.assertNotIn("direct_outside_allocator_bytes", rows["managed", None])
+        self.assertEqual(rows["device", 0]["direct_live_bytes"], 64)
+        self.assertEqual(rows["unknown", None]["direct_live_bytes"], 104)
+
+    def test_requester_uses_nearest_library(self):
+        def frame(module, name=""):
+            return {"module": module, "name": name}
+
+        for frames, expected in [
+            ([frame("libcudart.so.13"), frame("libnccl.so.2")], "NCCL"),
+            ([frame("libplugin.so"), frame("libnccl.so.2")], "unknown"),
+            ([frame("libcublasLt.so.13")], "cuBLAS"),
+            ([frame("libcudnn_ops.so.9")], "cuDNN"),
+            ([frame("libc10_cuda.so", "CUDACachingAllocator::allocate")], "PyTorch"),
+            ([frame("libtorch_cuda.so", "generic"), frame("libnccl.so.2")], "unknown"),
+            ([], "unknown"),
+        ]:
+            with self.subTest(frames=frames):
+                event = self.event("alloc", addr=5, size=6, frames=frames)
+                self.assertEqual(
+                    self.analyze([event])["rows"][0]["requester"], expected
+                )
+
+    def test_missing_or_unsupported_history(self):
+        with self.assertRaisesRegex(ValueError, "no CUDA driver history"):
+            torch.cuda.memory._analyze_driver_history({"segments": []})
+        with self.assertRaisesRegex(ValueError, "version 1"):
+            torch.cuda.memory._analyze_driver_history(
+                {"cuda_driver_history": {"events": []}}
+            )
+
+
 # Check in the parent so unavailable optional dependencies produce a real skip.
 _requires_driver_history = unittest.skipUnless(
     sys.platform == "linux"

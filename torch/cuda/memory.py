@@ -1374,6 +1374,17 @@ def _snapshot(device: "Device" = None, augment_with_fx_traces=False):
     return s
 
 
+def _analyze_driver_history(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Summarize captured CUDA memory by native requester and location.
+
+    Accepts an in-memory or unpickled snapshot. All analysis runs offline on CPU.
+    See :ref:`non_pytorch_alloc` for field definitions and limitations.
+    """
+    from ._driver_memory_analysis import analyze
+
+    return analyze(snapshot)
+
+
 def _dump_snapshot(filename="dump_snapshot.pickle", augment_with_fx_traces=False):
     """
     Save a pickled version of the `torch.memory._snapshot()` dictionary to a file.
