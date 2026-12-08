@@ -419,11 +419,13 @@ _borrow_streams: dict[tuple[int, int], int] = {}
 # Per pool, after a scope whose borrowed memory outlived it: (device, the
 # pool's allocated blocks before the scope, the scope's body). The tree can't
 # run while that memory is alive.
-_escaped: dict[tuple[int, int], tuple[int, set[int], Callable[..., Any] | None]] = {}
+_escaped: dict[
+    tuple[int, int], tuple[int, set[int], Callable[..., Any] | None]  # noqa: set_linter
+] = {}
 # Per pool, the blocks a borrow's restore allocated that no storage owns
 # (outputs carry no deleter): the tree expects none, so they are freed before
 # the tree next touches the allocator (_undo_pool_view).
-_pool_phantoms: dict[tuple[int, int], set[int]] = {}
+_pool_phantoms: dict[tuple[int, int], set[int]] = {}  # noqa: set_linter
 # Per pool with phantoms, a finalizer on its tree's manager that frees them
 # (_release_pool_view) if the manager dies without reset_cudagraph_trees.
 _pool_finalizers: dict[tuple[int, int], weakref.finalize] = {}
@@ -449,10 +451,10 @@ def _before_replay(device_index: int, pool: tuple[int, int]) -> None:
 
 def _pool_block_ptrs(
     device_index: int, pool: tuple[int, int], state: str = "active_allocated"
-) -> set[int]:
+) -> set[int]:  # noqa: set_linter
     """Data ptrs of the pool's blocks in `state`. Slow (an allocator snapshot):
     only at recordings and when the pool changed unexpectedly."""
-    ptrs = set()
+    ptrs: set[int] = set()  # noqa: set_linter
     snapshot = torch._C._cuda_memorySnapshot((pool[0], pool[1], False))
     for seg in snapshot["segments"]:
         if seg["device"] == device_index:
@@ -462,7 +464,7 @@ def _pool_block_ptrs(
     return ptrs
 
 
-def _pool_allocated_ptrs(device_index: int, pool: tuple[int, int]) -> set[int]:
+def _pool_allocated_ptrs(device_index: int, pool: tuple[int, int]) -> set[int]:  # noqa: set_linter
     return _pool_block_ptrs(device_index, pool)
 
 
@@ -478,14 +480,19 @@ class _PoolSync:
 
     __slots__ = ("node", "epoch", "expected", "freed")
 
-    def __init__(self, node: CUDAGraphNode, epoch: int, expected: set[int]) -> None:
+    def __init__(
+        self,
+        node: CUDAGraphNode,
+        epoch: int,
+        expected: set[int],  # noqa: set_linter
+    ) -> None:
         self.node = weakref.ref(node)
         # _replay_epochs[pool] when the view was restored.
         self.epoch = epoch
         # Data ptrs of the pool's allocated blocks now.
         self.expected = expected
         # Dead outputs' ptrs freed since the restore.
-        self.freed: set[int] = set()
+        self.freed: set[int] = set()  # noqa: set_linter
 
 
 # Per device: incremented on every replay while borrowing is tracked.
@@ -539,6 +546,12 @@ def _dead_output_ptrs(node: CUDAGraphNode) -> list[int]:
     return [entries[k][2] for k in dead]
 
 
+def _raw_delete_many(ptrs: Iterable[int]) -> None:
+    raw_delete = torch._C._cuda_cudaCachingAllocator_raw_delete
+    for ptr in ptrs:
+        raw_delete(ptr)
+
+
 def _sync_pool_view(
     manager: CUDAGraphTreeManager, device_index: int
 ) -> _PoolSync | None:
@@ -581,18 +594,28 @@ def _sync_pool_view(
     ):
         sync.epoch = epoch
     else:
-        # Whether the view is exactly what the sync says.
-        unchanged = sync is not None and torch._C._cuda_checkPoolLiveAllocations(
-            device_index, pool, sync.expected
+        # The sync, if the view is exactly what it says (the binding takes a
+        # Python set).
+        unchanged = (
+            sync
+            if sync is not None
+            and torch._C._cuda_checkPoolLiveAllocations(
+                device_index,
+                pool,
+                sync.expected,
+            )
+            else None
         )
-        if not unchanged and _pool_has_pending_blocks(device_index, pool):
+        if unchanged is None and _pool_has_pending_blocks(device_index, pool):
             # The restore can't place such a block; the allocator frees it once
             # its stream is done, so borrow next time.
             log.debug("borrow_graph_pool: pool has blocks in use on another stream")
             _pool_syncs.pop(pool, None)
             return None
         current = (
-            sync.expected if unchanged else _pool_allocated_ptrs(device_index, pool)
+            unchanged.expected
+            if unchanged is not None
+            else _pool_allocated_ptrs(device_index, pool)
         )
         # The restore frees every allocated block in the pool and re-allocates
         # the checkpoint's. A block allocated now but not in the checkpoint
@@ -602,8 +625,8 @@ def _sync_pool_view(
         # before this node recorded. Outputs carry no deleter, so the view still
         # has them allocated; free them first. Only if the view is exactly as
         # that sync left it, so each such block is still that output's.
-        prev = sync.node() if unchanged else None
-        phantoms = _pool_phantoms.setdefault(pool, set())
+        prev = unchanged.node() if unchanged is not None else None
+        phantoms = _pool_phantoms.setdefault(pool, set())  # noqa: set_linter
         if current - phantoms:
             # Storages own blocks of the pool (outputs of a recording or
             # warmup, or given deleters by a checkpoint): the restore would free
@@ -614,17 +637,17 @@ def _sync_pool_view(
             log.debug("borrow_graph_pool: storages own blocks of the pool")
             _pool_syncs.pop(pool, None)
             return None
-        if not current <= ckpt and prev is not None:
+        if not current <= ckpt and unchanged is not None and prev is not None:
             extra = current - ckpt
             # Aliased outputs share a ptr: free each block once.
             to_free = list(
                 dict.fromkeys(ptr for ptr in _dead_output_ptrs(prev) if ptr in extra)
             )
             if to_free:
-                torch._C._cuda_cudaCachingAllocator_rawDeleteMany(to_free)
-                current = current - set(to_free)
+                _raw_delete_many(to_free)
+                current = current - set(to_free)  # noqa: set_linter
                 phantoms.difference_update(to_free)
-                sync.expected.difference_update(to_free)
+                unchanged.expected.difference_update(to_free)
         if not current <= ckpt:
             log.debug("borrow_graph_pool: pool has blocks outside the checkpoint")
             if prev is None:
@@ -635,21 +658,22 @@ def _sync_pool_view(
         # No storage owns a block (above), so every block the restore
         # allocates is a phantom. Recorded first: if the restore raises midway,
         # _undo_pool_view frees those that are allocated.
-        _pool_phantoms[pool] = set(ckpt)
+        _pool_phantoms[pool] = set(ckpt)  # noqa: set_linter
         if pool not in _pool_finalizers:
             finalizer = weakref.finalize(
                 manager, _release_pool_view, device_index, pool
             )
+            # pyrefly: ignore [missing-attribute]
             finalizer.atexit = False
             _pool_finalizers[pool] = finalizer
         _pool_syncs.pop(pool, None)
-        torch._C._cuda_setCheckpointPoolState(
+        tree_backend.get_allocator_interface().set_checkpoint_pool_state(
             device_index, node.checkpointed_caching_state, [], []
         )
-        sync = _PoolSync(node, epoch, set(ckpt))
+        sync = _PoolSync(node, epoch, set(ckpt))  # noqa: set_linter
         _pool_syncs[pool] = sync
     expected, freed = sync.expected, sync.freed
-    phantoms = _pool_phantoms.get(pool, set())
+    phantoms = _pool_phantoms.get(pool, set())  # noqa: set_linter
     to_free = []
     for ptr in _dead_output_ptrs(node):
         # Only blocks the restore allocated with no owner: an owned block was
@@ -660,7 +684,7 @@ def _sync_pool_view(
             freed.add(ptr)
             phantoms.discard(ptr)
     if to_free:
-        torch._C._cuda_cudaCachingAllocator_rawDeleteMany(to_free)
+        _raw_delete_many(to_free)
     return sync
 
 
@@ -677,7 +701,7 @@ def _undo_pool_view(manager: CUDAGraphTreeManager) -> None:
         return
     to_free = phantoms & _pool_allocated_ptrs(manager.device_index, pool)
     if to_free:
-        torch._C._cuda_cudaCachingAllocator_rawDeleteMany(sorted(to_free))
+        _raw_delete_many(sorted(to_free))
 
 
 def _release_pool_view(device_index: int, pool: tuple[int, int]) -> None:
@@ -694,7 +718,7 @@ def _release_pool_view(device_index: int, pool: tuple[int, int]) -> None:
         if phantoms:
             to_free = phantoms & _pool_allocated_ptrs(device_index, pool)
             if to_free:
-                torch._C._cuda_cudaCachingAllocator_rawDeleteMany(sorted(to_free))
+                _raw_delete_many(sorted(to_free))
     except Exception:
         log.warning("borrow_graph_pool: freeing borrow view", exc_info=True)
     for state in (_escaped, _borrow_streams, _pool_syncs, _replay_epochs):
@@ -736,7 +760,7 @@ def _begin_borrow(device_index: int) -> _BorrowState | None:
     try:
         sync = _sync_pool_view(manager, device_index)
         if sync is not None and torch._C._cuda_borrowBegin(
-            device_index, pool, manager.stream.cuda_stream
+            device_index, pool, cast(torch.cuda.Stream, manager.stream).cuda_stream
         ):
             return manager, sync
     except BaseException:
@@ -791,7 +815,7 @@ def _check_escaped(pool: tuple[int, int]) -> None:
 def _describe_escapes(
     device_index: int,
     pool: tuple[int, int],
-    ptrs: set[int],
+    ptrs: set[int],  # noqa: set_linter
     fn: Callable[..., Any] | None,
 ) -> str:
     """The graph, and each escaped block's size and allocation stack (with
@@ -856,8 +880,10 @@ class _GraphPoolBorrow:
     functions."""
 
     __slots__ = ()
-    __enter__ = staticmethod(torch._C._cuda_borrowEnter)
-    __exit__ = staticmethod(torch._C._cuda_borrowExit)
+    # Absent from builds without CUDA; GRAPH_POOL_BORROW is None there.
+    if hasattr(torch._C, "_cuda_borrowEnter"):
+        __enter__ = staticmethod(torch._C._cuda_borrowEnter)
+        __exit__ = staticmethod(torch._C._cuda_borrowExit)
 
 
 # Entered by Inductor-generated code; see PythonWrapperCodegen.borrow_prefix.
