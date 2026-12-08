@@ -1022,6 +1022,12 @@ class FSDPModule:
         compute stream; there is no extra stream and no ``record_stream``. This
         helps only when the reduce-scatter is exposed.
 
+        Without an all-reduce, an all-reduce hook, post-accumulate-grad hooks,
+        or CPU offload, each retained entry also holds the reduce-scatter
+        output and the cast and padding copies, which FSDP allocates on the
+        compute stream. The entry is then released after the post-reduce ops
+        (division, casts, accumulation) finish, not only the reduce-scatter.
+
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
                 flight (the memory<->overlap dial); must be ``>= 1``. ``1`` is

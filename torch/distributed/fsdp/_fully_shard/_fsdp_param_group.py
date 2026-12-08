@@ -198,10 +198,13 @@ class AllGatherState(NamedTuple):
 
 
 class ReduceScatterState(NamedTuple):
-    # For a single-rank group, the reduce-dtype copies of the gradients
-    reduce_scatter_input: torch.Tensor | list[torch.Tensor]
-    event: torch.Event | None  # last use of the input (see foreach_reduce)
-    allocation_stream: torch.Stream  # Owns the input allocation
+    # The reduce-scatter input, or for a single-rank group the reduce-dtype
+    # copies of the gradients. It can also hold the reduce output, casts, and
+    # sharded gradient buffers allocated on the current stream; then the event
+    # is the post-reduce event. See Note [Reduce buffers on the current stream].
+    buffers: torch.Tensor | list[torch.Tensor]
+    event: torch.Event | None  # last use of the buffers (see foreach_reduce)
+    allocation_stream: torch.Stream  # Owns the buffer allocations
     param_group: FSDPParamGroup  # Identifies the owning FSDP root
 
 
@@ -216,9 +219,11 @@ class AllReduceState(NamedTuple):
     # the block across layers. This is a structural invariant, not
     # bookkeeping: without it, the next layer's RS can reuse the same
     # physical block before this layer's AR or hook finishes under slow AR,
-    # causing gradient aliasing. See PR #140044, PR #180900.
-    all_reduce_input: torch.Tensor
+    # causing gradient aliasing. See PR #140044, PR #180900. It can also hold
+    # sharded gradient buffers, see Note [Reduce buffers on the current stream].
+    all_reduce_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # all-reduce event
+    allocation_stream: torch.Stream  # Owns the current-stream buffers
 
 
 class FSDPParamGroup:
@@ -826,7 +831,7 @@ class FSDPParamGroup:
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
                 (
-                    reduce_scatter_input,
+                    reduce_buffers,
                     reduce_scatter_event,
                     post_reduce_stream,
                     self._post_reduce_event,
@@ -865,7 +870,7 @@ class FSDPParamGroup:
                 )
                 self.comm_ctx.reduce_scatter_states.append(
                     ReduceScatterState(
-                        reduce_scatter_input,
+                        reduce_buffers,
                         reduce_scatter_event,
                         self.device_handle.current_stream(),
                         self,
@@ -913,10 +918,16 @@ class FSDPParamGroup:
                                 "Expected all_reduce_event to be set for non-CPU device"
                             )
                     self._all_reduce_state = AllReduceState(
-                        all_reduce_input, all_reduce_event
+                        all_reduce_input,
+                        all_reduce_event,
+                        self.device_handle.current_stream(),
                     )
 
     def finalize_backward(self):
+        # The stream that waits for the gradient reduction may differ from the
+        # one that owns the held buffers
+        if self._all_reduce_state is not None and self._post_reduce_event is not None:
+            self._all_reduce_state.allocation_stream.wait_event(self._post_reduce_event)
         self._post_reduce_event = None
         self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
