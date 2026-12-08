@@ -225,6 +225,99 @@ def deque_length_hints():
 class FunctionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_user_function_code_install_hint(self):
+        def helper(x):
+            return x + 1
+
+        def replacement(x):
+            return x + 2
+
+        def fn(x):
+            return helper(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 1)
+        helper.__code__ = replacement.__code__
+        self.assertEqual(compiled(x), x + 2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn(".__code__", failures[0])
+        self.assertIn("guarded its code while preparing to trace it", failures[0])
+
+    @torch._dynamo.config.patch(allow_empty_graphs=True)
+    def test_looked_up_method_code_install_hint(self):
+        class Box:
+            def method(self):
+                return 1
+
+        def replacement(self):
+            return 2
+
+        def fn(x, box):
+            _ = box.method
+            return x + 1
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x, Box()), x + 1)
+        Box.method.__code__ = replacement.__code__
+        self.assertEqual(compiled(x, Box()), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn(".__code__", failures[0])
+        self.assertIn("never called it", failures[0])
+
+    def test_constant_call_object_identity_install_hint(self):
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+            def __eq__(self, other):
+                return isinstance(other, Box) and self.value == other.value
+
+        @torch._dynamo.assume_constant_result
+        def read(box):
+            return box.value
+
+        def fn(x, box):
+            return x + read(box)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        first, second = Box(2), Box(2)
+        self.assertEqual(first, second)
+        self.assertEqual(compiled(x, first), x + 2)
+        self.assertEqual(compiled(x, second), x + 2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn("read' during tracing with the object", failures[0])
+        self.assertIn("a different instance could produce a different result", failures[0])
+
+    def test_skipped_function_code_install_hint(self):
+        def fn(x):
+            torch.manual_seed(0)
+            return x + 1
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(torch, "manual_seed", lambda _: None):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn(".__code__", failures[0])
+        self.assertIn("skipped callable", failures[0])
+
     def test_skipped_builtin_recompile_hint(self):
         import time
 
