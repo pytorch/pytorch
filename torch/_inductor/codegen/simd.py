@@ -5033,9 +5033,9 @@ class SIMDScheduling(BaseScheduling):
         Process a kernel by generating code for its node schedule and updating graph state.
         """
         self.codegen_node_schedule_with_kernel(node_schedule, kernel)
-        self._apply_kernel_graph_effects(kernel, node_schedule, only_gen_src_code)
+        self._apply_combo_kernel_graph_effects(kernel, node_schedule, only_gen_src_code)
 
-    def _apply_kernel_graph_effects(
+    def _apply_combo_kernel_graph_effects(
         self,
         kernel: Any,
         node_schedule: list[NodeScheduleEntry],
@@ -5883,7 +5883,9 @@ class SIMDScheduling(BaseScheduling):
                     # pyrefly: ignore [bad-assignment]
                     metrics.generated_kernel_count -= 1
         self._check_same_graph_effects(kernels)
-        self._apply_kernel_graph_effects(kernels[0], node_info.node_schedule, False)
+        self._apply_combo_kernel_graph_effects(
+            kernels[0], node_info.node_schedule, False
+        )
         # The versions can make different cooperative reduction choices, and the
         # merged workspace size is part of each source.
         MultiKernelBase.merge_workspaces_inplace(kernels)
@@ -6198,7 +6200,7 @@ class SIMDScheduling(BaseScheduling):
             index_dtypes=index_dtypes,
         )
         for sub_kernel, pn in zip(kernel.sub_kernels, fusion_pns, strict=True):
-            self._apply_kernel_graph_effects(
+            self._apply_combo_kernel_graph_effects(
                 sub_kernel, node_schedule_map[pn].node_schedule, only_gen_src_code
             )
         return kernel
@@ -6215,7 +6217,7 @@ class SIMDScheduling(BaseScheduling):
         must_keep_buffers: list[OrderedSet[str] | None] | None = None,
     ) -> Any:
         """The build part of _build_combo_kernel, without its graph effects
-        (_apply_kernel_graph_effects). index_dtypes forces each sub-kernel's index
+        (_apply_combo_kernel_graph_effects). index_dtypes forces each sub-kernel's index
         dtype (None: chosen from its sizes); hint_overrides replaces the hints the
         build reads; must_keep_buffers are buffers each sub-kernel must write
         (_union_must_keep_buffers)."""
@@ -6301,7 +6303,7 @@ class SIMDScheduling(BaseScheduling):
                     metrics.generated_kernel_count -= 1
         for i, pn in enumerate(fusion_pns):
             self._check_same_graph_effects([k.sub_kernels[i] for k in kernels])
-            self._apply_kernel_graph_effects(
+            self._apply_combo_kernel_graph_effects(
                 kernels[0].sub_kernels[i], node_schedule_map[pn].node_schedule, False
             )
         MultiKernelBase.merge_workspaces_inplace(kernels)
