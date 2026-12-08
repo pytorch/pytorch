@@ -2073,9 +2073,9 @@ class CommonTemplate:
         torch._inductor.metrics.reset()
         _, code = run_and_get_code(fn, x, y)
         # CPU lowers the repacking `cat` to a `ConcatKernel`; GPUs fuse it, and also
-        # fuse the strided copy with static shapes.
+        # fuse the strided copy with static shapes. Halide generates a kernel for the `cat`.
         if self.device == "cpu":
-            expected_kernels = 3
+            expected_kernels = 4 if is_halide_backend(self.device) else 3
         else:
             expected_kernels = 2 if is_dynamic_shape_enabled() else 1
         self.assertEqual(
