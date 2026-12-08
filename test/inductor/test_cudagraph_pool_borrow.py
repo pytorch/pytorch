@@ -449,20 +449,19 @@ class AllocatorBorrowScopeTest(TestCase):
         self.assertTrue(borrowed)
         self.assertFalse(_in_pool(t, self.tree.pool))
 
-    def test_pool_moves_to_the_scope_stream_and_back(self) -> None:
+    def test_borrowed_blocks_keep_the_tree_stream(self) -> None:
         manager = _manager()
         tree_stream = manager.stream.cuda_stream
         y = self.tree.run_a()
         all_segments = _pool_segments(self.tree.pool)
         self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
         with _borrow(0) as borrowed:
-            scope_stream = torch.cuda.current_stream().cuda_stream
-            during = _pool_segments(self.tree.pool, scope_stream)
+            self.assertNotEqual(torch.cuda.current_stream().cuda_stream, tree_stream)
             temp = _cat([y, y, y, y])
-            self.assertTrue(_in_segments(temp, during))
+            self.assertTrue(_in_segments(temp, all_segments))
+            self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
             del temp
         self.assertTrue(borrowed)
-        self.assertNotEqual(during, [])
         self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
 
     def test_borrowing_allocation_outside_a_scope_is_plain(self) -> None:
