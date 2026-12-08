@@ -5044,7 +5044,10 @@ class SIMDScheduling(BaseScheduling):
         node_schedule: list[NodeScheduleEntry],
         only_gen_src_code: bool,
     ) -> None:
-        """Apply the effects that building kernel has on the rest of the graph:
+        """Apply the effects that generating one of generate_combo_kernel_code's
+        subkernel_nodes has on the rest of the graph. Each of those nodes is a group of
+        fused nodes that becomes one kernel: a sub-kernel of one of the combo kernels
+        they are split into, or a kernel of its own.
         - mark_run writes the allocation of each node's outputs to the wrapper code
           (`buf0 = empty_strided_cuda(...)`, or a reuse of an input buffer that the
           kernel writes in place);
