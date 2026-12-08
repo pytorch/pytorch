@@ -6458,6 +6458,16 @@ def _buildEquivalentAffineTransforms3d(device, input_size, output_size, angle_ra
 # end TestNN.test_affine_* helpers
 
 
+# Runs fn and reports whether the NHWC gather kernel of the bilinear backward
+# ran. The ROCm gather tests pin that routing; their tolerances alone do not.
+def _bilinear_backward_runs_nhwc_gather(fn):
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        result = fn()
+        torch.cuda.synchronize()
+    ran = any("upsample_bilinear2d_backward_gather_nhwc_out_frame" in e.name for e in prof.events())
+    return result, ran
+
+
 class TestNNDeviceType(NNTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -9752,10 +9762,13 @@ class TestNNDeviceType(NNTestCase):
         gi = torch.full(input_size, float("nan"), device=device, dtype=dtype)
         gi = gi.contiguous(memory_format=torch.channels_last)
 
-        torch.ops.aten.upsample_bilinear2d_backward.grad_input(
-            go, output_size, input_size, align_corners, None, None, grad_input=gi,
+        _, ran_gather = _bilinear_backward_runs_nhwc_gather(
+            lambda: torch.ops.aten.upsample_bilinear2d_backward.grad_input(
+                go, output_size, input_size, align_corners, None, None, grad_input=gi,
+            )
         )
 
+        self.assertTrue(ran_gather)
         self.assertTrue(gi.is_contiguous(memory_format=torch.channels_last))
         self.assertFalse(gi.isnan().any())
         ref = torch.ops.aten.upsample_bilinear2d_backward(
@@ -9788,10 +9801,13 @@ class TestNNDeviceType(NNTestCase):
         gi = torch.full(input_size, float("nan"), device=device, dtype=dtype)
         gi = gi.contiguous(memory_format=torch.channels_last)
 
-        torch.ops.aten.upsample_bilinear2d_backward.grad_input(
-            go, output_size, input_size, align_corners, None, None, grad_input=gi,
+        _, ran_gather = _bilinear_backward_runs_nhwc_gather(
+            lambda: torch.ops.aten.upsample_bilinear2d_backward.grad_input(
+                go, output_size, input_size, align_corners, None, None, grad_input=gi,
+            )
         )
 
+        self.assertTrue(ran_gather)
         self.assertTrue(gi.is_contiguous(memory_format=torch.channels_last))
         self.assertFalse(gi.isnan().any())
         ref = torch.ops.aten.upsample_bilinear2d_backward(
@@ -9819,9 +9835,29 @@ class TestNNDeviceType(NNTestCase):
         c, w_in, w_out = 4, 16777716, 33555432
         go = torch.ones(1, c, 1, w_out, device=device, dtype=torch.float)
         go = go.contiguous(memory_format=torch.channels_last)
-        gi = torch.ops.aten.upsample_bilinear2d_backward(
-            go, [1, w_out], [1, c, 1, w_in], align_corners, None, None,
+        gi, ran_gather = _bilinear_backward_runs_nhwc_gather(
+            lambda: torch.ops.aten.upsample_bilinear2d_backward(
+                go, [1, w_out], [1, c, 1, w_in], align_corners, None, None,
+            )
         )
+        self.assertTrue(ran_gather)
+        self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
+
+    @onlyCUDA
+    @largeTensorTest("3GB", "cuda")
+    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    @parametrize_test("align_corners", [True, False])
+    def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
+        # The large_axis shape above in deterministic mode, where CUDA and every
+        # ROCm arch take the NHWC gather (channels_last) or the NCHW gather
+        # (contiguous). Both use the widened output-range margin.
+        c, w_in, w_out = 4, 16777716, 33555432
+        go = torch.ones(1, c, 1, w_out, device=device, dtype=torch.float)
+        go = go.contiguous(memory_format=memory_format)
+        with DeterministicGuard(True):
+            gi = torch.ops.aten.upsample_bilinear2d_backward(
+                go, [1, w_out], [1, c, 1, w_in], align_corners, None, None,
+            )
         self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
 
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
