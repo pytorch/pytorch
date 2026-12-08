@@ -55,7 +55,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import (
 )
 from torch.distributed.fsdp._fully_shard._fsdp_init import (
     _get_post_forward_mesh_info,
-    _init_default_fully_shard_mesh,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_param import ShardedState
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
@@ -107,6 +106,7 @@ from torch.testing._internal.common_utils import (
     requires_cuda_p2p_access,
     run_tests,
     skip_but_pass_in_sandcastle_if,
+    skipCUDANonDefaultStreamIf,
     skipIfTorchInductor,
     TEST_WITH_ROCM,
     TestCase,
@@ -514,7 +514,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         ]
 
     def _init_params(
-        self, param_sizes: list[torch.Size], device: str
+        self, device: str, param_sizes: list[torch.Size]
     ) -> list[nn.Parameter]:
         torch.manual_seed(42)
         orig_params = [
@@ -528,12 +528,13 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     def _init_fsdp_param_group(
         self,
+        device: str,
         params: list[nn.Parameter],
         reshard_after_forward: bool | int,
-        device: str,
     ):
         module = nn.ParameterList([param.detach().clone() for param in params])
-        mesh_info = FSDPMeshInfo(_init_default_fully_shard_mesh(), shard_mesh_dim=0)
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        mesh_info = FSDPMeshInfo(mesh, shard_mesh_dim=0)
         post_forward_mesh_info = _get_post_forward_mesh_info(
             reshard_after_forward, mesh_info
         )
@@ -552,6 +553,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(1)
+    @skipCUDANonDefaultStreamIf(True)
     def test_all_gather_fp32(self, device):
         device_module = torch.get_device_module(device)
         param_sizes = self._get_param_sizes()
@@ -618,9 +620,9 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
                 self.assertEqual(param, orig_param.to(param.dtype))
 
         # Set up the reference parameters and construct the FSDP group
-        orig_params = self._init_params(param_sizes, device)
+        orig_params = self._init_params(device, param_sizes)
         fsdp_param_group = self._init_fsdp_param_group(
-            orig_params, reshard_after_forward, device
+            device, orig_params, reshard_after_forward
         )
         fsdp_params = fsdp_param_group.fsdp_params
         module = fsdp_param_group.modules[0]
@@ -654,6 +656,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(1)
+    @skipCUDANonDefaultStreamIf(True)
     def test_reduce_scatter_fp32(self, device):
         device_module = torch.get_device_module(device)
         param_sizes = self._get_param_sizes()
@@ -669,10 +672,11 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(1)
+    @skipCUDANonDefaultStreamIf(True)
     def test_reduce_scatter_fp16(self, device):
         device_module = torch.get_device_module(device)
         param_sizes = self._get_param_sizes()
-        default_stream = torch.get_device_module(device).current_stream()
+        default_stream = device_module.current_stream()
         stream = device_module.Stream()
         for reduce_scatter_stream in (default_stream, stream):
             self._test_reduce_scatter(
@@ -691,8 +695,8 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
     ):
         device_module = torch.get_device_module(device)
         # Set up the reference parameters and construct the FSDP group
-        orig_params = self._init_params(param_sizes, device)
-        fsdp_param_group = self._init_fsdp_param_group(orig_params, True, device)
+        orig_params = self._init_params(device, param_sizes)
+        fsdp_param_group = self._init_fsdp_param_group(device, orig_params, True)
         fsdp_params = fsdp_param_group.fsdp_params
         fsdp_param_group.comm_ctx.lazy_init(torch.device(device))
 
@@ -735,7 +739,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
             all_reduce_grads=True,
             partial_reduce_output=None,
         )
-        torch.get_device_module(device).current_stream().wait_event(post_reduce_event)
+        device_module.current_stream().wait_event(post_reduce_event)
 
         # Check reduce-scatter correctness
         (
@@ -1097,6 +1101,9 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
     def world_size(self) -> int:
         return 4
 
+    def _mesh(self, device: str) -> DeviceMesh:
+        return init_device_mesh(torch.device(device).type, (self.world_size,))
+
     @onlyAccelerator
     @skip_if_lt_x_gpu(1)
     def test_single_rank_copy(self, device):
@@ -1175,7 +1182,11 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         for param in model.parameters():
             dist.broadcast(param.detach(), src=0)
         ref_model = copy.deepcopy(model)
-        fully_shard(model, shard_placement_fn=lambda param: Shard(param.ndim - 1))
+        fully_shard(
+            model,
+            mesh=self._mesh(device),
+            shard_placement_fn=lambda param: Shard(param.ndim - 1),
+        )
         all_gather_calls: list[dict[str, object]] = []
         copy_in_numels: list[int] = []
         grad_refs: list[weakref.ReferenceType[torch.Tensor]] = []
@@ -1250,7 +1261,10 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             dist.broadcast(param.detach(), src=0)
         ref_model = copy.deepcopy(model)
         fully_shard(
-            model, reshard_after_forward=2, shard_placement_fn=lambda param: Shard(1)
+            model,
+            mesh=self._mesh(device),
+            reshard_after_forward=2,
+            shard_placement_fn=lambda param: Shard(1),
         )
         # The input gradient reads the all-gathered first weight
         inp = torch.randn((2, 16), device=device, requires_grad=True)
@@ -1276,6 +1290,7 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             )
             fully_shard(
                 model,
+                mesh=self._mesh(device),
                 reshard_after_forward=2,
                 shard_placement_fn=lambda param: Shard(1),
             )
@@ -1300,7 +1315,7 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
     def test_all_gather_output_fn_skipped_when_empty(self, device):
         # See Note [All-gather output fn]
         model = nn.Linear(0, 4, bias=False, device=device)
-        fully_shard(model, reshard_after_forward=True)
+        fully_shard(model, mesh=self._mesh(device), reshard_after_forward=True)
         calls = []
         group = fully_shard.state(model)._fsdp_param_group
         group._all_gather_output_fn = lambda *args, **kwargs: calls.append(args)
@@ -1319,7 +1334,7 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             for param in model.parameters():
                 dist.broadcast(param.detach(), src=0)
             ref_model = copy.deepcopy(model)
-            fully_shard(model, reshard_after_forward=2)
+            fully_shard(model, mesh=self._mesh(device), reshard_after_forward=2)
             with torch.no_grad():
                 model(inp)
             model.set_reshard_after_forward(reshard_after_forward)
@@ -1362,7 +1377,9 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             nn.Linear(8, 8, bias=False, device=device),
         )
         for module in (model[0], model):
-            fully_shard(module, shard_placement_fn=lambda param: Shard(1))
+            fully_shard(
+                module, mesh=self._mesh(device), shard_placement_fn=lambda param: Shard(1)
+            )
         inp = torch.randn((2, 8), device=device)
 
         def record_copy_ins():
@@ -3833,10 +3850,11 @@ class TestFullyShardUnshardMultiThread(FSDPTestMultiThread):
     def test_unshard_no_param_group(self):
         # Check that we can call `unshard()` on a module with no parameter
         # group / no managed parameters without erroring
+        mesh = init_device_mesh("cpu", (self.world_size,))
         model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
         for lin in model:
-            fully_shard(lin)
-        fully_shard(model)
+            fully_shard(lin, mesh=mesh)
+        fully_shard(model, mesh=mesh)
         handle = model.unshard(async_op=True)
         handle.wait()
 
@@ -3846,7 +3864,7 @@ class TestFullyShardUnshardMultiThread(FSDPTestMultiThread):
         for param in model.parameters():
             dist.broadcast(param, src=0)
         ref_model = copy.deepcopy(model)
-        fully_shard(model)
+        fully_shard(model, mesh=init_device_mesh("cpu", (self.world_size,)))
         model.unshard()  # no lazy init yet
         for ref_param, param in zip(ref_model.parameters(), model.parameters()):
             self.assertEqual(ref_param, param)
@@ -3923,7 +3941,7 @@ class TestFullyShardAllocFromPGValidation(FSDPTestMultiThread):
 
     def test_exception_when_used_together_with_comm_hooks(self):
         model = nn.Linear(16, 16)
-        model = fully_shard(model)
+        model = fully_shard(model, mesh=init_device_mesh("cpu", (self.world_size,)))
         # ok
         model.set_allocate_memory_from_process_group_for_comm(True)
 
