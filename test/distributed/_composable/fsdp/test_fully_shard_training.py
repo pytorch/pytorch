@@ -1158,6 +1158,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                     self, ref_model, model, prefixes_to_ignore=prefixes_to_ignore
                 )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_forward_then_standalone(self, device):
         """Chunked-loss pattern: model forward skips one module in a grouped
@@ -1195,6 +1196,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             device_type=device_type,
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_releases_deferred_all_gather_after_backward(self, device):
         """Root backward releases state retained by a partial forward."""
@@ -1376,6 +1378,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                         msg=lambda msg: f"{msg}\nParam mismatch grouped-vs-ungrouped for {name} at iter {iter_idx}",
                     )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_grouped_module_cast_forward_inputs(self, device):
         """``cast_forward_inputs`` applies to every module in a grouped
@@ -1414,6 +1417,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         for name, p in model.named_parameters():
             self.assertIsNotNone(p.grad, lambda msg: f"{msg}\ngrad None for {name}")
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_forward_grad_accum_chunked(self, device):
         """Chunked-loss + grad accumulation via set_requires_gradient_sync /
@@ -1477,6 +1481,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 msg=lambda msg: f"{msg}\ngrad mismatch for {name} after grad-accum + chunks",
             )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_reshard_toggle(self, device):
         """Reshard-flag toggle pattern used by torchtitan's ``ChunkedCELoss``:
@@ -1553,6 +1558,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             optim.step()
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_reset_iter_state_after_exception(self, device):
         """``reset_iter_state`` recovers after a mid-partial-forward exception
@@ -1599,6 +1605,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 param.grad, lambda msg: f"{msg}\ngrad None for {name} after reset"
             )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_double_forward_with_nested_fsdp_and_checkpoint(self, device):
         """
@@ -1662,6 +1669,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             if param.requires_grad:
                 self.assertIsNotNone(param.grad)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_double_partial_forward_then_backward(self, device):
         """Two back-to-back ``model(x, skip_head=True)`` calls before
@@ -1763,6 +1771,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         stream = model.get_all_gather_copy_in_stream()
         self.assertTrue(all(s != stream for s in copy_in_streams))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_register_fsdp_forward_method(self, device):
         """Based on https://github.com/pytorch/pytorch/issues/109385"""
@@ -1808,6 +1817,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             dist.all_reduce(param.grad, op=dist.ReduceOp.AVG)
         check_sharded_parity(self, ref_model, model)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_share_comm_context(self, device):
         device_type = torch.device(device).type
@@ -1922,6 +1932,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         self.assertEqual(len(shared_comm_ctx._last_post_reduce_events), 0)
         check_sharded_parity(self, ref_model, model)
 
+    @onlyAccelerator
     def test_inference(self, device):
         device_type = torch.device(device).type
         torch.manual_seed(42)
