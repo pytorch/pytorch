@@ -210,16 +210,10 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support setNoSplit. "
         "If you need it, please file an issue describing your use case.");
   }
-  // Lends the free blocks of a private pool tagged with `pool_stream` to
-  // allocations matching `filter` (as in beginAllocateToPool) until
-  // endBorrowFromPool: they take a free block of the pool if one fits, searched
-  // under `pool_stream`. One that finds none is allocated as if no pool were
-  // routed (by any scope): the pool doesn't grow. Borrowed blocks keep
-  // `pool_stream` as their stream: the caller orders the borrowing streams and
-  // `pool_stream`. Holds a reference to the pool until endBorrowFromPool.
-  // Refused while any capture is underway on the device, and for a released
-  // pool, a pool with a custom allocator, or a pool that allocations are
-  // already routed to.
+  // Until endBorrowFromPool, allocations matching `filter` (as in
+  // beginAllocateToPool) reuse the pool's free blocks tagged with
+  // `pool_stream`. On a miss they use the default pool, so the pool never
+  // grows. The caller orders the borrowing streams and `pool_stream`.
   virtual void beginBorrowFromPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
