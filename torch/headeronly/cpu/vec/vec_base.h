@@ -98,8 +98,8 @@ Windows llvm will not have this definition.
 #endif // CPU_CAPABILITY_AVX512
 
 // See Note [CPU_CAPABILITY namespace]
-// Keep the ATen type visible for ISA specializations. Hide the inline
-// implementations exposed through the header-only aliases below.
+// Keep the ATen type visible for ISA specializations. C10_HIDDEN keeps emitted
+// symbols for the annotated definitions local to the binary that includes them.
 namespace at::vec::inline CPU_CAPABILITY {
 // Half and BFloat16 should be treated as floating point.
 template <typename T>

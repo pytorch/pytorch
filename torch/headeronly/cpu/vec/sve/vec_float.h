@@ -4,7 +4,7 @@
     (defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256))
 
 #include <arm_sve.h>
-#include <torch/headeronly/cpu/vec/sve_helper.h>
+#include <torch/headeronly/cpu/vec/sve/sve_helper.h>
 #include <torch/headeronly/macros/Macros.h>
 #include <cmath>
 
@@ -954,6 +954,7 @@ C10_HIDDEN Vectorized<float> inline fnmsub(
 // only when the inline definitions are available.
 #if defined(CPU_CAPABILITY_SVE256) && !defined(AT_VEC_CUSTOM_MATH)
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
+inline namespace CPU_CAPABILITY {
 using VectorizedSveF32 = at::vec::Vectorized<float>;
 
 // Forward the SVE256 overloads without importing the generic templates.
@@ -1073,6 +1074,7 @@ inline VectorizedSveF32 fnmsub(
     const VectorizedSveF32& c) {
   return at::vec::fnmsub<float>(a, b, c);
 }
+} // namespace CPU_CAPABILITY
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)
 #endif // defined(CPU_CAPABILITY_SVE256) && !defined(AT_VEC_CUSTOM_MATH)
 
