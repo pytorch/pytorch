@@ -593,7 +593,7 @@ class _RuntimeCompiledFnInvoker:
     def run(self, args: list[Any], *, on_before_call: Callable[[], None]) -> list[Any]:
         with self.first_invocation_ctx():
             if self.trace_joint:
-                args_ = list(args)
+                args_ = list(args) if self.indices_of_inps_to_detach else args
                 # See Note [Detaching inputs that never need gradients]
                 for idx in self.indices_of_inps_to_detach:
                     if isinstance(args_[idx], torch.Tensor):
@@ -3359,7 +3359,8 @@ def _codegen_save_from_forward(
     for i, graph_input in enumerate(is_graph_input):
         name = f"_t{i}"
         names.append(name)
-        # Saved tensors with and without VC checks are contiguous
+        # Saved tensors with and without VC checks are contiguous; see
+        # ViewAndMutationMeta.tensors_saved_for_backwards_slice
         buf.writeline(f"{name} = fw_outs[{fw_metadata.num_forward + i}]")
         if not graph_input:
             buf.writeline(f"if {name}._is_view():")
