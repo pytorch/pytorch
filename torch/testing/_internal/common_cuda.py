@@ -3,18 +3,28 @@
 r"""This file is allowed to initialize CUDA context when imported."""
 
 import functools
-import threading
 from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.cuda
 from torch.testing._internal.common_utils import (
-    _restore_fp32_precision, _snapshot_fp32_precision, LazyVal, TEST_NUMBA, TEST_WITH_ROCM,
-    TEST_CUDA, IS_WINDOWS, IS_MACOS, TEST_XPU, TEST_MTIA)
+    IS_MACOS,
+    IS_WINDOWS,
+    LazyVal,
+    TEST_CUDA,
+    TEST_MTIA,
+    TEST_NUMBA,
+    TEST_WITH_ROCM,
+    TEST_XPU,
+    tf32_enabled as tf32_enabled,
+    tf32_off as tf32_off,
+    tf32_on as tf32_on,
+    tf32_on_and_off as tf32_on_and_off,
+    with_tf32_off as with_tf32_off,
+)
 from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 from torch.utils._import_utils import _check_module_exists
-import inspect
 import contextlib
 import os
 import unittest
@@ -573,177 +583,6 @@ if TEST_NUMBA:
         TEST_NUMBA = False
 else:
     TEST_NUMBA_CUDA = False
-
-_tf32_off_lock = threading.Lock()
-_tf32_off_depth = 0
-_tf32_off_saved_precision = None
-_tf32_off_cudnn_ctx = None
-_tf32_off_mkldnn_ctx = None
-
-
-# XPU takes TF32 from oneDNN's fpmath mode rather than from the cuBLAS/cuDNN
-# flags: both aten/src/ATen/native/mkldnn/xpu/detail/Matmul.cpp and
-# .../detail/Utils.cpp select dnnl::fpmath_mode::tf32 from allowTF32OneDNN.
-# Setting that flag on a build without XPU support only emits a TORCH_WARN
-# (Context::setAllowTF32OneDNN), hence the TEST_XPU guard.
-def _mkldnn_tf32(enabled):
-    if not TEST_XPU:
-        return contextlib.nullcontext()
-    # flags() is the only writer left once common_utils has called
-    # disable_global_flags(), and its arguments mean "set to this" rather than
-    # "leave alone", so every unrelated flag has to be passed as None.
-    return torch.backends.mkldnn.flags(enabled=None, deterministic=None, allow_tf32=enabled, fp32_precision=None)
-
-
-# The allow_tf32 setter writes both the legacy Float32MatmulPrecision enum and
-# the backend-specific fp32_precision values, so all three are saved and
-# restored together, as stored rather than resolved.
-def _save_matmul_precision():
-    return _snapshot_fp32_precision("float32_matmul_precision", "cuda.matmul", "mkldnn.matmul")
-
-
-def _restore_matmul_precision(saved):
-    _restore_fp32_precision(saved)
-
-
-@contextlib.contextmanager
-def tf32_off():
-    # First-in saves state and disables tf32; last-out restores. Multithreaded
-    # test runners (e.g. MultiThreadedTestCase) enter this context once per
-    # rank thread over the same process-global flags, so per-entry
-    # save/restore can interleave and leak a modified state past the last
-    # exit, which the TestCase fp32 precision leak detector then flags.
-    global _tf32_off_depth, _tf32_off_saved_precision, _tf32_off_cudnn_ctx, _tf32_off_mkldnn_ctx
-    with _tf32_off_lock:
-        if _tf32_off_depth == 0:
-            _tf32_off_saved_precision = _save_matmul_precision()
-            torch.backends.cuda.matmul.allow_tf32 = False
-            _tf32_off_cudnn_ctx = torch.backends.cudnn.flags(enabled=None, benchmark=None, deterministic=None, allow_tf32=False)
-            _tf32_off_cudnn_ctx.__enter__()
-            _tf32_off_mkldnn_ctx = _mkldnn_tf32(False)
-            _tf32_off_mkldnn_ctx.__enter__()
-        _tf32_off_depth += 1
-    try:
-        yield
-    finally:
-        with _tf32_off_lock:
-            _tf32_off_depth -= 1
-            if _tf32_off_depth == 0:
-                _tf32_off_mkldnn_ctx.__exit__(None, None, None)
-                _tf32_off_mkldnn_ctx = None
-                _tf32_off_cudnn_ctx.__exit__(None, None, None)
-                _tf32_off_cudnn_ctx = None
-                _restore_matmul_precision(_tf32_off_saved_precision)
-                _tf32_off_saved_precision = None
-
-
-@contextlib.contextmanager
-def tf32_on(self, tf32_precision=1e-5):
-    old_matmul_precision = _save_matmul_precision()
-    old_precision = self.precision
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        self.precision = tf32_precision
-        with torch.backends.cudnn.flags(enabled=None, benchmark=None, deterministic=None, allow_tf32=True), \
-             _mkldnn_tf32(True):
-            yield
-    finally:
-        _restore_matmul_precision(old_matmul_precision)
-        self.precision = old_precision
-
-
-@contextlib.contextmanager
-def tf32_enabled():
-    """
-    Context manager to temporarily enable TF32 for CUDA and XPU operations.
-    Restores the previous TF32 state after exiting the context.
-    """
-    old_matmul_precision = _save_matmul_precision()
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        with torch.backends.cudnn.flags(
-            enabled=None, benchmark=None, deterministic=None, allow_tf32=True
-        ), _mkldnn_tf32(True):
-            yield
-    finally:
-        _restore_matmul_precision(old_matmul_precision)
-
-
-# This is a wrapper that wraps a test to run this test twice, one with
-# allow_tf32=True, another with allow_tf32=False. When running with
-# allow_tf32=True, it will use reduced precision as specified by the
-# argument. For example:
-#    @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
-#    @tf32_on_and_off(0.005)
-#    def test_matmul(self, device, dtype):
-#        a = ...; b = ...;
-#        c = torch.matmul(a, b)
-#        self.assertEqual(c, expected)
-# In the above example, when testing torch.float32 and torch.complex64 on CUDA
-# on a CUDA >= 11 build on an >=Ampere architecture, the matmul will be running at
-# TF32 mode and TF32 mode off, and on TF32 mode, the assertEqual will use reduced
-# precision to check values.
-#
-# This decorator can be used for function with or without device/dtype, such as
-# @tf32_on_and_off(0.005)
-# def test_my_op(self)
-# @tf32_on_and_off(0.005)
-# def test_my_op(self, device)
-# @tf32_on_and_off(0.005)
-# def test_my_op(self, device, dtype)
-# @tf32_on_and_off(0.005)
-# def test_my_op(self, dtype)
-# if neither device nor dtype is specified, it will check if the system has a tf32-capable device
-# if device is specified, it will check if that device is a tf32-capable cuda or xpu device
-# if dtype is specified, it will check if dtype is float32 or complex64
-# tf32 and fp32 are different only when all the three checks pass
-def tf32_on_and_off(tf32_precision=1e-5, *, only_if=True):
-    def with_tf32_disabled(self, function_call):
-        with tf32_off():
-            function_call()
-
-    def with_tf32_enabled(self, function_call):
-        with tf32_on(self, tf32_precision):
-            function_call()
-
-    def wrapper(f):
-        params = inspect.signature(f).parameters
-        arg_names = tuple(params.keys())
-
-        @functools.wraps(f)
-        def wrapped(*args, **kwargs):
-            kwargs.update(zip(arg_names, args, strict=False))
-            if 'device' in kwargs:
-                device_type = torch.device(kwargs['device']).type
-                cond = ((device_type == 'cuda' and torch.cuda.is_tf32_supported())
-                        or (device_type == 'xpu' and torch.xpu.is_tf32_supported()))
-            else:
-                cond = torch.cuda.is_tf32_supported() or torch.xpu.is_tf32_supported()
-            cond = cond and only_if
-            if 'dtype' in kwargs:
-                cond = cond and (kwargs['dtype'] in {torch.float32, torch.complex64})
-            if cond:
-                with_tf32_disabled(kwargs['self'], lambda: f(**kwargs))
-                with_tf32_enabled(kwargs['self'], lambda: f(**kwargs))
-            else:
-                f(**kwargs)
-
-        return wrapped
-    return wrapper
-
-# This is a wrapper that wraps a test to run it with TF32 turned off.
-# This wrapper is designed to be used when a test uses matmul or convolutions
-# but the purpose of that test is not testing matmul or convolutions.
-# Disabling TF32 will enforce torch.float tensors to be always computed
-# at full precision.
-def with_tf32_off(f):
-    @functools.wraps(f)
-    def wrapped(*args, **kwargs):
-        with tf32_off():
-            return f(*args, **kwargs)
-
-    wrapped._preserves_device_arguments = wrapped
-    return wrapped
 
 def _get_magma_version():
     if 'Magma' not in torch.__config__.show():
