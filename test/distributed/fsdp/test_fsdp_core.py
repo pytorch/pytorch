@@ -198,10 +198,10 @@ class TestParityWithDDP(FSDPTest):
         sharding_strategy: ShardingStrategy | None,
     ):
         """Tests the FSDP forward, backward, and optimizer step runtime by
-        using a model with a long CUDA delay after the loss computation/before
-        the optimizer step to exercise the internal CUDA stream usage in that
-        the forward pass all-gathers do not start until after the optimizer
-        step completes."""
+        using a model with a long delay on the tested device after the loss
+        computation/before the optimizer step to exercise the internal device
+        stream usage in that the forward pass all-gathers do not start until
+        after the optimizer step completes."""
         self.run_subtests(
             self._get_subtest_config(cpu_offload),
             self._test_fsdp_parity,
@@ -224,9 +224,9 @@ class TestParityWithDDP(FSDPTest):
         sharding_strategy: ShardingStrategy | None,
     ):
         """Tests the FSDP forward, backward, and optimizer step runtime by
-        using a model with a long CUDA delay before the gradient reduce-scatter
-        to exercise the internal CUDA stream usage in that the backward pass
-        waits for those reductions to finish."""
+        using a model with a long delay on the tested device before the
+        gradient reduce-scatter to exercise the internal device stream usage
+        in that the backward pass waits for those reductions to finish."""
         self.run_subtests(
             self._get_subtest_config(cpu_offload),
             self._test_fsdp_parity,
@@ -312,6 +312,7 @@ class TestParamInit(FSDPTestContinuous):
             DEVICEInitMode.DEVICE_AFTER,
             fsdp_kwargs,
             deterministic=True,
+            placement_device=torch.device(device).type,
         )
         input = fsdp_model.module.get_input(torch.device(device).type)
         ref_output = fsdp_model(*input)
@@ -323,6 +324,7 @@ class TestParamInit(FSDPTestContinuous):
             DEVICEInitMode.DEVICE_AFTER,
             fsdp_kwargs,
             deterministic=True,
+            placement_device=torch.device(device).type,
         )
         first_param = next(new_fsdp_model.parameters())
         nn.init.normal_(first_param.data)
@@ -338,16 +340,19 @@ class TestHooks(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @skip_if_lt_x_gpu(2)
-    @parametrize("cuda_first", [False, True])
-    def test_pre_backward_hook_registration(self, device, cuda_first: bool):
+    @parametrize("device_before_init", [False, True])
+    def test_pre_backward_hook_registration(self, device, device_before_init: bool):
         """Tests that FSDP pre-backward hooks are registered on forward pass
         outputs."""
         fsdp_kwargs = {"device_id": torch.device(device).type}
         fsdp_model = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
-            DEVICEInitMode.DEVICE_BEFORE if cuda_first else DEVICEInitMode.DEVICE_AFTER,
+            DEVICEInitMode.DEVICE_BEFORE
+            if device_before_init
+            else DEVICEInitMode.DEVICE_AFTER,
             fsdp_kwargs,
+            placement_device=torch.device(device).type,
         )
         self._test_pre_backward_hook_registration(fsdp_model, device)
 
@@ -361,6 +366,7 @@ class TestHooks(FSDPTestContinuous):
             FSDPInitMode.RECURSIVE,
             DEVICEInitMode.DEVICE_AFTER,
             fsdp_kwargs,
+            placement_device=torch.device(device).type,
         )
         self._train_for_several_steps(fsdp_model, num_steps=2, autocast=False)
         state_dict = fsdp_model.state_dict()
@@ -370,7 +376,8 @@ class TestHooks(FSDPTestContinuous):
     def _test_pre_backward_hook_registration(self, model, device):
         optim = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
         optim.zero_grad()
-        # Inputs always cuda, as computation happens on CUDA device only
+        # Inputs are created on the tested device, as that is where the
+        # computation happens
         input = model.module.get_input(torch.device(device).type)
         output = model(*input)
         # this is pre-bwd hook
@@ -383,10 +390,10 @@ class TestHooks(FSDPTestContinuous):
         self.assertEqual(len(output._backward_hooks), 1)
 
     @skip_if_lt_x_gpu(2)
-    @parametrize("cuda_first", [False, True])
+    @parametrize("device_before_init", [False, True])
     @parametrize("mixed_precision", [True, False])
     def test_register_functions_called(
-        self, device, cuda_first: bool, mixed_precision: bool
+        self, device, device_before_init: bool, mixed_precision: bool
     ):
         """Tests that ``_register_{pre|post}_backward_hooks()`` are called
         during the FSDP forward."""
@@ -396,8 +403,11 @@ class TestHooks(FSDPTestContinuous):
         fsdp_model = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
-            DEVICEInitMode.DEVICE_BEFORE if cuda_first else DEVICEInitMode.DEVICE_AFTER,
+            DEVICEInitMode.DEVICE_BEFORE
+            if device_before_init
+            else DEVICEInitMode.DEVICE_AFTER,
             fsdp_kwargs,
+            placement_device=torch.device(device).type,
         )
         input = fsdp_model.module.get_input(torch.device(device).type)
         # Since `_register_pre_backward_hooks()` modifies the forward output,
@@ -452,6 +462,7 @@ class TestNoGrad(FSDPTestContinuous):
             FSDPInitMode.RECURSIVE,
             DEVICEInitMode.DEVICE_AFTER,
             fsdp_kwargs,
+            placement_device=torch.device(device).type,
         )
         self._train_for_several_steps(
             fsdp_model,
