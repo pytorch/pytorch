@@ -369,6 +369,9 @@ def call(args):
         # filtering needed. fresh_cache forces a cold autotune cache so the benchmark
         # compiles actually run, and the spy asserts they did, so the test cannot silently
         # degrade into a no-op. k >= 32*m and k >= 32*n makes decompose_k a candidate.
+        # decompose_k_min_output_tile_size=0 disables the split-count filter: on SM100+
+        # it needs ~num_sms/2 output tiles per split, which this 64x64 GEMM cannot
+        # reach, so a single split survives and nothing is autotuned.
         from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
 
         m = (
@@ -396,6 +399,7 @@ def call(args):
                         "max_autotune": True,
                         "max_autotune_gemm_backends": "TRITON",
                         "triton.num_decompose_k_splits": 10,
+                        "triton.decompose_k_min_output_tile_size": 0,
                     },
                 )
         self.assertGreater(len(bench_calls), 0)  # benchmark lowerings actually ran
