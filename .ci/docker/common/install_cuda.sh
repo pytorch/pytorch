@@ -11,7 +11,7 @@ else
 fi
 
 NVSHMEM_VERSION=3.8.0
-CUDA_CUPTI_VERSION=13.5.25
+CUDA_CUPTI_VERSION=13.5.76
 
 function install_cuda {
   version=$1
@@ -108,7 +108,7 @@ function install_nvshmem {
 }
 
 function install_cupti_headers {
-  cupti_version=$1                  # e.g. "13.5.25"
+  cupti_version=$1                  # e.g. "13.5.76"
   major_minor=${cupti_version%.*}   # e.g. "13.5"
   target_dir="/usr/local/cupti-headers-${major_minor}"
 
@@ -237,7 +237,7 @@ function install_135 {
   CUSPARSELT_VERSION=0.8.1.1
   echo "Installing CUDA 13.5 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
   # install CUDA 13.5 in the same container
-  install_cuda 13.5.0 cuda_13.5.0_linux
+  install_cuda 13.5.1 cuda_13.5.1_linux
 
   # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
   install_cudnn 13 $CUDNN_VERSION
