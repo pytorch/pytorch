@@ -481,26 +481,18 @@ void GenericActivityProfiler::configure(
 
   config_ = config.clone();
 
-  switch (gpuTracingClaim_) {
-    case GpuTracingClaim::Held:
-      // Still held by a trace that was never reset: the claim carries over.
-      break;
-    case GpuTracingClaim::Busy:
-    case GpuTracingClaim::None:
-      if (!wantsGpuTracing()) {
-        gpuTracingClaim_ = GpuTracingClaim::None;
-      } else if (acquireGpuTracing()) {
-        gpuTracingClaim_ = GpuTracingClaim::Held;
-      } else {
-        gpuTracingClaim_ = GpuTracingClaim::Busy;
-      }
-      break;
+  // If a trace that was never reset still holds the library, that carries
+  // over.
+  bool gpuTracingBusy = false;
+  if (!gpuTracingAcquired_ && wantsGpuTracing()) {
+    gpuTracingAcquired_ = acquireGpuTracing();
+    gpuTracingBusy = !gpuTracingAcquired_;
   }
 
   // Ensure we're starting in a clean state
   resetTraceData();
 
-  if (gpuTracingClaim_ == GpuTracingClaim::Busy) {
+  if (gpuTracingBusy) {
     LOG(WARNING) << "GPU tracing library is in use; this trace skips the "
                     "profiler's own GPU tracing. Child profilers still run.";
     addMetadata("gpu_tracing_busy", "1");
@@ -693,10 +685,8 @@ void GenericActivityProfiler::resetInternal() {
   resetTraceData();
   // Not shouldTraceGpu(): deviceTracingLibraryUsable_ and config_ can change
   // after the acquire, and a trace can be reset more than once.
-  const bool held = gpuTracingClaim_ == GpuTracingClaim::Held;
-  gpuTracingClaim_ = GpuTracingClaim::None;
-
-  if (held) {
+  if (gpuTracingAcquired_) {
+    gpuTracingAcquired_ = false;
     releaseGpuTracing();
   }
 }
