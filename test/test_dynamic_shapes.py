@@ -738,6 +738,40 @@ class TestPySymInt(TestCase):
             """Eq(FloorToInt(3.0*ToFloat(s97)), 15)""",
         )
 
+    def test_sym_int_round(self):
+        # round(SymInt, ndigits) must follow int.__round__: identity for
+        # ndigits None or >= 0, and half-to-even rounding to a multiple of
+        # 10 ** -ndigits for negative ndigits. See #198064.
+        shape_env = ShapeEnv()
+        a0 = create_symint(shape_env, 25)
+        for ndigits in (None, 0, 3):
+            r = round(a0, ndigits) if ndigits is not None else round(a0)
+            self.assertIsInstance(r, torch.SymInt, msg=type(r))
+            self.assertEqual(r.node.expr, a0.node.expr)
+
+        r = round(a0, -1)
+        self.assertIsInstance(r, torch.SymInt, msg=type(r))
+        # Rounding is expressed with floordiv/mod only: no guards are added.
+        self.assertEqual(len(shape_env.guards), 0)
+        self.assertEqual(r, 20)
+
+        # A symbolic ndigits is specialized, and non-integers are rejected.
+        r = round(a0, create_symint(shape_env, -1, duck=False, positive=None))
+        self.assertIsInstance(r, torch.SymInt, msg=type(r))
+        self.assertEqual(r, 20)
+        with self.assertRaises(TypeError):
+            round(a0, 1.5)
+
+        hints = (0, 4, 5, 6, 14, 15, 16, 25, 35, 99, 105, 1250, 1350)
+        hints += (-5, -15, -25, -1250)
+        for hint in hints:
+            for ndigits in (-1, -2, -3):
+                shape_env = ShapeEnv()
+                a1 = create_symint(shape_env, hint, duck=False, positive=None)
+                r = round(a1, ndigits)
+                self.assertIsInstance(r, torch.SymInt, msg=type(r))
+                self.assertEqual(int(r), round(hint, ndigits), msg=(hint, ndigits))
+
     def test_sym_ite(self):
         shape_env = ShapeEnv()
         t = create_symint(shape_env, 5)
@@ -1648,6 +1682,33 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
             with self.subTest(name):
                 gm = make_fx(make_f(size_fn), tracing_mode="symbolic")(torch.randn(4))
                 self.assertEqual(gm(torch.randn(5)).shape, (5,))
+
+    def test_build_proxy_untracked_symint_rounding(self):
+        """
+        A size computed with proxy tracing disabled (as DTensor sharding
+        propagation does) from int / int and a rounding function, e.g. the
+        efficient-attention meta padding the logsumexp to
+        math.ceil(s0 / 32) * 32, is rebuilt from its sympy expression
+        (CeilToInt(IntTrueDiv(s0, 32))) when it is used under tracing.
+        """
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        for name, size_fn in [
+            ("ceil", lambda n: math.ceil(n / 32) * 32),
+            ("floor", lambda n: math.floor(n / 32) * 32 + 32),
+            ("trunc", lambda n: math.trunc(n / 32) * 32 + 32),
+            ("round", lambda n: round(n / 32) * 32 + 32),
+        ]:
+            with self.subTest(name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        size = size_fn(x.shape[0])
+                    return x.new_zeros(size)
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(40))
+                for n in (40, 64, 65, 100):
+                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
 
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
         """
