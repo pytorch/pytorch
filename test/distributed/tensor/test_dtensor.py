@@ -5,7 +5,6 @@ import copy
 import io
 import pathlib
 import pickle
-import tempfile
 import unittest
 from multiprocessing.reduction import ForkingPickler
 from unittest.mock import patch
@@ -49,6 +48,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfHpu,
+    TemporaryFileName,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -861,12 +861,14 @@ class DTensorTest(DTensorContinuousTestBase):
             placements = [Shard(0)]
             local_tensor = torch.randn(3, 3)
             sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
-            with tempfile.NamedTemporaryFile() as f:
-                torch.save(sharded_tensor, f)
+            # NamedTemporaryFile keeps the file open, and on Windows the
+            # subprocess cannot open it a second time.
+            with TemporaryFileName() as fname:
+                torch.save(sharded_tensor, fname)
                 import_string = (
                     "import torch.distributed.tensor;" if should_import else ""
                 )
-                filename = pathlib.Path(f.name)
+                filename = pathlib.Path(fname)
                 err_msg = (
                     (
                         "_pickle.UnpicklingError: Weights only load failed. "

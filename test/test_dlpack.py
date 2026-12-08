@@ -830,13 +830,13 @@ class TestTorchDlPackDevice(TestCase):
         # Load and compile the inline C++ test
         from torch.utils import cpp_extension
 
+        # No with_sycl: the source has no device code, g++ is enough.
         module = cpp_extension.load_inline(
             name="test_dlpack_exchange_api",
             cpp_sources=[source],
             functions=["test_dlpack_exchange_api"],
             verbose=False,
             with_cuda=device.startswith("cuda"),
-            with_sycl=device.startswith("xpu"),
         )
 
         # Run the comprehensive C++ test
@@ -909,7 +909,6 @@ class TestTorchDlPackDevice(TestCase):
             functions=["check_sliced_dltensor"],
             verbose=False,
             with_cuda=device.startswith("cuda"),
-            with_sycl=device.startswith("xpu"),
         )
         module.check_sliced_dltensor(base, sliced, api_capsule)
 

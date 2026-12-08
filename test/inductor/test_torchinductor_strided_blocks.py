@@ -850,6 +850,13 @@ class CommonTemplate:
             num_triton_kernels = 1
             if num_block_pointers is not None:
                 num_block_pointers = max(num_block_pointers - 2, 0)
+        elif num_block_pointers == 2 and not V.choices.use_modular_indexing(
+            self.device, kind="reduction"
+        ):
+            # (2, 3 * max_block): a split at a dim boundary also loads the input
+            # through a block pointer, which the flat split's FloorDiv and
+            # ModularIndexing of the reduction index rule out.
+            num_block_pointers = 3
 
         if self.device == "cpu" and all(
             # Multiple of max block. Uses loops.
