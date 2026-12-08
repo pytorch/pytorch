@@ -18,10 +18,13 @@ from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.ir import Pointwise
 from torch._inductor.lowering import make_fallback, make_pointwise, register_lowering
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import get_code, run_and_get_code
 from torch._inductor.virtualized import ops
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import skipIfRocm
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import parametrize, skipIfRocm
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -52,6 +55,12 @@ def _has_aten_fallback_call(code: list[str], op_name: str) -> bool:
         for generated_code in code
         for line in generated_code.splitlines()
     )
+
+
+def _padding_name(*values: object) -> str:
+    # Name a test case by its padding, the last parametrized value (device-type
+    # tests already append the dtype), e.g. -128.9 -> "neg128_9".
+    return str(values[-1]).replace("-", "neg").replace(".", "_")
 
 
 # These tests check issues for lowerings that aren't in the main pytorch repo
@@ -397,6 +406,138 @@ class TestJaggedAtenLowerings(InductorTestCase):
                     code, "torch.ops.aten._padded_dense_to_jagged_forward.default("
                 )
             )
+
+    def _check_jagged_to_padded(self, fn, *args, fusable):
+        # Compiled must match eager exactly. The lowering fuses when the case
+        # allows it and the backend has INDIRECT_INDEXING, and otherwise calls
+        # the native op.
+        expected = fn(*args)
+        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        fused = fusable and has_backend_feature(
+            args[0].device, BackendFeature.INDIRECT_INDEXING
+        )
+        self.assertEqual(
+            _has_aten_fallback_call(
+                code, "torch.ops.aten._jagged_to_padded_dense_forward.default("
+            ),
+            not fused,
+        )
+
+    @dtypes(torch.float16, torch.int32, torch.int64)
+    @parametrize("values_ndim", (1, 2))
+    def test_jagged_to_padded_dtype(self, device, dtype, values_ndim):
+        # A float padding_value must not promote the values: the output keeps
+        # their dtype, and int64 values above 2**24 would not survive float32.
+        values = torch.arange(33, device=device).reshape(11, 3)
+        if dtype == torch.int64:
+            values = values + 2**40 + 1
+        values = values.to(dtype)
+        if values_ndim == 1:
+            # 1-D values take the native op.
+            values = values[:, 0]
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], -1.0
+            )
+
+        self._check_jagged_to_padded(fn, values, offsets, fusable=values_ndim == 2)
+
+    @parametrize(
+        "dtype,padding",
+        [
+            (torch.bool, float("inf")),
+            (torch.bool, -float("inf")),
+            (torch.bool, float("nan")),
+            (torch.int8, 127.9),
+            (torch.int8, -128.9),
+            (torch.uint8, 255.5),
+            (torch.uint8, -0.9),
+            (torch.int32, float("inf")),
+            (torch.int64, float("inf")),
+            (torch.int64, -float("inf")),
+        ],
+        name_fn=_padding_name,
+    )
+    def test_jagged_to_padded_integer_padding(self, device, dtype, padding):
+        # Eager clamps infinite padding to the dtype's max/lowest and otherwise
+        # converts with static_cast, which truncates toward zero.
+        values = torch.arange(33, device=device).reshape(11, 3).to(dtype)
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            values = values.logical_not() if dtype == torch.bool else values + 1
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values, [offsets], [4], padding
+            )
+
+        self._check_jagged_to_padded(fn, values, offsets, fusable=True)
+
+    @parametrize(
+        "dtype,padding",
+        [(torch.int32, float("nan")), (torch.int8, 128.5), (torch.uint8, -1.5)],
+        name_fn=_padding_name,
+    )
+    def test_jagged_to_padded_undefined_integer_padding(self, device, dtype, padding):
+        # Converting NaN or an out-of-range value to an integer type is
+        # undefined in C++, so the lowering keeps the native op. Only inspect
+        # the generated code, since running it would do that conversion.
+        values = torch.arange(33, device=device).reshape(11, 3).to(dtype)
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], padding
+            )
+
+        code = get_code(torch.compile(fn, fullgraph=True), values, offsets)
+        self.assertTrue(
+            _has_aten_fallback_call(
+                code, "torch.ops.aten._jagged_to_padded_dense_forward.default("
+            )
+        )
+
+    def test_padded_dense_to_jagged_bool(self, device):
+        # A positional total_L must not promote Boolean dense input to int64.
+        dense = (torch.arange(24, device=device).reshape(4, 3, 2) % 3).bool()
+        offsets = torch.tensor([0, 2, 2, 5, 8], device=device)
+
+        def fn(dense, offsets):
+            return torch.ops.aten._padded_dense_to_jagged_forward(dense, [offsets], 8)
+
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), dense, offsets
+        )
+        # The native CUDA kernel has no Boolean support, so take the reference
+        # from the CPU kernel.
+        self.assertEqual(actual, fn(dense.cpu(), offsets.cpu()), atol=0, rtol=0)
+        fused = has_backend_feature(
+            dense.device, BackendFeature.BUCKETIZE
+        ) and has_backend_feature(dense.device, BackendFeature.INDIRECT_INDEXING)
+        self.assertEqual(
+            _has_aten_fallback_call(
+                code, "torch.ops.aten._padded_dense_to_jagged_forward.default("
+            ),
+            not fused,
+        )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("padding", (0.1, -1e9), name_fn=_padding_name)
+    def test_jagged_to_padded_padding_consumers(self, device, dtype, padding):
+        # Fused consumers compute in float32 but must see the padding as eager
+        # stores it, rounded to the values dtype (-1e9 overflows float16 to -inf).
+        values = torch.arange(33, device=device, dtype=dtype).reshape(11, 3)
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            padded = torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], padding
+            )
+            return padded.float(), padded > 0.1, padded == 0.1
+
+        self._check_jagged_to_padded(fn, values, offsets, fusable=True)
 
 
 class TestJaggedOutOfTreeBackend(InductorTestCase):
