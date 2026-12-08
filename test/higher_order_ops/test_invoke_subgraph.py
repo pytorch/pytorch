@@ -4084,6 +4084,95 @@ class TestInvokeSubgraphReuse(TestCase):
         self.assertEqual(x.grad, x_clone.grad)
         self.assertEqual(y.grad, y_clone.grad)
 
+    def test_subgraph_reuse_module_reached_through_alias(self):
+        """Reuse binds each block's own params when blocks run via blk.orig_fwd."""
+
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(8, 8)
+
+            @nested_compile_region
+            def forward(self, x):
+                return self.lin(x).sin()
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(8, 8)
+                self.inner = Inner()
+                # Via this alias, the region's self arg is blk.orig_fwd.__self__.
+                self.orig_fwd = self.forward
+
+            @nested_compile_region
+            def forward(self, x, relu=True):
+                out = self.inner(self.lin(x))
+                return out.relu() if relu else out
+
+        # Without kwargs, build_input_fingerprint takes its fast path; with
+        # kwargs, its pytree path.
+        for block_kwargs in ({}, {"relu": False}):
+            with self.subTest(block_kwargs=block_kwargs):
+                torch._dynamo.reset()
+                blocks = [Block() for _ in range(4)]
+                model = torch.nn.ModuleList(blocks)
+
+                def fn(x):
+                    for blk in blocks:
+                        x = blk.orig_fwd(x, **block_kwargs)
+                    return x
+
+                x = torch.randn(4, 8, requires_grad=True)
+                ref = fn(x)
+                ref.sum().backward()
+                ref_grads = [p.grad for p in model.parameters()]
+                model.zero_grad()
+
+                x_clone = x.detach().clone().requires_grad_(True)
+                compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+                with self._count_speculate_calls() as count:
+                    res = compiled(x_clone)
+                res.sum().backward()
+
+                # Block and Inner are each traced once, by blocks[0].
+                self.assertEqual(count(), 2)
+                self.assertEqual(ref, res)
+                self.assertEqual(x.grad, x_clone.grad)
+                self.assertEqual(ref_grads, [p.grad for p in model.parameters()])
+
+    def test_subgraph_reuse_module_reached_through_alias_mutated_buffer(self):
+        """Each reused call via blk.orig_fwd mutates its own block's buffer."""
+
+        class Block(torch.nn.Module):
+            calls: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("calls", torch.zeros(()))
+                self.orig_fwd = self.forward
+
+            @nested_compile_region
+            def forward(self, x):
+                self.calls.add_(1)
+                return x.sin()
+
+        blocks = [Block() for _ in range(3)]
+
+        def fn(x):
+            for blk in blocks:
+                x = blk.orig_fwd(x)
+            return x
+
+        x = torch.randn(4, 8)
+        ref = fn(x)
+        with self._count_speculate_calls() as count:
+            res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+
+        self.assertEqual(count(), 1)
+        self.assertEqual(ref, res)
+        # One eager and one compiled call per block.
+        self.assertEqual([blk.calls.item() for blk in blocks], [2.0, 2.0, 2.0])
+
     def test_subgraph_reuse_tuple_output(self):
         @nested_compile_region
         def gn(x, y):
@@ -5416,6 +5505,54 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(res, fn(x))
         self.assertEqual(count(), 2)
 
+    def test_subgraph_reuse_pybind11_enum_and_in_frame_object_args(self):
+        """A pybind11 enum arg is reused only for the same member object; an in-frame object arg is never reused."""
+        cpu_name = "CPU"
+
+        class Opaque:
+            pass
+
+        @nested_compile_region
+        def gn(x, dk):
+            return x + 1.0 if dk is torch.DispatchKey.CPU else x + 2.0
+
+        @nested_compile_region
+        def gn_opt(x, obj=None):
+            return x + 1.0 if obj is None else x + 10.0
+
+        def fn(x, dks, use_kwargs):
+            # getattr builds DispatchKey.CPU without a source. Dynamo tracks it by
+            # id, so a lazy dks[i] that is CPU realizes to that sourceless VT.
+            getattr(torch.DispatchKey, cpu_name)
+            for dk in dks:
+                x = gn(x, dk=dk) if use_kwargs else gn(x, dk)
+            return x
+
+        def fn_opt(x, y):
+            # The fingerprint drops the sourceless Opaque(), leaving 1 input like gn_opt(x).
+            return gn_opt(x) + gn_opt(y, Opaque())
+
+        cpu, cuda = torch.DispatchKey.CPU, torch.DispatchKey.CUDA
+        # Equal to cpu, but a second object: `cpu_copy is cpu` is False.
+        cpu_copy = torch.DispatchKey(cpu.value)
+        x, y = torch.zeros(4), torch.zeros(4)
+        for fn_to_compile, args, expected_traces in (
+            (fn, (x, [cpu, cuda], False), 2),
+            (fn, (x, [cuda, cpu], False), 2),
+            (fn, (x, [cuda, cpu], True), 2),
+            (fn, (x, [cpu, cpu], False), 1),
+            (fn, (x, [cpu_copy, cpu], False), 2),
+            (fn, (x, [cpu, cpu_copy], False), 2),
+            (fn_opt, (x, y), 2),
+        ):
+            with self.subTest(fn=fn_to_compile.__name__, args=args[1:]):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn_to_compile, backend="eager", fullgraph=True)
+                with self._count_speculate_calls() as count:
+                    res = compiled(*args)
+                self.assertEqual(res, fn_to_compile(*args))
+                self.assertEqual(count(), expected_traces)
+
     def test_subgraph_reuse_module_different_instances_retrace(self):
         """Different module instances with different weights require separate traces."""
 
@@ -6443,6 +6580,61 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         res2 = compiled(x)
         self.assertEqual(ref2, res2)
         self.assertEqual(cnt.frame_count, frame_count_before)
+
+    def test_reuse_hash_fn_constant_arg_not_guarded(self):
+        """Flipping an unused bool arg of a reuse_hash_fn region does not recompile."""
+
+        @nested_compile_region(reuse_hash_fn=lambda x, flag: 0)
+        def gn(x, flag):
+            return x.sin()
+
+        def fn(x, flag, use_kwargs):
+            # kwargs take build_input_fingerprint's pytree path, args its fast path.
+            if use_kwargs:
+                return gn(x, flag=flag) + gn(x, flag=flag)
+            return gn(x, flag) + gn(x, flag)
+
+        x = torch.randn(8)
+        for use_kwargs in (False, True):
+            with self.subTest(use_kwargs=use_kwargs):
+                torch._dynamo.reset()
+                cnt = torch._dynamo.testing.CompileCounter()
+                compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+                for flag in (True, False):
+                    self.assertEqual(
+                        compiled(x, flag, use_kwargs), fn(x, flag, use_kwargs)
+                    )
+                self.assertEqual(cnt.frame_count, 1)
+
+    def test_reuse_hash_fn_pybind11_enum_arg_before_module(self):
+        """A pybind11 enum arg before a module arg: each reused call uses its own module's params."""
+        cpu_name = "CPU"
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4)
+
+        @nested_compile_region(reuse_hash_fn=lambda dk, block, x: 0)
+        def gn(dk, block, x):
+            return block.lin(x)
+
+        def fn(x, dks, blocks):
+            # getattr builds DispatchKey.CPU without a source, so a lazy dks[i]
+            # that is CPU realizes to a VT without a source.
+            getattr(torch.DispatchKey, cpu_name)
+            for dk, block in zip(dks, blocks):
+                x = gn(dk, block, x)
+            return x
+
+        cpu, cuda = torch.DispatchKey.CPU, torch.DispatchKey.CUDA
+        blocks = [Block(), Block()]
+        x = torch.randn(4)
+        for dks in ([cpu, cuda], [cuda, cpu]):
+            with self.subTest(dks=dks):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled(x, dks, blocks), fn(x, dks, blocks))
 
     def test_reuse_hash_fn_side_effect_allowed(self):
         """Side effects (attribute mutation) should not block reuse with reuse_hash_fn."""

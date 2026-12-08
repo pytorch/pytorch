@@ -24,7 +24,12 @@ from torch._dynamo._guard_check_specs import (
 from torch._dynamo.exc import unimplemented
 from torch._dynamo.guards import GUARD_VALUE_DISPATCH
 from torch._dynamo.source import SyntheticLocalSource
-from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
+from torch._dynamo.utils import (
+    _make_inlined,
+    constants_identical,
+    is_pybind11_enum_member,
+    unpack_iterable,
+)
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import ConstantVariable
 from torch._dynamo.variables.functions import UserFunctionVariable
@@ -193,15 +198,18 @@ class InputFingerprint(NamedTuple):
 def is_constant_like(
     vt: Any,
 ) -> TypeGuard[ConstantVariable | UserDefinedObjectVariable]:
-    """Whether a leaf VT is compared by value, via ``vt.value``.
+    """Whether a leaf VT is compared via ``vt.value``.
 
-    Enum members are UserDefinedObjectVariable (not ConstantVariable) in
-    Dynamo, but they are immutable singletons, so value comparison is as
-    sound as it is for ConstantVariable.
+    Enum members (enum.Enum, and pybind11 enums like torch.DispatchKey) are
+    UserDefinedObjectVariable (not ConstantVariable) in Dynamo, but they are
+    immutable, so matching the same member object is as sound as matching
+    a ConstantVariable by value.
     """
     if isinstance(vt, ConstantVariable):
         return True
-    return isinstance(vt, UserDefinedObjectVariable) and isinstance(vt.value, enum.Enum)
+    return isinstance(vt, UserDefinedObjectVariable) and (
+        isinstance(vt.value, enum.Enum) or is_pybind11_enum_member(vt.value)
+    )
 
 
 def classify_vt(vt: Any) -> InputTag | None:
@@ -212,12 +220,13 @@ def classify_vt(vt: Any) -> InputTag | None:
         return InputTag.SYMNODE
     elif is_constant_like(vt):
         return InputTag.CONSTANT
-    elif isinstance(vt, UserDefinedObjectVariable) and vt.source is not None:
+    elif isinstance(vt, UserDefinedObjectVariable) and vt.unwrap().source is not None:
         # Covers nn.Modules too -- UnspecializedNNModuleVariable is a
         # UserDefinedObjectVariable subclass. No metadata is recorded; reuse
         # safety comes entirely from re-evaluating the guards installed on this
         # object's source and on the sources derived from it. A sourceless
-        # object has no guards to re-evaluate, so it stays unsupported.
+        # object has no guards to re-evaluate, so it stays unsupported. That
+        # includes a lazy arg that realized to an object tracked without a source.
         return InputTag.OBJECT
     return None
 
@@ -250,7 +259,17 @@ def build_input_fingerprint(
 
 
 def build_fingerprint_fast(fn_args_vt: Any) -> InputFingerprint:
-    """Build fingerprint for the common case of flat leaf args, no kwargs."""
+    """Build fingerprint for the common case of flat leaf args, no kwargs.
+
+    Each arg source is the realized VT's source. Sources captured by the
+    region start from it.
+
+    Example: blk.orig_fwd(x), with blk.orig_fwd = blk.forward
+
+        lazy self arg:   blocks[0].orig_fwd.__self__
+        realized self:   blocks[0]  (the VT already tracked for the module)
+        captured param:  blocks[0].lin.weight
+    """
     flat_vts: list[tuple[InputTag, VariableTracker]] = []
     arg_sources: list[Source | None] = []
     for vt in fn_args_vt:
@@ -259,6 +278,10 @@ def build_fingerprint_fast(fn_args_vt: Any) -> InputFingerprint:
             raise AssertionError(
                 f"classify_vt returned None for {type(vt).__name__} in fast path"
             )
+
+        # classify_vt's isinstance checks realize a lazy arg; record that VT.
+        # A lazy bool/str stays lazy, so this adds no CONSTANT_MATCH guard.
+        vt = vt.unwrap()
         flat_vts.append((tag, vt))
         # Always append (even None) to keep positional alignment with flat_vts
         # so that source_replacement zip pairing is correct across calls.
@@ -301,6 +324,8 @@ def build_fingerprint_with_pytree(
         if tag is None:
             has_unknown = True
         else:
+            # See build_fingerprint_fast for why the realized VT is recorded.
+            vt = vt.unwrap()
             flat_vts.append((tag, vt))
             # Always append (even None) to keep positional alignment with flat_vts.
             arg_sources.append(getattr(vt, "source", None))
@@ -677,6 +702,14 @@ def is_reusable(
     (3) Build a source replacement mapping (old sources → new sources) and
         re-evaluate the snapshotted guards under the new sources.
     """
+    # flat_vts drops unsupported leaves, so the input counts below could still
+    # match: region(x) is cached, and region(y, obj) drops obj.
+    if fingerprint.has_unknown:
+        hc_log.debug(
+            "subgraph_reuse: reuse failed -- unsupported input VT types",
+        )
+        return False
+
     # Structural check: treespec must match first.
     if condition.treespec is not None and (
         fingerprint.treespec is None
@@ -760,7 +793,14 @@ def is_reusable(
                     type(cur_vt.value),
                 )
                 return False
-            if not constants_identical(cur_vt.value, cached_value):
+            # An enum member arg is the same input only as the same object:
+            # pybind11 can build two objects for one member, and `is` tells them apart.
+            same_value = (
+                cur_vt.value is cached_value
+                if isinstance(cur_vt, UserDefinedObjectVariable)
+                else constants_identical(cur_vt.value, cached_value)
+            )
+            if not same_value:
                 # If both the cached and current arg have sources, source
                 # replacement in stamp_out will resolve the correct value.
                 cached_src = (
