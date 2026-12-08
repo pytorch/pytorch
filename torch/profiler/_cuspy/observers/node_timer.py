@@ -17,8 +17,8 @@ fields (START, END, GRAPH_NODE_ID, STREAM_ID) -- plus SOURCE_GRAPH_NODE_ID when 
 selected kind has one (``records.SOURCE_GRAPH_NODE_FIELD``) -- so all records are one size
 and Cuspy decodes them via its vectorized stride + kind-dispatch path; this observer
 just buffers the raw columns (the cost is in Cuspy's decode, not here). Source ids are
-therefore all-or-nothing: selecting MEMCPY2, which has no such field, gives up source
-keying for the kernels in the same batch too (they still resolve by exec node id).
+therefore all-or-nothing: selecting any kind without a source node ID gives up source
+keying for the whole batch (spans still resolve by exec node ID).
 
 ``key_space`` picks which node id identifies a span. The default ``"auto"`` selects both
 and resolves source-then-exec, which is what a run mixing graphs captured with
@@ -188,15 +188,13 @@ class NodeTimerObserver(CuspyObserver):
         # Source (capture-graph) node ids where the CUPTI ABI has them: a graph's
         # annotations sit under those instead of the exec node ids when it was captured
         # with annotation_config["key_by"] == "source". All-or-nothing across the selected
-        # kinds (MEMCPY2 has no such field) so every record stays one size and the decode
-        # stays on the vectorized path.
+        # kinds so every record stays one size and the decode stays on the vectorized path.
         sourceless = [k for k in fields if k not in SOURCE_GRAPH_NODE_FIELD]
         if key_space == "source" and sourceless:
             raise ValueError(
                 f"NodeTimerObserver: key_space='source' needs a source node id on every "
-                f"selected kind, but CUPTI reports none for {sorted(sourceless)} "
-                f"(MEMCPY2 has no such field, and no kind has one before the 13.4 ABI). "
-                f"Use key_space='auto'."
+                f"selected kind, but the CUPTI field catalog has none for "
+                f"{sorted(sourceless)}. Use key_space='auto'."
             )
         self._source_fields: dict[int, int] = (
             {} if sourceless else {k: SOURCE_GRAPH_NODE_FIELD[k] for k in fields}
