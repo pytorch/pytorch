@@ -863,10 +863,12 @@ class TritonTemplateKernel(TritonKernel):
         # wrapper reduces after the kernel.
         self.partial_reductions: list[_PartialReduction] = []
         # In a row reduction pass over a whole tile, with tma_store set: the
-        # tile's index symbols, origin and shape, so full-tile outputs keep
-        # their TMA store. See _tile_tma_store.
+        # tile's index symbols, origin and shape, and for a batched (B, M, N)
+        # output its rows per batch M, so full-tile outputs keep their TMA
+        # store. See _tile_tma_store.
         self._tile_tma_store_ctx: (
-            tuple[list[sympy.Symbol], list[sympy.Expr], tuple[int, int]] | None
+            tuple[list[sympy.Symbol], list[sympy.Expr], tuple[int, int], int | None]
+            | None
         ) = None
         # Epilogue nodes codegen'd after the kernel call instead of fused into it.
         self._unfused_epilogues: list[Any] = []
@@ -2638,15 +2640,16 @@ class TritonTemplateKernel(TritonKernel):
         ctx = self._tile_tma_store_ctx
         if access is None or ctx is None:
             return False
-        desc, offsets = access
+        desc, offsets, block = access
         rows, cols = ctx[2]
         dtype = V.graph.get_buffer(name).get_dtype()
+        value = f"tl.broadcast_to({value}, [{rows}, {cols}])"
+        if len(block) == 3:
+            value = f"tl.reshape({value}, [{', '.join(map(str, block))}])"
         self.stores.writeline(
             DeferredLine(
                 name,
-                f"{desc}.store([{offsets}], "
-                f"tl.broadcast_to({value}, [{rows}, {cols}])"
-                f".to({triton_type(dtype)}))",
+                f"{desc}.store([{offsets}], {value}.to({triton_type(dtype)}))",
             )
         )
         return True
@@ -2661,8 +2664,10 @@ class TritonTemplateKernel(TritonKernel):
         ctx = self._tile_tma_store_ctx
         if access is None or ctx is None:
             return None
-        desc, offsets = access
+        desc, offsets, block = access
         line, dtype = f"{desc}.load([{offsets}])", V.graph.get_buffer(name).get_dtype()
+        if len(block) == 3:
+            line = f"tl.reshape({line}, [{ctx[2][0]}, {ctx[2][1]}])"
         if (
             dtype in (torch.float16, torch.bfloat16)
             and config.triton.codegen_upcast_to_fp32
@@ -2672,14 +2677,15 @@ class TritonTemplateKernel(TritonKernel):
 
     def _tile_tma_descriptor(
         self, name: str, index: sympy.Expr, var: str
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str, str, list[int]] | None:
         """The tensor descriptor of buffer name (kernel arg var) over the row
-        pass's tile, and the tile's origin as its offsets, if index is
-        row-major in the tile's symbols; else None."""
+        pass's tile, the tile's origin as its offsets, and its block shape, if
+        index is row-major in the tile's symbols; else None. A batched tile's
+        origin is (batch, row, col), so its descriptor is rank 3: see below."""
         ctx = self._tile_tma_store_ctx
         if ctx is None:
             return None
-        (x, r), origin, (rows, cols) = ctx
+        (x, r), origin, (rows, cols), rows_per_batch = ctx
         layout = V.graph.get_buffer(name).get_layout()
         tile_index = index.xreplace(
             {s: e.expr for s, e in self.range_tree_nodes.items()}
@@ -2692,11 +2698,30 @@ class TritonTemplateKernel(TritonKernel):
             self._tma_dim_fits_int32(name, size) for size in shape
         ):
             return None
+        block, key = [rows, cols], var
+        if len(origin) == 3:
+            # A batched tile is one batch's rows, which may end past the
+            # batch's M. View the buffer as [B, M, N] with a (1, rows, cols)
+            # block, so TMA clips (store) or zero-fills (load) those rows at
+            # the batch boundary instead of touching the next batch's.
+            assert rows_per_batch is not None
+            sizevars = V.graph.sizevars
+            if not sizevars.statically_known_equals(
+                sympy.Mod(shape[0], rows_per_batch), 0
+            ):
+                return None
+            shape = [
+                sizevars.simplify(FloorDiv(shape[0], rows_per_batch)),
+                rows_per_batch,
+                shape[1],
+            ]
+            strides = [rows_per_batch * strides[0], *strides]
+            block, key = [1, rows, cols], f"{var}:batched"
         offsets = ", ".join(
             texpr(o) if self.index_dtype == "tl.int32" else f"({texpr(o)}).to(tl.int32)"
             for o in origin
         )
-        desc = self.prologue_cache.get(var)
+        desc = self.prologue_cache.get(key)
         if desc is None:
             desc = f"tma_descriptor{next(self.block_ptr_id)}"
             self.prologue.writeline(
@@ -2704,12 +2729,12 @@ class TritonTemplateKernel(TritonKernel):
                     name,
                     f"{desc} = tl.make_tensor_descriptor({var}, "
                     f"shape={self.index_to_str(shape)}, strides={strides}, "
-                    f"block_shape=[{rows}, {cols}])",
+                    f"block_shape=[{', '.join(map(str, block))}])",
                 )
             )
-            self.prologue_cache[var] = desc
+            self.prologue_cache[key] = desc
         self._device_tma_buffers.add(name)
-        return desc, offsets
+        return desc, offsets, block
 
     @staticmethod
     def _tma_dim_fits_int32(name: str, size: sympy.Expr) -> bool:
@@ -3694,7 +3719,13 @@ class TritonTemplateKernel(TritonKernel):
         ]
         header, init, tail = self.body, IndentedBuffer(), IndentedBuffer()
         tile_tma_store_ctx = (
-            (tile_syms, origin, (rows, cols))
+            (
+                tile_syms,
+                origin,
+                (rows, cols),
+                # pyrefly: ignore [unbound-name]
+                rows_per_batch if len(origin) == 3 else None,
+            )
             if (self.tma_store or self.tma_load_epilogue_inputs)
             and not partial
             and subtiles == 1
