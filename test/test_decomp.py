@@ -785,35 +785,60 @@ class TestDecomp(TestCase):
         self.assertEqual(graph(*args), fn(*args), exact_stride=True)
 
     @onlyCPU
-    def test_channel_shuffle_preserves_memory_format(self, device):
-        for shape, memory_format in (
-            ((2, 6, 8, 8), torch.channels_last),
-            ((2, 6, 4, 8, 8), torch.channels_last_3d),
-            ((2, 6, 8, 8), torch.contiguous_format),
-        ):
-            for groups in (1, 2, 6):
-                x = torch.randn(shape, device=device).contiguous(
-                    memory_format=memory_format
-                )
-                expected = torch.nn.functional.channel_shuffle(x, groups)
-                ref_out = torch._refs.nn.functional.channel_shuffle(x, groups)
-                self.assertEqual(ref_out, expected, exact_stride=True)
-                self.assertNotEqual(
-                    ref_out.untyped_storage().data_ptr(),
-                    x.untyped_storage().data_ptr(),
-                )
+    @parametrize(
+        "op",
+        [
+            subtest(torch.nn.functional.channel_shuffle, name="channel_shuffle"),
+            subtest(torch.native_channel_shuffle, name="native_channel_shuffle"),
+        ],
+    )
+    @parametrize(
+        "shape,memory_format",
+        [
+            subtest(((2, 6, 8, 8), torch.channels_last), name="channels_last"),
+            subtest(((2, 6, 4, 8, 8), torch.channels_last_3d), name="channels_last_3d"),
+            subtest(((2, 6, 8, 8), torch.contiguous_format), name="contiguous"),
+        ],
+    )
+    @parametrize("groups", [1, 2, 6])
+    def test_channel_shuffle_preserves_memory_format(
+        self, device, op, shape, memory_format, groups
+    ):
+        from torch._inductor.decomposition import select_decomp_table
+        from torch.fx.experimental.proxy_tensor import make_fx
 
-                torch._dynamo.reset()
-                compiled = torch.compile(
-                    lambda t, g=groups: torch.nn.functional.channel_shuffle(t, g),
-                    backend="aot_eager_decomp_partition",
-                )
-                compiled_out = compiled(x)
-                self.assertEqual(compiled_out, expected, exact_stride=True)
-                self.assertNotEqual(
-                    compiled_out.untyped_storage().data_ptr(),
-                    x.untyped_storage().data_ptr(),
-                )
+        inductor_decomps = select_decomp_table()
+        self.assertIn(aten.native_channel_shuffle.default, inductor_decomps)
+
+        x = torch.randn(shape, device=device).contiguous(memory_format=memory_format)
+        expected = op(x, groups)
+
+        ref_out = torch._refs.nn.functional.channel_shuffle(x, groups)
+        self.assertEqual(ref_out, expected, exact_stride=True)
+        self.assertNotEqual(
+            ref_out.untyped_storage().data_ptr(),
+            x.untyped_storage().data_ptr(),
+        )
+
+        def fn(t):
+            return op(t, groups)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="aot_eager_decomp_partition")
+        compiled_out = compiled(x)
+        self.assertEqual(compiled_out, expected, exact_stride=True)
+        self.assertNotEqual(
+            compiled_out.untyped_storage().data_ptr(),
+            x.untyped_storage().data_ptr(),
+        )
+
+        gm = make_fx(fn, decomposition_table=inductor_decomps)(x)
+        inductor_out = gm(x)
+        self.assertEqual(inductor_out, expected, exact_stride=True)
+        self.assertNotEqual(
+            inductor_out.untyped_storage().data_ptr(),
+            x.untyped_storage().data_ptr(),
+        )
 
     def test_uniform(self, device):
         size = (2, 3, 4, 5)

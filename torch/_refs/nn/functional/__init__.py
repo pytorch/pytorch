@@ -302,7 +302,7 @@ def hardsigmoid(a: TensorLikeType, inplace: bool = False) -> TensorLikeType:
     return torch.clamp(a / 6 + 0.5, 0, 1)
 
 
-@register_decomposition(aten.channel_shuffle)
+@register_decomposition([aten.channel_shuffle, aten.native_channel_shuffle])
 @out_wrapper()
 def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     """
