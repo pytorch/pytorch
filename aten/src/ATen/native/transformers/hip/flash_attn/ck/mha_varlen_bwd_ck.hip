@@ -509,13 +509,14 @@ mha_varlen_bwd_ck(const at::Tensor &dout,                   // total_q x num_hea
         softmax_d.zero_();
     }
 
-    uint64_t drop_seed = 1, drop_offset = 0;
-
+    // CK reads the seed/offset through these pointers on the device, so they must
+    // be the device tensors mha_varlen_fwd_ck returned (as in mha_bwd_ck), never
+    // host addresses.
+    std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
     if (is_dropout) {
-        drop_seed = *reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
-        drop_offset = *reinterpret_cast<uint64_t*>(philox_offset.data_ptr());
+        drop_seed_offset.first = philox_seed.data_ptr<uint64_t>();
+        drop_seed_offset.second = philox_offset.data_ptr<uint64_t>();
     }
-    auto drop_seed_offset = std::make_pair(&drop_seed, &drop_offset);
 
     // An empty batch or query sequence has no work: the grads allocated above are
     // already the correct empty result, so skip the launch rather than reject it.

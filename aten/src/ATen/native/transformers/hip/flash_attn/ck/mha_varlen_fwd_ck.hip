@@ -392,11 +392,15 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     }
 
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
+    // rng_state is the philox {seed, offset} CK reads on the device, filled on the
+    // stream from the generator's PhiloxCudaState (device pointers during CUDA graph
+    // capture). It is returned below so that mha_varlen_bwd_ck regenerates the same
+    // dropout mask.
     at::Tensor rng_state;
     uint64_t* rng_state_ptr = nullptr;
     if (has_dropout) {
-        rng_state = at::empty({2}, opts.dtype(at::kLong));
-        rng_state_ptr = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+        rng_state = at::empty({2}, opts.dtype(at::kUInt64));
+        rng_state_ptr = rng_state.data_ptr<uint64_t>();
     }
 
     if (p_dropout > 0.0)  {
@@ -471,9 +475,16 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         p = unpack_varlen_dropout_randval(p, cu_seqlens_q, cu_seqlens_k, seqused_k, batch_size, max_seqlen_q);
     }
 
-    //return kludge -- TODO:: REMOVE
-    at::Tensor seed_t = at::empty({}, at::dtype(at::kLong));
-    at::Tensor offset_t = at::empty({}, at::dtype(at::kLong));
+    // The philox seed/offset this forward used, as device uint64 scalars (like
+    // mha_fwd_ck), for mha_varlen_bwd_ck.
+    at::Tensor seed_t, offset_t;
+    if (has_dropout) {
+        seed_t = rng_state[0];
+        offset_t = rng_state[1];
+    } else {
+        seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+        offset_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+    }
 
     return {out, q_padded, k_padded, v_padded, softmax_lse, seed_t, offset_t, p};
 }
