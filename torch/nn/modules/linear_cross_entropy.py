@@ -64,6 +64,12 @@ def _neg_weight_target(
     unmasked rows, 0 on masked ones, with ``d`` the sum of unmasked weights for
     ``"mean"`` and 1 for ``"sum"``.
 
+    When ``d`` is 0 -- every target ignored, or every unmasked row carrying
+    zero class weight -- the weights stay zero instead of dividing by NaN:
+    the mean over no rows is undefined, so the loss is NaN while the
+    gradients are zero, matching ``F.cross_entropy``. The caller makes the
+    loss NaN; this helper only keeps the gradients clean.
+
     ``mask`` marks the ignored rows (``target == ignore_index`` on the
     *original* target) and ``corrected_target`` is :func:`_corrected_target`'s
     result. The sign is negative because the chunk loop consumes it as the
@@ -84,7 +90,10 @@ def _neg_weight_target(
         )
     if reduction == "mean":
         d = neg_weight_target.sum()
-        neg_weight_target.div_(torch.where(d == 0, torch.nan, -d))
+        # With no contributing rows the mean is undefined. Dividing by NaN
+        # here used to poison every gradient; leave the weights at zero
+        # instead -- the loss is made NaN by the caller.
+        neg_weight_target.div_(torch.where(d == 0, 1.0, -d))
     elif reduction == "sum":
         neg_weight_target.neg_()
     else:  # "none"
@@ -929,6 +938,15 @@ def _linear_cross_entropy_batch_chunked_accumulator(
 
     if reduction == "mean" and ctx.num_batches == 0:
         output.fill_(torch.nan)
+    if reduction == "mean" and not ctx.is_prob_target:
+        # Every target ignored (or every unmasked row zero-weighted): the
+        # mean over no rows is NaN, matching F.cross_entropy. The per-row
+        # weights are already zero (see _neg_weight_target), so the chunk
+        # loop below adds nothing to the NaN loss and the gradients stay
+        # zero. Device-side, so no host sync.
+        output.copy_(
+            torch.where(ctx.neg_weight_target.sum() == 0, torch.nan, output)
+        )
 
     compute_grads = (
         compute_input_grad or compute_linear_weight_grad or compute_linear_bias_grad
