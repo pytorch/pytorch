@@ -265,7 +265,7 @@ __global__ void philox_shard_kernel(
     int64_t chunks_per_run,
     int64_t total_threads,
     uint64_t base,
-    OffsetCalculator<1, uint64_t> run_calc,
+    OffsetCalculator<2, uint64_t> run_calc,
     sample_t sample_func,
     param_t param_func) {
   constexpr int epc = elems_per_call<scalar_t>;
@@ -273,7 +273,8 @@ __global__ void philox_shard_kernel(
   if (tid >= total_threads) return;
   int64_t run = tid / chunks_per_run;
   int64_t chunk = tid % chunks_per_run;
-  uint64_t start = base + run_calc.get(run)[0];
+  auto run_offsets = run_calc.get(run);
+  uint64_t start = base + run_offsets[0];
   // Run position of this call's first value; negative when the run starts
   // mid-call.
   int64_t pos = chunk * epc - static_cast<int64_t>(start % epc);
@@ -285,19 +286,20 @@ __global__ void philox_shard_kernel(
       key_vals[0], key_vals[1] + start / epc + static_cast<uint64_t>(chunk));
 
   int64_t idx = run * run_len + pos;
-  if (pos >= 0 && pos + epc <= run_len && idx % epc == 0) {
-    constexpr int vec_bytes = epc * sizeof(scalar_t);
+  scalar_t* out = output + static_cast<int64_t>(run_offsets[1]) + pos;
+  constexpr int vec_bytes = epc * sizeof(scalar_t);
+  if (pos >= 0 && pos + epc <= run_len && reinterpret_cast<uintptr_t>(out) % vec_bytes == 0) {
     memory::Vec<vec_bytes> v;
     auto* vals = reinterpret_cast<scalar_t*>(&v);
     #pragma unroll
     for (int j = 0; j < epc; j++) {
       vals[j] = param_func((&sample.x)[j], idx + j);
     }
-    memory::st_vec<vec_bytes>(output + idx, v);
+    memory::st_vec<vec_bytes>(out, v);
   } else {
     for (int j = 0; j < epc; j++) {
       if (pos + j >= 0 && pos + j < run_len) {
-        output[idx + j] = param_func((&sample.x)[j], idx + j);
+        out[j] = param_func((&sample.x)[j], idx + j);
       }
     }
   }
@@ -317,17 +319,16 @@ void philox_shard_kernel_launch(
   }
 
   constexpr int epc = elems_per_call<scalar_t>;
-  constexpr int vec_bytes = epc * sizeof(scalar_t);
-  bool aligned = reinterpret_cast<uintptr_t>(self.data_ptr()) % vec_bytes == 0;
-  Tensor output = self.is_contiguous() && aligned ? self : at::empty(self.sizes(), self.options());
+  // Misaligned stores fall back to scalar writes in the kernel.
+  Tensor output = layout.needs_buffer ? at::empty(self.sizes(), self.options()) : self;
 
   const auto grid_dims = static_cast<int64_t>(layout.grid_sizes.size());
   TORCH_CHECK(grid_dims <= MAX_DIMS,
-      op_name, ": shards support at most ", MAX_DIMS, " dims before the last split dim, got ",
+      op_name, ": shards support at most ", MAX_DIMS, " dims outside a contiguous run, got ",
       grid_dims);
-  const int64_t* grid_strides = layout.grid_strides.data();
-  auto run_calc = OffsetCalculator<1, uint64_t>(
-      static_cast<int>(grid_dims), layout.grid_sizes.data(), &grid_strides);
+  const int64_t* grid_strides[] = {layout.grid_strides.data(), layout.out_grid_strides.data()};
+  auto run_calc = OffsetCalculator<2, uint64_t>(
+      static_cast<int>(grid_dims), layout.grid_sizes.data(), grid_strides);
   // Enough calls to cover a run starting at any position within a call.
   int64_t chunks_per_run = (layout.run_len + 2 * epc - 2) / epc;
   int64_t total_threads = layout.num_runs * chunks_per_run;

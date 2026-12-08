@@ -14,6 +14,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     onlyCUDA,
 )
 from torch.testing._internal.common_dtype import floating_types_and
@@ -649,6 +650,18 @@ class TestStatelessRNGDistribution(TestCase):
         shard = torch.empty(8, 5, dtype=dtype, device=device).t()
         inplace(key, shard, (13, 11), (2, 3))
         self.assertEqual(shard, full[2:7, 3:11], atol=0, rtol=0)
+        # Check strided views with dense rows get correct values and no writes happen outside the view.
+        full3 = self._gen(gen_fn_name, key, (4, 5, 11), dtype=dtype)
+        for buf_shape, view, region, expected in [
+            ((7, 13), lambda b: b[1:6, 2:10], ((13, 11), (2, 3)), full[2:7, 3:11]),
+            ((2, 10, 11), lambda b: b[:, :5], ((4, 5, 11), (1, 0, 0)), full3[1:3]),
+            ((41,), lambda b: b[1:].view(5, 8), ((13, 11), (2, 3)), full[2:7, 3:11]),
+        ]:
+            buf = torch.full(buf_shape, float("nan"), dtype=dtype, device=device)
+            out = view(buf)
+            inplace(key, out, *region)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+            self.assertEqual(int(buf.isnan().sum()), buf.numel() - out.numel())
         empty = torch.empty(0, 11, dtype=dtype, device=device)
         inplace(key, empty, (13, 11), (13, 0))
         scalar = torch.empty((), dtype=dtype, device=device)
@@ -660,6 +673,30 @@ class TestStatelessRNGDistribution(TestCase):
         expected = inplace(misaligned.clone(), torch.empty(5, 8, **opts), *region)
         actual = inplace(misaligned, torch.empty(5, 8, **opts), *region)
         self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @onlyCPU
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(torch.float32, torch.float64)
+    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
+        # Large enough to split across threads, with odd sizes so thread ranges
+        # start mid-run and mid-Philox-call.
+        key = random.key(42, device=device)
+        keys = random.split(key, 3).unsqueeze(1)
+        shard_ = getattr(random, f"shard_{gen_fn_name}_")
+
+        def draw(num_threads):
+            prev = torch.get_num_threads()
+            torch.set_num_threads(num_threads)
+            try:
+                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
+                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
+                out = torch.empty(150, 999, dtype=dtype)
+                shard = shard_(key, out, (301, 1001), (75, 1))
+                return full, batched, shard
+            finally:
+                torch.set_num_threads(prev)
+
+        self.assertEqual(draw(4), draw(1), atol=0, rtol=0)
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
     def test_shard_errors(self, device, gen_fn_name):
