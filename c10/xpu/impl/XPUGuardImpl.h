@@ -334,12 +334,12 @@ struct XPUGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   }
 
   void waitStream(const Stream& waiter, const Stream& source) const override {
-    const XPUStream xpu_waiter{waiter};
-    const XPUStream xpu_source{source};
-    TORCH_CHECK(xpu_waiter.device() == xpu_source.device());
-    if (xpu_waiter.queue() == xpu_source.queue()) {
+    if (waiter == source) {
       return;
     }
+    const XPUStream xpu_waiter{};
+    const XPUStream xpu_source{};
+    TORCH_CHECK(xpu_waiter.device() == xpu_source.device());
     TORCH_CHECK(
         getStreamCaptureId(source) == getStreamCaptureId(waiter),
         "Cannot establish a stream dependency across XPU graph capture "
