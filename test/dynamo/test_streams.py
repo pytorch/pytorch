@@ -2841,8 +2841,13 @@ class GraphModule(torch.nn.Module):
         # mutation; separate inputs because fn mutates in place.
         x_eager = torch.ones(2, 2, device=device)
         x_compiled = torch.ones(2, 2, device=device)
+        # The inputs are filled on the current stream and mutated on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(x_eager)
         actual = torch.compile(fn, backend=backend, fullgraph=True)(x_compiled)
+        # Nothing makes the current stream wait for s before the comparison.
+        torch.accelerator.synchronize()
         self.assertEqual(expected, actual)
 
         self.assertEqual(len(backend.graphs), 1)
@@ -2881,8 +2886,13 @@ class GraphModule(torch.nn.Module):
         # mutation; separate inputs because fn mutates in place.
         x_eager = torch.ones(2, 2, device=device)
         x_compiled = torch.ones(2, 2, device=device)
+        # The inputs are filled on the current stream and mutated on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(x_eager)
         actual = torch.compile(fn, backend=backend, fullgraph=True)(x_compiled)
+        # Nothing makes the current stream wait for s before the comparison.
+        torch.accelerator.synchronize()
         self.assertEqual(expected, actual)
 
         self.assertEqual(len(backend.graphs), 1)
@@ -2927,8 +2937,13 @@ class GraphModule(torch.nn.Module):
         # mutation; separate inputs because fn mutates in place.
         x_eager = torch.ones(2, 2, device=device)
         x_compiled = torch.ones(2, 2, device=device)
+        # The inputs are filled on the current stream and mutated on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(x_eager)
         actual = torch.compile(fn, backend=backend, fullgraph=True)(x_compiled)
+        # Nothing makes the current stream wait for s before the comparison.
+        torch.accelerator.synchronize()
         self.assertEqual(expected, actual)
 
         self.assertEqual(len(backend.graphs), 1)
@@ -2980,8 +2995,13 @@ class GraphModule(torch.nn.Module):
         # mutation; separate inputs because fn mutates in place.
         x_eager = torch.ones(2, 2, device=device)
         x_compiled = torch.ones(2, 2, device=device)
+        # The inputs are filled on the current stream and mutated on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(x_eager)
         actual = torch.compile(fn, backend=backend, fullgraph=True)(x_compiled)
+        # Nothing makes the current stream wait for s before the comparison.
+        torch.accelerator.synchronize()
         self.assertEqual(expected, actual)
 
         self.assertEqual(len(backend.graphs), 1)
@@ -3016,8 +3036,13 @@ class GraphModule(torch.nn.Module):
         # Separate inputs because fn mutates its argument.
         x_eager = torch.ones(2, 2, device=device)
         x_compiled = torch.ones(2, 2, device=device)
+        # The inputs are filled on the current stream and mutated on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(x_eager)
         out = torch.compile(fn, backend="eager", fullgraph=True)(x_compiled)
+        # Nothing makes the current stream wait for s before the comparison.
+        torch.accelerator.synchronize()
         self.assertEqual(len(out), 0)
         self.assertEqual(out, expected)
         self.assertEqual(x_eager, x_compiled)
@@ -3055,8 +3080,13 @@ class GraphModule(torch.nn.Module):
         # mutation; separate inputs because fn mutates in place.
         x_eager = torch.ones(2, 2, device=device)
         x_compiled = torch.ones(2, 2, device=device)
+        # The inputs are filled on the current stream and mutated on s,
+        # which does not wait for it.
+        torch.accelerator.synchronize()
         expected = fn(x_eager)
         actual = torch.compile(fn, backend=backend, fullgraph=True)(x_compiled)
+        # Nothing makes the current stream wait for s before the comparison.
+        torch.accelerator.synchronize()
         self.assertEqual(expected, actual)
 
         self.assertEqual(len(backend.graphs), 1)
