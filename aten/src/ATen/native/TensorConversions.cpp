@@ -354,8 +354,10 @@ Tensor _to_copy(
           r.copy_(self, non_blocking);
           set_quantizer_(r, quantizer);
         } else {
-          r = at::empty_strided(
-              self.sizes(), self.strides(), options.pinned_memory(pin_out));
+          r = at::empty_strided_symint(
+              self.sym_sizes(),
+              self.sym_strides(),
+              options.pinned_memory(pin_out));
           r.copy_(self, non_blocking);
         }
         return r;
