@@ -586,11 +586,7 @@ class StrConstantVariable(ConstantVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # Folds to a constant when all arguments are constants; otherwise the
-        # string is built after the graph (e.g. a tensor argument).
-        from .misc import StringFormatVariable
-
-        return StringFormatVariable.create(tx, self.value, args, kwargs)
+        return variables.StringFormatVariable.create(tx, self.value, args, kwargs)
 
     tp_methods = {
         **_tp_methods,
