@@ -1479,7 +1479,7 @@ from torch._inductor.decomposition import fast_random_decomps
 
 case, device = sys.argv[1], sys.argv[2]
 n = 1 << 16
-if case in ("index_put", "index_put_i64_trunc"):
+if case in ("index_put", "index_put_dyn", "index_put_i64_trunc"):
     def f(idx, src):
         return torch.zeros(64, 32, device=device).index_put_((idx,), src, accumulate=True)
     idx = torch.randint(0, 64, (n,), device=device)
@@ -1492,7 +1492,7 @@ elif case in ("multi_index_dim0", "multi_index_dim1"):
     jdx = torch.randint(0, 8, (n,), device=device)
     src = torch.randn(n, device=device)
     bad, pos = 11, 0
-elif case == "scatter_add":
+elif case in ("scatter_add", "scatter_add_dyn"):
     def f(idx, src):
         return torch.zeros(64, 8, device=device).scatter_add_(0, idx, src)
     idx = torch.randint(0, 64, (n, 8), device=device)
@@ -1507,11 +1507,21 @@ elif case == "index_add_neg":
     bad, pos = -1, 0
 
 args = (idx, jdx, src) if case.startswith("multi_") else (idx, src)
+if case.endswith("_dyn"):
+    for arg in args:
+        torch._dynamo.mark_dynamic(arg, 0)
+
 with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
     compiled = torch.compile(f, fullgraph=True)
     compiled(*args)
     getattr(torch, device).synchronize()
-    print("APPLIED", counters["inductor"]["partitioned_scatter_applied"], flush=True)
+    print(
+        "APPLIED",
+        counters["inductor"]["partitioned_scatter_applied"],
+        "RUNTIME",
+        counters["inductor"]["partitioned_scatter_runtime_partitions"],
+        flush=True,
+    )
     (jdx if case == "multi_index_dim1" else idx).view(-1)[pos] = bad
     compiled(*args)
     getattr(torch, device).synchronize()
@@ -1522,13 +1532,15 @@ with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
             "TORCHINDUCTOR_COMPILE_THREADS": "1",
             "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1",
         }
-        for case in (
-            "index_put",
-            "index_put_i64_trunc",
-            "multi_index_dim0",
-            "multi_index_dim1",
-            "scatter_add",
-            "index_add_neg",
+        for case, exp_rt in (
+            ("index_put", 0),
+            ("index_put_dyn", 1),
+            ("index_put_i64_trunc", 0),
+            ("multi_index_dim0", 0),
+            ("multi_index_dim1", 0),
+            ("scatter_add", 0),
+            ("scatter_add_dyn", 1),
+            ("index_add_neg", 0),
         ):
             with self.subTest(case):
                 child = subprocess.run(
@@ -1538,7 +1550,9 @@ with config.patch(partitioned_scatter_enabled=True), torch.no_grad():
                     env=env,
                     timeout=180,
                 )
-                self.assertIn("APPLIED 1", child.stdout, child.stderr[-2000:])
+                self.assertIn(
+                    f"APPLIED 1 RUNTIME {exp_rt}", child.stdout, child.stderr[-2000:]
+                )
                 self.assertNotEqual(child.returncode, 0)
                 self.assertIn("index out of bounds", child.stderr)
 
@@ -1760,6 +1774,106 @@ class TestPartitionedScatterCudaMinimal(TestCase):
             counters["inductor"]["partitioned_scatter_applied_multi_index"], 1
         )
         self._assert_matches_fp64(f_masked, args, actual)
+
+    def test_dynamic_single_graph_zero_recompiles(self):
+        """Dynamic write counts use one symbolic-P graph with zero recompiles,
+        including under fail_on_recompile and strict mark_dynamic ranges, and
+        precompute the bounds-check size on the host (no FloorDiv in assert)."""
+        torch.manual_seed(0)
+
+        def f_1d(idx, src):
+            return torch.zeros(64, dtype=src.dtype).index_add_(0, idx, src)
+
+        def mk_1d(n):
+            return torch.randint(0, 64, (n,)), torch.randn(n)
+
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                counters.clear()
+                torch._dynamo.reset()
+                a0 = mk_1d(1 << 17)
+                for arg in a0:
+                    if strict:
+                        torch._dynamo.mark_dynamic(arg, 0, min=2, max=1 << 20)
+                    else:
+                        torch._dynamo.mark_dynamic(arg, 0)
+                with torch.no_grad():
+                    compiled = torch.compile(f_1d, fullgraph=True)
+                    out0, codes = run_and_get_code(compiled, *a0)
+                self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+                self.assertEqual(
+                    counters["inductor"]["partitioned_scatter_runtime_partitions"], 1
+                )
+                assert_lines = [
+                    line for line in codes[0].splitlines() if "device_assert" in line
+                ]
+                for line in assert_lines:
+                    self.assertNotIn("//", line)
+                self._assert_matches_fp64(f_1d, a0, out0)
+
+                torch._dynamo.reset()
+                a0 = mk_1d(1 << 17)
+                for arg in a0:
+                    if strict:
+                        torch._dynamo.mark_dynamic(arg, 0, min=2, max=1 << 20)
+                    else:
+                        torch._dynamo.mark_dynamic(arg, 0)
+                with torch.no_grad():
+                    compiled = torch.compile(f_1d, fullgraph=True)
+                    compiled(*a0)
+                with torch.compiler.set_stance("fail_on_recompile"), torch.no_grad():
+                    for n in (64, 4096, 32767, 32768, 1 << 18):
+                        args = mk_1d(n)
+                        self._assert_matches_fp64(f_1d, args, compiled(*args))
+
+    def test_dynamic_output_unbounded_skipped_and_bounded_capped(self):
+        torch.manual_seed(0)
+
+        def f(base, idx, src):
+            return torch.zeros_like(base).index_put_((idx,), src, accumulate=True)
+
+        def mk(rows, n):
+            return (
+                torch.empty(rows, 64),
+                torch.randint(0, rows, (n,)),
+                torch.randn(n, 64),
+            )
+
+        # Unbounded dynamic output is conservatively skipped to prevent OOM.
+        a0 = mk(64, 1 << 17)
+        for arg in a0:
+            torch._dynamo.mark_dynamic(arg, 0)
+        with torch.no_grad():
+            compiled = torch.compile(f, fullgraph=True)
+            self._assert_matches_fp64(f, a0, compiled(*a0))
+        self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 0)
+        self.assertEqual(
+            counters["inductor"]["partitioned_scatter_skipped_dynamic_output"], 1
+        )
+
+        # Bounded dynamic output within cap applies and scales P dynamically.
+        counters.clear()
+        torch._dynamo.reset()
+        a0 = mk(256, 1 << 19)
+        torch._dynamo.mark_dynamic(a0[0], 0, min=2, max=2048)
+        torch._dynamo.mark_dynamic(a0[1], 0)
+        torch._dynamo.mark_dynamic(a0[2], 0)
+        with config.patch(partitioned_scatter_max_buffer_mib=1), torch.no_grad():
+            compiled = torch.compile(f, fullgraph=True)
+            self._assert_matches_fp64(f, a0, compiled(*a0))
+            self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+            self.assertEqual(
+                counters["inductor"]["partitioned_scatter_runtime_partitions"], 1
+            )
+            with torch.compiler.set_stance("fail_on_recompile"):
+                for rows, n in (
+                    (64, 1 << 19),
+                    (1024, 1 << 19),
+                    (2048, 1 << 19),
+                    (64, 100),
+                ):
+                    args = mk(rows, n)
+                    self._assert_matches_fp64(f, args, compiled(*args))
 
     def test_platform_defaults(self):
         cuda = config._partitioned_scatter_cuda()
