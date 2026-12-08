@@ -784,6 +784,16 @@ bmm_shared_a: bool = Config(
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
 )
 
+# Experimental. Outside max-autotune, also try one Triton bmm config for small
+# BF16/FP16 matrices and keep it when it benchmarks faster than aten (see
+# CUDAMMTemplateConfigHeuristic). Only on compute capability 10.0 (B200, GB200),
+# where it was tuned. Once benchmarks on more models and GPUs are in, it becomes
+# the default or is removed.
+bmm_small_template: bool = Config(
+    default=False,
+    env_name_default="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
+)
+
 
 # Configures the maximum number of NVIDIA Universal GEMM (NVGEMM)
 # heuristic-ranked configs to profile per kernel family in max_autotune.
@@ -2853,6 +2863,14 @@ class triton:
     # If set to true, will skip some non-critical checks in the mix order reduction
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
+
+    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows with an
+    # outer reduction over B that keeps (G, F), such as a norm's weight gradient. It
+    # was tuned on B200 and runs only on NVIDIA GPUs. See
+    # Note [Mix-order reductions over row groups] in scheduler.py.
+    mix_order_reduction_row_groups = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
+    )
 
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.

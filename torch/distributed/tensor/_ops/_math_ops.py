@@ -149,7 +149,14 @@ def _infer_reduction_dims(
     if dims_arg is None:
         return None
     dims = cast(list[int], as_list(dims_arg))
-    if not dims and op.namespace != "prims" and op not in NON_LINEAR_BOOL_REDUCTION_OPS:
+    if not dims and op not in NON_LINEAR_BOOL_REDUCTION_OPS:
+        if op.namespace == "prims" and ndim > 0:
+            # Using meta functions to deduce semantic of empty dims:
+            # sum,amax,amin,var - reduce all dims
+            # prod - none
+            inp = torch.empty((1,) * ndim, device="meta")
+            if op(inp, []).ndim == ndim:
+                return dims
         return None
     dims = cast(list[int], normalize_dims(dims, ndim))
     if ndim == 0 and dims_arg in ([0], [-1]):
@@ -744,11 +751,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
     """
     Filter strategies to match the custom nonlinear-redux handler.
 
-    argminmax_handler computes from the runtime DTensor placements instead of
-    applying the normal redistribute_schema. It only materializes Partial inputs
-    and reduction-dim shards to Replicate, so sharding propagation must not pick
-    a target input spec that would require retargeting those placements to a
-    non-reduction shard.
+    The handler follows the target input layout on non-reduction dims and
+    materializes Partial inputs. On nonempty, backed reduction Shards it gathers
+    local extrema and indices into Replicate instead of gathering the full input,
+    so those mesh dims must not be retargeted to a non-reduction shard. Empty or
+    unbacked reduction shards and _StridedShard use full-input redistribution.
     """
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
