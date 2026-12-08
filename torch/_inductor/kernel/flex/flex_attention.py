@@ -1511,7 +1511,9 @@ def flex_attention_backward(*args, **kwargs):
         )
         hinted = None
         if backward_template is flex_attention_backward_template:
-            q_pids = CeilDiv(seq_len_q, cur_kernel_options["BLOCK_M2"]) * gqa_shared_heads
+            q_pids = (
+                CeilDiv(seq_len_q, cur_kernel_options["BLOCK_M2"]) * gqa_shared_heads
+            )
             num_pids = q_pids + CeilDiv(seq_len_kv, cur_kernel_options["BLOCK_N1"])
             num_programs = num_pids * Bq * Hkv
             hinted = _set_num_xccs(
