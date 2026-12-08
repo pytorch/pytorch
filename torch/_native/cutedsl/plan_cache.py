@@ -13,8 +13,9 @@ if TYPE_CHECKING:
 
 
 def cached_plan(cache: dict | LRUCache, key, build: Callable, *, op: str | None = None):
-    """Memoize build() by key, including None declines. When op is set, instrument
-    the miss-only build so every real compile emits TLParse data.
+    """Memoize build() by key, including None declines; when callers race, the first
+    stored plan wins. When op is set, instrument the miss-only build so every real
+    compile emits TLParse data.
     """
     plan = cache.get(key, _MISS)
     if plan is _MISS:
@@ -27,8 +28,8 @@ def cached_plan(cache: dict | LRUCache, key, build: Callable, *, op: str | None 
             )(build)()
         else:
             plan = build()
-        # Builds are unlocked; keep the first stored plan so racing callers share one
-        # compiled kernel instead of each holding its own.
+        # No lock here (some callers serialize their builds); keep the first stored plan
+        # so racing callers share one compiled kernel instead of each holding its own.
         plan = cache.setdefault(key, plan)
     return plan
 
