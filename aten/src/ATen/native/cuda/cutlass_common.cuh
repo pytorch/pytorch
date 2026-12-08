@@ -23,6 +23,15 @@ static constexpr bool cuda_arch_list_has(int lo, int hi) {
 #endif
 }
 
+// Whether some targeted arch gives the kernels of an arch family a body (see
+// the enable_*_kernel_for_* wrappers below); kernels for one major get no body
+// when compiled for another.
+static constexpr bool kBuiltSm8x = cuda_arch_list_has(800, 900);
+static constexpr bool kBuiltSm89 = cuda_arch_list_has(890, 900);
+static constexpr bool kBuiltSm90 = cuda_arch_list_has(900, 1000);
+static constexpr bool kBuiltSm100 = cuda_arch_list_has(1000, 1200);
+static constexpr bool kBuiltSm120 = cuda_arch_list_has(1200, 1300);
+
 [[noreturn]] inline void cutlass_arch_not_built(const char* op) {
   TORCH_CHECK(
       false,

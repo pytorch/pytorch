@@ -27,10 +27,6 @@
 
 namespace {
     enum class Activation{NONE, RELU, SILU};
-
-    // Only 8.x devices are supported at runtime (is_sm8x), so only 8.x code
-    // is reachable.
-    constexpr bool kBuiltForSm8x = at::cuda::detail::cuda_arch_list_has(800, 900);
 }
 #endif
 
@@ -517,7 +513,7 @@ Tensor two_four_sgemm_dispatch_layouts_bias_activation(
     const Tensor& tensor_a, const Tensor& tensor_b, const Tensor& tensor_c,
     const Tensor& meta, const std::string_view& activation) {
     // Perform dispatching.
-    if constexpr (kBuiltForSm8x && EnableActivationNone) {
+    if constexpr (at::cuda::detail::kBuiltSm8x && EnableActivationNone) {
         if (activation == "none") {
             return two_four_sgemm_dispatch_layouts_bias<
                 ElementInputA,
@@ -539,7 +535,7 @@ Tensor two_four_sgemm_dispatch_layouts_bias_activation(
                 meta);
         }
     }
-    if constexpr (kBuiltForSm8x && EnableActivationReLU) {
+    if constexpr (at::cuda::detail::kBuiltSm8x && EnableActivationReLU) {
         if (activation == "relu") {
             return two_four_sgemm_dispatch_layouts_bias<
                 ElementInputA,
@@ -561,7 +557,7 @@ Tensor two_four_sgemm_dispatch_layouts_bias_activation(
                 meta);
         }
     }
-    if constexpr (kBuiltForSm8x && EnableActivationSiLU) {
+    if constexpr (at::cuda::detail::kBuiltSm8x && EnableActivationSiLU) {
         if (activation == "silu") {
             return two_four_sgemm_dispatch_layouts_bias<
                 ElementInputA,
@@ -649,7 +645,8 @@ Tensor _sparse_semi_structured_linear(
     TORCH_CHECK(is_sm8x,
                 "_sparse_semi_structured_linear: Supported only on GPUs with "
                 "compute capability 8.x");
-    if constexpr (!kBuiltForSm8x) {
+    // Only 8.x devices are supported (is_sm8x), so only 8.x kernels are reachable.
+    if constexpr (!at::cuda::detail::kBuiltSm8x) {
         at::cuda::detail::cutlass_arch_not_built("_sparse_semi_structured_linear");
     }
 

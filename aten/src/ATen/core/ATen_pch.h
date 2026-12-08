@@ -125,13 +125,10 @@
 #include <c10/util/TypeTraits.h>
 #include <c10/util/UniqueVoidPtr.h>
 #include <c10/util/accumulate.h>
-#include <c10/util/bit_cast.h>
 #include <c10/util/bits.h>
 #include <c10/util/complex.h>
-#include <c10/util/floating_point_utils.h>
 #include <c10/util/intrusive_ptr.h>
 #include <c10/util/irange.h>
-#include <c10/util/llvmMathExtras.h>
 #include <c10/util/python_stub.h>
 #include <c10/util/qint32.h>
 #include <c10/util/qint8.h>
@@ -140,7 +137,6 @@
 #include <c10/util/quint8.h>
 #include <c10/util/safe_numerics.h>
 #include <c10/util/string_utils.h>
-#include <c10/util/string_view.h>
 #include <c10/util/typeid.h>
 
 #include <ATen/StorageUtils.h>

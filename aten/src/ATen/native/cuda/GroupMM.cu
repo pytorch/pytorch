@@ -48,11 +48,24 @@ C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wunused-but-set-variable")
 namespace {
 using Strides = at::cuda::detail::Strides; // std::array<int64_t, 3>;
 
-// Whether some targeted arch gives the sm90 / sm100 kernels a body (see the
-// enable_*_kernel_for_* wrappers); kernels for one major get no body when
-// compiled for another.
-constexpr bool kBuiltSm90 = at::cuda::detail::cuda_arch_list_has(900, 1000);
-constexpr bool kBuiltSm100 = at::cuda::detail::cuda_arch_list_has(1000, 1200);
+using at::cuda::detail::kBuiltSm90;
+using at::cuda::detail::kBuiltSm100;
+
+enum class DeviceArch { None, Sm90, Sm100 };
+
+// The arch to dispatch to on the current device, or None if its kernels were
+// not built.
+DeviceArch built_device_arch() {
+  const cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
+  const int major = properties != nullptr ? properties->major : 0;
+  if (major == 9 && kBuiltSm90) {
+    return DeviceArch::Sm90;
+  }
+  if ((major == 10 || major == 11) && kBuiltSm100) {
+    return DeviceArch::Sm100;
+  }
+  return DeviceArch::None;
+}
 
 template <typename ArchTag, bool PONGOr2SM, typename TB_M, typename TB_N, typename TB_K>
 struct Schedule {
@@ -349,13 +362,10 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
   //       ((M >= 2048 && K >= 2048) || (M >= 2048 && N >= 2048) ||
   //        (K >= 2048 && N >= 2048));
   bool small = (M <= 128 || N <= 128);
-  cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
-  const bool sm9x = properties != nullptr && properties->major == 9;
-  const bool sm10x = properties != nullptr && properties->major == 10;
-  const bool sm11x = properties != nullptr && properties->major == 11;
+  const DeviceArch arch = built_device_arch();
 
-  if (sm10x || sm11x) {
-    if constexpr (kBuiltSm100) {
+  if constexpr (kBuiltSm100) {
+    if (arch == DeviceArch::Sm100) {
       if (small){
         bf16bf16_grouped_gemm_impl_sm90_sm100<
           cutlass::arch::Sm100,
@@ -377,8 +387,9 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
       }
       return;
     }
-  } else if (sm9x) {
-    if constexpr (kBuiltSm90) {
+  }
+  if constexpr (kBuiltSm90) {
+    if (arch == DeviceArch::Sm90) {
       if(small) {
         bf16bf16_grouped_gemm_impl_sm90_sm100<
           cutlass::arch::Sm90,
@@ -448,8 +459,7 @@ void bf16bf16_grouped_mm(
 
 bool bf16bf16_grouped_mm_built_for_device() {
 #if defined(BUILD_GG_KERNEL)
-  const int major = at::cuda::getCurrentDeviceProperties()->major;
-  return major == 9 ? kBuiltSm90 : (major == 10 || major == 11) && kBuiltSm100;
+  return built_device_arch() != DeviceArch::None;
 #else
   return false;
 #endif

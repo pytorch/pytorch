@@ -952,23 +952,21 @@ void dispatch_fp8_rowwise_kernel_on_sm(
         false, "Rowwise scaling is not currently supported on your device");
   }
 
-  // Only instantiate a path if some targeted arch gives its kernels a body
-  // (see the enable_*_kernel_for_* wrappers and CUTLASS's per-arch guards).
-  using at::cuda::detail::cuda_arch_list_has;
+  // Only instantiate a path if some targeted arch gives its kernels a body.
   if (sm9x) {
-    if constexpr (cuda_arch_list_has(900, 1000)) {
+    if constexpr (at::cuda::detail::kBuiltSm90) {
       return dispatch_fp8_rowwise_kernel_on_cluster_size_and_transpose<
         /*ArchTag=*/cutlass::arch::Sm90,
         Types...>(XQ, WQ, x_scale, w_scale, bias, out);
     }
   } else if (sm10x || sm11x) {
-    if constexpr (cuda_arch_list_has(1000, 1200)) {
+    if constexpr (at::cuda::detail::kBuiltSm100) {
       return dispatch_fp8_rowwise_kernel_on_cluster_size_and_transpose<
         /*ArchTag=*/cutlass::arch::Sm100,
         Types...>(XQ, WQ, x_scale, w_scale, bias, out);
     }
   } else if (sm12x) {
-    if constexpr (cuda_arch_list_has(1200, 1300)) {
+    if constexpr (at::cuda::detail::kBuiltSm120) {
       // sm12x doesn't have multicast feature
       return handle_transposition<
         /*ClusterShape=*/cute::Shape<cute::_1, cute::_1, cute::_1>,
@@ -977,7 +975,7 @@ void dispatch_fp8_rowwise_kernel_on_sm(
         Types...>(XQ, WQ, x_scale, w_scale, bias, out);
     }
   } else {
-    if constexpr (cuda_arch_list_has(890, 900)) {
+    if constexpr (at::cuda::detail::kBuiltSm89) {
       return dispatch_fp8_rowwise_kernel_sm89<Types...>(
           XQ, WQ, x_scale, w_scale, bias, out);
     }
