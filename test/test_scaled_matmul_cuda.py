@@ -23,7 +23,6 @@ from torch.nn.functional import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_cuda import (
-    IS_SM12X,
     IS_SM10X,
     IS_SM90,
     _get_torch_cuda_version,
@@ -96,6 +95,28 @@ from torch._inductor.utils import infer_scale_swizzle
 
 
 _IS_CUDA_SM8X = False
+
+
+def _mxfp4_sm12x_supported(device):
+    if torch.version.hip or torch.device(device).type != "cuda":
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    architectures = set(torch.cuda.get_arch_list())
+    if capability == (12, 0):
+        return bool(architectures & {"sm_120a", "sm_120f"})
+    if capability == (12, 1):
+        return bool(architectures & {"sm_121a", "sm_121f", "sm_120f"})
+    return False
+
+
+def _mxfp4_sm12x_needs_skip(device):
+    return (
+        not torch.version.hip
+        and torch.device(device).type == "cuda"
+        and torch.cuda.get_device_capability(device)[0] == 12
+        and not _mxfp4_sm12x_supported(device)
+    )
+
 
 if TEST_CUDA:
     _IS_CUDA_SM8X = torch.cuda.get_device_capability(0)[0] == 8
@@ -2758,8 +2779,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         lambda p: (p['recipe'] == 'nvfp4' or p['recipe'] == 'mxfp4') and p['fast_accum'],
     )
     @decorateIf(
-        unittest.skip('MXFP4 on CUDA only supported on B200/B300'),
-        lambda p: p['recipe'] == 'mxfp4' and IS_SM12X,
+        unittest.skip('MXFP4 on SM12x requires a compatible CUDA build image'),
+        lambda p: p['recipe'] == 'mxfp4' and _mxfp4_sm12x_needs_skip(p['device']),
     )
     @decorateIf(
         unittest.skip('fast_accum not supported on XPU, skipping'),
@@ -2794,8 +2815,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if (recipe == "nvfp4" or recipe == "mxfp4") and fast_accum:
             raise unittest.SkipTest("fast_accum not supported in nvfp4/mxfp4 cublas gemm, skipping")
-        if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
+        if recipe == "mxfp4" and _mxfp4_sm12x_needs_skip(device):
+            raise unittest.SkipTest("MXFP4 on SM12x requires a compatible CUDA build image")
         if "xpu" in device:
             if fast_accum:
                 raise unittest.SkipTest("fast_accum not supported on XPU, skipping")
@@ -3062,8 +3083,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         expected[0, :] = expected[:, 1] = float("nan")
         self.assertEqual(out, expected, equal_nan=True)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM or IS_WINDOWS, mx_skip_msg)
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("recipe", ["mxfp8", "mxfp4", "nvfp4"])
+    @decorateIf(
+        unittest.skip(mx_skip_msg),
+        lambda p: IS_WINDOWS and not (p['recipe'] == 'mxfp4' and _mxfp4_sm12x_supported(p['device'])),
+    )
     @decorateIf(
         unittest.skip('Error messages test not supported on XPU, skipping'),
         lambda p: 'xpu' in p['device'],
@@ -3073,16 +3098,16 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         lambda p: p['recipe'] == 'nvfp4' and torch.version.hip and not rocm_nvfp4_supported(),
     )
     @decorateIf(
-        unittest.skip('MXFP4 on CUDA only supported on B200/B300'),
-        lambda p: p['recipe'] == 'mxfp4' and IS_SM12X,
+        unittest.skip('MXFP4 on SM12x requires a compatible CUDA build image'),
+        lambda p: p['recipe'] == 'mxfp4' and _mxfp4_sm12x_needs_skip(p['device']),
     )
     def test_blockwise_mxfp8_nvfp4_mxfp4_error_messages(self, device, recipe) -> None:
         if "xpu" in device:
             raise unittest.SkipTest("Error messages test not supported on XPU, skipping")
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
-        if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
+        if recipe == "mxfp4" and _mxfp4_sm12x_needs_skip(device):
+            raise unittest.SkipTest("MXFP4 on SM12x requires a compatible CUDA build image")
         M, K, N = (1024, 512, 2048)
         BLOCK_SIZE_K = 16 if recipe == "nvfp4" else 32
         BLOCK_SIZE_MN = 128
@@ -3415,8 +3440,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         lambda p: p['recipe'] == 'nvfp4' and torch.version.hip and not rocm_nvfp4_supported(),
     )
     @decorateIf(
-        unittest.skip('MXFP4 on CUDA only supported on B200/B300'),
-        lambda p: p['recipe'] == 'mxfp4' and IS_SM12X,
+        unittest.skip('MXFP4 on SM12x requires a compatible CUDA build image'),
+        lambda p: p['recipe'] == 'mxfp4' and _mxfp4_sm12x_needs_skip(p['device']),
     )
     @decorateIf(
         unittest.skip('MXFP4 is not supported on MPS'),
@@ -3425,8 +3450,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     def test_blockwise_nvfp4_mxfp4_compile(self, device, recipe) -> None:
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
-        if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
+        if recipe == "mxfp4" and _mxfp4_sm12x_needs_skip(device):
+            raise unittest.SkipTest("MXFP4 on SM12x requires a compatible CUDA build image")
         if "mps" in device and recipe == "mxfp4":
             raise unittest.SkipTest("MXFP4 is not supported on MPS")
 
