@@ -288,6 +288,20 @@ class TestAutocastDevice(TestCase):
             loss = res.mean()
             loss.backward()
 
+    @onlyAccelerator
+    def test_autocast_boxed_cpu_cat_stack(self, device):
+        unit = torch.jit.CompilationUnit(
+            "def boxed_cat_stack(a: Tensor, b: Tensor) -> Tensor:\n"
+            "    c = torch.cat([a, b], 0)\n"
+            "    return torch.stack([c, c], 0)\n"
+        )
+        a = torch.randn(1, device="cpu")
+        b = torch.randn(1, device="cpu")
+        with torch.autocast(device_type=device, enabled=True):
+            result = unit.boxed_cat_stack(a, b)
+        c = torch.cat([a, b], 0)
+        self.assertEqual(result, torch.stack([c, c], 0))
+
     @skipCPUIf(
         not torch.backends.mkldnn.is_available()
         or not torch.ops.mkldnn._is_mkldnn_bf16_supported(),
