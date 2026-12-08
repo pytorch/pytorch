@@ -1381,7 +1381,16 @@ class TensorVariable(VariableTracker):
             return None
 
         source = TensorPropertySource(self.source, TensorProperty.STORAGE_OFFSET)
-        install_guard(source.make_guard(GuardBuilder.EQUALS_MATCH))
+        install_guard(
+            source.make_guard(GuardBuilder.EQUALS_MATCH),
+            recompile_hint=(
+                "Dynamo guards this tensor's storage offset because it "
+                "traced a storage_offset() call whose result may affect "
+                "calculations or control flow. Even empty views can have "
+                "different offsets if their slices start at different "
+                "positions, so a later empty view can fail this guard."
+            ),
+        )
         return ConstantVariable.create(storage_offset, source=source)
 
     def _method_size_stride(
@@ -1781,6 +1790,12 @@ class TensorVariable(VariableTracker):
         TODO: Support non-leaf tensors by fixing .grad access on non-leaf in Dynamo.
         """
         if not config.trace_autograd_ops:
+            if (
+                tx.parent is not None
+                and tx.should_compile_partial_graph()
+                and not tx.maybe_has_backedge()
+            ):
+                tx.output._check_requires_grad_intermediate_outputs([self], tx)
             unimplemented(
                 gb_type="Unsupported Tensor.backward() call",
                 context=f"call_method {self} backward {gradient} {retain_graph} {create_graph} {inputs}",
