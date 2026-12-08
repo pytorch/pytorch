@@ -6113,8 +6113,8 @@ class AutogradFunctionApplyVariable(VariableTracker):
         #           (*grads_for_existing_outputs, *saved_tensors)
         #      This ensures the counts and ordering match the new fwd_graph
         #      output structure. Each gradient is named grad_<fwd output> and
-        #      each saved tensor intermediate_<saved value>, so `%grad_a` and
-        #      `%grad_b` are the (unused) gradients for `a` and `b`.
+        #      each saved tensor intermediate_<its bwd placeholder name>, so
+        #      `%grad_a` and `%grad_b` are the (unused) gradients for `a` and `b`.
         #
         # This alignment ensures that the synthesized autograd.Function follows
         # PyTorch’s forward/backward calling convention and that all required
@@ -6167,10 +6167,11 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # Once we identify these saved tensors, we must also locate their
         # corresponding forward-graph proxies so that the forward graph can return
         # these tensors as part of its output signature.
+        saved_bwd_graph_inputs: list[torch.fx.Node] = []
         extra_fwd_output_nodes = []
         for fwd_proxy, bwd_inner_proxy in bwd_freevars.items():
             # For backward, its easy, just get the node from bwd_inner_proxy
-            rewired_bwd_graph_inputs.append(bwd_inner_proxy.node)
+            saved_bwd_graph_inputs.append(bwd_inner_proxy.node)
 
             # For the fwd_proxy, it could be a proxy from the outer graph, or it
             # could be an intermediate.
@@ -6194,23 +6195,23 @@ class AutogradFunctionApplyVariable(VariableTracker):
         fwd_graph.output(new_fwd_graph_outputs)
         fwd_graph.lint()
 
-        # Now lets change the bwd graph. Name each placeholder after the fwd
-        # value it carries: grad_<fwd output> for the gradients and
-        # intermediate_<saved value> for the tensors saved for backward.
+        # Now lets change the bwd graph. Gradients are named grad_<fwd output>
+        # and saved tensors intermediate_<bwd placeholder name>.
         new_graph = torch.fx.Graph()
         env = {}
 
-        num_grads = len(fwd_graph_body_outputs)
-        for i, node in enumerate(rewired_bwd_graph_inputs):
-            if i < num_grads:
-                new_node = new_graph.placeholder(f"grad_{fwd_output_nodes[i].name}")
-            else:
-                if node is None:
-                    raise AssertionError(f"Expected a saved tensor at bwd input {i}")
-                new_node = new_graph.placeholder(f"intermediate_{node.name}")
+        for fwd_output_node, node in zip(
+            fwd_output_nodes, rewired_bwd_graph_inputs, strict=True
+        ):
+            new_node = new_graph.placeholder(f"grad_{fwd_output_node.name}")
             if node is not None:
                 new_node.meta = copy.copy(node.meta)
                 env[node] = new_node
+
+        for node in saved_bwd_graph_inputs:
+            new_node = new_graph.placeholder(f"intermediate_{node.name}")
+            new_node.meta = copy.copy(node.meta)
+            env[node] = new_node
 
         for node in bwd_graph.nodes:
             if node.op == "placeholder":
