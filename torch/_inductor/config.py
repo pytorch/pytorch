@@ -784,6 +784,16 @@ bmm_shared_a: bool = Config(
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
 )
 
+# Experimental. Outside max-autotune, also try one Triton bmm config for small
+# BF16/FP16 matrices and keep it when it benchmarks faster than aten (see
+# CUDAMMTemplateConfigHeuristic). Only on compute capability 10.0 (B200, GB200),
+# where it was tuned. Once benchmarks on more models and GPUs are in, it becomes
+# the default or is removed.
+bmm_small_template: bool = Config(
+    default=False,
+    env_name_default="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
+)
+
 
 # Configures the maximum number of NVIDIA Universal GEMM (NVGEMM)
 # heuristic-ranked configs to profile per kernel family in max_autotune.
@@ -1034,7 +1044,7 @@ def use_autoheuristic(name: str) -> bool:
     if hasattr(autoheuristic_use, name):
         attr = getattr(autoheuristic_use, name)
         if attr is None:
-            return torch._inductor.config.deterministic
+            return torch._inductor.config.deterministic_mode_enabled()
         return attr
     else:
         # For test compatibility with non-standard ops (e.g. "test", "foo" used in tests)
@@ -1318,8 +1328,20 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics.  WARNING: Expect perf hit in this mode.
+# if we know they affect numerics. False does not opt out when deterministic
+# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
+
+
+def deterministic_mode_enabled() -> bool:
+    """Whether ``deterministic`` is set or deterministic algorithms are enabled
+    for the current OS thread.
+    """
+    return (
+        torch._inductor.config.deterministic
+        or torch.are_deterministic_algorithms_enabled()
+    )
+
 
 # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
 batch_invariant = os.getenv("TORCHINDUCTOR_BATCH_INVARIANT") == "1"
@@ -1757,10 +1779,13 @@ def decide_compile_threads() -> int:
     Here are the precedence to decide compile_threads
     1. User can override it by TORCHINDUCTOR_COMPILE_THREADS.  One may want to disable async compiling by
        setting this to 1 to make pdb happy.
-    2. Set to 1 if it's win32 platform
-    3. decide by the number of CPU cores
+    2. Set to 1 on win32 unless it is a ROCm build with Triton
+    3. Set to 1 in fbcode unless parallel compile is enabled internally.
+    4. Decide by the number of CPU cores, capped at 32 (8 on Windows).
     """
     import logging
+
+    from torch.utils._triton import has_triton_package
 
     # Defined locally so install_config_module doesn't try to parse
     # as a config option.
@@ -1769,9 +1794,9 @@ def decide_compile_threads() -> int:
     if "TORCHINDUCTOR_COMPILE_THREADS" in os.environ:
         compile_threads = int(os.environ["TORCHINDUCTOR_COMPILE_THREADS"])
         log.info("compile_threads set to %d via env", compile_threads)
-    elif sys.platform == "win32":
+    elif sys.platform == "win32" and not (torch.version.hip and has_triton_package()):
         compile_threads = 1
-        log.info("compile_threads set to 1 for win32")
+        log.info("compile_threads set to 1 for win32 without ROCm and triton")
     elif is_fbcode() and not parallel_compile_enabled_internally():
         compile_threads = 1
         log.info("compile_threads set to 1 in fbcode")
@@ -1779,7 +1804,9 @@ def decide_compile_threads() -> int:
         cpu_count = torch._utils.cpu_count()
         if not cpu_count:
             raise AssertionError(f"expected nonzero cpu_count, got {cpu_count}")
-        compile_threads = min(32, cpu_count)
+        # Windows spawns each worker (no fork CoW) at ~1.1 GB commit, which unified-memory GPUs share.
+        max_threads = 8 if torch._utils.IS_WINDOWS else 32
+        compile_threads = min(max_threads, cpu_count)
         log.info("compile_threads set to %d", compile_threads)
 
     return compile_threads
@@ -2494,6 +2521,14 @@ class triton:
     # Synchronize after every kernel launch, to help pinpoint bugs
     debug_sync_kernel = False
 
+    # Extends CUDA graph kernel tracing with nn.Module FQN (fully qualified name)
+    # annotations on a best-effort basis. Requires cuda-python and CUDA >= 13.1.
+    # Covers fused pointwise/reduction, Triton template and extern kernels;
+    # combo/foreach, mix-order reduction and user-defined Triton kernels are
+    # left unannotated.
+    # Python wrapper only (not cpp_wrapper or fx_wrapper).
+    cudagraph_kernel_annotations: bool = False
+
     # Always load full blocks (rather than broadcasting inside the block)
     dense_indexing = False
 
@@ -2829,6 +2864,14 @@ class triton:
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
 
+    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows with an
+    # outer reduction over B that keeps (G, F), such as a norm's weight gradient. It
+    # was tuned on B200 and runs only on NVIDIA GPUs. See
+    # Note [Mix-order reductions over row groups] in scheduler.py.
+    mix_order_reduction_row_groups = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10
@@ -2837,6 +2880,12 @@ class triton:
     mix_order_reduction_allow_multi_stages = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ALLOW_MULTI_STAGES", "1")
         == "1"
+    )
+
+    # Load values that repeat over runs of reduction elements once per run in
+    # mix-order kernels. See Note [Reduction run loads] in codegen/triton.py.
+    mix_order_reduction_run_loads = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_RUN_LOADS", "0") == "1"
     )
 
     # Fuse staged reduction pipelines, including block reductions and
@@ -3288,10 +3337,18 @@ class cuda(cutlass):
 
     # Compile-time TunableOp integration for GEMMs, on both backends TunableOp
     # supports: hipBLASLt on ROCm and cuBLASLt on CUDA. "tune" tunes GEMMs during
-    # autotuning and records the solutions, including a range of sizes of the
-    # dynamic dim; "reuse" instead borrows the nearest recorded shape, benchmarks
-    # it against the default kernel, and records the winner. Run as separate
-    # passes: "tune" builds the results file, "reuse" consumes it.
+    # autotuning and records the solutions; with autotune_tunableop_ladder it
+    # also tunes a range of sizes of each GEMM's dynamic dim, the traced shape
+    # among them. A GEMM it skips (ladder off, static, several dynamic symbols,
+    # dynamic K, a non-dense operand, an operand still flexible at lowering, an
+    # unsupported choice, a CPU winner, an unbacked dim with no user hint, the
+    # layout-conflict fallback) is covered only with PYTORCH_TUNABLEOP_ENABLED
+    # set, by max-autotune benchmarking the aten choice here or a later run.
+    # Tuning happens while lowering, so a warm FxGraphCache or AOTAutogradCache
+    # hit tunes nothing at all: a tune pass needs a cold cache, or
+    # force_disable_caches. "reuse" instead borrows the nearest
+    # recorded shape, benchmarks it against the default, and records the
+    # winner. Run as separate passes: "tune" writes, "reuse" reads.
     # Taken as given: tunableop._mode() normalizes the value and warns on
     # unknown values, for env and patched values alike.
     autotune_tunableop_mode: Literal["off", "tune", "reuse"] = cast(
@@ -3301,9 +3358,18 @@ class cuda(cutlass):
 
     # Seconds allowed per GEMM for compile-time TunableOp work. hipBLASLt tuning
     # can hang, which subprocess isolation alone does not fix, so the wait is
-    # bounded.
+    # bounded. Set below about a minute only the traced shape is tuned: a rung
+    # needs a slice big enough to be a fair trial rather than a timeout.
     autotune_tunableop_timeout: float = float(
         os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_TIMEOUT", "900")
+    )
+
+    # Whether "tune" mode also tunes a ladder of sizes of each GEMM's dynamic
+    # dim. It gives runtime a chance of an exact hit on a size the compile never
+    # saw, and is nearly all of the tuning cost. Off, Inductor submits nothing:
+    # only PYTORCH_TUNABLEOP_ENABLED covers it, via max-autotune or a later run.
+    autotune_tunableop_ladder: bool = (
+        os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_LADDER", "1") == "1"
     )
 
 

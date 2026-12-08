@@ -37,7 +37,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_CUBLASLT_MNK4, PLATFORM_SUPPORTS_FLASH_ATTENTION, PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM53OrLater, SM80OrLater, SM90OrLater, PLATFORM_SUPPORTS_MXFP8_CAST, with_tf32_off, TEST_CUDNN,
+    SM53OrLater, SM80OrLater, PLATFORM_SUPPORTS_MXFP8_CAST, with_tf32_off, TEST_CUDNN,
     _get_torch_cuda_version,
 )
 from torch.testing._internal.common_quantized import (
@@ -723,6 +723,19 @@ def sample_inputs_equal(op, device, dtype, requires_grad, **kwargs):
         yield SampleInput(lhs, args=(rhs,), broadcasts_input=broadcasts_input)
         if shape_lhs == shape_rhs:
             yield SampleInput(lhs, args=(lhs.clone().detach_(),))
+
+
+def error_inputs_equal(op_info, device, **kwargs):
+    if torch.device(device).type == "cpu":
+        return
+    # Shape mismatch and empty inputs must not short-circuit the device check,
+    # and 0-dim CPU tensors are not exempt from it (unlike in TensorIterator ops)
+    err_msg = "same device|not on the expected device"
+    for lhs_shape, rhs_shape in (((S,), (S,)), ((S,), (M,)), ((S, S), (S,)), ((0,), (0,)), ((), ())):
+        lhs = make_tensor(lhs_shape, device=device, dtype=torch.float32)
+        rhs = make_tensor(rhs_shape, device="cpu", dtype=torch.float32)
+        yield ErrorInput(SampleInput(lhs, args=(rhs,)), error_regex=err_msg)
+        yield ErrorInput(SampleInput(rhs, args=(lhs,)), error_regex=err_msg)
 
 
 def sample_inputs_jiterator(op, device, dtype, requires_grad, **kwargs):
@@ -4877,7 +4890,7 @@ def sample_inputs_rms_norm(opinfo, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_rms_norm_cutedsl(opinfo, device, dtype, requires_grad, **kwargs):
     # Shapes chosen to land on the quack/cutedsl override's supported path:
-    # fp16/bf16/fp32, SM 9.x/10.x, rank >= 2.
+    # fp16/bf16/fp32, arch in rmsnorm_impl.py's _SUPPORTED_ARCHES, rank >= 2.
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     cases = (
         ((8, 128), (128,), {'eps': 1e-5}),
@@ -5793,22 +5806,23 @@ def sample_inputs_flydsl_topk(op_info, device, dtype, requires_grad, **kwargs):
         )
 
 
-def _topk_deterministic(*args, **kwargs):
-    prior = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.use_deterministic_algorithms(True)
-        return torch.topk(*args, **kwargs)
-    finally:
-        torch.use_deterministic_algorithms(prior)
+def _with_deterministic_algorithms(test):
+    @wraps(test)
+    def wrapper(*args, **kwargs):
+        with torch.deterministic_policy("error"):
+            return test(*args, **kwargs)
+
+    return wrapper
 
 
-def _topk_method_deterministic(self, *args, **kwargs):
-    prior = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.use_deterministic_algorithms(True)
-        return self.topk(*args, **kwargs)
-    finally:
-        torch.use_deterministic_algorithms(prior)
+def _deterministic_topk_opinfo(variant_test_name, *, decorators, **kwargs):
+    # Scope the test, not the op: fullgraph tests must be able to trace topk.
+    return OpInfo(
+        "topk", op=torch.topk, method_variant=torch.Tensor.topk,
+        variant_test_name=variant_test_name,
+        decorators=[*decorators, _with_deterministic_algorithms],
+        **kwargs,
+    )
 
 
 def _topk_dsl_skips(availability_decorator):
@@ -7796,11 +7810,9 @@ def sample_inputs_frexp(op_info, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_isin(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    # isin has two paths based on the size of elements and test_elements.
-    # if elements.numel() < 10 * pow(test_elements.numel(), 0.145):
+    # isin brute-forces the first sample and sorts the second
     yield SampleInput(make_arg((L,)), args=(make_arg((S,)),))
-    # else:
-    yield SampleInput(make_arg((S,)), args=(make_arg((L,)),))
+    yield SampleInput(make_arg((4096,)), args=(make_arg((4096,)),))
 
 def sample_inputs_masked_scatter(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
@@ -13966,6 +13978,7 @@ op_db: list[OpInfo] = [
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32, torch.int8, torch.bool),
            ref=lambda input, other: (input == other).all(),
            sample_inputs_func=sample_inputs_equal,
+           error_inputs_func=error_inputs_equal,
            supports_autograd=False,
            supports_tracing=False,
            ),
@@ -18340,16 +18353,17 @@ op_db: list[OpInfo] = [
            error_inputs_func=partial(error_inputs_narrow_narrow_copy, is_narrow=False, is_ref=False),
            skips=(
                # https://github.com/pytorch/pytorch/issues/84577
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning'),
+               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out',
+                            excluded_device_types=['xpu']),
+               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning',
+                            excluded_device_types=['xpu']),
                # Could not run 'aten::narrow_copy.out' with arguments from the 'CUDA' backend
-               # torch-xpu-ops/issues/2309
                DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_meta_outplace',
-                            device_type=('cuda', 'xpu')),
+                            device_type='cuda'),
                DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_meta_outplace',
-                            device_type=('cuda', 'xpu')),
+                            device_type='cuda'),
                DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_symbolic_meta_outplace',
-                            device_type=('cuda', 'xpu')),
+                            device_type='cuda'),
            )),
     OpInfo('view_copy',
            dtypes=all_types_and_complex_and(torch.bool, torch.bfloat16, torch.float16),
@@ -21310,7 +21324,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
            check_inplace_batched_forward_grad=False,
            sample_inputs_func=sample_inputs_transpose_swapdims,
            skips=(
-               DecorateInfo(unittest.expectedFailure, 'TestDTensorOps', 'test_dtensor_op_db'),
                DecorateInfo(
                    unittest.expectedFailure,
                    'TestJit',
@@ -22340,15 +22353,13 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
         sample_inputs_func=sample_inputs_grid_sampler_2d,
         supports_forward_ad=True,
         supports_gradgrad=True,
-        gradcheck_nondet_tol=1e-15,
+        gradcheck_nondet_tol=GRADCHECK_NONDET_TOL,
         skips=(
             DecorateInfo(slowTest, 'TestDecomp', 'test_comprehensive', dtypes=(torch.float32, torch.float64),
                          active_if=IS_WINDOWS),
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=2e-5, rtol=2e-6),
                                             torch.float16: tol(atol=5e-3, rtol=4e-3)}),
                          "TestConsistency", "test_output_grad_match", device_type="mps"),
-            # https://github.com/pytorch/pytorch/issues/131079
-            DecorateInfo(unittest.skip, "TestBwdGradients", "test_fn_grad", device_type="cuda", dtypes=(torch.float64,), active_if=TEST_WITH_ROCM or TEST_WITH_TORCHINDUCTOR),
             # https://github.com/pytorch/pytorch/issues/179743
             DecorateInfo(unittest.skip, "TestJit", "test_variant_consistency_jit", device_type="cuda", dtypes=(torch.float32,), active_if=IS_LINUX),
             DecorateInfo(unittest.skip, "TestBwdGradients", "test_fn_gradgrad", device_type="xpu"),
@@ -23238,6 +23249,9 @@ dsl_ops_by_dsl.setdefault('triton', []).append(
 )
 
 if "cutedsl" in dsl_ops_by_dsl:
+    from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _cutedsl_arches
+    from torch._native.utils.capability import _arch_ok
+
     dsl_ops_by_dsl["cutedsl"].append(
         OpInfo(
             "nn.functional.quantize_tensor",
@@ -23300,7 +23314,8 @@ if "cutedsl" in dsl_ops_by_dsl:
             sample_inputs_func=sample_inputs_rms_norm_cutedsl,
             decorators=[
                 onlyCUDA,
-                skipCUDAIf(not SM90OrLater, "cutedsl rms_norm override requires SM90+"),
+                skipCUDAIf(not (TEST_CUDA and _arch_ok(torch.cuda.current_device(), _cutedsl_arches)),
+                           f"cutedsl rms_norm override requires SM major in {_cutedsl_arches}"),
             ],
             skips=(
                 # test_dtypes probes every dtype and expects the listed set
@@ -23357,10 +23372,8 @@ if "cutedsl" in dsl_ops_by_dsl:
             ),
             **{k: v for k, v in _cutedsl_topk_kwargs.items() if k != "skips"},
         ),
-        OpInfo(
-            "topk", op=_topk_deterministic,
-            variant_test_name="cutedsl_optimized_deterministic",
-            method_variant=_topk_method_deterministic,
+        _deterministic_topk_opinfo(
+            "cutedsl_optimized_deterministic",
             **_cutedsl_topk_kwargs,
         ),
     ])
@@ -23521,10 +23534,8 @@ if "flydsl" in dsl_ops_by_dsl:
             variant_test_name="flydsl_optimized",
             **_flydsl_topk_kwargs,
         ),
-        OpInfo(
-            "topk", op=_topk_deterministic,
-            variant_test_name="flydsl_optimized_deterministic",
-            method_variant=_topk_method_deterministic,
+        _deterministic_topk_opinfo(
+            "flydsl_optimized_deterministic",
             **_flydsl_topk_kwargs,
         ),
     ])
