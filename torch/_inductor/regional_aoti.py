@@ -770,13 +770,14 @@ def capture_region_inputs(
     NOT_REACHED.
 
     All captured calls of a region must be able to share one artifact, which
-    is compiled from the first call. Each later call must have the same pytree
-    structure (keyword arguments compared by name), the same tensors repeated
-    at the same positions, and for each tensor the same dtype, device,
-    ``requires_grad``, rank and layout (memory format, or exact strides); on
-    GPU it must be 16-byte aligned if the first call is. Sizes and non-tensor
-    values are left to ``torch.export``'s input guards when the region is
-    exported. A region that breaks this falls back (``status`` FALLBACK,
+    is compiled from the first call. Calls are compared as ``forward`` binds
+    them: defaults filled in, and an argument passed by position or by keyword
+    counts the same. Each later call must have the same pytree structure, the
+    same tensors repeated at the same positions, and for each tensor the same
+    dtype, device, ``requires_grad``, rank and layout (memory format, or exact
+    strides); on GPU it must be 16-byte aligned if the first call is. Sizes
+    and non-tensor values are left to ``torch.export``'s input guards when the
+    region is exported. A region that breaks this falls back (``status`` FALLBACK,
     ``failure_stage`` CAPTURE, ``error`` says which call and input differ)
     without affecting other regions.
 
@@ -885,6 +886,27 @@ def capture_region_inputs(
 # ---------------------------------------------------------------------------
 # Input contract across captured calls
 # ---------------------------------------------------------------------------
+def _bind_call(module: nn.Module, args, kwargs) -> inspect.BoundArguments:
+    """Bind one call to ``module.forward``, filling in default values."""
+    bound = inspect.signature(module.forward).bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound
+
+
+def _call_inputs(
+    module: nn.Module, args, kwargs
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """``(args, kwargs)`` of one call in a canonical form.
+
+    Defaults are filled in, arguments passed by keyword to positional
+    parameters move to ``args``, and ``kwargs`` are in name order. Calls that
+    ``forward`` sees the same way get the same form, and the compiled package
+    receives its inputs in the order it was exported with.
+    """
+    bound = _bind_call(module, args, kwargs)
+    return bound.args, dict(sorted(bound.kwargs.items()))
+
+
 def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
     """``(path, leaf)`` pairs of ``(args, kwargs)`` in pytree flatten order."""
     pairs: list[tuple[str, Any]] = []
@@ -959,8 +981,9 @@ def _tensor_identity_pattern(leaves: list[Any]) -> tuple[int, ...]:
 def _validate_captured_calls(region: RegionResult) -> None:
     """Raise ``AOTIRegionCaptureError`` unless every captured call matches the first.
 
-    Sizes and non-tensor values are not compared: ``torch.export``'s input
-    guards check them when the region is exported.
+    Calls are compared in the form ``_call_inputs`` gives them. Sizes and
+    non-tensor values are not compared: ``torch.export``'s input guards check
+    them when the region is exported.
     """
 
     def fail(call_index: int, reason: str) -> NoReturn:
@@ -969,7 +992,7 @@ def _validate_captured_calls(region: RegionResult) -> None:
         )
 
     def flatten(args, kwargs):
-        kwargs = dict(sorted(kwargs.items()))
+        args, kwargs = _call_inputs(region.module, args, kwargs)
         _, spec = pytree.tree_flatten((args, kwargs), is_leaf=_is_input_leaf)
         return spec, _leaves_with_paths(args, kwargs)
 
@@ -1019,22 +1042,14 @@ class _FunctionalRegion(nn.Module):
         )
 
 
-def _bind_call(region: RegionResult, args, kwargs) -> inspect.BoundArguments:
-    """Bind one captured call to ``forward``, filling in default values."""
-    bound = inspect.signature(region.module.forward).bind(*args, **kwargs)
-    bound.apply_defaults()
-    return bound
-
-
-def _functional_inputs(
-    region: RegionResult, bound: inspect.BoundArguments
-) -> dict[str, Any]:
-    """Keyword inputs of ``_FunctionalRegion`` for one bound call."""
+def _functional_inputs(module: nn.Module, args, kwargs) -> dict[str, Any]:
+    """Keyword inputs of ``_FunctionalRegion`` for one call of ``module``."""
+    args, kwargs = _call_inputs(module, args, kwargs)
     return {
-        "params": {n: p.detach() for n, p in region.module.named_parameters()},
-        "buffers": {n: b.detach() for n, b in region.module.named_buffers()},
-        "args": bound.args,
-        "kwargs": bound.kwargs,
+        "params": {n: p.detach() for n, p in module.named_parameters()},
+        "buffers": {n: b.detach() for n, b in module.named_buffers()},
+        "args": args,
+        "kwargs": kwargs,
     }
 
 
@@ -1073,10 +1088,9 @@ def _functional_dynamic_shapes(
             f"Region {region.fqn!r} has dynamic_shapes for {sorted(user)!r}, "
             "which are not arguments of its forward"
         )
-    state = _functional_inputs(region, bound)
     return {
-        "params": dict.fromkeys(state["params"]),
-        "buffers": dict.fromkeys(state["buffers"]),
+        "params": dict.fromkeys(n for n, _ in region.module.named_parameters()),
+        "buffers": dict.fromkeys(n for n, _ in region.module.named_buffers()),
         "args": tuple(args_spec),
         "kwargs": kwargs_spec,
     }
@@ -1088,29 +1102,41 @@ def _export_region(region: RegionResult) -> torch.export.ExportedProgram:
     Every other captured call is then checked against the exported program's
     input guards, which cover sizes (static, or in a dynamic dimension's
     range, with dimensions that share a ``Dim`` equal) and non-tensor values.
-    Raises ``AOTIRegionExportError`` if export fails or a captured call breaks
-    a guard.
+    The region is exported in eval mode, the only mode in which its package
+    runs; the mode of every submodule is restored afterwards. Raises
+    ``AOTIRegionExportError`` if export fails or a captured call breaks a
+    guard.
     """
-    first = _bind_call(region, *region.captured_calls[0])
+    module = region.module
+    first_args, first_kwargs = region.captured_calls[0]
+    inputs = _functional_inputs(module, first_args, first_kwargs)
+    dynamic_shapes = _functional_dynamic_shapes(
+        region, _bind_call(module, first_args, first_kwargs)
+    )
+    modes = [(m, m.training) for m in module.modules()]
+    module.eval()
     try:
         ep = torch.export.export(
-            _FunctionalRegion(region.module),
+            _FunctionalRegion(module),
             (),
-            _functional_inputs(region, first),
-            dynamic_shapes=_functional_dynamic_shapes(region, first),
+            inputs,
+            dynamic_shapes=dynamic_shapes,
             strict=False,
         )
     except Exception as e:
         raise AOTIRegionExportError(
             f"Region {region.fqn!r} failed to export: {e}"
         ) from e
+    finally:
+        for m, training in modes:
+            m.training = training
 
     for call_index, call in enumerate(region.captured_calls[1:], 2):
-        inputs = _functional_inputs(region, _bind_call(region, *call))
+        inputs = _functional_inputs(module, *call)
         try:
-            _, spec = ep._get_flat_args_with_check((), inputs)
-            if spec != ep.call_spec.in_spec:
+            if pytree.tree_structure(((), inputs)) != ep.call_spec.in_spec:
                 raise ValueError("the argument pytree differs from call 1")
+            ep._get_flat_args_with_check((), inputs)
         except Exception as e:
             raise AOTIRegionExportError(
                 f"Region {region.fqn!r} call {call_index} does not satisfy the "

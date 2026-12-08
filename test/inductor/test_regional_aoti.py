@@ -1515,9 +1515,33 @@ class RegionContractTest(TestCase):
         )
         self.assertIsNone(region.error)
 
+    def test_positional_and_keyword_calls_are_accepted(self):
+        class Block(nn.Module):
+            def forward(self, x, mask=None, scale=1.0):
+                return x
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = Block()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, x, mask):
+                self.block(x, mask=mask)
+                self.block(x, mask, 1.0)
+                return self.block(x=x, mask=mask)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(2))
+        )
+
+        self.assertIsNone(region.error)
+
     def test_keyword_order_at_the_call_site_is_accepted(self):
         class Block(nn.Module):
-            def forward(self, *, x, y):
+            def forward(self, *, x, y, **extra):
                 return x + y
 
         class Model(nn.Module):
@@ -1529,7 +1553,7 @@ class RegionContractTest(TestCase):
                 regional_aoti.mark_region(shared)
 
             def forward(self, x, y):
-                return self.left(x=x, y=y) + self.right(y=y, x=x)
+                return self.left(x=x, y=y, a=x, b=y) + self.right(b=y, a=x, y=y, x=x)
 
         model = Model()
         (region,) = regional_aoti._find_marked_regions(model)
@@ -1540,39 +1564,42 @@ class RegionContractTest(TestCase):
         self.assertIsNone(region.error)
 
 
+def _captured_region(block, *calls, config=None):
+    """Mark ``block``, call it once per ``(args, kwargs)`` and capture it."""
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = block
+            regional_aoti.mark_region(block, config=config)
+
+        def forward(self):
+            for args, kwargs in calls:
+                out = self.block(*args, **kwargs)
+            return out
+
+    model = Model()
+    (region,) = regional_aoti._find_marked_regions(model)
+    regional_aoti.capture_region_inputs(model, [region], ())
+    if region.error is not None:
+        raise region.error
+    return region
+
+
+def _package_inputs(region, *args, **kwargs):
+    """Inputs of a region's exported program or package for one call."""
+    return regional_aoti._functional_inputs(region.module, args, kwargs)
+
+
 class RegionExportTest(TestCase):
     """Regions export from their first captured call and compile with AOTInductor."""
 
     hw_classification = HardwareClassification.GENERIC
 
-    def _captured_region(self, block, *calls, config=None):
-        """Mark ``block``, call it once per ``(args, kwargs)`` and capture."""
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.block = block
-                regional_aoti.mark_region(block, config=config)
-
-            def forward(self):
-                for args, kwargs in calls:
-                    out = self.block(*args, **kwargs)
-                return out
-
-        model = Model()
-        (region,) = regional_aoti._find_marked_regions(model)
-        regional_aoti.capture_region_inputs(model, [region], ())
-        self.assertIsNone(region.error)
-        return region
-
-    def _inputs(self, region, *args, **kwargs):
-        bound = regional_aoti._bind_call(region, args, kwargs)
-        return regional_aoti._functional_inputs(region, bound)
-
     def test_export_passes_region_state_as_inputs(self):
         block = nn.Linear(4, 4)
         x = torch.randn(2, 4)
-        region = self._captured_region(block, ((x,), {}))
+        region = _captured_region(block, ((x,), {}))
 
         ep = regional_aoti._export_region(region)
 
@@ -1580,7 +1607,7 @@ class RegionExportTest(TestCase):
             {spec.kind for spec in ep.graph_signature.input_specs},
             {torch.export.graph_signature.InputKind.USER_INPUT},
         )
-        inputs = self._inputs(region, x)
+        inputs = _package_inputs(region, x)
         self.assertEqual(set(inputs["params"]), {"weight", "bias"})
         self.assertEqual(ep.module()(**inputs), block(x))
 
@@ -1598,7 +1625,7 @@ class RegionExportTest(TestCase):
             }
         )
         small, large = torch.ones(2, 3), torch.ones(5, 3)
-        region = self._captured_region(
+        region = _captured_region(
             Block(),
             ((small, small), {"scale": 2.0, "e": small}),
             ((large, large), {"scale": 2.0, "e": large}),
@@ -1615,7 +1642,7 @@ class RegionExportTest(TestCase):
                 return x * scale
 
         batch = torch.export.Dim("batch", min=1, max=8)
-        region = self._captured_region(
+        region = _captured_region(
             Block(),
             ((torch.ones(2, 3),), {}),
             config=RegionConfig(dynamic_shapes={"x": {0: batch}}),
@@ -1624,10 +1651,10 @@ class RegionExportTest(TestCase):
         ep = regional_aoti._export_region(region)
 
         x = torch.ones(5, 3)
-        self.assertEqual(ep.module()(**self._inputs(region, x)), x * 2.0)
+        self.assertEqual(ep.module()(**_package_inputs(region, x)), x * 2.0)
 
     def test_captured_call_with_a_different_pytree_is_rejected(self):
-        region = self._captured_region(nn.Identity(), (({"a": torch.ones(2)},), {}))
+        region = _captured_region(nn.Identity(), (({"a": torch.ones(2)},), {}))
         region.captured_calls.append((({"b": torch.ones(2)},), {}))
         with self.assertRaisesRegex(
             regional_aoti.AOTIRegionExportError,
@@ -1649,7 +1676,7 @@ class RegionExportTest(TestCase):
                 return x + extra.t * extra.n + table["w"]
 
         batch = torch.export.Dim("batch", min=1, max=8)
-        region = self._captured_region(
+        region = _captured_region(
             Block(),
             (
                 (torch.ones(2, 3), Extra(torch.ones(3), 2), {"w": torch.ones(3)}),
@@ -1662,9 +1689,40 @@ class RegionExportTest(TestCase):
 
         self.assertEqual(len(ep.range_constraints), 1)
 
+    def test_region_is_exported_in_eval_mode(self):
+        block = nn.Sequential(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout(0.5))
+        region = _captured_region(block, ((torch.randn(8, 4),), {}))
+        block[1].eval()
+
+        ep = regional_aoti._export_region(region)
+
+        self.assertEqual(
+            [m.training for m in block.modules()], [True, True, False, True]
+        )
+        block.eval()
+        x = torch.randn(8, 4)
+        with torch.no_grad():
+            self.assertEqual(ep.module()(**_package_inputs(region, x)), block(x))
+
+    def test_variadic_keywords_in_any_order_are_accepted(self):
+        class Block(nn.Module):
+            def forward(self, x, **extra):
+                return x + 2 * extra["a"] + 3 * extra["b"]
+
+        x, a, b = torch.ones(2), torch.full((2,), 10.0), torch.full((2,), 100.0)
+        region = _captured_region(
+            Block(), ((x,), {"a": a, "b": b}), ((x,), {"b": b, "a": a})
+        )
+
+        ep = regional_aoti._export_region(region)
+
+        self.assertEqual(
+            ep.module()(**_package_inputs(region, x, b=b, a=a)), x + 2 * a + 3 * b
+        )
+
     def test_dynamic_shapes_for_an_unknown_argument_are_rejected(self):
         batch = torch.export.Dim("batch", min=1, max=8)
-        region = self._captured_region(
+        region = _captured_region(
             nn.Identity(),
             ((torch.ones(2),), {}),
             config=RegionConfig(dynamic_shapes={"y": {0: batch}}),
@@ -1681,7 +1739,7 @@ class RegionExportTest(TestCase):
                 return x.sum() + y.sum() * n
 
         batch = torch.export.Dim("batch", min=1, max=8)
-        return self._captured_region(
+        return _captured_region(
             Block(),
             ((torch.ones(2, 3), torch.ones(2, 3), 2), {}),
             (second, {}),
@@ -1725,62 +1783,15 @@ class RegionExportTest(TestCase):
             def forward(self, x):
                 return x if x.sum() > 0 else -x
 
-        region = self._captured_region(Block(), ((torch.ones(2),), {}))
+        region = _captured_region(Block(), ((torch.ones(2),), {}))
         with self.assertRaisesRegex(
             regional_aoti.AOTIRegionExportError, "Region 'block' failed to export"
         ) as caught:
             regional_aoti._export_region(region)
         self.assertIsNotNone(caught.exception.__cause__)
 
-    def test_compiled_region_runs_each_batch_size(self):
-        block = nn.Linear(4, 4)
-        batch = torch.export.Dim("batch", min=1, max=16)
-        region = self._captured_region(
-            block,
-            ((torch.randn(2, 4),), {}),
-            config=RegionConfig(dynamic_shapes={"input": {0: batch}}),
-        )
-        ep = regional_aoti._export_region(region)
-        package_path = os.path.join(
-            self.enterContext(tempfile.TemporaryDirectory()), "block.pt2"
-        )
-
-        path = regional_aoti._compile_region(region, ep, package_path)
-
-        self.assertEqual(region.artifact_path, path)
-        runner = torch._inductor.aoti_load_package(path)
-        for size in (1, 7):
-            x = torch.randn(size, 4)
-            self.assertEqual(runner(**self._inputs(region, x)), block(x))
-
-    def test_compiled_region_updates_state_in_place(self):
-        class Block(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("count", torch.zeros(()))
-
-            def forward(self, x):
-                self.count.add_(1)
-                return x + self.count
-
-        block = Block()
-        region = self._captured_region(block, ((torch.ones(2),), {}))
-        ep = regional_aoti._export_region(region)
-        package_path = os.path.join(
-            self.enterContext(tempfile.TemporaryDirectory()), "block.pt2"
-        )
-        runner = torch._inductor.aoti_load_package(
-            regional_aoti._compile_region(region, ep, package_path)
-        )
-        block.count.zero_()
-
-        out = runner(**self._inputs(region, torch.ones(2)))
-
-        self.assertEqual(block.count, torch.tensor(1.0))
-        self.assertEqual(out, torch.full((2,), 2.0))
-
     def test_compile_failure_is_wrapped(self):
-        region = self._captured_region(
+        region = _captured_region(
             nn.Identity(),
             ((torch.ones(2),), {}),
             config=RegionConfig(inductor_configs={"no_such_option": 1}),
@@ -1796,6 +1807,71 @@ class RegionExportTest(TestCase):
         ):
             regional_aoti._compile_region(region, ep, package_path)
         self.assertIsNone(region.artifact_path)
+
+
+class RegionCompileTest(TestCase):
+    """Compiled region packages match eager on every device."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _compile(self, region):
+        package_path = os.path.join(
+            self.enterContext(tempfile.TemporaryDirectory()), "block.pt2"
+        )
+        ep = regional_aoti._export_region(region)
+        path = regional_aoti._compile_region(region, ep, package_path)
+        self.assertEqual(region.artifact_path, path)
+        return torch._inductor.aoti_load_package(path)
+
+    def test_compiled_region_runs_each_batch_size(self, device):
+        block = nn.Linear(4, 4, device=device)
+        batch = torch.export.Dim("batch", min=1, max=16)
+        region = _captured_region(
+            block,
+            ((torch.randn(2, 4, device=device),), {}),
+            config=RegionConfig(dynamic_shapes={"input": {0: batch}}),
+        )
+
+        runner = self._compile(region)
+
+        for size in (1, 7):
+            x = torch.randn(size, 4, device=device)
+            self.assertEqual(runner(**_package_inputs(region, x)), block(x))
+
+    def test_region_captured_in_training_mode_compiles_for_eval(self, device):
+        block = nn.Sequential(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout(0.5)).to(
+            device
+        )
+        region = _captured_region(block, ((torch.randn(8, 4, device=device),), {}))
+
+        runner = self._compile(region)
+
+        block.eval()
+        running_mean = block[1].running_mean.clone()
+        x = torch.randn(8, 4, device=device)
+        with torch.no_grad():
+            self.assertEqual(runner(**_package_inputs(region, x)), block(x))
+        self.assertEqual(block[1].running_mean, running_mean)
+
+    def test_compiled_region_updates_state_in_place(self, device):
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("count", torch.zeros((), device=device))
+
+            def forward(self, x):
+                self.count.add_(1)
+                return x + self.count
+
+        block = Block()
+        region = _captured_region(block, ((torch.ones(2, device=device),), {}))
+        runner = self._compile(region)
+        block.count.zero_()
+
+        out = runner(**_package_inputs(region, torch.ones(2, device=device)))
+
+        self.assertEqual(block.count, torch.tensor(1.0, device=device))
+        self.assertEqual(out, torch.full((2,), 2.0, device=device))
 
 
 class RegionCaptureCUDATest(TestCase):
@@ -1864,6 +1940,7 @@ class RegionCaptureCUDATest(TestCase):
 instantiate_parametrized_tests(RegionCaptureTest)
 instantiate_parametrized_tests(RegionContractTest)
 instantiate_parametrized_tests(RegionExportTest)
+instantiate_device_type_tests(RegionCompileTest, globals())
 instantiate_device_type_tests(RegionCaptureCUDATest, globals(), only_for="cuda")
 
 
