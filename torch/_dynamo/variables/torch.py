@@ -65,6 +65,7 @@ from ..device_interface import (
     get_registered_device_interfaces,
 )
 from ..exc import (
+    CompileOnOneRankUnsupported,
     raise_observed_exception,
     raise_type_error,
     unimplemented,
@@ -209,7 +210,6 @@ supported_ctx_manager_classes = dict.fromkeys(
         torch.cpu.amp.autocast_mode.autocast,
         torch.cuda.amp.autocast_mode.autocast,
         torch.cuda.use_mem_pool,
-        torch.cuda.use_mem_pool.__wrapped__,  # type: ignore[attr-defined]
         torch.fx.traceback.annotate,
         torch.fx.traceback.annotate.__wrapped__,  # type: ignore[attr-defined]
         torch.fx.traceback._dynamo_region_activation_memory_budget,
@@ -763,10 +763,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 return ctx.call_function(tx, args, kwargs)
             else:
                 return GradModeVariable.create(tx, False)
-        elif self.value in (
-            torch.cuda.use_mem_pool,
-            torch.cuda.use_mem_pool.__wrapped__,  # type: ignore[attr-defined]
-        ):
+        elif self.value is torch.cuda.use_mem_pool:
             unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
             if unexpected_kwargs:
                 raise_type_error(
@@ -1982,6 +1979,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 and tf_state.in_torch_function_mode()
             ):
                 return VariableTracker.build(tx, True)
+            if not tf_state.torch_function_subclass_enabled:
+                return VariableTracker.build(tx, False)
             elems = (
                 unpack_iterable(tx, args[0])
                 if len(args) == 1 and isinstance(args[0], TupleVariable)
@@ -3119,7 +3118,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         hints=[*graph_break_hints.SUPPORTABLE],
                     )
 
-                stream_var = tx.symbolic_stream_state.cur_stream(device)
+                stream_var = tx.symbolic_stream_state.cur_stream(device, tx=tx)
                 stream_variable_cls = _get_stream_variable_cls(self.value)
                 if stream_variable_cls is not None and not isinstance(
                     stream_var, stream_variable_cls
@@ -3132,7 +3131,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         source=stream_var.source,
                     )
                 return stream_var
-            except Unsupported:
+            except (CompileOnOneRankUnsupported, Unsupported):
                 raise
             except Exception as e:
                 unimplemented(
@@ -3319,6 +3318,10 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     "to assert that all elements are true.",
                 )
 
+            predicate_is_constant = predicate_vt.is_python_constant()
+            if predicate_is_constant and predicate_vt.as_python_constant() is True:
+                return ConstantVariable.create(None)
+
             message_eager = None
             message_graph_arg = None
             # Realize a possible LazyVariableTracker so the exact-type checks
@@ -3377,7 +3380,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         ],
                     )
 
-            if predicate_vt.is_python_constant():
+            if predicate_is_constant:
                 if predicate_vt.as_python_constant():
                     return ConstantVariable.create(None)
                 msg = (
@@ -3495,6 +3498,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             args: list[VariableTracker],
             kwargs: dict[str, VariableTracker],
             fn: Callable[[int], int | None],
+            device_type: str = "cuda",
         ) -> VariableTracker:
             if len(args) != 1 or kwargs:
                 raise_type_error(
@@ -3504,7 +3508,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             torch_source = ImportSource("torch")
             install_guard(torch_source.make_guard(GuardBuilder.ID_MATCH))
             current_device_source = CallFunctionNoArgsSource(
-                AttrSource(AttrSource(torch_source, "cuda"), "current_device")
+                AttrSource(AttrSource(torch_source, device_type), "current_device")
             )
             install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
             arg = args[0].as_python_constant()
@@ -3515,7 +3519,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 (arg,),
                 {},
             )
-            tx.output.add_cleanup_hook(lambda: torch.cuda.set_device(prev))
+            device_module = torch.get_device_module(device_type)
+            tx.output.add_cleanup_hook(lambda: device_module.set_device(prev))
             return VariableTracker.build(tx, prev)
 
         @register(torch.cuda._exchange_device)
@@ -3538,6 +3543,28 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         ) -> VariableTracker:
             return exchange_device_helper(
                 tx, list(args), kwargs, torch.cuda._maybe_exchange_device
+            )
+
+        @register(torch.xpu._exchange_device)
+        def handle_xpu_exchange_device(
+            self,
+            tx: "InstructionTranslatorBase",
+            *args: VariableTracker,
+            **kwargs: VariableTracker,
+        ) -> VariableTracker:
+            return exchange_device_helper(
+                tx, list(args), kwargs, torch.xpu._exchange_device, "xpu"
+            )
+
+        @register(torch.xpu._maybe_exchange_device)
+        def handle_xpu_maybe_exchange_device(
+            self,
+            tx: "InstructionTranslatorBase",
+            *args: VariableTracker,
+            **kwargs: VariableTracker,
+        ) -> VariableTracker:
+            return exchange_device_helper(
+                tx, list(args), kwargs, torch.xpu._maybe_exchange_device, "xpu"
             )
 
         @register(torch._dynamo.decorators.override_optimization_hint)
