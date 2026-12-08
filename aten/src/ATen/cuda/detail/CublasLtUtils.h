@@ -338,16 +338,7 @@ inline uint32_t getAlignment(uintptr_t address) {
   }
 }
 
-template <typename T>
-bool CublasltGetAlgoConfigAttribute(
-    const cublasLtMatmulAlgo_t* algo,
-    cublasLtMatmulAlgoConfigAttributes_t attr,
-    T* value) {
-  size_t written = 0;
-  return cublasLtMatmulAlgoConfigGetAttribute(
-             algo, attr, value, sizeof(T), &written) == CUBLAS_STATUS_SUCCESS;
-}
-
+#ifndef USE_EXP_CUDA
 // cuBLASLt before 13.6.0.2 (CTK 13.3.1) rounds A @ B to the output dtype before
 // the bias epilogue of Split-K algorithms. cublasLtGetVersion() does not report
 // the build number, so 13.6.0.x is treated as unfixed and only >= 13.6.1 is
@@ -356,6 +347,7 @@ inline bool cublasLtNeedsSplitKBiasWorkaround() {
   static const bool needed = cublasLtGetVersion() < 130601;
   return needed;
 }
+#endif
 #endif
 
 template <typename T, typename C_Dtype = T>

@@ -17,7 +17,6 @@ from torch.testing._internal.common_device_type import (
     dtypesIfCUDA,
     dtypesIfXPU,
     dtypesIfMPS,
-    expectedFailureCUDA,
     expectedFailureMPS,
     expectedFailureMPSComplex,
     instantiate_device_type_tests,
@@ -576,6 +575,17 @@ class TestUnaryUfuncs(TestCase):
             res_check = gen_tensor([21, 456])
             self.assertEqual(res, res_check)
 
+    @dtypes(torch.float32)
+    def test_round_decimals_rounding_boundaries(self, device, dtype):
+        for decimals, values, expected in [
+            (1, [0.25, 1.45], [0.2, 1.4]),
+            (-2, [250.0, 1949.9999], [200.0, 1900.0]),
+            (-1, [15.0, 1234.0], [20.0, 1230.0]),
+        ]:
+            x = torch.tensor(values, device=device, dtype=dtype)
+            expected = torch.tensor(expected, device=device, dtype=dtype)
+            self.assertEqual(torch.round(x, decimals=decimals), expected, atol=0, rtol=0)
+
     @dtypes(torch.cdouble)
     def test_complex_edge_values(self, device, dtype):
         # sqrt Test Reference: https://github.com/pytorch/pytorch/pull/47424
@@ -1095,17 +1105,17 @@ class TestUnaryUfuncs(TestCase):
         out.backward(torch.ones_like(inputTensor))
         self.assertEqual(inputTensor.grad, expetedTensor)
 
-    # The CUDA kernel computes in scalar_t, rounding after every operation
-    @expectedFailureCUDA
+    @parametrize("op", ["sigmoid", "tanh"])
     @dtypes(torch.half, torch.bfloat16)
-    def test_sigmoid_backward_reduced_precision(self, device, dtype):
+    def test_activation_backward_reduced_precision(self, device, dtype, op):
         # Should be computed in float and rounded once. 1027 elements cover
         # the vectorized loop and the scalar tail.
         grad = torch.randn(1027, device=device).to(dtype)
-        out = torch.rand(1027, device=device).to(dtype)
-        expected = (grad.float() * (1 - out.float()) * out.float()).to(dtype)
-        actual = torch.ops.aten.sigmoid_backward(grad, out)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
+        out = getattr(torch, op)(torch.randn(1027, device=device)).to(dtype)
+        g, y = grad.float(), out.float()
+        expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
+        actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
+        self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
 
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
