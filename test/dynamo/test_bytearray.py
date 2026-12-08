@@ -6,6 +6,7 @@ Ported from CPython's Lib/test/test_bytes.py (BaseBytesTest class).
 
 import operator
 import sys
+import unittest
 
 import torch
 import torch._dynamo
@@ -807,6 +808,68 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             b.rfind(b"i", None, None, None)
 
     @make_dynamo_test
+    def test_startswith(self):
+        b = self.type2test(b"hello")
+        self.assertFalse(self.type2test().startswith(b"anything"))
+        self.assertTrue(b.startswith(b"hello"))
+        self.assertTrue(b.startswith(b"hell"))
+        self.assertFalse(b.startswith(b"hello!"))
+        self.assertFalse(b.startswith(b"ha"))
+        self.assertTrue(b.startswith(self.type2test(b"he")))
+        self.assertTrue(b.startswith((b"x", b"he")))
+        self.assertFalse(b.startswith((b"x", b"y")))
+        self.assertTrue(b.startswith(b"ll", 2))
+        self.assertFalse(b.startswith(b"llo", 2, 4))
+        self.assertTrue(b.startswith(b"lo", -2))
+        self.assertTrue(b.startswith(b"", 5))
+        self.assertFalse(b.startswith(b"", 6))
+        self.assertEqual(b, b"hello")
+        with self.assertRaisesRegex(TypeError, "bytes or a tuple of bytes"):
+            b.startswith([b"h"])
+        with self.assertRaisesRegex(TypeError, "bytes or a tuple of bytes"):
+            b.startswith("h")
+        with self.assertRaisesRegex(
+            TypeError,
+            r"startswith\(\) takes at least 1 argument \(0 given\)"
+            r"|startswith expected at least 1 argument, got 0",
+        ):
+            b.startswith()
+
+    @make_dynamo_test
+    def test_endswith(self):
+        b = self.type2test(b"hello")
+        self.assertFalse(self.type2test().endswith(b"anything"))
+        self.assertTrue(b.endswith(b"hello"))
+        self.assertTrue(b.endswith(b"llo"))
+        self.assertFalse(b.endswith(b"whello"))
+        self.assertFalse(b.endswith(b"no"))
+        self.assertTrue(b.endswith(self.type2test(b"lo")))
+        self.assertTrue(b.endswith((b"x", b"lo")))
+        self.assertFalse(b.endswith((b"x", b"y")))
+        self.assertTrue(b.endswith(b"ll", 0, 4))
+        self.assertFalse(b.endswith(b"lo", 0, -1))
+        self.assertTrue(b.endswith(b"he", -5, 2))
+        self.assertEqual(b, b"hello")
+        with self.assertRaisesRegex(TypeError, "bytes or a tuple of bytes"):
+            b.endswith([b"o"])
+        with self.assertRaisesRegex(
+            TypeError,
+            r"endswith\(\) takes at most 3 arguments \(4 given\)"
+            r"|endswith expected at most 3 arguments, got 4",
+        ):
+            b.endswith(b"o", None, None, None)
+
+    def test_input_bytearray_startswith_endswith(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(ba, x):
+            return ba.startswith(b"ab"), ba.endswith((b"z", b"bc")), x + 1
+
+        x = torch.ones(1)
+        self.assertEqual(fn(bytearray(b"abc"), x), (True, True, x + 1))
+        self.assertEqual(fn(bytearray(b"xyz"), x), (False, True, x + 1))
+        self.assertEqual(fn(bytearray(b"cab"), x), (False, False, x + 1))
+
+    @make_dynamo_test
     def test_splitlines(self):
         b = self.type2test(b"a\r\nb\nc\rd")
         self.assertEqual(
@@ -1348,6 +1411,42 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             bytearray.maketrans(b"a", b"xy")
 
     @make_dynamo_test
+    def test_fromhex(self):
+        b = bytearray([0x1A, 0x2B, 0x30])
+        self.assertEqual(bytearray.fromhex(""), bytearray())
+        self.assertEqual(bytearray.fromhex("1a2B30"), b)
+        self.assertEqual(bytearray.fromhex("  1A 2B  30   "), b)
+        self.assertEqual(bytearray.fromhex(" 1A\n2B\t30\v"), b)
+        self.assertIs(type(bytearray.fromhex("00")), bytearray)
+        with self.assertRaisesRegex(TypeError, "takes exactly one argument"):
+            bytearray.fromhex()
+        with self.assertRaisesRegex(TypeError, "must be str"):
+            bytearray.fromhex(1)
+        if sys.version_info >= (3, 14):
+            # gh-129349: 3.14 accepts ASCII bytes-like input.
+            self.assertEqual(bytearray.fromhex(b"1B"), bytearray(b"\x1b"))
+        else:
+            with self.assertRaisesRegex(TypeError, "must be str, not bytes"):
+                bytearray.fromhex(b"1B")
+        with self.assertRaisesRegex(ValueError, "at position 3"):
+            bytearray.fromhex("12 x4 56")
+        # The message for an odd digit count differs between 3.13 and 3.14.
+        with self.assertRaisesRegex(ValueError, r"fromhex\(\) arg"):
+            bytearray.fromhex("a")
+
+    def test_fromhex_result_is_mutable(self):
+        def f(s, x):
+            b = bytearray.fromhex(s)
+            b.append(0xFF)
+            b[0] = 0
+            return b, x + 1
+
+        compiled = torch.compile(f, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for s in ("1a2b", "ff 00 10"):
+            self.assertEqual(compiled(s, x), f(s, x))
+
+    @make_dynamo_test
     def test_translate(self):
         b = self.type2test(b"hello")
         self.assertEqual(b.translate(_rosetta), b"helle")
@@ -1640,6 +1739,41 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(*args)
         self.assertEqual(torch.compile(fn, backend="eager")(*args), fn(*args))
+
+    @unittest.skipIf(sys.version_info < (3, 12), "__buffer__ needs Python 3.12+")
+    @parametrize("method", ["removeprefix", "removesuffix", "strip", "split"])
+    def test_buffer_subclass_arg_graph_break(self, method):
+        # A str subclass is traced as a constant, but its __buffer__ is user
+        # code. It must run on every call, not once at trace time.
+        calls = []
+        state = {"payload": b"he"}
+
+        class BufferStr(str):
+            __slots__ = ()
+
+            def __buffer__(self, flags):
+                calls.append(None)
+                return memoryview(state["payload"])
+
+        def fn(ba, arg, t):
+            return getattr(ba, method)(arg), t + 1
+
+        ba, t = bytearray(b"hello"), torch.ones(1)
+        arg = BufferStr("x")
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            f"Dynamo does not know how to trace method `{method}` of class `bytearray`",
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(ba, arg, t)
+
+        torch._dynamo.reset()
+        opt_fn = torch.compile(fn, backend="eager")
+        for payload in (b"he", b"lo"):
+            state["payload"] = payload
+            calls.clear()
+            self.assertEqual(opt_fn(ba, arg, t), fn(ba, arg, t))
+            # Once in the compiled call and once in the eager call.
+            self.assertEqual(len(calls), 2)
 
     def test_zfill_expandtabs_returns_new_bytearrays(self):
         def f(ba, x):
