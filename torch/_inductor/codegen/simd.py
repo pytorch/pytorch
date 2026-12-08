@@ -3133,10 +3133,10 @@ class _DualIndexDtypePlan(NamedTuple):
 
     # The int32 version is valid when this holds.
     int32_condition: sympy.Expr
-    # For each kernel of the launch, whether its int32 fit is unknown. Those kernels
-    # get int32 indexing in the int32 version and int64 indexing in the int64
-    # version. The others, which only a combo kernel can have (e.g. a static
-    # sub-kernel), get the index dtype chosen from their sizes in both versions.
+    # For each kernel of the launch, whether its int32 fit is unknown:
+    # - unknown: int32 indexing in the int32 version, int64 in the int64 version.
+    # - known (only a sub-kernel of a combo kernel, e.g. a static one): the same
+    #   index dtype in both versions, chosen from its sizes.
     unknown: list[bool]
     # The hints to build the int64 version with.
     int64_hints: dict[sympy.Symbol, int] | None
