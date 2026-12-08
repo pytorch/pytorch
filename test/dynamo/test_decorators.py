@@ -216,6 +216,33 @@ class DecoratorTests(PytreeRegisteringTestCase):
 
         self.assertEqual(len(hook_calls), 2)
 
+    def test_compiled_graph_wrapped_module_runs_hooks(self):
+        # Same as above, but the backend returns a non-Module wrapper around a
+        # Module whose forward does not go through __call__.
+        hook_calls = []
+
+        class Inner(torch.nn.Module):
+            def __init__(self, gm):
+                super().__init__()
+                self.gm = gm
+
+            def forward(self, *args):
+                return self.gm.forward(*args)
+
+        def backend(gm, example_inputs):
+            inner = Inner(gm)
+            inner.register_forward_hook(lambda *args: hook_calls.append(1))
+            return torch._dynamo.disable(inner, recursive=False)
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
+
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
             pass
