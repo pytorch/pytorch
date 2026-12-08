@@ -22,6 +22,7 @@ file(GLOB HEADERONLY_HEADERS CONFIGURE_DEPENDS
     core/**/*.h
     cpu/**/*.h
     cpu/vec/**/*.h
+    cpu/vec/vec128/zarch/*.h
     cuda/*.h
     cuda/detail/*.h
     macros/*.h

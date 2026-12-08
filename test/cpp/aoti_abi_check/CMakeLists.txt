@@ -36,6 +36,9 @@ set(AOTI_ABI_CHECK_TEST_SRCS
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_typelist.cpp
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_typetraits.cpp
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec.cpp
+  ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128.cpp
+  ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128_float_neon.cpp
+  ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128_reduced_precision_neon.cpp
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec_half.cpp
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_zmath.cpp
 )
@@ -43,6 +46,9 @@ set(AOTI_ABI_CHECK_TEST_SRCS
 # The below are tests that require CPU_CAPABILITY setup
 # You may think test_vec.cpp needs to be in there, but it does not.
 set(AOTI_ABI_CHECK_VEC_TEST_SRCS
+  ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128.cpp
+  ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128_float_neon.cpp
+  ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128_reduced_precision_neon.cpp
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec_float.cpp
   ${AOTI_ABI_CHECK_TEST_ROOT}/test_vec_half.cpp
 )
@@ -120,6 +126,14 @@ foreach(test_src ${AOTI_ABI_CHECK_VEC_TEST_SRCS})
     list(GET CPU_CAPABILITY_NAMES ${i} CPU_CAPABILITY)
     if(test_src STREQUAL "${AOTI_ABI_CHECK_TEST_ROOT}/test_vec_float.cpp"
         AND NOT CPU_CAPABILITY MATCHES "^SVE(128|256)$")
+      continue()
+    endif()
+    if(test_src MATCHES "/test_vec128_(float|reduced_precision)_neon\\.cpp$"
+        AND NOT CPU_CAPABILITY STREQUAL "SVE128")
+      continue()
+    endif()
+    if(test_src STREQUAL "${AOTI_ABI_CHECK_TEST_ROOT}/test_vec128.cpp"
+        AND NOT CPU_CAPABILITY MATCHES "^(SVE128|ZVECTOR)$")
       continue()
     endif()
     get_filename_component(test_name ${test_src} NAME_WE)

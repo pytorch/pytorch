@@ -99,7 +99,7 @@ Windows llvm will not have this definition.
 
 // See Note [CPU_CAPABILITY namespace]
 // Keep the ATen type visible for ISA specializations. Hide the inline
-// implementations exposed through the header-only aliases below.
+// implementations exposed through the backend's header-only aliases.
 namespace at::vec::inline CPU_CAPABILITY {
 // Half and BFloat16 should be treated as floating point.
 template <typename T>
