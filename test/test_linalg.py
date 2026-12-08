@@ -6801,7 +6801,8 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         SM75 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 5)
 
         if TEST_WITH_ROCM:
-            _test(17, k, n, use_transpose_a, use_transpose_b, True)
+            for m in (1, 8, 16, 17):
+                _test(m, k, n, use_transpose_a, use_transpose_b, True)
         else:
             if not use_transpose_a and use_transpose_b:
                 if SM80OrLater or SM70 or SM75:
@@ -6840,9 +6841,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         def _gen_pair(m, k, n):
             return genf_int(m, k), genf_int(k, n)
 
-        self.assertRaisesRegex(RuntimeError,
-                               r"self.size\(0\) needs to be greater than 16, but got 16",
-                               lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
+        if TEST_WITH_ROCM:
+            self.assertEqual(torch._int_mm(*_gen_pair(0, 8, 32)).shape, (0, 32))
+        else:
+            self.assertRaisesRegex(RuntimeError,
+                                   r"self.size\(0\) needs to be greater than 16, but got 16",
+                                   lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
         self.assertRaisesRegex(RuntimeError,
                                r"self.size\(1\) needs to be greater than 0 and a multiple of 8, but got 7",
                                lambda: torch._int_mm(*_gen_pair(17, 7, 32)))
@@ -13367,6 +13371,14 @@ class TestGroupedMM(TestCase):
         b = storage.as_strided((2, 8, 8), (2 * stride, 8, 1))
         offs = torch.tensor([1, 2], device=device, dtype=torch.int32)
         self.grouped_mm_helper(a, b, offs, backward=False)
+
+    def test__int8_mm_large_m(self, device):
+        a = torch.randint(-8, 8, (2048, 2048), dtype=torch.float32, device=device)
+        b_int8pack = torch.randint(-128, 128, (2048, 2048), dtype=torch.int8, device=device)
+        b_scales = torch.randint(1, 4, (2048,), dtype=torch.float32, device=device)
+        ref = torch.mm(a.cpu(), b_int8pack.cpu().float().t()) * b_scales.cpu()
+        for _ in range(20):
+            self.assertEqual(torch._weight_int8pack_mm(a, b_int8pack, b_scales), ref)
 
 instantiate_device_type_tests(TestLinalgDevice, globals())
 instantiate_device_type_tests(TestLinalgSVD, globals(), allow_mps=True)
