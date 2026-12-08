@@ -116,7 +116,7 @@ class OrderedDictOrderGuardTests(torch._dynamo.test_case.TestCase):
     @parametrize("subclass", [False, True])
     @parametrize("reordered", [False, True])
     def test_ordered_dict_order_guard_recursive_tags(self, clone, subclass, reordered):
-        from torch._dynamo.guards import GuardManagerWrapper
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
 
         class Mapping(OrderedDict):
             pass
@@ -1175,7 +1175,7 @@ user_stack=None)
         self.assertFalse(guards_manager.check({"x": b, "d": d}))
 
     def test_storage_overlapping_guard_not_tag_safe(self):
-        from torch._dynamo.guards import GuardManagerWrapper
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
 
         storage = torch.randn(6)
         a = storage[:2]
@@ -2178,7 +2178,7 @@ class TagSafetyChecks(RecursiveDictTagTests):
             opt_fn(torch.randn(4, 4))
 
     def test_unoptimized_relational_guard_not_tag_safe(self):
-        from torch._dynamo.guards import GuardManagerWrapper
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
 
         a = tuple(range(1000, 1002))
         d = {"a": a}
@@ -2923,7 +2923,8 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(handler.eval_fn(other_fn, expected))
 
     def test_tensor_match(self):
-        from torch._dynamo.guards import extract_tensor_metadata, GuardBuilder
+        from torch._dynamo._guard_check_specs import extract_tensor_metadata
+        from torch._dynamo.guards import GuardBuilder
 
         guard = self._make_guard(GuardBuilder.TENSOR_MATCH)
         handler = self._get_handler("TENSOR_MATCH")
