@@ -944,16 +944,14 @@ class TestForeachDevice(TestCase):
             expected = [tensor.clamp(*bounds) for tensor in tensors]
             actual = op(tensors, *bounds)
             self.assertEqual(actual, expected)
-            if bounds[0] is not None and bounds[1] is not None:
-                self.assertEqual(actual[0].signbit(), expected[0].signbit())
+            self.assertEqual(actual[0].signbit(), expected[0].signbit())
             versions = [tensor._version for tensor in tensors]
             self.assertIs(op.inplace_variant(tensors, *bounds), tensors)
             self.assertEqual(
                 [tensor._version for tensor in tensors], [v + 1 for v in versions]
             )
             self.assertEqual(tensors, expected)
-            if bounds[0] is not None and bounds[1] is not None:
-                self.assertEqual(tensors[0].signbit(), expected[0].signbit())
+            self.assertEqual(tensors[0].signbit(), expected[0].signbit())
 
     def test_foreach_clamp_fallback(self, device):
         x = make_tensor((16,), device=device, dtype=torch.float32)
@@ -968,6 +966,12 @@ class TestForeachDevice(TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "mutable TensorLists with negation"):
             torch._foreach_clamp_([neg_view], 0.0, 0.25)
+
+        int_tensors = [torch.tensor([-2, 0, 2], device=device)]
+        self.assertEqual(
+            torch._foreach_clamp(int_tensors, -1, 1),
+            [int_tensors[0].clamp(-1, 1)],
+        )
 
         tensors = [x[::2], torch.tensor([-2, 2], device=device)]
         expected = [tensor.clamp(-0.25, 0.25) for tensor in tensors]
@@ -2461,6 +2465,7 @@ class TestForeachPublicAPI(TestCase):
         self.assertEqual(result[0], torch.full((1,), 1.0))
         self.assertEqual(seen, [op_packet.Tensor])
 
+    @skipIfTorchDynamo("torch.compile does not work with foreach torch function")
     def test_clamp_public_api(self):
         seen = []
 
@@ -2475,7 +2480,9 @@ class TestForeachPublicAPI(TestCase):
             torch._foreach_clamp(inputs, min=-0.5, max=1.0),
         )
         inplace_inputs = [t.clone() for t in inputs]
-        self.assertIs(torch.foreach.clamp_(inplace_inputs, -0.5, 1.0), inplace_inputs)
+        self.assertIs(
+            torch.foreach.clamp_(inplace_inputs, min=-0.5, max=1.0), inplace_inputs
+        )
         self.assertEqual(inplace_inputs, [t.clamp(-0.5, 1.0) for t in inputs])
         with CaptureMode():
             self.assertEqual(torch.foreach.clamp(inputs, min=0.0), "handled")

@@ -476,13 +476,9 @@ struct ZeroFunctor {
   }
 };
 
-template <
-    typename T,
-    int depth,
-    int r_args_depth,
-    int res_arg_index,
-    typename opmath_t = at::opmath_type<T>>
+template <typename T, int depth, int r_args_depth, int res_arg_index>
 struct UnaryOpFunctor {
+  using opmath_t = at::opmath_type<T>;
   template <typename Op>
   __device__ __forceinline__ void operator()(
       int64_t chunk_size,

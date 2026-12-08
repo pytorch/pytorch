@@ -1005,6 +1005,7 @@ Returns:
 def clamp(
     inputs: _TensorList,
     /,
+    *,
     min: _Scalar | None = None,
     max: _Scalar | None = None,
 ) -> _TensorTuple:

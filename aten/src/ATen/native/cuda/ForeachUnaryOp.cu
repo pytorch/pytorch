@@ -7,6 +7,7 @@
 #include <ATen/native/cuda/ForeachFunctors.cuh>
 
 #include <cmath>
+#include <limits>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/NativeFunctions.h>
@@ -16,8 +17,6 @@
 #include <ATen/ops/_foreach_asin_native.h>
 #include <ATen/ops/_foreach_atan_native.h>
 #include <ATen/ops/_foreach_ceil_native.h>
-#include <ATen/ops/_foreach_clamp_max_native.h>
-#include <ATen/ops/_foreach_clamp_min_native.h>
 #include <ATen/ops/_foreach_clamp_native.h>
 #include <ATen/ops/_foreach_clone_native.h>
 #include <ATen/ops/_foreach_cos_native.h>
@@ -54,12 +53,11 @@
 
 namespace at::native {
 
-template <
-    typename scalar_t,
-    template <class> class Op,
-    typename opmath_t = at::opmath_type<scalar_t>>
-std::vector<Tensor> foreach_unary_op(TensorList tensors, Op<opmath_t> op = {}) {
-  std::vector<Tensor> vec_res;
+template <typename scalar_t, template <class> class Op>
+std::vector<Tensor> foreach_unary_op(
+    TensorList tensors,
+    Op<at::opmath_type<scalar_t>> op = {}) {
+  std::vector<at::Tensor> vec_res;
   vec_res.reserve(tensors.size());
   for (const auto& t : tensors) {
     vec_res.emplace_back(at::native::empty_like(t));
@@ -74,18 +72,16 @@ std::vector<Tensor> foreach_unary_op(TensorList tensors, Op<opmath_t> op = {}) {
           scalar_t,
           /* depth */ 2,
           /* r_args_depth */ 1,
-          /* res_arg_index */ 1,
-          opmath_t>(),
+          /* res_arg_index */ 1>(),
       op);
 
   return std::move(tensor_lists[1]);
 }
 
-template <
-    typename scalar_t,
-    template <class> class Op,
-    typename opmath_t = at::opmath_type<scalar_t>>
-void foreach_unary_op_(TensorList tensors, Op<opmath_t> op = {}) {
+template <typename scalar_t, template <class> class Op>
+void foreach_unary_op_(
+    TensorList tensors,
+    Op<at::opmath_type<scalar_t>> op = {}) {
   auto tensor_lists = c10::make_nested<Tensor>(tensors.vec());
   multi_tensor_apply<1>(
       tensor_lists,
@@ -93,8 +89,7 @@ void foreach_unary_op_(TensorList tensors, Op<opmath_t> op = {}) {
           scalar_t,
           /* depth */ 1,
           /* r_args_depth */ 1,
-          /* res_arg_index */ 0,
-          opmath_t>(),
+          /* res_arg_index */ 0>(),
       op);
   increment_version(tensors);
 }
@@ -103,26 +98,24 @@ namespace {
 
 template <typename T>
 struct ClampFunctor {
-  using opmath_t = at::opmath_type<T>;
-  opmath_t min;
-  opmath_t max;
+  T min;
+  T max;
 
-  __device__ T operator()(T value) const {
-    const auto v = static_cast<opmath_t>(value);
+  __device__ T operator()(T v) const {
     if (at::_isnan(v)) {
-      return value;
+      return v;
     }
     const auto clamped_min = v < min ? min : v;
-    return static_cast<T>(max < clamped_min ? max : clamped_min);
+    return max < clamped_min ? max : clamped_min;
   }
 };
 
 bool can_use_clamp_fast_route(
     TensorList tensors,
-    const Scalar& min,
-    const Scalar& max) {
-  if (min.isComplex() || max.isComplex() || std::isnan(min.toDouble()) ||
-      std::isnan(max.toDouble())) {
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  if ((min && (min->isComplex() || std::isnan(min->toDouble()))) ||
+      (max && (max->isComplex() || std::isnan(max->toDouble())))) {
     return false;
   }
   // Use the per-tensor kernel for integer bound and promotion semantics.
@@ -134,6 +127,16 @@ bool can_use_clamp_fast_route(
   return can_use_fast_route({tensors});
 }
 
+template <typename opmath_t>
+ClampFunctor<opmath_t> make_clamp_functor(
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  return {
+      min ? min->to<opmath_t>() : -std::numeric_limits<opmath_t>::infinity(),
+      max ? max->to<opmath_t>() : std::numeric_limits<opmath_t>::infinity(),
+  };
+}
+
 } // namespace
 
 std::vector<Tensor> foreach_tensor_clamp_kernel_cuda(
@@ -141,20 +144,16 @@ std::vector<Tensor> foreach_tensor_clamp_kernel_cuda(
     const std::optional<Scalar>& min,
     const std::optional<Scalar>& max) {
   check_foreach_api_restrictions(tensors);
-  if (min && !max) {
-    return foreach_tensor_clamp_min_scalar_kernel_cuda(tensors, *min);
-  }
-  if (!min && max) {
-    return foreach_tensor_clamp_max_scalar_kernel_cuda(tensors, *max);
-  }
-  if (!min || !can_use_clamp_fast_route(tensors, *min, *max)) {
+  TORCH_CHECK(
+      min.has_value() || max.has_value(),
+      "torch.clamp: At least one of 'min' or 'max' must not be None");
+  if (!can_use_clamp_fast_route(tensors, min, max)) {
     return foreach_tensor_clamp_kernel_slow(tensors, min, max);
   }
   return AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, tensors[0].scalar_type(), "foreach_clamp_cuda", [&] {
-        using opmath_t = at::opmath_type<scalar_t>;
-        return foreach_unary_op<scalar_t, ClampFunctor, scalar_t>(
-            tensors, {min->to<opmath_t>(), max->to<opmath_t>()});
+        return foreach_unary_op<scalar_t, ClampFunctor>(
+            tensors, make_clamp_functor<at::opmath_type<scalar_t>>(min, max));
       });
 }
 
@@ -163,20 +162,16 @@ void foreach_tensor_clamp_kernel_cuda_(
     const std::optional<Scalar>& min,
     const std::optional<Scalar>& max) {
   check_foreach_api_restrictions(tensors);
-  if (min && !max) {
-    return foreach_tensor_clamp_min_scalar_kernel_cuda_(tensors, *min);
-  }
-  if (!min && max) {
-    return foreach_tensor_clamp_max_scalar_kernel_cuda_(tensors, *max);
-  }
-  if (!min || !can_use_clamp_fast_route(tensors, *min, *max)) {
+  TORCH_CHECK(
+      min.has_value() || max.has_value(),
+      "torch.clamp: At least one of 'min' or 'max' must not be None");
+  if (!can_use_clamp_fast_route(tensors, min, max)) {
     return foreach_tensor_clamp_kernel_slow_(tensors, min, max);
   }
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf, kBFloat16, tensors[0].scalar_type(), "foreach_clamp_cuda_", [&] {
-        using opmath_t = at::opmath_type<scalar_t>;
-        foreach_unary_op_<scalar_t, ClampFunctor, scalar_t>(
-            tensors, {min->to<opmath_t>(), max->to<opmath_t>()});
+        foreach_unary_op_<scalar_t, ClampFunctor>(
+            tensors, make_clamp_functor<at::opmath_type<scalar_t>>(min, max));
       });
 }
 
