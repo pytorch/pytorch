@@ -11494,7 +11494,6 @@ class TestHostMemPool(TestCase):
             self.assertEqual(self._allocations(), baseline)
         self.assertEqual(gpu, torch.ones(1000, device="cuda"))
 
-    @unittest.skipIf(IS_WINDOWS, "a thread's routes are not ended at exit on Windows")
     def test_scope_outlives_thread(self):
         hp = torch.cuda.HostMemPool()
 
