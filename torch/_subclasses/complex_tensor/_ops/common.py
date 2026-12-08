@@ -6,12 +6,13 @@ import torch
 from torch import Tensor
 from torch._decomp import decomposition_table
 from torch._ops import OpOverload, OpOverloadPacket
+from torch._prims_common import elementwise_dtypes, ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._refs import is_complex as _is_complex
 from torch.types import Number
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
-from .._core import ComplexTensor
+from .._core import ComplexTensor, InterleavedComplexTensor
 
 
 aten = torch.ops.aten
@@ -62,7 +63,7 @@ def is_complex_tensor(obj: Any, /) -> TypeIs[ComplexTensor]:
         >>> is_complex_tensor(ct)
         True
     """
-    return isinstance(obj, ComplexTensor)
+    return isinstance(obj, ComplexTensor | InterleavedComplexTensor)
 
 
 @overload
@@ -84,12 +85,10 @@ def promote_tensors(
     Promotes all tensors to a common dtype.
     Additionally promotes CPU tensors to at least `float32`.
     """
-    tensor = next(t for t in tensors if isinstance(t, Tensor))
-    out_dt = tensor.dtype
-    for t in tensors:
-        if isinstance(t, Tensor):
-            out_dt = torch.promote_types(out_dt, t.dtype)
-
+    # Like native, zero-dim tensors and scalars only promote to a higher category.
+    _, out_dt = elementwise_dtypes(
+        *tensors, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
     prom_dt = PROMOTE_TYPES.get(out_dt, out_dt)
     return out_dt, tuple(
         t.to(prom_dt) if isinstance(t, Tensor) else torch.asarray(t, dtype=prom_dt)
@@ -301,6 +300,10 @@ def register_binary_nonlinear(
     def impl(
         a: ComplexTensor, b: ComplexTensor, *args: Any, **kwargs: Any
     ) -> ComplexTensor:
+        if isinstance(a, torch.Tensor):
+            a = torch.resolve_conj(torch.resolve_neg(a))  # type: ignore[bad-assignment]
+        if isinstance(b, torch.Tensor):
+            b = torch.resolve_conj(torch.resolve_neg(b))  # type: ignore[bad-assignment]
         out_dt, (a, b) = promote_tensors(a, b)
         a_r, a_i = split_complex_arg(a)
         b_r, b_i = split_complex_arg(b)
@@ -353,24 +356,18 @@ def register_simple(
     return register_complex(op, impl)
 
 
-def _inductor_impl(
-    op: OpOverload, backward_unsupported: Callable[..., bool] | None
-) -> Callable[..., Any]:
+def _inductor_impl(op: OpOverload) -> Callable[..., Any]:
     out_names = [arg.name for arg in op._schema.arguments if arg.is_out]
 
     def impl(*args: Any, **kwargs: Any) -> Any:
-        if (
-            backward_unsupported is not None
-            and torch.is_grad_enabled()
-            and any(
-                isinstance(t, ComplexTensor) and t.requires_grad
-                for t in tree_flatten((args, kwargs))[0]
-            )
-            and backward_unsupported(*args, **kwargs)
-        ):
+        flat = tree_flatten((args, kwargs))[0]
+        needs_grad = torch.is_grad_enabled() and any(
+            isinstance(t, Tensor) and t.requires_grad for t in flat
+        )
+        if needs_grad and any(isinstance(t, ComplexTensor) for t in flat):
             raise NotImplementedError(
-                f"The backward of `{op}` writes in-place through views, which don't "
-                f"alias for `{ComplexTensor.__name__}`, so it isn't supported."
+                f"`{op}` only supports `{InterleavedComplexTensor.__name__}` inputs "
+                "that require grad."
             )
         outs = [kwargs[name] for name in out_names]
         args, kwargs = tree_map(_as_interleaved, (args, kwargs))
@@ -382,7 +379,7 @@ def _inductor_impl(
         ):
             ret = op(*args, **kwargs)
         if not out_names:
-            return tree_map(_as_complex_tensor, ret)
+            return tree_map(lambda r: _as_complex_tensor(r, needs_grad), ret)
 
         # `ComplexTensor` destinations were replaced by interleaved temporaries above.
         for out, name in zip(outs, out_names, strict=True):
@@ -399,36 +396,37 @@ def _inductor_impl(
     return impl
 
 
-def register_inductor(
-    op: OpOverloadPacket, backward_unsupported: Callable[..., bool] | None = None
-) -> Callable[..., Any]:
-    """Run every overload of `op` on interleaved inputs, writing `out=` results back.
+INDUCTOR_OVERLOADS: set[OpOverload] = set()
 
-    If `backward_unsupported(*args, **kwargs)` is true, raise when grad is needed.
-    """
-    impls = {
-        name: register_force_test(
-            getattr(op, name), _inductor_impl(getattr(op, name), backward_unsupported)
-        )
-        for name in op.overloads()
-    }
+
+def register_inductor(op: OpOverloadPacket) -> Callable[..., Any]:
+    """Run every overload of `op` on interleaved inputs, writing `out=` results back."""
+    impls = {}
+    for name in op.overloads():
+        overload = getattr(op, name)
+        INDUCTOR_OVERLOADS.add(overload)
+        impls[name] = register_force_test(overload, _inductor_impl(overload))
     return impls["default"]
 
 
-def _as_complex_tensor(arg: Tensor | Any) -> Tensor | ComplexTensor | Any:
+def _as_complex_tensor(
+    arg: Tensor | Any, interleaved: bool = False
+) -> Tensor | ComplexTensor | InterleavedComplexTensor | Any:
     """Convert a Tensor with complex dtypes to a ComplexTensor. Pass along other args as-is."""
     if (
-        not isinstance(arg, ComplexTensor)
+        not isinstance(arg, ComplexTensor | InterleavedComplexTensor)
         and isinstance(arg, Tensor)
         and arg.dtype in COMPLEX_TO_REAL
     ):
+        if interleaved:
+            return InterleavedComplexTensor(arg)
         return ComplexTensor.from_interleaved(arg)
     return arg
 
 
 def _as_interleaved(arg: ComplexTensor | Any) -> Tensor | Any:
     """Convert a ComplexTensor to a Tensor with a complex dtype. Pass other arguments as-is."""
-    if isinstance(arg, ComplexTensor):
+    if isinstance(arg, ComplexTensor | InterleavedComplexTensor):
         return arg.as_interleaved()
     return arg
 
