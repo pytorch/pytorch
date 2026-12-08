@@ -4491,12 +4491,6 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         comms = self._set_comms(model)
         self._assert_parity(ref_model, model, dim, num_iters=1)
         self.assertEqual([c.num_parameter_major_calls for c in comms], [0] * 4)
-        # A comm whose output the unsharded parameters view cannot be replaced
-        _, model, dim = self._models(shard_dim=0)
-        self._set_comms(model)
-        model(torch.randn(4, dim, device=device)).sum().backward()
-        with self.assertRaisesRegex(RuntimeError, "Cannot replace"):
-            model.set_custom_all_gather(self.GroupedAllGather())
 
     @skip_if_lt_x_gpu(2)
     def test_dropped_all_gather_releases_output(self):

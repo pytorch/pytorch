@@ -175,7 +175,7 @@ class AllGather(Comm):
     ``input_split_sizes`` and gathers out of place, on FSDP's all-gather stream
     from its forward and backward hooks and on the current stream for an explicit
     ``unshard()``; the comm must issue all its writes to the output within
-    ``__call__``. Set such a comm before lazy initialization; it cannot be
+    ``__call__``. Set such a comm before lazy initialization; it must not be
     replaced once the unsharded parameters view its output.
 
     A group holds its output from each ``__call__`` until the matching

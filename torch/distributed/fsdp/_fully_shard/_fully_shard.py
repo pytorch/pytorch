@@ -787,7 +787,7 @@ class FSDPModule:
         to have better control over the communication and memory usage.
         See `Comm` and `ReduceScatter` for details. A comm that sets
         ``AllGather.supports_parameter_major_output`` must be set before the first
-        forward or :meth:`unshard`, and cannot be replaced once the unsharded
+        forward or :meth:`unshard`, and must not be replaced once the unsharded
         parameters view its output.
 
         Args:
@@ -801,11 +801,6 @@ class FSDPModule:
                 "The custom comm would be ambiguous across groups with different meshes."
             )
         for fsdp_param_group in state._fsdp_param_groups:
-            if fsdp_param_group._parameter_major_output is not None:
-                raise RuntimeError(
-                    "Cannot replace an all-gather comm whose parameter-major output "
-                    "the unsharded parameters view"
-                )
             fsdp_param_group._all_gather_comm = comm
 
     def set_custom_reduce_scatter(self, comm: ReduceScatter) -> None:
