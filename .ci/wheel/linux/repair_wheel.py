@@ -169,10 +169,13 @@ def rocm_rpaths(rocm_home: Path | None = None) -> str:
     ROCm packages are siblings of torch, so paths are ``$ORIGIN``-relative.
     Include flat and discovered per-target LLVM paths for ``libomp.so`` across
     TheRock package layouts.
+
+    Keep in sync with the pip ROCm SDK RUNPATH block in cmake/Dependencies.cmake.
     """
     rpaths = [
         "$ORIGIN/../../_rocm_sdk_core/lib",
         "$ORIGIN/../../_rocm_sdk_core/lib/rocm_sysdeps/lib",
+        "$ORIGIN/../../_rocm_sdk_core/lib/host-math/lib",
         "$ORIGIN/../../_rocm_sdk_libraries/lib",
         "$ORIGIN/../../_rocm_sdk_core/lib/llvm/lib",
     ]

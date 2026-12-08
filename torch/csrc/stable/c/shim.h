@@ -18,19 +18,30 @@ extern "C" {
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
 
-// Has the same semantic as aoti_torch_call_dispatcher, but takes an
-// additional argument for the extension build version. This is
-// needed for backward compatibility when calling native functions via
-// the dispatcher. The caller should pass in the libtorch version the
-// extension is building with (NOT target version).
+// Legacy build-only variant of torch_call_dispatcher_v2, which is the
+// recommended API to use if targeting 2.16+. Both APIs track extension version
+// metadata in order for libtorch to select backward-compatible schema adapters.
+// See the docs on v2 for the boxed-stack and ownership contract. The difference
+// between this API and v2 is that v2 also tracks the extension's target
+// version, while this API only tracks the extension build version. Be sure to
+// pass in TORCH_ABI_VERSION for extension_build_version if you have to use this
+// API. Please please please use v2 if you can. Ideally you shouldn't even be
+// reading this + you should be using torch::stable::call_dispatcher on the C++
+// level.
+//
+// This API subsumed the even older aoti_torch_call_dispatcher.
+// SymInt schema values, including list/optional elements and returns, use
+// full-range int64_t integers. Symbolic native values are concretized by
+// guard_int (or error if unresolved). No SymInt references cross this API.
 AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     const char* opName,
     const char* overloadName,
     StableIValue* stack,
     uint64_t extension_build_version);
 
-// Version-aware variant of aoti_torch_library_impl that takes an
-// extension_build_version parameter for backward compatibility
+// Legacy build-only variant of torch_library_impl_v2. Pass TORCH_ABI_VERSION
+// for extension_build_version for backward compatibility; prefer v2 when
+// available to also record the extension's target version.
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
     TorchLibraryHandle self,
     const char* name,
@@ -625,6 +636,87 @@ torch_delete_inference_mode_guard(InferenceModeGuardHandle guard);
 
 // Calls c10::InferenceMode::is_enabled() to query the current thread's state.
 AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
+
+// This shim should be a mere implementation detail and you should only be
+// reading this if you're developing on PyTorch's stable ABI or if you are
+// simply curious. You have little reason to not use the simpler, recommended
+// torch::stable::call_dispatcher in C++, which wraps this shim and handles
+// other details so you don't have to worry about it!
+//
+// torch_call_dispatcher_v2 calls the operator overload identified by opName
+// and overloadName using boxed StableIValue arguments in schema order.
+//
+// This API expects the caller to provide a StableIValue stack with enough
+// capacity for max(number of arguments, number of returns). When called, this
+// API consumes ownership of owning argument values in stack and replaces them
+// with owning return values: ret0 at index 0, ret1 at index 1, and so on.
+// The stack allocation remains the caller's.
+// Do not unbox, reuse, or free input values. On failure, partially consumed
+// inputs may leak.
+//
+// Pass TORCH_ABI_VERSION for extension_build_version, and TORCH_TARGET_VERSION
+// for extension_target_version when defined (otherwise default to
+// TORCH_ABI_VERSION). The target version must be nonzero and <= build version.
+// Both version metadata help libtorch select necessary adapting
+// implementations at runtime.
+// For SymInt schema values (including list/optional elements and returns),
+// targets < 2.16 use full-range int64_t integers; targets >= 2.16 use owning
+// words boxed with from(stable::SymInt). Other schema encodings are unchanged.
+//
+// Returns AOTITorchError
+AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack,
+    uint64_t extension_build_version,
+    uint64_t extension_target_version);
+
+// Registers fn for name, recording build and target for StableIValue
+// conversions. Target must be nonzero and <= build. The self handle is
+// borrowed; the callback function must remain callable for the registration
+// lifetime. The callback receives stack, input count, and output count (not
+// versions). It consumes owning input values and writes owning returns in the
+// same stack buffer; that buffer belongs to libtorch, not the callback.
+// SymInt schemas require stable::SymInt argument/return boxing for targets
+// >= 2.16, including list/optional elements. Lower targets use int64_t values;
+// raw torch_library_impl and aoti_torch_library_impl retain the integer
+// protocol.
+AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
+    TorchLibraryHandle self,
+    const char* name,
+    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    uint64_t extension_build_version,
+    uint64_t extension_target_version);
+
+// A SymInt word is the integer itself in [-2^62, 2^63-1]. Other words are
+// opaque references; only libtorch may interpret them.
+// Constructs an owning word, including for integers outside the inline range.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_symint_from_int(int64_t value, int64_t* ret_word);
+
+// Borrows a valid SymInt word from this runtime; the owner must keep it alive
+// for the call. Does not consume it, even on error. Writes the concrete value
+// to ret_value on success, guarding a symbolic value or failing if it cannot
+// be resolved. file and line identify the call site for guard diagnostics.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_guard_int(
+    int64_t word,
+    const char* file,
+    int64_t line,
+    int64_t* ret_value);
+
+// Borrows a valid SymInt word without consuming it, even on error. On success,
+// sets ret_has_value and writes ret_value only if the integer is known without
+// adding a guard. The owner must keep word alive for the call.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_maybe_as_int(
+    int64_t word,
+    int64_t* ret_value,
+    bool* ret_has_value);
+
+// Acquires one reference for an opaque word; no-op for inline integers.
+AOTI_TORCH_EXPORT AOTITorchError torch_incref_symint(int64_t word);
+
+// Releases one owned reference; no-op for inline integers.
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_symint(int64_t word);
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
