@@ -3552,7 +3552,7 @@ def _coalescing_manager(
         # Note this fires (rather than discards) any old-style send/recv ops
         # the backend already queued; there is no backend-level discard.
         _world.pg_coalesce_state.pop(group, None)
-        if backend_started:
+        if backend_started and device is not None:
             group._end_coalescing(device)
         raise
 
@@ -3594,7 +3594,9 @@ def _coalescing_manager(
                 all_gather_opts = AllgatherOptions()
                 all_gather_opts.asyncOp = async_ops
                 all_gather_opts.config = config
-                work = group.all_gather_single_coalesced(outputs, inputs, all_gather_opts)
+                work = group.all_gather_single_coalesced(
+                    outputs, inputs, all_gather_opts
+                )
             elif op0 is reduce_scatter_single:
                 inputs = []
                 outputs = []
@@ -3605,7 +3607,9 @@ def _coalescing_manager(
                 reduce_opts.reduceOp = not_none(op_list[0].redop)
                 reduce_opts.asyncOp = async_ops
                 reduce_opts.config = config
-                work = group.reduce_scatter_single_coalesced(outputs, inputs, reduce_opts)
+                work = group.reduce_scatter_single_coalesced(
+                    outputs, inputs, reduce_opts
+                )
             else:
                 raise AssertionError(
                     f"Coalescing manager does not support fast-path coalescing of {op0}, "
