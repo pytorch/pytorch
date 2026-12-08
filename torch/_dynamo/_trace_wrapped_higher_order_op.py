@@ -216,6 +216,8 @@ def inner_trace(
     bw_state: BackwardState | None = None,
     **kwargs: Any,
 ) -> Any:
+    output_templates = kwargs.pop("output_templates", None)
+
     def self_invoke(*args: Any, **dyn_kwargs: Any) -> Any:
         with torch.no_grad():
             return _trace_wrapped_op(*args, **dyn_kwargs, **kwargs)
@@ -244,7 +246,9 @@ def inner_trace(
         name="trace_wrapped",
     )
 
-    if args[0] is None:
+    if output_templates is not None:
+        grad = output_templates
+    elif args[0] is None:
         grad = args[1]  # module backward hooks
     else:
         grad = args[0]  # other backward hooks
@@ -264,6 +268,7 @@ def _trace_wrapped_op_dense(*args: Any, fn: Any, **kwargs: Any) -> Any:
     mode = _get_current_dispatch_mode()
     if mode is not None:
         raise AssertionError("Mode should never be enabled for CPU/CUDA key")
+    kwargs.pop("output_templates", None)
     return fn(*args, **kwargs)
 
 
@@ -275,8 +280,9 @@ _trace_wrapped_op.py_impl(DispatchKey.Autograd)(
 @_trace_wrapped_op.py_functionalize_impl
 def _trace_wrapped_functionalized(ctx: Any, *args: Any, **kwargs: Any) -> Any:
     unwrapped_args = ctx.unwrap_tensors(args)
+    unwrapped_kwargs = ctx.unwrap_tensors(kwargs)
     with ctx.redispatch_to_next():
-        return ctx.wrap_tensors(_trace_wrapped_op(*unwrapped_args, **kwargs))
+        return ctx.wrap_tensors(_trace_wrapped_op(*unwrapped_args, **unwrapped_kwargs))
 
 
 def autograd_function_backward_rewritten(original_backward: Any) -> Any:
