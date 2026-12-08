@@ -106,6 +106,24 @@ def _visible_devices_env_vars(gpu_type: str) -> tuple[str, ...]:
     return (env_var,)
 
 
+def _parse_visible_devices_env(
+    env_var: str, value: str, gpu_type: str
+) -> Sequence[int | str]:
+    items = value.split(",")
+    try:
+        return [int(d) for d in items]
+    except ValueError:
+        pass
+
+    if gpu_type == "cuda":
+        prefixes = ("GPU-",) if torch.version.hip else ("GPU-", "MIG-")
+        for prefix in prefixes:
+            if all(d.startswith(prefix) and len(d) > len(prefix) for d in items):
+                return items
+
+    raise ValueError(f"{env_var}={value!r} does not list device indices or GPU UUIDs")
+
+
 autotuning_log = getArtifactLogger(__name__, "autotuning")
 
 
@@ -214,7 +232,7 @@ class TuningProcess:
                     return
                 results.put((result, None))
 
-    def __init__(self, device: int | None):
+    def __init__(self, device: int | str | None):
         self.device = device
         self.start()
 
@@ -423,7 +441,7 @@ class TuningPoolBase:
         self.executor = executor_cls(max_workers=len(self.devices))
 
     @staticmethod
-    def get_device_list() -> Sequence[int | None]:
+    def get_device_list() -> Sequence[int | str | None]:
         """
         Gather the list of devices to be used in the pool.
         """
@@ -441,12 +459,9 @@ class TuningPoolBase:
             value = os.environ.get(visible_devices_env_var)
             if not value:
                 continue
-            try:
-                devices = [int(d) for d in value.split(",")]
-            except ValueError:
-                raise ValueError(
-                    f"{visible_devices_env_var}={value!r} does not list device indices"
-                ) from None
+            devices = _parse_visible_devices_env(
+                visible_devices_env_var, value, gpu_type
+            )
             if not len(devices) <= count:
                 raise AssertionError(
                     f"{visible_devices_env_var} specifies {len(devices)} devices, "
@@ -582,11 +597,14 @@ class TuningThreadPool(TuningPoolBase):
         super().__init__(_AutotuneThreadPoolExecutor)
 
         # Create locks for thread-safe device access
-        self.device_locks = {device: threading.Lock() for device in self.devices}
+        self.device_locks: dict[int | None, threading.Lock] = {}
 
         # Track which device each thread should use
         self.device_queue: queue.Queue[int | None] = queue.Queue()
         for device in self.devices:
+            if isinstance(device, str):
+                raise AssertionError(f"Expected device ordinal or None, got {device!r}")
+            self.device_locks[device] = threading.Lock()
             self.device_queue.put(device)
 
     def target(self, choice: TritonTemplateCaller) -> float:
@@ -908,7 +926,7 @@ class _TestBenchmarkRequest(BenchmarkRequest):
     def __init__(
         self,
         result: float = 0.0,
-        device: int | None = None,
+        device: int | str | None = None,
         sleep: float | None = None,
         exc: Exception | None = None,
         crash: bool = False,
