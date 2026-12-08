@@ -6,6 +6,7 @@ import itertools
 import math
 import pickle
 import sys
+from functools import wraps
 
 import torch
 import torch.distributed as dist
@@ -1452,14 +1453,30 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         self.assertEqual(0, len(sharded_tensor.api._sharded_tensor_map))
 
 
+def _skip_if_tensorpipe_cannot_send_tensors(func):
+    # TensorPipe registers tensor converters for CPU and CUDA only, so the
+    # remote-shard checks that move a Shard over RPC cannot run on other
+    # accelerators.
+    @wraps(func)
+    def wrapper(self, device, *args, **kwargs):
+        if torch.device(device).type != "cuda":
+            self.skipTest("TensorPipe RPC only transfers CPU and CUDA tensors")
+        return func(self, device, *args, **kwargs)
+
+    return wrapper
+
+
 class TestShardedTensorEnumerable(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
-        # Skip before spawning workers when this device has no communication
-        # backend compiled in (e.g. an XPU build without XCCL) instead of
-        # failing in init_pg.
-        backend = self.backend(self.device_type)
+        # Skip before spawning workers when this device has no default
+        # communication backend, or the backend is not compiled in (e.g. an
+        # XPU build without XCCL), instead of failing in init_pg.
+        try:
+            backend = self.backend(self.device_type)
+        except ValueError:
+            self.skipTest(f"No default backend for {self.device_type}")
         if not dist.is_backend_available(backend):
             self.skipTest(f"Backend {backend} is not available")
         super().setUp()
@@ -1537,6 +1554,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         st = sharded_tensor.empty(spec, 10, 10, pin_memory=True, init_rrefs=True)
         self.assertTrue(st.is_pinned())
 
+    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2076,6 +2094,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 str(shard_metadata.placement),
             )
 
+    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2146,6 +2165,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 shard = remote_shard.to_here()
                 self.assertEqual((5, 5), shard.tensor.size())
 
+    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2215,6 +2235,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 shard = remote_shard.to_here()
                 self.assertEqual((5, 5), shard.tensor.size())
 
+    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2299,6 +2320,7 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 shard = remote_shard.to_here()
                 self.assertEqual((5, 5), shard.tensor.size())
 
+    @_skip_if_tensorpipe_cannot_send_tensors
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -2402,7 +2424,7 @@ class TestShardedTensorOnCUDA(ShardedTensorTestBase):
         with self.assertRaisesRegex(RuntimeError, "torch.contiguous_format"):
             st.cuda(memory_format=torch.channels_last)
 
-        # An explicit device must not carry a device index.
+        # An explicit device other than the current device is rejected.
         with self.assertRaisesRegex(AssertionError, "Only device without device id"):
             st.cuda(device=torch.device("cuda", (self.rank + 1) % self.world_size))
 
@@ -2413,10 +2435,22 @@ class TestShardedTensorOnCUDA(ShardedTensorTestBase):
         )
         gloo_pg = dist.new_group(backend="gloo")
         st_cpu = sharded_tensor.zeros(cpu_spec, h, w, process_group=gloo_pg)
+        spec_before_move = st_cpu.sharding_spec()
         new_st_cuda = st_cpu.cuda()
         self.assertEqual(
             new_st_cuda.local_tensor().device, torch.device("cuda", self.rank)
         )
+        spec_after_move = new_st_cuda.sharding_spec()
+        self.assertIsInstance(spec_after_move, ChunkShardingSpec)
+        self.assertEqual(spec_before_move.dim, spec_after_move.dim)
+        self.assertEqual(
+            len(spec_before_move.placements), len(spec_after_move.placements)
+        )
+        for i, remote_device_after in enumerate(spec_after_move.placements):
+            remote_device_before = spec_before_move.placements[i]
+            self.assertEqual(remote_device_before.rank(), remote_device_after.rank())
+            self.assertEqual(str(remote_device_before.device().type), "cpu")
+            self.assertEqual(str(remote_device_after.device().type), "cuda")
         for meta in new_st_cuda.metadata().shards_metadata:
             self.assertEqual(meta.placement.device().type, "cuda")
 
