@@ -75,7 +75,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
     xfailIfNoAcceleratorTriton,
 )
-from torch.testing._internal.inductor_utils import HAS_TRITON, IS_BIG_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON, IS_BIG_GPU, requires_triton
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.symbol import make_symbol, SymT
@@ -702,58 +702,6 @@ class TestScheduler(TestCase):
         self.assertIn(node3, fused_nodes)
         self.assertNotIn(node1, fused_nodes)
         self.assertNotIn(node2, fused_nodes)
-
-    @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
-    @inductor_config.patch(
-        max_autotune=True,
-        max_autotune_gemm_backends="TRITON",
-        force_disable_caches=True,
-    )
-    def test_reduction_over_template_input_is_not_an_epilogue(self):
-        # x.sum(0) only reads the mm's input x, but its first split stage has the
-        # output's (M, N) group (8 * 128, 128) and x has M * N elements, so it
-        # looked like an in-place row reduction of the output. A row sum of the
-        # output must still classify.
-        from torch._inductor.codegen.simd import template_reduction_axis
-
-        axes = {}
-        fusable = {}
-        fuse_nodes = Scheduler.fuse_nodes
-
-        def record_axes(self, nodes):
-            for template in (n for n in nodes if n.is_template()):
-                produced = OrderedSet(template.get_buffer_names())
-                for node in nodes:
-                    if node.is_reduction() and not node.is_template():
-                        if not produced & node.used_buffer_names():
-                            expected = None
-                        else:
-                            expected = 0  # y.sum(1)
-                        axes[node.get_name()] = (
-                            template_reduction_axis(node, template.node, produced),
-                            expected,
-                        )
-                        if not template.get_operation_names() & node.ancestors:
-                            fusable[node.get_name()] = self.can_fuse(template, node)
-            return fuse_nodes(self, nodes)
-
-        x = torch.randn(1024, 128, device=GPU_TYPE, dtype=torch.bfloat16)
-        w = torch.randn(128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
-
-        def f(x, w):
-            y = x @ w.t()
-            return y, x.sum(0, keepdim=True), y.sum(1)
-
-        torch._dynamo.reset()
-        with patch.object(Scheduler, "fuse_nodes", record_axes):
-            out = torch.compile(f)(x, w)
-        self.assertEqual(out, f(x, w), atol=1e-1, rtol=1e-2)
-        self.assertEqual(sorted(e for _, e in axes.values() if e is not None), [0])
-        for name, (axis, expected) in axes.items():
-            self.assertEqual(axis, expected, name)
-        # Nor can it fuse into the template some other way.
-        self.assertTrue(fusable)
-        self.assertFalse(any(fusable.values()), fusable)
 
     def test_pending_fusion_does_not_repeat_legality_check(self):
         scheduler = object.__new__(Scheduler)
@@ -2816,77 +2764,6 @@ class TestScheduler(TestCase):
         )
         self.assertFalse(cleaned.skip_cudagraph)
 
-    @dtypes(torch.float, torch.float16)
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-    @xfailIfNoAcceleratorTriton
-    def test_disable_get_estimated_runtime_logging(self, device, dtype):
-        if device == "cpu":
-            return
-        tc = _test_cases(device, dtype)
-        # turn off logging of inductor metrics so that they don't get logged
-        torch._logging.set_logs(inductor_metrics=False)
-        metrics.reset()
-        for op, example_inputs, kwargs in tc:
-            comp = torch.compile(op)
-            torch._dynamo.reset()
-            with fresh_inductor_cache():
-                comp(*example_inputs, **kwargs)
-            self.assertEqual(metrics.num_bytes_accessed, 0)
-            self.assertEqual(any(m[1] for m in metrics.node_runtimes), False)
-            self.assertEqual(any(m[1] for m in metrics.nodes_num_elem), False)
-            metrics.reset()
-        torch._logging.set_logs()
-
-    @xfailIfNoAcceleratorTriton
-    @dtypes(torch.float, torch.float16)
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-    @parametrize(
-        "options",
-        [
-            {
-                "max_autotune": True,
-                "max_autotune_gemm_backends": "TRITON",
-            },
-            {
-                "max_autotune": True,
-                "max_autotune_gemm_backends": "TRITON,ATEN",
-            },
-        ],
-    )
-    @torch._inductor.config.patch(
-        {"force_disable_caches": True, "shape_padding": False}
-    )
-    @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
-    def test_flop_counter_op(self, device, dtype, options):
-        if device == "cpu":
-            return
-
-        tc = _test_cases(device, dtype)
-
-        torch._logging.set_logs(inductor_metrics=True)
-        for op, example_inputs, kwargs in tc:
-            comp = torch.compile(op, options=options)
-            # next two lines are required, otherwise the flops will be cached from previous runs of this function.
-            torch._dynamo.reset()
-            with fresh_inductor_cache():
-                # actually run to set the counters
-                comp(*example_inputs, **kwargs)
-                with FlopCounterMode() as mode:
-                    comp(*example_inputs, **kwargs)
-            reference_flops = get_total_flops(mode)
-
-            self.assertEqual(
-                reference_flops,
-                counters["inductor"]["flop_count"],
-                msg=lambda msg: f"{msg}\nop = {op} reference flops = {reference_flops} != counters {counters['inductor']['flop_count']}",
-            )
-            if op != torch.add:
-                self.assertNotEqual(
-                    reference_flops, 0, msg=lambda msg: f"{msg}\nop = {op} is 0 flops"
-                )
-            counters["inductor"]["flop_count"] = 0
-        torch._logging.set_logs()
-
     def test_fusion_prevent_too_many_reads_and_writes_prevents_fusion(self):
         """Test that fusion is prevented when unique I/O buffers exceed threshold"""
         # Setup: Create nodes with many unique I/O buffers
@@ -3100,6 +2977,58 @@ class TestSchedulerAccelerator(TestCase):
         self.assertGreater(max(sizes_before_clear, default=0), 0)
         self.assertEqual(SIMDScheduling.candidate_tilings.cache_info().currsize, 0)
 
+    @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
+    @inductor_config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="TRITON",
+        force_disable_caches=True,
+    )
+    def test_reduction_over_template_input_is_not_an_epilogue(self, device):
+        # x.sum(0) only reads the mm's input x, but its first split stage has the
+        # output's (M, N) group (8 * 128, 128) and x has M * N elements, so it
+        # looked like an in-place row reduction of the output. A row sum of the
+        # output must still classify.
+        from torch._inductor.codegen.simd import template_reduction_axis
+
+        axes = {}
+        fusable = {}
+        fuse_nodes = Scheduler.fuse_nodes
+
+        def record_axes(self, nodes):
+            for template in (n for n in nodes if n.is_template()):
+                produced = OrderedSet(template.get_buffer_names())
+                for node in nodes:
+                    if node.is_reduction() and not node.is_template():
+                        if not produced & node.used_buffer_names():
+                            expected = None
+                        else:
+                            expected = 0  # y.sum(1)
+                        axes[node.get_name()] = (
+                            template_reduction_axis(node, template.node, produced),
+                            expected,
+                        )
+                        if not template.get_operation_names() & node.ancestors:
+                            fusable[node.get_name()] = self.can_fuse(template, node)
+            return fuse_nodes(self, nodes)
+
+        x = torch.randn(1024, 128, device=device, dtype=torch.bfloat16)
+        w = torch.randn(128, 128, device=device, dtype=torch.bfloat16)
+
+        def f(x, w):
+            y = x @ w.t()
+            return y, x.sum(0, keepdim=True), y.sum(1)
+
+        torch._dynamo.reset()
+        with patch.object(Scheduler, "fuse_nodes", record_axes):
+            out = torch.compile(f)(x, w)
+        self.assertEqual(out, f(x, w), atol=1e-1, rtol=1e-2)
+        self.assertEqual(sorted(e for _, e in axes.values() if e is not None), [0])
+        for name, (axis, expected) in axes.items():
+            self.assertEqual(axis, expected, name)
+        # Nor can it fuse into the template some other way.
+        self.assertTrue(fusable)
+        self.assertFalse(any(fusable.values()), fusable)
+
     @inductor_config.patch(reorder_for_peak_memory=True)
     @parametrize("cpp_wrapper", (False, True))
     @dtypes(torch.complex64, torch.complex128)
@@ -3138,7 +3067,6 @@ class TestSchedulerAccelerator(TestCase):
     @dtypes(torch.float, torch.float16)
     @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
     @xfailIfNoAcceleratorTriton
-    @onlyAccelerator
     def test_disable_get_estimated_runtime_logging(self, device, dtype):
         tc = _test_cases(device, dtype)
         # turn off logging of inductor metrics so that they don't get logged
@@ -3175,7 +3103,6 @@ class TestSchedulerAccelerator(TestCase):
         {"force_disable_caches": True, "shape_padding": False}
     )
     @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
-    @skipIfXpu(msg="torch-xpu-ops/issues/4853")
     def test_flop_counter_op(self, device, dtype, options):
         tc = _test_cases(device, dtype)
 
@@ -3408,7 +3335,7 @@ class TestSchedulerAccelerator(TestCase):
 class TestSchedulerCuda(TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    @xfailIfNoAcceleratorTriton
+    @requires_triton()
     def test_fusion_memory_guard_rejects_in_torch_compile(self, device):
         def fn(x, weight):
             early = torch.mm(torch.sin(x).sum(dim=0)[None, :], weight)
@@ -3482,7 +3409,7 @@ class TestSchedulerCuda(TestCase):
         self.assertEqual(compile_and_measure(None, 1000.0)[0], 1)
         self.assertEqual(compile_and_measure(1000.0, 0.0)[0], 2)
 
-    @xfailIfNoAcceleratorTriton
+    @requires_triton()
     def test_fusion_memory_guard_foreach(self, device):
         def fn(a, b):
             values = torch._foreach_abs([a, b])
@@ -3503,7 +3430,6 @@ class TestSchedulerCuda(TestCase):
         )
         self.assertEqual(compiled(*args), expected)
 
-    @xfailIfNoAcceleratorTriton
     @parametrize("op", ["select_scatter", "index_put"])
     # Both settings are pinned so the test can only pass via graph_fanout:
     # deterministic mode makes expand realize src on its own, and the read
