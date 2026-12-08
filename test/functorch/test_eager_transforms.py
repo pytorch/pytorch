@@ -51,7 +51,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.func import functional_call, linearize, stack_module_state
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import (
-    PLATFORM_SUPPORTS_TRITON,
+    SM70OrLater,
     TEST_CUDA,
     tf32_on_and_off,
     with_tf32_off,
@@ -5544,9 +5544,7 @@ class TestCompileTransformsDevice(TestCase):
     # Triton only supports GPU with SM70 or later.
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @expectedFailureIf(
-        (IS_WINDOWS and TEST_CUDA) or (TEST_CUDA and not PLATFORM_SUPPORTS_TRITON)
-    )
+    @expectedFailureIf((IS_WINDOWS and TEST_CUDA) or (TEST_CUDA and not SM70OrLater))
     @unittest.skipIf(
         TEST_CUDA_MEM_LEAK_CHECK,
         "Leaking memory, see https://github.com/pytorch/pytorch/pull/150059 for example",
