@@ -2987,6 +2987,20 @@ raise RuntimeError("device assert did not fire")
         counted = t.bincount(minlength=65536)
         self.assertEqual(torch.sum(counted), 10)
 
+    def test_bincount_single_device_to_host_transfer(self):
+        cuda_activity = torch.profiler.ProfilerActivity.CUDA
+        if cuda_activity not in torch.profiler.supported_activities():
+            self.skipTest("CUDA profiling is required")
+
+        x = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int64)
+        # The first profiling session can miss GPU events while CUPTI initializes.
+        for _ in range(2):
+            with torch.profiler.profile(activities=[cuda_activity]) as prof:
+                x.bincount()
+
+        copies = sum(event.name.startswith("Memcpy DtoH") for event in prof.events())
+        self.assertEqual(copies, 1)
+
     @largeTensorTest("18GB", "cuda")
     @serialTest()
     def test_bincount_int32_overflow(self):
