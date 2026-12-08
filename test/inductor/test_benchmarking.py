@@ -23,13 +23,17 @@ from torch._inductor.runtime.benchmarking import (
     TritonBenchmarker,
 )
 from torch._inductor.test_case import run_tests, TestCase
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    onlyCPU,
+)
 from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
-    instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON, requires_triton
 
 
 ALL_BENCHMARKER_CLASSES = (
@@ -38,8 +42,9 @@ ALL_BENCHMARKER_CLASSES = (
 )
 
 
-@instantiate_parametrized_tests
 class TestBenchmarker(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
         torch.manual_seed(12345)
@@ -57,14 +62,13 @@ class TestBenchmarker(TestCase):
         _callable = lambda: fn(*fn_args, **fn_kwargs)  # noqa: E731
         return (fn, fn_args, fn_kwargs), _callable
 
-    @unittest.skipIf(not HAS_CPU or not HAS_GPU, "requires CPU and GPU")
+    @unittest.skipIf(not HAS_CPU or not HAS_TRITON, "requires CPU and GPU")
     @decorateIf(
         unittest.expectedFailure,
         lambda params: params["benchmarker_cls"] is Benchmarker
-        and params["device"] == GPU_TYPE,
+        and params["device"] != "cpu",
     )
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    @parametrize("device", (GPU_TYPE, "cpu"))
     def test_benchmark_smoke(self, benchmarker_cls, device):
         benchmarker = benchmarker_cls()
         (fn, fn_args, fn_kwargs), _ = self.make_params(device)
@@ -78,52 +82,53 @@ class TestBenchmarker(TestCase):
             1,
         )
 
+    @onlyCPU
     @unittest.skipIf(not HAS_CPU, "requires CPU")
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    def test_benchmark_cpu_smoke(self, benchmarker_cls, device="cpu"):
+    def test_benchmark_cpu_smoke(self, benchmarker_cls, device):
         benchmarker = benchmarker_cls()
         _, _callable = self.make_params(device)
         timing = benchmarker.benchmark_cpu(_callable)
         self.assertGreater(timing, 0)
         self.assertEqual(self.get_counter_value(benchmarker_cls, "benchmark_cpu"), 1)
 
-    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    @onlyAccelerator
+    @requires_triton()
     @decorateIf(
         unittest.expectedFailure,
         lambda params: params["benchmarker_cls"] is Benchmarker,
     )
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    def test_benchmark_gpu_smoke(self, benchmarker_cls, device=GPU_TYPE):
+    def test_benchmark_gpu_smoke(self, benchmarker_cls, device):
         benchmarker = benchmarker_cls()
         _, _callable = self.make_params(device)
         timing = benchmarker.benchmark_gpu(_callable)
         self.assertGreater(timing, 0)
         self.assertEqual(self.get_counter_value(benchmarker_cls, "benchmark_gpu"), 1)
 
-    @unittest.skipIf(not HAS_CPU and not HAS_GPU, "requires CPU or GPU")
+    @unittest.skipIf(not HAS_CPU and not HAS_TRITON, "requires CPU or GPU")
     @unittest.expectedFailure
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    def test_benchmark_safely_infers_device_no_devices(
-        self, benchmarker_cls, device="cpu" if HAS_CPU else GPU_TYPE
-    ):
+    def test_benchmark_safely_infers_device_no_devices(self, benchmarker_cls, device):
         benchmarker = benchmarker_cls()
         (fn, _, _), _ = self.make_params(device)
         benchmarker.benchmark(fn, (), {})
 
-    @unittest.skipIf(not HAS_CPU or not HAS_GPU, "requires CPU and GPU")
+    @unittest.skipIf(not HAS_CPU or not HAS_TRITON, "requires CPU and GPU")
     @unittest.expectedFailure
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    def test_benchmark_safely_infers_device_many_devices(self, benchmarker_cls):
+    def test_benchmark_safely_infers_device_many_devices(self, benchmarker_cls, device):
         benchmarker = benchmarker_cls()
         (fn, cpu_args, cpu_kwargs), _ = self.make_sum("cpu")
-        (_, gpu_args, gpu_kwargs), _ = self.make_sum(GPU_TYPE)
+        (_, gpu_args, gpu_kwargs), _ = self.make_sum(torch.device(device).type)
         many_devices_args = cpu_args + gpu_args
         many_devices_kwargs = cpu_kwargs
         many_devices_kwargs.update(gpu_kwargs)
         benchmarker.benchmark(fn, many_devices_args, many_devices_kwargs)
 
-    @unittest.skipIf(not HAS_GPU, "requires GPU")
-    def test_benchmark_warmup_and_rep_defaults(self):
+    @onlyAccelerator
+    @requires_triton()
+    def test_benchmark_warmup_and_rep_defaults(self, device):
         """Test that benchmark_gpu receives default warmup and rep values when not specified."""
         captured_kwargs = {}
 
@@ -132,7 +137,7 @@ class TestBenchmarker(TestCase):
             return 1.0  # Return a dummy timing
 
         benchmarker = TritonBenchmarker()
-        (fn, fn_args, fn_kwargs), _ = self.make_params(GPU_TYPE)
+        (fn, fn_args, fn_kwargs), _ = self.make_params(device)
 
         with patch.object(TritonBenchmarker, "benchmark_gpu", capture_benchmark_gpu):
             benchmarker.benchmark(fn, fn_args, fn_kwargs)
@@ -140,8 +145,9 @@ class TestBenchmarker(TestCase):
         self.assertEqual(captured_kwargs["warmup"], inductor_default_autotune_warmup)
         self.assertEqual(captured_kwargs["rep"], inductor_default_autotune_rep)
 
-    @unittest.skipIf(not HAS_GPU, "requires GPU")
-    def test_benchmark_warmup_and_rep_custom_values(self):
+    @onlyAccelerator
+    @requires_triton()
+    def test_benchmark_warmup_and_rep_custom_values(self, device):
         """Test that benchmark_gpu receives custom warmup and rep values when specified."""
         captured_kwargs = {}
 
@@ -150,7 +156,7 @@ class TestBenchmarker(TestCase):
             return 1.0  # Return a dummy timing
 
         benchmarker = TritonBenchmarker()
-        (fn, fn_args, fn_kwargs), _ = self.make_params(GPU_TYPE)
+        (fn, fn_args, fn_kwargs), _ = self.make_params(device)
 
         custom_warmup = 50
         custom_rep = 200
@@ -163,9 +169,10 @@ class TestBenchmarker(TestCase):
         self.assertEqual(captured_kwargs["warmup"], custom_warmup)
         self.assertEqual(captured_kwargs["rep"], custom_rep)
 
+    @onlyCPU
     @unittest.skipIf(not HAS_CPU, "requires CPU")
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    def test_benchmarker_cpu_override_dispatch(self, benchmarker_cls, device="cpu"):
+    def test_benchmarker_cpu_override_dispatch(self, benchmarker_cls, device):
         # Registers a custom handler for 'cpu' and verifies dispatch uses it instead of the default path.
         from torch._inductor.runtime import benchmarking as _bench
 
@@ -210,11 +217,10 @@ class TestBenchmarker(TestCase):
             _bench._BENCHMARK_DISPATCH.clear()
             _bench._BENCHMARK_DISPATCH.update(orig)
 
+    @onlyCPU
     @unittest.skipIf(not HAS_CPU, "requires CPU")
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
-    def test_benchmarker_cpu_override_runs_callable(
-        self, benchmarker_cls, device="cpu"
-    ):
+    def test_benchmarker_cpu_override_runs_callable(self, benchmarker_cls, device):
         from torch._inductor.runtime import benchmarking as _bench
 
         benchmarker = benchmarker_cls()
@@ -233,6 +239,342 @@ class TestBenchmarker(TestCase):
         finally:
             _bench._BENCHMARK_DISPATCH.clear()
             _bench._BENCHMARK_DISPATCH.update(orig)
+
+    def _run_fake_cuda_graph_benchmark(
+        self, iters, return_mode="min", grads=None, cudagraph_unroll=None, nested=False
+    ):
+        from torch._inductor.runtime import benchmarking as _bench
+
+        class FakeCUDAGraph:
+            def replay(self):
+                calls.append("replay")
+
+        class FakeBenchmarker(Benchmarker):
+            @_bench.gpu_benchmark_lock
+            def benchmark_gpu(self, _callable, **kwargs):
+                # Like InductorBenchmarker: graph path unless timing a replay.
+                if not self._in_cudagraph_benchmark:
+                    return self.benchmark_gpu_with_cuda_graph(_callable, **kwargs)
+                calls.append("benchmark_gpu")
+                _callable()
+                if kwargs.get("return_mode") == "all":
+                    return [9.0, 18.0]
+                return 9.0
+
+        benchmarker = FakeBenchmarker()
+        calls = []
+
+        @contextlib.contextmanager
+        def custom_context():
+            calls.append("enter")
+            try:
+                yield
+            finally:
+                calls.append("exit")
+
+        class FakeStream:
+            def wait_stream(self, stream):
+                pass
+
+            def synchronize(self):
+                pass
+
+        current_stream = FakeStream()
+
+        def fn():
+            calls.append("call")
+            # Emulates a callable that autotunes on its first launch.
+            if nested and calls.count("call") == 1:
+                benchmarker.benchmark_gpu(lambda: calls.append("inner"))
+
+        previous = _bench.set_gpu_benchmark_lock_context(custom_context)
+        try:
+            with (
+                patch.object(
+                    _bench.inductor_config,
+                    "autotune_cudagraph_benchmarking_iters",
+                    iters,
+                ),
+                patch("torch.cuda.synchronize"),
+                patch("torch.cuda.Stream", FakeStream),
+                patch("torch.cuda.current_stream", return_value=current_stream),
+                patch("torch.cuda.stream", return_value=contextlib.nullcontext()),
+                patch("torch.cuda.CUDAGraph", FakeCUDAGraph),
+                patch("torch.cuda.graph", return_value=contextlib.nullcontext()),
+            ):
+                kwargs = {}
+                if cudagraph_unroll is not None:
+                    kwargs["cudagraph_unroll"] = cudagraph_unroll
+                result = benchmarker.benchmark_gpu_with_cuda_graph(
+                    fn,
+                    grad_to_none=grads,
+                    return_mode=return_mode,
+                    **kwargs,
+                )
+        finally:
+            _bench.set_gpu_benchmark_lock_context(previous)
+        return result, calls
+
+    def test_benchmark_gpu_with_cuda_graph_uses_gpu_benchmark_lock(self, device):
+        result, calls = self._run_fake_cuda_graph_benchmark(iters=1)
+        self.assertEqual(result, 9.0)
+        self.assertEqual(
+            calls,
+            [
+                "enter",
+                "call",
+                "call",
+                "call",
+                "enter",
+                "benchmark_gpu",
+                "replay",
+                "exit",
+                "exit",
+            ],
+        )
+
+    def test_cudagraph_recursion_guard_is_thread_local(self, device):
+        # The guard is raised while timing the captured replay, per thread: one
+        # thread finishing must not clear another thread's guard.
+        benchmarker = InductorBenchmarker()
+        both_entered = threading.Barrier(2)
+        first_finished = threading.Event()
+        observed = []
+        errors = []
+
+        class FakeStream:
+            def wait_stream(self, stream):
+                pass
+
+            def synchronize(self):
+                pass
+
+        class FakeCUDAGraph:
+            def replay(self):
+                pass
+
+        def time_replay(_self, _callable, **kwargs):
+            both_entered.wait(timeout=5)
+            if threading.current_thread().name == "second":
+                self.assertTrue(first_finished.wait(timeout=5))
+                observed.append(benchmarker._in_cudagraph_benchmark)
+            return 1.0
+
+        def run(name):
+            try:
+                benchmarker.benchmark_gpu_with_cuda_graph(lambda: None)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                if name == "first":
+                    first_finished.set()
+
+        with (
+            patch.object(InductorBenchmarker, "benchmark_gpu", time_replay),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.Stream", FakeStream),
+            patch("torch.cuda.current_stream", return_value=FakeStream()),
+            patch("torch.cuda.stream", return_value=contextlib.nullcontext()),
+            patch("torch.cuda.CUDAGraph", FakeCUDAGraph),
+            patch("torch.cuda.graph", return_value=contextlib.nullcontext()),
+        ):
+            first = threading.Thread(target=run, args=("first",), name="first")
+            second = threading.Thread(target=run, args=("second",), name="second")
+            first.start()
+            second.start()
+            first.join(timeout=5)
+            second.join(timeout=5)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(observed, [True])
+        self.assertFalse(benchmarker._in_cudagraph_benchmark)
+
+    @parametrize(
+        "return_mode, expected",
+        (("min", 0.9), ("all", [0.9, 1.8])),
+    )
+    def test_benchmark_gpu_with_cuda_graph_amortizes_launches(
+        self, device, return_mode, expected
+    ):
+        # 10 calls captured per graph; the replay time is reported per call
+        result, calls = self._run_fake_cuda_graph_benchmark(
+            iters=10, return_mode=return_mode
+        )
+        self.assertEqual(result, expected)
+        self.assertEqual(calls.count("call"), 2 + 10)
+        self.assertEqual(calls[-4:], ["benchmark_gpu", "replay", "exit", "exit"])
+
+    def test_benchmark_gpu_with_cuda_graph_overrides_configured_unroll(self, device):
+        result, calls = self._run_fake_cuda_graph_benchmark(
+            iters=10, cudagraph_unroll=4
+        )
+        self.assertEqual(result, 2.25)
+        self.assertEqual(calls.count("call"), 2 + 4)
+
+    @parametrize("configured_unroll", (0, -1))
+    def test_benchmark_gpu_with_cuda_graph_clamps_invalid_configured_unroll(
+        self, device, configured_unroll
+    ):
+        result, calls = self._run_fake_cuda_graph_benchmark(iters=configured_unroll)
+        self.assertEqual(result, 9.0)
+        self.assertEqual(calls.count("call"), 2 + 1)
+
+    @parametrize("cudagraph_unroll", (0, -1))
+    def test_benchmark_gpu_with_cuda_graph_rejects_invalid_unroll(
+        self, device, cudagraph_unroll
+    ):
+        with self.assertRaisesRegex(ValueError, "must be at least 1"):
+            self._run_fake_cuda_graph_benchmark(
+                iters=10, cudagraph_unroll=cudagraph_unroll
+            )
+
+    def test_benchmark_gpu_with_cuda_graph_clears_grads_per_iteration(self, device):
+        class FakeTensor:
+            def __init__(self):
+                self.grad_clear_count = 0
+
+            @property
+            def grad(self):
+                return None
+
+            @grad.setter
+            def grad(self, _value):
+                self.grad_clear_count += 1
+
+        tensor = FakeTensor()
+        self._run_fake_cuda_graph_benchmark(iters=3, grads=[tensor])
+        self.assertEqual(tensor.grad_clear_count, 1 + 3)
+
+    def test_benchmark_gpu_with_cuda_graph_nested_benchmark_uses_graph(self, device):
+        # Only the replay timing is guarded against graph capture; a benchmark
+        # nested in the warmup gets its own warmup, capture and replay.
+        _, calls = self._run_fake_cuda_graph_benchmark(iters=1, nested=True)
+        inner = ["enter", "inner", "inner", "inner"]
+        replay = ["enter", "benchmark_gpu", "replay", "exit"]
+        self.assertEqual(
+            calls,
+            ["enter", "call", "enter", *inner, *replay, "exit", "exit"]
+            + ["call", "call", *replay, "exit"],
+        )
+
+    def test_autotune_cudagraph_benchmarking_requires_max_autotune(self, device):
+        from torch._inductor.runtime import benchmarking as _bench
+
+        class FakeBuffer:
+            def zero_(self):
+                pass
+
+        class FakeDeviceInterface:
+            def synchronize(self):
+                pass
+
+        class FakeEvent:
+            def record(self):
+                pass
+
+            def elapsed_time(self, other):
+                return 1.0
+
+        class FakeInductorBenchmarker(InductorBenchmarker):
+            def __init__(self):
+                super().__init__()
+                self.cuda_graph_benchmark_calls = 0
+
+            def benchmark_gpu_with_cuda_graph(self, _callable, **kwargs):
+                self.cuda_graph_benchmark_calls += 1
+                return 7.0
+
+            def get_device_cache_size(self, device_type=None):
+                return 4
+
+            def get_event_pairs(self, iters, device_type=None):
+                return [(FakeEvent(), FakeEvent()) for _ in range(iters)]
+
+        def run_benchmark(max_autotune):
+            benchmarker = FakeInductorBenchmarker()
+            callable_calls = []
+            with (
+                patch.object(
+                    _bench,
+                    "get_interface_for_device",
+                    return_value=FakeDeviceInterface(),
+                ),
+                patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
+                patch.object(
+                    _bench.inductor_config, "autotune_cudagraph_benchmarking", True
+                ),
+                patch.object(_bench.inductor_config, "max_autotune", max_autotune),
+            ):
+                result = benchmarker.benchmark_gpu(
+                    lambda: callable_calls.append("call"),
+                    estimation_iters=1,
+                    memory_warmup_iters=1,
+                    benchmark_iters=1,
+                    is_vetted_benchmarking=True,
+                    device_type="cuda",
+                )
+            return result, benchmarker.cuda_graph_benchmark_calls, callable_calls
+
+        result, cuda_graph_calls, callable_calls = run_benchmark(max_autotune=False)
+        self.assertEqual(result, 1.0)
+        self.assertEqual(cuda_graph_calls, 0)
+        self.assertEqual(callable_calls, ["call", "call", "call"])
+
+        result, cuda_graph_calls, callable_calls = run_benchmark(max_autotune=True)
+        self.assertEqual(result, 7.0)
+        self.assertEqual(cuda_graph_calls, 1)
+        self.assertEqual(callable_calls, [])
+
+    @onlyAccelerator
+    @requires_triton()
+    @parametrize(
+        "hip_value, expected_buffer_size_bytes",
+        ((None, 1024), ("mock-hip", 256 * 1024 * 1024)),
+    )
+    def test_torch_profiler_benchmarker_reuses_inductor_helpers(
+        self, hip_value, expected_buffer_size_bytes, device
+    ):
+        benchmarker = TorchProfilerBenchmarker()
+        benchmarker.__dict__["L2_cache_size"] = 1024
+        _, _callable = self.make_params(device, size=16)
+
+        captured_buffer_lengths = []
+        captured_buffer_devices = []
+        original_empty = torch.empty
+
+        def empty_spy(*args, **kwargs):
+            captured_buffer_lengths.append(args[0])
+            captured_buffer_devices.append(kwargs["device"])
+            return original_empty(*args, **kwargs)
+
+        with patch.object(
+            benchmarker,
+            "get_event_pairs",
+            wraps=benchmarker.get_event_pairs,
+        ) as mock_get_event_pairs:
+            with patch.object(torch.version, "hip", hip_value):
+                with patch(
+                    "torch._inductor.runtime.benchmarking.torch.empty",
+                    side_effect=empty_spy,
+                ):
+                    timing = benchmarker.benchmark_gpu(
+                        _callable,
+                        rep=1,
+                        estimation_iters=1,
+                        memory_warmup_iters=0,
+                    )
+
+        self.assertGreater(timing, 0)
+        mock_get_event_pairs.assert_called_once_with(1, device_type=device)
+        self.assertGreater(len(captured_buffer_lengths), 0)
+        self.assertEqual(captured_buffer_lengths[0], expected_buffer_size_bytes // 4)
+        self.assertEqual(captured_buffer_devices[0], device)
+
+
+class TestBenchmarkerGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_default_profiler_benchmarker_selection_supports_xpu_only(self):
         from torch._inductor.runtime import benchmarking as _bench
@@ -439,337 +781,6 @@ class TestBenchmarker(TestCase):
         self.assertEqual(result, 3.0)
         self.assertEqual(calls, ["enter", (1, 2, True), "fn", "exit"])
 
-    def _run_fake_cuda_graph_benchmark(
-        self, iters, return_mode="min", grads=None, cudagraph_unroll=None, nested=False
-    ):
-        from torch._inductor.runtime import benchmarking as _bench
-
-        class FakeCUDAGraph:
-            def replay(self):
-                calls.append("replay")
-
-        class FakeBenchmarker(Benchmarker):
-            @_bench.gpu_benchmark_lock
-            def benchmark_gpu(self, _callable, **kwargs):
-                # Like InductorBenchmarker: graph path unless timing a replay.
-                if not self._in_cudagraph_benchmark:
-                    return self.benchmark_gpu_with_cuda_graph(_callable, **kwargs)
-                calls.append("benchmark_gpu")
-                _callable()
-                if kwargs.get("return_mode") == "all":
-                    return [9.0, 18.0]
-                return 9.0
-
-        benchmarker = FakeBenchmarker()
-        calls = []
-
-        @contextlib.contextmanager
-        def custom_context():
-            calls.append("enter")
-            try:
-                yield
-            finally:
-                calls.append("exit")
-
-        class FakeStream:
-            def wait_stream(self, stream):
-                pass
-
-            def synchronize(self):
-                pass
-
-        current_stream = FakeStream()
-
-        def fn():
-            calls.append("call")
-            # Emulates a callable that autotunes on its first launch.
-            if nested and calls.count("call") == 1:
-                benchmarker.benchmark_gpu(lambda: calls.append("inner"))
-
-        previous = _bench.set_gpu_benchmark_lock_context(custom_context)
-        try:
-            with (
-                patch.object(
-                    _bench.inductor_config,
-                    "autotune_cudagraph_benchmarking_iters",
-                    iters,
-                ),
-                patch("torch.cuda.synchronize"),
-                patch("torch.cuda.Stream", FakeStream),
-                patch("torch.cuda.current_stream", return_value=current_stream),
-                patch("torch.cuda.stream", return_value=contextlib.nullcontext()),
-                patch("torch.cuda.CUDAGraph", FakeCUDAGraph),
-                patch("torch.cuda.graph", return_value=contextlib.nullcontext()),
-            ):
-                kwargs = {}
-                if cudagraph_unroll is not None:
-                    kwargs["cudagraph_unroll"] = cudagraph_unroll
-                result = benchmarker.benchmark_gpu_with_cuda_graph(
-                    fn,
-                    grad_to_none=grads,
-                    return_mode=return_mode,
-                    **kwargs,
-                )
-        finally:
-            _bench.set_gpu_benchmark_lock_context(previous)
-        return result, calls
-
-    def test_benchmark_gpu_with_cuda_graph_uses_gpu_benchmark_lock(self):
-        result, calls = self._run_fake_cuda_graph_benchmark(iters=1)
-        self.assertEqual(result, 9.0)
-        self.assertEqual(
-            calls,
-            [
-                "enter",
-                "call",
-                "call",
-                "call",
-                "enter",
-                "benchmark_gpu",
-                "replay",
-                "exit",
-                "exit",
-            ],
-        )
-
-    def test_cudagraph_recursion_guard_is_thread_local(self):
-        # The guard is raised while timing the captured replay, per thread: one
-        # thread finishing must not clear another thread's guard.
-        benchmarker = InductorBenchmarker()
-        both_entered = threading.Barrier(2)
-        first_finished = threading.Event()
-        observed = []
-        errors = []
-
-        class FakeStream:
-            def wait_stream(self, stream):
-                pass
-
-            def synchronize(self):
-                pass
-
-        class FakeCUDAGraph:
-            def replay(self):
-                pass
-
-        def time_replay(_self, _callable, **kwargs):
-            both_entered.wait(timeout=5)
-            if threading.current_thread().name == "second":
-                self.assertTrue(first_finished.wait(timeout=5))
-                observed.append(benchmarker._in_cudagraph_benchmark)
-            return 1.0
-
-        def run(name):
-            try:
-                benchmarker.benchmark_gpu_with_cuda_graph(lambda: None)
-            except Exception as error:
-                errors.append(error)
-            finally:
-                if name == "first":
-                    first_finished.set()
-
-        with (
-            patch.object(InductorBenchmarker, "benchmark_gpu", time_replay),
-            patch("torch.cuda.synchronize"),
-            patch("torch.cuda.Stream", FakeStream),
-            patch("torch.cuda.current_stream", return_value=FakeStream()),
-            patch("torch.cuda.stream", return_value=contextlib.nullcontext()),
-            patch("torch.cuda.CUDAGraph", FakeCUDAGraph),
-            patch("torch.cuda.graph", return_value=contextlib.nullcontext()),
-        ):
-            first = threading.Thread(target=run, args=("first",), name="first")
-            second = threading.Thread(target=run, args=("second",), name="second")
-            first.start()
-            second.start()
-            first.join(timeout=5)
-            second.join(timeout=5)
-
-        self.assertFalse(first.is_alive())
-        self.assertFalse(second.is_alive())
-        self.assertEqual(errors, [])
-        self.assertEqual(observed, [True])
-        self.assertFalse(benchmarker._in_cudagraph_benchmark)
-
-    @parametrize(
-        "return_mode, expected",
-        (("min", 0.9), ("all", [0.9, 1.8])),
-    )
-    def test_benchmark_gpu_with_cuda_graph_amortizes_launches(
-        self, return_mode, expected
-    ):
-        # 10 calls captured per graph; the replay time is reported per call
-        result, calls = self._run_fake_cuda_graph_benchmark(
-            iters=10, return_mode=return_mode
-        )
-        self.assertEqual(result, expected)
-        self.assertEqual(calls.count("call"), 2 + 10)
-        self.assertEqual(calls[-4:], ["benchmark_gpu", "replay", "exit", "exit"])
-
-    def test_benchmark_gpu_with_cuda_graph_overrides_configured_unroll(self):
-        result, calls = self._run_fake_cuda_graph_benchmark(
-            iters=10, cudagraph_unroll=4
-        )
-        self.assertEqual(result, 2.25)
-        self.assertEqual(calls.count("call"), 2 + 4)
-
-    @parametrize("configured_unroll", (0, -1))
-    def test_benchmark_gpu_with_cuda_graph_clamps_invalid_configured_unroll(
-        self, configured_unroll
-    ):
-        result, calls = self._run_fake_cuda_graph_benchmark(iters=configured_unroll)
-        self.assertEqual(result, 9.0)
-        self.assertEqual(calls.count("call"), 2 + 1)
-
-    @parametrize("cudagraph_unroll", (0, -1))
-    def test_benchmark_gpu_with_cuda_graph_rejects_invalid_unroll(
-        self, cudagraph_unroll
-    ):
-        with self.assertRaisesRegex(ValueError, "must be at least 1"):
-            self._run_fake_cuda_graph_benchmark(
-                iters=10, cudagraph_unroll=cudagraph_unroll
-            )
-
-    def test_benchmark_gpu_with_cuda_graph_clears_grads_per_iteration(self):
-        class FakeTensor:
-            def __init__(self):
-                self.grad_clear_count = 0
-
-            @property
-            def grad(self):
-                return None
-
-            @grad.setter
-            def grad(self, _value):
-                self.grad_clear_count += 1
-
-        tensor = FakeTensor()
-        self._run_fake_cuda_graph_benchmark(iters=3, grads=[tensor])
-        self.assertEqual(tensor.grad_clear_count, 1 + 3)
-
-    def test_benchmark_gpu_with_cuda_graph_nested_benchmark_uses_graph(self):
-        # Only the replay timing is guarded against graph capture; a benchmark
-        # nested in the warmup gets its own warmup, capture and replay.
-        _, calls = self._run_fake_cuda_graph_benchmark(iters=1, nested=True)
-        inner = ["enter", "inner", "inner", "inner"]
-        replay = ["enter", "benchmark_gpu", "replay", "exit"]
-        self.assertEqual(
-            calls,
-            ["enter", "call", "enter", *inner, *replay, "exit", "exit"]
-            + ["call", "call", *replay, "exit"],
-        )
-
-    def test_autotune_cudagraph_benchmarking_requires_max_autotune(self):
-        from torch._inductor.runtime import benchmarking as _bench
-
-        class FakeBuffer:
-            def zero_(self):
-                pass
-
-        class FakeDeviceInterface:
-            def synchronize(self):
-                pass
-
-        class FakeEvent:
-            def record(self):
-                pass
-
-            def elapsed_time(self, other):
-                return 1.0
-
-        class FakeInductorBenchmarker(InductorBenchmarker):
-            def __init__(self):
-                super().__init__()
-                self.cuda_graph_benchmark_calls = 0
-
-            def benchmark_gpu_with_cuda_graph(self, _callable, **kwargs):
-                self.cuda_graph_benchmark_calls += 1
-                return 7.0
-
-            def get_device_cache_size(self, device_type=None):
-                return 4
-
-            def get_event_pairs(self, iters, device_type=None):
-                return [(FakeEvent(), FakeEvent()) for _ in range(iters)]
-
-        def run_benchmark(max_autotune):
-            benchmarker = FakeInductorBenchmarker()
-            callable_calls = []
-            with (
-                patch.object(
-                    _bench,
-                    "get_interface_for_device",
-                    return_value=FakeDeviceInterface(),
-                ),
-                patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
-                patch.object(
-                    _bench.inductor_config, "autotune_cudagraph_benchmarking", True
-                ),
-                patch.object(_bench.inductor_config, "max_autotune", max_autotune),
-            ):
-                result = benchmarker.benchmark_gpu(
-                    lambda: callable_calls.append("call"),
-                    estimation_iters=1,
-                    memory_warmup_iters=1,
-                    benchmark_iters=1,
-                    is_vetted_benchmarking=True,
-                    device_type="cuda",
-                )
-            return result, benchmarker.cuda_graph_benchmark_calls, callable_calls
-
-        result, cuda_graph_calls, callable_calls = run_benchmark(max_autotune=False)
-        self.assertEqual(result, 1.0)
-        self.assertEqual(cuda_graph_calls, 0)
-        self.assertEqual(callable_calls, ["call", "call", "call"])
-
-        result, cuda_graph_calls, callable_calls = run_benchmark(max_autotune=True)
-        self.assertEqual(result, 7.0)
-        self.assertEqual(cuda_graph_calls, 1)
-        self.assertEqual(callable_calls, [])
-
-    @unittest.skipIf(not HAS_GPU, "requires GPU")
-    @parametrize(
-        "hip_value, expected_buffer_size_bytes",
-        ((None, 1024), ("mock-hip", 256 * 1024 * 1024)),
-    )
-    def test_torch_profiler_benchmarker_reuses_inductor_helpers(
-        self, hip_value, expected_buffer_size_bytes, device=GPU_TYPE
-    ):
-        benchmarker = TorchProfilerBenchmarker()
-        benchmarker.__dict__["L2_cache_size"] = 1024
-        _, _callable = self.make_params(device, size=16)
-
-        captured_buffer_lengths = []
-        captured_buffer_devices = []
-        original_empty = torch.empty
-
-        def empty_spy(*args, **kwargs):
-            captured_buffer_lengths.append(args[0])
-            captured_buffer_devices.append(kwargs["device"])
-            return original_empty(*args, **kwargs)
-
-        with patch.object(
-            benchmarker,
-            "get_event_pairs",
-            wraps=benchmarker.get_event_pairs,
-        ) as mock_get_event_pairs:
-            with patch.object(torch.version, "hip", hip_value):
-                with patch(
-                    "torch._inductor.runtime.benchmarking.torch.empty",
-                    side_effect=empty_spy,
-                ):
-                    timing = benchmarker.benchmark_gpu(
-                        _callable,
-                        rep=1,
-                        estimation_iters=1,
-                        memory_warmup_iters=0,
-                    )
-
-        self.assertGreater(timing, 0)
-        mock_get_event_pairs.assert_called_once_with(1, device_type=device)
-        self.assertGreater(len(captured_buffer_lengths), 0)
-        self.assertEqual(captured_buffer_lengths[0], expected_buffer_size_bytes // 4)
-        self.assertEqual(captured_buffer_devices[0], device)
-
 
 class TestGpuBenchmarkDeviceTypes(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -790,6 +801,8 @@ _BENCHMARKING = "torch._inductor.runtime.benchmarking"
 
 
 class TestTritonBenchmarkingContext(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         _triton_benchmarking_context.cache_clear()
@@ -912,6 +925,10 @@ class TestTritonBenchmarkingContext(TestCase):
         with self._patch_compile_iq(collect=None, collector=self._fake_collector()):
             self.assertIs(_triton_benchmarking_context(), contextlib.nullcontext)
 
+
+instantiate_device_type_tests(
+    TestBenchmarker, globals(), allow_xpu=True, allow_mps=True
+)
 
 if __name__ == "__main__":
     run_tests()
