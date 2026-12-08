@@ -1697,6 +1697,8 @@ void run_cudnn_SDP_fprop(
         at::full({b + 1, 1, 1, 1}, s_kv, q.options().dtype(kInt))
             .cumsum(0, kInt)
             .add_(-s_kv);
+    // Use packed BSHD token stride (H * D) matching the strides passed to
+    // cuDNN, since stride(-2) is meaningless when seq_len == 1.
     rag_off_q = cum_seqlen_q.mul(q.size(1) * q.size(3));
     rag_off_k = cum_seqlen_kv.mul(k.size(1) * k.size(3));
     rag_off_v = cum_seqlen_kv.mul(v.size(1) * v.size(3));
@@ -2230,10 +2232,12 @@ void run_cudnn_SDP_bprop_nestedtensor(
     dV.zero_();
     return;
   }
-  // cuDNN uses Q's ragged offsets for the packed dQ accumulator.
-  // TODO: Remove this copy when cuDNN uses the accumulator's own offsets.
+  // Before cuDNN 9.29, the packed dQ accumulator uses Q's ragged offsets, so
+  // Q must have dQ's layout. Check the loaded cuDNN rather than the pinned
+  // one: builds other than the pip wheels may load an older cuDNN.
   Tensor q_ = q;
-  if (q.strides() != dQ.strides()) {
+  if (q.strides() != dQ.strides() &&
+      at::detail::getCUDAHooks().versionRuntimeCuDNN() < 92900) {
     q_ = at::empty_like(dQ);
     q_.copy_(q);
   }
