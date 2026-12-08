@@ -1539,11 +1539,6 @@ _fuse_ddp_communication_passes: list[Callable[..., None] | str] = [
 _micro_pipeline_tp: bool = False
 
 
-def _partitioned_scatter_cuda() -> bool:
-    """CUDA builds use the NVIDIA tuning; ROCm and other builds keep MI300 defaults."""
-    return torch.version.cuda is not None and not torch.version.hip
-
-
 # Enable/disable partitioned scatter optimization for atomic add kernels.
 # Improves kernel performance for high-contention accumulating scatters
 # (index_put, index_add, scatter_add, scatter_reduce) at the cost of
@@ -1559,20 +1554,11 @@ partitioned_scatter_enabled = (
 # Power-of-2 bounds for num_partitions (bitwise AND partition assignment requires pow2).
 # Capped at 64: contention relief saturates before that while the expanded buffer keeps
 # growing, and P=128 measured slower than P=64 at every contention level on MI308X.
-# CUDA defaults to 16 (64 for static outputs <= 32 KiB per copy when max_partitions is
-# left at the default).
 partitioned_scatter_min_partitions: int = 2
-partitioned_scatter_max_partitions: int = 16 if _partitioned_scatter_cuda() else 64
-
-# Per-scatter cap on expanded buffer memory (MiB) on CUDA builds. A scatter is skipped
-# if min_partitions copies exceed this cap, and P is capped to the largest power of 2
-# that fits. 32 MiB keeps partitioned workspaces within GPU L2 cache on H100 (50 MiB)
-# and B200 (126 MiB), bounding uniform-index regressions while preserving Zipf speedups.
-partitioned_scatter_max_buffer_mib: int = 32
+partitioned_scatter_max_partitions: int = 64
 
 # Skip ops with fewer writes than this — small scatters don't generate meaningful contention.
-# CUDA uses 32768 because smaller scatters (~9-11 us) are launch-overhead bound on H100/B200.
-partitioned_scatter_min_index_size: int = 32768 if _partitioned_scatter_cuda() else 4096
+partitioned_scatter_min_index_size: int = 4096
 
 # Skip ops where (writes along the scatter dim) / scatter_dim_size is below
 # this ratio. The numerator is index.numel() for index_put and index.shape[dim]
@@ -1582,10 +1568,8 @@ partitioned_scatter_min_index_size: int = 32768 if _partitioned_scatter_cuda() e
 # slower scatter kernel (atomics over P copies lose cache residency), whether or not
 # contention was actually relieved. Assumes indices spread uniformly over all slots;
 # the real distribution is a runtime property, so concentrated indices are
-# under-estimated here. CUDA uses 128.0 to limit regressions on uniform large outputs.
-partitioned_scatter_min_contention_ratio: float = (
-    128.0 if _partitioned_scatter_cuda() else 4.0
-)
+# under-estimated here.
+partitioned_scatter_min_contention_ratio: float = 4.0
 
 # GPU memory reserved for state invisible to the FX profile: CUDA driver context,
 # PyTorch caching allocator pool, and kernel scratch (cuBLAS/Triton). Subtracted from

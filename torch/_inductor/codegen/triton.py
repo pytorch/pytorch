@@ -5059,20 +5059,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         index_str = indexing.index_str
         mask_str = indexing.mask_str if indexing.has_mask() else None
-        if upper:
-            if (
-                isinstance(size, sympy.Expr)
-                and not isinstance(size, (sympy.Number, sympy.Symbol))
-                and size.free_symbols
-                and all(
-                    symbol_is_type(s, (SymT.SIZE, SymT.PRECOMPUTED_SIZE))
-                    for s in size.free_symbols
-                )
-            ):
-                size = V.graph.sizevars.lookup_precomputed_size(size)
-            size_str = texpr(self.rename_indexing(size))
-        else:
-            size_str = None
+        size_str = texpr(self.rename_indexing(size)) if upper else None
 
         # expr is already wrapped
         line = self.indirect_assert(

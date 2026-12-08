@@ -3,10 +3,7 @@
 Partitioned scatter optimization for high-contention scatter operations.
 
 Algorithm:
-  1. Assign each write operation a partition:
-       partition_id = (op_id // B) & (P - 1)
-     CUDA builds group adjacent writes (B=512 for 1-element writes, B=4 for
-     row writes) so warp atomics stay in one copy; other builds use B=1.
+  1. Assign each write operation a partition: partition_id = op_id & (P - 1)
   2. For index_put / index_add / masked accumulate, scatter into a workspace
      of shape [..., P, dim_size, ...] with partition_id indexing the new dim.
      Keeping dim_size separate preserves Inductor's native bounds checks and
@@ -15,22 +12,15 @@ Algorithm:
      after gating out-of-range indices to P * dim_size.
   3. Sum across the partition axis and add the result to the original input.
 
-On CUDA builds with dynamic write counts, P is computed symbolically per call
-(single graph, no extra Dynamo guards or recompiles): P drops to 1 when a call
-falls below the contention gates or memory cap.
-
 With partitioned_scatter_fp32_accumulation, narrow float partials accumulate in
 fp32 and round once at the output: more accurate than the narrow atomics of the
 unpartitioned lowering and independent of P, for more temporary memory.
 """
 
-import functools
 import logging
 import math
-import operator
 from collections import defaultdict
 from dataclasses import dataclass, field
-from fractions import Fraction
 from typing import Any
 
 import torch
@@ -48,36 +38,13 @@ from torch._inductor.pattern_matcher import (
     stable_topological_sort,
 )
 from torch._logging import getArtifactLogger
-from torch.fx.experimental import _config as fx_config
-from torch.fx.experimental.symbolic_shapes import (
-    has_free_unbacked_symbols,
-    optimization_hint,
-    statically_known_false,
-    statically_known_true,
-    sym_eq,
-)
+from torch.fx.experimental.symbolic_shapes import optimization_hint
 
 
 log = logging.getLogger(__name__)
 _artifact_log = getArtifactLogger(__name__, "partitioned_scatter")
 aten = torch.ops.aten
 prims = torch.ops.prims
-
-_ONE_ELEMENT_BLOCK_SIZE = 512
-_ROW_BLOCK_SIZE = 4
-_SMALL_OUTPUT_BYTES = 32 << 10
-_SMALL_OUTPUT_MAX_PARTITIONS = 64
-_CUDA_DEFAULT_MAX_PARTITIONS = 16
-
-
-def _cuda_tuning() -> bool:
-    return config._partitioned_scatter_cuda()
-
-
-def _runtime_partitions_enabled() -> bool:
-    # fx_wrapper invokes Triton JIT, which specializes size=1 arguments.
-    return _cuda_tuning() and not config.fx_wrapper
-
 
 _INDEX_PUT_TARGETS = (aten.index_put.default, aten.index_put_.default)
 
@@ -166,11 +133,6 @@ class ScatterCandidate:
     # Only set for _unsafe_masked_index_put_accumulate.
     mask_node: "fx.Node | None" = None
     num_partitions: int = 0
-    # Full indices list for index_put with >= 2 index tensors.
-    indices: "list[fx.Node | None] | None" = None
-    dynamic_output: bool = False
-    runtime_partitions: bool = False
-    hint_partitions: int = 0
 
 
 @dataclass
@@ -240,7 +202,6 @@ def _evaluate_candidate(
         return None
 
     mask_node: fx.Node | None = None
-    indices: list[fx.Node | None] | None = None
     if is_scatter_reduce or is_index_add:
         scatter_dim, index_node = output_node.args[1], output_node.args[2]
         values_node = output_node.args[3]
@@ -262,25 +223,13 @@ def _evaluate_candidate(
             mask_node = mask_arg
         values_pos = 3 if output_node.target is _MASKED_INDEX_PUT_TARGET else 2
         values_node = output_node.args[values_pos]
-        indices_arg = output_node.args[indices_pos]
-        scatter_dim, index_node = _extract_scatter_dim_and_index(indices_arg)
+        scatter_dim, index_node = _extract_scatter_dim_and_index(
+            output_node.args[indices_pos]
+        )
         if scatter_dim is None or index_node is None:
-            if (
-                isinstance(indices_arg, (list, tuple))
-                and all(idx is None or isinstance(idx, fx.Node) for idx in indices_arg)
-                and sum(idx is not None for idx in indices_arg) >= 2
-            ):
-                indices = [
-                    idx if isinstance(idx, fx.Node) else None for idx in indices_arg
-                ]
-                scatter_dim = next(
-                    d for d, idx in enumerate(indices) if idx is not None
-                )
-                index_node = indices[scatter_dim]
-            else:
-                _record_skip(ctx, "multi_index", node_name)
-                return None
-        if not isinstance(values_node, fx.Node) or not isinstance(index_node, fx.Node):
+            _record_skip(ctx, "multi_index", node_name)
+            return None
+        if not isinstance(values_node, fx.Node):
             _record_skip(ctx, "no_meta", node_name)
             return None
 
@@ -290,14 +239,6 @@ def _evaluate_candidate(
     if not input_meta or not index_meta or not values_meta:
         _record_skip(ctx, "no_meta", node_name)
         return None
-
-    index_metas = [index_meta]
-    if indices is not None:
-        raw_metas = [_get_tensor_meta(idx) for idx in indices if idx is not None]
-        index_metas = [m for m in raw_metas if m is not None]
-        if len(index_metas) != len(raw_metas):
-            _record_skip(ctx, "no_meta", node_name)
-            return None
 
     if mask_node is not None:
         mask_meta = _get_tensor_meta(mask_node)
@@ -312,14 +253,8 @@ def _evaluate_candidate(
         _record_skip(ctx, "cpu_device", node_name)
         return None
 
-    if input_meta["dtype"] == torch.bool or any(
-        m["dtype"] == torch.bool for m in index_metas
-    ):
+    if input_meta["dtype"] == torch.bool or index_meta["dtype"] == torch.bool:
         _record_skip(ctx, "bool_dtype", node_name)
-        return None
-
-    if any(m["dtype"] not in (torch.int32, torch.int64) for m in index_metas):
-        _record_skip(ctx, "index_dtype", node_name)
         return None
 
     acc_dtype = _accumulation_dtype(input_meta["dtype"])
@@ -334,29 +269,19 @@ def _evaluate_candidate(
         _record_skip(ctx, "dim_out_of_bounds", node_name)
         return None
 
-    slots = input_meta["shape"][scatter_dim]
-    writes = index_meta["numel"]
+    output_size = _resolve_numel(input_meta["numel"])
+    values_numel = _resolve_numel(values_meta["numel"])
+    # index_put writes one row per index element; a values-shaped scatter index
+    # only writes a slot once per position along scatter_dim.
     if is_scatter_reduce:
         if scatter_dim >= len(index_meta["shape"]):
             _record_skip(ctx, "dim_out_of_bounds", node_name)
             return None
-        writes = index_meta["shape"][scatter_dim]
-    elif indices is not None:
-        index_shape = _broadcast_index_shape([m["shape"] for m in index_metas])
-        if index_shape is None:
-            _record_skip(ctx, "index_broadcast", node_name)
-            return None
-        writes = _prod(index_shape)
-        slots = _prod(
-            input_meta["shape"][d] for d, idx in enumerate(indices) if idx is not None
-        )
-
-    output_size = _resolve_numel(input_meta["numel"])
-    values_numel = _resolve_numel(values_meta["numel"])
-    index_size = _resolve_numel(writes)
-    index_numel = (
-        _resolve_numel(index_meta["numel"]) if is_scatter_reduce else index_size
-    )
+        index_size = _resolve_numel(index_meta["shape"][scatter_dim])
+        index_numel = _resolve_numel(index_meta["numel"])
+    else:
+        index_size = _resolve_numel(index_meta["numel"])
+        index_numel = index_size
 
     if (
         output_size is None
@@ -367,34 +292,13 @@ def _evaluate_candidate(
         _record_skip(ctx, "dynamic_no_hint", node_name)
         return None
 
-    # A dynamic output whose size has no static upper bound within the buffer cap
-    # could grow arbitrarily at runtime and OOM even at P=1. Only rewrite when
-    # its symbolic range fits min_partitions copies in the cap (or under non-CUDA
-    # static-P tuning).
-    dynamic_output = isinstance(input_meta["numel"], torch.SymInt)
-    if dynamic_output and _cuda_tuning():
-        min_p = 1 << max(0, config.partitioned_scatter_min_partitions - 1).bit_length()
-        max_bytes = config.partitioned_scatter_max_buffer_mib << 20
-        bounded = statically_known_true(
-            min_p * input_meta["numel"] * acc_dtype.itemsize <= max_bytes
-        )
-        if (
-            not _runtime_partitions_enabled()
-            or not bounded
-            or has_free_unbacked_symbols(
-                (input_meta["numel"], slots, writes, index_meta["numel"])
-            )
-        ):
-            _record_skip(ctx, "dynamic_output", node_name)
-            return None
-
     if output_size == 0 or index_size == 0 or index_numel == 0 or values_numel == 0:
         _record_skip(ctx, "zero_size", node_name)
         return None
 
     # Contention is per scatter-dim slot, so use scatter_dim_size as denominator.
     # For a [vocab, dim] output, ratio = N/vocab, not N/(vocab*dim).
-    scatter_dim_size = _resolve_numel(slots)
+    scatter_dim_size = _resolve_numel(input_meta["shape"][scatter_dim])
     if scatter_dim_size is None or scatter_dim_size == 0:
         _record_skip(ctx, "zero_size", node_name)
         return None
@@ -438,8 +342,6 @@ def _evaluate_candidate(
         dtype=input_meta["dtype"],
         acc_dtype=acc_dtype,
         mask_node=mask_node,
-        indices=indices,
-        dynamic_output=dynamic_output,
     )
 
 
@@ -576,18 +478,6 @@ def _compute_num_partitions(
     return p
 
 
-def _max_partitions(candidate: ScatterCandidate) -> int:
-    """Return max_partitions, boosting small static outputs to 64 on CUDA when
-    max_partitions is left at its CUDA default."""
-    max_p: int = config.partitioned_scatter_max_partitions
-    if not _cuda_tuning() or candidate.dynamic_output:
-        return max_p
-    copy_bytes = candidate.output_size * candidate.acc_dtype.itemsize
-    if max_p == _CUDA_DEFAULT_MAX_PARTITIONS and copy_bytes <= _SMALL_OUTPUT_BYTES:
-        return _SMALL_OUTPUT_MAX_PARTITIONS
-    return max_p
-
-
 def _widen_bytes(candidate: ScatterCandidate) -> int:
     """Bytes widening adds outside the expanded buffer: the values copy in
     acc_dtype, plus the width the peak's own output copy cannot credit."""
@@ -616,7 +506,7 @@ def _check_memory(
     Returns num_partitions >= min_p, or 0 if the memory constraint cannot be met.
     """
     min_p = config.partitioned_scatter_min_partitions
-    max_p = _max_partitions(candidate)
+    max_p = config.partitioned_scatter_max_partitions
 
     idx = state.node_to_idx.get(candidate.output_node)
     if idx is None:
@@ -667,8 +557,6 @@ def _resolve_numel(numel: Any) -> int | None:
         hint = optimization_hint(numel)
         if hint is None:
             return None
-        if _runtime_partitions_enabled():
-            return hint
         return hint * 2  # 2× safety margin for dynamic shapes
     return int(numel)
 
@@ -687,7 +575,7 @@ def _validate_memory(match: Match, ctx: ScatterPassContext, force: bool) -> bool
         return False
 
     min_p: int = config.partitioned_scatter_min_partitions
-    max_p = _max_partitions(candidate)
+    max_p: int = config.partitioned_scatter_max_partitions
 
     if ctx.memory is not None:
         num_partitions = _check_memory(ctx.memory, candidate, force=force)
@@ -711,26 +599,7 @@ def _validate_memory(match: Match, ctx: ScatterPassContext, force: bool) -> bool
         )
         return False
 
-    hint_partitions = num_partitions
-    if _cuda_tuning():
-        copy_bytes = candidate.output_size * candidate.acc_dtype.itemsize
-        max_bytes = config.partitioned_scatter_max_buffer_mib << 20
-        copies = max_bytes // copy_bytes
-        cap_p = (1 << copies.bit_length()) >> 1
-        hint_partitions = min(num_partitions, cap_p)
-        if hint_partitions < min_p:
-            _record_skip(
-                ctx,
-                "memory_cap",
-                output_node.name,
-                f"copy_bytes={copy_bytes} max_bytes={max_bytes}",
-            )
-            return False
-        if not candidate.dynamic_output:
-            num_partitions = hint_partitions
-
     candidate.num_partitions = num_partitions
-    candidate.hint_partitions = hint_partitions
 
     if _artifact_log.isEnabledFor(logging.DEBUG):
         _artifact_log.debug(
@@ -760,7 +629,7 @@ def _as_dtype(tensor, dtype: torch.dtype):
 
 
 def _expanded_zeros(
-    input_tensor, scatter_dim: int, num_partitions: Any, acc_dtype: torch.dtype
+    input_tensor, scatter_dim: int, num_partitions: int, acc_dtype: torch.dtype
 ):
     """Zero buffer holding one copy of the output per partition along scatter_dim."""
     expanded_shape = list(input_tensor.shape)
@@ -799,7 +668,7 @@ def _sum_partitions(
     scattered_buffer,
     expanded_shape: list,
     scatter_dim: int,
-    num_partitions: Any,
+    num_partitions: int,
     dim_size,
     dtype,
 ):
@@ -811,127 +680,16 @@ def _sum_partitions(
     return _reduce_partitions(input_tensor, reshaped, scatter_dim, dtype)
 
 
-def _partition_ids(operation_ids, num_partitions: Any, row_sizes: list[Any]):
-    """(op_id // B) & (P - 1) so adjacent writes share a partition on CUDA."""
-    one_element = all(statically_known_true(sym_eq(size, 1)) for size in row_sizes)
-    block_size = 1
-    if _cuda_tuning():
-        block_size = _ONE_ELEMENT_BLOCK_SIZE if one_element else _ROW_BLOCK_SIZE
-    if block_size > 1:
-        operation_ids = torch.ops.aten.div.Scalar_mode(
-            operation_ids, block_size, rounding_mode="floor"
-        )
-    return torch.ops.aten.bitwise_and.Scalar(operation_ids, num_partitions - 1)
-
-
-def _at_least(value: Any, threshold: Any) -> Any:
-    """Return 1 if value >= max(threshold, 1) else 0 without installing a guard."""
-    threshold = torch.sym_max(threshold, 1)
-    value = torch.sym_max(value, 0)
-    if statically_known_true(value >= threshold):
-        return 1
-    if statically_known_false(value >= threshold):
-        return 0
-    return torch.sym_min(1, value // threshold)
-
-
-def _runtime_partitions(
-    candidate: ScatterCandidate,
-    writes: Any,
-    slots: Any,
-    output_numel: Any,
-    traffic: tuple[Any, Any] | None = None,
-) -> Any:
-    """Compute P symbolically per call on CUDA (single graph, no guards).
-
-    Drops P to 1 when runtime sizes fall below the contention gates or cap so
-    the workspace allocates only 1 copy instead of num_partitions copies.
-    """
-    num_partitions = candidate.num_partitions
-    if num_partitions < 2:
-        return num_partitions
-
-    passed: Any = 1
-    if not config.partitioned_scatter_force:
-        min_index = max(1, config.partitioned_scatter_min_index_size)
-        ratio = config.partitioned_scatter_min_contention_ratio
-        if ratio == math.inf:
-            return 1
-        if math.isnan(ratio) or ratio <= 0:
-            contended: Any = 0
-        else:
-            frac = Fraction(ratio).limit_denominator(1 << 10)
-            contended = (
-                frac.numerator * slots + frac.denominator - 1
-            ) // frac.denominator
-        threshold = torch.sym_max(min_index, contended)
-        if (
-            isinstance(writes, torch.SymInt) or isinstance(threshold, torch.SymInt)
-        ) and not has_free_unbacked_symbols((writes, threshold)):
-            passed = _at_least(writes, threshold)
-
-    capped: Any = num_partitions
-    if isinstance(output_numel, torch.SymInt) and not has_free_unbacked_symbols(
-        output_numel
-    ):
-        copy_bytes = output_numel * candidate.acc_dtype.itemsize
-        max_bytes = config.partitioned_scatter_max_buffer_mib << 20
-        min_p = 1 << max(0, config.partitioned_scatter_min_partitions - 1).bit_length()
-        capped = 1
-        step = 1
-        while 2 * step <= num_partitions:
-            capped = capped + step * _at_least(max_bytes, 2 * step * copy_bytes)
-            step *= 2
-        if min_p > 2:
-            capped = 1 + (capped - 1) * _at_least(capped, min_p)
-
-    if (
-        traffic is not None
-        and not config.partitioned_scatter_force
-        and not has_free_unbacked_symbols(traffic)
-        and any(isinstance(x, torch.SymInt) for x in traffic)
-    ):
-        t_writes, t_slots = traffic
-        t_cap: Any = 1
-        step = 1
-        while 2 * step <= num_partitions:
-            t_cap = t_cap + step * _at_least(t_writes, 2 * step * t_slots)
-            step *= 2
-        capped = torch.sym_min(capped, t_cap)
-
-    count = 1 + (capped - 1) * passed
-    if isinstance(count, torch.SymInt) and count.node.maybe_as_int() is None:
-        candidate.runtime_partitions = True
-        return count
-    return int(count)
-
-
-def _replace(match: Match, repl: Any, example_args: list[Any]) -> None:
-    """Trace repl into the graph; use size-oblivious reasoning for symbolic P."""
-    if not _runtime_partitions_enabled():
-        # pyrefly: ignore [bad-argument-type]
-        match.replace_by_example(repl, example_args)
-        return
-    # pyrefly: ignore [missing-attribute]
-    with fx_config.patch(backed_size_oblivious=True):
-        # pyrefly: ignore [bad-argument-type]
-        match.replace_by_example(repl, example_args)
-
-
 def _commit(ctx: ScatterPassContext, candidate: ScatterCandidate) -> None:
     """Charge this scatter's overhead so later candidates see a smaller budget."""
     if ctx.memory is not None:
         ctx.memory.committed_overhead_bytes += _overhead_bytes(
-            candidate, candidate.hint_partitions or candidate.num_partitions
+            candidate, candidate.num_partitions
         )
 
     ctx.n_applied += 1
     ctx.applied_partitions.append(candidate.num_partitions)
     counters["inductor"]["partitioned_scatter_applied"] += 1
-    if candidate.indices is not None:
-        counters["inductor"]["partitioned_scatter_applied_multi_index"] += 1
-    if candidate.runtime_partitions:
-        counters["inductor"]["partitioned_scatter_runtime_partitions"] += 1
 
 
 def _create_replacement(
@@ -940,57 +698,33 @@ def _create_replacement(
     """Replace a high-contention index_put, index_add, or masked accumulate.
 
     Inserts an explicit partition dimension P right before scatter_dim so the
-    original indices continue to index their native output dimensions with
+    original index continues to index its native output dimension with
     Inductor's standard bounds checks and negative wrapping.
     """
     candidate = ctx.candidates[match.output_node()]
+    num_partitions = candidate.num_partitions
     scatter_dim = candidate.scatter_dim
+    index_node = candidate.index_node
     acc_dtype = candidate.acc_dtype
     is_index_add = match.output_node().target is _INDEX_ADD_TARGET
+    indices_list = list(indices) if isinstance(indices, (list, tuple)) else [indices]
 
-    if candidate.indices is not None:
-        indices_list: list[fx.Node | None] = candidate.indices
-    elif isinstance(indices, (list, tuple)):
-        indices_list = list(indices)
-    else:
-        indices_list = [indices]
-    positions = [d for d, idx in enumerate(indices_list) if idx is not None]
-    adjacent = positions == list(range(positions[0], positions[-1] + 1))
+    def scatter(input_tensor, index_node, values, mask):
+        index_shape = tuple(index_node.shape)
+        num_operations = index_node.numel()
 
-    def scatter(input_tensor, values, mask, *index_tensors):
-        if len(index_tensors) == 1:
-            index_shape = tuple(index_tensors[0].shape)
-        else:
-            broadcast = _broadcast_index_shape([t.shape for t in index_tensors])
-            if broadcast is None:
-                raise AssertionError("index shapes no longer broadcast statically")
-            index_shape = broadcast
-        num_operations = _prod(index_shape)
-        slots = _prod(input_tensor.shape[d] for d in positions)
-
-        num_partitions: Any = candidate.num_partitions
-        if _runtime_partitions_enabled():
-            num_partitions = _runtime_partitions(
-                candidate,
-                writes=num_operations,
-                slots=slots,
-                output_numel=input_tensor.numel(),
-            )
-
+        # partition_id = op_id & (num_partitions - 1), requires power-of-2
         operation_ids = torch.ops.prims.iota.default(
             num_operations,
             start=0,
             step=1,
             dtype=torch.int64,
-            device=index_tensors[0].device,
+            device=index_node.device,
             requires_grad=False,
         )
-        row_sizes = [
-            size
-            for d, size in enumerate(input_tensor.shape)
-            if (d > positions[-1] if adjacent else d not in positions)
-        ]
-        partition_ids = _partition_ids(operation_ids, num_partitions, row_sizes)
+        partition_ids = torch.ops.aten.bitwise_and.Scalar(
+            operation_ids, num_partitions - 1
+        )
         if len(index_shape) != 1:
             partition_ids = torch.ops.aten.view.default(
                 partition_ids, list(index_shape)
@@ -1007,16 +741,24 @@ def _create_replacement(
             pin_memory=False,
         )
 
-        adjusted_indices: list[Any] = [None] * len(indices_list)
-        for d, idx in zip(positions, index_tensors):
-            if is_index_add:
-                # index_add rejects negative indices whereas index_put wraps them.
-                dim_size = input_tensor.shape[d]
-                oob = torch.ops.aten.full.default(
-                    [], dim_size, dtype=idx.dtype, device=idx.device, pin_memory=False
-                )
-                idx = torch.ops.aten.where.self(idx >= 0, idx, oob)
-            adjusted_indices[d] = idx
+        if is_index_add:
+            # index_add rejects negative indices whereas index_put wraps them.
+            dim_size = input_tensor.shape[scatter_dim]
+            oob = torch.ops.aten.full.default(
+                [],
+                dim_size,
+                dtype=index_node.dtype,
+                device=index_node.device,
+                pin_memory=False,
+            )
+            checked_index = torch.ops.aten.where.self(index_node >= 0, index_node, oob)
+        else:
+            checked_index = index_node
+
+        adjusted_indices: list[Any] = [
+            checked_index if i == scatter_dim else idx
+            for i, idx in enumerate(indices_list)
+        ]
         adjusted_indices.insert(scatter_dim, partition_ids)
 
         values = _as_dtype(values, acc_dtype)
@@ -1033,19 +775,19 @@ def _create_replacement(
             input_tensor, scattered_buffer, scatter_dim, input_tensor.dtype
         )
 
-    index_nodes = [indices_list[d] for d in positions]
     mask_node = candidate.mask_node
     if mask_node is None:
         # replace_by_example traces by arity, so the mask cannot just default.
-        def repl(input_tensor, values, *index_tensors):  # type: ignore[misc]
-            return scatter(input_tensor, values, None, *index_tensors)
+        def repl(input_tensor, index_node, values):  # type: ignore[misc]
+            return scatter(input_tensor, index_node, values, None)
 
-        example_args = [input_tensor, values, *index_nodes]
+        example_args = [input_tensor, index_node, values]
     else:
         repl = scatter  # type: ignore[assignment]
-        example_args = [input_tensor, values, mask_node, *index_nodes]
+        example_args = [input_tensor, index_node, values, mask_node]
 
-    _replace(match, repl, example_args)
+    # pyrefly: ignore [bad-argument-type]
+    match.replace_by_example(repl, example_args)
     _commit(ctx, candidate)
 
 
@@ -1054,6 +796,7 @@ def _create_scatter_reduce_replacement(
 ) -> None:
     """Replace a high-contention scatter_add / scatter_reduce(sum)."""
     candidate = ctx.candidates[match.output_node()]
+    num_partitions = candidate.num_partitions
     scatter_dim = candidate.scatter_dim
     index_node = candidate.index_node
     acc_dtype = candidate.acc_dtype
@@ -1065,16 +808,6 @@ def _create_scatter_reduce_replacement(
 
         # Writes only collide along scatter_dim, so partition on that position.
         num_operations = index.shape[scatter_dim]
-        num_partitions: Any = candidate.num_partitions
-        if _runtime_partitions_enabled():
-            num_partitions = _runtime_partitions(
-                candidate,
-                writes=num_operations,
-                slots=dim_size,
-                output_numel=input_tensor.numel(),
-                traffic=(index.numel(), input_tensor.numel()),
-            )
-
         operation_ids = torch.ops.prims.iota.default(
             num_operations,
             start=0,
@@ -1083,8 +816,9 @@ def _create_scatter_reduce_replacement(
             device=index.device,
             requires_grad=False,
         )
-        row_sizes = list(index.shape[scatter_dim + 1 :])
-        partition_ids = _partition_ids(operation_ids, num_partitions, row_sizes)
+        partition_ids = torch.ops.aten.bitwise_and.Scalar(
+            operation_ids, num_partitions - 1
+        )
         broadcast_shape = [1] * len(index.shape)
         broadcast_shape[scatter_dim] = num_operations
         partition_offsets = (
@@ -1124,7 +858,8 @@ def _create_scatter_reduce_replacement(
             input_tensor.dtype,
         )
 
-    _replace(match, repl, [input_tensor, index_node, values])
+    # pyrefly: ignore [bad-argument-type]
+    match.replace_by_example(repl, [input_tensor, index_node, values])
     _commit(ctx, candidate)
 
 
@@ -1283,29 +1018,6 @@ def _extract_scatter_dim_and_index(
             scatter_dim = dim
 
     return scatter_dim, index_node
-
-
-def _prod(sizes: Any) -> Any:
-    return functools.reduce(operator.mul, sizes, 1)
-
-
-def _broadcast_index_shape(shapes: list[Any]) -> tuple[Any, ...] | None:
-    """Broadcast shape of index tensors, or None if not statically known."""
-    ndim = max(len(shape) for shape in shapes)
-    result = []
-    for dim in range(-ndim, 0):
-        sizes = [
-            shape[dim]
-            for shape in shapes
-            if len(shape) >= -dim and not statically_known_true(sym_eq(shape[dim], 1))
-        ]
-        if not sizes:
-            result.append(1)
-            continue
-        if not all(statically_known_true(sym_eq(size, sizes[0])) for size in sizes):
-            return None
-        result.append(sizes[0])
-    return tuple(result)
 
 
 def _get_tensor_meta(node: fx.Node) -> dict[str, Any] | None:
