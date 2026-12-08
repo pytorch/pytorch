@@ -1078,7 +1078,9 @@ class TestOrderedColDevice(TestCase):
         self.assertIsNotNone(got)
         self.assertIsNotNone(reference)
         self.assertEqual(got[0].view(torch.uint8), reference[0].view(torch.uint8))
-        self.assertEqual(_tags(key), {"ordered_col1" if rows > 8192 else "ordered_col"})
+        plan = rt.trait_itree_plan(trait, rows, columns, 4, stage=False)
+        tag = "ordered_col1" if plan.shape == "split" else "ordered_col"
+        self.assertEqual(_tags(key), {tag})
         if pattern == "ties":
             self.assertEqual(got[0], torch.zeros_like(got[0]))
         elif pattern == "negative_zero":
