@@ -335,10 +335,10 @@ class FSDPParamGroup:
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
         self._post_reduce_event: torch.Event | None = None
-        # Recorded in the default stream after work on data that the next unshard's
-        # all-gather streams read or write: parameters resharded to a different
-        # world size, or the parameter-major output
-        self._unshard_wait_event: torch.Event | None = None
+        # Recorded on the current stream at reshard, and when the parameter-major
+        # output is allocated; the next unshard's all-gather streams wait on it
+        # before using data or memory the current stream last touched
+        self._reshard_event: torch.Event | None = None
 
         # Gradients awaiting all-reduce (HSDP or replication), in reduction dtype.
         self._partial_reduce_output: torch.Tensor | None = None
@@ -489,9 +489,9 @@ class FSDPParamGroup:
             and self._training_state == TrainingState.PRE_BACKWARD
         ):
             return
-        if self._unshard_wait_event is not None:
-            self.comm_ctx.wait_all_gather_streams_on_event(self._unshard_wait_event)
-            self._unshard_wait_event = None
+        if self._reshard_event is not None:
+            self.comm_ctx.wait_all_gather_streams_on_event(self._reshard_event)
+            self._reshard_event = None
 
         if isinstance(self.mesh_info, FSDPMeshInfo):
             world_size = self._all_gather_process_group.size()
@@ -552,7 +552,7 @@ class FSDPParamGroup:
         for fsdp_param, view in zip(params, torch.split(output, numels)):
             fsdp_param.all_gather_outputs = [view]
             fsdp_param.all_gather_outputs_owned_by_comm = True
-        self._unshard_wait_event = self.device_handle.current_stream().record_event()
+        self._reshard_event = self.device_handle.current_stream().record_event()
         return output
 
     @_disable_functorch_if_active
@@ -660,9 +660,9 @@ class FSDPParamGroup:
                 return
             if self._use_post_forward_mesh:
                 self._to_sharded_post_forward()
-                self._unshard_wait_event = self.device_handle.Event()
-                if self._unshard_wait_event is not None:
-                    self._unshard_wait_event.record()
+                self._reshard_event = self.device_handle.Event()
+                if self._reshard_event is not None:
+                    self._reshard_event.record()
                 return
         self._to_sharded()
 
@@ -686,9 +686,9 @@ class FSDPParamGroup:
         ):
             current_stream.wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
-        if self._unshard_wait_event is not None:
-            self.comm_ctx.wait_all_gather_streams_on_event(self._unshard_wait_event)
-            self._unshard_wait_event = None
+        if self._reshard_event is not None:
+            self.comm_ctx.wait_all_gather_streams_on_event(self._reshard_event)
+            self._reshard_event = None
         for fsdp_param in self.fsdp_params:
             fsdp_param.sharded_param.grad = None
             leaf = getattr(fsdp_param, "_unsharded_param", None)
@@ -1194,7 +1194,7 @@ class FSDPParamGroup:
     def _release_parameter_major_output(self) -> None:
         if self._parameter_major_output is None:
             return
-        self._unshard_wait_event = self.device_handle.current_stream().record_event()
+        self._reshard_event = self.device_handle.current_stream().record_event()
         if not any(p.keep_unsharded_storage for p in self.fsdp_params):
             self._all_gather_comm.release_output(self._parameter_major_output)
 
