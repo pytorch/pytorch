@@ -3808,6 +3808,29 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(out_only, out_legacy, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(aux_lse.lse, lse_legacy, atol=1e-6, rtol=1e-6)
 
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    def test_lse_only_backward(self, device):
+        # Differentiating only the logsumexp gives the backward grad_out=None.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+
+        def lse_sum(q, k, v):
+            _, aux = flex_attention(q, k, v, return_aux=AuxRequest(lse=True))
+            return aux.lse.sum()
+
+        inputs = [t.requires_grad_() for t in (q, k, v)]
+        grads = torch.autograd.grad(lse_sum(*inputs), inputs)
+        grads_compiled = torch.autograd.grad(
+            torch.compile(lse_sum, fullgraph=True)(*inputs), inputs
+        )
+        for grad, grad_compiled in zip(grads, grads_compiled):
+            self.assertEqual(grad_compiled, grad, atol=2e-2, rtol=2e-2)
+        self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
+
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
         "https://github.com/pytorch/pytorch/issues/162464",
