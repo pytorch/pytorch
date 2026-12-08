@@ -1618,7 +1618,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('view'),
         xfail('view_as'),
         xfail('empty_strided'),
-        skip('normal'),
+        skip('normal', device_type='cuda'),
         xfail('take_along_dim'),
         xfail('kron'),
         xfail('nn.functional.channel_shuffle'),

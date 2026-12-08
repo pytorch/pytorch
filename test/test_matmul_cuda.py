@@ -920,30 +920,29 @@ class TestMatmulCuda(InductorTestCase):
         with blas_library_context(backend):
             self.cublas_addmm(size, dtype, False, True)
 
-    @onlyCUDA
-    def test_cublas_and_lt_reduced_precision_fp16_accumulate(self):
+    @onlyOn(["cuda", "xpu"])
+    def test_cublas_and_lt_reduced_precision_fp16_accumulate(self, device):
         orig_fp16_accumulate = torch.backends.cuda.matmul.allow_fp16_accumulation
         torch.backends.cuda.matmul.allow_fp16_accumulation = True
-        x = torch.rand(32, 512, 512, device='cuda', dtype=torch.half)
-        w = torch.rand(512, 512, device='cuda', dtype=torch.half)
-        b = torch.rand(512, device='cuda', dtype=torch.half)
+        x = torch.rand(32, 512, 512, device=device, dtype=torch.half)
+        w = torch.rand(512, 512, device=device, dtype=torch.half)
+        b = torch.rand(512, device=device, dtype=torch.half)
         out = torch.nn.functional.linear(x, w, b)
         out_cpu = torch.nn.functional.linear(x.cpu(), w.cpu(), b.cpu())
         self.assertEqual(out, out_cpu, atol=5e-3, rtol=8e-3)
 
-        a = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
-        b = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
-        c = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
+        a = torch.rand(16, 128, 128, device=device, dtype=torch.half)
+        b = torch.rand(16, 128, 128, device=device, dtype=torch.half)
+        c = torch.rand(16, 128, 128, device=device, dtype=torch.half)
         out = torch.baddbmm(a, b, c)
         out_cpu = torch.baddbmm(a.cpu(), b.cpu(), c.cpu())
         self.assertEqual(out, out_cpu, atol=1e-3, rtol=5e-3)
         torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_accumulate
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @toleranceOverride({torch.float16: xtol(atol=1e-3, rtol=3e-3)})
     @dtypes(torch.float16)
-    def test_cublas_addmm_alignment(self, dtype):
-        device = 'cuda'
+    def test_cublas_addmm_alignment(self, device, dtype):
         # perturb X, A, or B alignment
         for idx in range(3):
             for offset in range(1, 3):
@@ -959,7 +958,7 @@ class TestMatmulCuda(InductorTestCase):
                 out = torch.nn.functional.linear(X, A, B)
                 self.assertEqual(out, torch.matmul(X, A.transpose(1, 0)) + B)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @unittest.skipIf(IS_JETSON, "Too large for Jetson")
     @toleranceOverride({torch.float32: xtol(atol=1e-5, rtol=1.1e-5)})
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
