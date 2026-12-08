@@ -22,6 +22,7 @@ from torch.testing._internal.common_utils import (
     serialTest,
 )
 from torch.testing._internal.inductor_utils import requires_triton
+from torch.utils._triton import has_triton_for_device
 
 
 DO_PERF_TEST = os.environ.get("DO_PERF_TEST") == "1"
@@ -102,9 +103,15 @@ def forward_and_backward_pass(m, inputs):
     m(*inputs).sum().backward()
 
 
-@requires_triton()
 class TestCaseBase(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        # HAS_TRITON is process-wide and can be True because a different
+        # device has a working Triton; gate on the selected device instead.
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
+        super().setUp()
 
     @classmethod
     def setUpClass(cls):
@@ -187,10 +194,13 @@ class PerfTestBetweenGoodAndBadShape(TestCaseBase):
 
     @unittest.skipIf(not DO_PERF_TEST, "Perf test not enabled")
     def test_nobias_LinearAndSoftmax_both_shapes(self, device):
-        self.test_LinearAndSoftmax_both_shapes(device, bias=False)
+        self._test_LinearAndSoftmax_both_shapes(device, bias=False)
 
     @unittest.skipIf(not DO_PERF_TEST, "Perf test not enabled")
-    def test_LinearAndSoftmax_both_shapes(self, device, bias=True):
+    def test_LinearAndSoftmax_both_shapes(self, device):
+        self._test_LinearAndSoftmax_both_shapes(device, bias=True)
+
+    def _test_LinearAndSoftmax_both_shapes(self, device, bias=True):
         """
         Compare the perf with good and bad shape.
         """
@@ -229,7 +239,7 @@ class PerfTestBetweenGoodAndBadShape(TestCaseBase):
             config.num_hidden_layers = num_layers
             config.vocab_size = vocab_size
             inputs = gen_transformer_inputs(config.vocab_size, bs, seq_length, device)
-            model = BertForMaskedLM(config)
+            model = BertForMaskedLM(config).to(device)
 
             optim = get_optim(model)
 
@@ -388,11 +398,14 @@ class PerfTestWithAndWithoutPadding(TestCaseBase):
         self.run_acc_and_perf_test(device, m, x, perf_inputs)
 
     @unittest.skipIf(not DO_PERF_TEST or not HAS_TRANSFORMER, "Perf test not enabled")
-    def test_longformer(self, device, bs=4):
+    def test_longformer(self, device):
+        self._test_longformer(device, bs=4)
+
+    def _test_longformer(self, device, bs):
         from transformers import AutoConfig, AutoModelForMaskedLM
 
         config = AutoConfig.from_pretrained("allenai/longformer-base-4096")
-        model = AutoModelForMaskedLM.from_config(config)
+        model = AutoModelForMaskedLM.from_config(config).to(device)
 
         vocab_size = model.config.vocab_size
         seq_length = 1024
@@ -405,7 +418,7 @@ class PerfTestWithAndWithoutPadding(TestCaseBase):
         """
         The model exists in both HF and TB. In TB it uses a smaller batch size.
         """
-        self.test_longformer(device, bs=2)
+        self._test_longformer(device, bs=2)
 
 
 class PaddingTest(TestCaseBase):
@@ -510,9 +523,12 @@ class PaddingTest(TestCaseBase):
 
     @serialTest()
     def test_nobias_LinearAndSoftmax_codegen(self, device):
-        self.test_LinearAndSoftmax_codegen(device, bias=False)
+        self._test_LinearAndSoftmax_codegen(device, bias=False)
 
-    def test_LinearAndSoftmax_codegen(self, device, bias=True):
+    def test_LinearAndSoftmax_codegen(self, device):
+        self._test_LinearAndSoftmax_codegen(device, bias=True)
+
+    def _test_LinearAndSoftmax_codegen(self, device, bias=True):
         m_bad_shape = LinearAndSoftmax(vocab_size=30523, bias=bias, device=device)
         inputs_bad_shape = m_bad_shape.get_example_inputs(device)
         m_bad_shape_opt = torch.compile(copy.deepcopy(m_bad_shape))
@@ -1129,9 +1145,7 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     PerfTestWithAndWithoutPadding, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(
-    PaddingTest, globals(), except_for="cpu", allow_xpu=True
-)
+instantiate_device_type_tests(PaddingTest, globals(), except_for="cpu", allow_xpu=True)
 instantiate_device_type_tests(
     NestedCatPaddingTest, globals(), except_for="cpu", allow_xpu=True
 )
