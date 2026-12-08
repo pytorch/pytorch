@@ -5362,11 +5362,16 @@ class ShapeEnv:
         # specialize all of the inner strides/offset too. We don't have to
         # do this, and arguably we should ALWAYS allow for dynamic offset,
         # this is cheap.
-        # TODO: This should be DYNAMIC, using DUCK for BC
+        # A zero offset stays static so Inductor can prove the input aligned
+        # (see Note: [Input Alignment handling in Inductor]). Any other offset
+        # gets its own [0, inf] symbol: offsets have no 0/1 semantics and are
+        # unrelated to sizes, so 0/1 specialization or duck sizing would only
+        # add recompiles.
         dynamic_offset = (
             DimDynamic.STATIC
-            if all(r == DimDynamic.STATIC for r in dynamic_sizes)
-            else DimDynamic.DUCK
+            if ex_storage_offset == 0
+            or all(r == DimDynamic.STATIC for r in dynamic_sizes)
+            else DimDynamic.DYNAMIC
         )
         are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
 
@@ -5428,14 +5433,16 @@ class ShapeEnv:
                     source=TensorPropertySource(source, TensorProperty.STRIDE, i),
                 )
             )
+        offset_expr = self.create_unspecified_symbol(
+            ex_storage_offset,
+            TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
+            dynamic_dim=dynamic_offset,
+            symbolic_context=symbolic_context,
+        )
+        if isinstance(offset_expr, sympy.Symbol):
+            self._update_var_to_range(offset_expr, ValueRanges(0, int_oo))
         sym_storage_offset = self.create_symintnode(
-            self.create_symbol(
-                ex_storage_offset,
-                TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
-                dynamic_dim=dynamic_offset,
-                constraint_dim=None,
-                symbolic_context=symbolic_context,
-            ),
+            offset_expr,
             hint=ex_storage_offset,
             source=TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
         )

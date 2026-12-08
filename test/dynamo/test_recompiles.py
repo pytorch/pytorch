@@ -1129,6 +1129,36 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
         fn(Model(), x)
         self.assertEqual(cnt.frame_count, 1)
 
+    def test_storage_offset_does_not_recompile(self):
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, dynamic=True)
+        def f(x):
+            return x * x.storage_offset()
+
+        # Offsets have no 0/1 semantics: a graph compiled for a view at a
+        # nonzero offset must not guard 2 <= offset or duck-size the offset
+        # with a matching size.
+        buf = torch.randn(100)
+        for offset, size in [(5, 10), (0, 10), (1, 10), (12, 12), (40, 7)]:
+            x = buf[offset : offset + size]
+            self.assertEqual(f(x), x * offset)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_storage_offset_zero_branch_guards(self):
+        @torch.compile(backend="eager", dynamic=True)
+        def f(x):
+            if x.storage_offset() == 0:
+                return x + 1
+            return x - torch.sym_max(x.storage_offset(), 1)
+
+        # The offset symbol may be 0, so sympy must not fold these as positive.
+        buf = torch.randn(100)
+        for offset in [5, 0, 1]:
+            x = buf[offset : offset + 10]
+            ref = x + 1 if offset == 0 else x - max(offset, 1)
+            self.assertEqual(f(x), ref)
+
 
 class FloatGuardBitwiseTests(torch._dynamo.test_case.TestCase):
     # Float constant guards must be value-identity (bitwise), not IEEE eq:
