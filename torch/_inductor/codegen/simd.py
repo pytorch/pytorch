@@ -5041,11 +5041,15 @@ class SIMDScheduling(BaseScheduling):
         node_schedule: list[NodeScheduleEntry],
         only_gen_src_code: bool,
     ) -> None:
-        """The graph-state part of process_kernel: allocate the nodes' outputs in the
-        wrapper (mark_run, which applies kernel's in-place reuses) and record the
-        buffers kernel removed. Applied once per launch, so when several versions of a
-        kernel are built, they are built without it and then this runs for one of
-        them (_check_same_graph_effects)."""
+        """Apply the effects that building kernel has on the rest of the graph:
+        - mark_run writes the allocation of each node's outputs to the wrapper code
+          (`buf0 = empty_strided_cuda(...)`, or a reuse of an input buffer that the
+          kernel writes in place);
+        - V.graph records the buffers the kernel no longer writes, e.g. intermediates
+          that stay in registers.
+        This must happen once per launch: when a combo kernel is built in an int32 and
+        an int64 version, both are built first, _check_same_graph_effects checks that
+        they have the same effects, and this runs once."""
         if not only_gen_src_code:
             with V.set_kernel_handler(kernel):
                 for node in NodeScheduleMarker.only_nodes(node_schedule):
