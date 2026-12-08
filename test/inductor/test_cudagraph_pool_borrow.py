@@ -16,7 +16,11 @@ from unittest import mock
 
 import torch
 from torch._inductor import cudagraph_trees
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 _GIB = 1 << 30
@@ -211,6 +215,8 @@ def _copy(y: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor) -> torch.Te
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class AllocatorBorrowScopeTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -594,6 +600,8 @@ class LiveOutputViewTest(TestCase):
     with its base output and a neighbouring output dead, survives a borrow that
     takes every free block of the pool."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
@@ -679,6 +687,8 @@ class AllocatorBorrowFuzzTest(TestCase):
     side-stream ones out of its existing memory, an escape raises, and the
     replays after the scope still compute the right thing.
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     _SEEDS = 25
 
@@ -809,6 +819,8 @@ def _parity_outputs(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class BatchedLivenessTest(TestCase):
     """_cuda_cudagraphDeadOutputs agrees with the Python liveness check."""
+
+    hw_classification = HardwareClassification.CUDA
 
     def _check(self, requires_grad: bool) -> None:
         torch._dynamo.reset()
