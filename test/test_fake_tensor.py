@@ -43,6 +43,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensorConverter,
     FakeTensorDeviceMismatchError,
     FakeTensorMode,
+    get_fake_mode,
     in_kernel_invocation_manager,
     is_fake_tensor,
     maybe_get_fake_constant,
@@ -53,6 +54,7 @@ from torch._subclasses.fake_tensor import (
     maybe_get_item_memo,
     maybe_get_real_tensor,
     MetadataMismatchError,
+    set_fake_constant,
     unset_fake_temporarily,
     UnsupportedOperatorException,
 )
@@ -208,6 +210,22 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.checkMetaProps(z, expected)
             self.assertTrue(is_fake_tensor(z))
             self.assertIs(maybe_get_fake_mode(z), mode)
+
+    def test_get_fake_mode(self):
+        with FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        self.assertIs(get_fake_mode(x), mode)
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            get_fake_mode(torch.empty(2))
+
+    def test_set_fake_constant(self):
+        c = torch.ones(2)
+        with FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        set_fake_constant(x, c)
+        self.assertIs(maybe_get_fake_constant(x), c)
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            set_fake_constant(torch.empty(2), c)
 
     def test_sparse_compressed_tensor_creation(self):
         def csr():
