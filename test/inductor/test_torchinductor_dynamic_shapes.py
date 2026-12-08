@@ -140,6 +140,11 @@ test_failures = {
     "test_reflection_pad2d_backward_dynamic_shapes": TestFailure(
         ("mps",), is_skip=True
     ),
+    # MPS launches Min(rnumel, max_threadgroup_size) reduction threads, so a
+    # reduction whose dynamic size is 0 at runtime launches none and its
+    # outputs are not written.
+    "test_var_mean_empty_size_oblivious": TestFailure(("mps",), is_skip=True),
+    "test_var_mean_empty_slice": TestFailure(("mps",), is_skip=True),
 }
 
 if any(os.getenv("BUILD_ENVIRONMENT", "").endswith(x) for x in ("-debug", "-asan")):
