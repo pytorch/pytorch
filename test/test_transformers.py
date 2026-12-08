@@ -306,6 +306,21 @@ def query_key_value_clones(query: torch.Tensor, key: torch.Tensor, value: torch.
     value_ref = value.detach().to(dtype=dtype, copy=True).requires_grad_(value.requires_grad)
     return query_ref, key_ref, value_ref
 
+def _is_rocm_ck_fa():
+    return TEST_WITH_ROCM and torch.backends.cuda.preferred_rocm_fa_library() == torch._C._ROCmFABackend.Ck
+
+def _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device):
+    # CK mem-efficient attention runs the CK flash forward, so the flash debug mask (CK's random
+    # bytes) generated from the same seed/offset is the dropout mask mem-efficient attention applied.
+    q = torch.zeros(batch_size, n_heads, q_len, 64, device=device, dtype=torch.float16)
+    k = torch.zeros(batch_size, n_heads, kv_len, 64, device=device, dtype=torch.float16)
+    gen = torch.cuda.default_generators[q.device.index]
+    with torch.random.fork_rng(devices=[q.device]):
+        gen.manual_seed(seed)
+        gen.set_offset(offset)
+        dbug_mask = torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, p, return_debug_mask=True)[-1]
+    return (dbug_mask <= int((1.0 - p) * 255.0)).to(torch.float32)
+
 def get_platform_specific_sdpa():
     ret = []
     if PLATFORM_SUPPORTS_FLASH_ATTENTION:
@@ -6063,6 +6078,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                        head_dim: int, is_causal: bool, dropout_p: float, dtype: torch.dtype,
                                                        scale: str):
         def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device=device):
+            if _is_rocm_ck_fa():
+                return _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device)
             mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
             rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
             # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
@@ -6188,6 +6205,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                                  scale: str):
 
         def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device=device):
+            if _is_rocm_ck_fa():
+                return _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device)
             mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
             rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
             # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
@@ -6921,6 +6940,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                          dtype: torch.dtype,
                                                          fused_kernel: SDPBackend):
         def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, seed, offset, device=device):
+            if _is_rocm_ck_fa():
+                return _get_ck_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, seed, offset, device)
             mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
             rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, dropout_p, seed, offset)
             # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
