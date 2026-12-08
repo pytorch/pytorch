@@ -2484,6 +2484,10 @@ class TestForeachPublicAPI(TestCase):
             torch.foreach.clamp_(inplace_inputs, min=-0.5, max=1.0), inplace_inputs
         )
         self.assertEqual(inplace_inputs, [t.clamp(-0.5, 1.0) for t in inputs])
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            torch.foreach.clamp(inputs, -0.5, 1.0)
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            torch.foreach.clamp_(inplace_inputs, -0.5, 1.0)
         with CaptureMode():
             self.assertEqual(torch.foreach.clamp(inputs, min=0.0), "handled")
             self.assertEqual(torch.foreach.clamp_(inputs, max=1.0), "handled")
