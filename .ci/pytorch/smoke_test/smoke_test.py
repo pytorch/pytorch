@@ -236,9 +236,19 @@ def find_torch_cuda_toolkit_metadata_version() -> str | None:
         return None
 
     for requirement in requirements:
-        package, _, _ = requirement.partition(";")
+        package, _, marker = requirement.partition(";")
         if not package.strip().lower().startswith("cuda-toolkit"):
             continue
+        # Linux and Windows may pin different cuda-toolkit versions: only
+        # consider the requirement whose environment marker matches this platform.
+        if marker.strip():
+            try:
+                from packaging.markers import Marker
+
+                if not Marker(marker.strip()).evaluate():
+                    continue
+            except ImportError:
+                pass
         match = re.search(r"==\s*(\d+\.\d+\.\d+)", package)
         if match:
             return match.group(1)
