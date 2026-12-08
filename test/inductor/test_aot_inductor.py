@@ -68,13 +68,13 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import (
     CDNA2OrLater,
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_FP8_GROUPED_GEMM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
     RDNA3OrLater,
     requires_triton_ptxas_compat,
-    SM80OrLater,
     SM90OrLater,
     tf32_on_and_off,
 )
@@ -851,8 +851,8 @@ class AOTInductorTestsTemplate:
         os.environ.pop("AOTI_COPY_USE_PINNED_ASYNC", None)
         model, example_inputs, package_path = _compile_model_with_constants(self.device)
 
-        # Each load extracts the package to a new directory and dlopens its own
-        # copy of the .so, with its own statics.
+        # Each load extracts the package to a new directory and dlopens a
+        # separate copy of the .so.
         optimized, load_log = _load_package_capturing_stderr(package_path)
         self.assertEqual(optimized(*example_inputs), model(*example_inputs))
         _, other_load_log = _load_package_capturing_stderr(package_path)
@@ -918,19 +918,37 @@ class AOTInductorTestsTemplate:
     @unittest.skipIf(
         not TEST_WITH_ROCM, "Pinned async constant copy is default-on only on ROCm"
     )
-    @patch.dict(
-        os.environ, {"AOTI_COPY_USE_PINNED_ASYNC": "0", "AOTI_LOG_LOADING": "1"}
+    @unittest.skipIf(
+        IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment"
     )
     def test_constants_pinned_async_copy_disabled_on_rocm(self):
         if self.device != "cuda":
             raise unittest.SkipTest("requires a ROCm GPU")
         model, example_inputs, package_path = _compile_model_with_constants(self.device)
 
-        optimized, loading_log = _load_package_capturing_stderr(package_path)
+        # AOTI_COPY_USE_PINNED_ASYNC is latched in a function-local static of an
+        # inline function. Without -fvisibility=hidden, GCC emits it as a
+        # STB_GNU_UNIQUE symbol that every model .so in the process shares, so
+        # whichever test loaded a GPU model first already decided it. Load in a
+        # fresh process where the env var is set before any model is loaded.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            inputs_path = os.path.join(tmpdir, "inputs.pt")
+            output_path = os.path.join(tmpdir, "output.pt")
+            torch.save(example_inputs, inputs_path)
+            script = f"""
+import torch
 
-        self.assertIn("load_constants: starting H2D copy", loading_log)
-        self.assertNotIn("PinnedStagingPool: allocated", loading_log)
-        self.assertEqual(optimized(*example_inputs), model(*example_inputs))
+optimized = torch._inductor.aoti_load_package({package_path!r})
+torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
+"""
+            env = dict(os.environ, AOTI_COPY_USE_PINNED_ASYNC="0", AOTI_LOG_LOADING="1")
+            result = subprocess.run(
+                [sys.executable, "-c", script], capture_output=True, text=True, env=env
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn("load_constants: starting H2D copy", result.stderr)
+            self.assertNotIn("PinnedStagingPool: allocated", result.stderr)
+            self.assertEqual(torch.load(output_path), model(*example_inputs))
 
     def test_output_path_1(self):
         class Model(torch.nn.Module):
@@ -1919,7 +1937,11 @@ class AOTInductorTestsTemplate:
         "Not yet runnable in fbcode when the model.so is newly generated while older PyTorch is used",
     )
     def test_conv_freezing(self):
-        dtypes = [torch.bfloat16, torch.float] if SM80OrLater else [torch.float]
+        dtypes = (
+            [torch.bfloat16, torch.float]
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
+            else [torch.float]
+        )
         for dtype, groups in itertools.product(dtypes, [1, 2]):
             iC = 2
             oC = 3
@@ -1975,7 +1997,11 @@ class AOTInductorTestsTemplate:
         "Not yet runnable in fbcode when the model.so is newly generated while older PyTorch is used",
     )
     def test_linear_freezing(self):
-        dtypes = [torch.bfloat16, torch.float] if SM80OrLater else [torch.float]
+        dtypes = (
+            [torch.bfloat16, torch.float]
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
+            else [torch.float]
+        )
         for dtype in dtypes:
 
             class LinearModel(torch.nn.Module):
@@ -2736,7 +2762,7 @@ class AOTInductorTestsTemplate:
 
     # scaled_dot_product_flash_attention
     @unittest.skipIf(
-        not SM80OrLater and not HAS_XPU_AND_TRITON,
+        not PLATFORM_SUPPORTS_BF16 and not HAS_XPU_AND_TRITON,
         "bfloat16 only supported in sm80+ or XPU",
     )
     def test_sdpa(self):
@@ -2755,7 +2781,7 @@ class AOTInductorTestsTemplate:
         self.check_model(Model(), example_inputs)
 
     @unittest.skipIf(
-        not SM80OrLater and not HAS_XPU_AND_TRITON,
+        not PLATFORM_SUPPORTS_BF16 and not HAS_XPU_AND_TRITON,
         "bfloat16 only supported in sm80+ or XPU",
     )
     @unittest.skipIf(
@@ -7345,7 +7371,7 @@ class AOTInductorTestsTemplate:
 
         if not TEST_MPS:
             dtypes.append(torch.float64)
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             dtypes.append(torch.bfloat16)
 
         for dtype in dtypes:
@@ -7368,7 +7394,7 @@ class AOTInductorTestsTemplate:
         }
         if not TEST_MPS:
             dynamic_shapes["x_torch.float64"] = {0: dim0}
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             dynamic_shapes["x_torch.bfloat16"] = {1: dim1}
 
         m = Model()
@@ -7381,7 +7407,7 @@ class AOTInductorTestsTemplate:
 
         # Expected results for the following checks:
         # ("unmatched dtype", "unmatched dim value at", "dim value is too", "unmatched stride value at")
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             # 10 dynamic dims
             expected_results = (10, 21, 18, 21)
         elif TEST_MPS:
@@ -11706,7 +11732,7 @@ class AOTInductorTestsTemplate:
             (InBoundsAsStrided(), (x,)),
             # Different attention backends.
             (Attention(), (q,)),
-            *([(Attention(), (q.bfloat16(),))] if SM80OrLater else []),
+            *([(Attention(), (q.bfloat16(),))] if PLATFORM_SUPPORTS_BF16 else []),
         ):
             with self.subTest(type(model).__name__):
                 options = {"aot_inductor.cudagraphs": True}
@@ -13843,7 +13869,10 @@ class TestCppWrapperFallbackProfiling(TestCase):
                 else:
                     FileCheck().check_not("RAIIAtenRecordFunctionHandle").run(code)
 
-    @unittest.skipIf(not SM90OrLater, "CUTLASS mm templates require SM90+")
+    # ROCm passed this gate before SM90OrLater became NVIDIA-only; keep that.
+    @unittest.skipIf(
+        not SM90OrLater and not TEST_WITH_ROCM, "CUTLASS mm templates require SM90+"
+    )
     @unittest.skipIf(not HAS_GPU, "requires GPU")
     @unittest.skipIf(
         sys.platform not in ["linux", "win32"],
@@ -13858,7 +13887,7 @@ class TestCppWrapperFallbackProfiling(TestCase):
         """
         # Dense mm only uses CUTLASS 3.x kernels, which need SM90+; on SM80 the
         # CUTLASS backend has no choices and autotuning raises NoValidChoicesError.
-        if not SM90OrLater:
+        if not SM90OrLater and not TEST_WITH_ROCM:
             raise unittest.SkipTest("CUTLASS mm templates require SM90+")
         from torch._inductor.codegen.cutlass.utils import try_import_cutlass
 
