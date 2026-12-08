@@ -8,5 +8,5 @@ source "$(dirname "${BASH_SOURCE[0]}")/common_utils.sh"
 # the nvidia-cuda-cupti wheel, so pin it together with the matching cupti-python.
 pip_install \
   cuda-bindings==13.5.1 \
-  cupti-python==13.5.1 \
+  cupti-python==13.5.0 \
   nvidia-cuda-cupti==13.5.76
