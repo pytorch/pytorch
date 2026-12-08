@@ -93,6 +93,29 @@ def _permute_strides(out: torch.Tensor, query_strides: tuple[int, ...]) -> torch
     return new_out
 
 
+def _resolve_out_dtype(
+    query_dtype: torch.dtype, out_dtype: torch.dtype | None
+) -> torch.dtype:
+    """Resolve the output dtype requested via ``kernel_options["OUTPUT_DTYPE"]``.
+
+    The output may be the query dtype or a wider fp16/bf16/fp32 dtype. For fp16/bf16
+    queries this is the ``torch.mm(..., out_dtype=...)`` contract (fp32 only); fp8
+    queries may also widen to fp16/bf16.
+    """
+    if out_dtype is None or out_dtype == query_dtype:
+        return query_dtype
+    if (
+        query_dtype.is_floating_point
+        and out_dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and out_dtype.itemsize > query_dtype.itemsize
+    ):
+        return out_dtype
+    raise ValueError(
+        "out_dtype must be the query dtype or a wider float16, bfloat16, or float32 "
+        f"dtype, got query dtype {query_dtype} and out_dtype {out_dtype}"
+    )
+
+
 class FlexAttentionHOP(HigherOrderOperator):
     def __init__(self) -> None:
         super().__init__("flex_attention", cacheable=True)
@@ -284,8 +307,12 @@ def math_attention(
     # NB: kernel computes in ln2 space, we always convert back at the top level op, so
     # for math impl we divide by log(2) because we will multiply by log(2)
 
+    # The weights and value are rounded to the input dtype before PV; a wider
+    # out_dtype only changes the accumulation/output precision.
+    out_dtype = _resolve_out_dtype(query.dtype, kernel_options.get("OUTPUT_DTYPE"))
     return (
-        post_mod_scores.to(query.dtype) @ value.to(query.dtype),
+        post_mod_scores.to(query.dtype).to(out_dtype)
+        @ value.to(query.dtype).to(out_dtype),
         logsumexp / math.log(2),
         max_scores / math.log(2),
     )
@@ -687,7 +714,8 @@ def flex_attention_fake_impl(
     logsumexp = query.new_empty(batch_size, num_heads, seq_len_q, dtype=torch.float32)
     max_scores = query.new_empty(batch_size, num_heads, seq_len_q, dtype=torch.float32)
     out_shape = (batch_size, num_heads, seq_len_q, v_head_dim)
-    out = query.new_empty(out_shape)
+    out_dtype = _resolve_out_dtype(query.dtype, kernel_options.get("OUTPUT_DTYPE"))
+    out = query.new_empty(out_shape, dtype=out_dtype)
     out = _permute_strides(out, query.stride())
     return out, logsumexp, max_scores
 
@@ -1099,6 +1127,10 @@ def sdpa_dense_backward(
 
     if grad_out is None:
         grad_out = torch.zeros_like(out)
+    # With a wider out_dtype, the backward consumes grad_out in the input dtype, and
+    # rowsum(out * grad_out) below uses the same rounded grad_out as
+    # grad_softmax_scores.
+    grad_out = grad_out.to(query.dtype)
     if grad_logsumexp is None:
         grad_logsumexp = torch.zeros_like(logsumexp)
 

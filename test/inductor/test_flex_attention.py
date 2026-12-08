@@ -3808,6 +3808,193 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(out_only, out_legacy, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(aux_lse.lse, lse_legacy, atol=1e-6, rtol=1e-6)
 
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("backend", ["eager", "TRITON", "TRITON_DECODE"])
+    def test_out_dtype_fp32_exact_delta(self, device, backend):
+        # https://github.com/pytorch/pytorch/issues/201017: with equal keys the exact
+        # dQ is zero, but the exact output 1 + 2**-8 is not representable in bf16, so
+        # Delta = rowsum(dO * O) from a bf16 output leaves dQ nonzero.
+        q = torch.zeros(1, 1, 1, 16, device=device, dtype=torch.bfloat16)
+        k = torch.ones(1, 1, 2, 16, device=device, dtype=torch.bfloat16)
+        v = torch.ones(1, 1, 2, 16, device=device, dtype=torch.bfloat16)
+        v[:, :, 1:, :] = 129 / 128
+        q, k, v = (t.requires_grad_() for t in (q, k, v))
+        if backend == "eager":
+            flex = flex_attention
+        else:
+            flex = functools.partial(
+                torch.compile(flex_attention, fullgraph=True),
+                kernel_options={"BACKEND": backend},
+            )
+
+        out = flex(q, k, v, scale=0.25, out_dtype=torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out, torch.full_like(out, 1 + 2**-8), atol=0, rtol=0)
+        # grad_out rounds to 1 in bf16; dQ stays exactly zero only if Delta uses that
+        # same rounded grad_out as dP.
+        out.backward(torch.full_like(out, 1 + 2**-10))
+        self.assertEqual(q.grad.dtype, torch.bfloat16)
+        self.assertEqual(k.grad.dtype, torch.bfloat16)
+        self.assertEqual(v.grad.dtype, torch.bfloat16)
+        self.assertEqual(q.grad, torch.zeros_like(q), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("backend", ["flex_attention", "flex_decode", "eager"])
+    @common_utils.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_out_dtype_fp32_matches_reference(self, device, backend, dtype):
+        q_len = 1 if backend == "flex_decode" else 256
+        kernel_options = (
+            {"BACKEND": "TRITON_DECODE"} if backend == "flex_decode" else {}
+        )
+        flex = (
+            flex_attention
+            if backend == "eager"
+            else torch.compile(flex_attention, fullgraph=True)
+        )
+        requires_grad = backend != "flex_decode"
+        q, k, v = (
+            torch.randn(2, 4, s, 64, device=device, dtype=dtype)
+            for s in (q_len, 256, 256)
+        )
+        q, k, v = (t.requires_grad_(requires_grad) for t in (q, k, v))
+
+        out = flex(q, k, v, out_dtype=torch.float32, kernel_options=kernel_options)
+        out_bf16 = flex(q, k, v, kernel_options=kernel_options)
+        self.assertEqual(out.dtype, torch.float32)
+        q_ref, k_ref, v_ref = (t.detach().double().requires_grad_() for t in (q, k, v))
+        out_ref = flex_attention(q_ref, k_ref, v_ref)
+        self.assertEqual(out.double(), out_ref, atol=1e-2, rtol=1e-2)
+        # Skipping the final bf16 rounding makes the output measurably more accurate
+        # (the error ratio is ~0.64 on random inputs).
+        self.assertLess(
+            (out.double() - out_ref).norm(), 0.9 * (out_bf16.double() - out_ref).norm()
+        )
+        if not requires_grad:
+            return
+        grad_out = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (q, k, v), grad_out)
+        grads_ref = torch.autograd.grad(
+            out_ref, (q_ref, k_ref, v_ref), grad_out.double()
+        )
+        for grad, grad_ref in zip(grads, grads_ref):
+            self.assertEqual(grad.dtype, dtype)
+            self.assertEqual(grad.double(), grad_ref, atol=3e-2, rtol=3e-2)
+
+    @supported_platform
+    @skip_on_cpu
+    @skipUnless(PLATFORM_SUPPORTS_FP8, "FP8 is not supported on this platform")
+    @skip_on_mps  # requires PLATFORM_SUPPORTS_FP8
+    @common_utils.parametrize(
+        "query_dtype,out_dtype",
+        [
+            (e4m3_type, torch.bfloat16),
+            (e4m3_type, torch.float32),
+            (torch.bfloat16, torch.float32),
+        ],
+        name_fn=lambda query_dtype, out_dtype: f"{query_dtype}_to_{out_dtype}".replace(
+            "torch.", ""
+        ),
+    )
+    def test_out_dtype_fp8_inputs(self, device, query_dtype, out_dtype):
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        q, k, v = q.to(query_dtype), k.to(e4m3_type), v.to(e4m3_type)
+        flex = torch.compile(flex_attention, fullgraph=True)
+
+        out = flex(q, k, v, out_dtype=out_dtype)
+        self.assertEqual(out.dtype, out_dtype)
+        out_ref = flex_attention(*(t.double() for t in (q, k, v)))
+        out_default = flex(q, k, v)
+        self.assertEqual(out_default.dtype, q.dtype)
+        # A wider output is measurably closer to the reference than the default
+        # (the error ratio is ~0.64 on random inputs).
+        self.assertLess(
+            (out.double() - out_ref).norm(),
+            0.9 * (out_default.double() - out_ref).norm(),
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("compile", [True, False])
+    def test_out_dtype_autocast(self, device, compile):
+        # The out_dtype rule applies to the query dtype after autocast.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, requires_grad=True)
+            for _ in range(3)
+        )
+        flex = (
+            torch.compile(flex_attention, fullgraph=True) if compile else flex_attention
+        )
+        with torch.autocast(device, dtype=torch.bfloat16):
+            out = flex(q, k, v, out_dtype=torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        expected = flex(*(t.bfloat16() for t in (q, k, v)), out_dtype=torch.float32)
+        self.assertEqual(out, expected)
+        out.sum().backward()
+        self.assertEqual(q.grad.dtype, torch.float32)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize(
+        "out_dtype",
+        [None, torch.float32],
+        name_fn=lambda out_dtype: str(out_dtype).replace("torch.", ""),
+    )
+    def test_lse_only_backward(self, device, out_dtype):
+        # Differentiating only the logsumexp gives the backward grad_out=None.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+
+        def lse_sum(q, k, v):
+            _, aux = flex_attention(
+                q, k, v, out_dtype=out_dtype, return_aux=AuxRequest(lse=True)
+            )
+            return aux.lse.sum()
+
+        inputs = [t.requires_grad_() for t in (q, k, v)]
+        grads = torch.autograd.grad(lse_sum(*inputs), inputs)
+        grads_compiled = torch.autograd.grad(
+            torch.compile(lse_sum, fullgraph=True)(*inputs), inputs
+        )
+        for grad, grad_compiled in zip(grads, grads_compiled):
+            self.assertEqual(grad_compiled, grad, atol=2e-2, rtol=2e-2)
+        self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_mps
+    def test_out_dtype_invalid(self, device):
+        bf16 = torch.randn(1, 1, 16, 16, device=device, dtype=torch.bfloat16)
+        fp32 = bf16.float()
+        msg = (
+            "out_dtype must be the query dtype or a wider float16, bfloat16, or float32"
+        )
+        with self.assertRaisesRegex(ValueError, msg):
+            flex_attention(bf16, bf16, bf16, out_dtype=torch.float16)
+        with self.assertRaisesRegex(ValueError, msg):
+            flex_attention(fp32, fp32, fp32, out_dtype=torch.bfloat16)
+        if device == "cpu":
+            msg, kernel_options = "not supported on cpu", None
+        else:
+            msg, kernel_options = "BACKEND='FLASH'", {"BACKEND": "FLASH"}
+        with self.assertRaisesRegex(torch._inductor.exc.InductorError, msg):
+            torch.compile(flex_attention, fullgraph=True)(
+                bf16,
+                bf16,
+                bf16,
+                out_dtype=torch.float32,
+                kernel_options=kernel_options,
+            )
+
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
         "https://github.com/pytorch/pytorch/issues/162464",
@@ -7142,7 +7329,7 @@ class GraphModule(torch.nn.Module):
 
         mask_fn_0 = self.mask_fn_0
         score_mod_0 = self.score_mod_0
-        flex_attention = torch.ops.higher_order.flex_attention(l_query_, l_key_, l_value_, score_mod_0, (128, 128, l_block_mask_kv_num_blocks, l_block_mask_kv_indices, l_block_mask_full_kv_num_blocks, l_block_mask_full_kv_indices, l_block_mask_q_num_blocks, l_block_mask_q_indices, l_block_mask_full_q_num_blocks, l_block_mask_full_q_indices, None, None, None, None, 128, 128, mask_fn_0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), ());  l_query_ = l_key_ = l_value_ = score_mod_0 = l_block_mask_kv_num_blocks = l_block_mask_kv_indices = l_block_mask_full_kv_num_blocks = l_block_mask_full_kv_indices = l_block_mask_q_num_blocks = l_block_mask_q_indices = l_block_mask_full_q_num_blocks = l_block_mask_full_q_indices = mask_fn_0 = None
+        flex_attention = torch.ops.higher_order.flex_attention(l_query_, l_key_, l_value_, score_mod_0, (128, 128, l_block_mask_kv_num_blocks, l_block_mask_kv_indices, l_block_mask_full_kv_num_blocks, l_block_mask_full_kv_indices, l_block_mask_q_num_blocks, l_block_mask_q_indices, l_block_mask_full_q_num_blocks, l_block_mask_full_q_indices, None, None, None, None, 128, 128, mask_fn_0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False, 'OUTPUT_DTYPE': None}, (), ());  l_query_ = l_key_ = l_value_ = score_mod_0 = l_block_mask_kv_num_blocks = l_block_mask_kv_indices = l_block_mask_full_kv_num_blocks = l_block_mask_full_kv_indices = l_block_mask_q_num_blocks = l_block_mask_q_indices = l_block_mask_full_q_num_blocks = l_block_mask_full_q_indices = mask_fn_0 = None
         getitem: "f64[2, 2, 128, 4]" = flex_attention[0];  flex_attention = None
         return (getitem,)
 
@@ -7181,7 +7368,7 @@ class GraphModule(torch.nn.Module):
         fw_graph0 = self.fw_graph0
         joint_graph0 = self.joint_graph0
         mask_graph0 = self.mask_graph0
-        flex_attention_backward = torch.ops.higher_order.flex_attention_backward(primals_2, primals_1, primals_3, getitem_2, getitem_3, tangents_1, None, fw_graph0, joint_graph0, (1, 1, full, full_default, None, None, convert_element_type_1, convert_element_type, None, None, None, None, None, None, 1073741824, 1073741824, mask_graph0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), ());  primals_2 = primals_1 = primals_3 = getitem_2 = getitem_3 = tangents_1 = fw_graph0 = joint_graph0 = full = full_default = convert_element_type_1 = convert_element_type = mask_graph0 = None
+        flex_attention_backward = torch.ops.higher_order.flex_attention_backward(primals_2, primals_1, primals_3, getitem_2, getitem_3, tangents_1, None, fw_graph0, joint_graph0, (1, 1, full, full_default, None, None, convert_element_type_1, convert_element_type, None, None, None, None, None, None, 1073741824, 1073741824, mask_graph0), 0.5, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False, 'OUTPUT_DTYPE': None}, (), ());  primals_2 = primals_1 = primals_3 = getitem_2 = getitem_3 = tangents_1 = fw_graph0 = joint_graph0 = full = full_default = convert_element_type_1 = convert_element_type = mask_graph0 = None
         getitem_5: "f64[2, 2, 128, 4]" = flex_attention_backward[0]
         getitem_6: "f64[2, 2, 128, 4]" = flex_attention_backward[1]
         getitem_7: "f64[2, 2, 128, 4]" = flex_attention_backward[2];  flex_attention_backward = None

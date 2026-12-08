@@ -13,6 +13,7 @@ from typing import Any, cast, TYPE_CHECKING
 import sympy
 
 import torch
+from torch._higher_order_ops.flex_attention import _resolve_out_dtype
 from torch._inductor.virtualized import V
 from torch._logging import warning_once
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
@@ -26,7 +27,14 @@ from ...ir import (
     is_dense_contiguous_storage_and_layout,
     TensorBox,
 )
-from ...lowering import empty, empty_strided, lowerings, register_lowering, to_dtype
+from ...lowering import (
+    empty,
+    empty_strided,
+    full_like,
+    lowerings,
+    register_lowering,
+    to_dtype,
+)
 from ...runtime.hints import DeviceProperties, get_warp_size
 from ...runtime.runtime_utils import is_power_of_2
 from ...select_algorithm import (
@@ -82,11 +90,22 @@ def _sanitize_kernel_options_for_triton(
     kernel_options: dict[str, Any],
 ) -> tuple[dict[str, Any], _Backend]:
     """We always strip quotes around str values, we only need this in lowering, so we pop it here
-    to avoid passing to triton constexpr dict
+    to avoid passing to triton constexpr dict. OUTPUT_DTYPE is consumed by the lowering
+    (see _resolve_out_dtype) and is likewise not a triton constexpr.
     """
     sanitized = dict(kernel_options)
     backend = cast(_Backend, sanitized.pop("BACKEND", "AUTO"))
+    sanitized.pop("OUTPUT_DTYPE", None)
     return sanitized, backend
+
+
+def _check_out_dtype_supported(
+    backend: _Backend, out_dtype: torch.dtype, input_dtype: torch.dtype
+) -> None:
+    if backend in ("FLASH", "FLYDSL") and out_dtype != input_dtype:
+        raise NotImplementedError(
+            f"flex_attention out_dtype={out_dtype} is not supported with BACKEND='{backend}'."
+        )
 
 
 def raise_flex_kernel_options_error(
@@ -253,6 +272,14 @@ def flex_attention(
     3. Cpu specific CPP template
     4. MPS specific Metal template
     """
+    out_dtype = _resolve_out_dtype(
+        query.get_dtype(), kernel_options.get("OUTPUT_DTYPE")
+    )
+    if out_dtype != query.get_dtype() and query.get_device().type in ("cpu", "mps"):
+        raise NotImplementedError(
+            f"flex_attention out_dtype={out_dtype} is not supported on "
+            f"{query.get_device().type}."
+        )
     if query.get_device().type == "cpu":
         return lower_cpu(
             query,
@@ -310,6 +337,7 @@ def flex_attention(
     ) = block_mask
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
+    _check_out_dtype_supported(backend, out_dtype, query.get_dtype())
 
     # Early check for FLASH backend: reject scalar captures that cannot be
     # represented by flash-attn aux_scalars before building subgraph buffers.
@@ -407,6 +435,7 @@ def flex_attention(
             mask_graph_buffer,
             score_mod_other_buffers,
             mask_mod_other_buffers,
+            out_dtype=out_dtype,
         )
 
     (
@@ -500,7 +529,7 @@ def flex_attention(
 
     layout = FixedLayout(
         query.get_device(),
-        query.get_dtype(),
+        out_dtype,
         [B, Hq, seq_len_q, v_head_dim],
         stride=[sympy.sympify(s) for s in out_strides],
     )
@@ -991,6 +1020,15 @@ def flex_attention_backward(*args, **kwargs):
         mask_graph,
     ) = block_mask
 
+    # With a wider out_dtype the kernels consume grad_out in the input dtype. Delta
+    # below is computed from the wide out and the same rounded grad_out as dP;
+    # use_compute_types=False keeps that rounding when the cast fuses into Delta.
+    if grad_out is None:
+        # Only the logsumexp was differentiated (e.g. return_aux=AuxRequest(lse=True)).
+        grad_out = full_like(out, 0, dtype=query.get_dtype())
+    else:
+        grad_out = to_dtype(grad_out, query.get_dtype(), use_compute_types=False)
+
     (
         query,
         key,
@@ -1040,6 +1078,7 @@ def flex_attention_backward(*args, **kwargs):
         )
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
+    _check_out_dtype_supported(backend, out.get_dtype(), dtype)
     if backend == "FLASH":
         _check_flash_supported_scalar_captures(
             score_mod_other_buffers, mask_mod_other_buffers, backward=True
