@@ -3852,21 +3852,15 @@ class <lambda>(torch.nn.Module):
 
         graph.lint()
 
-
-instantiate_device_type_tests(
-    TestStreams, globals(), allow_xpu=True, except_for=("cpu",)
-)
-
-
-@requires_cuda
-class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
-    def test_synchronize_indexless_device_resolves_current_device(self) -> None:
+    def test_synchronize_indexless_device_resolves_current_device(self, device) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index
         # drives both the trace-time resolution and the guard that checks it, so a
         # second current device must produce a second graph carrying the new index.
+        device_type = torch.device(device).type
+
         def f():
-            torch.cuda.synchronize(torch.device("cuda"))
+            torch.accelerator.synchronize()
             return 1
 
         def emitted():
@@ -3896,28 +3890,32 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
             ):
                 compiled()
 
-        self.assertEqual(emitted(), [("cuda", 3), ("cuda", 5)])
-        self.assertEqual(synced, [torch.device("cuda", 3), torch.device("cuda", 5)])
+        self.assertEqual(emitted(), [(device_type, 3), (device_type, 5)])
+        self.assertEqual(
+            synced, [torch.device(device_type, 3), torch.device(device_type, 5)]
+        )
 
     @torch.compiler.config.patch(compile_on_one_rank=True)
-    def test_synchronize_preserves_indexless_device_under_coor(self) -> None:
+    def test_synchronize_preserves_indexless_device_under_coor(self, device) -> None:
+        device_type = torch.device(device).type
+
         def f(x):
-            torch.cuda.synchronize(torch.device("cuda"))
+            torch.accelerator.synchronize()
             return x + 1
 
         torch._dynamo.reset()
         backend = torch._dynamo.testing.EagerAndRecordGraphs()
         compiled = torch.compile(f, backend=backend, fullgraph=True)
-        x = torch.zeros(1, device="cuda:0")
+        x = torch.zeros(1, device=f"{device_type}:0")
         # Cycling the current device must not recompile: a guard pinning the index
         # is what would stop one artifact from serving every rank. Asserting only
         # one graph under a single current device cannot tell "no guard" from
         # "guard satisfied", so vary the device and pin the unresolved index too.
-        for index in range(torch.cuda.device_count()):
-            with torch.cuda.device(index):
+        for index in range(torch.accelerator.device_count()):
+            with torch.accelerator.device_index(index):
                 # CooR requires an input to be on the current accelerator, so build
-                # one per iteration instead of reusing a cuda:0 tensor throughout.
-                compiled(torch.zeros(1, device="cuda"))
+                # one per iteration instead of reusing a device 0 tensor throughout.
+                compiled(torch.zeros(1, device=device_type))
 
         self.assertEqual(len(backend.graphs), 1)
         self.assertEqual(
@@ -3926,15 +3924,15 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
                 for node in backend.graphs[0].graph.nodes
                 if "synchronize_device" in str(node.target)
             ],
-            [("cuda", None)],
+            [(device_type, None)],
         )
 
-        with torch.cuda.device(0):
+        with torch.accelerator.device_index(0):
             with patch.object(torch.accelerator, "synchronize") as synchronize:
                 compiled(x)
-        self.assertEqual(synchronize.call_args.args, (torch.device("cuda"),))
+        self.assertEqual(synchronize.call_args.args, (torch.device(device_type),))
 
-    def test_wait_stream_anchors_following_record(self) -> None:
+    def test_wait_stream_anchors_following_record(self, device) -> None:
         """A record_event on the WAITING stream after a wait_stream must chain to
         the wait_stream (which runs on that stream), not float above it as a bare
         node. Regression: wait_stream's control_deps was keyed under the waited-on
@@ -3942,19 +3940,19 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         """
 
         def fn(x) -> torch.Tensor:
-            default = torch.cuda.current_stream()
-            side = torch.cuda.Stream()
-            ready = torch.cuda.Event()
-            e = torch.cuda.Event()
+            default = torch.accelerator.current_stream()
+            side = torch.Stream()
+            ready = torch.Event()
+            e = torch.Event()
             a = x @ x
             ready.record(default)
-            with torch.cuda.stream(side):
+            with side:
                 side.wait_stream(default)
                 e.record()  # bare on the waiting stream without the fix
             e.wait()
             return a
 
-        inp = (torch.ones(4, 4, device="cuda"),)
+        inp = (torch.ones(4, 4, device=device),)
         (
             _,
             _,
@@ -3987,23 +3985,23 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
 
         graph.lint()
 
-    def test_cross_stream_event_rerecord_without_work(self) -> None:
+    def test_cross_stream_event_rerecord_without_work(self, device) -> None:
         def fn(x) -> torch.Tensor:
-            s1 = torch.cuda.Stream()
-            s2 = torch.cuda.Stream()
-            s3 = torch.cuda.Stream()
-            e = torch.cuda.Event()
-            with torch.cuda.stream(s1):
+            s1 = torch.Stream()
+            s2 = torch.Stream()
+            s3 = torch.Stream()
+            e = torch.Event()
+            with s1:
                 y = x + 1
                 e.record()
-            with torch.cuda.stream(s2):
+            with s2:
                 e.record()
-            with torch.cuda.stream(s3):
+            with s3:
                 e.wait()
                 z = x + 2
             return y + z
 
-        inp = (torch.ones(2, 2, device="cuda"),)
+        inp = (torch.ones(2, 2, device=device),)
         _, _, fw_graphs, _ = extract_graph(fn, *inp)
         graph = fw_graphs[0].graph
 
@@ -4020,16 +4018,16 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
 
         graph.lint()
 
-    def test_wait_stream_preserves_waited_on_work(self) -> None:
+    def test_wait_stream_preserves_waited_on_work(self, device) -> None:
         def fn(x) -> torch.Tensor:
-            default = torch.cuda.current_stream()
-            side = torch.cuda.Stream()
+            default = torch.accelerator.current_stream()
+            side = torch.Stream()
             a = x @ x
             side.wait_stream(default)
-            torch.cuda.Event().record(default)
+            torch.Event().record(default)
             return a
 
-        inp = (torch.ones(4, 4, device="cuda"),)
+        inp = (torch.ones(4, 4, device=device),)
         _, _, fw_graphs, _ = extract_graph(fn, *inp)
         graph = fw_graphs[0].graph
 
@@ -4042,12 +4040,12 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
 
         graph.lint()
 
-    def test_leading_synchronize_stream_orders_following_work(self) -> None:
+    def test_leading_synchronize_stream_orders_following_work(self, device) -> None:
         def fn(x) -> torch.Tensor:
-            torch.cuda.current_stream().synchronize()
+            torch.accelerator.current_stream().synchronize()
             return x + 1
 
-        inp = (torch.ones(4, 4, device="cuda"),)
+        inp = (torch.ones(4, 4, device=device),)
         _, _, fw_graphs, _ = extract_graph(fn, *inp)
         graph = fw_graphs[0].graph
 
@@ -4064,17 +4062,17 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
 
         graph.lint()
 
-    def test_captured_external_wait_event_orders_following_work(self) -> None:
-        event = torch.cuda.Event()
-        stream = torch.cuda.Stream()
+    def test_captured_external_wait_event_orders_following_work(self, device) -> None:
+        event = torch.Event()
+        stream = torch.Stream()
         event.record()
 
         def fn(x: torch.Tensor) -> torch.Tensor:
-            with torch.cuda.stream(stream):
+            with stream:
                 event.wait()
                 return x + 1
 
-        _, _, fw_graphs, _ = extract_graph(fn, torch.ones(2, device="cuda"))
+        _, _, fw_graphs, _ = extract_graph(fn, torch.ones(2, device=device))
         graph = fw_graphs[0].graph
 
         from torch._inductor.fx_passes.control_dependencies import control_deps
@@ -4086,6 +4084,14 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         self.assertIs(add.args[0].args[0], wait_ctrl[0])
         graph.lint()
 
+
+instantiate_device_type_tests(
+    TestStreams, globals(), allow_xpu=True, except_for=("cpu",)
+)
+
+
+@requires_cuda
+class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
     def test_dynamo_registry_no_dangling_weakref(self):
         """Natural repro of the original UAF pattern.
 
