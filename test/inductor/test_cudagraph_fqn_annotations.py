@@ -30,6 +30,7 @@ from torch._inductor.utils import run_and_get_code
 from torch.cuda._graph_annotations import (
     _HAS_CUDA_BINDINGS,
     _is_tools_id_unavailable,
+    _probe_tools_id,
     _reset_kernel_annotations,
     get_kernel_annotations,
     register_fqn_annotation_hooks,
@@ -529,6 +530,23 @@ class TestCudagraphFqnAnnotations(TestCase):
         self._run_inductor_cg(model, x, annotate=True)
         all_strs = set(_all_fqn_strings(dict(get_kernel_annotations())))
         self.assertEqual(all_strs, _expected_shared_mask_attn_fqns(2))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and _HAS_CUDA_BINDINGS, "Requires CUDA + cuda-bindings"
+)
+class TestToolsIdProbe(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_probe_leaves_no_cuda_error(self):
+        # A failed probe left its error for PyTorch's next CUDA error check to raise.
+        from cuda.bindings import runtime
+
+        torch.cuda.init()
+        _probe_tools_id()
+        (err,) = runtime.cudaGetLastError()
+        self.assertEqual(err, runtime.cudaError_t.cudaSuccess)
+        torch.ones(1, device="cuda").add_(1)
 
 
 class TestGraphViewHelpers(TestCase):
