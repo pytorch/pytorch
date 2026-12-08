@@ -210,30 +210,45 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support setNoSplit. "
         "If you need it, please file an issue describing your use case.");
   }
-  // While set, an allocation routed to the pool that finds no free block is
-  // served as if no pool were routed, instead of growing the pool.
-  virtual void setNoGrow(
+  // Lends the free blocks of a private pool tagged with `pool_stream` to
+  // allocations matching `filter` (as in beginAllocateToPool) until
+  // endBorrowFromPool: they take a free block of the pool if one fits, searched
+  // under `pool_stream`. One that finds none is allocated as if no pool were
+  // routed (by any scope): the pool doesn't grow. Borrowed blocks keep
+  // `pool_stream` as their stream: the caller orders the borrowing streams and
+  // `pool_stream`. Holds a reference to the pool until endBorrowFromPool.
+  // Refused while any capture is underway on the device, and for a released
+  // pool, a pool with a custom allocator, or a pool that allocations are already
+  // routed to.
+  virtual void beginBorrowFromPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      bool no_grow) {
+      cudaStream_t pool_stream,
+      std::function<bool(cudaStream_t)> filter) {
     TORCH_CHECK(
         false,
         name(),
-        " does not yet support setNoGrow. "
+        " does not yet support beginBorrowFromPool. "
         "If you need it, please file an issue describing your use case.");
   }
-  // Moves the pool's cached segments to `stream`, so allocations on `stream`
-  // can take their free blocks, after waiting for the uses on other streams
-  // (recordStream) of blocks freed while still in use. The caller orders the
-  // old and new streams. Returns the bytes of the pool's free blocks.
-  virtual size_t setPoolStream(
+  virtual void endBorrowFromPool(
       c10::DeviceIndex device,
-      MempoolId_t mempool_id,
-      cudaStream_t stream) {
+      MempoolId_t mempool_id) {
     TORCH_CHECK(
         false,
         name(),
-        " does not yet support setPoolStream. "
+        " does not yet support endBorrowFromPool. "
+        "If you need it, please file an issue describing your use case.");
+  }
+  // Returns the bytes of the pool's free blocks, after waiting for the uses on
+  // other streams (recordStream) of its blocks freed while still in use.
+  virtual size_t getPoolFreeBytes(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support getPoolFreeBytes. "
         "If you need it, please file an issue describing your use case.");
     return 0;
   }
@@ -599,17 +614,21 @@ inline void setUseOnOOM(
 inline void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->setNoSplit(device, mempool_id);
 }
-inline void setNoGrow(
+inline void beginBorrowFromPool(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    bool no_grow) {
-  get()->setNoGrow(device, mempool_id, no_grow);
+    cudaStream_t pool_stream,
+    std::function<bool(cudaStream_t)> filter) {
+  get()->beginBorrowFromPool(
+      device, mempool_id, pool_stream, std::move(filter));
 }
-inline size_t setPoolStream(
+inline void endBorrowFromPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
+  get()->endBorrowFromPool(device, mempool_id);
+}
+inline size_t getPoolFreeBytes(
     c10::DeviceIndex device,
-    MempoolId_t mempool_id,
-    cudaStream_t stream) {
-  return get()->setPoolStream(device, mempool_id, stream);
+    MempoolId_t mempool_id) {
+  return get()->getPoolFreeBytes(device, mempool_id);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);
