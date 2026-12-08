@@ -17,7 +17,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import (
 from torch.distributed.tensor import DTensor
 
 from ._fsdp_api import _ReduceOp
-from ._fsdp_common import _to_dtype_if_needed
 from ._fsdp_param import FSDPParam, ShardedState
 
 
@@ -684,7 +683,7 @@ def foreach_reduce(
     torch.Event,
     torch.Stream,
     torch.Event,
-    torch.Tensor | None,
+    torch.Tensor | list[torch.Tensor] | None,
     torch.Event | None,
     torch.Tensor | None,
 ]:
@@ -718,6 +717,10 @@ def foreach_reduce(
         if predivide_factor is None and postdivide_factor is None
         else None
     )
+    has_grad_hooks = any(
+        getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", None)
+        for fsdp_param in fsdp_params
+    )
     if (
         world_size == 1
         and all_reduce_group is None
@@ -739,6 +742,7 @@ def foreach_reduce(
             reduce_dtype,
             device,
             div_factors,
+            has_grad_hooks,
         )
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -769,29 +773,73 @@ def foreach_reduce(
     # that copy_in holds
     del copy_in
     unsharded_grads.clear()
+    # Note [Reduce buffers on the current stream]: the caching allocator reuses a
+    # block only on the stream that allocated it. So the reduce output and the
+    # cast and padding copies go on the current stream, where they can reuse
+    # blocks it freed, e.g. activations, when a state holds them until the
+    # current stream waits on the post-reduce event:
+    # - Without an all-reduce, an all-reduce hook, or post-accumulate-grad
+    #   hooks, the ReduceScatterState holds them all. It is released at the next
+    #   group's post_backward, so with hooks (e.g. optimizer in backward) that
+    #   wait would stall the current stream behind them.
+    # - With an all-reduce or an all-reduce hook, and no partial reduce, the
+    #   AllReduceState holds the reduce output, as on the comm streams. It also
+    #   holds the copies when they become the gradients (all grads None, no
+    #   post-accumulate-grad hooks), since holding a temporary until the
+    #   group's next post_backward costs memory.
+    # CPU offload keeps all of them on the comm streams.
+    no_offload = not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
+    held_by_reduce_scatter_state = (
+        no_offload
+        and all_reduce_group is None
+        and all_reduce_hook is None
+        and not has_grad_hooks
+    )
+    # A partial reduce returns before the all-reduce and holds no state
+    partial_reduce = all_reduce_group is not None and not all_reduce_grads
+    held_by_all_reduce_state = (
+        no_offload
+        and not partial_reduce
+        and (all_reduce_group is not None or all_reduce_hook is not None)
+    )
+    copies_on_current_stream = held_by_reduce_scatter_state or (
+        held_by_all_reduce_state
+        and not has_grad_hooks
+        and all(fsdp_param.sharded_param.grad is None for fsdp_param in fsdp_params)
+    )
+
+    def allocate_reduce_output() -> torch.Tensor:
+        if skip_reduce_scatter:
+            # HSDP/replicate keeps a separate output, since its all-reduce and
+            # partial accumulation outlive the input
+            return torch.empty_like(reduce_scatter_input)
+        return reduce_scatter_comm.allocate(
+            (reduce_scatter_output_numel,), dtype=reduce_dtype, device=device
+        )
+
+    reduce_output = None
+    if skip_reduce_scatter and all_reduce_group is None:
+        # The packed input already is the reduction output
+        reduce_output = reduce_scatter_input
+    elif held_by_reduce_scatter_state or held_by_all_reduce_state:
+        # Allocate before the wait below, so the comm streams write the block
+        # only after its last use on the current stream
+        reduce_output = allocate_reduce_output()
     reduce_scatter_stream.wait_stream(current_stream)
     all_reduce_input = None
     all_reduce_event = None
 
     with device_handle.stream(reduce_scatter_stream):
         _div_if_needed(reduce_scatter_input, predivide_factor)
+        if reduce_output is None:
+            # Allocate after the wait, which also joins this stream to a graph
+            # capture on the current stream
+            reduce_output = allocate_reduce_output()
         if skip_reduce_scatter:
-            if all_reduce_group is None:
-                # The packed input already is the reduction output
-                reduce_output = reduce_scatter_input
-            else:
-                # HSDP/replicate keeps a separate output, allocated in the RS
-                # stream, since its all-reduce and partial accumulation outlive
-                # the input
-                reduce_output = torch.empty_like(reduce_scatter_input)
+            if reduce_output is not reduce_scatter_input:
                 reduce_output.copy_(reduce_scatter_input)
             _div_if_needed(reduce_output, divide_in_op)
         else:
-            reduce_output = reduce_scatter_comm.allocate(
-                (reduce_scatter_output_numel,),
-                dtype=reduce_dtype,
-                device=device,
-            )
             reduce_scatter_comm(
                 output_tensor=reduce_output,
                 input_tensor=reduce_scatter_input,
@@ -871,7 +919,14 @@ def foreach_reduce(
         # the consumer stream, so the free is ordered behind that read.
         record_grad_output_stream(reduce_output, current_stream)
         sharded_grads = _cast_and_view_sharded_grads(
-            reduce_output, fsdp_params, padded_sharded_numels, current_stream
+            reduce_output,
+            fsdp_params,
+            padded_sharded_numels,
+            current_stream,
+            post_reduce_stream=post_reduce_stream,
+            allocation_stream=current_stream
+            if copies_on_current_stream
+            else post_reduce_stream,
         )
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
@@ -913,16 +968,23 @@ def foreach_reduce(
                     fsdp_param.grad_offload_event = post_reduce_stream.record_event()
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         post_reduce_event = post_reduce_stream.record_event()
-    # The RS output is allocated in the RS stream and used in the default
-    # stream (for optimizer); the sharded parameters hold refs through the end
-    # of backward, so its memory is not reused for later RSs. A reused input is
-    # instead allocated in the current stream and read by the post-reduce ops
+    # The RS output is used in the default stream (for optimizer); when the
+    # sharded gradients view it, they hold refs through the end of backward, so
+    # its memory is not reused for later RSs. A reused input is instead
+    # allocated in the current stream and read by the post-reduce ops
     # above, so keep it alive until they finish. With all_reduce_input set, its
     # AllReduceState is only released after waiting on the post-reduce event.
-    if reduce_output is reduce_scatter_input and all_reduce_input is None:
+    # See Note [Reduce buffers on the current stream].
+    held_buffers: torch.Tensor | list[torch.Tensor] = reduce_scatter_input
+    if held_by_reduce_scatter_state:
+        held_buffers = [reduce_scatter_input, reduce_output, *sharded_grads]
         reduce_scatter_event = post_reduce_event
+    elif reduce_output is reduce_scatter_input and all_reduce_input is None:
+        reduce_scatter_event = post_reduce_event
+    if held_by_all_reduce_state and copies_on_current_stream:
+        all_reduce_input = [reduce_output, *sharded_grads]
     return (
-        reduce_scatter_input,
+        held_buffers,
         reduce_scatter_event,
         post_reduce_stream,
         post_reduce_event,
@@ -939,6 +1001,7 @@ def _reduce_single_rank(
     reduce_dtype: torch.dtype,
     device: torch.device,
     div_factors: list[float],
+    has_grad_hooks: bool,
 ) -> tuple[
     list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
 ]:
@@ -947,7 +1010,7 @@ def _reduce_single_rank(
     without the reduce-scatter buffers. Each gradient takes the casts and
     divisions of the buffered path, so the results match it bitwise. Returns the
     reduce-dtype copies of the gradients, which the reduce-scatter stream reads,
-    in place of the reduce-scatter input.
+    and the casts on the current stream in place of the reduce-scatter input.
     """
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -958,6 +1021,10 @@ def _reduce_single_rank(
         for grad in unsharded_grads
     ]
     unsharded_grads.clear()
+    # See Note [Reduce buffers on the current stream]: the returned state holds
+    # the casts on the current stream
+    casts_on_current_stream = not has_grad_hooks
+    held_buffers = list(reduce_grads)
     reduce_scatter_stream.wait_stream(current_stream)
     with device_handle.stream(reduce_scatter_stream):
         for fsdp_param, reduce_grad in zip(fsdp_params, reduce_grads):
@@ -967,21 +1034,24 @@ def _reduce_single_rank(
             reduce_grad = reduce_grad.view(fsdp_param.sharded_size)
             for factor in div_factors:
                 reduce_grad.div_(factor)
-            new_sharded_grad = _to_dtype_if_needed(
-                reduce_grad, fsdp_param.sharded_grad_dtype
-            )
-            if (
-                fsdp_param.sharded_param.grad is None
-                and new_sharded_grad is not reduce_grad
-            ):
-                # Allocated in the reduce-scatter stream and used in the current one
-                record_grad_output_stream(new_sharded_grad, current_stream)
+            new_sharded_grad = reduce_grad
+            if fsdp_param.sharded_grad_dtype not in (None, reduce_grad.dtype):
+                new_sharded_grad = _copy_to_new_buffer(
+                    reduce_grad,
+                    fsdp_param.sharded_grad_dtype,
+                    current_stream
+                    if casts_on_current_stream
+                    else reduce_scatter_stream,
+                    current_stream,
+                )
+                if casts_on_current_stream:
+                    held_buffers.append(new_sharded_grad)
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish
         post_reduce_event = reduce_scatter_stream.record_event()
     return (
-        reduce_grads,
+        held_buffers,
         post_reduce_event,
         reduce_scatter_stream,
         post_reduce_event,
@@ -1009,11 +1079,33 @@ def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
         hook(sharded_param)
 
 
+def _copy_to_new_buffer(
+    tensor: torch.Tensor,
+    dtype: torch.dtype | None,
+    allocation_stream: torch.Stream,
+    consumer_stream: torch.Stream,
+) -> torch.Tensor:
+    """Copies ``tensor`` into a buffer allocated from ``allocation_stream``'s
+    pool. See Note [Reduce buffers on the current stream]."""
+    device_handle = _get_device_handle(tensor.device.type)
+    with device_handle.stream(allocation_stream):
+        new_tensor = torch.empty(
+            tensor.size(), dtype=dtype or tensor.dtype, device=tensor.device
+        )
+    new_tensor.copy_(tensor)
+    # The sharded gradients alias the new buffer
+    record_grad_output_stream(new_tensor, consumer_stream)
+    return new_tensor
+
+
 def _cast_and_view_sharded_grads(
     reduce_output: torch.Tensor,
     fsdp_params: list[FSDPParam],
     padded_sharded_numels: Sequence[int],
     consumer_stream: torch.Stream,
+    *,
+    post_reduce_stream: torch.Stream,
+    allocation_stream: torch.Stream,
 ) -> list[torch.Tensor]:
     # Inputs follow the sharded gradient dtype order cached at lazy init.
     # Each contiguous region needs at most one flat cast/allocation after
@@ -1045,13 +1137,17 @@ def _cast_and_view_sharded_grads(
         group_output = reduce_output
         if group_numel != reduce_output_numel:
             group_output = group_output.narrow(0, flat_grad_offset, group_numel)
-        new_output = _to_dtype_if_needed(group_output, grad_dtype)
-        if new_output is group_output and copy_uncast:
-            new_output = group_output.clone()
-        if new_output is not group_output:
-            # These sharded gradients alias the new buffer instead
-            record_grad_output_stream(new_output, consumer_stream)
-        group_output = new_output
+        if grad_dtype not in (None, group_output.dtype) or copy_uncast:
+            # When every gradient of the run is copied out for padding, no state
+            # holds this buffer while the copies may still read it, so it stays
+            # on the post-reduce stream
+            all_padded = all(p.needs_nonzero_dim_padding for p, _ in param_group)
+            group_output = _copy_to_new_buffer(
+                group_output,
+                grad_dtype,
+                post_reduce_stream if all_padded else allocation_stream,
+                consumer_stream,
+            )
         group_offset = group_output.storage_offset()
         for fsdp_param, padded_sharded_numel in param_group:
             if fsdp_param.needs_nonzero_dim_padding:
@@ -1064,13 +1160,15 @@ def _cast_and_view_sharded_grads(
                 padded_stride = make_contiguous_strides_for(
                     fsdp_param.padded_sharded_param_size
                 )
-                grad = torch.as_strided(
+                padded_grad = torch.as_strided(
                     group_output,
                     size=fsdp_param.sharded_size,
                     stride=padded_stride,
                     storage_offset=group_offset,
-                ).clone(memory_format=torch.contiguous_format)
-                record_grad_output_stream(grad, consumer_stream)
+                )
+                grad = _copy_to_new_buffer(
+                    padded_grad, None, allocation_stream, consumer_stream
+                )
             else:
                 grad = torch.as_strided(
                     group_output,
