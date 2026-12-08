@@ -4780,6 +4780,10 @@ Returns:
               py::arg("size"),
               R"(Create a new ProcessGroupXCCL2 instance.)")
           .def(
+              "_is_initialized",
+              &::c10d::xccl2::ProcessGroupXCCL::isInitialized,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "get_error",
               &::c10d::xccl2::ProcessGroupXCCL::getError,
               py::call_guard<py::gil_scoped_release>())
