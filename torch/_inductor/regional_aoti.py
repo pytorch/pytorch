@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import inspect
+import itertools
 import math
 import typing
 from enum import Enum
@@ -76,6 +77,14 @@ class AOTIRegionExportError(AOTIRegionError):
 
 class AOTIRegionCompileError(AOTIRegionError):
     """Raised when AOTInductor fails to compile a region."""
+
+
+class AOTIRegionLoadError(AOTIRegionError):
+    """Raised when a region's compiled package cannot be loaded."""
+
+
+class AOTIRegionRuntimeError(AOTIRegionError):
+    """Raised when a region's compiled package fails during a call."""
 
 
 # ---------------------------------------------------------------------------
@@ -1161,3 +1170,112 @@ def _compile_region(
         ) from e
     region.artifact_path = path
     return path
+
+
+# ---------------------------------------------------------------------------
+# Compiled regions
+# ---------------------------------------------------------------------------
+class _AOTIPackage:
+    """A loaded AOTInductor package; copies of a compiled module share it."""
+
+    def __init__(self, path: str, fqn: str) -> None:
+        try:
+            self.runner = torch._inductor.aoti_load_package(path)
+        except Exception as e:
+            raise AOTIRegionLoadError(
+                f"Region {fqn!r} failed to load {path!r}: {e}"
+            ) from e
+        self.path = path
+        self.fqn = fqn
+
+    def __deepcopy__(self, memo) -> _AOTIPackage:
+        return self
+
+
+class _CompiledRegion(nn.Module):
+    """Base that ``_install_package`` mixes into a region's class."""
+
+    _aoti_package: _AOTIPackage
+
+    def __call__(self, *args, **kwargs):
+        if self.training or _needs_autograd(self, args, kwargs):
+            return super().__call__(*args, **kwargs)
+        inputs = _functional_inputs(self, args, kwargs)
+        package = self._aoti_package
+        try:
+            return package.runner(**inputs)
+        except Exception as e:
+            raise AOTIRegionRuntimeError(
+                f"Region {package.fqn!r} failed in its compiled package: {e}"
+            ) from e
+
+    def __getstate__(self):
+        raise RuntimeError(
+            "A module running a compiled region package cannot be pickled; "
+            "save its state_dict() instead"
+        )
+
+
+def _needs_autograd(module: nn.Module, args, kwargs) -> bool:
+    """Whether a call must record autograd, which the package does not do."""
+    if not torch.is_grad_enabled():
+        return False
+    inputs = pytree.tree_leaves((args, kwargs))
+    return any(
+        isinstance(t, torch.Tensor) and t.requires_grad
+        for t in itertools.chain(module.parameters(), inputs)
+    )
+
+
+def _deepcopy_module(self, memo):
+    # The default deepcopy goes through __getstate__, which _CompiledRegion
+    # rejects to block pickling.
+    replica = self.__new__(type(self))
+    memo[id(self)] = replica
+    replica.__dict__ = copy.deepcopy(self.__dict__, memo)
+    return replica
+
+
+def _install_package(module: nn.Module, package_path: str, *, name: str = "") -> None:
+    """Make calls of ``module`` run its compiled package.
+
+    As ``torch.nn.utils.parametrize`` does, ``module``'s class becomes a
+    subclass of it and ``_CompiledRegion``. The module keeps its place in the
+    model, its parameter and buffer names, its ``state_dict`` and its
+    ``isinstance`` checks, and every path at which it appears runs the
+    package. ``_remove_package`` undoes this.
+
+    A call runs the package when the module is in eval mode and does not need
+    autograd: grad mode is off, or no parameter or tensor input requires
+    grad. Other calls run the module eagerly. The package was exported
+    through the module's ``__call__``, so it includes the forward hooks the
+    module had then; package calls do not run hooks again, including hooks
+    registered later. Inputs must match what the region was compiled for.
+    They are not checked unless the process runs with
+    ``AOTI_RUNTIME_CHECK_INPUTS=1``, which makes the package check each
+    tensor's dtype and sizes (including dynamic-dimension bounds). A compiled
+    module can be copied with ``copy.deepcopy`` (the copy shares the package)
+    but not pickled.
+
+    Raises ``AOTIRegionLoadError``, leaving ``module`` unchanged, if the
+    package cannot be loaded.
+    """
+    package = _AOTIPackage(package_path, name or "__root__")
+    cls = type(module)
+    if not issubclass(cls, _CompiledRegion):
+        attrs = (
+            {} if hasattr(cls, "__deepcopy__") else {"__deepcopy__": _deepcopy_module}
+        )
+        module.__class__ = type(
+            f"Compiled{cls.__name__}", (_CompiledRegion, cls), attrs
+        )
+    object.__setattr__(module, "_aoti_package", package)
+
+
+def _remove_package(module: nn.Module) -> None:
+    """Undo ``_install_package``, so calls of ``module`` run it eagerly again."""
+    cls = type(module)
+    if not issubclass(cls, _CompiledRegion):
+        raise ValueError(f"{cls.__name__} is not running a compiled package")
+    del module._aoti_package
+    module.__class__ = cls.__bases__[1]
