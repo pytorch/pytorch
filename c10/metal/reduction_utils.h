@@ -106,58 +106,71 @@ inline T simd_min(T val) {
 
 // Metal does not support SIMD reductions over 64-bit types, but it could be
 // implement using simd_shuffle_down, that yields result in log2(simdgroup_size)
-// iterations Use fill variant, as shuffle down returns garbage if inactive
-// thread is referenced (on M1/M2, works fine on M4) and broadcast result to all
-// threads in the end. Implementation heavily borrows from
+// iterations and broadcast result to all threads in the end.
+// Shuffling from an inactive lane returns garbage (0 on Apple Silicon), which
+// happens when a threadgroup ends in a partial simdgroup, so only values of
+// active lanes are combined. Active lanes are assumed to be contiguous from 0.
+// Implementation heavily borrows from
 // https://github.com/ml-explore/mlx/blob/86389bf9707f46101af45d90510e8e97c8a90b93/mlx/backend/metal/kernels/reduction/ops.h#L16
-template <typename T>
-inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
+template <typename Op, typename T>
+inline T simd_shuffle_reduce(T val) {
+  const auto lane = ::metal::simd_prefix_exclusive_sum(1u);
+  const auto nactive = ::metal::simd_sum(1u);
   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val += as_type<T>(
-        ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
+    const auto other =
+        as_type<T>(::metal::simd_shuffle_down(as_type<int2>(val), i));
+    if (lane + i < nactive) {
+      val = Op::apply(val, other);
+    }
   }
   return simd_broadcast(val, 0);
+}
+
+namespace detail {
+struct shuffle_sum {
+  template <typename T>
+  static T apply(T a, T b) {
+    return a + b;
+  }
+};
+struct shuffle_prod {
+  template <typename T>
+  static T apply(T a, T b) {
+    return a * b;
+  }
+};
+struct shuffle_max {
+  template <typename T>
+  static T apply(T a, T b) {
+    return ::metal::max(a, b);
+  }
+};
+struct shuffle_min {
+  template <typename T>
+  static T apply(T a, T b) {
+    return ::metal::min(a, b);
+  }
+};
+} // namespace detail
+
+template <typename T>
+inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
+  return simd_shuffle_reduce<detail::shuffle_sum>(val);
 }
 
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_prod(T val) {
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val *= as_type<T>(
-        ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
-  }
-  return simd_broadcast(val, 0);
+  return simd_shuffle_reduce<detail::shuffle_prod>(val);
 }
 
-// Fill value for shuffle_and_fill_down must be the op's identity (the fill
-// is contributed by lanes whose shuffle target is past simdgroup_size).
-//
-// NOTE: callers with fewer than simdgroup_size active lanes still risk
-// corruption -- an active lane reading from an in-range but inactive lane
-// gets undefined data (0 in practice on Apple Silicon), not the fill.
-// Round up the dispatched thread count to a multiple of simdgroup_size
-// and have padding threads load the op identity before calling this.
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_max(T val) {
-  const auto fill = as_type<int2>(::metal::numeric_limits<long>::lowest());
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = ::metal::max(
-        val,
-        as_type<T>(
-            ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
-  }
-  return simd_broadcast(val, 0);
+  return simd_shuffle_reduce<detail::shuffle_max>(val);
 }
 
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_min(T val) {
-  const auto fill = as_type<int2>(::metal::numeric_limits<long>::max());
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = ::metal::min(
-        val,
-        as_type<T>(
-            ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
-  }
-  return simd_broadcast(val, 0);
+  return simd_shuffle_reduce<detail::shuffle_min>(val);
 }
 
 // argmin/argmax helpers using simd_ballot
