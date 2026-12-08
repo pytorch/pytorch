@@ -1419,24 +1419,35 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduceScatterSingleImpl(
 
   work->recordStart("_reduce_scatter_base", input);
 
-  const auto [maybe_scaled_input, maybe_new_op] =
-      getMaybeScaledInputsAndNewOp(input, op, stream);
+  // PREMUL_SUM and AVG are both lowered to SUM followed by a scale of the
+  // output. For a scalar factor f, sum_i(f * x_i) == f * sum_i(x_i), so
+  // post-scaling avoids cloning the input (comm_size_ times larger than the
+  // output; a full-gradient copy per FSDP reduce-scatter) without modifying
+  // the caller's input. Rounding may differ from pre-scaling unless f is a
+  // power of two (FSDP with gradient_divide_factor=1.0 passes f == 1.0).
+  const auto reduce_op = (op == ::c10d::ReduceOp::PREMUL_SUM ||
+                          op == ::c10d::ReduceOp::AVG)
+      ? ::c10d::ReduceOp(::c10d::ReduceOp::SUM)
+      : op;
 
-  const auto dataType = getXcclDataType(maybe_scaled_input);
+  const auto dataType = getXcclDataType(input);
   XCCL_CHECK(
       xccl_api_,
       xccl_comm_,
       xccl_api_->reduceScatter(
-          maybe_scaled_input.data_ptr(),
+          input.data_ptr(),
           output.data_ptr(),
           output.numel(),
           dataType,
-          getXcclReduceOp(maybe_new_op, xccl_comm_, maybe_scaled_input),
+          getXcclReduceOp(reduce_op, xccl_comm_, input),
           xccl_comm_,
           stream),
       "XCCL reduceScatter failed in reduceScatterSingleImpl");
 
-  if (op == ::c10d::ReduceOp::AVG) {
+  if (op == ::c10d::ReduceOp::PREMUL_SUM) {
+    c10::StreamGuard guard(stream);
+    applyPreMulFactor(output, op);
+  } else if (op == ::c10d::ReduceOp::AVG) {
     c10::StreamGuard guard(stream);
     output.div_(comm_size_, avgRoundingMode(output));
   }
