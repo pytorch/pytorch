@@ -21,6 +21,7 @@ from ...utils import (
     ceildiv,
     get_k_splits,
     get_num_sms,
+    get_ragged_k_splits,
     rocm_gfx_arch,
     use_triton_blackwell_tma_template,
 )
@@ -146,7 +147,9 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             backend.strip().upper()
             for backend in config.triton.decompose_k_bmm_backends.split(",")
         )
-        k_splits = get_k_splits(m, n, k)
+        # A static K that no split divides still decomposes; both partial
+        # backends handle the leftover K rows.
+        k_splits = get_k_splits(m, n, k) or get_ragged_k_splits(m, n, k)
         tile_size = config.triton.decompose_k_min_output_tile_size
         if (
             tile_size > 0
@@ -167,17 +170,24 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         exact_k_splits = [
             k_split
             for k_split in k_splits
-            if V.graph.sizevars.statically_known_true(
-                sympy.Eq(sympy.Mod(k, k_split), 0)
-            )
+            if V.graph.sizevars.statically_known_multiple_of(k, k_split)
         ]
 
         if "ATEN" in bmm_backends:
-            for k_split in exact_k_splits:
+            # Without a dividing split, decomposeK runs the leftover K rows as an
+            # extra MM. A dynamic K reaches here that way only after
+            # use_decompose_k_choice's opt-in, user-range and M * N * K >= 2**33
+            # checks.
+            for k_split in exact_k_splits or k_splits:
                 yield {"k_split": k_split, "bmm_backend": "aten"}
 
-        # Return before the TMA checks below, which install guards.
-        if "TRITON" not in bmm_backends or not exact_k_splits:
+        # Return before the TMA checks below, which install guards. The Triton
+        # partial BMM specializes K, which would recompile for every dynamic K.
+        dynamic_k = bool(get_free_symbols(k, unbacked_only=False))
+        # For a static K, k_splits either all divide it or all leave a ragged
+        # last chunk, which the partial zero-fills.
+        triton_k_splits = [] if dynamic_k else k_splits
+        if "TRITON" not in bmm_backends or not triton_k_splits:
             return
 
         mat1, mat2 = kernel_inputs.mat1mat2()
@@ -185,7 +195,9 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         # tcgen05 cannot lower never reach codegen. Checked before the guarded
         # TMA checks so a layout no config supports installs no guards.
         a_row_major = mat1.get_stride()[1] == 1
-        allow_tf32 = mm_allow_tf32(m, n, k, mat1.get_device().type)
+        # Without a dtype this is a guard-free lower bound; the exact check,
+        # matching the partial kernel, runs on the specialized sizes below.
+        allow_tf32 = mm_allow_tf32(m, n, k, mat1.get_device())
         if not any(
             blackwell_tma_mma_layout_supported(
                 mat1.get_dtype(), allow_tf32, a_row_major, partial_config.block_m
@@ -217,7 +229,10 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             )
         dtype_size = mat1.get_dtype().itemsize
         # Re-evaluated on the now-specialized sizes, which can only enable TF32.
-        allow_tf32 = mm_allow_tf32(m_hint, n_hint, k_hint, mat1.get_device().type)
+        # Same arguments as the partial kernel's ALLOW_TF32, so both agree.
+        allow_tf32 = mm_allow_tf32(
+            m_hint, n_hint, k_hint, mat1.get_device(), mat1.get_dtype()
+        )
         config_indices = [
             config_index
             for config_index in config_indices
@@ -229,7 +244,7 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             )
         ]
 
-        for k_split in exact_k_splits:
+        for k_split in triton_k_splits:
             for config_index in config_indices:
                 partial_config = BLACKWELL_DECOMPOSE_K_PARTIAL_CONFIGS[config_index]
                 if exceeds_smem is not None and exceeds_smem(

@@ -3508,27 +3508,63 @@ def _use_cutlass_for_op(op_name: str) -> bool:
 _IntLike: TypeAlias = int | sympy.Expr
 
 
-@functools.cache
+# Not cached: for a dynamic K this installs a guard on the current graph.
 def use_decompose_k_choice(
-    m: _IntLike, n: _IntLike, k: _IntLike, threshold_multiple: int = 1
+    m: _IntLike,
+    n: _IntLike,
+    k: _IntLike,
+    threshold_multiple: int = 1,
+    allow_ragged: bool = False,
 ) -> bool:
     from torch._inductor.virtualized import V
 
     decompose_k_threshold = config.triton.decompose_k_threshold * threshold_multiple
-
-    return (
-        V.graph.sizevars.statically_known_true(
-            sympy.And(
-                sympy.Ge(k, decompose_k_threshold * m),
-                sympy.Ge(k, decompose_k_threshold * n),
-            )
-        )
-        and not V.graph.aot_mode  # TODO: Support AOTI for decomposeK
-        and not V.graph.cpp_wrapper
-        and config.triton.num_decompose_k_splits > 0
-        # Callers rely on False to retain the regular MM fallback.
-        and bool(get_k_splits(m, n, k))
+    large_k = sympy.And(
+        sympy.Ge(k, decompose_k_threshold * m),
+        sympy.Ge(k, decompose_k_threshold * n),
     )
+    sizevars = V.graph.sizevars
+    if (
+        V.graph.aot_mode  # TODO: Support AOTI for decomposeK
+        or V.graph.cpp_wrapper
+        or config.triton.num_decompose_k_splits <= 0
+        # Callers rely on False to retain the regular MM fallback.
+        or not (
+            get_k_splits(m, n, k) or (allow_ragged and get_ragged_k_splits(m, n, k))
+        )
+    ):
+        return False
+    if not isinstance(k, sympy.Expr) or k.is_number:
+        return sizevars.statically_known_true(large_k)
+    divisible = any(
+        sizevars.statically_known_multiple_of(k, s) for s in get_k_splits(m, n, k)
+    )
+    # A dynamic K with a dividing split that is already known to clear the
+    # threshold needs no guard and no leftover MM.
+    if divisible and sizevars.statically_known_true(large_k):
+        return True
+    # Otherwise an opt-in backed dynamic K is guarded on the threshold, so a K
+    # on the other side recompiles instead of reusing this graph. The opt-in
+    # checks also apply to a statically large K without a dividing split, which
+    # needs decomposeK's leftover MM.
+    aten_bmm = "ATEN" in (
+        b.strip().upper() for b in config.triton.decompose_k_bmm_backends.split(",")
+    )
+    if (
+        not config.triton.decompose_k_dynamic_k
+        or not aten_bmm
+        or threshold_multiple != 1
+        or free_unbacked_symbols(large_k)
+        or has_strict_constraint((m, n, k))
+    ):
+        return False
+    # Without a dividing split, decomposeK runs the leftover K rows as an extra
+    # MM, which only beat mm on B200 from M * N * K ~ 2**33. That is decided on
+    # the hints without a guard, so the first K decides for later ones.
+    m_hint, n_hint, k_hint = (sizevars.optimization_hint(x) for x in (m, n, k))
+    if not (divisible or m_hint * n_hint * k_hint >= 2**33):
+        return False
+    return sizevars.guard_or_false(large_k)
 
 
 @functools.cache
@@ -3553,6 +3589,35 @@ def use_contiguous(m: _IntLike, n: _IntLike, k: _IntLike) -> bool:
         and not V.graph.aot_mode
         and not V.graph.cpp_wrapper
     )
+
+
+@functools.cache
+def get_ragged_k_splits(m: _IntLike, n: _IntLike, k: _IntLike) -> list[int]:
+    """Decompose-K splits for a static K that no split divides, such as a prime.
+
+    Each split is K divided by a power-of-two chunk size of at least 256, rounded
+    up; decomposeK and the Blackwell partial BMM handle the leftover K rows.
+    """
+    if isinstance(k, sympy.Expr) and not k.is_number:
+        return []
+    k = int(k)
+    # get_k_splits' bound, capped at 256 splits (its cap for a symbolic M or N)
+    # to bound the FP32 partial workspace.
+    max_k_split = 256
+    if not any(isinstance(x, sympy.Expr) and not x.is_number for x in (m, n)):
+        max_k_split = min(k // int(m), k // int(n), max_k_split)
+    max_k_per_split = config.triton.decompose_k_max_k_per_split
+    k_splits = []
+    k_part = 256
+    while k_part < k and (max_k_per_split <= 0 or k_part <= max_k_per_split):
+        k_split = ceildiv(k, k_part)
+        if 2 <= k_split <= max_k_split:
+            k_splits.append(k_split)
+        k_part *= 2
+    k_splits.sort()
+    if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+        return k_splits
+    return k_splits[: config.triton.num_decompose_k_splits]
 
 
 @functools.cache
@@ -4974,6 +5039,53 @@ def run_and_get_cpp_code(
         output_code_log.setLevel(prev_level)
         output_code_log.removeHandler(ch)
     return result, s
+
+
+def strict_constraint_symbols(shape_env: ShapeEnv) -> OrderedSet[sympy.Symbol]:
+    """Symbols of input dims under a strict user min/max (``mark_dynamic(min=, max=)``).
+
+    The shape env doesn't record which ranges came from the user (a min-only
+    ``min=2`` range equals the default), so read the constraints Dynamo kept in
+    the tracing context; produce_guards raises if a guard narrows them.
+    warn_only constraints (``maybe_mark_dynamic``) only log, so they're skipped.
+    """
+    from torch._dynamo.source import TensorProperty, TensorPropertySource
+    from torch._guards import TracingContext
+    from torch.fx.experimental.symbolic_shapes import (
+        StatefulSymbolicContext,
+        StrictMinMaxConstraint,
+    )
+
+    syms: OrderedSet[sympy.Symbol] = OrderedSet()
+    tracing_context = TracingContext.try_get()
+    if tracing_context is None:
+        return syms
+    for ctx in tracing_context.tensor_to_context.values():
+        if not isinstance(ctx, StatefulSymbolicContext):
+            continue
+        for idx, constraint in enumerate(ctx.constraint_sizes or ()):
+            if (
+                not isinstance(constraint, StrictMinMaxConstraint)
+                or constraint.warn_only
+            ):
+                continue
+            name = TensorPropertySource(
+                ctx.tensor_source, TensorProperty.SIZE, idx
+            ).name
+            if (sym := shape_env.source_to_var.get(name)) is not None:
+                syms.update(shape_env.replace(sym).free_symbols)
+    return syms
+
+
+def has_strict_constraint(dims: Sequence[Any]) -> bool:
+    """Whether any of dims depends on an input dim under a user min/max."""
+    from torch._inductor.virtualized import V
+
+    shape_env = V.graph.sizevars.shape_env
+    free = OrderedSet(
+        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
+    )
+    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
 
 
 def shape_env_from_inputs(inputs: Sequence[InputType]) -> ShapeEnv | None:
