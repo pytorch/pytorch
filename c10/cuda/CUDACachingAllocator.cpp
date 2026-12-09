@@ -1385,8 +1385,6 @@ struct PrivatePool {
   // cudaMalloc_count drop to zero, we can delete this PrivatePool from
   // graph_pools.
   int cudaMalloc_count{0};
-  // Set while allocations are routed here with no_grow (beginAllocateToPool).
-  bool no_grow{false};
   // Instead of maintaining private BlockPools here, I could stuff all blocks
   // (private or no) into the top-level large_blocks and small_blocks, and
   // distinguish private blocks by adding a "pool id" check above the stream
@@ -1616,8 +1614,15 @@ class DeviceCachingAllocator {
   // try_mempool_fallback. Note: a non-empty list does NOT imply an active
   // CUDA stream capture; for that, see capture_tracker_ below.
   // Most of the time it's empty, so malloc can short-circuit on the hot path.
-  std::vector<std::pair<MempoolId_t, std::function<bool(cudaStream_t)>>>
-      allocation_scopes_;
+  struct AllocationScope {
+    std::function<bool(cudaStream_t)> filter;
+    // The pool doesn't grow for the allocations this scope routes to it.
+    bool no_grow{false};
+    bool operator()(cudaStream_t stream) const {
+      return filter(stream);
+    }
+  };
+  std::vector<std::pair<MempoolId_t, AllocationScope>> allocation_scopes_;
 
   // Graph-specific capture state. CCA retains ownership of allocator Blocks.
   CUDAGraphMemory::CaptureTracker capture_tracker_;
@@ -1923,10 +1928,10 @@ class DeviceCachingAllocator {
     prepare_for_malloc(context, stream, has_active_captures);
 
     size_t size = round_size(orig_size);
-    auto& pool = get_pool(size, stream);
+    const AllocationScope* scope = nullptr;
+    auto& pool = get_pool(size, stream, &scope);
     TORCH_CHECK(
-        !(allocation_context.is_capturing && pool.owner_PrivatePool &&
-          pool.owner_PrivatePool->no_grow),
+        !(allocation_context.is_capturing && scope && scope->no_grow),
         "Allocating on a stream that is capturing a CUDA graph is not "
         "supported while its allocations are routed to a pool with no_grow.");
     const size_t alloc_size = get_allocation_size(size);
@@ -1951,13 +1956,11 @@ class DeviceCachingAllocator {
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
 
-    // A pool routed with no_grow doesn't grow: an allocation that finds no free
-    // block in it goes where it would without that scope, to the pool of the
+    // A no_grow scope doesn't grow its pool: an allocation that finds no free
+    // block there goes where it would without that scope, to the pool of the
     // next enclosing scope that routes it, else to the default pool.
-    while (!block_found && params.pool->owner_PrivatePool &&
-           params.pool->owner_PrivatePool->no_grow) [[unlikely]] {
-      params =
-          params_for(get_pool(size, stream, params.pool->owner_PrivatePool));
+    while (!block_found && scope && scope->no_grow) [[unlikely]] {
+      params = params_for(get_pool(size, stream, &scope));
       block_found = get_free_block(params);
     }
 
@@ -3449,10 +3452,8 @@ class DeviceCachingAllocator {
           "custom allocator");
     }
     create_or_incref_pool(mempool_id);
-    if (no_grow) {
-      graph_pools.at(mempool_id)->no_grow = true;
-    }
-    allocation_scopes_.emplace_back(mempool_id, std::move(filter));
+    allocation_scopes_.emplace_back(
+        mempool_id, AllocationScope{std::move(filter), no_grow});
   }
 
   // Ends the allocation-routing scope opened by beginAllocateToPool for
@@ -3522,10 +3523,6 @@ class DeviceCachingAllocator {
          ++it) {
       if (it->first == mempool_id) {
         allocation_scopes_.erase(it);
-        if (auto pool = graph_pools.find(mempool_id);
-            pool != graph_pools.end()) {
-          pool->second->no_grow = false;
-        }
         return;
       }
     }
@@ -4237,13 +4234,16 @@ class DeviceCachingAllocator {
         cudaStreamCaptureStatusNone;
   }
 
-  // The pool that allocations of `size` on `stream` are routed to. With
-  // `inside`, the one they'd be routed to without its scope and the scopes
-  // opened after it.
+  // The pool that allocations of `size` on `stream` are routed to. If given,
+  // `routed_by` returns the scope that routes them there, null for the default
+  // pool; a scope passed in through it restricts the search to the scopes
+  // enclosing that one.
   BlockPool& get_pool(
       size_t size,
       cudaStream_t stream,
-      const PrivatePool* inside = nullptr) {
+      const AllocationScope** routed_by = nullptr) {
+    const AllocationScope* inside =
+        routed_by ? std::exchange(*routed_by, nullptr) : nullptr;
     // allocation_scopes_ tracks active mempool diversions (real captures or
     // user-managed pools via use_mem_pool / NCCL registration / inductor
     // warmup). When non-empty we route allocations into the matching private
@@ -4252,12 +4252,15 @@ class DeviceCachingAllocator {
       // Search allocation_scopes_ in LIFO order.
       for (auto& [pool_id, scope] : std::views::reverse(allocation_scopes_)) {
         if (inside) [[unlikely]] {
-          if (pool_id == inside->id) {
+          if (&scope == inside) {
             inside = nullptr;
           }
           continue;
         }
         if (scope(stream)) {
+          if (routed_by) {
+            *routed_by = &scope;
+          }
           auto it1 = graph_pools.find(pool_id);
           TORCH_INTERNAL_ASSERT(it1 != graph_pools.end());
           if (size <= kSmallSize) {
@@ -5736,14 +5739,13 @@ class NativeCachingAllocator : public CUDAAllocator {
         std::move(mempool_id), std::move(filter));
   }
 
-  void beginAllocateToPool(
+  void beginAllocateToPoolNoGrow(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      std::function<bool(cudaStream_t)> filter,
-      bool no_grow) override {
+      std::function<bool(cudaStream_t)> filter) override {
     assertValidDevice(device);
     device_allocator[device]->beginAllocateToPool(
-        std::move(mempool_id), std::move(filter), no_grow);
+        std::move(mempool_id), std::move(filter), /*no_grow=*/true);
   }
 
   void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id)
