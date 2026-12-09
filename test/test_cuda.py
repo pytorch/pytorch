@@ -842,15 +842,16 @@ print(t.is_pinned())
             self.assertEqual(reserved, stats["reserved_bytes.all.current"])
 
         assert_matches_stats()
-        # Also cover the explicit-device paths: an int, a torch.device, and (on
-        # multi-GPU) a device other than the current one.
+        t = torch.empty(1024, dtype=torch.float32, device="cuda")
+        assert_matches_stats()
+        # Explicit device arguments, checked after an allocation so the values
+        # are not all zero. The other-device check is what catches a binding
+        # that ignores its argument.
         current = torch.cuda.current_device()
         assert_matches_stats(current)
         assert_matches_stats(torch.device("cuda", current))
         if torch.cuda.device_count() > 1:
             assert_matches_stats((current + 1) % torch.cuda.device_count())
-        t = torch.empty(1024, dtype=torch.float32, device="cuda")
-        assert_matches_stats()
 
         if torch.cuda.get_allocator_backend() == "native":
             pool = torch.cuda.MemPool()
