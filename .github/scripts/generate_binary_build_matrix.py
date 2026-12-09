@@ -75,6 +75,10 @@ CUDA_AARCH64_ARCHES = [
     "13.5-aarch64",
 ]
 
+# For CUDA, every wheel of a version (Linux x86_64 and aarch64, Windows) declares
+# both the "linux" and the "windows" list; the markers keep each platform to its
+# own packages. uv, Poetry and PDM apply one wheel's dependencies to every wheel
+# of that version, so per-platform lists break their lock files (#207773).
 PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
     "13.2": {
         "linux": (
@@ -505,16 +509,6 @@ def generate_wheels_matrix(
             ):
                 continue
 
-            # TODO: Enable Python 3.15 on linux-s390x.
-            if os not in [
-                "linux",
-                "linux-aarch64",
-                "windows",
-                "windows-arm64",
-                "macos-arm64",
-            ] and (python_version == "3.15" or python_version == "3.15t"):
-                continue
-
             # CUDA wheels require PYTORCH_EXTRA_INSTALL_REQUIREMENTS
             # to install CUDA runtime libraries from PyPI.
 
@@ -529,6 +523,7 @@ def generate_wheels_matrix(
                     if os == "linux-aarch64"
                     else arch_version
                 )
+                cuda_reqs = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[cuda_version]
                 ret.append(
                     {
                         "python_version": python_version,
@@ -542,11 +537,7 @@ def generate_wheels_matrix(
                             arch_version
                         ].split(":")[1],
                         "package_type": package_type,
-                        "pytorch_extra_install_requirements": (
-                            PYTORCH_EXTRA_INSTALL_REQUIREMENTS[cuda_version][
-                                os if os == "windows" else "linux"
-                            ]
-                        ),
+                        "pytorch_extra_install_requirements": f"{cuda_reqs['linux']} | {cuda_reqs['windows']}",
                         "build_name": (
                             f"{package_type}-py{python_version}-{gpu_arch_type}"
                             f"{'-' if 'aarch64' in gpu_arch_type else ''}{gpu_arch_version.replace('-aarch64', '')}".replace(
