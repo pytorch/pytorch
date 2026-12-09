@@ -8453,9 +8453,10 @@ _ROUNDING_OPS = OrderedSet(
 
 
 def _is_int_cast(node: torch.fx.Node) -> bool:
-    return node.target is prims.convert_element_type.default and is_integer_dtype(
-        node.args[1]
-    )
+    if node.target is not prims.convert_element_type.default:
+        return False
+    dtype = node.args[1]
+    return isinstance(dtype, torch.dtype) and is_integer_dtype(dtype)
 
 
 def _quotient_feeds_rounding() -> bool:
