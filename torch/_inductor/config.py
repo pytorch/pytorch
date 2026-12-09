@@ -1361,6 +1361,10 @@ def deterministic_mode_enabled() -> bool:
 # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
 batch_invariant = os.getenv("TORCHINDUCTOR_BATCH_INVARIANT") == "1"
 
+# Default optimization size hint used for unbacked batch dims marked by
+# batch_invariant mode (or mark_batch_invariant without optimization_size).
+batch_invariant_size_hint: int = 4096
+
 # "strict_pointwise" requests eager-compatible pointwise math, and
 # "strict_reduction" requests eager INNER_TREE order for reductions.
 # "strict" requests both. Strict modes may reduce performance.

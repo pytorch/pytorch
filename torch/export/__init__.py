@@ -240,6 +240,32 @@ def export(
             "using `TS2EPConverter(mod, args, kwargs).convert()` instead."
         )
 
+    def _has_batch_invariant_marks(items: Any) -> bool:
+        from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+        from torch.utils._pytree import tree_leaves
+
+        def _tensor_marked(t: Any) -> bool:
+            if not isinstance(t, torch.Tensor):
+                return False
+            if getattr(t, "_dynamo_batch_invariant_dims", None):
+                return True
+            if is_traceable_wrapper_subclass(t):
+                attrs, _ = type(t).__tensor_flatten__(t)
+                return any(_tensor_marked(getattr(t, a)) for a in attrs)
+            return False
+
+        return any(_tensor_marked(leaf) for leaf in tree_leaves(items))
+
+    if _has_batch_invariant_marks((args, kwargs)):
+        import warnings
+
+        warnings.warn(
+            "torch.export does not preserve mark_batch_invariant: the "
+            "exported graph carries no batch-invariance guarantee. Use "
+            "torch.compile if batch invariance is required.",
+            stacklevel=2,
+        )
+
     # If ``mod.forward`` carries an ``@dynamic_spec(...)`` decorator, the
     # attached ``ShapesSpec`` is used as ``dynamic_shapes``. Passing both raises.
     from torch.fx.experimental.dynamic_spec import _resolve_dynamic_shapes

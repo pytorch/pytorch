@@ -11,7 +11,7 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._inductor.virtualized import V
 from torch.utils._sympy.functions import FloorDiv, Mod
 
-from ... import ir
+from ... import config, ir
 from ...ir import FixedLayout, FlexibleLayout
 from ...lowering import empty, empty_strided, lowerings
 from ...runtime.runtime_utils import ceildiv, is_power_of_2, next_power_of_2
@@ -72,7 +72,8 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
     Note:
        Since the number of splits is calculated based on the number of batch and head dims
        we need to ensure that the batch and head dims are statically known. Otherwise we just
-       use the main flex_attention kernel.
+       use the main flex_attention kernel. Under config.batch_invariant the number of splits
+       does not depend on the batch size, so the batch dim may be dynamic.
     """
     force_flex = kernel_options.get("FORCE_USE_FLEX_ATTENTION", False)
 
@@ -89,7 +90,13 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
         sympy.Lt(query.get_size()[-2], 128)
     )
     non_zero_length = V.graph.sizevars.guard_or_false(sympy.Gt(query.get_size()[-2], 0))
-    static_batch = isinstance(query.get_size()[0], (int, sympy.Integer))
+    Bq, Bkv = query.get_size()[0], value.get_size()[0]
+    supported_batch = isinstance(Bq, (int, sympy.Integer)) or (
+        config.batch_invariant
+        and V.graph.sizevars.guard_or_false(
+            sympy.Or(sympy.Eq(Bq, Bkv), sympy.Eq(Bkv, 1))
+        )
+    )
     static_num_heads = isinstance(query.get_size()[1], (int, sympy.Integer))
     if enable_gqa:
         # in the current flex decoding triton kernel, grouped query heads for the
@@ -118,18 +125,18 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
         not force_flex
         and not kernel_options.get("OUTPUT_MAX", False)
         and short_query_length
-        and static_batch
+        and supported_batch
         and static_num_heads
         and non_zero_length
         and valid_block_mask_num_heads
         and pw_of_two
     )
     log.debug(
-        "Use flex decoding %s, force_flex_attention=%s, short_query_length=%s, static_batch=%s, static_num_heads=%s",
+        "Use flex decoding %s, force_flex_attention=%s, short_query_length=%s, supported_batch=%s, static_num_heads=%s",
         out,
         force_flex,
         short_query_length,
-        static_batch,
+        supported_batch,
         static_num_heads,
     )
     return out
@@ -282,7 +289,14 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
     kernel_options.setdefault("SM_SCALE", scale)
     if "SPLIT_KV" not in kernel_options:
-        kernel_options["SPLIT_KV"] = get_split_k(B, Hkv, seq_len_kv, device)
+        if config.batch_invariant:
+            # Split as if B=1 so a row's KV partition and the cross-split combine do not
+            # depend on the batch size. The cap bounds the [B, SPLIT_KV, Hq, Mq, D] fp32
+            # partial buffer that large batches pay for.
+            split_kv = min(get_split_k(1, Hkv, seq_len_kv, device), 32)
+        else:
+            split_kv = get_split_k(B, Hkv, seq_len_kv, device)
+        kernel_options["SPLIT_KV"] = split_kv
     MAX_SPLIT_KV = kernel_options["SPLIT_KV"]
 
     # create config dependent intermediate buffers

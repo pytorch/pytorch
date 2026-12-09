@@ -2331,6 +2331,9 @@ class StatelessSymbolicContext(SymbolicContext, Generic[_P1, _T1]):
     shape_ids: dict[int, str | None] | None = None
     # Maps dimension index to (min, max) bounds for unbacked dimensions.
     unbacked_bounds: dict[int, tuple[int | None, int | None]] | None = None
+    # Optional per-dim optimization hint overrides supplied by Dynamo without
+    # mutating user tensors (e.g. auto-marked batch_invariant dims).
+    hint_overrides: dict[int, int] | None = None
     # TODO: add storage offset and stride symbolic_context
 
     def __post_init__(self) -> None:
@@ -5321,7 +5324,19 @@ class ShapeEnv:
     ]:
         dim = len(ex_size)
 
-        if not hint_overrides:
+        ctx_hint_overrides = (
+            symbolic_context.hint_overrides
+            if isinstance(symbolic_context, StatelessSymbolicContext)
+            else None
+        )
+        if ctx_hint_overrides or hint_overrides:
+            merged_hints: dict[int, int] = {}
+            if ctx_hint_overrides:
+                merged_hints.update(ctx_hint_overrides)
+            if hint_overrides:
+                merged_hints.update(hint_overrides)
+            hint_overrides = merged_hints
+        else:
             hint_overrides = {}
 
         # Reimplement the legacy behavior

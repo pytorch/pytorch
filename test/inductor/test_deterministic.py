@@ -7,8 +7,10 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import warnings
 
 import torch
+import torch._dynamo.testing
 import torch._inductor.config as inductor_config
 from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
@@ -241,6 +243,325 @@ class DeterministicTest(TestCase):
                 lambda msg: f"{msg}\npersistent reduction diverged at size={size} (FULL={FULL})",
             )
             size //= 2
+
+    def test_mark_batch_invariant_input_validation(self):
+        x = torch.randn(8, 16, 32)
+        torch._dynamo.mark_batch_invariant(x, dim=-1, optimization_size=2048)
+        self.assertEqual(x._dynamo_batch_invariant_dims, {2})
+        self.assertEqual(x._dynamo_unbacked_indices, {2})
+        self.assertEqual(x._dynamo_hint_overrides, {2: 2048})
+
+        x2 = torch.randn(8, 16, 32)
+        torch._dynamo.mark_batch_invariant(x2, dim=(0, 2), optimization_size=1024)
+        self.assertEqual(x2._dynamo_batch_invariant_dims, {0, 2})
+        self.assertEqual(x2._dynamo_unbacked_indices, {0, 2})
+        self.assertEqual(x2._dynamo_hint_overrides, {0: 1024, 2: 1024})
+
+        with self.assertRaises(IndexError):
+            torch._dynamo.mark_batch_invariant(x, dim=5)
+        with self.assertRaises(IndexError):
+            torch._dynamo.mark_batch_invariant(x, dim=-5)
+        with self.assertRaises(TypeError):
+            torch._dynamo.mark_batch_invariant(x, dim=True)
+        with self.assertRaises(ValueError):
+            torch._dynamo.mark_batch_invariant(x, dim=())
+        with self.assertRaises(TypeError):
+            torch._dynamo.mark_batch_invariant(x, dim="0")  # type: ignore[arg-type]
+        for bad_opt in (0, -1):
+            with self.assertRaises(ValueError):
+                torch._dynamo.mark_batch_invariant(x, dim=0, optimization_size=bad_opt)
+        for bad_opt_type in (True, "4096"):
+            with self.assertRaises(TypeError):
+                torch._dynamo.mark_batch_invariant(
+                    x,
+                    dim=0,
+                    optimization_size=bad_opt_type,  # type: ignore[arg-type]
+                )
+
+        linear = torch.nn.Linear(16, 16)
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            torch._dynamo.mark_batch_invariant(linear.weight, dim=0)
+            self.assertTrue(any("nn.Parameter" in str(w.message) for w in ws))
+
+    def test_mark_batch_invariant_warns_on_export(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x.sum(-1)
+
+        x = torch.randn(8, 16)
+        torch._dynamo.mark_batch_invariant(x, dim=0)
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            torch.export.export(M(), (x,))
+            self.assertTrue(
+                any(
+                    "mark_batch_invariant" in str(w.message)
+                    and "torch.export" in str(w.message)
+                    for w in ws
+                )
+            )
+
+    @parametrize("dynamic", [False, True])
+    def test_batch_invariant_auto_marks_dim0_unbacked(self, dynamic):
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        x = torch.randn(8, 64)
+        with inductor_config.patch(batch_invariant=True):
+            compiled = torch.compile(
+                lambda a: a.sum(-1), backend=cnt, dynamic=dynamic, fullgraph=True
+            )
+            o8 = compiled(x)
+            o1 = compiled(x[:1].clone())
+            o3 = compiled(x[:3])
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertTrue(torch.equal(o1, o8[:1]))
+        self.assertTrue(torch.equal(o3, o8[:3]))
+        self.assertFalse(hasattr(x, "_dynamo_hint_overrides"))
+        self.assertFalse(hasattr(x, "_dynamo_unbacked_indices"))
+
+    def test_batch_invariant_mark_static_opt_out(self):
+        a = torch.randn(8, 64)
+        b = torch.randn(1, 64)
+        torch._dynamo.mark_static(b, 0)
+        with inductor_config.patch(batch_invariant=True):
+            out = torch.compile(
+                lambda x, y: (x + y).sum(-1), dynamic=False, fullgraph=True
+            )(a, b)
+        self.assertEqual(out, (a + b).sum(-1))
+
+    def test_batch_invariant_graph_break_and_user_inputs_only(self):
+        def capture(fn, inp, *, bi_flag=True, manual_dim=None, opt_size=None):
+            torch._dynamo.reset()
+            shapes_and_hints = []
+
+            def cap(gm, ex):
+                fm = torch._guards.detect_fake_mode(ex)
+                phs = []
+                for n in gm.graph.nodes:
+                    if n.op == "placeholder":
+                        val = n.meta.get("example_value", n.meta.get("val"))
+                        if isinstance(val, torch.Tensor):
+                            phs.append(tuple(val.shape))
+                shapes_and_hints.append((phs, dict(fm.shape_env.var_to_hint_override)))
+                return gm.forward
+
+            if manual_dim is not None:
+                torch._dynamo.mark_batch_invariant(
+                    inp, dim=manual_dim, optimization_size=opt_size
+                )
+            with inductor_config.patch(batch_invariant=bi_flag):
+                torch.compile(fn, backend=cap, dynamic=False)(inp)
+            return shapes_and_hints
+
+        # Under global config.batch_invariant, resume frames naturally re-mark dim 0.
+        def plain_gb(a):
+            t = a + 1.0
+            torch._dynamo.graph_break()
+            return t.sum(-1)
+
+        sgs = capture(plain_gb, torch.randn(8, 64))
+        self.assertEqual(len(sgs), 2)
+        self.assertIsInstance(sgs[0][0][0][0], torch.SymInt)
+        self.assertIsInstance(sgs[1][0][0][0], torch.SymInt)
+        self.assertEqual(list(sgs[1][1].values()), [4096])
+
+        # Closed-over (non-user-input) tensors stay static under batch_invariant=True.
+        closed_bias = torch.ones(1, 64)
+
+        def with_closure(a):
+            return (a + closed_bias).sum(-1)
+
+        sgs_c = capture(with_closure, torch.randn(8, 64))
+        self.assertEqual(len(sgs_c), 1)
+        tensor_shapes = sgs_c[0][0]
+        self.assertTrue(
+            any(isinstance(sh[0], int) and sh == (1, 64) for sh in tensor_shapes)
+        )
+        self.assertTrue(any(isinstance(sh[0], torch.SymInt) for sh in tensor_shapes))
+
+        # Manual mark_batch_invariant(dim=1, optimization_size=2048) without global flag.
+        sgs_m = capture(
+            lambda a: a.sum(-1),
+            torch.randn(16, 8, 64),
+            bi_flag=False,
+            manual_dim=1,
+            opt_size=2048,
+        )
+        self.assertEqual(len(sgs_m), 1)
+        self.assertEqual(sgs_m[0][0][0][0], 16)
+        self.assertIsInstance(sgs_m[0][0][0][1], torch.SymInt)
+        self.assertEqual(list(sgs_m[0][1].values()), [2048])
+
+    def test_batch_invariant_min1_and_mark_static_opt_out(self):
+        with inductor_config.patch(batch_invariant=True):
+            # Zero-size / >=1 lower bound cases enabled by min=1 on non-empty dim 0
+            for fn, args in [
+                (torch.nn.BatchNorm2d(8).eval(), (torch.randn(4, 8, 4, 4),)),
+                (
+                    lambda x: (torch.logsumexp(x, -1), torch.logsumexp(x, 0)),
+                    (torch.randn(4, 8),),
+                ),
+                (lambda x: torch.roll(x, [-1, 2], [1, 2]), (torch.randn(4, 8, 8),)),
+                (lambda x: x.cummin(0), (torch.randn(4, 8),)),
+                (lambda x: torch.fft.fftn(x), (torch.randn(4, 8),)),
+            ]:
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, fullgraph=True)
+                self.assertEqual(compiled(*args), fn(*args))
+
+            # cumprod backward (512*u0 <= 1 is statically False with min=1)
+            torch._dynamo.reset()
+            x = torch.randn(4, 512, requires_grad=True)
+            xr = x.detach().clone().requires_grad_(True)
+            xr.cumprod(-1).sum().backward()
+            torch.compile(lambda t: t.cumprod(-1).sum(), fullgraph=True)(x).backward()
+            self.assertEqual(x.grad, xr.grad)
+
+            # Empty tensor dim 0 == 0 does not crash with min=1
+            torch._dynamo.reset()
+            e0 = torch.empty(0, 8)
+            self.assertEqual(
+                torch.compile(lambda t: torch.cat([t, t], dim=0))(e0).shape, (0, 8)
+            )
+
+            # mark_static(x, 0) opt-out unblocks structural dim-0 ops (split/unbind/chunk/resize)
+            for fn_s, shape_s in [
+                (lambda t: t.split(2, dim=0), (4, 8)),
+                (lambda t: t.unbind(0), (4, 8)),
+                (lambda t: t.chunk(2, dim=0), (4, 8)),
+                (lambda t: torch.ops.aten.resize(t, (4, 8)), (4, 8)),
+            ]:
+                torch._dynamo.reset()
+                xs = torch.randn(shape_s)
+                torch._dynamo.mark_static(xs, 0)
+                self.assertEqual(torch.compile(fn_s, fullgraph=True)(xs), fn_s(xs))
+
+    def test_batch_invariant_unbacked_skips_mm_and_var_mean_batch1_branches(self):
+        from torch._inductor.utils import run_and_get_code
+
+        with inductor_config.patch(batch_invariant=True):
+            for rows in (1, 2):
+                torch._dynamo.reset()
+                a, b = torch.randn(rows, 1), torch.randn(1, 16)
+                _, codes = run_and_get_code(
+                    torch.compile(torch.mm, dynamic=False), a, b
+                )
+                self.assertIn("extern_kernels.mm", "\n".join(codes))
+            for rows in (1, 8):
+                torch._dynamo.reset()
+                a = torch.randn(rows, 768)
+                _, codes = run_and_get_code(
+                    torch.compile(lambda t: torch.var_mean(t, -1), dynamic=False), a
+                )
+                self.assertNotIn("welford", "\n".join(codes).lower())
+
+    def test_batch_invariant_plain_module_attr_and_export_isolation(self):
+        class ModPlainAttr(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.ones(1, 64)
+
+            def forward(self, x):
+                return (x * self.scale).sum(-1)
+
+        mod = ModPlainAttr().eval()
+        x = torch.randn(8, 64)
+        with inductor_config.patch(batch_invariant=True):
+            out = torch.compile(mod, dynamic=False, fullgraph=True)(x)
+            self.assertEqual(out, mod(x))
+
+            ep = torch.export.export(mod, (x,), strict=True)
+            ph_shapes = [
+                tuple(n.meta["val"].shape)
+                for n in ep.graph.nodes
+                if n.op == "placeholder" and isinstance(n.meta.get("val"), torch.Tensor)
+            ]
+            self.assertEqual(ph_shapes, [(1, 64), (8, 64)])
+            self.assertTrue(
+                all(isinstance(d, int) for sh in ph_shapes for d in sh),
+                f"expected static int dims in export, got {ph_shapes}",
+            )
+
+    def test_mark_batch_invariant_guards_hint_changes(self):
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        def fn_gb(a):
+            t = a + 1.0
+            torch._dynamo.graph_break()
+            return t.sum(-1)
+
+        compiled = torch.compile(fn_gb, backend=cnt, dynamic=False)
+        x1 = torch.randn(8, 64)
+        torch._dynamo.decorators.mark_unbacked(x1, 0)
+        compiled(x1)
+        fc1 = cnt.frame_count
+
+        x2 = torch.randn(8, 64)
+        torch._dynamo.mark_batch_invariant(x2, dim=0, optimization_size=2048)
+        compiled(x2)
+        fc2 = cnt.frame_count
+        self.assertGreater(fc2, fc1)
+
+        # In-place re-marking on the same tensor must rebind _dynamo_hint_overrides
+        # (copy-on-write) so the existing guard detects the changed hint.
+        torch._dynamo.mark_batch_invariant(x2, dim=0, optimization_size=1024)
+        compiled(x2)
+        self.assertGreater(cnt.frame_count, fc2)
+
+        # Subset dim marking without hint_override must not spuriously recompile
+        # against a tensor marked via mark_dynamic + mark_static.
+        torch._dynamo.reset()
+        cnt_sub = torch._dynamo.testing.CompileCounter()
+        compiled_sub = torch.compile(lambda a: a + 1.0, backend=cnt_sub)
+        a1 = torch.randn(8, 16)
+        torch._dynamo.mark_dynamic(a1, 0)
+        torch._dynamo.mark_static(a1, 1)
+        self.assertFalse(hasattr(a1, "_dynamo_hint_overrides"))
+        compiled_sub(a1)
+        a2 = torch.randn(10, 16)
+        torch._dynamo.mark_static(a2, 1)
+        compiled_sub(a2)
+        self.assertEqual(cnt_sub.frame_count, 1)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @parametrize("hkv", [8, 1])
+    def test_batch_invariant_flex_decoding(self, hkv):
+        from torch._inductor.utils import run_and_get_code
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        hq = 8
+        enable_gqa = hkv != hq
+        bm = create_block_mask(
+            lambda b, h, q_idx, kv_idx: kv_idx >= 0,
+            None,
+            None,
+            1,
+            2048,
+            device=GPU_TYPE,
+        )
+        q = torch.randn(8, hq, 1, 64, device=GPU_TYPE)
+        k = torch.randn(8, hkv, 2048, 64, device=GPU_TYPE)
+        v = torch.randn(8, hkv, 2048, 64, device=GPU_TYPE)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+
+        with inductor_config.patch(batch_invariant=True):
+            compiled = torch.compile(
+                lambda xq, xk, xv: flex_attention(
+                    xq, xk, xv, block_mask=bm, enable_gqa=enable_gqa
+                ),
+                backend=cnt,
+                fullgraph=True,
+            )
+            o8, codes = run_and_get_code(compiled, q, k, v)
+            o5 = compiled(q[:5].clone(), k[:5].clone(), v[:5].clone())
+            o2 = compiled(q[:2].clone(), k[:2].clone(), v[:2].clone())
+            o1 = compiled(q[:1].clone(), k[:1].clone(), v[:1].clone())
+
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertIn("BLOCK_M_PER_HQ", "\n".join(codes))
+        self.assertTrue(torch.equal(o1, o8[:1]))
+        self.assertTrue(torch.equal(o2, o8[:2]))
+        self.assertTrue(torch.equal(o5, o8[:5]))
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
