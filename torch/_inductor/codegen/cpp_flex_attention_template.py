@@ -1685,10 +1685,8 @@ class CppFlexAttentionTemplate(CppTemplate):
         # 8 x {64,32} exceeds the registered CppMicroGemmFP32Vec caps (AVX2 4x24, AVX-512 8x48)
         # and spills, but measured faster than register-fitting blockings on AVX2 and AVX-512
         # because operand reuse outweighs the spills here
-        n = sympy.sympify(n_dim)
-        block_n = 16
-        if n.is_number:
-            block_n = next((bn for bn in (64, 32) if int(n) % bn == 0), 16)
+        is_multiple_of = V.graph.sizevars.statically_known_multiple_of
+        block_n = next((bn for bn in (64, 32) if is_multiple_of(n_dim, bn)), 16)
         return GemmBlocking(8, block_n, 1)
 
     def micro_gemm_define(
@@ -1699,11 +1697,12 @@ class CppFlexAttentionTemplate(CppTemplate):
             parallel_num_threads,
         )
         from torch._inductor.codegen.cpp_micro_gemm import CppMicroGemmFP32Vec
-        from torch._inductor.virtualized import V
 
-        # fp32 with fewer rows per head is measured slower with large blocking
-        q_len = sympy.sympify(self.input_nodes[0].get_size()[2])
-        small_q = q_len.is_number and int(q_len) < 16
+        # fp32 is measured slower with large blocking when a micro gemm call has
+        # fewer than 16 rows, i.e. min(qBlockSize, qSize); the hint avoids guards
+        q_len = self.input_nodes[0].get_size()[2]
+        q_len_hint = V.graph.sizevars.optimization_hint(q_len, fallback=16)
+        small_q = min(q_len_hint, self.q_block_size) < 16
         if self.input_dtype == torch.float32 and small_q:
             qk_blocking = GemmBlocking(1, 16, 1)
         else:
