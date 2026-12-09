@@ -102,7 +102,18 @@ def _pycodecache_kernel_compile_env() -> dict[str, str | None]:
     return {v: os.environ.get(v) for v in env_vars}
 
 
-def _triton_compile_env() -> dict[str, str | None]:
+def _prepare_triton_compile_env() -> dict[str, str | None]:
+    """Set this process's libdevice and ptxas paths, as the compile workers set theirs,
+    and return the env vars to send them, so both compute the same Triton cache key.
+
+    Example:
+
+        extra_env = _prepare_triton_compile_env()
+        # extra_env: TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR, TRITON_LIBDEVICE_PATH
+        # os.environ: TRITON_PTXAS_PATH is set when torch ships its own ptxas
+    """
+    _set_triton_libdevice_path()
+    _set_triton_ptxas_path()
     # We want to support changing these env vars after (and while) the
     # process pool is running, so pass them to the subprocess to reset.
     env_vars = [
@@ -662,11 +673,6 @@ class AsyncCompile:
             "Triton's on-disk cache, counts as compilation.",
         )
         if is_parallel:
-            # Ensure libdevice and ptxas paths are set in os.environ before this
-            # process's first triton.compile and before passing env to workers so
-            # both compute the same Triton cache key.
-            _set_triton_libdevice_path()
-            _set_triton_ptxas_path()
             # A GPU kernel without a device index (compile_on_one_rank) defaults
             # TRITON_CACHE_DIR from the current device, which a compile worker forked
             # after CUDA initialization can't query. Set it in this process, not only
@@ -680,7 +686,7 @@ class AsyncCompile:
 
                 if (device := _resolve_load_device(None, m.group(1))) is not None:
                     os.environ["TRITON_CACHE_DIR"] = triton_cache_dir(device)
-            extra_env = _triton_compile_env()
+            extra_env = _prepare_triton_compile_env()
             extra_config = {
                 "use_static_triton_launcher": torch._inductor.config.use_static_triton_launcher,
                 "static_launch_user_defined_triton_kernels": (

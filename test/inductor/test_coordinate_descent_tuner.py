@@ -3,8 +3,12 @@
 import concurrent.futures
 import copy
 import math
+import os
 import sys
+import tempfile
+import textwrap
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -12,7 +16,7 @@ from unittest import mock
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.async_compile import AsyncCompile
-from torch._inductor.runtime import triton_heuristics
+from torch._inductor.runtime import compile_tasks, triton_heuristics
 from torch._inductor.runtime.hints import (
     HeuristicType,
     native_matmul_block_numel,
@@ -232,10 +236,18 @@ class TestCoordinateDescentTuner(TestCase):
             best_config = tuner.autotune(lambda config: -0.01, baseline_config)
         self.assertEqual(best_config.kwargs["XBLOCK"], 16)
 
+    @parametrize(
+        "precompile_batch_size",
+        [None, 2],
+        name_fn=lambda size: f"precompile_batch_size_{size}",
+    )
     @parametrize("check_all_directions", [False, True])
-    def test_precompile_configs_keeps_search(self, check_all_directions):
+    def test_precompile_configs_keeps_search(
+        self, check_all_directions, precompile_batch_size
+    ):
         # Fastest at XBLOCK=16, R0_BLOCK=32, num_warps=8: fields keep improving
         # mid-round, so batches are rebuilt around each new best config.
+        # precompile_batch_size=2 holds one field's neighbours per batch.
         def timing(config):
             return 1 + sum(
                 abs(math.log2(value / target))
@@ -262,15 +274,22 @@ class TestCoordinateDescentTuner(TestCase):
             baseline = triton.Config(
                 {"XBLOCK": 1, "R0_BLOCK": 1}, num_warps=1, num_stages=1
             )
-            best = tuner.autotune(func, baseline, precompile_configs=precompile_configs)
+            best = tuner.autotune(
+                func,
+                baseline,
+                precompile_configs=precompile_configs,
+                precompile_batch_size=precompile_batch_size,
+            )
             return triton_config_to_hashable(best)
 
         serial_events = []
         serial_best = autotune(None, serial_events)
 
         events = []
+        batch_sizes = []
 
         def precompile_configs(configs):
+            batch_sizes.append(len(configs))
             events.extend(
                 ("precompile", triton_config_to_hashable(config)) for config in configs
             )
@@ -278,6 +297,9 @@ class TestCoordinateDescentTuner(TestCase):
         best = autotune(precompile_configs, events)
 
         self.assertEqual(best, serial_best)
+        # The all-directions batch holds every candidate: it benchmarks them all.
+        if precompile_batch_size is not None and not check_all_directions:
+            self.assertLessEqual(max(batch_sizes), precompile_batch_size)
         benchmarks = [key for kind, key in events if kind == "benchmark"]
         self.assertEqual(benchmarks, [key for _, key in serial_events])
         # A batch holds only configs with no timing that no batch sent before, and
@@ -290,6 +312,82 @@ class TestCoordinateDescentTuner(TestCase):
             elif index > 0:
                 self.assertIn(key, seen["precompile"])
             seen[kind].add(key)
+
+    def test_compile_worker_job_skips_autotune_cache(self):
+        """A coordesc compile-worker job loads the kernel's module without the
+        autotune cache read that its decorator does, and compiles the given config."""
+        loaded_modules = []
+        reload_python_module = compile_tasks._reload_python_module
+
+        def reload_and_record(*args, **kwargs):
+            loaded_modules.append(reload_python_module(*args, **kwargs))
+            return loaded_modules[-1]
+
+        triton_config = triton.Config({"XBLOCK": 2}, num_warps=1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kernel_path = os.path.join(tmpdir, "kernel_module.py")
+            with open(kernel_path, "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        from unittest import mock
+
+                        import triton
+                        from torch._inductor.runtime import triton_heuristics
+
+                        configs = [
+                            triton.Config({"XBLOCK": 1}),
+                            triton.Config({"XBLOCK": 2}),
+                        ]
+                        triton_heuristics.check_autotune_cache(
+                            configs, __file__, {"autotune_local_cache": True}
+                        )
+                        kernel = mock.Mock()
+                        """
+                    )
+                )
+            with (
+                mock.patch.object(
+                    compile_tasks, "_reload_python_module", reload_and_record
+                ),
+                mock.patch.object(triton_heuristics.AutotuneCache, "create") as create,
+            ):
+                compile_tasks._worker_compile_triton_config(
+                    kernel_path, "kernel", triton_config, {}
+                )
+
+        create.assert_not_called()
+        (module,) = loaded_modules
+        module.kernel._precompile_config.assert_called_once_with(triton_config)
+
+    def test_precompile_in_workers_timeout_is_per_job(self):
+        """compile_worker_wait_timeout bounds each worker job, not the whole batch:
+        5 jobs of 0.3 s on 1 worker pass a 1 s timeout, a 1.5 s job does not."""
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.fn = SimpleNamespace(__name__="triton_poi_fake")
+        configs = [triton.Config({"XBLOCK": 2**i}, num_warps=1) for i in range(5)]
+
+        def precompile(job_seconds, num_configs):
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            fake_pool = SimpleNamespace(
+                submit=lambda *args: pool.submit(time.sleep, job_seconds)
+            )
+            try:
+                with (
+                    config.patch(compile_worker_wait_timeout=1),
+                    mock.patch.object(
+                        AsyncCompile, "process_pool", return_value=fake_pool
+                    ),
+                ):
+                    return autotuner._precompile_configs_in_workers(
+                        "/tmp/kernel.py", configs[:num_configs]
+                    )
+            finally:
+                pool.shutdown(wait=False)
+
+        self.assertTrue(precompile(job_seconds=0.3, num_configs=5))
+        with self.assertRaisesRegex(RuntimeError, "did not complete within 1s"):
+            precompile(job_seconds=1.5, num_configs=1)
 
     @staticmethod
     def _coordesc_without_gpu(own_module, events):

@@ -258,10 +258,15 @@ def _worker_compile_triton_config(
     _apply_triton_worker_env(extra_env)
     from torch._inductor import config
     from torch._inductor.compile_worker import watchdog
-    from torch._inductor.runtime import triton_helpers
+    from torch._inductor.runtime import triton_helpers, triton_heuristics
 
     try:
-        with triton_helpers.skip_gpu_driver_setup():
+        # The module's kernel only compiles `triton_config`: skip the autotune cache
+        # lookup that picks among its configs.
+        with (
+            triton_helpers.skip_gpu_driver_setup(),
+            triton_heuristics.skip_autotune_cache(),
+        ):
             module = _reload_python_module(
                 Path(kernel_path).stem, kernel_path, set_sys_modules=False
             )
