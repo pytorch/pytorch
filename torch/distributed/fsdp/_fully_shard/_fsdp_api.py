@@ -165,21 +165,23 @@ class AllGather(Comm):
     parameter-major output: for each input ``i`` in order, ``group.size()`` shards
     of ``input_split_sizes[i]`` elements (this rank's padded shard), from rank 0 to
     the last rank, so each parameter is the prefix of its slot. At lazy
-    initialization (the first forward or ``unshard()``), a group whose parameters
-    are all ``Shard(0)``, share one all-gather dtype, and use neither all-gather
-    extensions nor ``reshard_after_forward`` as an int chooses this layout for
-    good; other groups get the rank-major call. For such a group, FSDP calls
-    ``allocate`` with ``parameter_major=True`` once, at that lazy initialization
-    and on the current stream, and raises unless it returns a contiguous 1-D
-    tensor of the requested size, dtype and device. The unsharded parameters view
-    that output, which stays the comm's memory: FSDP never frees it, so resharding
-    saves memory only if the comm reuses it. Every all-gather of the group passes
-    the output and ``input_split_sizes`` and gathers out of place, on FSDP's
-    all-gather stream from its forward and backward hooks and on the current
-    stream for an explicit ``unshard()``; the comm must issue all its writes to
-    the output within ``__call__``. Set such a comm before lazy initialization; it
-    must not be replaced once the unsharded parameters view its output. CUDA graph
-    capture is not supported yet for groups that use a parameter-major output.
+    initialization (the first forward or ``unshard()``), a group that does not
+    reshard after forward to a smaller mesh, and whose parameters are all
+    ``Shard(0)``, share one all-gather dtype and use no all-gather extensions,
+    chooses this layout for good; other groups get the rank-major call. For such a
+    group, FSDP calls ``allocate`` with ``parameter_major=True`` once, at that lazy
+    initialization and on the current stream, and raises unless it returns a
+    contiguous 1-D tensor of the requested size, dtype and device. The unsharded
+    parameters view that output, which stays the comm's memory: FSDP never frees
+    it, so resharding saves memory only if the comm reuses it. Every all-gather of
+    the group passes the output and ``input_split_sizes`` and gathers out of
+    place: from forward and backward hooks on FSDP's all-gather stream (the
+    current stream after ``set_unshard_in_current_stream(True)``), and on the
+    current stream for an explicit ``unshard()``. The comm must issue all its
+    writes to the output within ``__call__``. Set after lazy initialization, such
+    a comm gets rank-major calls; once the unsharded parameters view its output,
+    it must not be replaced. CUDA graph capture is not supported yet for groups
+    that use a parameter-major output.
 
     A group holds its output from each ``__call__`` until the matching
     ``release_output``, and FSDP may call ``__call__`` for one group, such as a

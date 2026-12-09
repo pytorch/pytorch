@@ -786,9 +786,10 @@ class FSDPModule:
         Overrides the default ``all_gather`` communication behavior,
         to have better control over the communication and memory usage.
         See `Comm` and `ReduceScatter` for details. A comm that sets
-        ``AllGather.supports_parameter_major_output`` must be set before the first
-        forward or :meth:`unshard`, and must not be replaced once the unsharded
-        parameters view its output.
+        ``AllGather.supports_parameter_major_output`` gets parameter-major calls
+        only if set before the first forward or :meth:`unshard`, and rank-major
+        calls otherwise; it must not be replaced once the unsharded parameters
+        view its output.
 
         Args:
             comm (AllGather): Custom all-gather communication.
