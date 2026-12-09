@@ -245,6 +245,12 @@ ProcessGroupNCCL::~ProcessGroupNCCL() {
 }
 
 void ProcessGroupNCCL::init(at::Device device) {
+  {
+    std::lock_guard lock(memory_registration_mutex_);
+    TORCH_CHECK(
+        !registration_abort_failed_,
+        "Cannot reuse a process group after NCCL registration abort failed");
+  }
   TC_LOG(INFO, this) << "Initializing ProcessGroupNCCL for device: " << device;
   device_ = device;
 
@@ -290,7 +296,7 @@ void ProcessGroupNCCL::init(at::Device device) {
     }
   }
 
-  initNcclResources();
+  initNcclResources(options_c10d_->config.blocking);
 
   init_state_ = InitializationState::INITIALIZED;
   TracingGuard tracingGuard(name_, comm_size_, "init", rank_, sequence_number_);
@@ -312,9 +318,27 @@ ncclConfig_t ProcessGroupNCCL::commConfig() {
   return config;
 }
 
-void ProcessGroupNCCL::initNcclResources() {
+bool ProcessGroupNCCL::isNonblockingConfig(int blocking) {
+  // NCCL_COMM_BLOCKING=0 or 1 overrides config.blocking; NCCL parses it with
+  // strtoll.
+  const auto env = c10::utils::get_env("NCCL_COMM_BLOCKING");
+  if (env.has_value() && !env->empty()) {
+    char* end = nullptr;
+    const auto value = std::strtoll(env->c_str(), &end, 0);
+    if (end != env->c_str() && (value == 0 || value == 1)) {
+      return value == 0;
+    }
+  }
+  return blocking == 0;
+}
+
+void ProcessGroupNCCL::initNcclResources(int blocking) {
   c10::cuda::CUDAGuard gpuGuard(device_);
-  registration_abort_requested_ = false;
+  {
+    std::lock_guard lock(memory_registration_mutex_);
+    comm_nonblocking_ = isNonblockingConfig(blocking);
+    registration_abort_requested_ = false;
+  }
 
   is_high_priority_stream_ = options_c10d_->is_high_priority_stream ||
       getCvarBool(::c10d::TORCH_NCCL_HIGH_PRIORITY, false);
@@ -362,11 +386,12 @@ void ProcessGroupNCCL::initNcclResources() {
 void ProcessGroupNCCL::initFromComm(
     ncclComm_t comm,
     at::Device device,
-    std::shared_ptr<NcclApi> nccl_api) {
+    std::shared_ptr<NcclApi> nccl_api,
+    int blocking) {
   device_ = device;
   nccl_api_ = std::move(nccl_api);
   nccl_comm_ = comm;
-  initNcclResources();
+  initNcclResources(blocking);
   init_state_ = InitializationState::INITIALIZED;
   TracingGuard tracingGuard(name_, comm_size_, "init", rank_, sequence_number_);
   TC_LOG(INFO, this) << "ProcessGroupNCCL initialized from split for rank: "
@@ -521,7 +546,7 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
         "NCCL abort of split child failed");
     throw;
   }
-  child->initFromComm(new_comm, device_, nccl_api_);
+  child->initFromComm(new_comm, device_, nccl_api_, config.blocking);
   return c10::static_intrusive_pointer_cast<::c10d::Backend>(child);
 }
 
