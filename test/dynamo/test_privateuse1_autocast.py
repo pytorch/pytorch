@@ -9,10 +9,23 @@ from unittest import mock
 import torch
 from torch._dynamo.test_case import run_tests, TestCase
 from torch._dynamo.testing import EagerAndRecordGraphs
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 BACKEND = torch._C._get_privateuse1_backend_name()
+
+
+class PassthroughAutocast(torch.amp.autocast_mode.autocast):
+    _dynamo_autocast_passthrough = True
+
+    def __init__(self, dtype=None, enabled=True, cache_enabled=None):
+        super().__init__(
+            BACKEND, dtype=dtype, enabled=enabled, cache_enabled=cache_enabled
+        )
 
 
 class TestPrivateUse1Autocast(TestCase):
@@ -20,11 +33,11 @@ class TestPrivateUse1Autocast(TestCase):
 
     @classmethod
     def setUpClass(cls):
-        super().setUpClass()
         # Device-module registration is process-global, so keep these tests in
         # a dedicated file and process.
         if hasattr(torch, BACKEND):
             raise unittest.SkipTest(f"torch.{BACKEND} is already registered")
+        super().setUpClass()
         device_module = types.ModuleType(f"torch.{BACKEND}")
         device_module.amp = types.SimpleNamespace()
         device_module.get_amp_supported_dtype = lambda: [
@@ -223,6 +236,56 @@ class TestPrivateUse1Autocast(TestCase):
 
         self.assert_enter_autocast_args(backend, (BACKEND, None, True, None))
 
+    @parametrize(
+        "dtype,cache_enabled,outer_dtype,outer_cache_enabled",
+        [
+            (None, None, torch.bfloat16, False),
+            (None, True, torch.bfloat16, False),
+            (torch.float16, None, torch.bfloat16, False),
+            (torch.float16, True, torch.bfloat16, False),
+            (None, True, torch.float16, True),
+        ],
+    )
+    def test_delayed_wrapper_defaults(
+        self, dtype, cache_enabled, outer_dtype, outer_cache_enabled
+    ):
+        def fn(x):
+            cm = PassthroughAutocast(dtype=dtype, cache_enabled=cache_enabled)
+            with PassthroughAutocast(
+                dtype=outer_dtype, cache_enabled=outer_cache_enabled
+            ):
+                with cm:
+                    return (
+                        x + 1,
+                        torch.get_autocast_dtype(BACKEND),
+                        torch.is_autocast_cache_enabled(),
+                    )
+
+        backend = EagerAndRecordGraphs()
+        with (
+            mock.patch.object(
+                self.device_module.amp, "autocast", PassthroughAutocast, create=True
+            ),
+            torch.autocast(BACKEND, dtype=torch.float16, cache_enabled=True),
+        ):
+            x = torch.zeros(1)
+            actual = torch.compile(fn, backend=backend, fullgraph=True)(x)
+            self.assertEqual(actual, fn(x))
+
+        self.assertEqual(len(backend.graphs), 1)
+        enters = [
+            node.args
+            for node in backend.graphs[0].graph.nodes
+            if node.target is torch.amp._enter_autocast
+        ]
+        expected = []
+        if dtype is not None and cache_enabled is not None:
+            expected = [
+                (BACKEND, outer_dtype, True, outer_cache_enabled),
+                (BACKEND, dtype, True, cache_enabled),
+            ]
+        self.assertEqual(enters, expected)
+
     def test_wrapper_defaults_match_eager(self):
         class WrapperDefaultsAutocast(torch.amp.autocast_mode.autocast):
             _dynamo_autocast_passthrough = True
@@ -301,6 +364,222 @@ class TestPrivateUse1Autocast(TestCase):
             self.assertEqual(BackendAutocast.flag, 7)
 
         self.assert_enter_autocast_args(backend, (BACKEND, torch.bfloat16, True, None))
+
+    def test_wrapper_binding_keeps_user_object(self):
+        def advance(x):
+            return x + 1
+
+        def fn(x):
+            cm = PassthroughAutocast(dtype=torch.bfloat16)
+            y = advance(x)
+            with cm as ctx:
+                if ctx is None:
+                    return y - 1, False, False
+                ctx.marker = 5
+                return y + cm.marker, ctx is cm, isinstance(ctx, PassthroughAutocast)
+
+        backend = EagerAndRecordGraphs()
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            actual = torch.compile(fn, backend=backend, fullgraph=True)(x)
+            self.assertEqual(actual, fn(x))
+
+        self.assertEqual(len(backend.graphs), 1)
+        self.assert_no_enter_autocast(backend.graphs[0])
+
+    def test_wrapper_type_before_entering(self):
+        def fn(x):
+            cm = PassthroughAutocast(dtype=torch.bfloat16)
+            wrapper_type = type(cm) is PassthroughAutocast
+            with cm:
+                return x + 1, wrapper_type, isinstance(cm, PassthroughAutocast)
+
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_reentering_same_wrapper_matches_eager(self):
+        def fn(x):
+            cm = PassthroughAutocast(dtype=torch.bfloat16, cache_enabled=False)
+            with cm:
+                with cm:
+                    y = x + 1
+                dtype = torch.get_autocast_dtype(BACKEND)
+            return y + 1, dtype, torch.is_autocast_cache_enabled()
+
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            with torch.autocast(BACKEND, dtype=torch.float16, cache_enabled=True):
+                expected = fn(x)
+            with torch.autocast(BACKEND, dtype=torch.float16, cache_enabled=True):
+                actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+            self.assertEqual(actual, expected)
+
+    def test_wrapper_context_methods_called_directly(self):
+        def fn(x):
+            cm = PassthroughAutocast(dtype=torch.bfloat16)
+            ctx = cm.__enter__()
+            enabled = torch.is_autocast_enabled(BACKEND)
+            cm.__exit__(None, None, None)
+            return x + 1, ctx is cm, enabled
+
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("bind_before_nesting", [False, True])
+    def test_nested_wrapper_binding_restores_state(self, bind_before_nesting):
+        def fn(x):
+            cm = PassthroughAutocast(dtype=torch.float16, cache_enabled=True)
+            if bind_before_nesting:
+                with cm as ctx:
+                    y = x + (1 if ctx is cm else -1)
+                with PassthroughAutocast(dtype=torch.bfloat16, cache_enabled=False):
+                    with cm:
+                        return y + 1, torch.get_autocast_dtype(BACKEND)
+            with PassthroughAutocast(dtype=torch.bfloat16, cache_enabled=False):
+                with cm as ctx:
+                    return x + (1 if ctx is cm else -1), torch.get_autocast_dtype(
+                        BACKEND
+                    )
+
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            self.assertEqual(compiled(x), fn(x))
+
+    @parametrize("use", ["bound", "delayed", "escaped"])
+    @parametrize("sourced", [False, True])
+    def test_wrapper_inside_native_autocast_preserves_caller_state(self, use, sourced):
+        native = torch.autocast(
+            BACKEND, dtype=torch.bfloat16, enabled=False, cache_enabled=False
+        )
+
+        def fn(x):
+            with PassthroughAutocast(dtype=torch.float16, cache_enabled=True):
+                y = x + 1
+            if use == "delayed":
+                cm = PassthroughAutocast(enabled=False)
+            else:
+                cm = PassthroughAutocast(
+                    dtype=torch.float16, enabled=False, cache_enabled=True
+                )
+            native_context = (
+                native
+                if sourced
+                else torch.autocast(
+                    BACKEND, dtype=torch.bfloat16, enabled=False, cache_enabled=False
+                )
+            )
+            with native_context:
+                if use == "bound":
+                    with cm as ctx:
+                        y = y + (1 if ctx is cm else -1)
+                else:
+                    with cm:
+                        y = y + 1
+            return y, cm if use == "escaped" else None
+
+        backend = EagerAndRecordGraphs()
+        with (
+            mock.patch.object(
+                self.device_module.amp, "autocast", PassthroughAutocast, create=True
+            ),
+            torch.autocast(
+                BACKEND, dtype=torch.float16, enabled=False, cache_enabled=True
+            ),
+        ):
+            x = torch.ones(1)
+            expected, _ = fn(x)
+            compiled = torch.compile(fn, backend=backend, fullgraph=True)
+            for _ in range(2):
+                actual, escaped = compiled(x)
+                self.assertEqual(actual, expected)
+                self.assertEqual(torch.get_autocast_dtype(BACKEND), torch.float16)
+                self.assertTrue(torch.is_autocast_cache_enabled())
+                if use == "escaped":
+                    self.assertIsInstance(escaped, PassthroughAutocast)
+
+        self.assertEqual(len(backend.graphs), 1)
+
+    @parametrize("bound", [False, True])
+    def test_many_wrapper_fallback_sites_compile_fullgraph(self, bound):
+        class Layer(torch.nn.Module):
+            def forward(self, x):
+                if bound:
+                    with PassthroughAutocast(dtype=torch.float16) as _:
+                        return x + 1
+                cm = PassthroughAutocast(dtype=torch.float16)
+                y = x.relu()
+                with cm:
+                    return y + 1
+
+        graph = torch.fx.Graph()
+        value = graph.placeholder("x")
+        for _ in range(102):
+            value = graph.call_module("layer", (value,))
+        graph.output(value)
+        fn = torch.fx.GraphModule({"layer": Layer()}, graph)
+
+        backend = EagerAndRecordGraphs()
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.ones(1)
+            actual = torch.compile(fn, backend=backend, fullgraph=True)(x)
+            self.assertEqual(actual, fn(x))
+
+        self.assertEqual(len(backend.graphs), 1)
+
+    def test_bound_and_unbound_wrapper_calls_share_factory(self):
+        def make_context():
+            return PassthroughAutocast(dtype=torch.bfloat16)
+
+        def fn(x):
+            with make_context() as ctx:
+                y = x + (1 if isinstance(ctx, PassthroughAutocast) else -1)
+            with make_context():
+                y = y + 1
+                torch._dynamo.graph_break()
+                return y + 1, torch.is_autocast_enabled(BACKEND)
+
+        backend = EagerAndRecordGraphs()
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            self.assertEqual(torch.compile(fn, backend=backend)(x), fn(x))
+
+        self.assertEqual(len(backend.graphs), 2)
+        self.assert_enter_autocast_args(backend, (BACKEND, torch.bfloat16, True, None))
+
+    def test_wrapper_reused_after_graph_break_keeps_type(self):
+        def fn(x):
+            cm = PassthroughAutocast(dtype=torch.bfloat16)
+            with cm:
+                y = x + 1
+                torch._dynamo.graph_break()
+                y = y + 1
+            with cm as ctx:
+                return y + (1 if ctx is cm else -1), isinstance(
+                    ctx, PassthroughAutocast
+                )
+
+        with mock.patch.object(
+            self.device_module.amp, "autocast", PassthroughAutocast, create=True
+        ):
+            x = torch.zeros(1)
+            self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
 
     def test_graph_break_inside_wrapper_resumes(self):
         class BackendAutocast(torch.amp.autocast_mode.autocast):
@@ -507,6 +786,15 @@ class TestPrivateUse1Autocast(TestCase):
             self.assertEqual(optimized_fn(x), x + 1)
 
         self.assertEqual(len(backend.graphs), 2)
+        # The generic route may emit an autocast node with resolved defaults.
+        self.assertNotIn(
+            (BACKEND, None, True, None),
+            [
+                node.args
+                for node in backend.graphs[1].graph.nodes
+                if node.target is torch.amp._enter_autocast
+            ],
+        )
 
     def test_unsupported_wrappers_keep_generic_route(self):
         class OptedInBaseAutocast(torch.amp.autocast_mode.autocast):
@@ -595,6 +883,10 @@ class TestPrivateUse1Autocast(TestCase):
                     cache_enabled=cache_enabled,
                 )
 
+        class InvalidSignatureAutocast(PassthroughAutocast):
+            _dynamo_autocast_passthrough = True
+            __signature__ = object()
+
         class NarrowedAutocast(torch.amp.autocast_mode.autocast):
             _dynamo_autocast_passthrough = True
 
@@ -633,6 +925,7 @@ class TestPrivateUse1Autocast(TestCase):
             (TransformedDeviceTypeAutocast, (), {}),
             (ExtraParameterAutocast, (), {"force_disabled": True}),
             (NarrowedAutocast, (), {}),
+            (InvalidSignatureAutocast, (), {}),
         ]
         device_module = self.device_module
         x = torch.randn(4)
@@ -658,6 +951,9 @@ class TestPrivateUse1Autocast(TestCase):
                     actual = torch.compile(backend=backend, fullgraph=True)(fn)(x)
                     self.assertEqual(actual, expected)
                     self.assert_no_enter_autocast(backend.graphs[0])
+
+
+instantiate_parametrized_tests(TestPrivateUse1Autocast)
 
 
 if __name__ == "__main__":

@@ -785,6 +785,7 @@ class OutputGraph(OutputGraphCommon):
         self.export_constraints = export_constraints  # type: ignore[assignment]
         self.frame_state = frame_state
         self.cleanup_hooks: list[Callable[[], Any]] = []
+        self.active_privateuse1_autocast_scopes = 0
         # compile_id is an id number for the current torch.compile
         self.compile_id: int = next(_compile_id_counter)
         # Set of globals installed via install_global* APIs

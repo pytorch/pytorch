@@ -1495,6 +1495,10 @@ class Graph:
         """
         return _node_list(self)
 
+    def _num_allocated_node_names(self) -> int:
+        # The namespace retains names after nodes are erased.
+        return len(self._graph_namespace._used_names)
+
     @compatibility(is_backward_compatible=False)
     def output_node(self) -> Node:
         output_node = next(iter(reversed(self.nodes)))

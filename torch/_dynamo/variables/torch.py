@@ -242,8 +242,9 @@ def _is_privateuse1_autocast(value: Any) -> bool:
     directly and expose only ``dtype``, ``enabled``, and ``cache_enabled``.
     The declaration promises to forward these arguments unchanged to the
     base autocast for the registered backend, with no additional eager
-    behavior in construction or context entry/exit. Other wrappers retain
-    generic Dynamo handling.
+    behavior in construction or context entry/exit. Specialized tracing skips
+    the wrapper's constructor (including intermediate base constructors) and
+    its context methods. Other wrappers retain generic Dynamo handling.
     """
     if not isinstance(value, type) or not issubclass(
         value, torch.amp.autocast_mode.autocast
@@ -254,7 +255,10 @@ def _is_privateuse1_autocast(value: Any) -> bool:
     if vars(value).get("_dynamo_autocast_passthrough") is not True:
         return False
 
-    parameters = inspect.signature(value).parameters
+    try:
+        parameters = inspect.signature(value).parameters
+    except (TypeError, ValueError):
+        return False
     return parameters.keys() == {"dtype", "enabled", "cache_enabled"} and all(
         parameter.kind
         not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)

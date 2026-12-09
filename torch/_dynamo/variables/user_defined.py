@@ -1704,8 +1704,19 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     # guard still protect this specialization.
                     pass
             _install_privateuse1_autocast_guards()
-            # pyrefly: ignore [bad-argument-type]
-            return AutocastModeVariable.create(tx, self.value, args, kwargs)
+            site = AutocastModeVariable.privateuse1_callsite(tx)
+            if (
+                tx.speculation_log.force_generic_privateuse1_autocast
+                or site == tx.speculation_log.generic_privateuse1_autocast_site
+            ):
+                return self._call_generic_class(tx, args, kwargs)
+            return AutocastModeVariable.create(
+                tx,
+                self.value,  # pyrefly: ignore [bad-argument-type]
+                args,
+                kwargs,
+                privateuse1_site=site,
+            )
         elif self.value is collections.defaultdict:
             # defaultdict construction — use track_new_user_defined_object
             # which creates DefaultDictVariable. __init__ handler extracts
@@ -2223,7 +2234,20 @@ class UserDefinedClassVariable(UserDefinedVariable):
             dict_arg = args[0]
             if isinstance(dict_arg, ConstDictVariable):
                 return variables.MappingProxyVariable(dict_arg)
-        elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
+        else:
+            return self._call_generic_class(tx, args, kwargs)
+
+        return super().call_function(tx, args, kwargs)
+
+    def _call_generic_class(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        from ..side_effects import SideEffects
+
+        if SideEffects.cls_supports_mutation_side_effects(self.value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
             if self.value.__new__ is object.__new__:
