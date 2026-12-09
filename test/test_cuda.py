@@ -2987,19 +2987,23 @@ raise RuntimeError("device assert did not fire")
         counted = t.bincount(minlength=65536)
         self.assertEqual(torch.sum(counted), 10)
 
-    def test_bincount_single_device_to_host_transfer(self):
-        cuda_activity = torch.profiler.ProfilerActivity.CUDA
-        if cuda_activity not in torch.profiler.supported_activities():
-            self.skipTest("CUDA profiling is required")
+    def test_bincount_single_sync(self):
+        # GPU tracing stays active for the lifetime of the process.
+        script = """
+from unittest.mock import Mock
 
-        x = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int64)
-        # The first profiling session can miss GPU events while CUPTI initializes.
-        for _ in range(2):
-            with torch.profiler.profile(activities=[cuda_activity]) as prof:
-                x.bincount()
+import torch
+import torch.cuda._gpu_trace as gpu_trace
 
-        copies = sum(event.name.startswith("Memcpy DtoH") for event in prof.events())
-        self.assertEqual(copies, 1)
+tensor = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int64)
+stream = torch.cuda.current_stream()
+sync = Mock()
+torch._C._activate_gpu_trace()
+gpu_trace.register_callback_for_stream_synchronization(sync)
+tensor.bincount()
+sync.assert_called_once_with(stream.native_handle)
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
 
     @largeTensorTest("18GB", "cuda")
     @serialTest()
