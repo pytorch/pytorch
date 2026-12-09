@@ -137,6 +137,7 @@ from .common import (
     PythonPrinter,
     RemovedArg,
     SizeArg,
+    SYMBOLIC_SIZE_TYPES,
     TensorArg,
     WorkspaceArg,
     WorkspaceZeroMode,
@@ -3714,6 +3715,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # arithmetic (still in s*/u*/ps* symbols, deduped), so _can_use_32bit_ks_args
         # can prove every sub-expression fits in int32.
         self._symbolic_size_exprs: OrderedSet[sympy.Expr] = OrderedSet()
+        self._ks_fit_int32_proven: bool = False
         self.outside_loop_vars = OrderedSet[Any]()
         self.min_elem_per_thread = min_elem_per_thread
         self.block_ptr_id = itertools.count()
@@ -6110,7 +6112,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         boundaries_ptr = self.args.input(boundaries[0])
         boundary_size = self.index_to_str(boundaries[1])
-        # bucketize_binary_search computes BOUNDARIES_SIZE + 2 in that argument's dtype.
+        # triton_helpers.bucketize_binary_search adds up to 2 to its size argument.
         self._record_symbolic_size_expr(V.graph.sizevars.simplify(boundaries[1] + 2))
         boundaries_underlying_numel = self.index_to_str(boundaries[2])
         boundary_stride = self.index_to_str(boundaries[3])
@@ -8612,36 +8614,37 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ) -> sympy.Expr:
         if isinstance(index, (list, tuple)):
             return [self.rename_indexing(x) for x in index]
-        simplified = V.graph.sizevars.simplify(index)
-        self._record_symbolic_size_expr(simplified)
-        return super().rename_indexing(simplified)
+
+        if isinstance(index, sympy.Expr) and (
+            V.graph.sizevars.replacements
+            or any(
+                symbol_is_type(sym, SYMBOLIC_SIZE_TYPES) for sym in index.free_symbols
+            )
+        ):
+            self._record_symbolic_size_expr(V.graph.sizevars.simplify(index))
+
+        return super().rename_indexing(index)
 
     def _record_symbolic_size_expr(self, expr: sympy.Expr) -> None:
         """Record `expr` for `_can_use_32bit_ks_args` if a symbol in it is a ks* arg."""
-        if any(
-            symbol_is_type(
-                sym,
-                (
-                    SymT.UNBACKED_INT,
-                    SymT.SIZE,
-                    SymT.PRECOMPUTED_SIZE,
-                    SymT.UNBACKED_FLOAT,
-                ),
-            )
-            for sym in expr.free_symbols
-        ):
+        if any(symbol_is_type(sym, SYMBOLIC_SIZE_TYPES) for sym in expr.free_symbols):
+            if self._ks_fit_int32_proven and expr not in self._symbolic_size_exprs:
+                raise RuntimeError(
+                    f"Symbolic size expression {expr} recorded after int32 ks* proof"
+                )
             self._symbolic_size_exprs.add(expr)
 
     def _can_use_32bit_ks_args(self, signature: list[Any]) -> bool:
-        """Return True if symbolic bounds prove every ks* arg and sub-expression fits in int32.
+        """Return True if symbolic bounds prove every ks* arg and printed expr fits in int32.
 
-        Every printed expression using ks* symbols passes through rename_indexing (which
-        records it in self._symbolic_size_exprs). Bounding every sub-expression (including
-        intermediate partial sums/products and integer literals) guarantees int32 arithmetic
-        cannot overflow or fail Triton literal range checks when ks* args stay tl.int32.
-        Callers of triton_helpers that do size arithmetic on a ks* arg record it too.
-        Note: codegen_kernel calls this before codegen_body(); any later rename_indexing
-        calls only print range-tree/block expressions already bounded by range_trees numels.
+        Bounds all integer ks* args, precomputed ps* host exprs, WorkspaceArg counts,
+        range trees, indexing sizes, and recorded expressions in `_symbolic_size_exprs`.
+        Must be called after `codegen_body()` and `codegen_static_numels()`.
+
+        Example:
+
+            torch._check(N <= 8)       # ks0 * 7168 * x1 fits in int32 -> i32
+            torch._check(N <= 100000)  # ks0 * 7168 * x1 overflows     -> i64
         """
         if (
             self.index_dtype != "tl.int32"
@@ -8649,28 +8652,55 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or self.uses_tma
         ):
             return False
+
+        # Mirror signature_of's non-integer branches so every ks* lowered as i32 is checked.
+        def _is_non_integer_size_arg(expr: Any) -> bool:
+            return isinstance(expr, (float, sympy.Float, bool)) or (
+                isinstance(expr, sympy.Symbol)
+                and symbol_is_type(expr, SymT.UNBACKED_FLOAT)
+            )
+
         ks_args = [
             arg
             for arg in signature
             if isinstance(arg, SizeArg)
             and arg.name.startswith("ks")
-            and arg.expr.is_integer
+            and not _is_non_integer_size_arg(arg.expr)
         ]
         if not ks_args:
             return False
 
-        var_to_range = dict(V.graph.sizevars.shape_env.var_to_range)
-        int32_min = -(2**31)
-        int32_max = 2**31 - 1
+        var_to_range: dict[sympy.Symbol, ValueRanges[Any]] = dict(
+            V.graph.sizevars.shape_env.var_to_range
+        )
+        int32_info = torch.iinfo(torch.int32)
+        int32_min = int32_info.min
+        int32_max = int32_info.max
 
-        def _bound_int32(expr: Any, ranges: dict[Any, Any]) -> ValueRanges[Any] | None:
+        def _index_range(upper: sympy.Expr) -> ValueRanges[Any]:
+            return ValueRanges(0, max(int(sympy.ceiling(upper)) - 1, 0))
+
+        def _bound_int32(
+            expr: sympy.Basic | int, ranges: dict[sympy.Symbol, ValueRanges[Any]]
+        ) -> ValueRanges[Any] | None:
             if not isinstance(expr, sympy.Expr):
-                if isinstance(expr, int) and int32_min <= expr <= int32_max:
+                if (
+                    isinstance(expr, int)
+                    and not isinstance(expr, bool)
+                    and int32_min <= expr <= int32_max
+                ):
                     return ValueRanges(expr, expr)
                 return None
+
+            if expr.is_Number and expr.is_finite is not True:
+                return None
+
             # Reject symbols missing from ranges (e.g. indirect tmp*, unbacked floats).
             if any(sym not in ranges for sym in expr.free_symbols):
                 return None
+
+            # bound_sympy / sympy_interp raises these on unsupported ops or division
+            # edge cases (see torch/utils/_sympy/interp.py); fall back to int64.
             try:
                 value_range = bound_sympy(expr, ranges)
             except (
@@ -8682,79 +8712,91 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 NotImplementedError,
             ):
                 return None
+
             if not (
                 isinstance(value_range.lower, sympy.Expr)
                 and value_range.lower.is_number
+                and value_range.lower.is_finite is True
+                and value_range.lower.is_real is True
                 and isinstance(value_range.upper, sympy.Expr)
                 and value_range.upper.is_number
+                and value_range.upper.is_finite is True
+                and value_range.upper.is_real is True
             ):
                 return None
+
             if value_range.lower < int32_min or value_range.upper > int32_max:
                 return None
+
             return value_range
 
-        def _all_subexprs_fit_int32(expr: Any, ranges: dict[Any, Any]) -> bool:
+        def _all_subexprs_fit_int32(
+            expr: sympy.Basic | int, ranges: dict[sympy.Symbol, ValueRanges[Any]]
+        ) -> bool:
             if not isinstance(expr, sympy.Expr):
                 return _bound_int32(expr, ranges) is not None
-            if any(sym not in ranges for sym in expr.free_symbols):
-                return False
+
             for sub in sympy.preorder_traversal(expr):
                 if isinstance(sub, sympy.Integer):
                     if not (int32_min <= int(sub) <= int32_max):
                         return False
                     continue
+
                 if _bound_int32(sub, ranges) is None:
                     return False
-                # Bound partial sums/products; Triton emits wrapping two's-complement
-                # add/mul, so order differences cannot change a bounded final result.
+
+                # Conservatively bound left-to-right partial sums/products in case an
+                # intermediate term overflows before a later term cancels it.
                 if isinstance(sub, (sympy.Add, sympy.Mul)) and len(sub.args) > 2:
                     acc = sub.args[0]
                     for term in sub.args[1:]:
                         acc = acc + term if isinstance(sub, sympy.Add) else acc * term
                         if _bound_int32(acc, ranges) is None:
                             return False
+
             return True
 
-        # The host computes each ps* from its expression, so bound ps* by that
-        # expression's range: the kernel only sees the value.
+        # Bound precomputed ps* symbols from their host expressions.
         for symbol, expr in V.graph.sizevars.inv_precomputed_replacements.items():
             symbol_range = _bound_int32(expr, var_to_range)
             if symbol_range is not None:
                 var_to_range[symbol] = symbol_range
 
+        # Check every integer ks* argument fits in non-negative int32.
         for arg in ks_args:
             value_range = _bound_int32(arg.expr, var_to_range)
             if value_range is None or value_range.lower < 0:
                 return False
 
+        # Check cooperative / scratch workspace sizes fit in int32.
         for arg in signature:
             if isinstance(arg, WorkspaceArg):
                 if not _all_subexprs_fit_int32(arg.count, var_to_range):
                     return False
 
+        # Build per-kernel index ranges from range trees and their derived nodes.
         kernel_ranges = dict(var_to_range)
         for tree in self.range_trees:
             tree_range = _bound_int32(tree.numel, var_to_range)
             if tree_range is None or tree_range.lower < 0:
                 return False
-            tree_upper = int(tree_range.upper)
-            kernel_ranges[tree.symbol()] = ValueRanges(0, max(tree_upper - 1, 0))
-            kernel_ranges[TritonSymbols.get_block_offset(tree)] = ValueRanges(
-                0, max(tree_upper - 1, 0)
-            )
+            tree_idx_range = _index_range(tree_range.upper)
+            kernel_ranges[tree.symbol()] = tree_idx_range
+            kernel_ranges[TritonSymbols.get_block_offset(tree)] = tree_idx_range
             for sym, length in tree.var_ranges.items():
                 len_range = _bound_int32(length, var_to_range)
                 if len_range is None or len_range.lower < 0:
                     return False
-                kernel_ranges[sym] = ValueRanges(0, max(int(len_range.upper) - 1, 0))
+                kernel_ranges[sym] = _index_range(len_range.upper)
 
         for sym, node in self.range_tree_nodes.items():
             if sym not in kernel_ranges:
                 len_range = _bound_int32(node.length, var_to_range)
                 if len_range is None or len_range.lower < 0:
                     return False
-                kernel_ranges[sym] = ValueRanges(0, max(int(len_range.upper) - 1, 0))
+                kernel_ranges[sym] = _index_range(len_range.upper)
 
+        # Check buffer and indexing sizes fit in int32.
         for size in SIMDScheduling.indexing_sizes(
             self.features._index_dtype_numel(),
             self.features._index_dtype_buffers(),
@@ -8762,6 +8804,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if not _all_subexprs_fit_int32(size, var_to_range):
                 return False
 
+        # Check every recorded expression printed with ks* symbols fits in int32.
         for expr in self._symbolic_size_exprs:
             if not _all_subexprs_fit_int32(expr, kernel_ranges):
                 return False
@@ -8878,16 +8921,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             add_constexpr_arg("RSPLIT_SIZE")
             add_constexpr_arg("NUM_STAGES")
 
-        triton_meta_signature = signature_to_meta(
-            signature,
-            size_dtype=self.index_dtype,
-            argdefs=argdefs,
-            ks_fit_int32=self._can_use_32bit_ks_args(signature),
-        )
         triton_meta: TritonMeta = cast(
             TritonMeta,
             {
-                "signature": triton_meta_signature,
+                "signature": {},
                 "device": triton_meta_device_props(
                     V.graph.get_current_device_or_throw()
                 ),
@@ -8960,8 +8997,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         self._filter_pdl(self.body)
 
-        # Computed after codegen_body() so atomic_add_found and negative_offset_found
-        # are accurate.
+        static_numels = IndentedBuffer()
+        self.codegen_static_numels(static_numels)
+
+        # Computed after codegen_body() and codegen_static_numels() so uses_tma,
+        # _symbolic_size_exprs, atomic_add_found, and negative_offset_found are final.
+        ks_fit_int32 = self._can_use_32bit_ks_args(signature)
+        self._ks_fit_int32_proven = ks_fit_int32
+        triton_meta["signature"] = signature_to_meta(
+            signature,
+            size_dtype=self.index_dtype,
+            argdefs=argdefs,
+            ks_fit_int32=ks_fit_int32,
+        )
         triton_meta["configs"] = [
             config_of(
                 signature,
@@ -9017,7 +9065,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         with code.indent():
             if config.triton.proton_profiling:
                 code.writeline(f'pl.enter_scope("{kernel_name}")')
-            self.codegen_static_numels(code)
+            code.splice(static_numels)
             for old, new in self.args.aliases():
                 code.writeline(f"{old} = {new}")
             code.splice(self._named_constant_defs)

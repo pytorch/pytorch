@@ -276,8 +276,7 @@ def signature_to_meta(
         # hand-written block pointers, so they also stay on 32-bit ks indexing.
         #
         # assume_32bit_indexing already asserts (and guards) that every ks* symbol
-        # fits in int32; ks_fit_int32 is set by the caller when symbolic bounds
-        # prove all ks* symbols and every kernel sub-expression fit in int32.
+        # fits in int32; ks_fit_int32 is proven by TritonKernel._can_use_32bit_ks_args.
         if (
             not is_template
             and not use_block_ptr_enabled()
