@@ -2,7 +2,7 @@
 
 ## Nested resumption
 
-Nested graph breaks are disabled by default in open-source PyTorch. Use the `torch._dynamo.config.patch(nested_graph_breaks=True)` context manager to enable them.
+Nested graph breaks are enabled by default in open-source PyTorch.
 
 With nested graph breaks enabled, Dynamo creates resume functions for the frame that breaks and its eligible callers.
 
