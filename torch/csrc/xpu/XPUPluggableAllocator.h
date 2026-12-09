@@ -17,7 +17,7 @@ struct _AllocationMetadata {
   sycl::queue* queue{};
 };
 
-struct TORCH_PYTHON_API XPUPluggableAllocator
+struct TORCH_XPU_API XPUPluggableAllocator
     : public c10::xpu::XPUCachingAllocator::XPUAllocator {
   XPUPluggableAllocator(
       std::function<void*(size_t, int, sycl::queue*)> alloc_fn,
@@ -34,6 +34,7 @@ struct TORCH_PYTHON_API XPUPluggableAllocator
   c10::DeleterFnPtr raw_deleter() const override;
 
   void* raw_alloc(size_t nbytes) override;
+  void* raw_alloc_with_stream(size_t nbytes, sycl::queue* queue) override;
   void raw_delete(void* ptr) override;
   void init(c10::DeviceIndex device_count) override;
   bool initialized() override;

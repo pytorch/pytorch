@@ -3,6 +3,7 @@
 #include <torch/csrc/jit/tensorexpr/ir_printer.h>
 #include <torch/csrc/jit/tensorexpr/ir_simplifier.h>
 
+#include <c10/util/irange.h>
 #include <utility>
 
 namespace torch::jit::tensorexpr {
@@ -96,9 +97,7 @@ SimplifierHashType Term::hashVars() const {
 
 void Term::sort() {
   // order of ops important for float
-  if (dtype().is_floating_point()) {
-    throw std::logic_error("reordering FP ops");
-  }
+  TORCH_CHECK(!dtype().is_floating_point(), "reordering FP ops");
   std::unordered_map<ExprPtr, std::string> str_repr_cache;
   std::sort(
       variables_.begin(),
@@ -123,9 +122,7 @@ SimplifierHashType Polynomial::hashVars() const {
 }
 
 void Polynomial::sort() {
-  if (dtype().is_floating_point()) {
-    throw std::logic_error("reordering FP ops");
-  }
+  TORCH_CHECK(!dtype().is_floating_point(), "reordering FP ops");
   std::unordered_map<ExprPtr, std::string> str_repr_cache;
   std::sort(
       variables_.begin(),
@@ -208,9 +205,9 @@ template <class Op>
 static ExprPtr combineMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
   if (BroadcastPtr bc = to<Broadcast>(lhs)) {
     if (BroadcastPtr bcother = to<Broadcast>(rhs)) {
-      if (bc->lanes() != bcother->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          bc->lanes() == bcother->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Broadcast>(
           alloc<Op>(bc->value(), bcother->value()), bc->lanes());
@@ -218,9 +215,9 @@ static ExprPtr combineMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
     }
 
     if (RampPtr r = to<Ramp>(rhs)) {
-      if (bc->lanes() != r->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          bc->lanes() == r->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Ramp>(
           alloc<Op>(bc->value(), r->base()), r->stride(), r->lanes());
@@ -228,9 +225,9 @@ static ExprPtr combineMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
     }
   } else if (RampPtr ramp = to<Ramp>(lhs)) {
     if (RampPtr rother = to<Ramp>(rhs)) {
-      if (ramp->lanes() != rother->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          ramp->lanes() == rother->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Ramp>(
           alloc<Op>(ramp->base(), rother->base()),
@@ -240,9 +237,9 @@ static ExprPtr combineMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
     }
 
     if (BroadcastPtr bc = to<Broadcast>(rhs)) {
-      if (ramp->lanes() != bc->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          ramp->lanes() == bc->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
       ExprPtr ret = alloc<Ramp>(
           alloc<Op>(ramp->base(), bc->value()), ramp->stride(), ramp->lanes());
       return ret;
@@ -256,9 +253,9 @@ static ExprPtr combineMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
 static ExprPtr mulMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
   if (BroadcastPtr bc = to<Broadcast>(lhs)) {
     if (BroadcastPtr bcother = to<Broadcast>(rhs)) {
-      if (bc->lanes() != bcother->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          bc->lanes() == bcother->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Broadcast>(
           alloc<Mul>(bc->value(), bcother->value()), bc->lanes());
@@ -266,9 +263,9 @@ static ExprPtr mulMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
     }
 
     if (RampPtr r = to<Ramp>(rhs)) {
-      if (bc->lanes() != r->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          bc->lanes() == r->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Ramp>(
           alloc<Mul>(bc->value(), r->base()),
@@ -278,9 +275,9 @@ static ExprPtr mulMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
     }
   } else if (RampPtr ramp = to<Ramp>(lhs)) {
     if (RampPtr r = to<Ramp>(rhs)) {
-      if (ramp->lanes() != r->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          ramp->lanes() == r->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Ramp>(
           alloc<Mul>(ramp->base(), r->base()),
@@ -290,9 +287,9 @@ static ExprPtr mulMultilane(const ExprPtr& lhs, const ExprPtr& rhs) {
     }
 
     if (BroadcastPtr bc = to<Broadcast>(rhs)) {
-      if (ramp->lanes() != bc->lanes()) {
-        throw malformed_input("multilane lane mismatch");
-      }
+      TORCH_CHECK(
+          ramp->lanes() == bc->lanes(),
+          "MALFORMED INPUT: multilane lane mismatch");
 
       ExprPtr ret = alloc<Ramp>(
           alloc<Mul>(bc->value(), ramp->base()),
@@ -1535,34 +1532,34 @@ ExprPtr PolynomialTransformer::mutate(const CastPtr& v) {
   return alloc<Cast>(v->dtype(), node);
 }
 
-ExprPtr PolynomialTransformer::mutate(const IfThenElsePtr& v) {
-  ExprPtr condition = v->condition();
-  ExprPtr true_value = v->true_value();
-  ExprPtr false_value = v->false_value();
-  ExprPtr condition_new = condition->accept_mutator(this);
-  ExprPtr true_value_new = true_value->accept_mutator(this);
-  ExprPtr false_value_new = false_value->accept_mutator(this);
+namespace {
 
-  // If the condition is constant then we can choose the right branch now.
-  if (condition_new->isConstant()) {
-    if (!immediateEquals(condition_new, 0)) {
-      return true_value_new;
-    } else {
-      return false_value_new;
-    }
+ExprPtr simplifyIfThenElse(
+    const IfThenElsePtr& v,
+    IRMutator* mutator,
+    HashProvider& hasher) {
+  auto condition = v->condition()->accept_mutator(mutator);
+  auto true_value = v->true_value()->accept_mutator(mutator);
+  auto false_value = v->false_value()->accept_mutator(mutator);
+
+  if (condition->isConstant()) {
+    return immediateEquals(condition, 0) ? false_value : true_value;
   }
-
-  // If both branches are the same then don't do the condition.
-  if (hasher_.hash(true_value_new) == hasher_.hash(false_value_new)) {
-    return true_value_new;
+  if (true_value == false_value ||
+      hasher.hash(true_value) == hasher.hash(false_value)) {
+    return true_value;
   }
-
-  if (condition == condition_new && true_value == true_value_new &&
-      false_value == false_value_new) {
+  if (condition == v->condition() && true_value == v->true_value() &&
+      false_value == v->false_value()) {
     return v;
   }
+  return alloc<IfThenElse>(condition, true_value, false_value);
+}
 
-  return alloc<IfThenElse>(condition_new, true_value_new, false_value_new);
+} // namespace
+
+ExprPtr PolynomialTransformer::mutate(const IfThenElsePtr& v) {
+  return simplifyIfThenElse(v, this, hasher_);
 }
 
 ExprPtr PolynomialTransformer::mutate(const AndPtr& v) {
@@ -2290,11 +2287,9 @@ ExprPtr TermExpander::mutate(const PolynomialPtr& v) {
 ExprPtr TermExpander::mutate(const MaxTermPtr& v) {
   auto& variables = v->variables();
   if (variables.empty()) {
-    if (!v->scalar()) {
-      // This case should never happen because MaxTerm will be created only
-      // on valid Max expressions.
-      throw std::logic_error("empty maxterm op");
-    }
+    // This case should never happen because MaxTerm will be created only
+    // on valid Max expressions.
+    TORCH_CHECK(v->scalar(), "empty maxterm op");
     return v->scalar();
   }
   ExprPtr max;
@@ -2303,7 +2298,7 @@ ExprPtr TermExpander::mutate(const MaxTermPtr& v) {
   } else {
     max = variables[0];
   }
-  for (size_t i = 1; i < variables.size(); i++) {
+  for (const auto i : c10::irange(1, variables.size())) {
     max = alloc<Max>(max, variables[i], v->propagate_nans());
   }
   return max->accept_mutator(this);
@@ -2312,11 +2307,9 @@ ExprPtr TermExpander::mutate(const MaxTermPtr& v) {
 ExprPtr TermExpander::mutate(const MinTermPtr& v) {
   auto& variables = v->variables();
   if (variables.empty()) {
-    if (!v->scalar()) {
-      // This case should never happen because MinTerm will be created only
-      // on valid Min expressions.
-      throw std::logic_error("empty minterm op");
-    }
+    // This case should never happen because MinTerm will be created only
+    // on valid Min expressions.
+    TORCH_CHECK(v->scalar(), "empty minterm op");
     return v->scalar();
   }
   ExprPtr min;
@@ -2325,7 +2318,7 @@ ExprPtr TermExpander::mutate(const MinTermPtr& v) {
   } else {
     min = variables[0];
   }
-  for (size_t i = 1; i < variables.size(); i++) {
+  for (const auto i : c10::irange(1, variables.size())) {
     min = alloc<Min>(min, variables[i], v->propagate_nans());
   }
   return min->accept_mutator(this);
@@ -2340,6 +2333,11 @@ ExprPtr TermExpander::mutate(const RoundOffPtr& v) {
       alloc<Div>(v->lhs(), v->rhs()),
       v->rhs());
   return term->accept_mutator(this);
+}
+
+ExprPtr TermExpander::mutate(const IfThenElsePtr& v) {
+  // Expansion can make branches equal after the polynomial pass compared them.
+  return simplifyIfThenElse(v, this, hasher_);
 }
 
 ExprPtr buf_flat_size(const BufPtr& v) {
@@ -2548,7 +2546,7 @@ StmtPtr SimplifierUnderContext::mutate(const ForPtr& v) {
 
   // save bounds info before this for-stmt
   //
-  // The same variable could have appeared in a if-stmt which the for-stmt is
+  // The same variable could have appeared in an if-stmt which the for-stmt is
   // nested inside, and we need to restore its bounds info after the for-stmt.
   //
   // An example,
@@ -2612,7 +2610,7 @@ StmtPtr SimplifierUnderContext::mutate(const ForPtr& v) {
     }
 
     if (block->nstmts() == 1) {
-      // if the stmt in the loop body is a if-stmt, try to move the branching
+      // if the stmt in the loop body is an if-stmt, try to move the branching
       // out of the loop
       if (auto cond = to<Cond>(block->front())) {
         StmtPtr reordered = handleForCondReordering(v, cond);
@@ -2920,17 +2918,38 @@ ExprPtr SimplifierUnderContext::mutate(const DivPtr& v) {
   return alloc<Div>(lhs_new, rhs_new);
 }
 
+namespace {
+
+template <typename IRPtr>
+IRPtr simplifyArithmetic(IRPtr ir) {
+  PolynomialTransformer simplifier;
+  ir = ir->accept_mutator(&simplifier);
+  if (!ir) {
+    GRAPH_DEBUG("(Simplifier) Simplified: NULL");
+    return nullptr;
+  }
+
+  // There may be terms left in the IR, expand them.
+  TermExpander expander(&simplifier);
+  ir = ir->accept_mutator(&expander);
+  TORCH_CHECK(
+      expander.check_safe(),
+      "MALFORMED INPUT: eliminated null Allocation without free");
+  return ir;
+}
+
+} // namespace
+
 ExprPtr SimplifierUnderContext::mutate(const IfThenElsePtr& v) {
   ExprPtr condition = v->condition();
   ExprPtr true_val = v->true_value();
   ExprPtr false_val = v->false_value();
 
   auto simplified_condition =
-      IRSimplifier::simplify(condition->accept_mutator(this));
-  auto simplified_true_val =
-      IRSimplifier::simplify(true_val->accept_mutator(this));
+      simplifyArithmetic(condition->accept_mutator(this));
+  auto simplified_true_val = simplifyArithmetic(true_val->accept_mutator(this));
   auto simplified_false_val =
-      IRSimplifier::simplify(false_val->accept_mutator(this));
+      simplifyArithmetic(false_val->accept_mutator(this));
   if (simplified_condition->isConstant()) {
     return immediateAs<int>(simplified_condition) ? simplified_true_val
                                                   : simplified_false_val;
@@ -2952,10 +2971,10 @@ ExprPtr SimplifierUnderContext::mutate(const CompareSelectPtr& v) {
   ExprPtr ret1 = v->ret_val1();
   ExprPtr ret2 = v->ret_val2();
 
-  auto simplified_lhs = IRSimplifier::simplify(lhs->accept_mutator(this));
-  auto simplified_rhs = IRSimplifier::simplify(rhs->accept_mutator(this));
-  auto simplified_ret1 = IRSimplifier::simplify(ret1->accept_mutator(this));
-  auto simplified_ret2 = IRSimplifier::simplify(ret2->accept_mutator(this));
+  auto simplified_lhs = simplifyArithmetic(lhs->accept_mutator(this));
+  auto simplified_rhs = simplifyArithmetic(rhs->accept_mutator(this));
+  auto simplified_ret1 = simplifyArithmetic(ret1->accept_mutator(this));
+  auto simplified_ret2 = simplifyArithmetic(ret2->accept_mutator(this));
 
   ExprPtr simplified_cmp_select_expr = nullptr;
   if ((simplified_lhs == lhs) && (simplified_rhs == rhs) &&
@@ -3087,17 +3106,7 @@ bool exprEquals(const ExprPtr& A, const ExprPtr& B) {
 ExprPtr IRSimplifier::simplify(ExprPtr e) {
   GRAPH_DEBUG("(Simplifier) Original: ", std::to_string(e));
   SimplifierUnderContext ctxsimplifier;
-  e = e->accept_mutator(&ctxsimplifier);
-
-  PolynomialTransformer simplifier;
-  e = e->accept_mutator(&simplifier);
-
-  // There may be terms left in the IR, expand them.
-  TermExpander expander(&simplifier);
-  e = e->accept_mutator(&expander);
-  if (!expander.check_safe()) {
-    throw malformed_input("eliminated null Allocation without free");
-  }
+  e = simplifyArithmetic(e->accept_mutator(&ctxsimplifier));
 
   GRAPH_DEBUG("(Simplifier) Simplified: ", std::to_string(e));
   return e;
@@ -3108,18 +3117,9 @@ StmtPtr IRSimplifier::simplify(StmtPtr s) {
   SimplifierUnderContext ctxsimplifier;
   s = s->accept_mutator(&ctxsimplifier);
 
-  PolynomialTransformer simplifier;
-  s = s->accept_mutator(&simplifier);
-  if (s == nullptr) {
-    GRAPH_DEBUG("(Simplifier) Simplified: NULL");
+  s = simplifyArithmetic(s);
+  if (!s) {
     return nullptr;
-  }
-
-  // There may be terms left in the IR, expand them.
-  TermExpander expander(&simplifier);
-  s = s->accept_mutator(&expander);
-  if (!expander.check_safe()) {
-    throw malformed_input("eliminated null Allocation without free");
   }
 
   GRAPH_DEBUG("(Simplifier) Simplified: ", std::to_string(s));
