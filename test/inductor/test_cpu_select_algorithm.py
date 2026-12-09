@@ -1760,7 +1760,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
             )
             scale = torch.from_numpy(scale)
             zp = torch.from_numpy(zp)
-            w_int8 = torch.ao.quantization.fx._decomposed.quantize_per_channel(
+            w_int8 = torch._quantized_decomposed.quantize_per_channel(
                 input=w,
                 scales=scale,
                 zero_points=zp,
@@ -1828,7 +1828,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
             )
             scale = torch.from_numpy(scale)
             zp = torch.from_numpy(zp)
-            w_int8 = torch.ao.quantization.fx._decomposed.quantize_per_channel(
+            w_int8 = torch._quantized_decomposed.quantize_per_channel(
                 input=w,
                 scales=scale,
                 zero_points=zp,

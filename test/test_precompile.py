@@ -10667,9 +10667,9 @@ class TestPrecompileCustomOpModules(TestCase):
 
     @skipIfCrossRef
     def test_load_imports_the_torch_module_defining_a_library_op(self):
-        # torch.ao.quantization.fx._decomposed defines quantized_decomposed with
+        # torch._quantized_decomposed defines quantized_decomposed with
         # Library.define, and a plain `import torch` does not import it.
-        module = "torch.ao.quantization.fx._decomposed"
+        module = "torch._quantized_decomposed"
         script = textwrap.dedent(
             f"""
             import sys

@@ -9,7 +9,7 @@ from __future__ import annotations
 from onnxscript.onnx_opset import opset18 as op
 
 import torch
-import torch.ao.quantization.fx._decomposed  # registers the quantized_decomposed ops
+import torch._quantized_decomposed  # registers the quantized_decomposed ops
 from torch.onnx._internal._lazy_import import onnx_ir as ir
 from torch.onnx._internal.exporter._torchlib._tensor_typing import TensorType
 from torch.onnx._internal.exporter._torchlib._torchlib_registry import onnx_impl
@@ -17,7 +17,7 @@ from torch.onnx._internal.exporter._torchlib._torchlib_registry import onnx_impl
 
 quantized_decomposed = torch.ops.quantized_decomposed
 
-# Full quantization range per dtype, from torch/ao/quantization/fx/_decomposed.py.
+# Full quantization range per dtype, from torch/_quantized_decomposed.py.
 # int32 is the one dtype QuantizeLinear cannot emit, so it lowers to primitive ops.
 _FULL_QUANTIZATION_RANGE = {
     ir.DataType.INT8: (-128, 127),
