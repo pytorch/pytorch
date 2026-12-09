@@ -1932,11 +1932,12 @@ class use_mem_pool(contextlib.ContextDecorator):
             if :attr:`device` is ``None`` (default). Must be ``None`` for a
             HostMemPool.
         no_grow (bool, optional): if ``True``, the pool doesn't grow: an
-            allocation that finds no free block in the pool is served as if no
-            pool were routed, from the default pool. Allocations on a
-            capturing stream still grow the pool: a graph must not use memory
-            of the default pool. Not supported for a HostMemPool or a pool with
-            a custom allocator. Default: ``False``.
+            allocation that finds no free block in the pool goes where it would
+            without this context, to the pool of the enclosing ``use_mem_pool``
+            context if there is one, else to the default pool. Allocating on a
+            stream that is capturing a :class:`~torch.cuda.CUDAGraph` raises an
+            error. Not supported for a HostMemPool or a pool with a custom
+            allocator. Default: ``False``.
 
     .. note::
         This context manager makes only current thread's allocations route to
