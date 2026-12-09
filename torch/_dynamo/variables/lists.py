@@ -1857,11 +1857,54 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         # deque_copy preserves maxlen: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L890
+        if not istype(self, DequeVariable):
+            # Subclasses are copied by calling type(d)(d) or type(d)(d, maxlen).
+            # https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L629-L634
+            ctor_args: list[VariableTracker] = [self]
+            if self.maxlen.as_python_constant() is not None:
+                ctor_args.append(self.maxlen)
+            cls_vt = self.tp_getattro_impl(tx, "__class__")
+            return cls_vt.call_function(tx, ctor_args, {})
         return DequeVariable(
             list(self.items),
             maxlen=self.maxlen,
             mutation_type=ValueMutationNew(),
         )
+
+    def reduce(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # deque___reduce___impl: (type, (), state, iter(d)), or
+        # (type, ((), maxlen), state, iter(d)) for a bounded deque.
+        # https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L1575-L1599
+        # Subclasses may carry a __dict__ in state; leave them to the object protocol.
+        if not istype(self, DequeVariable):
+            return None
+        if self.maxlen.as_python_constant() is None:
+            ctor_args = TupleVariable([])
+        else:
+            ctor_args = TupleVariable([TupleVariable([]), self.maxlen])
+        return TupleVariable(
+            [
+                VariableTracker.build(tx, collections.deque),
+                ctor_args,
+                ConstantVariable.create(None),
+                self.tp_iter_impl(tx),
+            ]
+        )
+
+    def reduce_ex(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # object.__reduce_ex__ defers to an overridden __reduce__ for any protocol.
+        args[0].nb_index_impl(tx)
+        return self.reduce(tx, [], {})
 
     def pop(
         self,
@@ -1975,6 +2018,8 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         "remove": Method(remove),
         "copy": Method(copy),
         "__copy__": Method(copy),
+        "__reduce__": Method(reduce),
+        "__reduce_ex__": Method(reduce_ex),
         "__reversed__": Method(deque_reversed),
     }
 
