@@ -67,7 +67,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     CellContentsSource,
@@ -2669,13 +2669,12 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 cells.append(cell)
             closure_cells = tuple(cells)
 
+        code = self.code.as_python_constant()
+        # MAKE_FUNCTION takes __name__ from co_name; fn_name is the qualname.
         func = types.FunctionType(
-            self.code.as_python_constant(),
-            self.f_globals,
-            self.fn_name.as_python_constant(),
-            argdefs=None,
-            closure=closure_cells,
+            code, self.f_globals, code.co_name, argdefs=None, closure=closure_cells
         )
+        func.__qualname__ = self.fn_name.as_python_constant()
         if self.defaults:
             func.__defaults__ = self.defaults.as_python_constant()
         if self.kwdefaults:
@@ -4992,9 +4991,17 @@ class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
                 tx, f"pytree_get_node_type requires exactly 1 argument, got {len(args)}"
             )
         type_source = None
-        if args[0].source:
-            install_guard(args[0].source.make_guard(GuardBuilder.TYPE_MATCH))
-            type_source = TypeSource(args[0].source)
+        if arg_source := args[0].source:
+            install_guard(
+                arg_source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo resolved the type of {strip_local_scope(arg_source.name)!r} "
+                    "while tracing torch.utils._pytree._get_node_type. The traced "
+                    "code may depend on that type, so changing it requires "
+                    "recompilation."
+                ),
+            )
+            type_source = TypeSource(arg_source)
         python_type = args[0].python_type()
         if is_namedtuple_class(python_type):
             collections_source = ImportSource("collections")

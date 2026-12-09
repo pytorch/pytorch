@@ -246,6 +246,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertIn(".time as a C built-in", failures[0])
         self.assertIn("call's result is ignored", failures[0])
 
+    def test_pytree_tree_is_leaf_type_guard_hint(self):
+        from torch.utils._pytree import tree_is_leaf
+
+        failures = []
+
+        def fn(value):
+            return tree_is_leaf(value)
+
+        compiled = torch._dynamo.optimize(
+            "eager", nopython=True, guard_fail_fn=lambda f: failures.append(f.reason)
+        )(fn)
+        self.assertTrue(compiled(1))
+        self.assertTrue(compiled(2.0))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_type_id", failures[0])
+        self.assertRegex(failures[0], r"resolved the type of '(value|args\[0\])'")
+        self.assertIn("tracing torch.utils._pytree._get_node_type", failures[0])
+
     @make_test
     def test_inline_jit_annotations(x):
         x = inline_script_if_tracing(x)
