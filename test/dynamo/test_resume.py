@@ -1,11 +1,8 @@
 # Owner(s): ["module: dynamo"]
 
-from unittest import mock
-
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
-from torch._dynamo import resume_execution
 
 
 def fn_creator():
@@ -63,34 +60,6 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         body += ["        if flag:\n            x = x + 1"] * 200
         body += ["        x = x * 2"]
         self._check_graph_break_in_generated_fn(body, torch.zeros(2), True)
-
-    def test_resume_offset_lookup_does_not_assemble(self):
-        def fn(x):
-            with torch.no_grad():
-                a = x + 1
-                torch._dynamo.graph_break()
-                b = x * 2
-                torch._dynamo.graph_break()
-                c = x - 3
-            return a, b, c
-
-        x = torch.ones(2, requires_grad=True)
-        counter = torch._dynamo.testing.CompileCounter()
-        with mock.patch.object(
-            resume_execution,
-            "transform_code_object",
-            wraps=resume_execution.transform_code_object,
-        ) as transform:
-            actual = torch.compile(fn, backend=counter)(x)
-
-        self.assertEqual(actual, fn(x))
-        # Each segment uses the grad-enabled input, so a resume function that
-        # loses no_grad would return a tensor that requires grad.
-        self.assertEqual([t.requires_grad for t in actual], [False, False, False])
-        self.assertTrue(torch.is_grad_enabled())
-        self.assertEqual(counter.frame_count, 3)
-        # Only the two resume functions should need bytecode assembly.
-        self.assertEqual(transform.call_count, 2)
 
 
 if __name__ == "__main__":

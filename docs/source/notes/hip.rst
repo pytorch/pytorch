@@ -431,16 +431,3 @@ your model actually uses::
         q2, k2, v2 = (x.transpose(1, 2).contiguous() for x in (q, k, v))
         out = torch.nn.functional.scaled_dot_product_attention(q2, k2, v2)
         return out.transpose(1, 2)
-
-2D grid sampling gradients
---------------------------
-
-On ROCm, the bilinear and bicubic modes of 2D
-:func:`~torch.nn.functional.grid_sample` form and sum the FP16 and BF16
-grid-gradient contributions in FP32. The returned gradient has the grid's
-dtype. Compared with earlier releases, small channel contributions can
-accumulate more accurately and FP16 intermediates can exceed the FP16
-range before the final rounding. Extreme BF16 values can still overflow FP32.
-CUDA also uses FP32 for these gradients.
-For 3D inputs, trilinear grid gradients accumulate in the input dtype and
-bicubic grid gradients use FP32 for FP16 and BF16.

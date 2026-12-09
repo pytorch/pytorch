@@ -443,19 +443,9 @@ class TestCutlassTemplateEligibility(TestCase):
     def test_cuda_arch(self, arch, supported):
         self._check_eligibility("cuda", arch, supported)
 
-    @parametrize(
-        "arch,supported",
-        (
-            ("Xe12", True),
-            ("Xe20", True),
-            (None, False),
-        ),
-    )
-    def test_xpu_arch(self, arch, supported):
-        self._check_eligibility("xpu", arch, supported)
-
-    def test_other_device(self):
-        self._check_eligibility("cpu", None, False)
+    @parametrize("device_type", ("xpu", "cpu"))
+    def test_other_device(self, device_type):
+        self._check_eligibility(device_type, None, device_type == "xpu")
 
     def _check_eligibility(self, device_type, arch, supported):
         from torch._inductor.ir import FixedLayout
@@ -470,11 +460,7 @@ class TestCutlassTemplateEligibility(TestCase):
             mock.patch.object(torch.version, "hip", None),
             mock.patch(
                 "torch._inductor.codegen.cutlass.utils.get_cuda_arch", return_value=arch
-            ) as get_cuda_arch,
-            mock.patch(
-                "torch._inductor.codegen.cutlass.utils.get_xpu_arch_for_sycl_tla",
-                return_value=arch,
-            ) as get_xpu_arch,
+            ) as get_arch,
             mock.patch(
                 "torch._inductor.codegen.cutlass.utils.try_import_cutlass",
                 return_value=True,
@@ -487,8 +473,7 @@ class TestCutlassTemplateEligibility(TestCase):
             self.assertEqual(result, supported)
         self.assertEqual(import_cutlass.call_count, int(supported))
         self.assertEqual(use_template.call_count, int(supported))
-        self.assertEqual(get_cuda_arch.call_count, int(device_type == "cuda"))
-        self.assertEqual(get_xpu_arch.call_count, int(device_type == "xpu"))
+        self.assertEqual(get_arch.call_count, int(device_type == "cuda"))
 
 
 class TestUtils(TestCase):

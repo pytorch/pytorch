@@ -19,14 +19,10 @@ namespace KINETO_NAMESPACE {
 
 using namespace libkineto;
 
-// True when the PTI headers are version MAJOR.MINOR or newer.
+// Used to enable future features in PTI before release.
 #define PTI_VERSION_AT_LEAST(MAJOR, MINOR) \
   (PTI_VERSION_MAJOR > MAJOR ||            \
    (PTI_VERSION_MAJOR == MAJOR && PTI_VERSION_MINOR >= MINOR))
-
-static_assert(
-    PTI_VERSION_AT_LEAST(1, 1),
-    "The XPU profiler plugin needs PTI 1.1 or newer");
 
 void XPUPTI_CALL(
     pti_result errCode,

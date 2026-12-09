@@ -53,10 +53,9 @@ def _convolution_full_mesh_strategy_filter(
     input_specs: list[DTensorSpec],
     _output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
 ) -> bool:
-    packet = op_schema.op.overloadpacket
-    if packet == aten.convolution:
+    if op_schema.op == aten.convolution.default:
         input_idx, stride_idx = 0, 3
-    elif packet == aten.convolution_backward:
+    elif op_schema.op == aten.convolution_backward.default:
         input_idx, stride_idx = 1, 4
     else:
         raise AssertionError(f"Unexpected op {op_schema.op}")
@@ -84,17 +83,8 @@ def _convolution_full_mesh_strategy_filter(
     stride = op_schema.args_schema[stride_idx]
     if not isinstance(stride, list):
         raise AssertionError(f"Expected stride list, got {type(stride)}")
-    num_shards = mesh.size(last_dim_mesh_dim)
-    if num_shards == 1:
-        return True
-    width = input_spec.shape[last_dim]
-    shard_width, _ = Shard.local_shard_size_and_offset(width, num_shards, 0)
-    last_shard_width, _ = Shard.local_shard_size_and_offset(
-        width, num_shards, num_shards - 1
-    )
-    # _supports_last_dim_sharding guarantees kernel == stride, padding 0, dilation 1.
-    return guard_or_false(shard_width % stride[-1] == 0) and guard_or_false(
-        last_shard_width >= stride[-1]
+    return guard_or_false(
+        input_spec.shape[last_dim] % (stride[-1] * mesh.size(last_dim_mesh_dim)) == 0
     )
 
 

@@ -17,7 +17,6 @@ SCRIPT = (
     Path(__file__).resolve().parents[3] / "scripts/codeowners/generate_codeowners.py"
 )
 sys.path.insert(0, str(SCRIPT.parent))
-from check_taxonomy import CODEOWNERS_PATH
 from generate_codeowners import (
     LABEL_RULES_BEGIN,
     LABEL_RULES_END,
@@ -59,11 +58,11 @@ ownership:
       - /torch/nn/modules/linear_cross_entropy.py: [pearu]
   - name: dynamo
     labels: ["module: dynamo"]
-    owners: [alice, carol]
+    owners: [alice, pytorch/dev-infra]
     section: compiler_dynamo
     paths:
       - /torch/_dynamo/
-      - /torch/_dynamo/eval_frame.py: [alice, carol]
+      - /torch/_dynamo/eval_frame.py: [alice, someone@example.com]
   - name: tvm_dynamo
     labels: ["module: dynamo", "module: tvm"]
     owners: []
@@ -137,9 +136,9 @@ class TestGenerateCodeowners(TestCase):
 # [compiler_dynamo]
 # /torch/_dynamo_unlabeled.py
 # label: module: dynamo
-# owner: @alice @carol
+# owner: @alice @pytorch/dev-infra
 # /torch/_dynamo/
-/torch/_dynamo/eval_frame.py @alice @carol
+/torch/_dynamo/eval_frame.py @alice someone@example.com
 # label: module: dynamo, module: tvm
 # owner: none
 # /torch/_dynamo/backends/tvm.py
@@ -189,18 +188,6 @@ class TestGenerateCodeowners(TestCase):
                 "owners: [pearu]\n    owner: pearu",
             ),
             "not valid YAML": ("planned_labels:", "planned_labels: [\n"),
-            "'nn' owners: list people instead of teams \\['pytorch/nn-team'\\]": (
-                "owners: [bob]",
-                "owners: [bob, pytorch/nn-team]",
-            ),
-            "/torch/nn/: list GitHub logins instead of emails \\['bob@example.com'\\]": (
-                "/torch/nn/: [bob]",
-                "/torch/nn/: [bob@example.com]",
-            ),
-            "/torch/nn/: list people instead of teams \\['pytorch/nn-team'\\]": (
-                "/torch/nn/: [bob]",
-                "/torch/nn/: [bob, pytorch/nn-team]",
-            ),
             "sits inside /torch/_dynamo/ in 'dynamo'": (
                 "/torch/_dynamo_unlabeled.py",
                 "/torch/_dynamo/unlabeled.py",
@@ -269,15 +256,6 @@ class TestGenerateCodeowners(TestCase):
                 with self.assertRaisesRegex(ValueError, "needs one line"):
                     splice_label_rules(current, load(OWNERSHIP))
 
-    def test_invalid_review_request(self):
-        line = "review_request: everyone"
-        with self.assertRaisesRegex(ValueError, "review_request must be one of"):
-            render(
-                replace_once(
-                    OWNERSHIP, "owners: [bob]\n", f"owners: [bob]\n    {line}\n"
-                )
-            )
-
     def test_groups_nesting_both_ways(self):
         ownership = replace_once(
             OWNERSHIP,
@@ -299,8 +277,7 @@ def run_generator(
     """Run the generator in a throwaway repo; return the result and final CODEOWNERS and label rules."""
     with tempfile.TemporaryDirectory() as repo:
         Path(repo, "OWNERSHIP.yaml").write_text(ownership)
-        Path(repo, CODEOWNERS_PATH).parent.mkdir(parents=True)
-        Path(repo, CODEOWNERS_PATH).write_text(codeowners)
+        Path(repo, "CODEOWNERS").write_text(codeowners)
         Path(repo, ".github").mkdir()
         Path(repo, ".github/label_to_label.yml").write_text(label_rules)
         Path(repo, "tools/linter/adapters").mkdir(parents=True)
@@ -316,7 +293,7 @@ def run_generator(
         )
         return (
             result,
-            Path(repo, CODEOWNERS_PATH).read_text(),
+            Path(repo, "CODEOWNERS").read_text(),
             Path(repo, ".github/label_to_label.yml").read_text(),
         )
 
@@ -351,7 +328,7 @@ class TestGeneratorModes(TestCase):
         self.assertEqual(
             [(m["path"], m["code"], m["original"], m["replacement"]) for m in messages],
             [
-                (CODEOWNERS_PATH, "CODEOWNERS_GENERATED", "stale\n", generated),
+                ("CODEOWNERS", "CODEOWNERS_GENERATED", "stale\n", generated),
                 (
                     ".github/label_to_label.yml",
                     "CODEOWNERS_GENERATED",

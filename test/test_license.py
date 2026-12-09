@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import glob
-import importlib.metadata
 import os
 import subprocess
 import sys
@@ -12,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 
@@ -31,20 +31,8 @@ sys.path.remove(str(REPO_ROOT))
 # explicit included + excluded license paths, unknown discovery fails,
 # SPDX expressions from a per-file map
 
-# The dist-info sits where the distribution is installed, which under an editable
-# install is not next to torch.__file__. A stale torch.egg-info on sys.path is also a
-# "torch" distribution, so look beside each one and keep only dist-info directories.
-# sys.path can reach one directory twice through a symlink (lib64 -> lib), hence realpath.
-site_packages = {
-    str(dist.locate_file("")) for dist in importlib.metadata.distributions(name="torch")
-}
-distinfo = sorted(
-    {
-        os.path.realpath(path)
-        for directory in site_packages
-        for path in glob.glob(os.path.join(directory, "torch-*dist-info"))
-    }
-)
+site_packages = os.path.dirname(os.path.dirname(torch.__file__))
+distinfo = glob.glob(os.path.join(site_packages, "torch-*dist-info"))
 
 
 def _audit_fixture(
@@ -233,7 +221,8 @@ class TestLicense(TestCase):
         """Installed wheel ships pyproject.toml license-files."""
         if len(distinfo) > 1:
             raise AssertionError(
-                f'Found too many "torch-*dist-info" directories, expected only one: {distinfo}'
+                'Found too many "torch-*dist-info" directories '
+                f'in "{site_packages}", expected only one'
             )
         licenses_root = os.path.join(distinfo[0], "licenses")
         self.assertTrue(

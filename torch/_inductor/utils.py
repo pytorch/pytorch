@@ -2386,18 +2386,6 @@ def kpack_supported() -> bool:
     return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
 
 
-def mfma_supported() -> bool:
-    """Whether the current ROCm arch has MFMA, so matrix_instr_nonkdim matters.
-
-    Enabled on gfx908 (CDNA1), gfx90a (CDNA2), gfx942 (CDNA3) and gfx950 (CDNA4).
-    On archs without MFMA (gfx906, and the WMMA archs gfx11/gfx12 incl. gfx1250)
-    Triton builds the same kernel for nonkdim 0 and 16, so sweeping it only
-    duplicates autotune candidates. A new MFMA arch must be added here to keep its
-    nonkdim=16 candidates.
-    """
-    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
-
-
 def get_default_kpack(block_k: int = 16) -> int:
     if not torch.version.hip:
         return 0
@@ -4767,23 +4755,6 @@ def get_cloned_parameter_buffer_name(name: str) -> str:
 
 def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
-
-
-def triton_fp_fusion_enabled() -> bool:
-    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
-
-    Which multiply-adds Triton contracts can depend on the block size and
-    num_warps, so by default deterministic mode turns it off: otherwise the
-    result depends on the config autotuning picks. Setting
-    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
-    """
-    from torch._inductor import config
-
-    if config.emulate_precision_casts:
-        return False
-    if config.triton.enable_fp_fusion is not None:
-        return config.triton.enable_fp_fusion
-    return not (config.deterministic_mode_enabled() or config.batch_invariant)
 
 
 def is_rocm() -> bool:

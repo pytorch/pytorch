@@ -61,8 +61,6 @@ std::string repro_from_args(const ConvolutionParams& args);
 //
 // ---------------------------------------------------------------------
 
-// ConvShared supplies memory_format for tensor preparation and descriptor/cache
-// consistency. Raw functions must not infer it again from the tensors.
 void raw_cudnn_convolution_forward_out(
     const Tensor& output,
     const Tensor& input,
@@ -73,8 +71,7 @@ void raw_cudnn_convolution_forward_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_backward_input_out(
     const at::Tensor& grad_input,
@@ -86,8 +83,7 @@ void raw_cudnn_convolution_backward_input_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_backward_weight_out(
     const Tensor& grad_weight,
@@ -99,8 +95,7 @@ void raw_cudnn_convolution_backward_weight_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_add_relu_out(
     const Tensor& output,
@@ -115,8 +110,7 @@ void raw_cudnn_convolution_add_relu_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_add_relu_fallback_out(
     const Tensor& output,
@@ -131,8 +125,7 @@ void raw_cudnn_convolution_add_relu_fallback_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 #if AT_CUDNN_ENABLED()
 
@@ -151,8 +144,7 @@ void raw_cudnn_convolution_forward_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_backward_input_out_v7(
     const at::Tensor& grad_input,
@@ -164,8 +156,7 @@ void raw_cudnn_convolution_backward_input_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_backward_weight_out_v7(
     const Tensor& grad_weight,
@@ -177,8 +168,7 @@ void raw_cudnn_convolution_backward_weight_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 
 void raw_cudnn_convolution_add_relu_out_v7(
     const Tensor& output,
@@ -193,8 +183,7 @@ void raw_cudnn_convolution_add_relu_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format);
+    bool allow_tf32);
 #endif
 } // namespace native
 } // namespace at

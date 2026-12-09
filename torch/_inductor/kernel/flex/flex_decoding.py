@@ -173,7 +173,7 @@ def get_split_k(B: int, H: int, Mk: int, device: torch.device) -> int:
     return split_k
 
 
-def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
+def create_flex_decoding_kernel(*args, **kwargs):
     """Flex decode lowering that is optimized for small Q_LEN and GQA packing"""
     (
         query,
@@ -527,7 +527,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     output = lowerings[aten.sum](buf_ACC, axis=1)
     L_unseq = lowerings[aten.unsqueeze](g_L, 3)
     output = lowerings[aten.div](output, L_unseq)
-    output = lowerings[prims.convert_element_type](output, out_dtype)
+    output = lowerings[prims.convert_element_type](output, query.get_dtype())
 
     return (
         output,

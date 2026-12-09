@@ -232,11 +232,6 @@ def sample_inputs_flex_attention(opinfo, device, dtype, requires_grad, **kwargs)
     q, k, v = (make_arg(2, 2, 128, 8, low=0.1, high=2) for _ in range(3))
     block_mask = _create_empty_block_mask(q, k)
     yield SampleInput(q, k, v, score_mod, block_mask)
-    # A dropped out_dtype is observable only if it differs from the input dtype.
-    q16, k16, v16 = (
-        make_arg(2, 2, 128, 8, low=0.1, high=2, dtype=torch.float16) for _ in range(3)
-    )
-    yield SampleInput(q16, k16, v16, score_mod, block_mask, out_dtype=torch.float32)
 
 
 def sample_inputs_flex_attention_backward(

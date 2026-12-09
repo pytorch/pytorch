@@ -18,10 +18,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.common_quantization import skipIfNoDynamoSupport
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import (
-    _get_torch_cuda_version,
-    PLATFORM_SUPPORTS_INT_MM,
-)
+from torch.testing._internal.common_cuda import SM80OrLater, _get_torch_cuda_version
 from torch.testing._internal.common_device_type import instantiate_device_type_tests, skipIf
 
 
@@ -198,7 +195,7 @@ class TestOutDtypeOpDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @unittest.skipIf(IS_WINDOWS, "_int_mm unavailable")
-    @skipIf(not PLATFORM_SUPPORTS_INT_MM, "_int_mm unavailable", device_type="cuda")
+    @skipIf(not SM80OrLater, "_int_mm unavailable", device_type="cuda")
     @skipIf(IS_FBCODE and IS_REMOTE_GPU, "cublas runtime error", device_type="cuda")
     @skipIf(
         not TEST_WITH_ROCM and _get_torch_cuda_version() >= (13, 0),

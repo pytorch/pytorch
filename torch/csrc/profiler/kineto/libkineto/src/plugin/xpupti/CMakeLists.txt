@@ -29,8 +29,10 @@ if(TARGET Pti::pti_view)
     # For Linux, due to it has soft link original file name is fine.
     list(APPEND pti_view_names pti_view)
     # For Windows, file name to be appended with version number.
-    foreach(ver_minor RANGE 1 19)
-        list(APPEND pti_view_names pti_view-1-${ver_minor})
+    foreach(ver_major RANGE 0 1)
+        foreach(ver_minor RANGE 0 19)
+        list(APPEND pti_view_names pti_view-${ver_major}-${ver_minor})
+        endforeach()
     endforeach()
 
     get_target_property(PTI_INCLUDE_DIR Pti::pti_view INTERFACE_INCLUDE_DIRECTORIES)

@@ -95,7 +95,7 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode, S
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.utils.rnn import PackedSequence
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_off
+from torch.testing._internal.common_cuda import SM80OrLater, tf32_off
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -1579,7 +1579,8 @@ def forward(self, primals_1):
         inp = torch.randn(4)
         self.assertEqual(f(inp), f_compiled(inp))
 
-    def test_sparse_csr_creation_requires_grad(self):
+    def test_sparse_csr_creation_requires_grad_errors(self):
+        # AOTAutograd without dynamo gives bogus 0-sized grad, see #196450
         def f(v):
             crow = torch.tensor([0, 2, 4])
             col = torch.tensor([0, 1, 0, 1])
@@ -1587,9 +1588,11 @@ def forward(self, primals_1):
             return a.to_dense().sum()
 
         f_compiled = aot_function(f, nop)
-        inp = torch.randn(4, requires_grad=True)
-        f_compiled(inp).backward()
-        self.assertEqual(inp.grad, torch.ones(4))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"invalid gradient at index 0 - got \[0\] but expected shape compatible with \[4\]",
+        ):
+            f_compiled(torch.randn(4, requires_grad=True))
 
     # https://github.com/pytorch/pytorch/issues/93363
     def test_mutates_input_noncontiguous(self):
@@ -14027,7 +14030,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
             self.assertEqual(ref_x_grad, x_grad, atol=1e-2, rtol=1e-2)
 
     @onlyAccelerator
-    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
+    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
     @parametrize("saved_tensors_hooks_filtering_mode", ["donated", "no_static", "all"])
     def test_saved_tensors_hooks_base(self, device, saved_tensors_hooks_filtering_mode):
         with patch(
@@ -14176,7 +14179,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 # )
 
     @onlyAccelerator
-    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
+    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
     def test_saved_tensors_hooks_params(self, device):
         with torch.library._scoped_library("_test_aotdispatch_lib", "FRAGMENT") as lib:
             logged_shapes = []
@@ -14298,7 +14301,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 self.assertTrue(torch.float64 in logged_dtypes)
 
     @onlyAccelerator
-    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
+    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
     def test_saved_tensors_hooks_recompile(self, device):
         ctx = torch.autograd.graph.saved_tensors_hooks

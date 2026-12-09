@@ -235,7 +235,7 @@ std::vector<Tensor> foreach_tensor_max_cuda(TensorList tensors) {
       [&]() {
         output_per_tensor = at::empty({chunk_meta.total_chunks}, options);
 
-        multi_tensor_apply<1, /*split_small_lists=*/false>(
+        multi_tensor_apply<1>(
             tensor_lists,
             LpMaxFunctor<scalar_t>(),
             output_per_tensor.mutable_data_ptr<scalar_t>(),
@@ -534,26 +534,26 @@ std::vector<Tensor> foreach_tensor_norm_cuda_internal(
             output_dtype, ForeachNormDispatchName<apply_root>::value, [&]() {
               using out_opmath_t = typename at::opmath_type<out_t>;
               if (p == static_cast<double>(0)) {
-                multi_tensor_apply<1, /*split_small_lists=*/false>(
+                multi_tensor_apply<1>(
                     tensor_lists,
                     LpNormFunctor<scalar_t, NormType::L0, out_t>(),
                     output_per_tensor.template mutable_data_ptr<out_opmath_t>(),
                     chunk_offsets_ptr);
               } else if (p == static_cast<double>(1)) {
-                multi_tensor_apply<1, /*split_small_lists=*/false>(
+                multi_tensor_apply<1>(
                     tensor_lists,
                     LpNormFunctor<scalar_t, NormType::L1, out_t>(),
                     output_per_tensor.template mutable_data_ptr<out_opmath_t>(),
                     chunk_offsets_ptr);
               } else if (p == static_cast<double>(2)) {
-                multi_tensor_apply<1, /*split_small_lists=*/false>(
+                multi_tensor_apply<1>(
                     tensor_lists,
                     LpNormFunctor<scalar_t, NormType::L2, out_t>(),
                     output_per_tensor.template mutable_data_ptr<out_opmath_t>(),
                     chunk_offsets_ptr);
               } else if constexpr (support_infinity) {
                 if (p == std::numeric_limits<double>::infinity()) {
-                  multi_tensor_apply<1, /*split_small_lists=*/false>(
+                  multi_tensor_apply<1>(
                       tensor_lists,
                       LpNormFunctor<scalar_t, NormType::LInf, out_t>(),
                       output_per_tensor

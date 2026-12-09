@@ -100,24 +100,18 @@ std::ostream& operator<<(std::ostream& out, const ConvolutionArgs& args) {
 //
 // ---------------------------------------------------------------------
 
-struct BenchmarkCacheKey {
-  ConvolutionParams params;
-  // cuDNN's y is the forward output or grad_output in backward operations.
-  int64_t output_strides[2 + max_dim];
-};
-
 // TODO: Use something less heavy duty than a big honking mutex
 template <typename T>
 struct BenchmarkCache {
   std::mutex mutex;
   std::unordered_map<
-      BenchmarkCacheKey,
+      ConvolutionParams,
       T,
-      ParamsHash<BenchmarkCacheKey>,
-      ParamsEqual<BenchmarkCacheKey>>
+      ParamsHash<ConvolutionParams>,
+      ParamsEqual<ConvolutionParams>>
       map;
 
-  bool find(const BenchmarkCacheKey& params, T* results) {
+  bool find(const ConvolutionParams& params, T* results) {
     std::lock_guard<std::mutex> guard(mutex);
     auto it = map.find(params);
     if (it == map.end()) {
@@ -127,7 +121,7 @@ struct BenchmarkCache {
     return true;
   }
 
-  void insert(const BenchmarkCacheKey& params, const T& results) {
+  void insert(const ConvolutionParams& params, const T& results) {
     std::lock_guard<std::mutex> guard(mutex);
     map[params] = results;
   }
@@ -587,23 +581,10 @@ class AlgoIterator {
 
   void try_all(std::function<void(const perf_t& perf)> f) {
     bool only_use_default = args.params.deterministic && !benchmark;
-    ParamsWrapper<BenchmarkCacheKey> key;
-    key.pod.params = args.params;
-    const auto dim = args.output.dim();
-    TORCH_INTERNAL_ASSERT(dim >= 3 && dim <= 2 + max_dim);
-    std::copy(
-        args.output.strides().begin(),
-        args.output.strides().end(),
-        key.pod.output_strides);
-    const auto memory_format = args.params.memory_format;
-    const bool nhwc = memory_format == at::MemoryFormat::ChannelsLast ||
-        memory_format == at::MemoryFormat::ChannelsLast3d;
-    fixSizeOneDimStride<int64_t>(
-        dim, args.output.sizes().data(), key.pod.output_strides, nhwc);
 
     auto& cache = search::cache();
     perf_t algoPerf;
-    if (!only_use_default && cache.find(key.pod, &algoPerf)) {
+    if (!only_use_default && cache.find(args.params, &algoPerf)) {
       try {
         f(algoPerf);
         return;
@@ -616,7 +597,7 @@ class AlgoIterator {
       for (auto perf_iter = perf_begin; perf_iter != perf_end; ++perf_iter) {
         try {
           f(*perf_iter);
-          cache.insert(key.pod, *perf_iter);
+          cache.insert(args.params, *perf_iter);
           return true;
         } catch (c10::OutOfMemoryError&) {
           std::ignore = cudaGetLastError(); // clear CUDA error
@@ -693,7 +674,6 @@ static inline void split_batch_dim_to_32bit_out(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
-    at::MemoryFormat memory_format,
     int64_t max_worksize,
     func_t func_32bit) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
@@ -712,8 +692,7 @@ static inline void split_batch_dim_to_32bit_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32,
-        memory_format);
+        allow_tf32);
     return;
   }
   // else, if C * D1 * D2 * ... <= int_max, then we just need to split across
@@ -742,8 +721,7 @@ static inline void split_batch_dim_to_32bit_out(
           groups,
           benchmark,
           deterministic,
-          allow_tf32,
-          memory_format);
+          allow_tf32);
     }
     return;
   }
@@ -786,12 +764,13 @@ void raw_cudnn_convolution_forward_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   auto dataType = getCudnnDataType(input);
 
   ConvolutionArgs args{input, output, weight};
   args.handle = getCudnnHandle();
+  at::MemoryFormat memory_format =
+      cudnn_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -868,8 +847,7 @@ void raw_cudnn_convolution_forward_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   split_batch_dim_to_32bit_out(
       output,
       input,
@@ -881,7 +859,6 @@ void raw_cudnn_convolution_forward_out_v7(
       benchmark,
       deterministic,
       allow_tf32,
-      memory_format,
       1024 * 1024 * 256,
       raw_cudnn_convolution_forward_out_32bit);
 }
@@ -902,12 +879,13 @@ void raw_cudnn_convolution_backward_input_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   auto dataType = getCudnnDataType(grad_output);
 
   ConvolutionArgs args{grad_input, grad_output, weight};
   args.handle = getCudnnHandle();
+  at::MemoryFormat memory_format =
+      cudnn_conv_suggest_memory_format(grad_input, weight);
   setConvolutionParams(
       &args.params,
       grad_input,
@@ -987,8 +965,7 @@ void raw_cudnn_convolution_backward_input_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   split_batch_dim_to_32bit_out(
       grad_input,
       grad_output,
@@ -1000,7 +977,6 @@ void raw_cudnn_convolution_backward_input_out_v7(
       benchmark,
       deterministic,
       allow_tf32,
-      memory_format,
       1024 * 1024 * 128,
       raw_cudnn_convolution_backward_input_out_32bit);
 }
@@ -1021,12 +997,13 @@ void raw_cudnn_convolution_backward_weight_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   auto dataType = getCudnnDataType(input);
 
   ConvolutionArgs args{input, grad_output, grad_weight};
   args.handle = getCudnnHandle();
+  at::MemoryFormat memory_format =
+      cudnn_conv_suggest_memory_format(input, grad_weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -1107,8 +1084,7 @@ void raw_cudnn_convolution_backward_weight_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
   const int64_t ni = input.numel();
   const int64_t no = grad_output.numel();
@@ -1125,8 +1101,7 @@ void raw_cudnn_convolution_backward_weight_out_v7(
         groups,
         benchmark,
         deterministic,
-        allow_tf32,
-        memory_format);
+        allow_tf32);
     return;
   }
   // else, if C * D1 * D2 * ... <= int_max, then we just need to split across
@@ -1163,8 +1138,7 @@ void raw_cudnn_convolution_backward_weight_out_v7(
           groups,
           benchmark,
           deterministic,
-          allow_tf32,
-          memory_format);
+          allow_tf32);
       grad_weight_accumulator.add_(grad_weight_);
     }
     grad_weight.copy_(grad_weight_accumulator);
@@ -1200,11 +1174,12 @@ void raw_cudnn_convolution_add_relu_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   auto dataType = getCudnnDataType(input);
   ConvolutionArgs args{input, output, weight};
   args.handle = getCudnnHandle();
+  at::MemoryFormat memory_format =
+      cudnn_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -1297,8 +1272,7 @@ void raw_cudnn_convolution_add_relu_fallback_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32,
-    at::MemoryFormat memory_format) {
+    bool allow_tf32) {
   // cuDNN Conv-Bias-Activation:
   // y = act ( alpha1 * conv(x) + alpha2 * z + bias )
   // In pytorch function `raw_cudnn_convolution_add_relu_out`: alpha1 is 1,
@@ -1314,8 +1288,7 @@ void raw_cudnn_convolution_add_relu_fallback_out(
       groups,
       benchmark,
       deterministic,
-      allow_tf32,
-      memory_format);
+      allow_tf32);
   at::Tensor alpha_mul_z_add_bias =
       at::native::reshape_bias(input.dim(), bias).add(z, alpha);
   output.add_(alpha_mul_z_add_bias);

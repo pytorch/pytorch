@@ -187,7 +187,13 @@ void linalg_solve_triangular_mps_impl(const Tensor& A,
               B.scalar_type(),
               " to A's dtype ",
               scalar_type);
-  // The solvers write into out= directly, so its dtype has to be validated here.
+  // MPS ops get no generated device check and the solvers write into out= directly,
+  // so its device and dtype have to be validated here.
+  TORCH_CHECK(out.device() == A.device(),
+              "linalg.solve_triangular(): Expected out tensor on ",
+              A.device(),
+              " but got ",
+              out.device());
   TORCH_CHECK(out.scalar_type() == scalar_type,
               "linalg.solve_triangular(): Expected out tensor of dtype ",
               scalar_type,

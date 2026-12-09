@@ -509,6 +509,16 @@ def generate_wheels_matrix(
             ):
                 continue
 
+            # TODO: Enable Python 3.15 on linux-s390x.
+            if os not in [
+                "linux",
+                "linux-aarch64",
+                "windows",
+                "windows-arm64",
+                "macos-arm64",
+            ] and (python_version == "3.15" or python_version == "3.15t"):
+                continue
+
             # CUDA wheels require PYTORCH_EXTRA_INSTALL_REQUIREMENTS
             # to install CUDA runtime libraries from PyPI.
 

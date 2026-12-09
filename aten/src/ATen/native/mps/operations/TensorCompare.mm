@@ -31,6 +31,7 @@ static void isin_Tensor_Tensor_out_mps(const Tensor& elements,
                                        const Tensor& test_elements,
                                        bool invert,
                                        const Tensor& out) {
+  TORCH_CHECK(elements.is_mps() && test_elements.is_mps());
   if (elements.numel() == 0 || test_elements.numel() == 0) {
     out.fill_(invert);
     return;

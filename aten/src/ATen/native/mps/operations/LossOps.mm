@@ -62,6 +62,7 @@ static void bce_loss_forward_impl(const Tensor& input_arg,
               loss.scalar_type());
 
   loss.resize_(reduction == Reduction::None ? target_arg.sizes() : IntArrayRef({}));
+  TORCH_CHECK(loss.is_mps());
 
   // A zero-sized input has no Metal buffer to bind, so the kernels below cannot run
   // on it at all. CPU returns an empty tensor for Reduction::None, 0 for Sum and
@@ -160,6 +161,12 @@ static void nllnd_loss_backward_impl(Tensor& grad_input_arg,
                                      int64_t ignore_index,
                                      const Tensor& total_weight,
                                      bool is2D) {
+  TORCH_CHECK(input_arg.is_mps(), "input must be an MPS tensor");
+  TORCH_CHECK(grad_input_arg.is_mps(), "grad_input must be an MPS tensor");
+  TORCH_CHECK(grad_output_arg.is_mps(), "grad_output must be an MPS tensor");
+  TORCH_CHECK(target_arg.is_mps(), "target must be an MPS tensor");
+  TORCH_CHECK(!weight_arg.defined() || weight_arg.is_mps(), "weight must be an MPS tensor");
+  TORCH_CHECK(total_weight.is_mps(), "total_weight must be an MPS tensor");
   if (grad_input_arg.numel() == 0) {
     return;
   }
@@ -227,6 +234,12 @@ static void nllnd_loss_forward_impl(Tensor& output,
                                     int64_t reduction,
                                     int64_t ignore_index,
                                     bool is2D) {
+  TORCH_CHECK(input_arg.is_mps(), "input must be an MPS tensor");
+  TORCH_CHECK(target_arg.is_mps(), "target must be an MPS tensor");
+  TORCH_CHECK(!weight_arg.defined() || weight_arg.is_mps(), "weight must be an MPS tensor");
+  TORCH_CHECK(output.is_mps(), "output must be an MPS tensor");
+  TORCH_CHECK(total_weight.is_mps(), "total_weight must be an MPS tensor");
+
   TORCH_CHECK_NOT_IMPLEMENTED(c10::isFloatingType(input_arg.scalar_type()),
                               "nll_loss is not implemented for ",
                               input_arg.scalar_type(),

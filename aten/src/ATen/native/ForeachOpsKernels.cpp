@@ -20,7 +20,6 @@
 #include <ATen/ops/_foreach_ceil_native.h>
 #include <ATen/ops/_foreach_clamp_max_native.h>
 #include <ATen/ops/_foreach_clamp_min_native.h>
-#include <ATen/ops/_foreach_clamp_native.h>
 #include <ATen/ops/_foreach_clone_native.h>
 #include <ATen/ops/_foreach_copy_native.h>
 #include <ATen/ops/_foreach_cos_native.h>
@@ -344,29 +343,6 @@ FOREACH_BINARY_OP_LIST_ALPHA(lerp)
 FOREACH_BINARY_OP_TENSOR_ALPHA(add)
 FOREACH_BINARY_OP_TENSOR(mul)
 FOREACH_BINARY_OP_TENSOR(div)
-
-std::vector<Tensor> foreach_tensor_clamp_kernel_slow(
-    TensorList tensors,
-    const std::optional<Scalar>& min,
-    const std::optional<Scalar>& max) {
-  check_foreach_api_restrictions(tensors);
-  std::vector<Tensor> result;
-  result.reserve(tensors.size());
-  for (const auto& tensor : tensors) {
-    result.emplace_back(tensor.clamp(min, max));
-  }
-  return result;
-}
-
-void foreach_tensor_clamp_kernel_slow_(
-    TensorList tensors,
-    const std::optional<Scalar>& min,
-    const std::optional<Scalar>& max) {
-  check_foreach_api_restrictions(tensors);
-  for (const auto& tensor : tensors) {
-    tensor.clamp_(min, max);
-  }
-}
 
 FOREACH_BINARY_OP_SCALAR(add)
 FOREACH_BINARY_OP_SCALAR(sub)

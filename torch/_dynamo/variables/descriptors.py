@@ -38,7 +38,6 @@ from .base import (
     getset_load_or_build,
     getset_read,
     getset_set,
-    maybe_get_python_type,
     Member,
     NO_SUCH_SUBOBJ,
     readonly_setter,
@@ -49,7 +48,7 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .functions import BaseUserFunctionVariable, UserMethodVariable
-from .object_protocol import mro_lookup, python_constant_repr_impl, wrapper_check
+from .object_protocol import mro_lookup, python_constant_repr_impl
 from .user_defined import setattr_hackcheck, UserDefinedObjectVariable
 
 
@@ -389,31 +388,6 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         codegen(self.obj)
         codegen.extend_output(codegen.create_load_attrs(self.descriptor.__name__))
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1320-L1345
-        from .object_protocol import vt_identity_compare
-
-        other_type = maybe_get_python_type(other)
-        if op not in ("__eq__", "__ne__") or not wrapper_check(other_type):
-            return ConstantVariable.create(NotImplemented)
-        same_self = None
-        if isinstance(other, MethodWrapperVariable):
-            if self.descriptor is not other.descriptor:
-                return ConstantVariable.create(op == "__ne__")
-            same_self = vt_identity_compare(self.obj, other.obj)
-        if same_self is None:
-            unimplemented(
-                gb_type="method-wrapper comparison with undecidable identity",
-                context=f"{self} {op} {other}",
-                explanation="Dynamo cannot tell at trace time whether the "
-                "two method-wrappers share the descriptor and the bound object.",
-                hints=[*graph_break_hints.DIFFICULT],
-            )
-        equal = same_self.as_python_constant()
-        return ConstantVariable.create(equal if op == "__eq__" else not equal)
-
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         try:
             # CPython wrapper_hash:
@@ -421,6 +395,13 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
             return hash(self.as_python_constant()), False
         except NotImplementedError:
             return super().tp_hash_impl(tx)
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
+    ) -> "VariableTracker":
+        from .object_protocol import python_constant_richcompare_impl
+
+        return python_constant_richcompare_impl(self, tx, other, op)
 
 
 class MethodDescriptorVariable(DescriptorVariable):

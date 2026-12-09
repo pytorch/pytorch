@@ -4451,7 +4451,7 @@ def send_object_list(
     sent.
 
     Args:
-        object_list (List[Any]): Non-empty list of input objects to send.
+        object_list (List[Any]): List of input objects to sent.
             Each object must be picklable. Receiver must provide lists of equal sizes.
         dst (int): Destination rank to send ``object_list`` to.
             Destination rank is based on global process group (regardless of ``group`` argument)
@@ -4520,9 +4520,6 @@ def send_object_list(
         _warn_not_in_group("send_object_list")
         return
 
-    if len(object_list) == 0:
-        raise ValueError("send_object_list: ``object_list`` must not be empty.")
-
     # Current device selection.
     # To preserve backwards compatibility, ``device`` is default to ``None``
     # in which case we run current logic of device selection, i.e.
@@ -4579,7 +4576,7 @@ def recv_object_list(
     Similar to :func:`recv`, but can receive Python objects.
 
     Args:
-        object_list (List[Any]): Non-empty list of objects to receive into.
+        object_list (List[Any]): List of objects to receive into.
             Must provide a list of sizes equal to the size of the list being sent.
         src (int, optional): Source rank from which to recv ``object_list``.
             Source rank is based on global process group (regardless of ``group`` argument)
@@ -4648,9 +4645,6 @@ def recv_object_list(
     if _rank_not_in_group(group):
         _warn_not_in_group("recv_object_list")
         return -1
-
-    if len(object_list) == 0:
-        raise ValueError("recv_object_list: ``object_list`` must not be empty.")
 
     # Current device selection.
     # To preserve backwards compatibility, ``device`` is default to ``None``

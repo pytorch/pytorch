@@ -850,20 +850,6 @@ print(torch.xpu.is_initialized())
 
     @unittest.skipIf(not Xe2_Or_Later, "XPU IPC not available")
     def test_event_ipc_handle(self):
-        if IS_WINDOWS:
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events are not supported on Windows"
-            ):
-                e2 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e2.record()
-
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events are not supported on Windows"
-            ):
-                e3 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e3.ipc_handle()
-            return
-
         if int(torch.version.xpu) < 20260200:
             with self.assertRaisesRegex(
                 RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
@@ -876,6 +862,20 @@ print(torch.xpu.is_initialized())
             ):
                 e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
                 e1.ipc_handle()
+            return
+
+        if IS_WINDOWS:
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events are not supported on Windows"
+            ):
+                e2 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e2.record()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events are not supported on Windows"
+            ):
+                e3 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e3.ipc_handle()
             return
 
         # IPC and timing cannot both be enabled; error fires at record() time.
@@ -1838,7 +1838,7 @@ if __name__ == "__main__":
                 self.assertTrue(b"libsycl.so" in result)
 
     def test_xpu_header_installed(self):
-        include_dir = torch._utils_internal.get_file_path("torch", "include")
+        include_dir = os.path.join(os.path.dirname(torch.__file__), "include")
         aten_dir = os.path.join(include_dir, "ATen")
         aten_ops_dir = os.path.join(aten_dir, "ops")
         self.assertTrue(os.path.exists(os.path.join(aten_dir, "XPUFunctions.h")))

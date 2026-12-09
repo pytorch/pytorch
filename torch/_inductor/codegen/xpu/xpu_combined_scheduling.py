@@ -77,13 +77,6 @@ class XPUCombinedScheduling(BaseScheduling):
                 )  # always False at the moment
         return self._triton_scheduling.can_fuse_horizontal(node1, node2)
 
-    def can_fuse_template_reduction_epilogue(
-        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
-    ) -> bool:
-        return self._triton_scheduling.can_fuse_template_reduction_epilogue(
-            node1, node2
-        )
-
     def group_fn(
         self, sizes: Sequence[Sequence[_IntLike]]
     ) -> tuple[tuple[_IntLike, ...], ...]:

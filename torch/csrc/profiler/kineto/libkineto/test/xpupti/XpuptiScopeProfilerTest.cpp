@@ -144,6 +144,7 @@ TEST_F(XpuptiScopeProfilerTest, UserScope) {
   RunTest("false", 159);
 }
 
+#if PTI_VERSION_AT_LEAST(0, 18)
 // Exercises the explicit device-subset path (selectDeviceHandles ->
 // ptiMetricsScopeConfigure with a device handle array). The gtest workload
 // uses a single queue/device, so requesting device 0 reproduces the same
@@ -155,3 +156,4 @@ TEST_F(XpuptiScopeProfilerTest, PerKernelScopeExplicitDevice0) {
                   "https://github.com/pytorch/kineto/issues/1533";
   RunTest("true", 314, "0");
 }
+#endif

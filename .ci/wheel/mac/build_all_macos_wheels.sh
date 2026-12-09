@@ -25,12 +25,6 @@ export BINARY_ENV_FILE="${BINARY_ENV_FILE:-${RUNNER_TEMP}/env}"
 
 SCRIPTPATH="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 
-# binary_populate_env.sh appends the triton requirement to
-# PYTORCH_EXTRA_INSTALL_REQUIREMENTS, and this loop sources what it writes into
-# this shell, so each iteration starts from the workflow's value. Otherwise the
-# Nth Python's wheel declares triton N times.
-base_extra_install_requirements="${PYTORCH_EXTRA_INSTALL_REQUIREMENTS:-}"
-
 iter=0
 for desired in ${DESIRED_PYTHONS}; do
     # Wrap each iteration in a GHA log group so long logs collapse nicely
@@ -79,7 +73,6 @@ for desired in ${DESIRED_PYTHONS}; do
 
     # Resolve PYTORCH_BUILD_VERSION / OVERRIDE_PACKAGE_VERSION (consumed by
     # `python -m build`); rewritten per Python into BINARY_ENV_FILE.
-    export PYTORCH_EXTRA_INSTALL_REQUIREMENTS="${base_extra_install_requirements}"
     "${PYTORCH_ROOT}/.ci/pytorch/binary_populate_env.sh"
     # shellcheck disable=SC1090
     source "${BINARY_ENV_FILE}"

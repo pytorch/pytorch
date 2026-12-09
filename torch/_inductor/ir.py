@@ -1746,26 +1746,19 @@ class Reduction(Loops):
             if split == 1:
                 # No need to split.
                 return ReductionHint.INNER, split
-            # The reuse loader requires statically proven unit output ranges,
-            # not merely an optimization hint of 1.
-            if (
-                input_node is not None
-                and isinstance(input_node, TensorBox)
-                and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
-            ):
+            if input_node is not None and isinstance(input_node, TensorBox):
                 with patch.object(FlexibleLayout, "allow_indexing", True):
                     (
                         new_ranges,
                         new_reduction_ranges,
                     ) = extract_input_node_reduction_ranges(input_node)
                 if new_ranges is not None and new_reduction_ranges is not None:
-                    extracted_numel = sympy_product(new_ranges + new_reduction_ranges)
-                    # Reuse changes iteration-space indexing; equal optimization
-                    # hints cannot prove equal extents. A hint-only choice would
-                    # need a guard, so require static equality to keep reuse guardless.
-                    if V.graph.sizevars.statically_known_equals(
-                        reduction_numel, extracted_numel
-                    ):
+                    extracted_numel_hint = (
+                        V.graph.sizevars.replace_backed_symbols_with_hints(
+                            sympy_product(new_ranges + new_reduction_ranges)
+                        )
+                    )
+                    if reduction_numel_hint == extracted_numel_hint:
                         log.debug(
                             "Use previous IRNode's range and reduction_ranges instead of split. "
                             "current ranges: %s, current reduction ranges: %s, current split: %d, "
@@ -2563,11 +2556,9 @@ class Reduction(Loops):
         new_ranges: Sequence[Integer],
         new_reduction_ranges: Sequence[Integer],
     ) -> Callable[[Sequence[Expr], Sequence[Expr]], OpsValue]:
-        if not all(
-            V.graph.sizevars.statically_known_equals(r, 1) for r in original_ranges
-        ):
+        if not all(r == 1 for r in original_ranges):
             raise AssertionError(
-                f"Only enabled for statically unit output ranges, found {original_ranges=}"
+                f"Only enabled for numel_hint == 1, found {original_ranges=}"
             )
         reindex = View.dynamic_reshape_indexer(
             original_reduction_ranges, tuple(new_ranges) + tuple(new_reduction_ranges)
@@ -5405,14 +5396,10 @@ class Layout(OutputSpec):
         return True
 
     @staticmethod
-    def _stride_expr_ge_or_false(
-        left: _IntLike, right: _IntLike, *, layout_sizes: Sequence[_IntLike] = ()
-    ) -> bool:
+    def _stride_expr_ge_or_false(left: _IntLike, right: _IntLike) -> bool:
         """
         Returns true if left is symbolically greater than or equal to right,
-        assuming both expressions are tensor strides. layout_sizes must describe
-        this same layout; the ordering need only hold for its nonempty instances,
-        whose dimensions are positive.
+        assuming both expressions are tensor strides.
         """
         sizevars = V.graph.sizevars
         if sizevars.guard_or_false(sympy.Eq(right, 0)):
@@ -5421,23 +5408,10 @@ class Layout(OutputSpec):
             return False
         # Prove unbacked divisibility structurally, and keep SymPy from
         # introducing reciprocal powers into any backed-symbol guard.
-        if sizevars.guard_or_false(sympy.Ge(left, right)):
-            return True
-        if sizevars.statically_known_multiple_of(left, right):
-            quotient = FloorDiv(left, right)
-            # Stronger divisibility proofs must not imply stronger ordering facts.
-            # For left=256*u0 and right=256, divisibility holds even when u0=0,
-            # but left >= right does not. Require a positive quotient unless it
-            # equals a dimension of this same tensor. Then u0=0 makes it empty,
-            # where stride ordering is irrelevant: there are no elements to access.
-            # Every nonempty instance has u0>=1, so left >= right holds.
-            if sizevars.statically_known_gt(quotient, 0) or any(
-                sizevars.statically_known_equals(quotient, size)
-                for size in layout_sizes
-            ):
-                return True
-        return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
-            sympy.Eq(Mod(left, right), 0)
+        return (
+            sizevars.guard_or_false(sympy.Ge(left, right))
+            or sizevars.statically_known_multiple_of(left, right)
+            or sizevars.guard_or_false(sympy.Eq(Mod(left, right), 0))
         )
 
     def is_stride_ordered(self, order: Sequence[int]) -> bool:
@@ -5471,9 +5445,9 @@ class Layout(OutputSpec):
             right = stride_ordered[i + 1]
             if V.graph.sizevars.guard_or_false(sympy.Eq(left, right)):
                 continue
-            if self._stride_expr_ge_or_false(left, right, layout_sizes=self.size):
+            if self._stride_expr_ge_or_false(left, right):
                 return False
-            if not self._stride_expr_ge_or_false(right, left, layout_sizes=self.size):
+            if not self._stride_expr_ge_or_false(right, left):
                 return False
         return True
 

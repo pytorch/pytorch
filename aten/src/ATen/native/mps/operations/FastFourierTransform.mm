@@ -525,6 +525,7 @@ Tensor _fft_c2c_mps(const Tensor& self, IntArrayRef dim, int64_t normalization, 
 Tensor& _fft_r2c_mps_out(const Tensor& self, IntArrayRef dim, int64_t normalization, bool onesided, Tensor& out) {
   TORCH_CHECK(self.scalar_type() == kFloat || self.scalar_type() == kHalf, "Only float and half dtypes are supported");
   TORCH_CHECK(out.scalar_type() == c10::toComplexType(self.scalar_type()));
+  TORCH_CHECK(out.device() == self.device(), "Expected out tensor on ", self.device(), " but got ", out.device());
   SymDimVector out_sizes(self.sym_sizes().begin(), self.sym_sizes().end());
   const auto last_dim = maybe_wrap_dim(dim.back(), self.dim());
   if (onesided) {
@@ -561,6 +562,7 @@ Tensor& _fft_c2r_mps_out(const Tensor& self,
                          Tensor& out) {
   TORCH_CHECK(self.is_complex(), "Input must be complex");
   TORCH_CHECK(out.scalar_type() == c10::toRealValueType(self.scalar_type()), "Unexpected output type");
+  TORCH_CHECK(out.device() == self.device(), "Expected out tensor on ", self.device(), " but got ", out.device());
   const auto last_dim = maybe_wrap_dim(dim.back(), self.dim());
   TORCH_INTERNAL_ASSERT(self.size(last_dim) == last_dim_size / 2 + 1);
   SymDimVector out_sizes(self.sym_sizes().begin(), self.sym_sizes().end());
@@ -595,6 +597,7 @@ Tensor& _fft_c2r_mps_out(const Tensor& self,
 
 Tensor& _fft_c2c_mps_out(const Tensor& self, IntArrayRef dim, int64_t normalization, bool forward, Tensor& out) {
   TORCH_CHECK(self.is_complex());
+  TORCH_CHECK(out.device() == self.device(), "Expected out tensor on ", self.device(), " but got ", out.device());
   at::native::resize_output_symint(out, self.sym_sizes());
   at::assert_no_internal_overlap(out);
   if (out.numel() == 0) {

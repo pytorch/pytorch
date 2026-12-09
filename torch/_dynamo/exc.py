@@ -69,8 +69,7 @@ import torch._guards
 from torch._utils_internal import get_file_path_2
 
 from . import config
-from ._source_range_format import format_source_range
-from .utils import counters
+from .utils import counters, format_source_range
 
 
 if TYPE_CHECKING:

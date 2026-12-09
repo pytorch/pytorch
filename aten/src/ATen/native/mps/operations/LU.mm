@@ -490,6 +490,7 @@ static void lu_inv_small_encode(const Tensor& A, const Tensor& result, const Ten
 
 static void linalg_inv_ex_out_mps_impl(const Tensor& A, bool check_errors, const Tensor& result, const Tensor& info) {
   using namespace mps;
+  TORCH_CHECK(result.is_mps(), "Output tensor is not MPS");
   TORCH_CHECK(!A.is_complex(), "linalg_inv: not supported for complex types yet!");
 
   if (A.numel() == 0) {

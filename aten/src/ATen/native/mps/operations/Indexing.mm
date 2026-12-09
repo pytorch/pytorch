@@ -318,6 +318,12 @@ static void nonzero_impl_mps(const Tensor& self, Tensor& out_, std::optional<int
               max_elements ? "nonzero_static" : "nonzero",
               ": Expected out tensor to have scalar type Long but got scalar type ",
               out_.scalar_type());
+  TORCH_CHECK(self.device() == out_.device(),
+              "expected self and out to be on the same device, but got out on ",
+              out_.device(),
+              " and self on ",
+              self.device());
+  TORCH_CHECK(out_.is_mps());
 
   Tensor input = self.contiguous();
   const int64_t nDim = self.dim();

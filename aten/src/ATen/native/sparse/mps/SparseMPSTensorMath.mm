@@ -244,6 +244,10 @@ static void build_row_ptr_per_batch_mps(
 }
 
 Tensor& bmm_out_sparse_mps(const SparseTensor& self_, const Tensor& mat2_, Tensor& result_) {
+  TORCH_CHECK(result_.is_mps(), "bmm_sparse: expected 'out' to be MPS, got ", result_.device());
+  TORCH_CHECK(self_.is_mps(),  "bmm_sparse: expected 'self' to be MPS, got ", self_.device());
+  TORCH_CHECK(mat2_.is_mps(),  "bmm_sparse: expected 'mat2' to be MPS, got ", mat2_.device());
+
   TORCH_CHECK(self_.dense_dim() == 0, "bmm_sparse: Tensor 'self' must have 0 dense dims, but has ", self_.dense_dim());
   TORCH_CHECK(self_.sparse_dim() == 3, "bmm_sparse: Tensor 'self' must have 3 sparse dims, but has ", self_.sparse_dim());
   TORCH_CHECK(mat2_.dim() == 3, "bmm_sparse: Tensor 'mat2' must have 3 dims, but has ", mat2_.dim());
@@ -851,6 +855,8 @@ static void sparse_mask_apply_out_mps_kernel(
     bool coalesce_mask) {
   TORCH_CHECK(src_in.is_sparse() && mask_in.is_sparse(),
               "sparse_mask: expected both inputs to be sparse COO");
+  TORCH_CHECK(src_in.is_mps() && mask_in.is_mps(),
+              "sparse_mask: expected tensors to be on MPS device");
   TORCH_CHECK(src_in.sparse_dim() == mask_in.sparse_dim(),
               "sparse_mask: sparse_dim mismatch: ", src_in.sparse_dim(), " vs ", mask_in.sparse_dim());
   if (require_same_sizes) {
@@ -937,6 +943,7 @@ static void sparse_mask_projection_out_mps_kernel(
     bool accumulate_matches) {
 
   TORCH_CHECK(lhs.is_sparse() && rhs.is_sparse(), "sparse_mask_projection: expected sparse COO");
+  TORCH_CHECK(lhs.is_mps() && rhs.is_mps(), "sparse_mask_projection: expected MPS tensors");
   TORCH_CHECK(lhs.sparse_dim() == rhs.sparse_dim(), "sparse_dim mismatch");
 
   auto lhs_c = lhs.coalesce();
@@ -1009,6 +1016,8 @@ static void sparse_mask_intersection_out_mps_kernel(
 Tensor sparse_sparse_matmul_mps(const Tensor& mat1_, const Tensor& mat2_) {
   TORCH_CHECK(mat1_.is_sparse() && mat2_.is_sparse(),
               "sparse_sparse_matmul_mps: both inputs must be sparse COO tensors");
+  TORCH_CHECK(mat1_.is_mps() && mat2_.is_mps(),
+              "sparse_sparse_matmul_mps: both inputs must be on MPS device");
   check_mm_shapes(mat1_, mat2_, "_sparse_sparse_matmul");
   TORCH_CHECK(mat1_.dense_dim() == 0 && mat2_.dense_dim() == 0,
               "sparse_sparse_matmul_mps: only scalar values supported (dense_dim == 0)");
@@ -1114,6 +1123,9 @@ Tensor sparse_sparse_matmul_mps(const Tensor& mat1_, const Tensor& mat2_) {
 
 
 Tensor _sparse_sum_backward_mps(const Tensor& grad_, const SparseTensor& input_, IntArrayRef dims_to_sum) {
+  TORCH_CHECK(grad_.is_mps(), "_sparse_sum_backward_mps: expected 'grad_' to be MPS tensor, but got ", grad_.device());
+  TORCH_CHECK(input_.is_mps(), "_sparse_sum_backward_mps: expected 'input_' to be MPS tensor, but got ", input_.device());
+
   if (((grad_.is_sparse() || sparse_csr::is_sparse_compressed(grad_)) && !grad_._nnz()) || !grad_.numel()) {
     return at::zeros_like(input_);
   }
@@ -1236,6 +1248,7 @@ Tensor _sparse_sum_backward_mps(const Tensor& grad_, const SparseTensor& input_,
 
 Tensor index_select_sparse_mps(const Tensor& self_, int64_t dim, const Tensor& index) {
   TORCH_CHECK(self_.is_sparse(), "index_select_sparse_mps: expected a sparse COO tensor");
+  TORCH_CHECK(self_.is_mps(), "index_select_sparse_mps: expected 'self' to be on MPS, got ", self_.device());
   TORCH_CHECK(
       index.dim() == 1 && index.dtype() == at::kLong && index.layout() == at::kStrided,
       "index_select() argument index must be 1-D strided (non-sparse) long-tensor.");

@@ -298,13 +298,8 @@ def clip_grad_value_(
             foreach is None
             and _has_foreach_support(cast(list[Tensor], grads), device=device)
         ) or (foreach and _device_has_foreach_support(device)):
-            if device.type == "cuda":
-                torch._foreach_clamp_(
-                    cast(list[Tensor], grads), min=-clip_value, max=clip_value
-                )
-            else:
-                torch._foreach_clamp_min_(cast(list[Tensor], grads), -clip_value)
-                torch._foreach_clamp_max_(cast(list[Tensor], grads), clip_value)
+            torch._foreach_clamp_min_(cast(list[Tensor], grads), -clip_value)
+            torch._foreach_clamp_max_(cast(list[Tensor], grads), clip_value)
         elif foreach:
             raise RuntimeError(
                 f"foreach=True was passed, but can't use the foreach API on {device.type} tensors"

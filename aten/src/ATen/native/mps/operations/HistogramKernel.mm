@@ -263,11 +263,22 @@ static void histogramdd_out_mps_template(const Tensor& self,
 }
 } // namespace mps
 
+// TODO: Remove once codegen emits device checks for MPS; it only does so for backends with device guards (CUDA, XPU)
+static void check_same_device(const Tensor& input, const Tensor& hist) {
+  TORCH_CHECK(hist.device() == input.device(),
+              "Expected out tensor to have device ",
+              input.device(),
+              ", but got ",
+              hist.device(),
+              " instead");
+}
+
 static void histogramdd_kernel(const Tensor& self,
                                const std::optional<Tensor>& weight,
                                bool density,
                                Tensor& hist,
                                const TensorList& bin_edges) {
+  check_same_device(self, hist);
   mps::histogramdd_out_mps_template<mps::BINARY_SEARCH>(self, weight, density, hist, bin_edges);
 }
 
@@ -277,6 +288,7 @@ static void histogramdd_linear_kernel(const Tensor& self,
                                       Tensor& hist,
                                       const TensorList& bin_edges,
                                       bool local_search) {
+  check_same_device(self, hist);
   if (local_search) {
     // histogramdd codepath: both hist and bin_edges are eventually returned as output,
     // so we'll keep them consistent. CPU accepts half and bfloat16 here, but MPS

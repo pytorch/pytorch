@@ -81,7 +81,6 @@ list(APPEND ATen_CUDA_TEST_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_scan_utils_test.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_allocatorTraceTracker_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_stream_test.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/cuda_tunable_load_results_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_tunable_nearest_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_vectorized_test.cu)
 if(CAFFE2_USE_CUDNN)

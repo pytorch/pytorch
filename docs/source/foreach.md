@@ -147,8 +147,6 @@ requires a list. This keeps signatures descriptive as operand forms evolve.
     mul_
     div
     div_
-    clamp
-    clamp_
     clamp_min
     clamp_min_
     clamp_max

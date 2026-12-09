@@ -26,7 +26,6 @@ enum class MacOSVersion : uint32_t {
   MACOS_15_2,
   MACOS_26_0,
   MACOS_26_2,
-  MACOS_26_3,
   MACOS_26_4,
   MACOS_27_0,
   MACOS_27_0_1,

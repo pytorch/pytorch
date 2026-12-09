@@ -104,16 +104,6 @@ class CuptiActivityApi {
   std::atomic<uint32_t> tearingDown_{0};
   std::atomic<bool> externalCorrelationEnabled_{false};
   std::atomic<bool> cudaEventActivityEnabled_{false};
-  // The process that first enabled CUPTI activities. CUPTI state belongs to
-  // one process: a child of fork() gets a copy of this object but not CUPTI's
-  // threads, and it cannot use CUDA.
-  std::atomic<int32_t> cuptiPid_{0};
-
-  // True in a child of fork() of the process that enabled CUPTI. There a
-  // CUPTI flush or finalize waits forever for a CUPTI thread.
-  bool inForkedChild() const;
-  // cuptiActivityFlushAll, skipped in a forked child.
-  void flushCupti(uint32_t flag);
 
   int processActivitiesForBuffer(
       uint8_t* buf,

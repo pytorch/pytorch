@@ -1,11 +1,10 @@
 # mypy: allow-untyped-defs
 r"""
-This package adds support for the XPU backend, enabling PyTorch to run on Intel GPUs.
+This package introduces support for the XPU backend, specifically tailored for
+Intel GPU optimization.
 
-It is lazily initialized, so you can always import it and use
+This package is lazily initialized, so you can always import it, and use
 :func:`is_available()` to determine if your system supports XPU.
-
-:ref:`xpu-guide` has more details about working with XPU.
 """
 
 from __future__ import annotations

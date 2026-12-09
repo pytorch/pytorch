@@ -227,6 +227,12 @@ if [[ -d "${HF_CACHE}" ]]; then
 fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
+  if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+    # Default shards include CUTLASS tests, but test jobs skip submodule checkout.
+    git submodule update --init --depth 1 third_party/cutlass
+    export TORCHINDUCTOR_CUTLASS_DIR
+    TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass")
+  fi
   if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
     export HIP_VISIBLE_DEVICES=0
   else
@@ -460,14 +466,14 @@ test_editable() {
   python -m pip uninstall -y torch
   git submodule sync && git submodule update --init --recursive
   time WERROR=1 python -m pip install --no-build-isolation --no-deps -v -e .
-  print_sccache_stats
+  sccache --show-stats || true
   # From test/, where the checkout is not on sys.path: the Python sources must still come
   # from the checkout and the extension module from the install tree.
   (cd test && python -c 'import os, sys, torch; real = os.path.realpath; print(torch.__file__, torch._C.__file__); sys.exit(0 if real(torch.__file__) == real("../torch/__init__.py") and "/build/install/" in real(torch._C.__file__) else "torch is not installed editable")')
   # Suites that resolve installed files (helpers, cpp_extension, package data) plus the
-  # public-API import sweep. test_fx (torchbind test library) and test_license (dist-info
-  # licenses) exercise the lookups fixed for #195891 but would not fail if they regressed:
-  # find_library_location falls back to build/lib and the dist-info test skips itself.
+  # public-API import sweep. test_fx and test_license are here for #195891: the torchbind
+  # library is still found only through the build/lib fallback and the dist-info license
+  # test skips itself, so both start testing the layout once that issue is fixed.
   # The list is the point of the job, so TD must not trim it.
   export NO_TD=1
   time python test/run_test.py --include \

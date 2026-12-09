@@ -4,7 +4,7 @@ name: Populate ClickHouse Owners
 on:
   pull_request:
     paths:
-      - OWNERSHIP.yaml
+      - CODEOWNERS
       - .github/workflows/populate-clickhouse-owners.yml
       - scripts/codeowners/**
       - torch/testing/_internal/torchci/populate_clickhouse_owners.py

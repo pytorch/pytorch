@@ -33,6 +33,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
+    TEST_XPU,
     TestCase,
     xfailIfNoAcceleratorTriton,
 )
@@ -468,7 +469,7 @@ class TestAnalysis(TestCase):
         ):
             main()
 
-    @skipIf(not has_supported_gpu(), "Requires SM80 or XPU")
+    @skipIf(not (SM80OrLater or TEST_XPU), "Requires SM80 or XPU")
     def test_augment_trace_helper_unit(self):
         js = json.loads(example_profile)
         out_profile = _augment_trace_helper(js)

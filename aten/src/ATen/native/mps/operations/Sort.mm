@@ -596,6 +596,7 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
   TORCH_CHECK_NOT_IMPLEMENTED(supportedFloatingType(self) || isIntegralType(self.scalar_type(), /*includeBool=*/false),
                               "median_mps not implemented for ",
                               self.scalar_type());
+  checkDeviceType("median", {values, indices}, self.device().type());
   checkScalarType("median", {indices, "indices", 1}, kLong);
   checkSameType("median", {values, "values", 0}, {self, "self", 2});
 

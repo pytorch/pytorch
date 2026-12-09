@@ -1636,16 +1636,6 @@
       "Hints": []
     }
   ],
-  "GB8455": [
-    {
-      "Gb_type": "method-wrapper comparison with undecidable identity",
-      "Context": "{self} {op} {other}",
-      "Explanation": "Dynamo cannot tell at trace time whether the two method-wrappers share the descriptor and the bound object.",
-      "Hints": [
-        "This graph break may be difficult to debug. Please report an issue to PyTorch for assistance."
-      ]
-    }
-  ],
   "GB0095": [
     {
       "Gb_type": "Set Exception object `__traceback__` attribute to not-`None`",

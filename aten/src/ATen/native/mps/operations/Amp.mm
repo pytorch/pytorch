@@ -28,6 +28,7 @@ static void _amp_non_finite_check_and_unscale_mps_single_impl(const Tensor& scal
   if (scaled_grad.numel() == 0) {
     return;
   }
+  TORCH_CHECK(scaled_grad.is_mps(), "Tensor is not on the MPS device.");
   TORCH_CHECK(std::in_range<uint32_t>(scaled_grad.numel()), "scaled_grad is too large");
   auto stream = getCurrentMPSStream();
   auto device = MPSDevice::getInstance()->device();
@@ -77,6 +78,8 @@ void _amp_foreach_non_finite_check_and_unscale_mps_(at::TensorList self,
   if (self.size() == 0) {
     return;
   }
+  TORCH_CHECK(inv_scale.is_mps(), "inv_scale must be a MPS tensor.");
+  TORCH_CHECK(found_inf.is_mps(), "found_inf must be a MPS tensor.");
   TORCH_CHECK(inv_scale.numel() == 1, "inv_scale must be a 1-element tensor.");
   TORCH_CHECK(found_inf.numel() == 1, "found_inf must be a 1-element tensor.");
   TORCH_CHECK(inv_scale.scalar_type() == at::ScalarType::Float, "inv_scale must be a float tensor.");
@@ -87,13 +90,17 @@ void _amp_foreach_non_finite_check_and_unscale_mps_(at::TensorList self,
   // Prepare a vector of tensor lists.
   std::vector<std::vector<at::Tensor>> tensor_lists;
   if (can_use_fast_route(self)) {
+    TORCH_CHECK(self[0].is_mps(), "scaled_grads must be MPS tensors.");
     tensor_lists.emplace_back(self.vec());
   } else {
     tensor_lists.resize(1);
     tensor_lists[0].reserve(self.size());
+    auto expected_device = self[0].device();
     const auto expected_dtype = self[0].scalar_type();
     for (const at::Tensor& t : self) {
       // Ensure that GradScaler has filtered by device, layout, and dtype.
+      TORCH_CHECK(t.is_mps(), "one of scaled_grads was not a MPS tensor.");
+      TORCH_CHECK(t.device() == expected_device, "scaled_grads must be on the same device.");
       TORCH_CHECK(t.layout() == at::kStrided, "one of scaled_grads was not a strided tensor.");
       if (!t.is_non_overlapping_and_dense() || t.scalar_type() != expected_dtype) {
         // Fall back to the single-tensor implementation

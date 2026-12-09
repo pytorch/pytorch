@@ -84,6 +84,7 @@ from .dicts import (
     DictItemsVariable,
     DictKeysVariable,
     DictValuesVariable,
+    DictViewVariable,
     DunderDictVariable,
     MappingProxyVariable,
     NNModuleHooksDictVariable,

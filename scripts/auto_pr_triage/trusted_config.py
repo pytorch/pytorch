@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
+from codepath_owners import parse_rules
 from identifiers import TEAM_OWNER_ID_RE, USER_HANDLE_RE
 
 
-OWNERSHIP_PATH = "OWNERSHIP.yaml"
+CODEPATH_OWNERS_PATH = "CODEOWNERS"
 EXTRA_OWNERSHIP_METADATA_PATH = ".github/auto-pr-triage/extra_ownership_metadata.json"
 TEAM_MEMBERS_PATH = ".github/auto-pr-triage/team_members.json"
-MAX_OWNERSHIP_BYTES = 3_000_000
+MAX_CODEPATH_OWNERS_BYTES = 3_000_000
 MAX_CONFIG_BYTES = 1_000_000
 
 
@@ -78,54 +78,25 @@ def _decode_document(*, text: str, path: str) -> dict[str, Any]:
 def load_codepath_owners(
     *, repository_root: Path, repo: str, ref: str
 ) -> dict[str, Any]:
-    """Load OWNERSHIP.yaml's active path rules in CODEOWNERS order.
+    """Load the repository's CODEOWNERS rules, skipping lines the parser rejects.
 
-    The last matching rule decides a path's owners, as in the generated
-    CODEOWNERS; ordered_groups gives both the same order. Quiet paths (no
-    handles) are left out, like the commented lines CODEOWNERS renders for them.
+    GitHub skips invalid CODEOWNERS lines and applies the rest, so this does too
+    (for example an email owner, which GitHub accepts but cannot be mapped to a
+    login); the skipped lines are returned as parse_diagnostics.
     """
-
-    # Imported here because it needs PyYAML, which only jobs that load ownership
-    # install; the apply job imports this module for team rosters alone.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codeowners"))
-    from generate_codeowners import GITHUB_LABELS, ordered_groups, parse_ownership
 
     text, source = _load_document(
         repository_root=repository_root,
         repo=repo,
         ref=ref,
-        path=OWNERSHIP_PATH,
-        max_bytes=MAX_OWNERSHIP_BYTES,
+        path=CODEPATH_OWNERS_PATH,
+        max_bytes=MAX_CODEPATH_OWNERS_BYTES,
     )
-    # OWNERSHIP.yaml is validated as the lint validates it, which checks its
-    # label_parents against the labels on GitHub.
-    labels, _ = _load_document(
-        repository_root=repository_root,
-        repo=repo,
-        ref=ref,
-        path=GITHUB_LABELS,
-        max_bytes=MAX_CONFIG_BYTES,
+    diagnostics: list[dict[str, Any]] = []
+    rules = parse_rules(
+        contents=text, blob_sha=source["blob_sha"], diagnostics=diagnostics
     )
-    try:
-        github_labels = set(json.loads(labels))
-        sections = ordered_groups(parse_ownership(text, github_labels=github_labels))
-    except ValueError as exc:
-        raise RuntimeError(f"{OWNERSHIP_PATH} is invalid: {exc}") from exc
-    rules = [
-        {
-            "pattern": rule.path,
-            "owners": list(dict.fromkeys(f"@{h}".casefold() for h in rule.notify)),
-            "group": group.name,
-            "review_request": group.review_request,
-        }
-        for _, groups in sections
-        for group in groups
-        for rule in group.paths
-        if rule.notify
-    ]
-    if not all(USER_HANDLE_RE.fullmatch(o) for r in rules for o in r["owners"]):
-        raise RuntimeError(f"{OWNERSHIP_PATH} has an invalid owner handle")
-    return {"source": source, "rules": rules}
+    return {"source": source, "rules": rules, "parse_diagnostics": diagnostics}
 
 
 def load_extra_ownership_metadata(

@@ -85,7 +85,7 @@ test_failures = {
     # by-value fallback is dill-specific, so the test still passes where the
     # graph pickler does not go through dill.
     "test_regional_fallback_by_default_invoke_subgraph": TestFailure(
-        ("cpu", "cuda", "xpu"), is_skip=True
+        ("cpu", "cuda"), is_skip=True
     ),
     # This manually constructs an FX graph with an OpOverloadPacket target to
     # cover a legacy lowering table entry, which is outside the subprocess

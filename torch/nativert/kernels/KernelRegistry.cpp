@@ -635,9 +635,7 @@ REGISTER_CPU_KERNEL("torch.ops.aten.sub.Tensor", aten_sub_Tensor, {
   const auto& in0_t = KernelInput(0).toTensor();
   const auto& in1_t = KernelInput(1).toTensor();
   const auto alpha = KernelInput(2).toScalar();
-  if (KernelOutput(0).isNone() ||
-      KernelOutput(0).toTensor().scalar_type() !=
-          at::native::result_type(in0_t, in1_t)) {
+  if (KernelOutput(0).isNone()) {
     KernelOutput(0) = at::cpu::sub(in0_t, in1_t, alpha);
     return;
   }
@@ -651,9 +649,7 @@ REGISTER_CPU_KERNEL("torch.ops.aten.sub.Scalar", aten_sub, {
   const auto& in1_t =
       at::native::wrapped_scalar_tensor(KernelInput(1).toScalar());
   const auto alpha = KernelInput(2).toScalar();
-  if (KernelOutput(0).isNone() ||
-      KernelOutput(0).toTensor().scalar_type() !=
-          at::native::result_type(in0_t, in1_t)) {
+  if (KernelOutput(0).isNone()) {
     KernelOutput(0) = at::cpu::sub(in0_t, in1_t, alpha);
     return;
   }

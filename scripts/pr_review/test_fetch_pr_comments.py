@@ -481,9 +481,8 @@ class TestEarlierAutomatedFindings(unittest.TestCase):
         self.assertEqual(fpc.MARKER, post_review.MARKER)
         self.assertEqual(fpc.TOO_LARGE_TAG, post_review.TOO_LARGE_TAG)
         self.assertEqual(fpc.REVIEW_AUTHOR, post_review.DEFAULT_AUTHOR)
-        self.assertEqual(fpc.REVIEW_AUTHORS, post_review.AUTHORS)
 
-    def test_the_author_override_adds_a_login(self):
+    def test_the_author_follows_post_reviews_override(self):
         app = "review-app[bot]"
         api = FakeApi(
             reviews=[ours(), {**ours(rid=60), "user": user(app, "Bot")}],
@@ -496,38 +495,8 @@ class TestEarlierAutomatedFindings(unittest.TestCase):
             out = fpc.collect(api, REPO, PR)
         self.assertEqual(
             [(i["id"], i["author"], i["role"]) for i in out["items"]],
-            [
-                (60, app, fpc.AUTOMATED),
-                (10, fpc.REVIEW_AUTHOR, fpc.AUTOMATED),
-                (11, app, fpc.AUTOMATED),
-            ],
+            [(60, app, fpc.AUTOMATED), (11, app, fpc.AUTOMATED)],
         )
-
-    def test_reviews_by_either_login_are_this_workflows(self):
-        """Reviews come from either login. The latest by id is the verdict
-        whichever posted it, and the findings of both stay automated."""
-        old, new = fpc.REVIEW_AUTHORS
-        for first, second in ((old, new), (new, old)):
-            with self.subTest(first=first, second=second):
-                api = FakeApi(
-                    reviews=[
-                        {**ours(rid=50), "user": user(first, "Bot")},
-                        {**ours(rid=60), "user": user(second, "Bot")},
-                    ],
-                    inline=[
-                        comment(first, kind="Bot", id=10, pull_request_review_id=50),
-                        comment(second, kind="Bot", id=11, pull_request_review_id=60),
-                    ],
-                )
-                out = fpc.collect(api, REPO, PR)
-                self.assertEqual(
-                    [(i["id"], i["author"], i["role"]) for i in out["items"]],
-                    [
-                        (60, second, fpc.AUTOMATED),
-                        (10, first, fpc.AUTOMATED),
-                        (11, second, fpc.AUTOMATED),
-                    ],
-                )
 
     def test_older_verdicts_stay_out_even_from_a_user_account(self):
         acct = "review-user"

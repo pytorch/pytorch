@@ -127,6 +127,7 @@ static void cholesky_stub_impl(const Tensor& out, const Tensor& info, bool upper
 
 static Tensor& cholesky_inverse_kernel_impl_mps(Tensor& result, Tensor& infos, bool upper) {
   using namespace mps;
+  TORCH_CHECK(result.is_mps(), "Output tensor is not MPS");
   TORCH_CHECK(result.scalar_type() == kFloat, "cholesky_inverse: MPS only supports float type!");
 
   infos.zero_();

@@ -4,7 +4,6 @@
 #include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSStream.h>
 #include <ATen/native/mps/MPSGraphSequoiaOps.h>
-#include <ATen/native/mps/operations/GemmHeuristics.h>
 #include <c10/util/env.h>
 
 namespace at::mps {
@@ -20,7 +19,6 @@ MPSDevice::~MPSDevice() {
 }
 
 MPSDevice::MPSDevice() : _mtl_device(nil) {
-  native::mps::validate_builtin_tuning();
   // MPS backend requires macOS 15.0+, leave device nil on older OSes so that MPS is reported
   // as unavailable and empty_mps raises MPS_ERROR_RUNTIME_TOO_LOW instead of crashing later.
   // Use the member function, as is_macos_at_least() would recurse into getInstance()
@@ -47,7 +45,6 @@ bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
   static bool _macos_15_2_plus = is_os_version_at_least(15, 2);
   static bool _macos_26_0_plus = is_os_version_at_least(26, 0);
   static bool _macos_26_2_plus = is_os_version_at_least(26, 2);
-  static bool _macos_26_3_plus = is_os_version_at_least(26, 3);
   static bool _macos_26_4_plus = is_os_version_at_least(26, 4);
   static bool _macos_27_0_plus = is_os_version_at_least(27, 0);
   static bool _macos_27_0_1_plus = is_os_version_at_least(27, 0, 1);
@@ -63,8 +60,6 @@ bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
       return _macos_26_0_plus;
     case MacOSVersion::MACOS_26_2:
       return _macos_26_2_plus;
-    case MacOSVersion::MACOS_26_3:
-      return _macos_26_3_plus;
     case MacOSVersion::MACOS_26_4:
       return _macos_26_4_plus;
     case MacOSVersion::MACOS_27_0:

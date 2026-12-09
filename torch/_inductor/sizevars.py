@@ -1,10 +1,9 @@
 # mypy: allow-untyped-defs
-import contextlib
 import dataclasses
 import functools
 import itertools
 import logging
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, cast
 
 import sympy
@@ -26,7 +25,6 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
-    _is_wide_add,
     FloorDiv,
     Max,
     Min,
@@ -317,11 +315,6 @@ class SizeVarAllocator:
         self._optimization_hint_cache = self._lru_cache(
             self._optimization_hint_uncached
         )
-        # Set by optimization_hint_overrides(); the key is the same values, hashable.
-        self._optimization_hint_overrides: dict[sympy.Symbol, int] | None = None
-        self.optimization_hint_overrides_key: (
-            frozenset[tuple[sympy.Symbol, int]] | None
-        ) = None
         self.stride_vars = self.make_stride_vars_cache()
         self.simplify_with_ranges = self.make_simplify_with_ranges_cache()
         self._simplify_loops = self.make_simplify_loops_cache()
@@ -685,8 +678,7 @@ class SizeVarAllocator:
         self, numerator: Expr, denominator: Expr | int
     ) -> bool:
         """
-        Return whether the numerator is provably an integer multiple of the denominator.
-        This does not establish ordering, positivity, or a nonzero denominator.
+        Return a bool indicating if it is sound to optimize for the numerator being a multiple of the denominator.
         """
         # Use cheap structural equality, not statically_known_equals —
         # the latter constructs sympy.Eq(wide, wide) which has measurable
@@ -709,51 +701,15 @@ class SizeVarAllocator:
         ):
             return False
 
-        def is_integer_quotient(quotient: sympy.Basic) -> bool:
-            # SymPy can report integer=True for expressions with fractional
-            # coefficients. Do not let that certify a half-multiple as divisible.
-            return quotient.is_integer is True and all(
-                coefficient.q == 1 for coefficient in quotient.atoms(sympy.Rational)
-            )
-
-        quotient = numerator / denominator
-        if is_integer_quotient(quotient):
-            return True
-
-        def gcd_matches_denominator(gcd: sympy.Basic) -> bool:
-            # Check only whether the nontrivial GCD equals denominator or its
-            # negation. Polynomial GCD may normalize H=2048-u to -H.
+        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
             return gcd != 1 and (
-                gcd == denominator
-                or gcd == -denominator
-                or self.simplify(gcd - denominator) == 0
-                or self.simplify(gcd + denominator) == 0
+                gcd == denominator or self.simplify(gcd - denominator) == 0
             )
-
-        def proves_integer_multiple(gcd: sympy.Basic) -> bool:
-            # 1. Check whether the GCD equals denominator or -denominator.
-            # 2. Prove that numerator / denominator is integer.
-            # Together, these prove numerator = k * denominator for an integer k,
-            # not numerator == denominator. Matching the GCD alone is insufficient
-            # because polynomial GCD can also match for a half-multiple like H/2.
-            if not gcd_matches_denominator(gcd):
-                return False
-            # A sum of integer multiples is an integer multiple. Check each term
-            # cheaply before considering polynomial cancellation of the whole sum.
-            if all(
-                is_integer_quotient(term / denominator)
-                for term in sympy.Add.make_args(numerator)
-            ):
-                return True
-            # Avoid expensive cancellation for unresolved sums with many terms.
-            if _is_wide_add(numerator) or _is_wide_add(denominator):
-                return False
-            return is_integer_quotient(sympy.cancel(quotient))
 
         try:
-            if proves_integer_multiple(simple_floordiv_gcd(numerator, denominator)):
+            if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
                 return True
-            if proves_integer_multiple(safe_gcd(numerator, denominator)):
+            if gcd_covers_denominator(safe_gcd(numerator, denominator)):
                 return True
         except sympy.PolynomialError:
             pass
@@ -1205,8 +1161,7 @@ class SizeVarAllocator:
 
         Inside torch.fx.experimental._size_hinting.consistent_hints(), hints
         are computed from one shared per-symbol assignment; see
-        ConsistentHintState. Inside optimization_hint_overrides(), the given
-        symbols take the given values.
+        ConsistentHintState.
 
         Special cases:
         - Complex numbers (containing sympy.I): raises an error since tensor
@@ -1214,12 +1169,6 @@ class SizeVarAllocator:
         - Infinity (int_oo, sympy.oo): returns sys.maxsize.
         - NaN (sympy.nan): returns the fallback value.
         """
-        overrides = self._optimization_hint_overrides
-        if overrides is not None and isinstance(expr, Expr):
-            # Expand precomputed sizes and apply the shape env's replacements first,
-            # so that the overrides (keyed by canonical symbols) reach every symbol.
-            expanded = sympy_subs(expr, self.inv_precomputed_replacements)
-            expr = expanded.xreplace(self.replacements).xreplace(overrides)
         state = _current_consistent_hints()
         if state is not None and state.shape_env is self.shape_env:
             # Hints differ inside this ShapeEnv's context, so skip the cache.
@@ -1227,32 +1176,6 @@ class SizeVarAllocator:
                 self.shape_env, expr, self.inv_precomputed_replacements, fallback
             )
         return self._optimization_hint_cache(expr, fallback)
-
-    @contextlib.contextmanager
-    def optimization_hint_overrides(
-        self, values: dict[sympy.Symbol, int] | None
-    ) -> Iterator[None]:
-        """Context manager: inside `with sizevars.optimization_hint_overrides(values):`,
-        optimization_hint first replaces each symbol in values by its value, then
-        computes the hint of the result as usual (None: no override). For heuristics
-        that should target other sizes than the example inputs'. Guards, guarding
-        hints and replace_backed_symbols_with_hints are unaffected, so the generated
-        code stays correct for every input."""
-        previous = (
-            self._optimization_hint_overrides,
-            self.optimization_hint_overrides_key,
-        )
-        self._optimization_hint_overrides = values
-        self.optimization_hint_overrides_key = (
-            None if values is None else frozenset(values.items())
-        )
-        try:
-            yield
-        finally:
-            (
-                self._optimization_hint_overrides,
-                self.optimization_hint_overrides_key,
-            ) = previous
 
     def _optimization_hint_uncached(
         self, expr: Expr | int, fallback: int | None

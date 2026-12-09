@@ -92,38 +92,6 @@ def get_visible_devices_env_var(gpu_type: str | None = None) -> str:
     return _visible_device_env_var_maps[gpu_type]
 
 
-def _visible_devices_env_vars(gpu_type: str) -> tuple[str, ...]:
-    """
-    The env vars that select the devices a process sees, in the order they are read.
-    On ROCm, HIP reads CUDA_VISIBLE_DEVICES only when HIP_VISIBLE_DEVICES is unset,
-    and torch's device count ignores CUDA_VISIBLE_DEVICES when ROCR_VISIBLE_DEVICES
-    is set, so a subprocess pinned through CUDA_VISIBLE_DEVICES alone can still see
-    every device. Both index the devices ROCR_VISIBLE_DEVICES leaves.
-    """
-    env_var = get_visible_devices_env_var(gpu_type)
-    if gpu_type == "cuda" and torch.version.hip:
-        return ("HIP_VISIBLE_DEVICES", env_var)
-    return (env_var,)
-
-
-def _parse_visible_devices_env(
-    env_var: str, value: str, gpu_type: str
-) -> Sequence[int | str]:
-    items = value.split(",")
-    try:
-        return [int(d) for d in items]
-    except ValueError:
-        pass
-
-    if gpu_type == "cuda":
-        prefixes = ("GPU-",) if torch.version.hip else ("GPU-", "MIG-")
-        for prefix in prefixes:
-            if all(d.startswith(prefix) and len(d) > len(prefix) for d in items):
-                return items
-
-    raise ValueError(f"{env_var}={value!r} does not list device indices or GPU UUIDs")
-
-
 autotuning_log = getArtifactLogger(__name__, "autotuning")
 
 
@@ -232,7 +200,7 @@ class TuningProcess:
                     return
                 results.put((result, None))
 
-    def __init__(self, device: int | str | None):
+    def __init__(self, device: int | None):
         self.device = device
         self.start()
 
@@ -279,8 +247,7 @@ class TuningProcess:
             ),
         }
         if self.device is not None:
-            for env_var in _visible_devices_env_vars(get_gpu_type()):
-                env[env_var] = str(self.device)
+            env[get_visible_devices_env_var()] = str(self.device)
         self.process = subprocess.Popen(
             cmd,
             env=env,
@@ -441,7 +408,7 @@ class TuningPoolBase:
         self.executor = executor_cls(max_workers=len(self.devices))
 
     @staticmethod
-    def get_device_list() -> Sequence[int | str | None]:
+    def get_device_list() -> Sequence[int | None]:
         """
         Gather the list of devices to be used in the pool.
         """
@@ -452,16 +419,11 @@ class TuningPoolBase:
         gpu_type = get_gpu_type()
         device_interface = get_interface_for_device(gpu_type)
         count = device_interface.device_count()
+        visible_devices_env_var = get_visible_devices_env_var(gpu_type)
 
         # If the user specified the visible devices in the env, use those.
-        for visible_devices_env_var in _visible_devices_env_vars(gpu_type):
-            # HIP ignores an empty HIP_VISIBLE_DEVICES and reads CUDA_VISIBLE_DEVICES.
-            value = os.environ.get(visible_devices_env_var)
-            if not value:
-                continue
-            devices = _parse_visible_devices_env(
-                visible_devices_env_var, value, gpu_type
-            )
+        if visible_devices_env_var in os.environ:
+            devices = [int(d) for d in os.environ[visible_devices_env_var].split(",")]
             if not len(devices) <= count:
                 raise AssertionError(
                     f"{visible_devices_env_var} specifies {len(devices)} devices, "
@@ -580,16 +542,6 @@ class TuningThreadPool(TuningPoolBase):
     - Thread-safe device locking instead of process isolation
     """
 
-    @staticmethod
-    def get_device_list() -> Sequence[int | None]:
-        """
-        set_device in this process takes an ordinal among the visible devices, not
-        the id a visible-devices variable names, which only a subprocess can use.
-        """
-        if not config.autotune_multi_device:
-            return [None]
-        return list(range(get_interface_for_device(get_gpu_type()).device_count()))
-
     def __init__(self) -> None:
         """
         Initialize the thread pool with per-device locks.
@@ -597,14 +549,11 @@ class TuningThreadPool(TuningPoolBase):
         super().__init__(_AutotuneThreadPoolExecutor)
 
         # Create locks for thread-safe device access
-        self.device_locks: dict[int | None, threading.Lock] = {}
+        self.device_locks = {device: threading.Lock() for device in self.devices}
 
         # Track which device each thread should use
         self.device_queue: queue.Queue[int | None] = queue.Queue()
         for device in self.devices:
-            if isinstance(device, str):
-                raise AssertionError(f"Expected device ordinal or None, got {device!r}")
-            self.device_locks[device] = threading.Lock()
             self.device_queue.put(device)
 
     def target(self, choice: TritonTemplateCaller) -> float:
@@ -926,7 +875,7 @@ class _TestBenchmarkRequest(BenchmarkRequest):
     def __init__(
         self,
         result: float = 0.0,
-        device: int | str | None = None,
+        device: int | None = None,
         sleep: float | None = None,
         exc: Exception | None = None,
         crash: bool = False,

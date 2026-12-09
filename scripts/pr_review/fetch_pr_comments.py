@@ -88,10 +88,9 @@ NON_HUMAN_LOGINS = frozenset(
     {"facebook-github-bot", "pytorch-bot", "pytorchbot", "pytorchmergebot"}
 )
 # How post_review.py marks this workflow's reviews: their author and the first
-# line of their body. Pinned to post_review.py's values by a test; the
-# REVIEW_AUTHOR environment variable adds a login, as it does there.
+# line of their body. Pinned to post_review.py's values by a test; the author
+# can be overridden by the same REVIEW_AUTHOR environment variable.
 REVIEW_AUTHOR = "github-actions[bot]"
-REVIEW_AUTHORS = (REVIEW_AUTHOR, "pytorch-pr-review[bot]")
 MARKER = "<!-- hardened-pr-review -->"
 # A line of post_review.py's too-large notice, which reviewed nothing, so the
 # verdict before it stays the latest. Model text cannot forge it (`<` escaped).
@@ -287,11 +286,11 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
         "review": paginate(api, f"repos/{repo}/pulls/{pr}/reviews"),
         "review_comment": paginate(api, f"repos/{repo}/pulls/{pr}/comments"),
     }
-    bots = {*REVIEW_AUTHORS, os.environ.get("REVIEW_AUTHOR", REVIEW_AUTHOR)}
+    bot = os.environ.get("REVIEW_AUTHOR", REVIEW_AUTHOR)
     marked = [
         r
         for r in sources["review"]
-        if (r.get("user") or {}).get("login") in bots
+        if (r.get("user") or {}).get("login") == bot
         and (r.get("body") or "").startswith(MARKER)
     ]
     ours = {r.get("id") for r in marked}
@@ -333,15 +332,14 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
     for kind, raw in sources.items():
         for obj in raw:
             limit = MAX_BODY
-            poster = (obj.get("user") or {}).get("login")
             if obj is latest:
-                login, role, limit = poster, AUTOMATED, MAX_REVIEW_BODY
+                login, role, limit = bot, AUTOMATED, MAX_REVIEW_BODY
             elif (
                 kind == "review_comment"
-                and poster in bots
+                and (obj.get("user") or {}).get("login") == bot
                 and obj.get("pull_request_review_id") in ours
             ):
-                login, role = poster, AUTOMATED
+                login, role = bot, AUTOMATED
             elif kind == "review" and obj.get("id") in ours:
                 continue  # an older verdict, superseded by the latest
             else:

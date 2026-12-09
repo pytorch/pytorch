@@ -2624,30 +2624,6 @@ class ByteArrayVariable(VariableTracker):
             raise_observed_exception(type(e), tx, args=list(e.args))
         return ConstantVariable.create(result)
 
-    def _bytearray_byte_method(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
-        # Shared by bytearray.append/remove: both take one byte through
-        # PyNumber_Index and raise ValueError for a bad or missing byte.
-        if not self.is_mutable():
-            return None
-        item = pynumber_index(tx, args[0])
-        if not item.is_python_constant():
-            return None
-        new_data = bytearray(self.data)
-        try:
-            getattr(new_data, name)(item.as_python_constant())
-        except ValueError as e:
-            raise_observed_exception(ValueError, tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
-        # New buffer: do not mutate a sourced live object during tracing.
-        self.data = new_data
-        return ConstantVariable.create(None)
-
     def bytearray_append(
         self,
         tx: "InstructionTranslatorBase",
@@ -2655,7 +2631,20 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         # bytearray_append_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
-        return self._bytearray_byte_method(tx, "append", args, kwargs)
+        if not self.is_mutable():
+            return None
+        item = pynumber_index(tx, args[0])
+        if not item.is_python_constant():
+            return None
+        new_data = bytearray(self.data)
+        try:
+            new_data.append(item.as_python_constant())
+        except ValueError as e:
+            raise_observed_exception(ValueError, tx, args=list(e.args))
+        tx.output.side_effects.mutation(self)
+        # New buffer: do not mutate a sourced live object during tracing.
+        self.data = new_data
+        return ConstantVariable.create(None)
 
     def bytearray_extend(
         self,
@@ -2763,35 +2752,6 @@ class ByteArrayVariable(VariableTracker):
         tx.output.side_effects.mutation(self)
         self.data = new_data
         return ConstantVariable.create(result)
-
-    def bytearray_remove(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
-        # bytearray_remove_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
-        # An unbound call on a bytearray subclass, bytearray.remove(sub, x),
-        # reaches here with a UserDefinedObjectVariable, which has no data:
-        # decline so it runs in eager.
-        if not isinstance(self, ByteArrayVariable):
-            return None
-        return self._bytearray_byte_method(tx, "remove", args, kwargs)
-
-    def bytearray_clear(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
-        # bytearray_clear_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
-        # Unbound subclass call: see bytearray_remove.
-        if not isinstance(self, ByteArrayVariable) or not self.is_mutable():
-            return None
-        tx.output.side_effects.mutation(self)
-        # New buffer: do not mutate a sourced live object during tracing.
-        self.data = bytearray()
-        return ConstantVariable.create(None)
 
     def bytearray_join(
         self,
@@ -3078,8 +3038,6 @@ class ByteArrayVariable(VariableTracker):
         "extend": Method(bytearray_extend),
         "insert": Method(bytearray_insert),
         "pop": Method(bytearray_pop),
-        "remove": Method(bytearray_remove),
-        "clear": Method(bytearray_clear),
         "join": Method(bytearray_join),
         "upper": Method(bytearray_upper),
         "lower": Method(bytearray_lower),
