@@ -151,8 +151,8 @@ struct ExpandableSegment {
         // 2MB for small pool, 20MB for large pool
         segment_size_(segment_size) {
     const auto device_total =
-      c10::xpu::get_raw_device(device)
-        .get_info<sycl::info::device::global_mem_size>();
+        c10::xpu::get_raw_device(device)
+            .get_info<sycl::info::device::global_mem_size>();
     // The extra 1/8 allows flexibility for remapping or moving pages within the
     // segment when unmapping earlier regions.
     constexpr float kVirtualMemOversubscriptFactor = 1.125f; // 1 + 1/8
@@ -2241,16 +2241,16 @@ class DeviceCachingAllocator {
     }
 
     const auto device_total =
-      xpu::get_raw_device(device_index)
-        .get_info<sycl::info::device::global_mem_size>();
+        xpu::get_raw_device(device_index)
+            .get_info<sycl::info::device::global_mem_size>();
     return static_cast<double>(allowed_memory_maximum) /
         static_cast<double>(device_total);
   }
 
   void setMemoryFraction(double fraction) {
     const auto device_total =
-      xpu::get_raw_device(device_index)
-        .get_info<sycl::info::device::global_mem_size>();
+        xpu::get_raw_device(device_index)
+            .get_info<sycl::info::device::global_mem_size>();
     allowed_memory_maximum =
         static_cast<size_t>(fraction * static_cast<double>(device_total));
     set_fraction = true;
