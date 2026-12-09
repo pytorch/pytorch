@@ -13452,6 +13452,38 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         self.assertGreater(self._pool_reserved(pool), reserved)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow_nested(self):
+        # An allocation that finds no free block in a no_grow pool goes to the
+        # pool of the enclosing context, as it would without the no_grow one.
+        pool, outer = torch.cuda.MemPool(), torch.cuda.MemPool()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.use_mem_pool(pool):
+            ptr = torch.empty(nelem, device="cuda").data_ptr()
+        reserved = self._pool_reserved(pool)
+
+        with torch.cuda.use_mem_pool(outer):
+            with torch.cuda.use_mem_pool(pool, no_grow=True):
+                hit = torch.empty(nelem, device="cuda")
+                spilled = torch.empty(16 * nelem, device="cuda")
+        self.assertEqual(hit.data_ptr(), ptr)
+        self.assertTrue(self._in_pool(spilled, outer))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+
+        # An enclosing no_grow pool is tried the same way: its free block is
+        # taken, and what it can't serve goes on to the default pool.
+        del spilled
+        outer_reserved = self._pool_reserved(outer)
+        with torch.cuda.use_mem_pool(outer, no_grow=True):
+            with torch.cuda.use_mem_pool(pool, no_grow=True):
+                from_outer = torch.empty(16 * nelem, device="cuda")
+                from_default = torch.empty(32 * nelem, device="cuda")
+        self.assertTrue(self._in_pool(from_outer, outer))
+        self.assertFalse(self._in_pool(from_default, outer))
+        self.assertFalse(self._in_pool(from_default, pool))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+        self.assertEqual(self._pool_reserved(outer), outer_reserved)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     def test_mempool_no_grow_errors(self):
         pool = torch.cuda.MemPool()
         with torch.cuda.use_mem_pool(pool, no_grow=True):
@@ -13459,20 +13491,23 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
             with self.assertRaisesRegex(RuntimeError, "already recording"):
                 with torch.cuda.use_mem_pool(pool):
                     pass
+            self.assertEqual(pool.use_count(), use_count)
         with self.assertRaisesRegex(ValueError, "no_grow does not apply"):
             torch.cuda.use_mem_pool(torch.cuda.HostMemPool(), no_grow=True)
 
-        # On a capturing stream allocations still grow the pool: a graph must
-        # not bake in default-pool memory.
-        nelem = 8 * 1024 * 1024 // 4
-        reserved = self._pool_reserved(pool)
-        x = torch.ones(nelem, device="cuda")
+        # Allocating on a capturing stream raises.
+        x = torch.ones(16, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            with torch.cuda.use_mem_pool(pool, no_grow=True):
+        with self.assertRaisesRegex(RuntimeError, "capturing a CUDA graph"):
+            with torch.cuda.graph(g):
+                with torch.cuda.use_mem_pool(pool, no_grow=True):
+                    x * 2
+        # A capture begun inside the context routes to the graph's pool.
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.use_mem_pool(pool, no_grow=True):
+            with torch.cuda.graph(g):
                 y = x * 2
-        self.assertTrue(self._in_pool(y, pool))
-        self.assertGreater(self._pool_reserved(pool), reserved)
+        self.assertFalse(self._in_pool(y, pool))
         x.fill_(3)
         g.replay()
         self.assertEqual(y, x * 2)

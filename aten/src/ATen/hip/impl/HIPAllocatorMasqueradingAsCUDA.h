@@ -127,11 +127,12 @@ public:
     allocator_->beginAllocateToPool(device, mempool_id, filter);
   }
 
-  void beginAllocateToPoolNoGrow(
+  void beginAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      std::function<bool(hipStream_t)> filter) override {
-    allocator_->beginAllocateToPoolNoGrow(device, mempool_id, filter);
+      std::function<bool(hipStream_t)> filter,
+      bool no_grow) override {
+    allocator_->beginAllocateToPool(device, mempool_id, filter, no_grow);
   }
 
   void endAllocateToPool(
