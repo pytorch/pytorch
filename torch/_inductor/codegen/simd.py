@@ -5251,6 +5251,12 @@ class SIMDScheduling(BaseScheduling):
                     # pyrefly: ignore [bad-assignment]
                     metrics.generated_kernel_count -= discarded
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
+            # The int64 version is valid for every size, so it is the last choice, the
+            # fallback; the int32 version goes first. That is also the common path,
+            # built for the example's sizes, whose memory ConditionalMultiKernel plans
+            # as for a single kernel: int32 inputs keep the performance they have with
+            # the flag off, and inputs past int32 may pay instead, e.g. for an
+            # allocation only the int32 version uses.
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
@@ -5943,6 +5949,7 @@ class SIMDScheduling(BaseScheduling):
         self._apply_combo_kernel_graph_effects(
             kernels[0], node_info.node_schedule, False
         )
+        # The int32 version goes first, as in codegen_node_schedule.
         return src_codes, ConditionalMultiKernel(
             [(sympy.And(*int32_conditions), kernels[0]), (sympy.true, kernels[1])]
         )
@@ -6439,6 +6446,7 @@ class SIMDScheduling(BaseScheduling):
                     node_schedule_map[pn].node_schedule,
                     False,
                 )
+            # The int32 version goes first, as in codegen_node_schedule.
             return src_codes, ConditionalMultiKernel(
                 [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
             )
