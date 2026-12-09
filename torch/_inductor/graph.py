@@ -612,6 +612,9 @@ class GraphLowering(torch.fx.Interpreter):
         ] = []  # This is the linemap used by the profiler to mark custom compiled kernels getting run
         # Used if lowering encounters cases where cudagraphs are not supported
         self.disable_cudagraphs_reason: str | None = None
+        # Whether this graph is compiled to run under CUDA graphs (set by
+        # compile_fx before lowering).
+        self.cudagraphs_enabled: bool = False
         # An as_strided of a graph input that may read outside the input's own
         # elements. AOTI's CUDA graphs copy only those, so
         # aot_inductor.cudagraphs rejects such graphs.
@@ -3342,6 +3345,7 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
+        self.cudagraphs_enabled = parent.cudagraphs_enabled
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 
