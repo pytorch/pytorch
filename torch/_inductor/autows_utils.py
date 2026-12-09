@@ -72,3 +72,16 @@ def has_tile_prefetch_depth() -> bool:
     """Whether Meta Triton autoWS loops accept ``tile_prefetch_depth`` (how many
     tile ids a dynamic persistent loop's owner partition publishes ahead)."""
     return _has_autows_loop_option("tile_prefetch_depth")
+
+
+@functools.cache
+def has_autows_clc() -> bool:
+    """Whether Triton has the AutoWS fixes the CLC persistent schedule relies on:
+    the packed tile-id broadcast with a per-loop ``tile_prefetch_depth``, the
+    per-tile 2-CTA rendezvous, and TMEM loads kept ahead of their accumulator
+    release (``triton.language.clc.AUTOWS_CLC_REVISION >= 1``)."""
+    try:
+        from triton.language import clc
+    except ImportError:
+        return False
+    return getattr(clc, "AUTOWS_CLC_REVISION", 0) >= 1 and has_tile_prefetch_depth()
