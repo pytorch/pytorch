@@ -36,6 +36,17 @@ if sudo -n true 2>/dev/null && [[ -d /var/lib/jenkins/workspace ]]; then
 fi
 
 
+# TEMPORARY diagnostic (throwaway branch): sample container memory at 1 Hz.
+if [[ "${MEM_MONITOR:-}" == "1" ]]; then
+  mkdir -p "$(pwd)/test/test-reports"
+  if [[ -n "${MM_COMPILE_THREADS:-}" ]]; then
+    export TORCHINDUCTOR_COMPILE_THREADS="${MM_COMPILE_THREADS}"
+  fi
+  python3 "$(dirname "${BASH_SOURCE[0]}")/mem_monitor.py" "$(pwd)/test/test-reports" 1 &
+  MEM_MONITOR_PID=$!
+  trap_add "kill ${MEM_MONITOR_PID} 2>/dev/null || true" EXIT
+fi
+
 # Patch numba to avoid CUDA-13 crash, see https://github.com/pytorch/pytorch/issues/162878
 if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
   NUMBA_CUDA_DIR=$(python -c "import os;import numba.cuda; print(os.path.dirname(numba.cuda.__file__))" 2>/dev/null || true)

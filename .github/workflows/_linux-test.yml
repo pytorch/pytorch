@@ -294,6 +294,8 @@ jobs:
           SHARD_NUMBER: ${{ matrix.shard }}
           NUM_TEST_SHARDS: ${{ matrix.num_shards }}
           EXTRA_FLAGS: ${{ matrix.extra_flags || '' }}
+          MEM_MONITOR: ${{ matrix.mem_monitor && '1' || '' }}
+          MM_COMPILE_THREADS: ${{ matrix.compile_threads || '' }}
           OP_BENCHMARK_TESTS: ${{ matrix.op_benchmark_tests }}
           REENABLED_ISSUES: ${{ steps.keep-going.outputs.reenabled-issues }}
           CONTINUE_THROUGH_ERROR: ${{ inputs.force-keep-going && '1' || steps.keep-going.outputs.keep-going }}
