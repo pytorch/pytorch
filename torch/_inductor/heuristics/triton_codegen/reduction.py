@@ -579,8 +579,10 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         # On huge grids, offer one body-specific alternative to avoid expensive
         # cross-warp reductions or to pack several simple rows per CTA. Keep
         # this max-autotune-only because similarly sized bodies can disagree.
+        # These configs carry no YBLOCK, so skip 2D (y) tiled reductions.
         blackwell_huge_x_inner = (
             max_autotune_enabled
+            and "y" not in size_hints
             and reduction_hint == ReductionHint.INNER
             and triton_meta["device"].type == "cuda"
             and torch.version.hip is None

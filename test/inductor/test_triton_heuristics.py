@@ -19,7 +19,8 @@ import sympy
 import torch
 from torch._dynamo.testing import rand_strided
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
-from torch._inductor.utils import clone_preserve_strides
+from torch._inductor.utils import clone_preserve_strides, run_and_get_code
+from torch.testing._internal.common_cuda import SM100OrLater
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -1207,6 +1208,39 @@ class TestTritonHeuristics(TestCase):
         self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
         self.assertNotIn((1, 1), config_values(14, 3, 4))
         self.assertNotIn((4, 8), config_values(14, 3, 4))
+
+        # The candidates carry no YBLOCK, so 2D (y) tiled reductions skip them.
+        for num_load, num_store, num_reduction in ((18, 22, 11), (13, 2, 1), (2, 2, 2)):
+            configs = _persistent_reduction_configs(
+                size_hints={"y": 32, "x": 262144, "r0_": 128},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta={
+                    "max_autotune": True,
+                    "num_load": num_load,
+                    "num_store": num_store,
+                    "num_reduction": num_reduction,
+                },
+                triton_meta=triton_meta,
+            )
+            self.assertTrue(all("YBLOCK" in config.kwargs for config in configs))
+
+    @skipIfRocm
+    @unittest.skipIf(not SM100OrLater, "requires Blackwell")
+    @requires_gpu_with_enough_memory(1e10)
+    @config.patch({"triton.tile_reductions": True, "max_autotune": True})
+    def test_blackwell_huge_x_persistent_reduction_y_tiled(self):
+        # The transposed epilogue input makes Inductor tile the reduction in y and x.
+        x = torch.randn(32, 262144, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(262144, 32, device=GPU_TYPE, dtype=torch.bfloat16).t()
+
+        def fn(x, b):
+            return x.sum(-1) + b, x.amax(-1)
+
+        actual, (code,) = run_and_get_code(torch.compile(fn), x, b)
+        self.assertIn("ynumel", code)
+        self.assertEqual(
+            actual, fn(x.float(), b.float()), atol=1e-2, rtol=1e-2, exact_dtype=False
+        )
 
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
