@@ -110,18 +110,47 @@ namespace {
     }
   }
 
-  /*
-   * Description:
-   *    Fast 2D-tiled deterministic gather kernel. Each thread processes one
-   *    (ih, iw) coordinate across up to kPlanes consecutive planes, sharing
-   *    window-bound arithmetic (using c10::IntDivider<uint32_t>, guarded on
-   *    dividends <= INT32_MAX) across planes while keeping stores coalesced
-   *    along iw. With kPlanesOnThreadZ, each z thread of a block takes its own
-   *    group of planes (small planes would leave most of a 2D tile idle).
-   */
-  template <typename T, int kPlanes = 4, bool kPlanesOnThreadZ = false>
+  template <typename T, typename opmath_t, int kPlanes, bool kFullPlanes>
+  __device__ __forceinline__ void accumulate_gradoutput_row(
+      opmath_t (&acc)[kPlanes],
+      const T* __restrict__ gradOutput,
+      const int64_t p0,
+      [[maybe_unused]] const int n_p,
+      const int64_t out_plane,
+      const int64_t row_base,
+      const uint32_t ostartW,
+      const uint32_t oendW,
+      const uint32_t isizeW,
+      const c10::IntDivider<uint32_t>& div_osizeW,
+      const opmath_t f_kH) {
+    for (uint32_t ow = ostartW; ow < oendW; ++ow) {
+      const uint32_t kW = 1 + div_osizeW.div((ow + 1) * isizeW - 1) -
+          div_osizeW.div(ow * isizeW);
+      const opmath_t weight =
+          static_cast<opmath_t>(1) / (f_kH * static_cast<opmath_t>(kW));
+      const int64_t go_off = row_base + ow;
+
+      // Static indexing over kPlanes keeps acc[] in registers with no spills.
+      #pragma unroll
+      for (int p = 0; p < kPlanes; ++p) {
+        if constexpr (kFullPlanes) {
+          acc[p] += static_cast<opmath_t>(
+                        gradOutput[(p0 + p) * out_plane + go_off]) *
+              weight;
+        } else if (p < n_p) {
+          acc[p] += static_cast<opmath_t>(
+                        gradOutput[(p0 + p) * out_plane + go_off]) *
+              weight;
+        }
+      }
+    }
+  }
+
+  // 2D-tiled deterministic gather: each thread handles one (ih, iw) across up
+  // to kPlanes planes. With kPlanesOnThreadZ, each z thread takes its own group.
+  template <typename T, int kPlanes, bool kPlanesOnThreadZ>
   C10_LAUNCH_BOUNDS_1(256)
-  __global__ void adaptive_average_gradinput_fast(
+  __global__ void adaptive_average_gradinput_32bit(
       T* __restrict__ gradInput,
       const T* __restrict__ gradOutput,
       const int64_t nc,
@@ -157,6 +186,7 @@ namespace {
     const int64_t z_stride = kPlanesOnThreadZ
         ? static_cast<int64_t>(gridDim.z) * blockDim.z
         : static_cast<int64_t>(gridDim.z);
+
     for (int64_t p0 = z_index * kPlanes; p0 < nc; p0 += z_stride * kPlanes) {
       const int n_p =
           (nc - p0 < kPlanes) ? static_cast<int>(nc - p0) : kPlanes;
@@ -172,33 +202,15 @@ namespace {
         const int64_t row_base = static_cast<int64_t>(oh) * osizeW;
         const opmath_t f_kH = static_cast<opmath_t>(kH);
 
+        // Specialize full kPlanes groups to skip bounds checks in the inner loop.
         if (n_p == kPlanes) {
-          for (uint32_t ow = ostartW; ow < oendW; ++ow) {
-            const uint32_t kW = 1 + div_osizeW.div((ow + 1) * isizeW - 1) -
-                div_osizeW.div(ow * isizeW);
-            const opmath_t weight =
-                static_cast<opmath_t>(1) / (f_kH * static_cast<opmath_t>(kW));
-            const int64_t go_off = row_base + ow;
-            #pragma unroll
-            for (int p = 0; p < kPlanes; ++p) {
-              acc[p] += static_cast<opmath_t>(
-                            gradOutput[(p0 + p) * out_plane + go_off]) *
-                  weight;
-            }
-          }
+          accumulate_gradoutput_row<T, opmath_t, kPlanes, true>(
+              acc, gradOutput, p0, n_p, out_plane, row_base, ostartW, oendW,
+              isizeW, div_osizeW, f_kH);
         } else {
-          for (uint32_t ow = ostartW; ow < oendW; ++ow) {
-            const uint32_t kW = 1 + div_osizeW.div((ow + 1) * isizeW - 1) -
-                div_osizeW.div(ow * isizeW);
-            const opmath_t weight =
-                static_cast<opmath_t>(1) / (f_kH * static_cast<opmath_t>(kW));
-            const int64_t go_off = row_base + ow;
-            for (int p = 0; p < n_p; ++p) {
-              acc[p] += static_cast<opmath_t>(
-                            gradOutput[(p0 + p) * out_plane + go_off]) *
-                  weight;
-            }
-          }
+          accumulate_gradoutput_row<T, opmath_t, kPlanes, false>(
+              acc, gradOutput, p0, n_p, out_plane, row_base, ostartW, oendW,
+              isizeW, div_osizeW, f_kH);
         }
       }
 
@@ -208,8 +220,11 @@ namespace {
           gradInput[(p0 + p) * in_plane + in_offset] = static_cast<T>(acc[p]);
         }
       } else {
-        for (int p = 0; p < n_p; ++p) {
-          gradInput[(p0 + p) * in_plane + in_offset] = static_cast<T>(acc[p]);
+        #pragma unroll
+        for (int p = 0; p < kPlanes; ++p) {
+          if (p < n_p) {
+            gradInput[(p0 + p) * in_plane + in_offset] = static_cast<T>(acc[p]);
+          }
         }
       }
     }
@@ -523,6 +538,9 @@ namespace {
             for (index_t c = channel_offset;
                  c < sizeC;
                  c += blockDim.x*kernel_stride_C) {
+              // TODO: accumulate in opmath_t (as the contiguous gather kernels do)
+              // for consistent bf16/fp16 precision across memory formats; doubles
+              // out_cached shared memory, so requires checking occupancy/shmem limits.
               out_cached[cached_index] += ptr_gradOutput[c*ostrideC] * f;
               cached_index += blockDim.x;
             }
@@ -835,17 +853,20 @@ namespace {
 
         const int64_t numel = nc * isizeH * isizeW;
         const auto* props = at::cuda::getCurrentDeviceProperties();
-        // Most blocks a launch may use in x with `threads_x` threads per block.
-        const auto max_blocks_x = [props](int64_t threads_x) -> int64_t {
+
+        // Most blocks a launch may use along grid dim `axis` with `threads` per block.
+        const auto max_blocks = [props](int axis, int64_t threads) -> int64_t {
 #ifdef USE_ROCM
-          // HIP limits the x-dimension global work size to UINT32_MAX.
+          // HIP limits per-dimension global work size to UINT32_MAX.
           constexpr int64_t kHipMaxGlobalWorkSize = 4294967295LL; // UINT32_MAX
           return std::min<int64_t>(
-              props->maxGridSize[0], kHipMaxGlobalWorkSize / threads_x);
+              props->maxGridSize[axis], kHipMaxGlobalWorkSize / threads);
 #else
-          return props->maxGridSize[0];
+          (void)threads;
+          return props->maxGridSize[axis];
 #endif
         };
+
         const bool is_deterministic =
             globalContext().deterministicAlgorithms();
         const bool is_low_prec =
@@ -853,8 +874,12 @@ namespace {
         // Extreme upsampling (>64x output/input area) in non-deterministic
         // fp32/fp64 mode keeps the scatter atomic kernel so a single input
         // pixel does not loop serially over many output pixels.
+        // TODO: key this fallback on total parallelism (nc * isizeH * isizeW vs
+        // SM count) rather than area ratio alone. On large-nc 256x upsampling
+        // ((8, 256, 4, 4) -> (64, 64) fp32), gather (~35 us) beats atomic (~71 us);
+        // needs a sweep over area ratio and nc before replacing the 64x cutoff.
         const bool use_atomic_extreme_up = !is_deterministic && !is_low_prec &&
-            nc <= max_blocks_x(/*threads_x=*/32) &&
+            nc <= max_blocks(/*axis=*/0, /*threads=*/32) &&
             static_cast<double>(osizeH) * osizeW >
                 64.0 * static_cast<double>(isizeH) * isizeW;
 
@@ -884,9 +909,10 @@ namespace {
         } else {
           constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
           constexpr int kPlanes = 4;
+
           // Up to 256 threads tile (iw, ih); leftover threads take more plane
-          // groups along z (at most 64, maxThreadsDim[2] on CUDA). tz shrinks
-          // so the grid keeps at least 4 blocks per SM.
+          // groups along z (capped by maxThreadsDim[2] and 64). tz shrinks so
+          // the grid keeps at least 4 blocks per SM.
           // Example: input (16, 512, 1, 1024) gets block (32, 1, 8): one row of
           // 32 columns, 8 plane groups.
           const int64_t tx =
@@ -897,39 +923,40 @@ namespace {
           const int64_t gy = (isizeH + ty - 1) / ty;
           const int64_t plane_groups = (nc + kPlanes - 1) / kPlanes;
           const int64_t min_blocks = 4 * props->multiProcessorCount;
+          const int64_t max_tz = std::min<int64_t>(64, props->maxThreadsDim[2]);
           const int64_t tz = std::max<int64_t>(
               1,
               std::min<int64_t>(
-                  {64,
+                  {max_tz,
                    256 / (tx * ty),
                    static_cast<int64_t>(c10::llvm::PowerOf2Floor(
                        plane_groups * gx * gy / min_blocks))}));
+
           // c10::IntDivider<uint32_t> requires both divisor and dividend <= INT32_MAX.
-          const bool use_fast_2d =
-              isizeH <= kInt32Max && isizeW <= kInt32Max &&
-              osizeH <= kInt32Max && osizeW <= kInt32Max &&
-              static_cast<uint64_t>(isizeH) * static_cast<uint64_t>(osizeH) <=
-                  static_cast<uint64_t>(kInt32Max) &&
-              static_cast<uint64_t>(isizeW) * static_cast<uint64_t>(osizeW) <=
-                  static_cast<uint64_t>(kInt32Max) &&
-              gx <= props->maxGridSize[0] && gy <= props->maxGridSize[1];
+          // Dividing avoids uint64_t multiplication overflow while implying each dim <= INT32_MAX.
+          const bool use_tiled_32bit =
+              isizeH <= kInt32Max / osizeH &&
+              isizeW <= kInt32Max / osizeW &&
+              gx <= max_blocks(/*axis=*/0, tx) &&
+              gy <= max_blocks(/*axis=*/1, ty);
 
           AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16,
               input.scalar_type(), "adaptive_avg_pool2d_backward_cuda", [&] {
                 const scalar_t *gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
                 scalar_t *gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
 
-                if (use_fast_2d) {
+                if (use_tiled_32bit) {
                   const uint32_t gz = static_cast<uint32_t>(std::min<int64_t>(
-                      (plane_groups + tz - 1) / tz, props->maxGridSize[2]));
+                      (plane_groups + tz - 1) / tz,
+                      max_blocks(/*axis=*/2, tz)));
                   dim3 grid(
                       static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), gz);
                   dim3 block(
                       static_cast<uint32_t>(tx),
                       static_cast<uint32_t>(ty),
                       static_cast<uint32_t>(tz));
-                  auto launch_fast = [&](auto planes_on_thread_z) {
-                    adaptive_average_gradinput_fast<
+                  auto launch_32bit = [&](auto planes_on_thread_z) {
+                    adaptive_average_gradinput_32bit<
                         scalar_t,
                         kPlanes,
                         decltype(planes_on_thread_z)::value>
@@ -951,16 +978,16 @@ namespace {
                                 static_cast<uint32_t>(osizeW)));
                   };
                   if (tz == 1) {
-                    launch_fast(std::false_type{});
+                    launch_32bit(std::false_type{});
                   } else {
-                    launch_fast(std::true_type{});
+                    launch_32bit(std::true_type{});
                   }
                 } else {
                   const int64_t threads = 256;
                   const uint32_t blocks =
                       static_cast<uint32_t>(std::min<int64_t>(
                           (numel + threads - 1) / threads,
-                          max_blocks_x(threads)));
+                          max_blocks(/*axis=*/0, threads)));
                   adaptive_average_gradinput_64bit<scalar_t>
                       <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
                           gradInput_data,

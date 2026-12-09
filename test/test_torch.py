@@ -62,7 +62,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf)
+    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, tol, toleranceOverride)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -1447,62 +1447,73 @@ class TestTorchDeviceType(TestCase):
             device_type == 'xpu')
 
     @onlyCUDA
-    def test_deterministic_AdaptiveAvgPool2d(self, device):
-        torch.manual_seed(0)
-        for dtype, atol, rtol in (
-            (torch.bfloat16, 2e-2, 2e-2),
-            (torch.float16, 1e-2, 1e-2),
-            (torch.float32, 1e-5, 1e-5),
-            (torch.float64, 1e-10, 1e-10),
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    @toleranceOverride({
+        torch.bfloat16: tol(atol=2e-2, rtol=2e-2),
+        torch.float16: tol(atol=1e-2, rtol=1e-2),
+        torch.float32: tol(atol=1e-5, rtol=1e-5),
+        torch.float64: tol(atol=1e-10, rtol=1e-10),
+    })
+    def test_deterministic_AdaptiveAvgPool2d(self, device, dtype):
+        # Covers tx across 2..32, nc % 4 != 0 tail (2*5=10), GAP, non-divisible
+        # downsampling, >64x upsampling, NHWC, 3D inputs, and blockDim.z > 1
+        # plane-group packing (large-nc shapes).
+        for shape, out_size, channels_last in (
+            ((2, 8, 7, 7), (1, 1), False),
+            ((3, 2731, 4, 4), (2, 3), False),
+            ((8, 1025, 1, 100), (1, 7), False),
+            ((2, 5, 24, 24), (7, 7), False),
+            ((2, 8, 17, 13), (5, 4), False),
+            ((2, 4, 4, 5), (11, 9), False),
+            ((1, 4, 2, 2), (32, 32), False),
+            ((2, 8, 17, 13), (5, 4), True),
+            ((3, 11, 9), (3, 4), False),
         ):
-            # Covers tx=16 & tx=32, nc % 4 != 0 tail (2*5=10), GAP, non-divisible
-            # downsampling, upsampling (>64x), NHWC, and 3D inputs. The two large-nc
-            # shapes put several plane groups in one block (blockDim.z > 1).
-            for shape, out_size, channels_last in (
-                ((2, 8, 7, 7), (1, 1), False),
-                ((3, 2731, 4, 4), (2, 3), False),
-                ((8, 1025, 1, 100), (1, 7), False),
-                ((2, 5, 24, 24), (7, 7), False),
-                ((2, 8, 17, 13), (5, 4), False),
-                ((2, 4, 4, 5), (11, 9), False),
-                ((1, 4, 2, 2), (32, 32), False),
-                ((2, 8, 17, 13), (5, 4), True),
-                ((3, 11, 9), (3, 4), False),
-            ):
-                x = torch.randn(shape, device=device, dtype=dtype)
-                if channels_last:
-                    x = x.contiguous(memory_format=torch.channels_last)
-                go = torch.randn(*shape[:-2], *out_size, device=device, dtype=dtype)
-                if channels_last:
-                    go = go.contiguous(memory_format=torch.channels_last)
-                with DeterministicGuard(True):
-                    gi1 = torch.ops.aten._adaptive_avg_pool2d_backward(go, x)
-                    gi2 = torch.ops.aten._adaptive_avg_pool2d_backward(go, x)
-                self.assertEqual(gi1, gi2, atol=0, rtol=0)
-                ref = torch.ops.aten._adaptive_avg_pool2d_backward(
-                    go.cpu().double(), x.cpu().double()
-                ).to(dtype)
-                self.assertEqual(gi1.cpu(), ref, atol=atol, rtol=rtol)
+            input_tensor = make_tensor(shape, device=device, dtype=dtype, low=-1, high=1)
+            grad_out = make_tensor(
+                shape[:-2] + out_size, device=device, dtype=dtype, low=-1, high=1
+            )
+            if channels_last:
+                input_tensor = input_tensor.contiguous(memory_format=torch.channels_last)
+                grad_out = grad_out.contiguous(memory_format=torch.channels_last)
 
+            with DeterministicGuard(True):
+                grad_in_1 = torch.ops.aten._adaptive_avg_pool2d_backward(grad_out, input_tensor)
+                grad_in_2 = torch.ops.aten._adaptive_avg_pool2d_backward(grad_out, input_tensor)
+            self.assertEqual(grad_in_1, grad_in_2, atol=0, rtol=0)
+
+            ref = torch.ops.aten._adaptive_avg_pool2d_backward(
+                grad_out.cpu().double(), input_tensor.cpu().double()
+            ).to(dtype)
+            self.assertEqual(grad_in_1.cpu(), ref)
+
+    @onlyCUDA
+    def test_AdaptiveAvgPool2d_backward_cuda_fallbacks(self, device):
         # Non-deterministic >64x fp32 upsampling exercises the atomic fallback.
-        x_up = torch.randn(1, 2, 1, 1, device=device, dtype=torch.float32)
-        go_up = torch.randn(1, 2, 32, 32, device=device, dtype=torch.float32)
+        input_upsample = make_tensor((1, 2, 1, 1), device=device, dtype=torch.float32, low=-1, high=1)
+        grad_out_upsample = make_tensor((1, 2, 32, 32), device=device, dtype=torch.float32, low=-1, high=1)
         with DeterministicGuard(False):
-            gi_up = torch.ops.aten._adaptive_avg_pool2d_backward(go_up, x_up)
-        ref_up = torch.ops.aten._adaptive_avg_pool2d_backward(go_up.cpu(), x_up.cpu())
-        self.assertEqual(gi_up.cpu(), ref_up, atol=1e-4, rtol=1e-4)
+            grad_in_upsample = torch.ops.aten._adaptive_avg_pool2d_backward(
+                grad_out_upsample, input_upsample
+            )
+        ref_upsample = torch.ops.aten._adaptive_avg_pool2d_backward(
+            grad_out_upsample.cpu(), input_upsample.cpu()
+        )
+        self.assertEqual(grad_in_upsample.cpu(), ref_upsample, atol=1e-4, rtol=1e-4)
 
         # INT32_MAX < isize * osize <= UINT32_MAX must take the 64-bit fallback
         # (c10::IntDivider<uint32_t> only supports dividends <= INT32_MAX).
         for in_hw, out_hw in (((32769, 2), (65537, 2)), ((1, 70000), (1, 33000))):
-            x_big = torch.randn(1, 1, *in_hw, device=device, dtype=torch.float32)
-            go_big = torch.randn(1, 1, *out_hw, device=device, dtype=torch.float32)
+            input_large = make_tensor((1, 1) + in_hw, device=device, dtype=torch.float32, low=-1, high=1)
+            grad_out_large = make_tensor((1, 1) + out_hw, device=device, dtype=torch.float32, low=-1, high=1)
             with DeterministicGuard(True):
-                gi_big = torch.ops.aten._adaptive_avg_pool2d_backward(go_big, x_big)
-            ref_big = torch.ops.aten._adaptive_avg_pool2d_backward(
-                go_big.cpu(), x_big.cpu()
+                grad_in_large = torch.ops.aten._adaptive_avg_pool2d_backward(
+                    grad_out_large, input_large
+                )
+            ref_large = torch.ops.aten._adaptive_avg_pool2d_backward(
+                grad_out_large.cpu(), input_large.cpu()
             )
-            self.assertEqual(gi_big.cpu(), ref_big, atol=1e-5, rtol=1e-5)
+            self.assertEqual(grad_in_large.cpu(), ref_large, atol=1e-5, rtol=1e-5)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_AdaptiveAvgPool3d(self, device):

@@ -6919,7 +6919,8 @@ def _adaptive_avg_pool2d_backward(grad_output, x):
                     - _adaptive_pooling_start_index(pooled_w_expr, pooled_width, width),
                     torch.int64,
                 )
-                # Eager rounds each division and accumulation to the input dtype.
+                # CPU eager rounds each division and accumulation to the input dtype.
+                # TODO: limit round_to_input_dtype to CPU; CUDA eager now accumulates in fp32.
                 contribution = round_to_input_dtype(
                     ops.truediv(grad_value, round_to_input_dtype(region_h))
                 )
