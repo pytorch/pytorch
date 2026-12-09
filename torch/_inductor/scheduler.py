@@ -4711,6 +4711,34 @@ class SchedulerNode(BaseSchedulerNode):
         with self.node.with_original_inner_fn(layout):
             return self.node.simplify_and_reorder()[1]
 
+    def reduce_mix_order_partials(self, num_partials: sympy.Expr) -> None:
+        """Make this second stage of a split reduction sum `num_partials` partials.
+
+        A mix-order kernel writes the first stage with its own split, program s
+        writing buf1[:, s]:
+
+            before:  reduce buf1[D, split]         (split from Reduction.num_splits)
+            after:   reduce buf1[D, num_partials]  (one column per mix-order program)
+        """
+        if not isinstance(self.node, ir.ComputedBuffer) or not isinstance(
+            self.node.data, ir.Reduction
+        ):
+            raise AssertionError(f"expected a reduction, got {self.node}")
+
+        # Keep the hint picked for the original split. Picking it again for
+        # num_partials (OUTER past 1024 partials) slowed the two D=128 second stages
+        # of Q/K RMSNorm, [8192, 32 + 8 heads, 128], from 5.9 to 7.1 us on GB300.
+        self.node.data = dataclasses.replace(
+            self.node.data, reduction_ranges=[num_partials]
+        )
+        self.node.get_default_sizes_body.clear_cache(self.node)
+
+        self.recompute_size_and_body()
+        # Before codegen, every node's deps are normalized (by _compute_attrs or
+        # Scheduler.merge_loops). Also drop the caches built from the old loop body.
+        self.refresh_dependencies(normalize=True, need_clear_tiling_cache=True)
+        self.reduction_read_writes.clear_cache(self)
+
     def expand_dimension_for_pointwise_node(
         self, dimension: int, new_range: int
     ) -> bool:

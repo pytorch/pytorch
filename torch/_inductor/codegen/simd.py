@@ -25,7 +25,7 @@ from torch._inductor import metrics
 from torch._inductor.ir import MultiTemplateBuffer
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+from torch.utils._sympy.functions import CeilDiv, FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.numbers import is_infinite
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
 
@@ -708,6 +708,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.min_xblock: int | None = None
         self.min_rblock: int | None = None
         self.saved_partial_accumulate: list[PartialAccumulate] = []
+        # Where the mix-order kernel stores its partials: their first-stage buffers
+        # (True) or the workspace (False).
+        self.mix_order_partials_to_first_stage = False
         self._index_dtype = (
             override_index_dtype
             if override_index_dtype is not None
@@ -3851,8 +3854,82 @@ class SIMDScheduling(BaseScheduling):
                 epilogues.append(node)
         return reductions, epilogues
 
+    def _mix_order_second_stages(
+        self, node2_reductions: list[scheduler.SchedulerNode]
+    ) -> dict[str, scheduler.SchedulerNode]:
+        """Map each split first stage's buffer to the second stage that can sum the
+        mix-order partials itself; empty unless every first stage qualifies.
+
+            workspace:     mix kernel -> workspace -> wrapper .sum(dim=0) -> epilogue kernel
+            second stage:  mix kernel -> buf1[D, nsplit] -> second stage + epilogue kernel
+
+        D is the reduction's output size. Program s of the mix-order kernel writes
+        buf1[:, s] (contiguous slice s, strides [1, D]). A first stage qualifies when:
+        - its output is 1-D and fp32, the dtype of the kernel's partials,
+        - its only reader is a second stage that reads nothing else, and
+        - that second stage's fused node holds only these second stages and
+          pointwise nodes of the output size.
+        """
+        if not self.scheduler:
+            raise AssertionError("expected self.scheduler to be set")
+
+        second_stages = {}
+        for stage1 in node2_reductions:
+            buf = stage1.node
+            users = stage1.get_outputs()[0].users
+            if (
+                not isinstance(buf, ir.ComputedBuffer)
+                or buf._original_ranges is None
+                or len(buf._original_ranges) != 1
+                or buf.get_dtype() != torch.float
+                or len(users) != 1
+            ):
+                return {}
+
+            stage2 = users[0].node
+            if not (
+                isinstance(stage2, scheduler.SchedulerNode)
+                and isinstance(stage2.node, ir.ComputedBuffer)
+                and stage2.is_reduction()
+                and len(stage2.node.get_reduction_size()) == 1
+                and [dep.name for dep in stage2.read_writes.reads] == [buf.get_name()]
+            ):
+                return {}
+
+            second_stages[buf.get_name()] = stage2
+
+        stage2_names = OrderedSet(node.get_name() for node in second_stages.values())
+        for stage2 in second_stages.values():
+            fused = self.scheduler.name_to_fused_node[stage2.get_name()]
+            # Exact types: subclasses such as foreach and mix-order nodes codegen their own way.
+            if type(fused) not in (
+                scheduler.SchedulerNode,
+                scheduler.FusedSchedulerNode,
+            ):
+                return {}
+
+            output_size_pointwise = (stage2.group[1][0], sympy.S.One)
+            holds_only_stage2_and_epilogue = all(
+                node.get_name() in stage2_names
+                or (
+                    not node.is_reduction()
+                    and not node.is_template()
+                    and node.group[1] == output_size_pointwise
+                )
+                for node in fused.get_nodes()
+            )
+            if not holds_only_stage2_and_epilogue:
+                return {}
+
+        return second_stages
+
     def _create_kernel_for_mix_order_reduction(
-        self, kernel_features, split_size, *, row_groups: int = 1
+        self,
+        kernel_features,
+        split_size,
+        *,
+        row_groups: int = 1,
+        partials_to_first_stage: bool = False,
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
         kernel = cast(
@@ -3870,6 +3947,7 @@ class SIMDScheduling(BaseScheduling):
             )[0],
         )
         kernel.rsplit_size = split_size
+        kernel.mix_order_partials_to_first_stage = partials_to_first_stage
         if not kernel.persistent_reduction:
             raise AssertionError("expected kernel.persistent_reduction")
         if not kernel.mix_order_reduction:
@@ -3907,16 +3985,18 @@ class SIMDScheduling(BaseScheduling):
         self.codegen_node_schedule_with_kernel(node_schedule, kernel)
 
         # allocate workspace for this kernel
-        _, ws_name, ws_off = kernel.args.workspace(
-            len(kernel.saved_partial_accumulate)
-            * kernel.numels["r0_"]
-            * kernel.mix_order_row_groups
-            * kernel.mix_order_splits(),
-            False,
-            dtype=torch.float,
-        )
-        if ws_off != 0:
-            raise AssertionError(f"{ws_off=}")
+        ws_name = None
+        if not kernel.mix_order_partials_to_first_stage:
+            _, ws_name, ws_off = kernel.args.workspace(
+                len(kernel.saved_partial_accumulate)
+                * kernel.numels["r0_"]
+                * kernel.mix_order_row_groups
+                * kernel.mix_order_splits(),
+                False,
+                dtype=torch.float,
+            )
+            if ws_off != 0:
+                raise AssertionError(f"{ws_off=}")
         with kernel:
             kernel.codegen_body()
 
@@ -3962,6 +4042,8 @@ class SIMDScheduling(BaseScheduling):
         return min(split_size, max_split)
 
     def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int = 1):
+        if not self.scheduler:
+            raise AssertionError("expected self.scheduler to be set")
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
 
         def _pick_split_size():
@@ -4001,6 +4083,32 @@ class SIMDScheduling(BaseScheduling):
 
         # Read before the loop below changes the groups of node2's reductions.
         fused_group = node2.group[1]
+
+        # With numel <= split size, a second stage would sum 1 partial per column: a
+        # size-1 reduction, which Triton codegen can't emit. The workspace path can.
+        # Row-group reductions use the workspace path.
+        second_stages = (
+            self._mix_order_second_stages(node2_reductions)
+            if is_split_reduction
+            and row_groups == 1
+            and not V.graph.sizevars.statically_known_leq(numel, initial_split_size)
+            else {}
+        )
+
+        def set_partial_layouts(split_size: int) -> None:
+            # The first-stage buffer becomes [D, nsplit] with strides [1, D]: program s
+            # of the mix-order kernel writes buf1[:, s], a contiguous slice.
+            nsplit = CeilDiv(numel, split_size)
+            for subnode in node2_reductions:
+                buf = subnode.node
+                if buf.get_name() in second_stages:
+                    buf.layout = ir.FixedLayout(
+                        buf.get_device_or_error(),
+                        buf.get_dtype(),
+                        [rnumel, nsplit],
+                        [sympy.S.One, rnumel],
+                    )
+
         converted_nodes = []
         partial_layouts = {}
         for subnode in node2_reductions:
@@ -4020,8 +4128,15 @@ class SIMDScheduling(BaseScheduling):
         )
         kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
         kernel = self._create_kernel_for_mix_order_reduction(
-            kernel_features, initial_split_size, row_groups=row_groups
+            kernel_features,
+            initial_split_size,
+            row_groups=row_groups,
+            partials_to_first_stage=bool(second_stages),
         )
+
+        if second_stages:
+            # The second stages sum the partials themselves; keep the first stages.
+            rename = {}
 
         # The autotuning is skipped in deterministic mode
         if (
@@ -4037,9 +4152,13 @@ class SIMDScheduling(BaseScheduling):
 
             def _bench(candidate_split_size):
                 candidate_kernel = self._create_kernel_for_mix_order_reduction(
-                    kernel_features, candidate_split_size, row_groups=row_groups
+                    kernel_features,
+                    candidate_split_size,
+                    row_groups=row_groups,
+                    partials_to_first_stage=bool(second_stages),
                 )
                 candidate_kernel.mix_order_benchmark_rename = rename
+                set_partial_layouts(candidate_split_size)
                 _, src_code = self._generate_kernel_code_for_mix_order_reduction(
                     candidate_kernel,
                     for_benchmark=True,
@@ -4048,21 +4167,30 @@ class SIMDScheduling(BaseScheduling):
                 ms, _ = self.benchmark_codegened_module(mod)
                 return ms
 
+            # Cap the split below numel's upper bound so each second stage sums 2+
+            # partials. Unbounded numel: no cap, since nsplit can't simplify to 1
+            # (1 partial at runtime is fine).
+            max_split_size = None
+            if second_stages:
+                numel_upper = V.graph.sizevars.shape_env.bound_sympy(numel).upper
+                if not is_infinite(numel_upper):
+                    max_split_size = last_power_of_2(int(numel_upper) - 1)
+
             kernel.rsplit_size = CoordescTuner.autotune_single_field(
                 _bench,
                 kernel.rsplit_size,
                 8,
+                max_split_size,
             )
 
+        set_partial_layouts(kernel.rsplit_size)
         ws_name, src_code = self._generate_kernel_code_for_mix_order_reduction(
             kernel,
             for_benchmark=False,
         )
 
-        if is_split_reduction:
+        if rename:
             for subnode in node2_reductions:
-                if not self.scheduler:
-                    raise AssertionError("expected self.scheduler to be set")
                 bufname = subnode.get_outputs()[0].node.get_name()
                 self.scheduler.removed_ops.add(
                     V.graph.get_buffer(rename[bufname]).get_operation_name()
@@ -4088,6 +4216,18 @@ class SIMDScheduling(BaseScheduling):
         V.graph.removed_buffers |= kernel.removed_buffers
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
 
+        # The second stages now sum the kernel's partials; they run later with their epilogues.
+        fused_stage2: dict[scheduler.FusedSchedulerNode, Any] = {}
+        for stage2 in second_stages.values():
+            stage2.reduce_mix_order_partials(CeilDiv(numel, kernel.rsplit_size))
+            fused = self.scheduler.name_to_fused_node[stage2.get_name()]
+            if isinstance(fused, scheduler.FusedSchedulerNode):
+                fused_stage2[fused] = stage2.group
+
+        for fused, group in fused_stage2.items():
+            scheduler.refresh_group_node_dependencies(fused)
+            fused.group = group
+
         # an extra round of reduction
         if len(converted_nodes) != len(kernel.saved_partial_accumulate):
             raise AssertionError(
@@ -4100,10 +4240,15 @@ class SIMDScheduling(BaseScheduling):
         def sizevar_list(exprs: Sequence[sympy.Expr]) -> str:
             return f"[{', '.join(map(wrapper.codegen_python_sizevar, exprs))}]"
 
-        nsplit = wrapper.codegen_python_sizevar(kernel.mix_order_splits())
-        for buffer_name, reduced in kernel.mix_order_partial_finishes(
-            ws_name, nsplit, str(row_groups * rnumel), rename
-        ):
+        if ws_name is not None:
+            nsplit = wrapper.codegen_python_sizevar(kernel.mix_order_splits())
+            finishes = kernel.mix_order_partial_finishes(
+                ws_name, nsplit, str(row_groups * rnumel), rename
+            )
+        else:
+            finishes = []
+
+        for buffer_name, reduced in finishes:
             buffer = V.graph.get_buffer(buffer_name)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(type(buffer))
@@ -4159,8 +4304,6 @@ class SIMDScheduling(BaseScheduling):
 
         kernel.deallocate_workspaces()
 
-        if not self.scheduler:
-            raise AssertionError("expected self.scheduler to be set")
         node2_epilogue = [
             node
             for node in node2_epilogue
