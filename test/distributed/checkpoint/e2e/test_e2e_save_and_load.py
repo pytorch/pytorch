@@ -270,6 +270,7 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
         async_checkpointer_type=None,
         zoc=False,
     ):
+        local_device = torch.device(torch.device(device).type, self.rank)
         model, optim = self._create_model(device, compile, ModelType.NONE)
         _train(model, optim, train_steps=2)
 
@@ -277,7 +278,7 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
         _, original_train_state = _train(dist_model, dist_optim, train_steps=2)
 
         original_stateful_obj = TestStatefulObj(
-            torch.rand(10, 10, device=self.device_type)
+            torch.rand(10, 10, device=local_device)
         )  # tests arbitrary saving/loading
         sd = {
             "model": dist_model,
@@ -325,7 +326,7 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
             DCP.save(sd, checkpoint_id=self.temp_dir)
 
         loaded_stateful_obj = TestStatefulObj(
-            torch.rand(10, 10, device=self.device_type)
+            torch.rand(10, 10, device=local_device)
         )
         loaded_train_state = TestTrainState()
         dist_model, dist_optim = self._create_model(device, compile, model_type)
