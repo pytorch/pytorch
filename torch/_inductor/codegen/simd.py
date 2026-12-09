@@ -5055,8 +5055,10 @@ class SIMDScheduling(BaseScheduling):
         - V.graph records the buffers the kernel no longer writes, e.g. intermediates
           that stay in registers, so later code does not allocate or free them.
         This must happen once per launch: when a combo kernel is built in an int32 and
-        an int64 version, both are built first, _check_same_graph_effects checks that
-        they have the same effects, and this runs once."""
+        an int64 version, both are built first, and this runs once, with the int32
+        version, whose memory the wrapper plans as for a single kernel (see
+        ConditionalMultiKernel.branch_buffers for what the int64 version allocates
+        in its branch)."""
         if not only_gen_src_code:
             with V.set_kernel_handler(kernel):
                 for node in NodeScheduleMarker.only_nodes(node_schedule):
@@ -5940,11 +5942,6 @@ class SIMDScheduling(BaseScheduling):
         self._apply_combo_kernel_graph_effects(
             kernels[0], node_info.node_schedule, False
         )
-        # A buffer that one version removes and another writes is allocated by the
-        # version that writes it, in its branch, so the graph does not allocate it.
-        V.graph.removed_buffers |= OrderedSet[str]().union(
-            *(k.removed_buffers for k in kernels)
-        )
         return src_codes, ConditionalMultiKernel(
             [(sympy.And(*int32_conditions), kernels[0]), (sympy.true, kernels[1])]
         )
@@ -6444,12 +6441,6 @@ class SIMDScheduling(BaseScheduling):
                     kernels[0].sub_kernels[i],
                     node_schedule_map[pn].node_schedule,
                     False,
-                )
-                # A buffer that one version removes and another writes is allocated
-                # by the version that writes it, in its branch, so the graph does not
-                # allocate it.
-                V.graph.removed_buffers |= OrderedSet[str]().union(
-                    *(k.sub_kernels[i].removed_buffers for k in kernels)
                 )
             return src_codes, ConditionalMultiKernel(
                 [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
