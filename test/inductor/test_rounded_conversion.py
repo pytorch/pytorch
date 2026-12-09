@@ -10,6 +10,7 @@ import torch
 from torch._higher_order_ops.associative_scan import associative_scan
 from torch._inductor import config as inductor_config
 from torch._inductor.codegen import ptx_cvt
+from torch._inductor.codegen.cpp import VECTORIZABLE_DTYPES
 from torch._inductor.codegen.triton_utils import rounding_plan
 from torch._inductor.cpu_vec_isa import pick_vec_isa
 from torch._inductor.runtime.hints import DeviceProperties
@@ -207,7 +208,8 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
         actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
         self.assertSameValues(actual, fn(x))
         # The vectorized loop uses VecConvert, the tail c10::convert.
-        if torch.device(device).type == "cpu" and pick_vec_isa():
+        cpu = torch.device(device).type == "cpu"
+        if cpu and pick_vec_isa() and dst in VECTORIZABLE_DTYPES:
             self.assertIn("at::vec::convert", "\n".join(code))
 
     @dtypes(torch.float16, torch.bfloat16)
