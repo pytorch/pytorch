@@ -3517,7 +3517,7 @@ class GetAttrBuiltinVariable(BuiltinVariable):
         check_positional(tx, "getattr", len(args), 2, 3)
         obj = args[0]
         if (
-            tx.output.deleted_globals_by_dict
+            tx.output.side_effects.deleted_globals_by_dict
             and isinstance(obj, variables.PythonModuleVariable)
             and args[1].is_python_constant()
         ):
