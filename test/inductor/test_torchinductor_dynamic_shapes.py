@@ -6,6 +6,7 @@ import inspect
 import math
 import operator
 import os
+import re
 import sys
 import textwrap
 import unittest
@@ -1387,13 +1388,180 @@ else:
             )
 
     @onlyAccelerator
+    def test_dual_index_dtype_rebuild_fallback(self, device):
+        """When the versions do not make the same in-place updates (forced here),
+        the version that keeps y in registers is rebuilt to also write it, so that
+        both versions write the same buffers and y is allocated before the `if`."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
+        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
+        rebuilt_keeping = []
+
+        def recording_union(kernels):
+            keep = union_must_keep_buffers(kernels)
+            if keep is not None:
+                rebuilt_keeping.append(keep)
+            return keep
+
+        def with_example_hints_only(self):
+            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+                return False
+            return should_use_persistent_reduction(self)
+
+        def fn(x):
+            y = x
+            for _ in range(40):  # enough ops that y is stored rather than recomputed
+                y = (y * 1.01 + 0.1).sin()
+            return y - y.amax(-1, keepdim=True), y.sum(-1)
+
+        compiled = torch.compile(fn)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel, "should_use_persistent_reduction", with_example_hints_only
+            ),
+            unittest.mock.patch.object(
+                SIMDScheduling, "_same_inplace_updates", staticmethod(lambda _: False)
+            ),
+            unittest.mock.patch.object(
+                SIMDScheduling,
+                "_union_must_keep_buffers",
+                staticmethod(recording_union),
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            torch._dynamo.mark_dynamic(x, 0)
+            _, (code, *_) = run_and_get_code(compiled, x)
+            for rows in [256, 3, 256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+
+        self.assertTrue(rebuilt_keeping)
+        self.assertExpectedInline(
+            _dispatch_block(code),
+            """\
+if 512*s77 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+""",
+        )
+
+    @onlyAccelerator
+    @parametrize("persistent_version", ["int32", "int64"])
+    def test_dual_index_dtype_inplace_kept_in_registers(
+        self, device, persistent_version
+    ):
+        """test_dual_index_dtype_same_buffers for an intermediate that is written in
+        place into the storage of a dead input (the mm output): only one version is
+        persistent and keeps it in registers. Neither version is rebuilt to write the
+        same buffers, the wrapper is the same as with the flag off, and the int32
+        kernel is the kernel the flag-off build generates."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
+        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
+        rebuilt_keeping = []
+
+        def recording_union(kernels):
+            keep = union_must_keep_buffers(kernels)
+            if keep is not None:
+                rebuilt_keeping.append(keep)
+            return keep
+
+        def only_persistent_version(self):
+            has_int64_hints = (
+                V.graph.sizevars.optimization_hint_overrides_key is not None
+            )
+            if has_int64_hints != (persistent_version == "int64"):
+                return False
+            return should_use_persistent_reduction(self)
+
+        def fn(x, w):
+            y = torch.mm(x, w)  # dead after the reduction kernel, which reuses it
+            for _ in range(40):  # enough ops that y is stored rather than recomputed
+                y = (y * 1.01 + 0.1).sin()
+            return y - y.amax(-1, keepdim=True), y.sum(-1)
+
+        def kernel_source(code, name):
+            start = code.index(f"def {name}(")
+            end = re.compile(r"\n(?=\S)").search(code, start).start()
+            return code[start:end].replace(name, "kernel")
+
+        w = torch.randn(32, 512, device=device)
+        x = torch.randn(64, 32, device=device)
+        torch._dynamo.mark_dynamic(x, 0)
+        codes = {}
+        for flag in (True, False):
+            compiled = torch.compile(lambda x, w: fn(x, w))
+            with (
+                config.patch(dual_index_dtype_kernels=flag),
+                _lowered_int32_limit(),
+                unittest.mock.patch.object(
+                    TritonKernel,
+                    "should_use_persistent_reduction",
+                    only_persistent_version,
+                ),
+                unittest.mock.patch.object(
+                    SIMDScheduling,
+                    "_union_must_keep_buffers",
+                    staticmethod(recording_union),
+                ),
+            ):
+                _, (codes[flag], *_) = run_and_get_code(compiled, x, w)
+                if flag:
+                    # Large and small inputs in both orders.
+                    for rows in [256, 3, 256, 3]:
+                        args = (torch.randn(rows, 32, device=device), w)
+                        self._assert_dual_launch(compiled, fn, args, rows * 512)
+
+        self.assertFalse(rebuilt_keeping)
+        block = _dispatch_block(codes[True])
+        int32_kernel = re.search(r"(triton_\w+)\.run\(", block).group(1)
+        (flag_off_kernel,) = re.findall(r"(triton_\w+)\.run\(", codes[False])
+        self.assertEqual(
+            kernel_source(codes[True], int32_kernel),
+            kernel_source(codes[False], flag_off_kernel),
+        )
+        if persistent_version == "int32":
+            self.assertExpectedInline(
+                block,
+                """\
+if 512*s77 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+""",
+            )
+        else:
+            self.assertExpectedInline(
+                block,
+                """\
+if 512*s77 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+""",
+            )
+
+    @onlyAccelerator
     @parametrize("cooperative_version", ["int32", "int64"])
     def test_dual_index_dtype_workspace_in_branch(self, device, cooperative_version):
         """When only one version of a reduction is a cooperative reduction, the
-        wrapper allocates its scratch workspace as follows. The int32 version's memory
-        is planned as with the flag off: its workspace is allocated before the `if`.
-        The int64 version's workspace is only allocated in its branch, right before its
-        launch, and freed right after."""
+        wrapper allocates its scratch workspace and semaphores as follows. The int32
+        version's memory is planned as with the flag off: they are allocated before
+        the `if`. The int64 version's are only allocated (and the semaphores zeroed) in
+        its branch, right before its launch, and freed right after."""
         from torch._inductor.codegen.triton import TritonKernel
 
         should_use_cooperative_reduction = TritonKernel.should_use_cooperative_reduction
@@ -1438,9 +1606,12 @@ else:
 
         call = code[code.index("def call(") :]
         before_if = call[: call.index(" <= ")]
-        self.assertEqual(
-            "workspace" in before_if, cooperative_version == "int32", before_if
-        )
+        # The int32 version's workspace and the semaphores it shares with other
+        # cooperative kernels are allocated before the `if` only if it uses them.
+        for name in ("workspace", "semaphores"):
+            self.assertEqual(
+                name in before_if, cooperative_version == "int32", before_if
+            )
         if cooperative_version == "int32":
             self.assertExpectedInline(
                 _dispatch_block(code),
@@ -1461,10 +1632,12 @@ if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_sum_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 else:
+    semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
+    semaphores_cuda_0.zero_()
     workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
     raw_stream0 = get_raw_stream(0)
     triton_unk_fused_sum_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
-    del workspace_0
+    del semaphores_cuda_0, workspace_0
 """,
             )
 
@@ -1848,8 +2021,8 @@ else:
     def test_dual_index_dtype_combo_standalone_cooperative(self, device):
         """A combo partition of a single node is built as a regular kernel. Its int32
         version can be a cooperative reduction, which uses a workspace, and its int64
-        version, built with hints past int32, not; both must use one merged
-        workspace."""
+        version, built with hints past int32, not. The int32 version's workspace is
+        allocated before the `if`, as with the flag off."""
 
         def fn(a, b):
             return a.sum(1), b * 2
