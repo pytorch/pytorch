@@ -432,13 +432,13 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         ):
             result_configs.append(make_config(64, 128, num_warps=16))
 
-        # The opt-in structural plan's first stage is deliberately represented
+        # The structural plan's first stage is deliberately represented
         # by one extra configuration. Its split heuristic is derived from this
         # X128/R8/one-warp geometry, so do not independently grow either search
         # dimension here.
         if (
             inductor_meta.get("max_autotune")
-            and inductor_meta.get("enable_experimental_large_output_outer_reductions")
+            and inductor_meta.get("large_output_outer_plan")
             and not inductor_meta.get("deterministic")
             and not inductor_meta.get("are_deterministic_algorithms_enabled")
             and reduction_hint == ReductionHint.OUTER

@@ -1907,15 +1907,8 @@ class Reduction(Loops):
             preserve_large_outer_hint
             and should_split
             and (
-                (
-                    config.triton.enable_experimental_large_output_outer_reductions
-                    and not config.triton.autotune_experimental_large_output_outer_reductions
-                )
-                or (
-                    config.triton.autotune_experimental_large_output_outer_reductions
-                    and not V.graph.cpp_wrapper
-                    and not V.graph.aot_mode
-                )
+                not config.triton.autotune_experimental_large_output_outer_reductions
+                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
             )
             and not config.deterministic
             and not config.batch_invariant
