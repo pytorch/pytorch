@@ -405,7 +405,7 @@ class OptimizeForInferenceTemplate(TestCase):
                 ).run(code[0])
                 self.assertEqual(out_eager, out)
 
-    @config.patch({"cpp.enable_concat_linear": True, "fx_graph_cache": False})
+    @config.patch({"cpp.enable_concat_linear": True, "force_disable_caches": True})
     def test_mm_concat_shared_weights_single_constant(self):
         class MM(torch.nn.Module):
             def __init__(self) -> None:
