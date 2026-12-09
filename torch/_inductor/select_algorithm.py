@@ -2610,13 +2610,13 @@ class TritonTemplateKernel(TritonKernel):
         desc, offsets, block = access
         rows, cols = ctx[2]
         dtype = V.graph.get_buffer(name).get_dtype()
-        value = f"tl.broadcast_to({value}, [{rows}, {cols}])"
+        tile = f"tl.broadcast_to({value}, [{rows}, {cols}])"
         if len(block) == 3:
-            value = f"tl.reshape({value}, [{', '.join(map(str, block))}])"
+            tile = f"tl.reshape({tile}, [{', '.join(map(str, block))}])"
         self.stores.writeline(
             DeferredLine(
                 name,
-                f"{desc}.store([{offsets}], {value}.to({triton_type(dtype)}))",
+                f"{desc}.store([{offsets}], {tile}.to({triton_type(dtype)}))",
             )
         )
         return True
@@ -2671,7 +2671,8 @@ class TritonTemplateKernel(TritonKernel):
             # batch's M. View the buffer as [B, M, N] with a (1, rows, cols)
             # block, so TMA clips (store) or zero-fills (load) those rows at
             # the batch boundary instead of touching the next batch's.
-            assert rows_per_batch is not None
+            if rows_per_batch is None:
+                raise AssertionError("a batched tile origin needs rows_per_batch")
             sizevars = V.graph.sizevars
             if not sizevars.statically_known_equals(
                 sympy.Mod(shape[0], rows_per_batch), 0

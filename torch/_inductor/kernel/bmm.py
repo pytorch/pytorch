@@ -8,6 +8,7 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 from torch._inductor.kernel.mm_common import load_kernel_template
+from torch.utils._ordered_set import OrderedSet
 
 from .. import config as inductor_config, ir, lowering as L
 from ..kernel_inputs import MMKernelInputs
@@ -244,35 +245,39 @@ def _output_feeds_reduction(node: torch.fx.Node | None, max_depth: int = 8) -> b
         return True
     if not inductor_config.triton.template_reduction_epilogue:
         return False
-    reductions = {
-        aten.sum,
-        aten.mean,
-        aten.amax,
-        aten.amin,
-        aten.max,
-        aten.min,
-        aten.var,
-        aten.var_mean,
-        aten.std,
-        aten.std_mean,
-        aten.prod,
-        aten.logsumexp,
-        aten._softmax,
-        aten._log_softmax,
-        aten.native_layer_norm,
-        aten._fused_rms_norm,
-        aten.argmax,
-        aten.argmin,
-    }
+    reductions = OrderedSet(
+        [
+            aten.sum,
+            aten.mean,
+            aten.amax,
+            aten.amin,
+            aten.max,
+            aten.min,
+            aten.var,
+            aten.var_mean,
+            aten.std,
+            aten.std_mean,
+            aten.prod,
+            aten.logsumexp,
+            aten._softmax,
+            aten._log_softmax,
+            aten.native_layer_norm,
+            aten._fused_rms_norm,
+            aten.argmax,
+            aten.argmin,
+        ]
+    )
     # Ops that only cast or reshape the output. _unsafe_view, e.g. from
     # matmul's decomposition, is not a view in its schema.
-    pass_through = {
-        aten._to_copy,
-        aten._unsafe_view,
-        aten.alias,
-        torch.ops.prims.convert_element_type,
-    }
-    frontier, seen = [node], {node}
+    pass_through = OrderedSet(
+        [
+            aten._to_copy,
+            aten._unsafe_view,
+            aten.alias,
+            torch.ops.prims.convert_element_type,
+        ]
+    )
+    frontier, seen = [node], OrderedSet([node])
     for _ in range(max_depth):
         users = []
         for n in frontier:
