@@ -3166,9 +3166,11 @@ def _cat_output_memory_format(val: torch.Tensor) -> torch.memory_format | None:
     candidates: list[tuple[torch.memory_format, tuple[Any, ...]]] = []
     if val.ndim == 5:
         candidates.append(
+            # pyrefly: ignore [bad-specialization]
             (torch.channels_last_3d, make_channels_last_strides_for(shape))
         )
     elif val.ndim == 4:
+        # pyrefly: ignore [bad-specialization]
         candidates.append((torch.channels_last, make_channels_last_strides_for(shape)))
     candidates.append((torch.contiguous_format, make_contiguous_strides_for(shape)))
 
