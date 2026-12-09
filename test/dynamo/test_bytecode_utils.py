@@ -774,15 +774,11 @@ def fn():
                 False, "bad test case: no EXTENDED_ARG with starts_line found"
             )
 
-        def transformations(instructions, _):
-            for inst in instructions:
-                if inst.starts_line == 301:
-                    break
-            else:
-                self.assertTrue(False, "test failure: 301 starts_line not found")
-            return instructions
-
-        bytecode_transformation.transform_code_object(fn.__code__, transformations)
+        instructions = bytecode_transformation.prepare_instructions(fn.__code__)
+        self.assertTrue(
+            any(inst.starts_line == 301 for inst in instructions),
+            "test failure: 301 starts_line not found",
+        )
 
 
 class BytecodeHookTests(torch._dynamo.test_case.TestCase):

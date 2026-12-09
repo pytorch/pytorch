@@ -22,7 +22,7 @@ import torch._dynamo
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from functorch.experimental.control_flow import cond
-from torch._dynamo import config
+from torch._dynamo import bytecode_transformation, config
 from torch._dynamo.exc import UserError
 from torch._dynamo.testing import normalize_gm
 from torch._higher_order_ops.out_dtype import out_dtype
@@ -3056,6 +3056,48 @@ def forward(self, x):
         dimz = dimx
         dynamic_shapes = ({0: dimx}, {0: dimy}, {0: dimz})
         torch._dynamo.export(my_dyn_fn, dynamic_shapes=dynamic_shapes)(x, y, z)
+
+    @common_utils.parametrize(
+        "legacy_capture,dynamic",
+        [
+            common_utils.subtest((True, False), name="fx_static"),
+            common_utils.subtest((True, True), name="fx_dynamic"),
+            common_utils.subtest((False, False), name="bytecode"),
+        ],
+    )
+    def test_strict_export_wrapper_assembly(self, legacy_capture, dynamic):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sin() + x.shape[0]
+
+        model = Model()
+        x = torch.randn(3, 4)
+        batch = torch.export.Dim("batch", min=2, max=6)
+        dynamic_shapes = {"x": {0: batch}} if dynamic else None
+        with (
+            torch._export.config.patch(
+                use_new_tracer_experimental=True,
+                use_legacy_dynamo_graph_capture=legacy_capture,
+            ),
+            patch.object(
+                bytecode_transformation,
+                "clean_and_assemble_instructions",
+                wraps=bytecode_transformation.clean_and_assemble_instructions,
+            ) as assemble,
+        ):
+            ep = torch.export.export(
+                model, (x,), dynamic_shapes=dynamic_shapes, strict=True
+            )
+
+        exported = ep.module()
+        self.assertEqual(exported(x), model(x))
+        if dynamic:
+            y = torch.randn(5, 4)
+            self.assertEqual(exported(y), model(y))
+            self.assertEqual(
+                [(vr.lower, vr.upper) for vr in ep.range_constraints.values()], [(2, 6)]
+            )
+        self.assertEqual(assemble.call_count, 0 if legacy_capture else 1)
 
     def test_remove_redundant_dynamic_dim_in_error_message(self):
         class Foo(torch.nn.Module):
