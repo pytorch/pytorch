@@ -436,7 +436,11 @@ class DDP_TP_Test(InductorTestCase):
         super().setUp()
         self.rank = 0
         self.world_size = 4
-        torch.accelerator.set_device_index(self.rank)
+        # Bind through the backend selected for this test (the injected
+        # device type), not the process-wide accelerator.
+        torch.get_device_module(torch.device(self.device_type).type).set_device(
+            self.rank
+        )
 
         store = FakeStore()
         dist.init_process_group(
