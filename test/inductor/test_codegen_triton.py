@@ -559,6 +559,8 @@ class TestCodegenTriton(InductorTestCase):
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
             "triton.reduction_loop_unroll_max_loads": 3,
+            # Two loops over the row, as with online softmax.
+            "online_softmax": True,
         }
     )
     def test_reduction_loop_unroll_max_loads_per_loop(self):
@@ -754,6 +756,28 @@ class TestCodegenTriton(InductorTestCase):
                 self.assertIn(f"loop_unroll_factor=8 if ({size} % R0_BLOCK", code)
             else:
                 self.assertNotIn("loop_unroll_factor", code)
+
+    @requires_loop_unroll_hint
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
+        }
+    )
+    def test_reduction_loop_unroll_factor_skips_loops_without_loads(self):
+        def fn(x):
+            return (x[:, None] + torch.arange(17920, device=x.device)).sin().sum(1)
+
+        # The load of x is hoisted out of the loop, which then only computes.
+        x = torch.randn(64, device=GPU_TYPE)
+        actual, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
+        loop_headers = re.findall(
+            r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
+        )
+        self.assertEqual(len(loop_headers), 1)
+        self.assertNotIn("loop_unroll_factor", loop_headers[0])
 
     @requires_loop_unroll_hint
     @inductor_config.patch(

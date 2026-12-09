@@ -8095,8 +8095,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         a constexpr, so configs whose block divides the size keep LLVM's own
         unrolling, large tiles, which already issue several loads per thread,
         are left alone, and loops with fewer than `factor` full blocks are not
-        unrolled. Loops that issue more than reduction_loop_unroll_max_loads
-        loads per iteration get no hint, and loops that update welford
+        unrolled. Loops without loads or with more than
+        reduction_loop_unroll_max_loads loads per iteration get no hint, and loops that update welford
         accumulators use at most reduction_loop_unroll_welford_factor (and so
         need only that many full blocks), because unrolling them further raises
         register pressure more than it helps.
@@ -8113,6 +8113,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or torch.version.hip
             or V.graph.get_current_device_or_throw().type != "cuda"
             or get_triton_version() < (3, 3)
+            # Without loads there is no load latency for unrolling to hide.
+            or self.num_loop_loads == 0
             or self.num_loop_loads > config.triton.reduction_loop_unroll_max_loads
         ):
             return ""
@@ -8129,14 +8131,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # divisor, and `factor` such blocks. When no block can meet it (powers
         # of two, multiples of max_tile, small sizes), keep the header
         # unchanged instead of emitting a condition that is never true.
+        # Larger tiles already give each thread several loads per iteration
+        # (more than 4 elements per thread at 8 warps), and unrolling them as
+        # well raised register use and compile time.
         max_tile = 1024
         lowbit = numel & -numel
         if lowbit >= max_tile or numel < factor * 2 * lowbit:
             return ""
         block = tree.block_size_str()
-        tile = " * ".join(
-            t.block_size_str() for t in self.range_trees if t.tensor_dim is not None
-        )
+        tile = " * ".join(self.dense_size_list())
         # Triton 3.3 accepts only two operands per boolean operator.
         return (
             f", loop_unroll_factor={factor} if ({numel} % {block}"
