@@ -224,7 +224,7 @@ aoti_torch_cpu__qconv2d_pointwise_binary_tensor(
     const char** unary_algorithm,
     AtenTensorHandle* ret0);
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 AOTI_TORCH_EXPORT AOTITorchError
 aoti_torch_cpu__qconv2d_pointwise_binary_tensor_(
     AtenTensorHandle accum,
@@ -254,7 +254,7 @@ aoti_torch_cpu__qconv2d_pointwise_binary_tensor_(
     int64_t unary_scalars_len_,
     const char** unary_algorithm,
     AtenTensorHandle* ret0);
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 #if AT_MKL_ENABLED()
 
