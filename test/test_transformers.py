@@ -2701,442 +2701,6 @@ class TestSDPAGeneric(NNTestCase):
     """
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @parametrize("dtype", [torch.float16, torch.float32, torch.float64])
-    @parametrize("ref_dtype", [None, torch.float16, torch.float32, torch.float64])
-    @parametrize("layout", ["contiguous", "transposed", "sliced"])
-    @parametrize("requires_grad", [False, True])
-    def test_query_key_value_clones(self, device, dtype, ref_dtype, layout, requires_grad):
-        if torch.device(device).type in ("mps", "mtia") and torch.float64 in (dtype, ref_dtype):
-            self.skipTest("Double precision is not supported on this device")
-        tensor = torch.arange(24, device=device, dtype=dtype).reshape(4, 6)
-        if layout == "transposed":
-            tensor = tensor.transpose(0, 1)
-        elif layout == "sliced":
-            tensor = tensor[:, ::2]
-        inputs = [tensor.detach().requires_grad_(flag) for flag in (requires_grad, False, requires_grad)]
-        expected = tensor.detach().clone().to(ref_dtype or dtype)
-        clones = query_key_value_clones(*inputs, dtype=ref_dtype)
-        self.assertEqual(len({clone.data_ptr() for clone in clones}), 3)
-        for original, clone in zip(inputs, clones):
-            self.assertEqual(clone, expected)
-            self.assertEqual(clone.dtype, ref_dtype or dtype)
-            self.assertEqual(clone.device, original.device)
-            self.assertEqual(clone.requires_grad, original.requires_grad)
-            self.assertTrue(clone.is_leaf)
-            self.assertIsNone(clone.grad_fn)
-            self.assertNotEqual(clone.data_ptr(), original.data_ptr())
-            if clone.requires_grad:
-                clone.sum().backward()
-                self.assertEqual(clone.grad, torch.ones_like(clone))
-                self.assertIsNone(original.grad)
-        with torch.no_grad():
-            tensor.zero_()
-        for clone in clones:
-            self.assertEqual(clone, expected)
-
-    @expectedFailureMPS  # No double support
-    @parametrize("contiguous_inputs", [True, False])
-    def test_sdp_math_gradcheck(self, device, contiguous_inputs: bool):
-
-        batch_size, seq_len, num_heads, head_dim = 4, 4, 2, 16
-        shape = SdpaShape(batch_size, num_heads, seq_len, head_dim)
-        make_tensor = partial(rand_sdpa_tensor, type="dense", device=device,
-                              dtype=torch.float64, requires_grad=True, packed=True)
-
-        qkv = make_tensor(shape)
-        query, key, value = qkv.chunk(3, dim=-1)
-
-        query = query.view(batch_size, -1, num_heads, head_dim).transpose(1, 2)
-        key = key.view(batch_size, -1, num_heads, head_dim).transpose(1, 2)
-        value = value.view(batch_size, -1, num_heads, head_dim).transpose(1, 2)
-
-        if contiguous_inputs:
-            query = query.contiguous()
-            key = key.contiguous()
-            value = value.contiguous()
-
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            if not gradcheck(lambda *args, **kwargs:
-                             wrapper_set_seed(torch.nn.functional.scaled_dot_product_attention, *args, **kwargs),
-                             (query, key, value, None, 0.0, False)
-                             ):
-                raise AssertionError("gradcheck failed for scaled_dot_product_attention")
-
-    @parametrize("kernel", [SDPBackend.MATH])
-    def test_scaled_dot_product_attention_math_with_negative_scale(self, device, kernel: SDPBackend):
-        # https://github.com/pytorch/pytorch/issues/105190.
-        def ref(x):
-            v1 = torch.matmul(x, x.transpose(-1, -2))
-            v2 = v1 / -0.0001
-            v3 = v2.softmax(dim=-1)
-            v4 = torch.matmul(v3, x)
-            return v4
-
-        x = torch.randn(1, 3, 64, 64, device=device)
-        ref_result = ref(x)
-        with sdpa_kernel(backends=[kernel]):
-            sdp_math = torch.nn.functional.scaled_dot_product_attention(x, x, x, scale=-1.0 / 0.0001)
-        self.assertEqual(ref_result, sdp_math)
-
-    def test_scaled_dot_product_attention_fp16_overflow(self, device):
-        # Regression test for https://github.com/pytorch/pytorch/issues/160841
-        x = torch.full((1, 32, 23, 80), 256.0, dtype=torch.half, device=device)
-        y = torch.nn.functional.scaled_dot_product_attention(x, x, x)
-        self.assertFalse(y.isnan().any().item())
-
-    @parametrize(
-        "q_shape,k_shape,v_shape",
-        [
-            # B=0: no batches, output is empty
-            ((0, 4, 10, 64), (0, 4, 10, 64), (0, 4, 10, 32)),
-            # H=0: no heads, output is empty
-            ((2, 0, 10, 64), (2, 0, 10, 64), (2, 0, 10, 32)),
-            # L_q=0: no query positions, output is empty
-            ((2, 4, 0, 64), (2, 4, 10, 64), (2, 4, 10, 32)),
-            # L_k=0: softmax over empty set, undefined
-            ((2, 4, 10, 64), (2, 4, 0, 64), (2, 4, 0, 32)),
-            # head_dim_v=0: output last dim is 0
-            ((2, 4, 10, 64), (2, 4, 10, 64), (2, 4, 10, 0)),
-            # all zero
-            ((0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)),
-        ],
-    )
-    def test_sdpa_zero_output(self, device, q_shape, k_shape, v_shape):
-        q = torch.randn(*q_shape, device=device, requires_grad=True)
-        k = torch.randn(*k_shape, device=device, requires_grad=True)
-        v = torch.randn(*v_shape, device=device, requires_grad=True)
-        out = F.scaled_dot_product_attention(q, k, v)
-        expected_shape = list(q_shape)
-        expected_shape[-1] = v_shape[-1]
-        self.assertEqual(out.shape, tuple(expected_shape))
-        self.assertEqual(out, torch.zeros(expected_shape, device=device))
-        out.sum().backward()
-        self.assertEqual(q.grad.shape, q.shape)
-        self.assertEqual(k.grad.shape, k.shape)
-        self.assertEqual(v.grad.shape, v.shape)
-
-    @parametrize("value_dim", [1, 8])
-    @parametrize("scale", [None, 1.0])
-    def test_sdpa_zero_qk_head_dim_matches_eager_attention(self, device, value_dim, scale):
-        torch.manual_seed(0)
-        query = torch.empty((1, 16, 16, 0), device=device, requires_grad=True)
-        key = torch.empty((1, 16, 16, 0), device=device, requires_grad=True)
-        value = torch.randn((1, 16, 16, value_dim), device=device, requires_grad=True)
-        grad_output = torch.randn((1, 16, 16, value_dim), device=device)
-
-        actual = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0, scale=scale)
-        actual.backward(grad_output)
-        actual_query_grad = query.grad.detach().clone()
-        actual_key_grad = key.grad.detach().clone()
-        actual_value_grad = value.grad.detach().clone()
-
-        query_ref = query.detach().clone().requires_grad_()
-        key_ref = key.detach().clone().requires_grad_()
-        value_ref = value.detach().clone().requires_grad_()
-        scores = torch.matmul(query_ref, key_ref.transpose(-2, -1))
-        probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query_ref.dtype)
-        expected = torch.matmul(probs, value_ref)
-        expected.backward(grad_output)
-
-        self.assertEqual(actual, expected)
-        self.assertEqual(actual_query_grad, query_ref.grad)
-        self.assertEqual(actual_key_grad, key_ref.grad)
-        self.assertEqual(actual_value_grad, value_ref.grad)
-
-    def test_sdpa_output_shape_uses_value_head_dim(self, device):
-        # Regression test for https://github.com/pytorch/pytorch/issues/176767
-        test_cases = [
-            ((1, 16, 32), (1, 16, 32), (1, 16, 24)),
-            ((1, 1, 16, 32), (1, 1, 16, 32), (1, 1, 16, 24)),
-            ((2, 3, 1, 16, 32), (2, 3, 1, 16, 32), (2, 3, 1, 16, 24)),
-        ]
-
-        for q_shape, k_shape, v_shape in test_cases:
-            q = torch.randn(*q_shape, device=device, dtype=torch.float32)
-            k = torch.randn(*k_shape, device=device, dtype=torch.float32)
-            v = torch.randn(*v_shape, device=device, dtype=torch.float32)
-
-            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-
-            expected_shape = list(q_shape)
-            expected_shape[-1] = v_shape[-1]
-            self.assertEqual(actual.shape, torch.Size(expected_shape))
-
-    @parametrize(
-        "q_shape,kv_shape",
-        [
-            ((1, 4, 4, 64), (2, 4, 16, 64)),
-            ((1, 4, 4, 64), (2, 4, 1024, 64)),
-            ((1, 4, 32, 64), (2, 4, 32, 64)),
-            ((1, 4, 4, 8), (2, 4, 16, 8)),
-            ((4, 4, 64), (2, 4, 16, 64)),
-            ((2, 1, 4, 4, 64), (1, 3, 4, 16, 64)),
-        ],
-    )
-    @parametrize("use_mask", [False, True])
-    def test_sdpa_math_broadcast_batch_dims(self, device, q_shape, kv_shape, use_mask):
-        q = torch.randn(q_shape, device=device)
-        k = torch.randn(kv_shape, device=device)
-        v = torch.randn(kv_shape, device=device)
-        mask = torch.randn(*q_shape[:-1], kv_shape[-2], device=device) if use_mask else None
-        batch_shape = torch.broadcast_shapes(q_shape[:-3], kv_shape[:-3])
-        expanded = [t.expand(*batch_shape, *t.shape[-3:]).contiguous() for t in (q, k, v)]
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            actual = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-            expected = F.scaled_dot_product_attention(*expanded, attn_mask=mask)
-            with FakeTensorMode() as mode:
-                fake = F.scaled_dot_product_attention(*map(mode.from_tensor, (q, k, v)))
-        self.assertEqual(actual, expected)
-        self.assertEqual(fake.shape, expected.shape)
-
-    def test_sdpa_export_unbacked_attn_mask(self, device):
-        """SDPA backend selection should not crash on unbacked symbolic mask shapes."""
-
-        class Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.num_heads = 4
-                self.head_dim = 8
-                self.hidden_size = self.num_heads * self.head_dim
-                # 3 * 12 * 12 = 432
-                self.proj_q = nn.Linear(432, self.hidden_size)
-                self.proj_k = nn.Linear(432, self.hidden_size)
-                self.proj_v = nn.Linear(432, self.hidden_size)
-
-            def forward(self, x):
-                keep = x.sum(dim=(-1, -2, -3)) != 0  # x: [B, 3, 12, 12]
-                x = x[keep]  # [u0, 3, 12, 12].
-                flat = x.flatten(1)  # [u0, 432]
-                q = self.proj_q(flat).view(-1, 1, self.num_heads, self.head_dim).transpose(1, 2)
-                k = self.proj_k(flat).view(-1, 1, self.num_heads, self.head_dim).transpose(1, 2)
-                v = self.proj_v(flat).view(-1, 1, self.num_heads, self.head_dim).transpose(1, 2)
-                attn_mask = torch.ones(
-                    (x.shape[0], 1, 1, 1), dtype=torch.bool, device=x.device
-                )
-                return F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
-                )
-
-        model = Model().eval().to(device)
-        x = torch.randn(4, 3, 12, 12, device=device)
-        x[0].zero_()
-
-        # Should not crash during export with unbacked symbolic mask batch dim
-        torch.export.export(model, args=(x,))
-
-    @onlyOn(("cpu", "cuda", "xpu"))
-    def test_sdpa_export_repeat_interleave_unbacked_head_dim(self, device):
-        device_type = torch.device(device).type
-
-        class Model(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.num_heads = 2
-
-            def prepare_qkv(self, query, key, value):
-                query = query.unflatten(2, (self.num_heads, -1)).transpose(1, 2)
-                key = key.unflatten(2, (self.num_heads, -1)).transpose(1, 2)
-                value = value.unflatten(2, (self.num_heads, -1)).transpose(1, 2)
-
-                query_head_dim = torch.tensor(query.size(3), device=query.device)
-                key_head_dim = torch.tensor(key.size(3), device=key.device)
-                value_head_dim = torch.tensor(value.size(3), device=value.device)
-                key = key.repeat_interleave(query_head_dim // key_head_dim, dim=3)
-                value = value.repeat_interleave(
-                    query_head_dim // value_head_dim, dim=3
-                )
-                return query, key, value
-
-            def forward(self, query, key, value):
-                query, key, value = self.prepare_qkv(query, key, value)
-                out = F.scaled_dot_product_attention(
-                    query, key, value, dropout_p=0.0, is_causal=False
-                )
-                return out.transpose(1, 2).flatten(2, 3).type_as(query)
-
-        # XPU Flash checks support bf16/fp16 only; other selectors reach the
-        # relevant shape checks with fp32 on CPU and CUDA.
-        dtype = torch.bfloat16 if device_type == "xpu" else torch.float32
-        model = Model().eval().to(device=device, dtype=dtype)
-        query = torch.randn(1, 3, 16, device=device, dtype=dtype)
-        key = torch.randn(1, 3, 16, device=device, dtype=dtype)
-        value = torch.randn(1, 3, 16, device=device, dtype=dtype)
-        seq_len = torch.export.Dim("seq_len", min=1, max=16)
-
-        ep = torch.export.export(
-            model,
-            args=(query, key, value),
-            dynamic_shapes=({1: seq_len}, {1: seq_len}, {1: seq_len}),
-            # Match the issue's non-strict FakeTensor export path.
-            strict=False,
-        )
-
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            self.assertEqual(
-                ep.module()(query, key, value),
-                model(query, key, value),
-            )
-
-        prepare_qkv_graph = make_fx(
-            lambda query, key, value: model.prepare_qkv(query, key, value),
-            tracing_mode="symbolic",
-        )(query, key, value)
-        self.assertEqual(
-            sum(
-                node.target is torch.ops.aten.repeat_interleave.Tensor
-                for node in prepare_qkv_graph.graph.nodes
-            ),
-            2,
-        )
-        prepared_qkv = next(
-            node
-            for node in prepare_qkv_graph.graph.nodes
-            if node.op == "output"
-        ).args[0]
-        self.assertTrue(
-            all(
-                free_unbacked_symbols(node.meta["val"].shape[-1])
-                for node in prepared_qkv[1:]
-            ),
-            msg="both repeat_interleave calls should produce unbacked head dimensions",
-        )
-
-        fused_backends = {
-            "cpu": [SDPBackend.FLASH_ATTENTION],
-            "cuda": [
-                SDPBackend.CUDNN_ATTENTION,
-                SDPBackend.FLASH_ATTENTION,
-                SDPBackend.EFFICIENT_ATTENTION,
-            ],
-            "xpu": [
-                SDPBackend.OVERRIDEABLE,
-                SDPBackend.FLASH_ATTENTION,
-                SDPBackend.EFFICIENT_ATTENTION,
-            ],
-        }[device_type]
-        with sdpa_kernel(fused_backends, set_priority=True):
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                torch.export.export(
-                    model,
-                    args=(query, key, value),
-                    dynamic_shapes=({1: seq_len}, {1: seq_len}, {1: seq_len}),
-                    strict=False,
-                )
-
-    @onlyOn(("cpu", "cuda", "xpu"))
-    def test_sdpa_export_repeat_interleave_unbacked_num_heads(self, device):
-        device_type = torch.device(device).type
-
-        class Model(nn.Module):
-            def __init__(self, enable_gqa=False):
-                super().__init__()
-                self.enable_gqa = enable_gqa
-
-            def prepare_qkv(self, query, key, value):
-                query_num_heads = torch.tensor(query.size(1), device=query.device)
-                key_num_heads = torch.tensor(key.size(1), device=key.device)
-                value_num_heads = torch.tensor(value.size(1), device=value.device)
-                key = key.repeat_interleave(
-                    query_num_heads // key_num_heads, dim=1
-                )
-                value = value.repeat_interleave(
-                    query_num_heads // value_num_heads, dim=1
-                )
-                return query, key, value
-
-            def forward(self, query, key, value):
-                query, key, value = self.prepare_qkv(query, key, value)
-                return F.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    dropout_p=0.0,
-                    is_causal=False,
-                    enable_gqa=self.enable_gqa,
-                )
-
-        dtype = torch.bfloat16 if device_type == "xpu" else torch.float32
-        model = Model().eval().to(device=device, dtype=dtype)
-        query = torch.randn(1, 4, 3, 4, device=device, dtype=dtype)
-        key = torch.randn(1, 2, 3, 4, device=device, dtype=dtype)
-        value = torch.randn(1, 2, 3, 4, device=device, dtype=dtype)
-
-        ep = torch.export.export(
-            model,
-            args=(query, key, value),
-            # Match the issue's non-strict FakeTensor export path.
-            strict=False,
-        )
-
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            self.assertEqual(
-                ep.module()(query, key, value),
-                model(query, key, value),
-            )
-
-        gqa_model = Model(enable_gqa=True).eval().to(device=device, dtype=dtype)
-        gqa_ep = torch.export.export(
-            gqa_model,
-            args=(query, key, value),
-            # Match the issue's non-strict FakeTensor export path.
-            strict=False,
-        )
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            self.assertEqual(
-                gqa_ep.module()(query, key, value),
-                gqa_model(query, key, value),
-            )
-
-        prepare_qkv_graph = make_fx(
-            lambda query, key, value: model.prepare_qkv(query, key, value),
-            tracing_mode="symbolic",
-        )(query, key, value)
-        self.assertEqual(
-            sum(
-                node.target is torch.ops.aten.repeat_interleave.Tensor
-                for node in prepare_qkv_graph.graph.nodes
-            ),
-            2,
-        )
-        prepared_qkv = next(
-            node
-            for node in prepare_qkv_graph.graph.nodes
-            if node.op == "output"
-        ).args[0]
-        self.assertTrue(
-            all(
-                free_unbacked_symbols(node.meta["val"].shape[1])
-                for node in prepared_qkv[1:]
-            ),
-            msg="both repeat_interleave calls should produce unbacked num_heads",
-        )
-
-        fused_backends = {
-            "cpu": [SDPBackend.FLASH_ATTENTION],
-            "cuda": [
-                SDPBackend.CUDNN_ATTENTION,
-                SDPBackend.FLASH_ATTENTION,
-                SDPBackend.EFFICIENT_ATTENTION,
-            ],
-            "xpu": [
-                SDPBackend.OVERRIDEABLE,
-                SDPBackend.FLASH_ATTENTION,
-                SDPBackend.EFFICIENT_ATTENTION,
-            ],
-        }[device_type]
-        for enable_gqa in (False, True):
-            with self.subTest(enable_gqa=enable_gqa):
-                fused_only_model = Model(enable_gqa=enable_gqa).eval().to(
-                    device=device, dtype=dtype
-                )
-                with sdpa_kernel(fused_backends, set_priority=True):
-                    with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                        torch.export.export(
-                            fused_only_model,
-                            args=(query, key, value),
-                            strict=False,
-                        )
-
     @onlyOn(("cuda", "xpu"))
     @skipCUDAIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION,
@@ -3955,6 +3519,7 @@ class TestSDPAAccelerator(NNTestCase):
         S_converted = F.pad(S_converted, (0, seqlen_k_og - seqlen_k_rounded))
         return S_converted[:, :, :seqlen_q, :seqlen_k]
 
+    @skipIfMPS
     @onlyCUDA
     @parametrize("lengths", [(4, 4), (143, 127), (143, 579), (256, 256), (2048, 2048)])
     @parametrize("causal", [False, True])
@@ -4828,6 +4393,7 @@ class TestSDPAAccelerator(NNTestCase):
             with self.assertRaisesRegex(RuntimeError, "No available kernel."):
                 test()
 
+    @skipIfMPS
     def test_flash_attention_rejects_different_dk_dv(self, device):
         q = torch.empty(1, 1, 128, 192, dtype=torch.float16, device=device)
         k = torch.empty_like(q)
@@ -7467,6 +7033,443 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             }
         )
 
+    @parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+    @parametrize("ref_dtype", [None, torch.float16, torch.float32, torch.float64])
+    @parametrize("layout", ["contiguous", "transposed", "sliced"])
+    @parametrize("requires_grad", [False, True])
+    def test_query_key_value_clones(self, device, dtype, ref_dtype, layout, requires_grad):
+        if torch.device(device).type in ("mps", "mtia") and torch.float64 in (dtype, ref_dtype):
+            self.skipTest("Double precision is not supported on this device")
+        tensor = torch.arange(24, device=device, dtype=dtype).reshape(4, 6)
+        if layout == "transposed":
+            tensor = tensor.transpose(0, 1)
+        elif layout == "sliced":
+            tensor = tensor[:, ::2]
+        inputs = [tensor.detach().requires_grad_(flag) for flag in (requires_grad, False, requires_grad)]
+        expected = tensor.detach().clone().to(ref_dtype or dtype)
+        clones = query_key_value_clones(*inputs, dtype=ref_dtype)
+        self.assertEqual(len({clone.data_ptr() for clone in clones}), 3)
+        for original, clone in zip(inputs, clones):
+            self.assertEqual(clone, expected)
+            self.assertEqual(clone.dtype, ref_dtype or dtype)
+            self.assertEqual(clone.device, original.device)
+            self.assertEqual(clone.requires_grad, original.requires_grad)
+            self.assertTrue(clone.is_leaf)
+            self.assertIsNone(clone.grad_fn)
+            self.assertNotEqual(clone.data_ptr(), original.data_ptr())
+            if clone.requires_grad:
+                clone.sum().backward()
+                self.assertEqual(clone.grad, torch.ones_like(clone))
+                self.assertIsNone(original.grad)
+        with torch.no_grad():
+            tensor.zero_()
+        for clone in clones:
+            self.assertEqual(clone, expected)
+
+    @expectedFailureMPS  # No double support
+    @parametrize("contiguous_inputs", [True, False])
+    def test_sdp_math_gradcheck(self, device, contiguous_inputs: bool):
+
+        batch_size, seq_len, num_heads, head_dim = 4, 4, 2, 16
+        shape = SdpaShape(batch_size, num_heads, seq_len, head_dim)
+        make_tensor = partial(rand_sdpa_tensor, type="dense", device=device,
+                              dtype=torch.float64, requires_grad=True, packed=True)
+
+        qkv = make_tensor(shape)
+        query, key, value = qkv.chunk(3, dim=-1)
+
+        query = query.view(batch_size, -1, num_heads, head_dim).transpose(1, 2)
+        key = key.view(batch_size, -1, num_heads, head_dim).transpose(1, 2)
+        value = value.view(batch_size, -1, num_heads, head_dim).transpose(1, 2)
+
+        if contiguous_inputs:
+            query = query.contiguous()
+            key = key.contiguous()
+            value = value.contiguous()
+
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            if not gradcheck(lambda *args, **kwargs:
+                             wrapper_set_seed(torch.nn.functional.scaled_dot_product_attention, *args, **kwargs),
+                             (query, key, value, None, 0.0, False)
+                             ):
+                raise AssertionError("gradcheck failed for scaled_dot_product_attention")
+
+    @parametrize("kernel", [SDPBackend.MATH])
+    def test_scaled_dot_product_attention_math_with_negative_scale(self, device, kernel: SDPBackend):
+        # https://github.com/pytorch/pytorch/issues/105190.
+        def ref(x):
+            v1 = torch.matmul(x, x.transpose(-1, -2))
+            v2 = v1 / -0.0001
+            v3 = v2.softmax(dim=-1)
+            v4 = torch.matmul(v3, x)
+            return v4
+
+        x = torch.randn(1, 3, 64, 64, device=device)
+        ref_result = ref(x)
+        with sdpa_kernel(backends=[kernel]):
+            sdp_math = torch.nn.functional.scaled_dot_product_attention(x, x, x, scale=-1.0 / 0.0001)
+        self.assertEqual(ref_result, sdp_math)
+
+    def test_scaled_dot_product_attention_fp16_overflow(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/160841
+        x = torch.full((1, 32, 23, 80), 256.0, dtype=torch.half, device=device)
+        y = torch.nn.functional.scaled_dot_product_attention(x, x, x)
+        self.assertFalse(y.isnan().any().item())
+
+    @parametrize(
+        "q_shape,k_shape,v_shape",
+        [
+            # B=0: no batches, output is empty
+            ((0, 4, 10, 64), (0, 4, 10, 64), (0, 4, 10, 32)),
+            # H=0: no heads, output is empty
+            ((2, 0, 10, 64), (2, 0, 10, 64), (2, 0, 10, 32)),
+            # L_q=0: no query positions, output is empty
+            ((2, 4, 0, 64), (2, 4, 10, 64), (2, 4, 10, 32)),
+            # L_k=0: softmax over empty set, undefined
+            ((2, 4, 10, 64), (2, 4, 0, 64), (2, 4, 0, 32)),
+            # head_dim_v=0: output last dim is 0
+            ((2, 4, 10, 64), (2, 4, 10, 64), (2, 4, 10, 0)),
+            # all zero
+            ((0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)),
+        ],
+    )
+    def test_sdpa_zero_output(self, device, q_shape, k_shape, v_shape):
+        q = torch.randn(*q_shape, device=device, requires_grad=True)
+        k = torch.randn(*k_shape, device=device, requires_grad=True)
+        v = torch.randn(*v_shape, device=device, requires_grad=True)
+        out = F.scaled_dot_product_attention(q, k, v)
+        expected_shape = list(q_shape)
+        expected_shape[-1] = v_shape[-1]
+        self.assertEqual(out.shape, tuple(expected_shape))
+        self.assertEqual(out, torch.zeros(expected_shape, device=device))
+        out.sum().backward()
+        self.assertEqual(q.grad.shape, q.shape)
+        self.assertEqual(k.grad.shape, k.shape)
+        self.assertEqual(v.grad.shape, v.shape)
+
+    @parametrize("value_dim", [1, 8])
+    @parametrize("scale", [None, 1.0])
+    def test_sdpa_zero_qk_head_dim_matches_eager_attention(self, device, value_dim, scale):
+        torch.manual_seed(0)
+        query = torch.empty((1, 16, 16, 0), device=device, requires_grad=True)
+        key = torch.empty((1, 16, 16, 0), device=device, requires_grad=True)
+        value = torch.randn((1, 16, 16, value_dim), device=device, requires_grad=True)
+        grad_output = torch.randn((1, 16, 16, value_dim), device=device)
+
+        actual = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0, scale=scale)
+        actual.backward(grad_output)
+        actual_query_grad = query.grad.detach().clone()
+        actual_key_grad = key.grad.detach().clone()
+        actual_value_grad = value.grad.detach().clone()
+
+        query_ref = query.detach().clone().requires_grad_()
+        key_ref = key.detach().clone().requires_grad_()
+        value_ref = value.detach().clone().requires_grad_()
+        scores = torch.matmul(query_ref, key_ref.transpose(-2, -1))
+        probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query_ref.dtype)
+        expected = torch.matmul(probs, value_ref)
+        expected.backward(grad_output)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_query_grad, query_ref.grad)
+        self.assertEqual(actual_key_grad, key_ref.grad)
+        self.assertEqual(actual_value_grad, value_ref.grad)
+
+    def test_sdpa_output_shape_uses_value_head_dim(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/176767
+        test_cases = [
+            ((1, 16, 32), (1, 16, 32), (1, 16, 24)),
+            ((1, 1, 16, 32), (1, 1, 16, 32), (1, 1, 16, 24)),
+            ((2, 3, 1, 16, 32), (2, 3, 1, 16, 32), (2, 3, 1, 16, 24)),
+        ]
+
+        for q_shape, k_shape, v_shape in test_cases:
+            q = torch.randn(*q_shape, device=device, dtype=torch.float32)
+            k = torch.randn(*k_shape, device=device, dtype=torch.float32)
+            v = torch.randn(*v_shape, device=device, dtype=torch.float32)
+
+            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+            expected_shape = list(q_shape)
+            expected_shape[-1] = v_shape[-1]
+            self.assertEqual(actual.shape, torch.Size(expected_shape))
+
+    @parametrize(
+        "q_shape,kv_shape",
+        [
+            ((1, 4, 4, 64), (2, 4, 16, 64)),
+            ((1, 4, 4, 64), (2, 4, 1024, 64)),
+            ((1, 4, 32, 64), (2, 4, 32, 64)),
+            ((1, 4, 4, 8), (2, 4, 16, 8)),
+            ((4, 4, 64), (2, 4, 16, 64)),
+            ((2, 1, 4, 4, 64), (1, 3, 4, 16, 64)),
+        ],
+    )
+    @parametrize("use_mask", [False, True])
+    def test_sdpa_math_broadcast_batch_dims(self, device, q_shape, kv_shape, use_mask):
+        q = torch.randn(q_shape, device=device)
+        k = torch.randn(kv_shape, device=device)
+        v = torch.randn(kv_shape, device=device)
+        mask = torch.randn(*q_shape[:-1], kv_shape[-2], device=device) if use_mask else None
+        batch_shape = torch.broadcast_shapes(q_shape[:-3], kv_shape[:-3])
+        expanded = [t.expand(*batch_shape, *t.shape[-3:]).contiguous() for t in (q, k, v)]
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            actual = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            expected = F.scaled_dot_product_attention(*expanded, attn_mask=mask)
+            with FakeTensorMode() as mode:
+                fake = F.scaled_dot_product_attention(*map(mode.from_tensor, (q, k, v)))
+        self.assertEqual(actual, expected)
+        self.assertEqual(fake.shape, expected.shape)
+
+    def test_sdpa_export_unbacked_attn_mask(self, device):
+        """SDPA backend selection should not crash on unbacked symbolic mask shapes."""
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.num_heads = 4
+                self.head_dim = 8
+                self.hidden_size = self.num_heads * self.head_dim
+                # 3 * 12 * 12 = 432
+                self.proj_q = nn.Linear(432, self.hidden_size)
+                self.proj_k = nn.Linear(432, self.hidden_size)
+                self.proj_v = nn.Linear(432, self.hidden_size)
+
+            def forward(self, x):
+                keep = x.sum(dim=(-1, -2, -3)) != 0  # x: [B, 3, 12, 12]
+                x = x[keep]  # [u0, 3, 12, 12].
+                flat = x.flatten(1)  # [u0, 432]
+                q = self.proj_q(flat).view(-1, 1, self.num_heads, self.head_dim).transpose(1, 2)
+                k = self.proj_k(flat).view(-1, 1, self.num_heads, self.head_dim).transpose(1, 2)
+                v = self.proj_v(flat).view(-1, 1, self.num_heads, self.head_dim).transpose(1, 2)
+                attn_mask = torch.ones(
+                    (x.shape[0], 1, 1, 1), dtype=torch.bool, device=x.device
+                )
+                return F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
+                )
+
+        model = Model().eval().to(device)
+        x = torch.randn(4, 3, 12, 12, device=device)
+        x[0].zero_()
+
+        # Should not crash during export with unbacked symbolic mask batch dim
+        torch.export.export(model, args=(x,))
+
+    @skipIfMPS
+    def test_sdpa_export_repeat_interleave_unbacked_head_dim(self, device):
+        device_type = torch.device(device).type
+
+        class Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_heads = 2
+
+            def prepare_qkv(self, query, key, value):
+                query = query.unflatten(2, (self.num_heads, -1)).transpose(1, 2)
+                key = key.unflatten(2, (self.num_heads, -1)).transpose(1, 2)
+                value = value.unflatten(2, (self.num_heads, -1)).transpose(1, 2)
+
+                query_head_dim = torch.tensor(query.size(3), device=query.device)
+                key_head_dim = torch.tensor(key.size(3), device=key.device)
+                value_head_dim = torch.tensor(value.size(3), device=value.device)
+                key = key.repeat_interleave(query_head_dim // key_head_dim, dim=3)
+                value = value.repeat_interleave(
+                    query_head_dim // value_head_dim, dim=3
+                )
+                return query, key, value
+
+            def forward(self, query, key, value):
+                query, key, value = self.prepare_qkv(query, key, value)
+                out = F.scaled_dot_product_attention(
+                    query, key, value, dropout_p=0.0, is_causal=False
+                )
+                return out.transpose(1, 2).flatten(2, 3).type_as(query)
+
+        # XPU Flash checks support bf16/fp16 only; other selectors reach the
+        # relevant shape checks with fp32 on CPU and CUDA.
+        dtype = torch.bfloat16 if device_type == "xpu" else torch.float32
+        model = Model().eval().to(device=device, dtype=dtype)
+        query = torch.randn(1, 3, 16, device=device, dtype=dtype)
+        key = torch.randn(1, 3, 16, device=device, dtype=dtype)
+        value = torch.randn(1, 3, 16, device=device, dtype=dtype)
+        seq_len = torch.export.Dim("seq_len", min=1, max=16)
+
+        ep = torch.export.export(
+            model,
+            args=(query, key, value),
+            dynamic_shapes=({1: seq_len}, {1: seq_len}, {1: seq_len}),
+            # Match the issue's non-strict FakeTensor export path.
+            strict=False,
+        )
+
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            self.assertEqual(
+                ep.module()(query, key, value),
+                model(query, key, value),
+            )
+
+        prepare_qkv_graph = make_fx(
+            lambda query, key, value: model.prepare_qkv(query, key, value),
+            tracing_mode="symbolic",
+        )(query, key, value)
+        self.assertEqual(
+            sum(
+                node.target is torch.ops.aten.repeat_interleave.Tensor
+                for node in prepare_qkv_graph.graph.nodes
+            ),
+            2,
+        )
+        prepared_qkv = next(
+            node
+            for node in prepare_qkv_graph.graph.nodes
+            if node.op == "output"
+        ).args[0]
+        self.assertTrue(
+            all(
+                free_unbacked_symbols(node.meta["val"].shape[-1])
+                for node in prepared_qkv[1:]
+            ),
+            msg="both repeat_interleave calls should produce unbacked head dimensions",
+        )
+
+        fused_backends = {
+            "cpu": [SDPBackend.FLASH_ATTENTION],
+            "cuda": [
+                SDPBackend.CUDNN_ATTENTION,
+                SDPBackend.FLASH_ATTENTION,
+                SDPBackend.EFFICIENT_ATTENTION,
+            ],
+            "xpu": [
+                SDPBackend.OVERRIDEABLE,
+                SDPBackend.FLASH_ATTENTION,
+                SDPBackend.EFFICIENT_ATTENTION,
+            ],
+        }.get(device_type, PLATFORM_SPECIFIC_SDPA)
+        with sdpa_kernel(fused_backends, set_priority=True):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                torch.export.export(
+                    model,
+                    args=(query, key, value),
+                    dynamic_shapes=({1: seq_len}, {1: seq_len}, {1: seq_len}),
+                    strict=False,
+                )
+
+    @skipIfMPS
+    def test_sdpa_export_repeat_interleave_unbacked_num_heads(self, device):
+        device_type = torch.device(device).type
+
+        class Model(nn.Module):
+            def __init__(self, enable_gqa=False):
+                super().__init__()
+                self.enable_gqa = enable_gqa
+
+            def prepare_qkv(self, query, key, value):
+                query_num_heads = torch.tensor(query.size(1), device=query.device)
+                key_num_heads = torch.tensor(key.size(1), device=key.device)
+                value_num_heads = torch.tensor(value.size(1), device=value.device)
+                key = key.repeat_interleave(
+                    query_num_heads // key_num_heads, dim=1
+                )
+                value = value.repeat_interleave(
+                    query_num_heads // value_num_heads, dim=1
+                )
+                return query, key, value
+
+            def forward(self, query, key, value):
+                query, key, value = self.prepare_qkv(query, key, value)
+                return F.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    enable_gqa=self.enable_gqa,
+                )
+
+        dtype = torch.bfloat16 if device_type == "xpu" else torch.float32
+        model = Model().eval().to(device=device, dtype=dtype)
+        query = torch.randn(1, 4, 3, 4, device=device, dtype=dtype)
+        key = torch.randn(1, 2, 3, 4, device=device, dtype=dtype)
+        value = torch.randn(1, 2, 3, 4, device=device, dtype=dtype)
+
+        ep = torch.export.export(
+            model,
+            args=(query, key, value),
+            # Match the issue's non-strict FakeTensor export path.
+            strict=False,
+        )
+
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            self.assertEqual(
+                ep.module()(query, key, value),
+                model(query, key, value),
+            )
+
+        gqa_model = Model(enable_gqa=True).eval().to(device=device, dtype=dtype)
+        gqa_ep = torch.export.export(
+            gqa_model,
+            args=(query, key, value),
+            # Match the issue's non-strict FakeTensor export path.
+            strict=False,
+        )
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            self.assertEqual(
+                gqa_ep.module()(query, key, value),
+                gqa_model(query, key, value),
+            )
+
+        prepare_qkv_graph = make_fx(
+            lambda query, key, value: model.prepare_qkv(query, key, value),
+            tracing_mode="symbolic",
+        )(query, key, value)
+        self.assertEqual(
+            sum(
+                node.target is torch.ops.aten.repeat_interleave.Tensor
+                for node in prepare_qkv_graph.graph.nodes
+            ),
+            2,
+        )
+        prepared_qkv = next(
+            node
+            for node in prepare_qkv_graph.graph.nodes
+            if node.op == "output"
+        ).args[0]
+        self.assertTrue(
+            all(
+                free_unbacked_symbols(node.meta["val"].shape[1])
+                for node in prepared_qkv[1:]
+            ),
+            msg="both repeat_interleave calls should produce unbacked num_heads",
+        )
+
+        fused_backends = {
+            "cpu": [SDPBackend.FLASH_ATTENTION],
+            "cuda": [
+                SDPBackend.CUDNN_ATTENTION,
+                SDPBackend.FLASH_ATTENTION,
+                SDPBackend.EFFICIENT_ATTENTION,
+            ],
+            "xpu": [
+                SDPBackend.OVERRIDEABLE,
+                SDPBackend.FLASH_ATTENTION,
+                SDPBackend.EFFICIENT_ATTENTION,
+            ],
+        }.get(device_type, PLATFORM_SPECIFIC_SDPA)
+        for enable_gqa in (False, True):
+            with self.subTest(enable_gqa=enable_gqa):
+                fused_only_model = Model(enable_gqa=enable_gqa).eval().to(
+                    device=device, dtype=dtype
+                )
+                with sdpa_kernel(fused_backends, set_priority=True):
+                    with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                        torch.export.export(
+                            fused_only_model,
+                            args=(query, key, value),
+                            strict=False,
+                        )
+
+
 @requires_xpu
 @instantiate_parametrized_tests
 class TestSDPAXpuOnly(NNTestCase):
@@ -8236,7 +8239,7 @@ if TEST_XPU:
 instantiate_device_type_tests(TestTransformersAccelerator, globals(), only_for=device_types, allow_xpu=True)
 instantiate_device_type_tests(TestSDPAFailureModes, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestSDPAGeneric, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAAccelerator, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
+instantiate_device_type_tests(TestSDPAAccelerator, globals(), only_for=("cuda", "xpu", "mps"), allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestAttnBias, globals(), only_for=device_types, allow_xpu=True)
 
 if __name__ == '__main__':
