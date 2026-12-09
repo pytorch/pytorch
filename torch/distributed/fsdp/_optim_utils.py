@@ -1498,7 +1498,10 @@ def _unflatten_orig_param_states(
                     fsdp_state.process_group,
                     fsdp_state._fsdp_extension,
                 )
-        elif not cpu_offload:
+        elif not cpu_offload or value.device.type == "cpu":
+            # Clone when not offloading or already on CPU because `_allgather_orig_param_states`
+            # reuses a single `gathered_tensor` buffer across optimizer state names, and
+            # `.cpu()` is a no-op returning a view into that buffer when `value` is on CPU.
             with SimpleProfiler.profile("clone"):
                 value = value.detach().clone()
 
