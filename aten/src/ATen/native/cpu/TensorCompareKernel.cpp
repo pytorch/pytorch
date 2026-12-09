@@ -57,6 +57,31 @@ Vectorized<scalar_t> keep_zero_sign(
   return Vectorized<scalar_t>::blendv(res, a, both_zero);
 }
 
+// std::max(a, min) and std::min(a, max) as a compare + select: keep `a` unless
+// it is strictly out of bounds, which keeps the sign of a zero without the
+// keep_zero_sign fixup. Integers have no signed zero and use hardware max/min.
+template <typename scalar_t>
+Vectorized<scalar_t> clamp_min_vec(
+    const Vectorized<scalar_t>& a,
+    const Vectorized<scalar_t>& min) {
+  if constexpr (std::is_integral_v<scalar_t>) {
+    return vec::clamp_min(a, min);
+  } else {
+    return Vectorized<scalar_t>::blendv(a, min, a < min);
+  }
+}
+
+template <typename scalar_t>
+Vectorized<scalar_t> clamp_max_vec(
+    const Vectorized<scalar_t>& a,
+    const Vectorized<scalar_t>& max) {
+  if constexpr (std::is_integral_v<scalar_t>) {
+    return vec::clamp_max(a, max);
+  } else {
+    return Vectorized<scalar_t>::blendv(a, max, a > max);
+  }
+}
+
 template <typename scalar_t, typename scalar_t_2 = int64_t, typename loop1d_t>
 inline void compare_base_kernel_core(
     const Tensor& result1,
@@ -402,8 +427,7 @@ void clamp_scalar_kernel_impl(TensorIteratorBase& iter, const Scalar& min_, cons
       const Vectorized<scalar_t> max_vec(max);
       cpu_kernel_vec(iter, clamp_op,
         [=](Vectorized<scalar_t> a) {
-          const auto lo = keep_zero_sign(vec::clamp_min(a, min_vec), a, min_vec);
-          return keep_zero_sign(vec::clamp_max(lo, max_vec), lo, max_vec);
+          return clamp_max_vec(clamp_min_vec(a, min_vec), max_vec);
         });
     } else {
       cpu_kernel(iter, clamp_op);
@@ -422,7 +446,7 @@ void clamp_max_scalar_kernel_impl(TensorIteratorBase& iter, Scalar max_) {
       const Vectorized<scalar_t> max_vec(max);
       cpu_kernel_vec(iter, clamp_max_op,
         [=](Vectorized<scalar_t> a) {
-          return keep_zero_sign(vec::clamp_max(a, max_vec), a, max_vec);
+          return clamp_max_vec(a, max_vec);
         });
     } else {
       cpu_kernel(iter, clamp_max_op);
@@ -441,7 +465,7 @@ void clamp_min_scalar_kernel_impl(TensorIteratorBase& iter, Scalar min_) {
       const Vectorized<scalar_t> min_vec(min);
       cpu_kernel_vec(iter, clamp_min_op,
         [=](Vectorized<scalar_t> a) {
-          return keep_zero_sign(vec::clamp_min(a, min_vec), a, min_vec);
+          return clamp_min_vec(a, min_vec);
         });
     } else {
       cpu_kernel(iter, clamp_min_op);
