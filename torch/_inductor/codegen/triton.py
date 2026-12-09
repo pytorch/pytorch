@@ -27,7 +27,6 @@ import torch._logging
 import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import identity, preserve_rng_state
-from torch._native.triton import ptx_cvt
 from torch._prims_common import is_integer_dtype, type_to_dtype
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
@@ -122,6 +121,7 @@ from ..utils import (
 )
 from ..virtualized import _ops as ops, ReductionType, StoreMode, V
 from ..wrapper_benchmark import get_kernel_category_by_source_code
+from . import ptx_cvt
 from .block_analysis import BlockPatternMatcher
 from .common import (
     ArgName,
@@ -1461,13 +1461,6 @@ class TritonOverrides(OpOverrides):
         src_dtype: torch.dtype | None = None,
         use_compute_types=True,
     ):
-        # Rounding float64 to float32 first, which is the compute type of
-        # float16 and bfloat16, would round twice, unlike eager (see below).
-        rounds_float64_once = (
-            src_dtype == torch.float64
-            and dtype in (torch.float16, torch.bfloat16, *TRITON_FLOAT8_DTYPES)
-            and V.graph.get_current_device_or_throw().type == "cuda"
-        )
         if src_dtype is not None:
             # Both dtype and src_dtype are set. This is used by torch to(dtype=dtype).
             # It takes the maximum min_elem_per_thread if there are multiple fp8 conversions
@@ -1502,18 +1495,6 @@ class TritonOverrides(OpOverrides):
             # optimization - if source type is known and it's not a floating type, then
             # do not apply conversion to the intermediate type.
             return f"{x}.to(tl.int16).to(tl.uint8)"
-
-        if rounds_float64_once:
-            # On CUDA, Triton converts float64 to float16 and bfloat16 rounding
-            # once. On ROCm, and for float8, round to odd into float32, which
-            # Triton's conversion then rounds once. The result is exact in
-            # dtype, also when it stays in the compute type for fused users.
-            if dtype in TRITON_FLOAT8_DTYPES or torch.version.hip is not None:
-                x = f'triton_helpers.round_toward({x}, tl.float32, "to_odd", 0.0)'
-            out = f"{x}.to({triton_type(dtype)})"
-            if use_compute_types and upcast_compute_type(dtype) != dtype:
-                return f"{out}.to({triton_compute_type(dtype)})"
-            return out
 
         if use_compute_types:
             out_dtype = triton_compute_type(dtype)

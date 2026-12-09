@@ -6,7 +6,6 @@ from typing import Any
 import sympy
 
 import torch
-from torch._native.triton import ptx_cvt
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._triton import has_triton_block_ptr
 
@@ -19,6 +18,7 @@ from ..utils import (
     triton_version_uses_attrs_dict,
 )
 from ..virtualized import V
+from . import ptx_cvt
 from .common import (
     ArgName,
     ConstexprArg,

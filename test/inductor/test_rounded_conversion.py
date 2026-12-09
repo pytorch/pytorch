@@ -7,20 +7,14 @@ import re
 import unittest
 
 import torch
-from torch._higher_order_ops.associative_scan import associative_scan
 from torch._inductor import config as inductor_config
+from torch._inductor.codegen import ptx_cvt
 from torch._inductor.codegen.triton_utils import rounding_plan
 from torch._inductor.cpu_vec_isa import pick_vec_isa
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import (
-    fresh_cache,
-    is_triton_fp8_dtype_supported,
-    run_and_get_code,
-)
-from torch._native.triton import ptx_cvt
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.testing._internal.common_device_type import (
-    dtypes,
     instantiate_device_type_tests,
     skipCPUIf,
 )
@@ -153,7 +147,7 @@ class _RoundedConversionTestMixin:
         torch._dynamo.reset()
         actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
         self.assertEqual(actual.dtype, dst)
-        # Against the CPU: on CUDA, eager can use the same Triton helpers.
+        # Against the CPU's eager results.
         self.assertSameValues(actual, fn(x.cpu()))
         return "\n".join(code)
 
@@ -173,56 +167,6 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
                     self.assertIn(FALLBACK, code)
                 if torch.device(device).type == "cpu":
                     self.assertIn("c10::convert_with_rounding", code)
-
-    @parametrize(
-        "dst",
-        [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2],
-        name_fn=lambda dst: str(dst).removeprefix("torch."),
-    )
-    def test_float64_to_dtype_rounds_once(self, device, dst):
-        # Like eager, rounding to float32 first (the compute type of Triton, or
-        # through float constructors in C++) must be avoided: test the
-        # neighbors of the midpoints between dst's values.
-        if not is_triton_fp8_dtype_supported(dst, device):
-            self.skipTest(f"Triton does not support {dst} here")
-        cuda = torch.device(device).type == "cuda" and torch.version.hip is None
-        if dst == torch.float8_e5m2 and cuda and _cuda_capability(device) < 89:
-            # Not a single instruction before sm_89, and not checked here.
-            self.skipTest("float8_e5m2 is not checked before sm_89")
-        x = torch.cat([_midpoint_neighbors(dst), _inputs(torch.float64)]).to(device)
-        if dst == torch.float8_e5m2 and torch.device(device).type == "cuda":
-            # Triton's conversion to float8_e5m2 saturates, unlike eager's.
-            x = x.clamp(-57344, 57344)
-
-        def fn(x):
-            return x.to(dst)
-
-        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
-        self.assertSameValues(actual, fn(x))
-        # The vectorized loop uses VecConvert, the tail c10::convert.
-        if torch.device(device).type == "cpu" and pick_vec_isa():
-            self.assertIn("at::vec::convert", "\n".join(code))
-
-    @dtypes(torch.float16, torch.bfloat16)
-    def test_float64_scalar_operands(self, device, dtype):
-        # Eager's arithmetic ops convert a float64 CPU scalar (for division, a
-        # divisor) to the op math type (float32), a float64 0-dim tensor on the
-        # device to dtype first.
-        x = torch.randn(4096, device=device, dtype=dtype)
-
-        def foreach_mul(x, t):
-            return torch._foreach_mul([x], t)[0]
-
-        def foreach_div(x, t):
-            return torch._foreach_div([x], t)[0]
-
-        for scalar_device in dict.fromkeys(("cpu", device)):
-            t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
-            for fn in (torch.mul, torch.div, foreach_mul, foreach_div):
-                with self.subTest(scalar_device=scalar_device, fn=fn.__name__):
-                    torch._dynamo.reset()
-                    actual = torch.compile(fn, fullgraph=True)(x, t)
-                    self.assertSameValues(actual, fn(x, t))
 
     def test_cpu_inputs_taken_by_other_devices(self, device):
         # CPU inputs that kernels on other devices can take in fall back (also
@@ -256,7 +200,7 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
         name_fn=lambda dst: str(dst).removeprefix("torch."),
     )
     def test_float64_rounds_once(self, device, dst):
-        # round= from float64 rounds once too, also where the plan goes through
+        # round= from float64 rounds once, also where the plan goes through
         # float32 (rounded to odd, then to nearest): next to every midpoint.
         if not _lowered(device, torch.float64, dst, "to_nearest_even"):
             self.skipTest("the conversion falls back to eager here")
@@ -390,10 +334,9 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
 
 
 def _compile_and_get_ptx(fn, *args):
-    """Compiles and runs fn with Inductor, which must not fall back to eager
-    (whose Triton kernels would write PTX too). Returns its result, the PTX of
-    its Triton kernels (one per config), which Triton writes to its cache, and
-    its code."""
+    """Compiles and runs fn with Inductor, which must not fall back to eager.
+    Returns its result, the PTX of its Triton kernels (one per config), which
+    Triton writes to its cache, and its code."""
     with fresh_cache():
         torch._dynamo.reset()
         result, code = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
@@ -497,9 +440,9 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
                 self.assertIn(FALLBACK, self._check("cuda", src, dst, mode))
 
     def test_cuda_instructions(self):
-        # The instructions of torch._native.triton.ptx_cvt.CVT, packed where
-        # they have a packed form, and otherwise Triton's conversion to nearest
-        # without a directed instruction (triton_helpers.round_toward).
+        # The instructions of ptx_cvt.CVT, packed where they have a packed
+        # form, and otherwise Triton's conversion to nearest without a directed
+        # instruction (triton_helpers.round_toward).
         if not ptx_cvt.triton_version_is_sufficient():
             self.skipTest("Inductor follows plans from Triton 3.8")
         cc = _cuda_capability()
@@ -611,61 +554,9 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
         fused = [p for p in ptx if "max.f32" in p or "max.NaN.f32" in p]
         self.assertPTX(fused, r"cvt\.rp\.ue8m0x2\.f32" + PACKED)
 
-    def test_float64_instructions(self):
-        # The default conversions from float64, as in eager (rounding to odd
-        # into float32 also starts with cvt.rn.f32.f64:
-        # test_float64_to_dtype_rounds_once checks it).
-        cc = _cuda_capability()
-        rn_f32 = r"cvt\.rn\.f32\.f64"
-        expectations = [(torch.float16, r"cvt\.rn\.f16\.f64")]
-        # Triton's conversion to float8_e5m2 uses cvt.rz.f16x2.f32 before sm_89,
-        # which needs sm_80.
-        if cc >= 80:
-            expectations.append((torch.float8_e5m2, rn_f32))
-        if cc >= 89:
-            expectations.append((torch.float8_e4m3fn, rn_f32))
-        if cc >= 90:
-            expectations.append((torch.bfloat16, r"cvt\.rn\.bf16\.f64"))
-
-        x = torch.randn(1024, device="cuda", dtype=torch.float64)
-        for dst, present in expectations:
-            with self.subTest(dst=dst):
-
-                def fn(x):
-                    return x.to(dst)
-
-                actual, ptx, _ = _compile_and_get_ptx(fn, x)
-                self.assertSameValues(actual, fn(x))
-                self.assertPTX(ptx, present)
-
-    def test_scan_combine_fn(self):
-        # Scans lift their combine function into a separate Triton function,
-        # so the float64 conversion (to odd, then Triton's conversion) must not
-        # write to the kernel. (round= cannot appear there: combine functions
-        # may only use ops tagged pointwise.) This combine function is
-        # associative, as the rounding is monotonic and idempotent.
-        if _cuda_capability() < 80:
-            self.skipTest("Triton's float8_e5m2 conversion needs sm_80")
-        convert = torch.ops.prims.convert_element_type
-
-        def combine(a, b):
-            # Back through float32: Triton has no float8 -> float64 conversion.
-            e5m2 = convert(b, torch.float8_e5m2)
-            return torch.maximum(a, convert(convert(e5m2, torch.float32), a.dtype))
-
-        def fn(x):
-            return associative_scan(combine, x, 1, combine_mode="pointwise")
-
-        x = torch.randn(4, 64, device="cuda", dtype=torch.float64) * 100
-        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
-        self.assertIn("_triton_helper_fn", code)
-        self.assertIn('"to_odd"', code)
-        self.assertEqual(actual, fn(x), atol=0, rtol=0)
-
 
 # Inductor falls back to eager for MPS and XPU, which have no _to_dtype_rounded
-# kernel (and Triton on XPU still rounds float64 to float16 and bfloat16 through
-# float32).
+# kernel.
 instantiate_device_type_tests(
     TestRoundedConversionInductor, globals(), except_for=("mps", "xpu")
 )

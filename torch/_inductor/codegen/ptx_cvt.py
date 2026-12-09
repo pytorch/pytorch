@@ -1,8 +1,7 @@
 """
-The forms of PTX's cvt instruction that Tensor.to(..., round=...) uses in
-Triton code, and how to convert with them. Only planning imports Triton (for
-the PTX version that it emits), so that registering eager Triton kernels can
-import this without importing Triton. Inductor uses it too.
+The forms of PTX's cvt instruction that Inductor's Triton code for
+Tensor.to(..., round=...) uses, and how to convert with them. Only planning
+imports Triton (for the PTX version that it emits).
 """
 
 import dataclasses
@@ -123,13 +122,12 @@ PTX_ROUNDINGS = {
 
 def triton_version_is_sufficient() -> bool:
     """Whether Triton is recent enough for plans: 3.6 miscompiles round_toward
-    to float8 dtypes and has no float8_e5m2 constants (for round_overflow), and
-    3.7 cannot compile an eager Triton kernel that takes a plan as nested
-    constexpr tuples (holding strings)."""
-    from torch._native import triton_utils
+    to float8 dtypes and has no float8_e5m2 constants (for round_overflow).
+    3.7 compiles Inductor's code, but not an eager Triton kernel that takes a
+    plan as nested constexpr tuples (holding strings), such as #207376's."""
+    from torch.utils._triton import get_triton_version
 
-    version = triton_utils.runtime_version()
-    return version is not None and (version.major, version.minor) >= (3, 8)
+    return get_triton_version() >= (3, 8)
 
 
 @functools.cache
@@ -169,7 +167,7 @@ class Step:
     """
     A conversion of a plan, from src to dtype in rounding: with cvt or, where
     adjusted, with Triton's conversion to nearest stepped in the rounding
-    direction by torch._native.triton.rounding.round_toward.
+    direction by triton_helpers.round_toward.
     """
 
     src: torch.dtype
@@ -256,9 +254,9 @@ def saturation(dtype: torch.dtype) -> float:
 
 def overflow(step: Step) -> tuple[float, float, float] | None:
     """
-    torch._native.triton.rounding.round_overflow's LARGEST, HALFWAY and
-    OVERFLOW, where the instruction of step (the last of a plan) saturates and
-    its dtype does not, or the reverse.
+    triton_helpers.round_overflow's LARGEST, HALFWAY and OVERFLOW, where the
+    instruction of step (the last of a plan) saturates and its dtype does not,
+    or the reverse.
     """
     dtype = step.dtype
     if step.cvt.satfinite == (dtype in SATURATES):
