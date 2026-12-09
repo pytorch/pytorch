@@ -26,6 +26,7 @@ from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
+    optimization_hint,
     statically_known_true,
     sym_eq,
 )
@@ -1271,13 +1272,32 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
-# Most indices per row along the scatter dim that scatter_add_upon_zeros accepts. Every
-# output element compares itself against all of them: with 16 indices on 32k-long rows,
-# that costs more than ATen's deterministic scatter_add.
-# TODO: the cost is indices x row length. A cap on their product would also accept k = 16
-# on short rows (3-14x faster than ATen's deterministic scatter_add on GB300, E <= 1024)
-# and reject k = 8 on 152k-long rows (0.77x standalone). Picking it needs a new sweep.
+# Limits of scatter_add_upon_zeros for more than one index per row: each index adds a
+# where to the kernel, and each output compares itself with every index of its row.
+# GB300, deterministic algorithms, 4096 rows, vs ATen's sorting scatter_add: 8 indices
+# on 32k-long rows (2**18 compares) run at 1.04x standalone, 1.23x fused; 8 on 64k-long
+# rows at 0.73x standalone.
+# TODO: the cost also grows with the row count, which the cap ignores so the choice does
+# not change with batch size: at 16384 rows, 8 indices on 16k-long rows run at 0.84x
+# standalone (1.40x fused). Picking per graph needs to know whether the wheres fuse.
 _MAX_SCATTER_INDICES = 8
+_MAX_SCATTER_ADD_COMPARES = 2**18
+
+
+def _fits_max_compares(
+    num_indices: int, length: int | torch.SymInt, max_compares: int
+) -> bool:
+    """Whether the compares per row, `num_indices * length`, are at most `max_compares`.
+
+    The cap only picks the faster lowering, so a symbolic length is read through its
+    size hint, which adds no guard.
+
+    Example (max_compares = 2**18):
+        num_indices = 1, any length     -> True
+        num_indices = 8, length = 32768 -> True   (262144 compares)
+        num_indices = 8, length = 65536 -> False  (524288 compares)
+    """
+    return num_indices == 1 or optimization_hint(num_indices * length) <= max_compares
 
 
 def scatter_upon_const_tensor_extra_check(m, max_indices: int = 1):
@@ -1427,11 +1447,26 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
         return False
 
     # More than one index per row costs a compare per index for every output element.
-    # On GPU, Inductor's atomic scatter_add is usually faster, but its sum order changes
-    # from run to run and with batch size.
+    # On GPU, Inductor's atomic scatter_add is usually faster, but its float sum order
+    # changes from run to run and with batch size. Integer adds are exact in any
+    # order, so an integer or bool scatter_add is deterministic already.
+    # TODO: scatter_adds this check rejects (more indices, a nonzero base) still lower
+    # to Inductor's atomics under config.deterministic or config.batch_invariant alone:
+    # use_scatter_fallback checks only torch.are_deterministic_algorithms_enabled().
     deterministic = config.deterministic_mode_enabled() or config.batch_invariant
-    max_indices = _MAX_SCATTER_INDICES if deterministic else 1
-    return scatter_upon_const_tensor_extra_check(match, max_indices)
+    multi_index = deterministic and src_ft.is_floating_point()
+    max_indices = _MAX_SCATTER_INDICES if multi_index else 1
+    if not scatter_upon_const_tensor_extra_check(match, max_indices):
+        return False
+
+    # The shared check makes the index count an int.
+    dim = match.kwargs["dim"]
+    length = match.kwargs["shape"][dim]
+    if isinstance(length, torch.fx.Node):
+        length = length.meta["val"]
+    return _fits_max_compares(
+        selector_ft.size(dim), length, max_compares=_MAX_SCATTER_ADD_COMPARES
+    )
 
 
 @register_graph_pattern(
@@ -1468,7 +1503,7 @@ def scatter_add_upon_zeros(
     without atomics, and repeated indices accumulate as in scatter_add.
 
     TODO: with no consumer to fuse into, the where is slower than zeros + scatter_add
-    (GB300, fp32 [4096, 151936] on dim -1: 0.92x; [151936, 4096] on dim 0: 0.67x).
+    (GB300, fp32 [4096, 151936] on dim -1: 0.97x; [151936, 4096] on dim 0: 0.67x).
     Picking per graph needs to know whether the where fuses, i.e. the scheduler.
     """
     from torch._inductor import metrics

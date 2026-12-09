@@ -433,6 +433,57 @@ class TestScatterOpt(TestCase):
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
                 self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
 
+        # Integer and bool scatter_add is exact in any order, so k > 1 keeps its
+        # lowering.
+        for dtype in (torch.int32, torch.int64, torch.bool):
+            with (
+                self.subTest(case="integer_dtype", dtype=dtype),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def scatter_add_int(idx):
+                    src = torch.ones(idx.shape, device=idx.device, dtype=dtype)
+                    zeros = torch.zeros(4, 8, device=idx.device, dtype=dtype)
+                    return zeros.scatter_add(1, idx, src)
+
+                self.assertEqual(
+                    torch.compile(scatter_add_int)(idx), scatter_add_int(idx)
+                )
+                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+        # Indices x row length is capped at _MAX_SCATTER_ADD_COMPARES. A dynamic row
+        # length is read through its hint, which adds no guard.
+        def scatter_add_rows(idx, src, like):
+            return torch.zeros_like(like).scatter_add(1, idx, src)
+
+        for length, dynamic_length, matches in (
+            (2**15, False, 1),
+            (2**15 + 1, False, 0),
+            (2**15, True, 1),
+        ):
+            with (
+                self.subTest(
+                    case="max_compares", length=length, dynamic=dynamic_length
+                ),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+                idx_k8 = torch.randint(0, length, (4, 8), device=GPU_TYPE)
+                src = torch.randn(4, 8, device=GPU_TYPE)
+                like = torch.empty(4, length, device=GPU_TYPE)
+                if dynamic_length:
+                    torch._dynamo.mark_dynamic(like, 1)
+                out = torch.compile(scatter_add_rows)(idx_k8, src, like)
+                self.assertEqual(out, scatter_add_rows(idx_k8, src, like))
+                self.assertEqual(
+                    metrics.num_matches_for_scatter_add_upon_zeros, matches
+                )
+
     def test_scatter_add_nonzero_background_not_matched(self):
         def f(idx, src):
             return torch.full((64, 128), 1.0).scatter_add(-1, idx, src)
