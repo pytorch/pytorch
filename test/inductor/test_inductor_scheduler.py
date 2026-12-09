@@ -1149,6 +1149,10 @@ class TestScheduler(TestCase):
         node.node = Mock(spec=ir.ComputedBuffer)
         node.node.get_reduction_type.return_value = "sum"
         node.node.get_dtype.return_value = torch.float32
+        node.node._split_size = None
+        node.node.get_output_spec.return_value = ir.FixedLayout(
+            torch.device("cuda"), torch.float32, [8], [1]
+        )
         return node
 
     def test_unsplit_reduction_cached_per_loop_state(self):
