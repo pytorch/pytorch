@@ -2,6 +2,7 @@
 
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/distributed/rdma/Verbs.h>
+#include <torch/csrc/distributed/rdma/mlx5/Mlx5.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include <cstring>
@@ -104,6 +105,90 @@ QPInfo makeQpInfo(
     uint8_t mtu) {
   QPInfo::validate(qpNum, psn, port, mtu);
   return QPInfo{qpNum, psn, lid, toGid(gid), port, mtu};
+}
+
+template <typename Field>
+auto queueField(Field field) {
+  return [field](mlx5::ExportedQueue& q) { return q.info().*field; };
+}
+
+void initMlx5(py::module& torch_C) {
+  auto m = torch_C.def_submodule(
+      "_distributed_rdma_mlx5", "mlx5 direct verbs bindings");
+  m.def("is_available", &mlx5::isAvailable)
+      .def("unavailable_reason", &mlx5::unavailableReason)
+      .def("is_supported", &mlx5::isSupported, py::arg("ctx"), NoGil())
+      .def(
+          "export_queue",
+          [](const SharedPtrNoGilDestructor<QueuePair>& qp) {
+            return SharedPtrNoGilDestructor<mlx5::ExportedQueue>(
+                mlx5::exportQueue(qp.shared()));
+          },
+          py::arg("qp"),
+          NoGil());
+
+  py::class_<mlx5::CqInfo>(m, "CqInfo")
+      .def_readonly("buf", &mlx5::CqInfo::buf)
+      .def_readonly("dbrec", &mlx5::CqInfo::dbrec)
+      .def_readonly("cqe_cnt", &mlx5::CqInfo::cqeCnt)
+      .def_readonly("cqe_size", &mlx5::CqInfo::cqeSize)
+      .def_readonly("cqn", &mlx5::CqInfo::cqn)
+      .def(
+          "__eq__",
+          [](const mlx5::CqInfo& a, const mlx5::CqInfo& b) {
+            return a.buf == b.buf && a.dbrec == b.dbrec &&
+                a.cqeCnt == b.cqeCnt && a.cqeSize == b.cqeSize &&
+                a.cqn == b.cqn;
+          },
+          py::is_operator())
+      .def(
+          "__hash__",
+          [](const mlx5::CqInfo& c) {
+            return py::hash(
+                py::make_tuple(c.buf, c.dbrec, c.cqeCnt, c.cqeSize, c.cqn));
+          })
+      .def("__repr__", [](const mlx5::CqInfo& c) {
+        return "CqInfo(cqn=" + std::to_string(c.cqn) +
+            ", cqe_cnt=" + std::to_string(c.cqeCnt) +
+            ", cqe_size=" + std::to_string(c.cqeSize) + ")";
+      });
+
+  using mlx5::QueueInfo;
+  py::class_<
+      mlx5::ExportedQueue,
+      SharedPtrNoGilDestructor<mlx5::ExportedQueue>>(m, "ExportedQueue")
+      .def_property_readonly("closed", &mlx5::ExportedQueue::closed)
+      .def("close", &mlx5::ExportedQueue::close, NoGil())
+      .def("__enter__", [](py::object self) { return self; })
+      .def(
+          "__exit__",
+          [](mlx5::ExportedQueue& q, const py::args&) {
+            py::gil_scoped_release release;
+            q.close();
+          })
+      .def_property_readonly("qpn", queueField(&QueueInfo::qpn))
+      .def_property_readonly("sq_buf", queueField(&QueueInfo::sqBuf))
+      .def_property_readonly("sq_wqe_cnt", queueField(&QueueInfo::sqWqeCnt))
+      .def_property_readonly("sq_stride", queueField(&QueueInfo::sqStride))
+      .def_property_readonly("rq_buf", queueField(&QueueInfo::rqBuf))
+      .def_property_readonly("rq_wqe_cnt", queueField(&QueueInfo::rqWqeCnt))
+      .def_property_readonly("rq_stride", queueField(&QueueInfo::rqStride))
+      .def_property_readonly("sq_dbrec", queueField(&QueueInfo::sqDbrec))
+      .def_property_readonly("rq_dbrec", queueField(&QueueInfo::rqDbrec))
+      .def_property_readonly("bf_reg", queueField(&QueueInfo::bfReg))
+      .def_property_readonly("bf_size", queueField(&QueueInfo::bfSize))
+      .def_property_readonly("send_cq", queueField(&QueueInfo::sendCq))
+      .def_property_readonly("recv_cq", queueField(&QueueInfo::recvCq))
+      .def("__repr__", [](mlx5::ExportedQueue& q) {
+        if (q.closed()) {
+          return std::string("ExportedQueue(closed)");
+        }
+        const QueueInfo& i = q.info();
+        return "ExportedQueue(qpn=" + std::to_string(i.qpn) +
+            ", sq_wqe_cnt=" + std::to_string(i.sqWqeCnt) +
+            ", rq_wqe_cnt=" + std::to_string(i.rqWqeCnt) +
+            ", bf_size=" + std::to_string(i.bfSize) + ")";
+      });
 }
 
 PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -480,6 +565,7 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         qp.close();
       });
 
+  initMlx5(torch_C);
   initialized = true;
   Py_RETURN_TRUE;
   END_HANDLE_TH_ERRORS
