@@ -867,6 +867,32 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(seen[-2:], [SecondStream, MyEvent])
 
+    def test_wrap_sync_node_drops_recompute_meta(self):
+        import operator
+
+        from torch._functorch._aot_autograd import streams
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty(4)
+        prod = graph.call_function(torch.ops.aten.relu.default, (x,))
+        prod.meta["val"] = torch.empty(4)
+        prod.meta["recompute"] = CheckpointPolicy.PREFER_RECOMPUTE
+        sync = graph.call_function(torch.ops.streams.record_event.default, (1, 0))
+        sync.meta["val"] = None
+        out = graph.call_function(torch.ops.aten.add.Tensor, (prod, 1))
+        out.meta["val"] = torch.empty(4)
+        graph.output(out)
+        gm = torch.fx.GraphModule({}, graph)
+
+        streams.wrap_all_sync_nodes_with_control_deps(gm)
+
+        getitems = gm.graph.find_nodes(op="call_function", target=operator.getitem)
+        self.assertEqual(len(getitems), 1)
+        self.assertNotIn("recompute", getitems[0].meta)
+        self.assertEqual(prod.meta.get("recompute"), CheckpointPolicy.PREFER_RECOMPUTE)
+
 
 @requires_accelerator
 class TestStreams(torch._dynamo.test_case.TestCase):
@@ -2643,6 +2669,74 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(get_external_object_by_index(stream), current)
         self.assertEqual(get_external_object_by_index(recording_stream), side)
 
+    def test_checkpoint_on_side_stream(self, device) -> None:
+        import operator
+
+        from torch.utils.checkpoint import checkpoint
+
+        side = torch.Stream(device=device)
+
+        def fn(x, w1, w2):
+            a = torch.nn.functional.silu(x @ w1)
+            event = torch.Event(device=device)
+            event.record()
+            with side:
+                side.wait_event(event)
+                b = checkpoint(
+                    lambda u, w: torch.relu(u @ w) + u * 0.2,
+                    x,
+                    w2,
+                    use_reentrant=False,
+                )
+                done = torch.Event(device=device)
+                done.record()
+            torch.accelerator.current_stream(device).wait_event(done)
+            return a + b
+
+        inps = [
+            torch.randn(8, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+        ]
+        ref_inps = [inp.detach().clone().requires_grad_() for inp in inps]
+        expected = fn(*ref_inps)
+        expected_grads = torch.autograd.grad(expected.sum(), ref_inps)
+
+        # Verify partitioned graphs drop inherited recompute policy on sync projections.
+        actual_aot, _, fw_graphs, bw_graphs = extract_graph(fn, *inps)
+        actual_aot_grads = torch.autograd.grad(actual_aot.sum(), inps)
+        torch.accelerator.synchronize()
+        self.assertEqual(actual_aot, expected)
+        self.assertEqual(actual_aot_grads, expected_grads)
+        (fw_gm,) = fw_graphs
+        (bw_gm,) = bw_graphs
+        fw_getitems = [
+            n
+            for n in fw_gm.graph.find_nodes(op="call_function", target=operator.getitem)
+            if isinstance(n.args[0], torch.fx.Node)
+            and n.args[0].target is torch.ops.higher_order.control_deps
+        ]
+        self.assertGreater(len(fw_getitems), 0)
+        for node in fw_getitems:
+            self.assertNotIn("recompute", node.meta)
+        self.assertGreater(
+            len(
+                bw_gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.higher_order.control_deps
+                )
+            ),
+            0,
+        )
+
+        # Exercise Inductor end-to-end (including memory planning) with fullgraph=True.
+        torch._dynamo.reset()
+        inductor_inps = [inp.detach().clone().requires_grad_() for inp in ref_inps]
+        actual = torch.compile(fn, backend="inductor", fullgraph=True)(*inductor_inps)
+        actual_grads = torch.autograd.grad(actual.sum(), inductor_inps)
+        torch.accelerator.synchronize()
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_grads, expected_grads)
+
     def test_sync_dealloc_waits_on_allocating_stream(self, device) -> None:
         # The default stream's timeline is only built after the a -> b dealloc
         # inserted its unannotated sync_dealloc, which the walk for c can stop
@@ -3860,39 +3954,6 @@ instantiate_device_type_tests(
 
 @requires_cuda
 class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
-    def test_checkpoint_on_side_stream(self):
-        from torch.utils.checkpoint import checkpoint
-
-        stream = torch.cuda.Stream()
-
-        def fn(x, w1, w2):
-            a = torch.nn.functional.silu(x @ w1)
-            event = torch.cuda.Event()
-            event.record()
-            with torch.cuda.stream(stream):
-                stream.wait_event(event)
-                b = checkpoint(
-                    lambda u, w: torch.relu(u @ w) + u * 0.2, x, w2, use_reentrant=False
-                )
-                done = torch.cuda.Event()
-                done.record()
-            torch.cuda.current_stream().wait_event(done)
-            return a + b
-
-        inputs = [torch.randn(8, 16, device="cuda", requires_grad=True)]
-        inputs += [
-            torch.randn(16, 16, device="cuda", requires_grad=True) for _ in range(2)
-        ]
-        expected = fn(*inputs)
-        actual = torch.compile(fn)(*inputs)
-        self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
-        self.assertEqual(
-            torch.autograd.grad(actual.sum(), inputs),
-            torch.autograd.grad(expected.sum(), inputs),
-            atol=1e-4,
-            rtol=1e-4,
-        )
-
     def test_synchronize_indexless_device_resolves_current_device(self) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index

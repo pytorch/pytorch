@@ -1383,6 +1383,40 @@ class TestScheduler(TestCase):
         self.assertIsNone(scheduler._fusion_memory_state)
         warning_once.assert_called_once()
 
+    def test_get_freeable_input_buf_excludes_fake_weak_dep_only_inputs(self):
+        node = self._mock_base_snode("op0")
+        node.read_writes = ReadWrites(
+            reads=OrderedSet(
+                [
+                    WeakDep("fake_only_inp", "mutated_buf", is_fake=True),
+                    MemoryDep("real_inp", sympy.S.Zero, (), ()),
+                ]
+            ),
+            writes=OrderedSet(),
+            index_exprs=OrderedSet(),
+        )
+        node.get_outputs.return_value = ()
+
+        fake_graph = Mock()
+        fake_graph.get_dep_size_hint.return_value = 64
+        with (
+            V.set_graph_handler(fake_graph),
+            patch.object(
+                inductor_memory, "is_nonfreeable_buffers", return_value=False
+            ),
+        ):
+            freeable = inductor_memory.get_freeable_input_buf(
+                [node], OrderedSet(["fake_only_inp", "real_inp"])
+            )
+
+        self.assertNotIn("fake_only_inp", freeable)
+        self.assertIn("real_inp", freeable)
+        buf_infos, _, buf_to_last_use = inductor_memory.compute_memory_timeline(
+            [node], freeable, OrderedSet()
+        )
+        self.assertEqual([bi.buffer.get_name() for bi in buf_infos], ["real_inp"])
+        self.assertEqual(buf_to_last_use[freeable["real_inp"]], node)
+
     def test_possible_fusions_defer_cycle_check(self):
         scheduler = object.__new__(Scheduler)
         node1 = self._mock_base_snode("node1")

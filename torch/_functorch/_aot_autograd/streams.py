@@ -553,8 +553,12 @@ def _wrap_sync_node(
                 args=(control_deps_node, i + 1),  # +1 because index 0 is sync result
             )
             getitem_node.meta.update(dep.meta)
-            # The checkpoint policy belongs to the producer. Recomputing this
-            # synthetic projection would also require replaying the sync.
+            # Drop any inherited checkpoint policy on this synthetic projection.
+            # control_deps is neither recomputable nor saveable (infinite cut
+            # weight), so a MUST/PREFER_RECOMPUTE tag on its getitem would add
+            # an infinite getitem->sink edge and make min-cut infeasible.
+            # Trade-off: checkpointed tensors that cross a forward sync are
+            # saved rather than recomputed across the partition boundary.
             getitem_node.meta.pop("recompute", None)
             # The getitem is a passthrough projection of an existing value, not
             # a node that *produces* an unbacked symbol - the original ``dep``
