@@ -203,11 +203,18 @@ autotuning_inputs_log = torch._logging.getArtifactLogger(__name__, "autotuning_i
 triton_name_sub = re.compile(r"^def [^(]+\(")
 
 
+def autotune_compile_columns_us(
+    subcolumn_us: str = "compile_time_autotune_triton_time_us",
+) -> tuple[str, str | None]:
+    """Select (column, subcolumn) for compile-time vs runtime autotuning."""
+    if get_metrics_context().in_progress():
+        return ("compile_time_autotune_time_us", subcolumn_us)
+    return ("runtime_triton_autotune_time_us", None)
+
+
 def autotune_compile_column_us() -> str:
     """Select compile-time vs runtime autotuning metric column for the current context."""
-    if get_metrics_context().in_progress():
-        return "compile_time_autotune_time_us"
-    return "runtime_triton_autotune_time_us"
+    return autotune_compile_columns_us()[0]
 
 
 def generate_lookup_hash_from_source_code(size_hints_str: str, source_code: str) -> str:
@@ -2125,13 +2132,24 @@ class CachingAutotuner(KernelInterface):
 
         autotuning_inputs_log.debug("=" * 60)
 
+    def _autotune_subcolumn_us(self) -> str:
+        if self.inductor_meta.get("combo_grid_meta") or self.inductor_meta.get(
+            "combo_tuning_groups"
+        ):
+            return "compile_time_autotune_combo_time_us"
+        if self.heuristic_type == HeuristicType.TEMPLATE:
+            return "compile_time_autotune_template_time_us"
+        return "compile_time_autotune_triton_time_us"
+
     def benchmark_all_configs(self, *args, **kwargs):
+        col_us, subcol_us = autotune_compile_columns_us(self._autotune_subcolumn_us())
         with (
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
                 log_pt2_compile_event=True,
                 metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us=autotune_compile_column_us(),
+                dynamo_compile_column_us=col_us,
+                dynamo_compile_subcolumn_us=subcol_us,
                 compile_id=self.compile_id,
                 is_backward=self.is_backward,
                 log_waitcounter=True,
@@ -2701,12 +2719,14 @@ class CachingAutotuner(KernelInterface):
         if not self._should_coordesc_tune:
             return launcher
 
+        col_us, subcol_us = autotune_compile_columns_us(self._autotune_subcolumn_us())
         with dynamo_timed(
             "CachingAutotuner.coordinate_descent_tuning",
             # These generate too many pt2_compile_event logs:
             log_pt2_compile_event=False,
             metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-            dynamo_compile_column_us=autotune_compile_column_us(),
+            dynamo_compile_column_us=col_us,
+            dynamo_compile_subcolumn_us=subcol_us,
             compile_id=self.compile_id,
             is_backward=self.is_backward,
             log_waitcounter=True,
@@ -2919,11 +2939,15 @@ class CachingAutotuner(KernelInterface):
         if self.inductor_meta.get("combo_tuning_groups") and not getattr(
             self.launchers[0].config, "found_by_combo_autotune", False
         ):
+            col_us, subcol_us = autotune_compile_columns_us(
+                "compile_time_autotune_combo_time_us"
+            )
             with dynamo_timed(
                 "CachingAutotuner.combo_sequential_autotune",
                 log_pt2_compile_event=False,
                 metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us=autotune_compile_column_us(),
+                dynamo_compile_column_us=col_us,
+                dynamo_compile_subcolumn_us=subcol_us,
                 compile_id=self.compile_id,
                 is_backward=self.is_backward,
                 log_waitcounter=True,

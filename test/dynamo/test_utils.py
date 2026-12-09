@@ -890,7 +890,11 @@ class TestDynamoTimed(TestCase):
  'co_name': 'forward',
  'code_gen_time_s': 0.0,
  'compile_id': '1/0',
+ 'compile_time_autotune_combo_time_us': None,
+ 'compile_time_autotune_fusion_time_us': None,
+ 'compile_time_autotune_template_time_us': None,
  'compile_time_autotune_time_us': None,
+ 'compile_time_autotune_triton_time_us': None,
  'compiler_config': None,
  'compliant_custom_ops': set(),
  'config_inline_inbuilt_nn_modules': True,
@@ -984,7 +988,11 @@ class TestDynamoTimed(TestCase):
  'co_name': 'forward',
  'code_gen_time_s': 0.0,
  'compile_id': '1/0',
+ 'compile_time_autotune_combo_time_us': None,
+ 'compile_time_autotune_fusion_time_us': None,
+ 'compile_time_autotune_template_time_us': None,
  'compile_time_autotune_time_us': None,
+ 'compile_time_autotune_triton_time_us': None,
  'compiler_config': None,
  'compliant_custom_ops': set(),
  'config_inline_inbuilt_nn_modules': True,
@@ -1092,7 +1100,11 @@ class TestDynamoTimed(TestCase):
  'co_name': None,
  'code_gen_time_s': 0.0,
  'compile_id': '1/0',
+ 'compile_time_autotune_combo_time_us': None,
+ 'compile_time_autotune_fusion_time_us': None,
+ 'compile_time_autotune_template_time_us': None,
  'compile_time_autotune_time_us': None,
+ 'compile_time_autotune_triton_time_us': None,
  'compiler_config': None,
  'compliant_custom_ops': None,
  'config_inline_inbuilt_nn_modules': True,
@@ -1186,7 +1198,11 @@ class TestDynamoTimed(TestCase):
  'co_name': None,
  'code_gen_time_s': 0.0,
  'compile_id': '1/0',
+ 'compile_time_autotune_combo_time_us': None,
+ 'compile_time_autotune_fusion_time_us': None,
+ 'compile_time_autotune_template_time_us': None,
  'compile_time_autotune_time_us': None,
+ 'compile_time_autotune_triton_time_us': None,
  'compiler_config': None,
  'compliant_custom_ops': None,
  'config_inline_inbuilt_nn_modules': True,
@@ -1597,6 +1613,128 @@ class TestDynamoTimed(TestCase):
         self.assertTrue(runtime_event.is_runtime)
         self.assertEqual(runtime_event.runtime_triton_autotune_time_us, 4_000)
         self.assertIsNone(runtime_event.compile_time_autotune_time_us)
+
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    def test_dynamo_timed_subcolumn_partition_and_nesting(self):
+        from torch._guards import compile_context, CompileContext, CompileId
+
+        now_ns = [1_000_000]
+
+        def advance_us(us: int) -> None:
+            now_ns[0] += us * 1_000
+
+        events = []
+        pt2_events = []
+
+        def record_pt2_event(event, *args, **kwargs):
+            pt2_events.append(event)
+
+        with (
+            mock.patch("time.time_ns", side_effect=lambda: now_ns[0]),
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=events.append,
+            ),
+            mock.patch(
+                "torch._dynamo.utils.log_chromium_event_internal",
+                side_effect=record_pt2_event,
+            ),
+        ):
+            with (
+                compile_context(
+                    CompileContext(CompileId(frame_id=0, frame_compile_id=0))
+                ),
+                utils.get_metrics_context(),
+            ):
+                # Nested span with a different subcolumn must stay owned by the
+                # outermost category and not leak into its own bucket.
+                with utils.dynamo_timed(
+                    "outer_combo",
+                    log_pt2_compile_event=True,
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_combo_time_us",
+                ):
+                    advance_us(2_000)
+                    with utils.dynamo_timed(
+                        "inner_triton_in_combo",
+                        log_pt2_compile_event=True,
+                        dynamo_compile_column_us="compile_time_autotune_time_us",
+                        dynamo_compile_subcolumn_us="compile_time_autotune_triton_time_us",
+                    ):
+                        advance_us(3_000)
+                    advance_us(5_000)
+
+                # Separate outermost spans for template, fusion, and triton.
+                with utils.dynamo_timed(
+                    "outer_template",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_template_time_us",
+                ):
+                    advance_us(4_000)
+                with utils.dynamo_timed(
+                    "outer_fusion",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
+                ):
+                    advance_us(6_000)
+                with utils.dynamo_timed(
+                    "outer_triton",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_triton_time_us",
+                ):
+                    advance_us(7_000)
+
+            # Runtime autotuning must not populate any compile_time_autotune_* bucket.
+            with utils.dynamo_timed(
+                "rt_triton",
+                dynamo_compile_column_us="runtime_triton_autotune_time_us",
+            ):
+                advance_us(9_000)
+            utils.get_runtime_metrics_context().finish()
+
+            with self.assertRaisesRegex(
+                AssertionError, "requires dynamo_compile_column_us"
+            ):
+                with utils.dynamo_timed(
+                    "bad_no_parent",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_triton_time_us",
+                ):
+                    pass
+
+            with self.assertRaisesRegex(AssertionError, "must end with '_us'"):
+                with utils.dynamo_timed(
+                    "bad_suffix",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_triton_time",
+                ):
+                    pass
+
+        self.assertEqual(len(events), 2)
+        compile_event, runtime_event = events
+        self.assertEqual(compile_event.compile_time_autotune_combo_time_us, 10_000)
+        self.assertEqual(compile_event.compile_time_autotune_template_time_us, 4_000)
+        self.assertEqual(compile_event.compile_time_autotune_fusion_time_us, 6_000)
+        self.assertEqual(compile_event.compile_time_autotune_triton_time_us, 7_000)
+        self.assertEqual(
+            compile_event.compile_time_autotune_time_us,
+            10_000 + 4_000 + 6_000 + 7_000,
+        )
+
+        # Inner pt2_compile_event inherits the owning outer subcolumn in metadata.
+        inner_pt2 = [e for e in pt2_events if e["name"] == "inner_triton_in_combo"]
+        self.assertEqual(len(inner_pt2), 1)
+        self.assertEqual(
+            inner_pt2[0]["args"].get("dynamo_compile_subcolumn_us"),
+            "compile_time_autotune_combo_time_us",
+        )
+
+        self.assertTrue(runtime_event.is_runtime)
+        self.assertEqual(runtime_event.runtime_triton_autotune_time_us, 9_000)
+        self.assertIsNone(runtime_event.compile_time_autotune_time_us)
+        self.assertIsNone(runtime_event.compile_time_autotune_template_time_us)
+        self.assertIsNone(runtime_event.compile_time_autotune_combo_time_us)
+        self.assertIsNone(runtime_event.compile_time_autotune_fusion_time_us)
+        self.assertIsNone(runtime_event.compile_time_autotune_triton_time_us)
 
 
 class TestTimedSync(TestCase):

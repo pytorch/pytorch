@@ -4052,6 +4052,7 @@ class SIMDScheduling(BaseScheduling):
                 "mix_order_reduction_autotune_split_size",
                 log_pt2_compile_event=True,
                 dynamo_compile_column_us="compile_time_autotune_time_us",
+                dynamo_compile_subcolumn_us="compile_time_autotune_triton_time_us",
             ):
                 kernel.rsplit_size = CoordescTuner.autotune_single_field(
                     _bench,
@@ -6257,6 +6258,7 @@ class SIMDScheduling(BaseScheduling):
                         "combo_subkernel_compile_time_autotune",
                         log_pt2_compile_event=True,
                         dynamo_compile_column_us="compile_time_autotune_time_us",
+                        dynamo_compile_subcolumn_us="compile_time_autotune_combo_time_us",
                     ):
                         tuned = self._autotune_subkernels_compile_time(
                             group, node_schedule_map

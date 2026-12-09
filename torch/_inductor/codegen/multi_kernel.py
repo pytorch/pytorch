@@ -16,7 +16,8 @@ from torch.utils._ordered_set import OrderedSet
 from .. import config
 from ..codecache import code_hash, CodeCacheFuture, get_path, write_atomic
 from ..runtime.benchmarking import benchmarker, gpu_benchmark_lock
-from ..runtime.triton_heuristics import autotune_compile_column_us
+from ..runtime.hints import HeuristicType
+from ..runtime.triton_heuristics import autotune_compile_columns_us
 from ..utils import cache_on_self, IndentedBuffer
 from ..virtualized import V
 from .common import TensorArg, WorkspaceArg
@@ -480,10 +481,17 @@ class MultiKernelCall:
 
         kernels = self.kernels
         first_kernel = kernels[0] if kernels else None
+        subcol_category = (
+            "compile_time_autotune_template_time_us"
+            if getattr(first_kernel, "heuristic_type", None) == HeuristicType.TEMPLATE
+            else "compile_time_autotune_triton_time_us"
+        )
+        col_us, subcol_us = autotune_compile_columns_us(subcol_category)
         with dynamo_timed(
             "MultiKernelCall.benchmark_sub_kernels",
             log_pt2_compile_event=True,
-            dynamo_compile_column_us=autotune_compile_column_us(),
+            dynamo_compile_column_us=col_us,
+            dynamo_compile_subcolumn_us=subcol_us,
             compile_id=getattr(first_kernel, "compile_id", None),
             is_backward=getattr(first_kernel, "is_backward", None),
         ):
