@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import importlib.util
 import logging
+import sys
 from typing import Any, cast, Literal, TYPE_CHECKING
 
 import sympy
@@ -126,8 +127,11 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 
 
 def has_flex_gemm_quack() -> bool:
-    """Whether the vendored QuACK backend can import its CuTeDSL dependency."""
-    return importlib.util.find_spec("cutlass") is not None
+    """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
+    return (
+        importlib.util.find_spec("cutlass") is not None
+        and importlib.util.find_spec("tvm_ffi") is not None
+    )
 
 
 # QuACK epilogue captures, aux outputs and local reductions are validated for
@@ -714,19 +718,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     if "config" in kernel_options and not isinstance(explicit_config, dict):
         raise NotImplementedError("FlexGEMM config kernel option must be a dict")
     config_constraints = {} if explicit_config is None else dict(explicit_config)
-    if config_constraints:
-        from torch._vendor.quack.gemm_config import GemmConfig
-
-        config_fields = OrderedSet(
-            field.name for field in dataclasses.fields(GemmConfig)
-        )
-        unknown_fields = OrderedSet(config_constraints) - config_fields
-        if unknown_fields:
-            raise NotImplementedError(
-                f"unknown GemmConfig constraint {sorted(unknown_fields)}; "
-                f"choose one of {', '.join(config_fields)}"
-            )
-
     explicit_swap_ab = config_constraints.get("swap_ab") is True
 
     from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
@@ -784,7 +775,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         if not isinstance(gemm_arg, TensorBox):
             raise NotImplementedError("FlexGEMM lowering expects tensor GEMM operands")
         gemm_args.append(gemm_arg)
-    check_quack_fp32_operand(gemm_args[mat1_index])
     if grouped_mm:
         # QuACK's varlen path reads [0, *offs]; pad in-graph so Inductor owns
         # the buffer instead of the runtime allocating during CUDA graph capture.
@@ -939,8 +929,33 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 raise NotImplementedError(
                     "FlexGEMM varlen-K requires 16-byte aligned output strides"
                 )
+    triton_hint = (
+        ""
+        if gemm_op is torch.ops.aten._scaled_mm_v2.default
+        else ", or pass kernel_options={'backend': 'TRITON'} to use the Triton backend"
+    )
+    if sys.platform == "win32":
+        raise NotImplementedError(
+            f"FlexGEMM QUACK backend is not supported on Windows{triton_hint}."
+        )
     if not has_flex_gemm_quack():
-        raise NotImplementedError("FlexGEMM QUACK backend requires CuTeDSL")
+        raise NotImplementedError(
+            "FlexGEMM QUACK backend requires CuTeDSL "
+            f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
+        )
+    check_quack_fp32_operand(gemm_args[mat1_index])
+    if config_constraints:
+        from torch._vendor.quack.gemm_config import GemmConfig
+
+        config_fields = OrderedSet(
+            field.name for field in dataclasses.fields(GemmConfig)
+        )
+        unknown_fields = OrderedSet(config_constraints) - config_fields
+        if unknown_fields:
+            raise NotImplementedError(
+                f"unknown GemmConfig constraint {sorted(unknown_fields)}; "
+                f"choose one of {', '.join(config_fields)}"
+            )
     # A terminal ``view(dtype)`` reinterprets bits: the kernel stores the source
     # dtype and the result is re-viewed below.
     output_storage = outputs.output_storage

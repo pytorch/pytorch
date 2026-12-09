@@ -38,6 +38,7 @@ from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     BF16X9_SUPPORTED,
+    PLATFORM_SUPPORTS_BF16,
     SM100OrLater,
     SM120OrLater,
     TEST_CUDA,
@@ -59,6 +60,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoCuteDSL,
     TestCase,
 )
+from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -161,6 +163,12 @@ class TestFlexGemmRuntimeImport(TestCase):
 
     def test_quack_support_probe_requires_cutlass(self):
         with mock.patch.object(lowering.importlib.util, "find_spec", return_value=None):
+            self.assertFalse(lowering.has_flex_gemm_quack())
+        with mock.patch.object(
+            lowering.importlib.util,
+            "find_spec",
+            side_effect=lambda name: SimpleNamespace() if name == "cutlass" else None,
+        ):
             self.assertFalse(lowering.has_flex_gemm_quack())
         with mock.patch.object(
             lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
@@ -11880,6 +11888,587 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
 instantiate_device_type_tests(
     TestFlexGemmExplicitConfigDevice, globals(), only_for="cuda"
 )
+
+
+class TestFlexGemmPublicAPI(TestCase):
+    def test_public_exports_and_keyword_only_epilogue(self):
+        import typing
+
+        for name in (
+            "FlexGemmKernelOptions",
+            "flex_mm",
+            "flex_bmm",
+            "flex_scaled_mm",
+            "flex_grouped_mm",
+        ):
+            obj = getattr(F, name)
+            self.assertEqual(obj.__module__, "torch.nn.functional")
+            self.assertTrue(typing.get_type_hints(obj))
+
+        self.assertFalse(hasattr(F, "to_blocked"))
+        self.assertFalse(hasattr(F, "nvfp4_pack"))
+
+        a = torch.randn(4, 4)
+        b = torch.randn(4, 4)
+        offs = torch.tensor([4], dtype=torch.int32)
+        with self.assertRaises(TypeError):
+            F.flex_mm(a, b, torch.relu)
+        with self.assertRaises(TypeError):
+            F.flex_bmm(a.unsqueeze(0), b.unsqueeze(0), torch.relu)
+        with self.assertRaises(TypeError):
+            F.flex_grouped_mm(a, b.unsqueeze(0), torch.relu, offs=offs)
+
+    def test_forwards_quack_config_kernel_options(self):
+        a = torch.randn(8, 16)
+        b = torch.randn(16, 12)
+        opts = {"backend": "QUACK", "config": {"tile_m": 128, "tile_n": 128}}
+
+        eager_out = F.flex_mm(a, b, epilogue_fn=torch.relu, kernel_options=opts)
+        self.assertEqual(eager_out, torch.mm(a, b).relu())
+
+        captured_options = []
+
+        def inspect_backend(gm, example_inputs):
+            for node in gm.graph.nodes:
+                if node.target is torch.ops.higher_order.flex_gemm:
+                    captured_options.append(node.args[4])
+            return gm
+
+        compiled = torch.compile(
+            lambda x, y: F.flex_mm(x, y, epilogue_fn=torch.relu, kernel_options=opts),
+            backend=inspect_backend,
+            fullgraph=True,
+        )
+        self.assertEqual(compiled(a, b), torch.mm(a, b).relu())
+        self.assertEqual(captured_options, [opts])
+
+        with self.assertRaisesRegex(RuntimeError, "kernel_options must be a dict"):
+            F.flex_mm(a, b, epilogue_fn=torch.relu, kernel_options="QUACK")
+
+    def test_flex_mm_eager_and_compiled(self):
+        a = torch.randn(8, 16)
+        b = torch.randn(16, 12)
+        bias = torch.randn(1, 12)
+        scale = torch.randn(8, 1)
+
+        def epilogue_fn(acc):
+            y = (acc + bias) * scale
+            return y.relu(), y
+
+        eager_out, eager_aux = F.flex_mm(a, b, epilogue_fn=epilogue_fn)
+        compiled = torch.compile(
+            lambda x, y: F.flex_mm(x, y, epilogue_fn=epilogue_fn),
+            backend="inductor",
+            fullgraph=True,
+        )
+        compiled_out, compiled_aux = compiled(a, b)
+
+        ref_out, ref_aux = epilogue_fn(torch.mm(a, b))
+        self.assertEqual(eager_out, ref_out)
+        self.assertEqual(eager_aux, ref_aux)
+        self.assertEqual(compiled_out, ref_out)
+        self.assertEqual(compiled_aux, ref_aux)
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    def test_flex_mm_cuda_compiled(self):
+        dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
+        a = torch.randn(128, 64, device="cuda", dtype=dtype)
+        b = torch.randn(64, 128, device="cuda", dtype=dtype)
+        bias = torch.randn(1, 128, device="cuda", dtype=dtype)
+
+        def epilogue_fn(acc):
+            return (acc + bias).relu()
+
+        expects_quack = (
+            sys.platform != "win32"
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability("cuda") >= (9, 0)
+        )
+        compiled = torch.compile(
+            lambda x, y: F.flex_mm(x, y, epilogue_fn=epilogue_fn),
+            backend="inductor",
+            fullgraph=True,
+        )
+        if expects_quack and not lowering.has_flex_gemm_quack():
+            with self.assertRaisesRegex(
+                InductorError,
+                r"nvidia-cutlass-dsl.*backend.*TRITON",
+            ):
+                compiled(a, b)
+        else:
+            actual, (code,) = run_and_get_code(compiled, a, b)
+            self.assertEqual(actual, epilogue_fn(torch.mm(a, b)), rtol=0.02, atol=0.02)
+            if expects_quack:
+                self.assertIn("flex_gemm_epilogue(", code)
+            else:
+                self.assertNotIn("flex_gemm_epilogue(", code)
+
+        if expects_quack:
+            # Missing CuTeDSL on Hopper+ errors with install/Triton guidance,
+            # while explicit backend="TRITON" succeeds.
+            torch._dynamo.reset()
+            with (
+                mock.patch.object(lowering, "has_flex_gemm_quack", return_value=False),
+                torch._inductor.config.patch("fx_graph_cache", False),
+            ):
+                with self.assertRaisesRegex(
+                    InductorError,
+                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+                ):
+                    torch.compile(
+                        lambda x, y: F.flex_mm(
+                            x,
+                            y,
+                            epilogue_fn=epilogue_fn,
+                            kernel_options={"config": {"tile_m": 128}},
+                        ),
+                        backend="inductor",
+                        fullgraph=True,
+                    )(a, b)
+
+                triton_out, (triton_code,) = run_and_get_code(
+                    torch.compile(
+                        lambda x, y: F.flex_mm(
+                            x,
+                            y,
+                            epilogue_fn=epilogue_fn,
+                            kernel_options={"backend": "TRITON"},
+                        ),
+                        backend="inductor",
+                        fullgraph=True,
+                    ),
+                    a,
+                    b,
+                )
+                self.assertEqual(
+                    triton_out, epilogue_fn(torch.mm(a, b)), rtol=0.02, atol=0.02
+                )
+                self.assertNotIn("flex_gemm_epilogue(", triton_code)
+
+    def test_default_backend_selection(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            a = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
+            b = torch.empty(16, 12, device="cuda", dtype=torch.bfloat16)
+
+            # Driverless CUDA falls back to TRITON without querying capability.
+            with (
+                mock.patch.object(torch.cuda, "is_available", return_value=False),
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_capability",
+                    side_effect=AssertionError("unexpected capability query"),
+                ),
+                mock.patch.object(
+                    torch._higher_order_ops,
+                    "flex_gemm",
+                    wraps=torch._higher_order_ops.flex_gemm,
+                ) as spy,
+            ):
+                out = F.flex_mm(a, b, epilogue_fn=torch.relu)
+                self.assertEqual(out.shape, (8, 12))
+                self.assertEqual(
+                    spy.call_args.kwargs["kernel_options"]["backend"], "TRITON"
+                )
+
+            # Pre-Hopper CUDA, ROCm, and Windows Hopper+ default to TRITON;
+            # non-Windows Hopper+ NVIDIA CUDA defaults to QUACK.
+            for plat, cap, hip, expected_backend in (
+                ("linux", (8, 0), None, "TRITON"),
+                ("linux", (9, 0), None, "QUACK"),
+                ("linux", (9, 4), "6.3", "TRITON"),
+                ("win32", (9, 0), None, "TRITON"),
+            ):
+                with self.subTest(platform=plat, capability=cap, hip=hip):
+                    with (
+                        mock.patch.object(F, "_sys", SimpleNamespace(platform=plat)),
+                        mock.patch.object(
+                            torch.cuda, "is_available", return_value=True
+                        ),
+                        mock.patch.object(torch.version, "hip", hip),
+                        mock.patch.object(
+                            torch.cuda, "get_device_capability", return_value=cap
+                        ),
+                        mock.patch.object(
+                            torch._higher_order_ops,
+                            "flex_gemm",
+                            wraps=torch._higher_order_ops.flex_gemm,
+                        ) as spy,
+                    ):
+                        out = F.flex_mm(a, b, epilogue_fn=torch.relu)
+                        self.assertEqual(out.shape, (8, 12))
+                        self.assertEqual(
+                            spy.call_args.kwargs["kernel_options"]["backend"],
+                            expected_backend,
+                        )
+
+    def test_quack_unavailable_and_windows_errors(self):
+        a = torch.randn(32, 32, dtype=torch.bfloat16)
+        b = torch.randn(32, 32, dtype=torch.bfloat16)
+        s_a = torch.zeros(128, 128, dtype=torch.float8_e4m3fn)
+        s_b = torch.zeros(128, 128, dtype=torch.float8_e4m3fn).t()
+        scale = torch.ones(512, dtype=torch.float8_e8m0fnu)
+
+        def scaled_fn(x, y, sa, sb):
+            return F.flex_scaled_mm(
+                x,
+                y,
+                sa,
+                F.ScalingType.BlockWise1x32,
+                sb,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=torch.relu,
+            )
+
+        # Windows rejects QUACK without suggesting install; scaled_mm omits TRITON.
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(lowering, "sys", SimpleNamespace(platform="win32")),
+            torch._inductor.config.patch("fx_graph_cache", False),
+        ):
+            with self.assertRaisesRegex(
+                InductorError, r"not supported on Windows.*backend.*TRITON"
+            ):
+                torch.compile(
+                    lambda x, y: F.flex_mm(
+                        x,
+                        y,
+                        epilogue_fn=torch.relu,
+                        kernel_options={"backend": "QUACK"},
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )(a, b)
+            with self.assertRaisesRegex(
+                InductorError, r"not supported on Windows"
+            ) as cm:
+                torch.compile(scaled_fn, backend="inductor", fullgraph=True)(
+                    s_a, s_b, scale, scale
+                )
+            self.assertNotIn("TRITON", str(cm.exception))
+
+        # Missing CuTeDSL surfaces install/TRITON guidance even with config={...}
+        # and without vendored quack cached, while dependency-free epilogue errors
+        # still fire first.
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(lowering, "sys", SimpleNamespace(platform="linux")),
+            mock.patch.object(lowering.importlib.util, "find_spec", return_value=None),
+            mock.patch.dict(sys.modules, {"torch._vendor.quack.gemm_config": None}),
+            torch._inductor.config.patch("fx_graph_cache", False),
+        ):
+            for dt in (torch.bfloat16, torch.float32):
+                with self.assertRaisesRegex(
+                    InductorError,
+                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+                ):
+                    torch.compile(
+                        lambda x, y: F.flex_mm(
+                            x,
+                            y,
+                            epilogue_fn=torch.relu,
+                            kernel_options={
+                                "backend": "QUACK",
+                                "config": {"tile_m": 128},
+                            },
+                        ),
+                        backend="inductor",
+                        fullgraph=True,
+                    )(a.to(dt), b.to(dt))
+            with self.assertRaisesRegex(
+                InductorError, r"nvidia-cutlass-dsl.*apache-tvm-ffi"
+            ) as cm:
+                torch.compile(scaled_fn, backend="inductor", fullgraph=True)(
+                    s_a, s_b, scale, scale
+                )
+            self.assertNotIn("TRITON", str(cm.exception))
+            ba = torch.randn(2, 16, 16, dtype=torch.bfloat16)
+            bb = torch.randn(2, 16, 16, dtype=torch.bfloat16)
+            with self.assertRaisesRegex(
+                InductorError, r"generic aux tuple epilogues currently support only"
+            ):
+                torch.compile(
+                    lambda x, y: F.flex_bmm(
+                        x,
+                        y,
+                        epilogue_fn=lambda acc: (acc.relu(), acc + 1.0),
+                        kernel_options={"backend": "QUACK"},
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )(ba, bb)
+
+    def test_flex_bmm_eager_and_compiled(self):
+        a = torch.randn(3, 8, 16)
+        b = torch.randn(3, 16, 12)
+
+        def epilogue_fn(acc):
+            return acc.relu(), acc + 1.0
+
+        eager_out, eager_aux = F.flex_bmm(a, b, epilogue_fn=epilogue_fn)
+        compiled = torch.compile(
+            lambda x, y: F.flex_bmm(x, y, epilogue_fn=epilogue_fn),
+            backend="inductor",
+            fullgraph=True,
+        )
+        compiled_out, compiled_aux = compiled(a, b)
+
+        ref_out, ref_aux = epilogue_fn(torch.bmm(a, b))
+        self.assertEqual(eager_out, ref_out)
+        self.assertEqual(eager_aux, ref_aux)
+        self.assertEqual(compiled_out, ref_out)
+        self.assertEqual(compiled_aux, ref_aux)
+
+    @parametrize("varlen_k", (False, True))
+    def test_flex_grouped_mm_eager_and_compiled(self, varlen_k):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        seqlens = (24, 0, 40)
+        offs = torch.tensor(seqlens).cumsum(0).to(torch.int32)
+        x = torch.testing.make_tensor(
+            sum(seqlens), 32, device="cpu", dtype=torch.bfloat16, low=-0.1, high=0.1
+        )
+        w = torch.testing.make_tensor(
+            len(seqlens), 16, 32, device="cpu", dtype=torch.bfloat16, low=-0.1, high=0.1
+        )
+        w_t = w.transpose(-2, -1)
+        if varlen_k:
+            x, w_t = x.mT, x
+
+        eager_out = F.flex_grouped_mm(
+            x, w_t, offs=offs, epilogue_fn=lambda acc: acc.relu()
+        )
+        self.assertEqual(eager_out, F.grouped_mm(x, w_t, offs=offs).relu())
+
+        counter = CompileCounterWithBackend("eager")
+
+        def fn(a, b, offsets):
+            return F.flex_grouped_mm(
+                a, b, offs=offsets, epilogue_fn=lambda acc: acc.relu()
+            )
+
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for seqlens in ((24, 0, 40), (16, 24, 24)):
+            offs.copy_(torch.tensor(seqlens).cumsum(0))
+            expected = F.grouped_mm(x, w_t, offs=offs).relu()
+            self.assertEqual(compiled(x, w_t, offs), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+        inductor_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+        self.assertEqual(
+            inductor_fn(x, w_t, offs), F.grouped_mm(x, w_t, offs=offs).relu()
+        )
+
+    def test_flex_scaled_mm_backend_default_and_validation(self):
+        a = torch.zeros(16, 32, dtype=torch.float8_e4m3fn)
+        b = torch.zeros(32, 16, dtype=torch.float8_e4m3fn)
+        scale = torch.ones(16, dtype=torch.float8_e8m0fnu)
+
+        # Explicit non-QUACK backend is rejected and caller dict is not mutated.
+        opts = {"backend": "TRITON"}
+        with self.assertRaisesRegex(NotImplementedError, "requires backend='QUACK'"):
+            F.flex_scaled_mm(
+                a,
+                b,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=torch.relu,
+                kernel_options=opts,
+            )
+        self.assertEqual(opts, {"backend": "TRITON"})
+
+        # Omitting backend defaults to QUACK (reaching recipe validation rather
+        # than failing the backend check) and does not mutate caller options.
+        empty_opts = {}
+        with self.assertRaisesRegex(NotImplementedError, "BlockWise1x32 MXFP8"):
+            F.flex_scaled_mm(
+                a,
+                b,
+                scale,
+                F.ScalingType.TensorWise,
+                scale,
+                F.ScalingType.TensorWise,
+                epilogue_fn=torch.relu,
+                kernel_options=empty_opts,
+            )
+        self.assertEqual(empty_opts, {})
+
+        # Non-dict kernel_options fails consistently with RuntimeError.
+        with self.assertRaisesRegex(RuntimeError, "kernel_options must be a dict"):
+            F.flex_scaled_mm(
+                a,
+                b,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=torch.relu,
+                kernel_options="QUACK",
+            )
+
+        # output_dtype is keyword-only so positional arg #9 cannot silently
+        # collide with F.scaled_mm's bias slot.
+        with self.assertRaises(TypeError):
+            F.flex_scaled_mm(
+                a,
+                b,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                scale,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                None,
+                epilogue_fn=torch.relu,
+            )
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(sys.platform == "win32", "QUACK unsupported on Windows")
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater or SM120OrLater, "SM100-SM11x required")
+    def test_flex_scaled_mm_mxfp8_eager_and_compiled(self):
+        a, b, scale_a, scale_b, gemm_kwargs, ref = FlexGemmTestCase.makeBlockScaledMm(
+            self, "mxfp8_e4m3", 128, 128, 128, device="cuda"
+        )
+        row = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
+
+        def epilogue_fn(acc):
+            return (acc + row).relu()
+
+        eager_out = F.flex_scaled_mm(
+            a,
+            b,
+            scale_a,
+            gemm_kwargs["scale_recipe_a"],
+            scale_b,
+            gemm_kwargs["scale_recipe_b"],
+            gemm_kwargs["swizzle_a"],
+            gemm_kwargs["swizzle_b"],
+            output_dtype=gemm_kwargs["output_dtype"],
+            epilogue_fn=epilogue_fn,
+        )
+
+        def fn(a_data, b_data, s_a, s_b):
+            return F.flex_scaled_mm(
+                a_data,
+                b_data,
+                s_a,
+                gemm_kwargs["scale_recipe_a"],
+                s_b,
+                gemm_kwargs["scale_recipe_b"],
+                swizzle_a=gemm_kwargs["swizzle_a"],
+                swizzle_b=gemm_kwargs["swizzle_b"],
+                output_dtype=gemm_kwargs["output_dtype"],
+                epilogue_fn=epilogue_fn,
+            )
+
+        compiled_out, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True),
+            a,
+            b,
+            scale_a,
+            scale_b,
+        )
+        expected = epilogue_fn(ref)
+        self.assertEqual(eager_out, expected)
+        self.assertEqual(compiled_out, expected, rtol=0.02, atol=0.2)
+        self.assertIn("flex_gemm_epilogue(", code)
+
+        # Missing CuTeDSL on flex_scaled_mm guides installing CuTeDSL (not TRITON).
+        torch._dynamo.reset()
+        with (
+            mock.patch.object(lowering, "has_flex_gemm_quack", return_value=False),
+            torch._inductor.config.patch("fx_graph_cache", False),
+        ):
+            with self.assertRaisesRegex(
+                InductorError, r"nvidia-cutlass-dsl.*apache-tvm-ffi"
+            ) as cm:
+                torch.compile(fn, backend="inductor", fullgraph=True)(
+                    a, b, scale_a, scale_b
+                )
+            self.assertNotIn("TRITON", str(cm.exception))
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(sys.platform == "win32", "QUACK unsupported on Windows")
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    def test_flex_bmm_and_grouped_mm_cuda_default_quack(self):
+        a = torch.randn(2, 128, 64, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(2, 64, 128, device="cuda", dtype=torch.bfloat16)
+        bmm_out, (bmm_code,) = run_and_get_code(
+            torch.compile(
+                lambda x, y: F.flex_bmm(x, y, epilogue_fn=lambda acc: acc.relu()),
+                backend="inductor",
+                fullgraph=True,
+            ),
+            a,
+            b,
+        )
+        self.assertEqual(bmm_out, torch.bmm(a, b).relu(), rtol=0.02, atol=0.02)
+        self.assertIn("flex_gemm_epilogue(", bmm_code)
+
+        seqlens = (64, 64)
+        offs = torch.tensor(seqlens, device="cuda").cumsum(0).to(torch.int32)
+        gx = torch.testing.make_tensor(
+            sum(seqlens), 64, device="cuda", dtype=torch.bfloat16, low=-0.1, high=0.1
+        )
+        gw = torch.testing.make_tensor(
+            len(seqlens),
+            128,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
+            low=-0.1,
+            high=0.1,
+        ).transpose(-2, -1)
+        gmm_out, (gmm_code,) = run_and_get_code(
+            torch.compile(
+                lambda x, w, o: F.flex_grouped_mm(
+                    x, w, offs=o, epilogue_fn=lambda acc: acc.relu()
+                ),
+                backend="inductor",
+                fullgraph=True,
+            ),
+            gx,
+            gw,
+            offs,
+        )
+        self.assertEqual(
+            gmm_out, F.grouped_mm(gx, gw, offs=offs).relu(), rtol=0.02, atol=0.02
+        )
+        self.assertIn("flex_gemm_epilogue(", gmm_code)
+
+    def test_public_autograd_raises_not_implemented(self):
+        for compile_fn in (False, True):
+            with self.subTest(compile=compile_fn):
+                a = torch.randn(8, 16, requires_grad=True)
+                b = torch.randn(16, 12, requires_grad=True)
+
+                def fn(x, y):
+                    return F.flex_mm(x, y, epilogue_fn=lambda acc: acc.relu())
+
+                target = (
+                    torch.compile(fn, backend="inductor", fullgraph=True)
+                    if compile_fn
+                    else fn
+                )
+                out = target(a, b)
+                with self.assertRaisesRegex(
+                    NotImplementedError, "torch.autograd.Function"
+                ):
+                    out.sum().backward()
+
+
+instantiate_parametrized_tests(TestFlexGemmPublicAPI)
 
 
 if __name__ == "__main__":
