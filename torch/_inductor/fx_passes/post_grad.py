@@ -1307,10 +1307,14 @@ def _is_low_precision_upcast(node: torch.fx.Node) -> bool:
     while node.op == "call_function" and (
         _is_view_op(node.target) or _is_accumulating_scatter(node)
     ):
-        input_val = node.args[0].meta.get("val")
+        input_node = node.args[0]
+        if not isinstance(input_node, torch.fx.Node):
+            return False
+
+        input_val = input_node.meta.get("val")
         if not (isinstance(input_val, torch.Tensor) and input_val.dtype == val.dtype):
             return False
-        node = node.args[0]
+        node = input_node
 
     if (
         node.op != "call_function"
@@ -1318,7 +1322,11 @@ def _is_low_precision_upcast(node: torch.fx.Node) -> bool:
     ):
         return False
 
-    source_val = node.args[0].meta.get("val")
+    source_node = node.args[0]
+    if not isinstance(source_node, torch.fx.Node):
+        return False
+
+    source_val = source_node.meta.get("val")
     return (
         isinstance(source_val, torch.Tensor)
         and source_val.dtype in (torch.bfloat16, torch.float16)
