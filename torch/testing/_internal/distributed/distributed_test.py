@@ -246,10 +246,21 @@ def _default_pg_is_nccl_legacy():
     )
 
 
+def _default_pg_is_xccl_legacy():
+    if dist.get_backend() != "xccl":
+        return False
+    pg_xccl2 = getattr(dist.distributed_c10d, "ProcessGroupXCCL2", None)
+    if pg_xccl2 is None:
+        return True
+    pg = dist.distributed_c10d._get_default_group()
+    return not isinstance(pg._get_backend(torch.device("xpu")), pg_xccl2)
+
+
 def _profiler_uses_legacy_comm_meta():
     # Legacy ProcessGroupNCCL and ProcessGroupXCCL record "allreduce", always record
-    # the wait and report PG description/global ranks; nccl2 does none of these.
-    return _default_pg_is_nccl_legacy() or dist.get_backend() == "xccl"
+    # the wait and report PG description/global ranks; nccl2 and xccl2 do none of
+    # these.
+    return _default_pg_is_nccl_legacy() or _default_pg_is_xccl_legacy()
 
 
 def get_profiler_nccl_meta(prof):
