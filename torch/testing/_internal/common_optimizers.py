@@ -1401,6 +1401,33 @@ def optim_error_inputs_func_sgd(device, dtype):
                 error_type=ValueError,
                 error_regex="Invalid weight_decay value: nan",
             ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, dampening=-0.5),
+                    desc="dampening should be between 0 and 1",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid dampening value: -0.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, dampening=1.5),
+                    desc="dampening should be between 0 and 1",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid dampening value: 1.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, dampening=float("nan")),
+                    desc="dampening should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid dampening value: nan",
+            ),
         ]
     return error_inputs
 
@@ -1848,6 +1875,15 @@ optim_db: list[OptimizerInfo] = [
                 ),
                 "TestOptimRenewed",
                 "test_fused_matches_forloop",
+            ),
+            DecorateInfo(
+                # CUDA fused Adam updates exp_avg with fma and computes the bias
+                # corrections from a float beta, while the CPU kernel uses lerp and
+                # double precision coefficients, so the fp16 trajectories drift by an ulp
+                toleranceOverride({torch.float16: tol(atol=5e-5, rtol=1e-3)}),
+                "TestOptimRenewed",
+                "test_fused_cpu_matches_device",
+                device_type="cuda",
             ),
         ),
         skips=(
