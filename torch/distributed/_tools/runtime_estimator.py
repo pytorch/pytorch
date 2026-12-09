@@ -1,10 +1,12 @@
 # Owner(s): ["module: unknown"]
+import logging
 from collections import defaultdict
 from typing import Any, Self, TYPE_CHECKING
 
 import torch
 import torch.utils._pytree as pytree
 from torch._guards import active_fake_mode
+from torch._logging import warning_once
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
     FakeTensorMode,
@@ -26,6 +28,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = ["RuntimeEstimator"]
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeEstimator(TorchDispatchMode):
@@ -157,15 +161,42 @@ class RuntimeEstimator(TorchDispatchMode):
             warmup_iters, actual_iters = 2, 3
             for _ in range(warmup_iters):
                 func(*args, **kwargs)
-            start_event = torch.Event(enable_timing=True)
-            end_event = torch.Event(enable_timing=True)
-            start_event.record(torch.accelerator.current_stream())
+            # Time on the measured tensors' device: the current accelerator can
+            # differ from it when several backends are visible.
+            measured_device = next(
+                (t.device for t in flat_args if isinstance(t, torch.Tensor)), None
+            )
+            if measured_device is None:
+                accelerator = torch.accelerator.current_accelerator()
+                if accelerator is None:
+                    raise orig_not_implemented_exception
+                measured_device = torch.device(
+                    accelerator.type, torch.accelerator.current_device_index()
+                )
+            if measured_device.type in ("cpu", "meta"):
+                # These devices have no timed event API from get_device_module.
+                raise orig_not_implemented_exception
+            device_module = torch.get_device_module(measured_device)
+            start_event = device_module.Event(enable_timing=True)
+            end_event = device_module.Event(enable_timing=True)
+            stream = device_module.current_stream(measured_device)
+            start_event.record(stream)
             for _ in range(actual_iters):
                 func(*args, **kwargs)
-            end_event.record(torch.accelerator.current_stream())
-            torch.accelerator.synchronize()
-            cuda_time = start_event.elapsed_time(end_event)
-            mean_op_time = cuda_time / actual_iters
+            end_event.record(stream)
+            device_module.synchronize(measured_device)
+            try:
+                event_time = start_event.elapsed_time(end_event)
+            except RuntimeError:
+                # Not every backend can report a duration for an event pair.
+                # Treat the operator as unmeasurable instead of failing the run.
+                warning_once(
+                    logger,
+                    "Event timing is unavailable for %s; reporting zero runtime",
+                    func._overloadpacket,
+                )
+                event_time = 0.0
+            mean_op_time = event_time / actual_iters
 
         storages = set()
 
