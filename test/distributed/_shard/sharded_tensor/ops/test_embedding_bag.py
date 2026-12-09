@@ -1,15 +1,17 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
+from functools import partial
 
 import torch
 import torch.distributed as dist
 from torch.distributed._shard import shard_parameter
-from torch.testing._internal.common_distributed import (
-    requires_accelerator_dist_backend,
-    skip_if_lt_x_gpu,
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
 from torch.testing._internal.distributed._shard.sharded_tensor import (
     ShardedTensorTestBase,
     TEST_GPU_NUM,
@@ -22,11 +24,6 @@ from torch.testing._internal.distributed._shard.sharded_tensor._test_ops_common 
 )
 
 
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
-)
-backend = torch.distributed.get_default_backend_for_device(device_type)
-
 if TEST_WITH_DEV_DBG_ASAN:
     print(
         "Skip dev-asan as torch + multiprocessing spawn have known issues",
@@ -36,9 +33,12 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 class TestShardedEmbeddingBag(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _run_sharded_embedding_bag(
         self,
         spec,
+        device_type,
         input_size,
         num_embeddings,
         embedding_dim,
@@ -49,6 +49,11 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
         norm_type=2.0,
         padding_idx=None,
     ):
+        # Bind every tensor to the device type of this variant: `.to(self.rank)`
+        # resolves through at::getAccelerator(), which returns PrivateUse1
+        # whenever it is registered, even for the CUDA variant.
+        device = torch.device(device_type, self.rank)
+
         # Use same seed.
         torch.manual_seed(0)
         local_embedding_bag = torch.nn.EmbeddingBag(
@@ -59,7 +64,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             norm_type=norm_type,
             include_last_offset=include_last_offset,
             padding_idx=padding_idx,
-        ).to(self.rank)
+        ).to(device)
 
         sharded_embedding_bag = torch.nn.EmbeddingBag(
             num_embeddings,
@@ -81,10 +86,10 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
 
         # Run sharded computation
         torch.manual_seed(self.rank)  # inputs different on each rank
-        inp = torch.randint(0, num_embeddings, tuple(input_size)).to(self.rank)
+        inp = torch.randint(0, num_embeddings, tuple(input_size)).to(device)
         per_sample_weights = None
         if mode == "sum":
-            per_sample_weights = torch.rand(*input_size).to(self.rank)
+            per_sample_weights = torch.rand(*input_size).to(device)
 
         offsets = None
         if len(input_size) == 1:
@@ -98,7 +103,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
                 offsets[0] = 0
                 if include_last_offset:
                     offsets[-1] = input_size[0]
-                offsets = torch.unique(offsets, sorted=True).contiguous().to(self.rank)
+                offsets = torch.unique(offsets, sorted=True).contiguous().to(device)
 
         # If max_norm is set, we need to ensure that the renorm has been applied across
         # inputs from all ranks.
@@ -106,7 +111,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             gathered_inputs = [torch.zeros_like(inp) for _ in range(TEST_GPU_NUM)]
             dist.all_gather(gathered_inputs, inp)
             unique_inp = torch.unique(torch.cat(gathered_inputs))
-            offsets_dummy = torch.tensor([len(unique_inp) // 2]).to(self.rank)
+            offsets_dummy = torch.tensor([len(unique_inp) // 2]).to(device)
             local_embedding_bag(unique_inp, offsets=offsets_dummy)
 
         sharded_output = sharded_embedding_bag(
@@ -164,34 +169,33 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
 
         self.assertEqual(local_output, sharded_output)
 
-    @with_comms(init_rpc=False, backend=backend)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    def test_sharded_embedding_bag_colwise(self):
-        for spec in generate_chunk_sharding_specs_for_test(1):
-            self._test_sharded_embedding_bag_with_test_cases(spec, 1)
+    @with_comms(init_rpc=False)
+    def test_sharded_embedding_bag_colwise(self, device):
+        device_type = torch.device(device).type
+        for spec in generate_chunk_sharding_specs_for_test(1, device_type):
+            self._test_sharded_embedding_bag_with_test_cases(spec, 1, device_type)
 
-    @with_comms(init_rpc=False, backend=backend)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
-    def test_sharded_embedding_bag_rowwise(self):
-        for spec in generate_chunk_sharding_specs_for_test(0):
-            self._test_sharded_embedding_bag_with_test_cases(spec, 0)
+    @with_comms(init_rpc=False)
+    def test_sharded_embedding_bag_rowwise(self, device):
+        device_type = torch.device(device).type
+        for spec in generate_chunk_sharding_specs_for_test(0, device_type):
+            self._test_sharded_embedding_bag_with_test_cases(spec, 0, device_type)
 
-    def _test_sharded_embedding_bag_with_test_cases(self, spec, sharded_dim):
-        self._run_sharded_embedding_bag(spec, [5, 5], 17, 14, "sum")
-        self._run_sharded_embedding_bag(spec, [5, 4], 17, 12, "mean")
-        self._run_sharded_embedding_bag(spec, [6, 7], 21, 11, "max")
-        self._run_sharded_embedding_bag(
-            spec,
+    def _test_sharded_embedding_bag_with_test_cases(
+        self, spec, sharded_dim, device_type
+    ):
+        run = partial(self._run_sharded_embedding_bag, spec, device_type)
+        run([5, 5], 17, 14, "sum")
+        run([5, 4], 17, 12, "mean")
+        run([6, 7], 21, 11, "max")
+        run(
             [5, 5],
             17,
             14,
             "sum",
             max_norm=2.5,
         )
-        self._run_sharded_embedding_bag(
-            spec,
+        run(
             [5, 4],
             17,
             12,
@@ -199,8 +203,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             max_norm=2.0,
             norm_type=1.0,
         )
-        self._run_sharded_embedding_bag(
-            spec,
+        run(
             [6, 7],
             21,
             11,
@@ -208,20 +211,15 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             max_norm=1.5,
             norm_type=1.0,
         )
-        self._run_sharded_embedding_bag(spec, [5, 5], 17, 14, "sum", padding_idx=6)
-        self._run_sharded_embedding_bag(spec, [8, 6], 24, 13, "sum")
-        self._run_sharded_embedding_bag(spec, [4, 3], 16, 14, "max")
-        self._run_sharded_embedding_bag(spec, [8], 23, 13, "sum", offset_size=3)
-        self._run_sharded_embedding_bag(spec, [5], 17, 12, "mean", offset_size=2)
-        self._run_sharded_embedding_bag(spec, [12], 16, 12, "max", offset_size=4)
-        self._run_sharded_embedding_bag(
-            spec, [8], 23, 13, "sum", offset_size=3, include_last_offset=True
-        )
-        self._run_sharded_embedding_bag(
-            spec, [12], 16, 12, "max", offset_size=4, include_last_offset=True
-        )
-        self._run_sharded_embedding_bag(
-            spec,
+        run([5, 5], 17, 14, "sum", padding_idx=6)
+        run([8, 6], 24, 13, "sum")
+        run([4, 3], 16, 14, "max")
+        run([8], 23, 13, "sum", offset_size=3)
+        run([5], 17, 12, "mean", offset_size=2)
+        run([12], 16, 12, "max", offset_size=4)
+        run([8], 23, 13, "sum", offset_size=3, include_last_offset=True)
+        run([12], 16, 12, "max", offset_size=4, include_last_offset=True)
+        run(
             [12],
             17,
             12,
@@ -229,8 +227,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             offset_size=3,
             max_norm=1.25,
         )
-        self._run_sharded_embedding_bag(
-            spec,
+        run(
             [5],
             17,
             12,
@@ -238,8 +235,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             offset_size=2,
             max_norm=1.25,
         )
-        self._run_sharded_embedding_bag(
-            spec,
+        run(
             [5],
             17,
             12,
@@ -247,11 +243,10 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             offset_size=2,
             max_norm=1.15,
         )
-        self._run_sharded_embedding_bag(spec, [4, 3], 16, 14, "sum", padding_idx=12)
-        self._run_sharded_embedding_bag(spec, [4, 3], 16, 14, "mean", padding_idx=12)
-        self._run_sharded_embedding_bag(spec, [4, 3], 16, 14, "max", padding_idx=12)
-        self._run_sharded_embedding_bag(
-            spec,
+        run([4, 3], 16, 14, "sum", padding_idx=12)
+        run([4, 3], 16, 14, "mean", padding_idx=12)
+        run([4, 3], 16, 14, "max", padding_idx=12)
+        run(
             [12],
             17,
             12,
@@ -260,8 +255,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             max_norm=1.25,
             padding_idx=10,
         )
-        self._run_sharded_embedding_bag(
-            spec,
+        run(
             [5],
             17,
             12,
@@ -270,8 +264,7 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             max_norm=1.25,
             padding_idx=10,
         )
-        self._run_sharded_embedding_bag(
-            spec,
+        run(
             [5],
             17,
             12,
@@ -280,6 +273,11 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
             max_norm=1.15,
             padding_idx=10,
         )
+
+
+instantiate_device_type_tests(
+    TestShardedEmbeddingBag, globals(), except_for="cpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":
