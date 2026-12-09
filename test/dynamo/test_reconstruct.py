@@ -907,7 +907,9 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                 else:
                     self.assertEqual(len(reasons), 1)
                     self.assertIn("__defaults__", reasons[0])
-                    self.assertIn("guarded the number of positional defaults", reasons[0])
+                    self.assertIn(
+                        "guarded the number of positional defaults", reasons[0]
+                    )
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @parametrize(
@@ -1267,7 +1269,9 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                 ):
                     compiled(x)
                 self.assertEqual(len(reasons), 1)
-                self.assertIn("reconstructs this TMA descriptor by importing", reasons[0])
+                self.assertIn(
+                    "reconstructs this TMA descriptor by importing", reasons[0]
+                )
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @parametrize("is_classmethod", [False, True])

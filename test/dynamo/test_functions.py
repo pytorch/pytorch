@@ -299,7 +299,9 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("___check_obj_id", failures[0])
         self.assertIn("read' during tracing with the object", failures[0])
-        self.assertIn("a different instance could produce a different result", failures[0])
+        self.assertIn(
+            "a different instance could produce a different result", failures[0]
+        )
 
     def test_skipped_function_code_install_hint(self):
         def fn(x):

@@ -2994,11 +2994,7 @@ class SkipFunctionVariable(VariableTracker):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
             # guarding them.
-            detail = (
-                "code"
-                if type(value) is types.FunctionType
-                else "identity"
-            )
+            detail = "code" if type(value) is types.FunctionType else "identity"
             install_guard(
                 source.make_guard(GuardBuilder.CLOSURE_MATCH),
                 recompile_hint=(
