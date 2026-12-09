@@ -879,6 +879,7 @@ class TestMaxAutotuneBlackwell(TestCase):
             ),
             persistent_reduction=False,
             body_fixed_blocks=lambda _sig_arg_names: {},
+            _host_tma_launch_dims_by_var={},
             host_tma_descriptor_args={
                 "in_ptr0": SimpleNamespace(
                     block_shape=["XBLOCK", 128, "YBLOCK"],
