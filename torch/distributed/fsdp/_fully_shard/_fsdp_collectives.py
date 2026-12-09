@@ -340,7 +340,7 @@ def _record_grad_output_stream_default(
     # No-op default. A backend whose free is a device op that needs a
     # read-before-free edge registers its own impl. On CUDA, where a free block
     # can also be released (unmapped), FSDPParamGroup orders the free of
-    # handed-over gradients behind the freeing stream instead (_GradFreeGuard).
+    # handed-over gradients behind the freeing stream instead (_guard_grad_frees).
     return
 
 

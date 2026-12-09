@@ -223,47 +223,12 @@ class AllReduceState(NamedTuple):
     event: torch.Event | None  # all-reduce event
 
 
-class _GradFreeGuard:
-    """
-    Holds a storage that backs sharded gradients handed to user code, so that
-    their free is ordered behind the stream that frees them. User code reads the
-    gradients on its stream (e.g. the optimizer step) and frees them (e.g.
-    zero_grad) at a point FSDP does not control. Reuse of the freed block is
-    ordered anyway, since every later allocation on its stream follows a wait on
-    the current stream, but a release of the block (empty_cache, the
-    out-of-memory retry) is not: with expandable segments the unmap syncs only
-    the allocation stream. So when the last of the gradients is freed, the
-    allocation streams wait on the freeing stream before the storage is dropped.
-    """
-
-    def __init__(
-        self,
-        grads: list[torch.Tensor],
-        allocation_streams: list[torch.Stream],
-        device: torch.device,
-        guards: set[_GradFreeGuard],
-    ) -> None:
-        # A new tensor on the same storage, so holding it keeps no gradient alive
-        self._storage_holder: torch.Tensor | None = grads[0].detach()
-        self._allocation_streams = allocation_streams
-        self._device = device
-        self._guards = guards
-        self._num_live_grads = len(grads)
-        self._grad_refs = [weakref.ref(grad, self._on_grad_freed) for grad in grads]
-        guards.add(self)
-
-    def _on_grad_freed(self, _: weakref.ref) -> None:
-        self._num_live_grads -= 1
-        if self._num_live_grads > 0:
-            return
-        freeing_stream = _get_device_handle(self._device.type).current_stream(
-            self._device
-        )
-        for stream in self._allocation_streams:
-            stream.wait_stream(freeing_stream)
-        self._storage_holder = None
-        self._grad_refs.clear()  # break the cycle through the callbacks
-        self._guards.discard(self)
+def _wait_for_freeing_stream(
+    allocation_streams: tuple[torch.Stream, ...], device: torch.device
+) -> None:
+    freeing_stream = _get_device_handle(device.type).current_stream(device)
+    for stream in allocation_streams:
+        stream.wait_stream(freeing_stream)
 
 
 class FSDPParamGroup:
@@ -395,7 +360,6 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
-        self._grad_free_guards: set[_GradFreeGuard] = set()
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -1134,29 +1098,33 @@ class FSDPParamGroup:
     def _guard_grad_frees(
         self, fsdp_params: list[FSDPParam], post_reduce_stream: torch.Stream
     ) -> None:
-        # Guard the sharded gradients that this reduction set and the
-        # post-accumulate-grad hooks kept, one guard per storage. Views of the
-        # reduce-scatter output are allocated on the reduce-scatter stream, and
-        # cast or copied gradients on the post-reduce stream.
-        grads_by_storage: dict[int, list[torch.Tensor]] = {}
+        # User code reads the sharded gradients that this reduction set and the
+        # post-accumulate-grad hooks kept, and frees them at a point FSDP does
+        # not control (e.g. zero_grad). Reuse of a freed block is ordered, since
+        # later allocations on its stream follow a wait on the current stream,
+        # but a release of it (empty_cache, the out-of-memory retry) syncs only
+        # the allocation stream under expandable segments. A storage's finalizer
+        # runs just before its free, so use it to make the allocation streams
+        # wait on the freeing stream: the reduce-scatter stream for views of the
+        # reduce-scatter output, the post-reduce stream for cast or copied grads.
+        storages: dict[int, torch.UntypedStorage] = {}
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
             if grad is None:
                 continue
             local_grad = grad._local_tensor if isinstance(grad, DTensor) else grad
-            if local_grad.device.type == "cpu":
-                continue
-            storage_ptr = local_grad.untyped_storage().data_ptr()
-            grads_by_storage.setdefault(storage_ptr, []).append(local_grad)
-        if not grads_by_storage:
+            if local_grad.device.type != "cpu":
+                storage = local_grad.untyped_storage()
+                storages[storage.data_ptr()] = storage
+        if not storages:
             return
-        allocation_streams = list(
+        allocation_streams = tuple(
             dict.fromkeys((self.comm_ctx.reduce_scatter_stream, post_reduce_stream))
         )
-        for grads in grads_by_storage.values():
-            _GradFreeGuard(
-                grads, allocation_streams, self.device, self._grad_free_guards
-            )
+        for storage in storages.values():
+            weakref.finalize(
+                storage, _wait_for_freeing_stream, allocation_streams, self.device
+            ).atexit = False
 
     def _release_all_reduce_state(self) -> None:
         # The all-reduce input is allocated on the reduce-scatter stream (or, for
