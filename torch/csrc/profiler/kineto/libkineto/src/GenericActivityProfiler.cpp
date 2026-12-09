@@ -101,8 +101,10 @@ std::ostream& operator<<(
   return oss;
 }
 
-GenericActivityProfiler::GenericActivityProfiler(bool cpuOnly)
-    : flushOverhead_{0, 0}, setupOverhead_{0, 0}, cpuOnly_{cpuOnly} {}
+GenericActivityProfiler::GenericActivityProfiler(bool hasDeviceToTrace)
+    : flushOverhead_{0, 0},
+      setupOverhead_{0, 0},
+      deviceTracingLibraryUsable_{hasDeviceToTrace} {}
 GenericActivityProfiler::~GenericActivityProfiler() = default;
 
 void GenericActivityProfiler::transferCpuTrace(
@@ -489,7 +491,6 @@ void GenericActivityProfiler::configure(
     config_->printActivityProfilerConfig(LIBKINETO_DBG_STREAM);
   }
   if (shouldTraceGpu() && !libkineto::api().client()) {
-    gpuOnly_ = true;
     if (derivedConfig_->isProfilingByIteration()) {
       LOG(INFO) << "GPU-only tracing for " << config_->activitiesRunIterations()
                 << " iterations";

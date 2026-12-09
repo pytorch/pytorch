@@ -74,8 +74,8 @@ namespace KINETO_NAMESPACE {
 
 CuptiActivityProfiler::CuptiActivityProfiler(
     CuptiActivityApi& cupti,
-    bool cpuOnly)
-    : GenericActivityProfiler(cpuOnly), cupti_(cupti) {}
+    bool hasDeviceToTrace)
+    : GenericActivityProfiler(hasDeviceToTrace), cupti_(cupti) {}
 
 void CuptiActivityProfiler::recordGpuVersions(uint32_t cuptiVersion) {
   int cudaRuntimeVersion = 0;
@@ -110,7 +110,7 @@ void CuptiActivityProfiler::enableGpuTracing() {
     if (cuptiAvailable_) {
       recordGpuVersions(cuptiVersion);
     } else {
-      cpuOnly_ = true;
+      deviceTracingLibraryUsable_ = false;
       VLOG(0) << "CUPTI unavailable; continuing with CPU-only profiling";
     }
   });

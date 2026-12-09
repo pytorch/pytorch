@@ -114,7 +114,7 @@ enum class CorrelationFlowType { Default, User };
 
 class GenericActivityProfiler {
  public:
-  GenericActivityProfiler(bool cpuOnly);
+  GenericActivityProfiler(bool hasDeviceToTrace);
   GenericActivityProfiler(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler& operator=(const GenericActivityProfiler&) = delete;
   GenericActivityProfiler(GenericActivityProfiler&&) = delete;
@@ -296,7 +296,7 @@ class GenericActivityProfiler {
  protected:
   // Derived classes should be for a particular device, and should override
   // these virtual member functions. We provide empty defaults because
-  // GenericActivityProfiler can also be in cpuOnly mode.
+  // GenericActivityProfiler can also run with no device tracing library.
   virtual void logGpuVersions() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
@@ -445,7 +445,8 @@ class GenericActivityProfiler {
   // registered, and a trace config that allows device tracing, which can
   // change with every trace.
   bool shouldTraceGpu() const {
-    return !cpuOnly_ && config_ && config_->deviceTracingEnabled();
+    return deviceTracingLibraryUsable_ && config_ &&
+        config_->deviceTracingEnabled();
   }
 
   void addOverheadSample(profilerOverhead& counter, int64_t overhead) {
@@ -494,10 +495,9 @@ class GenericActivityProfiler {
   // the overhead to enable/disable activity tracking
   profilerOverhead setupOverhead_;
 
-  // True when the profiler has no GPU support. See shouldTraceGpu for the
+  // False when the profiler has no GPU support. See shouldTraceGpu for the
   // per-trace decision.
-  bool cpuOnly_{false};
-  bool gpuOnly_{false};
+  bool deviceTracingLibraryUsable_{true};
   bool cpuActivityPresent_{false};
   bool gpuActivityPresent_{false};
 
