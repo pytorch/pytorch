@@ -509,11 +509,14 @@ def requires_multicast_support():
 def evaluate_platform_supports_symm_mem():
     if TEST_CUDA:
         if TEST_WITH_ROCM:
-            arch_list = ["gfx942", "gfx950", "gfx1250"]
-            for arch in arch_list:
-                if arch in torch.cuda.get_device_properties(0).gcnArchName:
-                    return True
-            return False
+            # gfx1250-strict is its own offload target. The rocSHMEM build
+            # includes it only for ROCm >= 10.3. See ROCSHMEM_SUPPORTED_ARCH
+            # in caffe2/CMakeLists.txt.
+            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
+            archs = ("gfx942", "gfx950", "gfx1250")
+            if _rocm_version_tuple() >= (10, 3):
+                archs = archs + ("gfx1250-strict",)
+            return gcn_name.split(":", 1)[0] in archs
         else:
             return True
     elif TEST_XPU:
@@ -787,22 +790,34 @@ def retrieve_result_from_completion_queue(
     """Get result from the completion_queue associated with process.
 
     When the process finished without putting a result or the timeout expired an exception instance will be returned"""
-    queue_timeout = 120 if timeout is None else max(10, min(120, timeout // 4))
-    start_time = time.time()
-    # Periodically check the process for liveness
+    poll_interval = 0.5
+    start_time = time.monotonic()
+    # Periodically check the process for liveness without blocking for tens of
+    # seconds on a queue owned by an already-dead worker.
     while True:
         try:
-            return completion_queue.get(timeout=queue_timeout)
+            return completion_queue.get_nowait()
         except queue.Empty:
-            # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
-            # This can happen if the timeout occurred just before the process put its result and terminated.
-            # So do a last check for emptiness before considering it as a failure.
-            if not process.is_alive() and completion_queue.empty():
+            pass
+        # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
+        # This can happen if the process put its result and exited right before is_alive() was checked.
+        # So do a final non-blocking get before considering it a crash.
+        if not process.is_alive():
+            try:
+                return completion_queue.get_nowait()
+            except queue.Empty:
                 return RuntimeError(f"Exited with {process.exitcode}")
+        wait = poll_interval
         if timeout is not None:
-            elapsed = time.time() - start_time
-            if elapsed > timeout:
-                return RuntimeError(f"Process timed out after {elapsed}s")
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                return RuntimeError(f"Process timed out after {elapsed:.1f}s")
+            wait = min(poll_interval, remaining)
+        try:
+            return completion_queue.get(timeout=wait)
+        except queue.Empty:
+            continue
 
 
 # Most tests operate with this worldsize
@@ -2122,8 +2137,11 @@ class MultiProcContinuousTest(TestCase):
         # I am the dispatcher
         self.rank = self.MAIN_PROCESS_RANK
 
-        # If this test class hits an exception in one test, skip the rest of tests
-        if self.__class__.poison_pill:
+        # If this test class hits an exception in one test, skip the rest of tests.
+        # Check the class's own dict: a subclass must not inherit the pill from a
+        # base test class that already ran, else one failure in the base class
+        # skips every test in the subclass (see _ensure_processes_spawned).
+        if self.__class__.__dict__.get("poison_pill", False):
             raise unittest.SkipTest(f"Previous test failed, skipping {self.id()}")
 
         # Enqueue "current test" to all workers
@@ -2155,12 +2173,22 @@ class MultiProcContinuousTest(TestCase):
                             f"Expected rv == self.id(), got {rv} != {self.id()}"
                         )
                     if isinstance(rv, BaseException):
-                        if failure is None:
-                            logger.warning(
-                                f"Detected failure from Rank {i} in: {self.id()}, "  # noqa: G004
-                                f"skipping rest of tests in Test class: {self.__class__.__name__}"
+                        logger.warning(
+                            f"Detected failure from Rank {i} in: {self.id()}: {rv!r}"  # noqa: G004
+                        )
+                        self.__class__.poison_pill = True
+                        # Prefer a worker's actual Python exception over a generic
+                        # process crash/timeout from a peer that hung waiting on it.
+                        is_generic_crash = isinstance(rv, RuntimeError) and str(
+                            rv
+                        ).startswith(("Exited with ", "Process timed out after "))
+                        if failure is None or (
+                            isinstance(failure, RuntimeError)
+                            and str(failure).startswith(
+                                ("Exited with ", "Process timed out after ")
                             )
-                            self.__class__.poison_pill = True
+                            and not is_generic_crash
+                        ):
                             failure = rv
                         continue
 
