@@ -2393,14 +2393,16 @@ def export(
                 raise AssertionError("out_guards must not be None")
             parameter_names = list(original_signature.parameters.keys())
             fx_graph = torch.fx.Graph()
-            for i, name in enumerate(parameter_names):
-                if torch.is_tensor(flat_args[i]):
+            # flat_args holds the leaves of the arguments actually passed, so it
+            # can be shorter than parameter_names when default arguments are
+            # omitted, or longer when an argument is a nested container.
+            for i, arg in enumerate(flat_args):
+                if torch.is_tensor(arg):
+                    name = parameter_names[i] if i < len(parameter_names) else f"arg{i}"
                     node = fx_graph.placeholder(name)
-                    node.meta["val"] = fake_mode.from_tensor(
-                        flat_args[i], static_shapes=True
-                    )
-                    graph_captured_input = graph_captured_input + (flat_args[i],)
-                    example_inputs.append(flat_args[i])
+                    node.meta["val"] = fake_mode.from_tensor(arg, static_shapes=True)
+                    graph_captured_input = graph_captured_input + (arg,)
+                    example_inputs.append(arg)
             fx_graph.output(graph_captured_result)
             module = torch.nn.Module()
             graph = torch.fx.GraphModule(module, fx_graph)

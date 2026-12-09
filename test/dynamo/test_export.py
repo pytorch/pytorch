@@ -174,6 +174,31 @@ def forward(self, x, y):
     return pytree.tree_unflatten([2], self._out_spec)""",
         )
 
+    def test_no_tensor_computation_omitted_default(self):
+        # https://github.com/pytorch/pytorch/issues/207999
+        def func(x, y=1):
+            return 7
+
+        x = torch.randn(2)
+        out_graph = torch._dynamo.export(func)(x).graph_module
+        self.assertEqual(out_graph(x), 7)
+        self.assertExpectedInline(
+            out_graph.code.strip(),
+            """\
+def forward(self, x):
+    arg0, = fx_pytree.tree_flatten_spec(([x], {}), self._in_spec)
+    x = arg0
+    return pytree.tree_unflatten([7], self._out_spec)""",
+        )
+
+    def test_no_tensor_computation_omitted_kwonly_default(self):
+        def func(x, *, y=2):
+            return 7
+
+        x = torch.randn(2)
+        out_graph = torch._dynamo.export(func)(x).graph_module
+        self.assertEqual(out_graph(x), 7)
+
     def test_export_mismatched_out(self):
         def func(x):
             y = x + 1
