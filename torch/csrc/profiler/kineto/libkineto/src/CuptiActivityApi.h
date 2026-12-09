@@ -59,7 +59,7 @@ class CuptiActivityApi {
   CuptiActivityApi(CuptiActivityApi&&) = delete;
   CuptiActivityApi& operator=(CuptiActivityApi&&) = delete;
 
-  virtual ~CuptiActivityApi() = default;
+  virtual ~CuptiActivityApi();
 
   static CuptiActivityApi& singleton();
 
@@ -136,7 +136,8 @@ class CuptiActivityApi {
   // For CuptiCallbackApi's exit callback only; safe from any thread, and
   // takes no lock. Returns true to exactly one caller when a teardown is
   // armed. That caller must run cuptiFinalize() and then call
-  // finishFinalize(), or the next acquire() blocks forever. Returns false
+  // finishFinalize(), or every later acquire() waits and then fails. Returns
+  // false
   // otherwise, and always in a child of fork().
   [[nodiscard]] bool tryBeginFinalize();
 
@@ -193,6 +194,10 @@ class CuptiActivityApi {
   std::atomic<bool> externalCorrelationEnabled_{false};
   std::atomic<bool> cudaEventActivityEnabled_{false};
 
+  // Stops an armed teardown that no callback has claimed yet, leaving the
+  // state InUse. Returns false if there was none, or a callback got there
+  // first.
+  bool cancelPendingTeardown();
   // Wakes threads blocked in waitWhileState().
   void notifyStateChanged();
   // Blocks while state_ equals `state`, until `deadline` if one is given.

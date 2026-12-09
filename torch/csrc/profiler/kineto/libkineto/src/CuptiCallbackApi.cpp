@@ -94,7 +94,7 @@ void CuptiCallbackApi::__callback_switchboard(
       // slowdown.
       if (cbInfo != nullptr && cbInfo->callbackSite == CUPTI_API_EXIT &&
           CuptiActivityApi::singleton().tryBeginFinalize()) {
-        // The claim must always be finished, or the next acquire() blocks.
+        // The claim must always be finished, or every later acquire() fails.
         const auto finish = makeScopeExit(
             [] { CuptiActivityApi::singleton().finishFinalize(); });
         LOG(INFO) << "  Calling cuptiFinalize in exit callsite";

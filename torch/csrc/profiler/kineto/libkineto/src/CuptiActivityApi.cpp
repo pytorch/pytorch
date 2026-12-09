@@ -59,11 +59,24 @@ static inline void reenableCuptiCallbacks_(CuptiCallbackApi& cbapi) {
   }
 }
 
-// release() enables these domains only so that an exit callback can finalize.
-static inline void disableFinalizeCallbackDomains_(
+// release() enables this domain only so that an exit callback can finalize.
+static inline void disableFinalizeCallbackDomain_(
     CuptiCallbackApi& callbackApi) {
   callbackApi.disableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API);
-  callbackApi.disableCallbackDomain(CUPTI_CB_DOMAIN_DRIVER_API);
+}
+
+CuptiActivityApi::~CuptiActivityApi() {
+  if (!resubscribeThread_.joinable()) {
+    return;
+  }
+  if (inForkedChild()) {
+    // The thread exists only in the parent.
+    resubscribeThread_.detach();
+    return;
+  }
+  // Otherwise the thread may wait forever for a finalize.
+  cancelPendingTeardown();
+  resubscribeThread_.join();
 }
 
 CuptiActivityApi& CuptiActivityApi::singleton() {
@@ -534,8 +547,8 @@ bool CuptiActivityApi::acquire() {
         if (tryTransition(LifecycleState::Detached, LifecycleState::InUse)) {
           // Code outside this class may have subscribed already.
           if (!callbackApi.initSuccess() && cuptiTearDown_()) {
-            // Otherwise the resubscribe turns the finalize domains back on.
-            disableFinalizeCallbackDomains_(callbackApi);
+            // Otherwise the resubscribe turns the finalize domain back on.
+            disableFinalizeCallbackDomain_(callbackApi);
             reenableCuptiCallbacks_(callbackApi);
           }
           return true;
@@ -550,14 +563,7 @@ bool CuptiActivityApi::acquire() {
         // Held by a trace that was never reset.
         return true;
       case LifecycleState::TeardownPending:
-        // Winning this swap cancels the teardown: the callback can no longer
-        // move the state to Finalizing.
-        if (tryTransition(
-                LifecycleState::TeardownPending, LifecycleState::InUse)) {
-          notifyStateChanged();
-          disableFinalizeCallbackDomains_(callbackApi);
-          // Disabling a domain also disables its individual callbacks.
-          callbackApi.reenableCallbacks();
+        if (cancelPendingTeardown()) {
           return true;
         }
         break;
@@ -602,10 +608,9 @@ void CuptiActivityApi::release() {
     callbackApi.initCallbackApi();
     armed = callbackApi.initSuccess();
   }
-  // cuptiFinalize() runs in the exit callback of these APIs.
-  armed = armed &&
-      callbackApi.enableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API) &&
-      callbackApi.enableCallbackDomain(CUPTI_CB_DOMAIN_DRIVER_API);
+  // cuptiFinalize() runs in the exit callback of a runtime API.
+  armed =
+      armed && callbackApi.enableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API);
 
   if (!armed) {
     if (cuptiTearDown_()) {
@@ -643,7 +648,7 @@ void CuptiActivityApi::release() {
         return;
       }
       auto& callbackApi = CuptiCallbackApi::singleton();
-      disableFinalizeCallbackDomains_(callbackApi);
+      disableFinalizeCallbackDomain_(callbackApi);
       reenableCuptiCallbacks_(callbackApi);
 
       expectTransition(
@@ -653,6 +658,20 @@ void CuptiActivityApi::release() {
       notifyStateChanged();
     });
   }
+}
+
+bool CuptiActivityApi::cancelPendingTeardown() {
+  // Winning this swap cancels the teardown: the callback can no longer move
+  // the state to Finalizing.
+  if (!tryTransition(LifecycleState::TeardownPending, LifecycleState::InUse)) {
+    return false;
+  }
+  notifyStateChanged();
+  auto& callbackApi = CuptiCallbackApi::singleton();
+  disableFinalizeCallbackDomain_(callbackApi);
+  // Disabling a domain also disables its individual callbacks.
+  callbackApi.reenableCallbacks();
+  return true;
 }
 
 bool CuptiActivityApi::tryBeginFinalize() {

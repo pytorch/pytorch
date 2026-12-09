@@ -426,38 +426,60 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @skipIfRocm
-    @patch.dict(os.environ, {"TEARDOWN_CUPTI": "1"})
     def test_cupti_teardown_keeps_gpu_events_in_next_trace(self):
         # No CUDA call separates consecutive traces, so the previous trace's
-        # CUPTI teardown is still pending when the next one starts.
-        activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
+        # CUPTI teardown is still pending when the next one starts. Runs in a
+        # subprocess so that no pending teardown outlives the test.
+        script = """
+import json
+import torch
+from torch.autograd import DeviceType
+from torch.profiler import profile, schedule, ProfilerActivity
 
-        def num_gpu_events(prof):
-            return sum(e.device_type == DeviceType.CUDA for e in prof.events())
+activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
 
-        self.payload(device="cuda")
+def payload():
+    x = torch.randn(10, 10).to("cuda")
+    y = torch.randn(10, 10).to("cuda")
+    z = torch.mm(x, y) + y
 
-        for i in range(4):
-            with profile(activities=activities) as prof:
-                self.payload(device="cuda")
+def num_gpu_events(prof):
+    return sum(e.device_type == DeviceType.CUDA for e in prof.events())
 
-            self.assertGreater(num_gpu_events(prof), 0, msg=f"trace {i}")
+payload()
+single = []
+for _ in range(4):
+    with profile(activities=activities) as prof:
+        payload()
+    single.append(num_gpu_events(prof))
 
-        counts = []
+scheduled = []
+with profile(
+    activities=activities,
+    schedule=schedule(wait=0, warmup=1, active=2, repeat=3),
+    on_trace_ready=lambda p: scheduled.append(num_gpu_events(p)),
+) as prof:
+    for _ in range(9):
+        payload()
+        prof.step()
 
-        with profile(
-            activities=activities,
-            schedule=torch.profiler.schedule(wait=0, warmup=1, active=2, repeat=3),
-            on_trace_ready=lambda p: counts.append(num_gpu_events(p)),
-        ) as prof:
-            for _ in range(9):
-                self.payload(device="cuda")
-                prof.step()
+print(json.dumps({"single": single, "scheduled": scheduled}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "TEARDOWN_CUPTI": "1"},
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        counts = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(counts["single"]), 4)
+        self.assertEqual(len(counts["scheduled"]), 3)
 
-        self.assertEqual(len(counts), 3)
-
-        for i, count in enumerate(counts):
-            self.assertGreater(count, 0, msg=f"scheduled cycle {i}")
+        for kind, values in counts.items():
+            for i, count in enumerate(values):
+                self.assertGreater(count, 0, msg=f"{kind} trace {i}")
 
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
