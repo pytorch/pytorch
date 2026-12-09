@@ -652,7 +652,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         event; see config.benchmark_pre_start_sleep_us. 0 when disabled. Only CUDA,
         where it is validated; ROCm has torch.cuda._sleep too but is untested."""
         sleep_us = inductor_config.benchmark_pre_start_sleep_us
-        if sleep_us <= 0 or device_type != "cuda" or torch.version.hip is not None:
+        if (
+            sleep_us <= 0
+            or device_type != "cuda"
+            or torch.version.hip is not None
+            or not torch.cuda.is_available()
+        ):
             return 0.0
         return max(sleep_us / 1000.0, estimated_ms)
 
