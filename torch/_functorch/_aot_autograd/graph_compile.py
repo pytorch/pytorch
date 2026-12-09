@@ -2181,9 +2181,24 @@ def _categorize_saved_tensors_for_backward(
     fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]
     num_fw_outs_saved_for_bw = len(fw_outs_saved_for_bw)
 
+    # Inputs the backward writes back to with copy_. Their forward graph index
+    # is their index in the runtime args, which don't include effect tokens.
+    num_tokens = len(fw_metadata.tokens)
+    input_idx = {
+        n.name: i - num_tokens
+        for i, n in enumerate(fw_module.graph.find_nodes(op="placeholder"))
+    }
+    bw_copy_dsts = {
+        n.args[0].name
+        for n in bw_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.copy_.default
+        )
+        if n.args[0].op == "placeholder"
+    }
     num_symints_saved_for_bw = 0
     num_opaque_objects_saved_for_bw = 0
     saved_tensor_is_graph_input: list[bool] = []
+    saved_tensor_inputs_mutated_in_bw: dict[int, int] = {}
     for idx, node in enumerate(fw_outs_saved_for_bw):
         if is_sym_node(node):
             num_symints_saved_for_bw += 1
@@ -2191,6 +2206,10 @@ def _categorize_saved_tensors_for_backward(
             num_opaque_objects_saved_for_bw += 1
         elif isinstance(node, torch.fx.Node) and "val" in getattr(node, "meta", {}):
             if is_fake_tensor(node.meta["val"]):
+                if node.op == "placeholder" and node.name in bw_copy_dsts:
+                    saved_tensor_inputs_mutated_in_bw[
+                        len(saved_tensor_is_graph_input)
+                    ] = input_idx[node.name]
                 # If the saved_tensor is a view, a graph intermediate,
                 # and returned from the autograd.Function output, we need to
                 # detach() it to prevent a reference cycle. Record
@@ -2222,9 +2241,11 @@ def _categorize_saved_tensors_for_backward(
             f"got {len(saved_tensor_is_graph_input)} != {num_tensors_saved_for_bw}"
         )
     fw_metadata.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    fw_metadata.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
     inner_meta.num_symints_saved_for_bw = num_symints_saved_for_bw
     inner_meta.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
     inner_meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    inner_meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
 
     # See Note [Activations with no version counter checks in eager]
     # Count tensors saved with no version counter check.
