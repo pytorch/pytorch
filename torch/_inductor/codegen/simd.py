@@ -964,14 +964,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
         combine_contiguous_dims can then merge x5 and x3 into xindex // 2.
         """
-        # TODO: the merged pair loads, 2*(xindex // 2) and 1 + 2*(xindex // 2), stay
-        # scalar. Loading the pair as one vector and splitting it with tl.split makes
-        # the bf16 interleaved RoPE backward 1.26x faster on GB300 (56.0 -> 44.3 us at
-        # [1, 16384, 32, 128], hand-written), but TritonKernel.load has no such codegen.
+        # Merged pair loads stay scalar; see the tl.split TODO in TritonKernel.load.
         replacements = {}
 
         # Sorted so that new vars get the same names in every process.
-        for floor_div in sorted(index.atoms(FloorDiv), key=str):
+        floor_divs = sorted(cast(set[FloorDiv], index.atoms(FloorDiv)), key=str)
+        for floor_div in floor_divs:
             var, divisor = floor_div.args
             entry = self.range_tree_nodes.get(var)
 

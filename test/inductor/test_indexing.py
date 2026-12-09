@@ -641,6 +641,7 @@ class TestIndexingSimplification(InductorTestCase):
         )
         cos, sin = torch.randn(2, 8, 32, device=GPU_TYPE).unbind(0)
         grad = torch.randn(4, 8, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+
         if dynamic:
             # Batch and sequence are dynamic; the split head dim stays static.
             torch._dynamo.mark_dynamic(x, 0)
@@ -656,6 +657,7 @@ class TestIndexingSimplification(InductorTestCase):
             torch._dynamo.reset()
             actual, codes = run_and_get_code(forward_backward, torch.compile(fn))
             self.assertEqual(actual, forward_backward(fn))
+
             # Forward and backward load the pair from 2*(xindex // 2): x0 // 2 of
             # the head dim x0 = xindex % 64 merges with the outer dims.
             self.assertEqual(len(codes), 2)

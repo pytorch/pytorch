@@ -5679,6 +5679,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """
         Load from the memory location 'name', offset by some indexing expression 'index'.
         """
+        # TODO: paired loads like 2*(xindex // 2) and 1 + 2*(xindex // 2) (after
+        # split_range_vars) stay scalar. Loading each pair as one vector and splitting
+        # with tl.split makes bf16 interleaved RoPE backward 1.26x faster on GB300
+        # (56.0 -> 44.3 us at [1, 16384, 32, 128], hand-written), but load has no pair
+        # vectorization codegen yet.
         var = self.args.input(name)
         load_counts = self._load_counts
         load_counts[name] += 1
