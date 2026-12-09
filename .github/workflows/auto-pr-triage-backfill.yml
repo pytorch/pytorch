@@ -1,0 +1,72 @@
+# Owner(s): ["module: ci"]
+name: Auto PR Triage Backfill
+
+# Auto PR Triage shares the repository's GITHUB_TOKEN budget, which runs out
+# near the end of busy hours, so some runs fail. Once a day, at a quiet hour,
+# re-run the newest failed run of each PR from the last day, unless a later run
+# for that PR succeeded. A re-run reads the PR as it is now, so it is a no-op
+# for PRs that have since closed or gone draft. Each run is re-run at most once.
+on:
+  schedule:
+    - cron: "55 11 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only print the runs that would be re-run"
+        type: boolean
+        default: true
+
+concurrency:
+  group: auto-pr-triage-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    if: github.repository == 'pytorch/pytorch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+
+    steps:
+      - name: Re-run failed Auto PR Triage runs
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          GH_TOKEN: ${{ github.token }}
+          MAX_RERUNS: 60
+        run: |
+          since=$(date -u --date="25 hours ago" "+%Y-%m-%dT%H:%M:%SZ")
+          list_runs() {
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow auto-pr-triage.yml \
+              --status "$1" --created ">=$since" --limit 1000 \
+              --json databaseId,attempt,headBranch,displayTitle,createdAt
+          }
+          list_runs failure > failed.json
+          list_runs success > succeeded.json
+          if [[ $(jq 'length' failed.json) == 1000 || $(jq 'length' succeeded.json) == 1000 ]]; then
+            echo "::notice::Reached the run list limit; some runs may not have been scanned."
+          fi
+          # Runs carry no PR number, so key PRs on head branch and title. For each
+          # PR take its newest failed run, and skip it if it was already re-run or
+          # a later run succeeded.
+          runs=$(jq -rn --slurpfile failed failed.json --slurpfile succeeded succeeded.json --argjson max "$MAX_RERUNS" '
+            def key: [.headBranch, .displayTitle] | tojson;
+            ($succeeded[0] | map({key: key, value: .createdAt}) | group_by(.key)
+              | map({key: .[0].key, value: (map(.value) | max)}) | from_entries) as $last_success
+            | $failed[0] | group_by(key) | map(max_by(.createdAt))
+            | map(select(.attempt == 1 and .createdAt > ($last_success[key] // "")))
+            | sort_by(.createdAt) | reverse | .[:$max][]
+            | "\(.databaseId)\t\(.displayTitle)"')
+
+          rc=0
+          while IFS=$'\t' read -r run title; do
+            [[ -n "$run" ]] || continue
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "Would re-run $run: $title"
+            else
+              echo "Re-running $run: $title"
+              gh run rerun "$run" --failed --repo "$GITHUB_REPOSITORY" || rc=1
+            fi
+          done <<< "$runs"
+          exit "$rc"
