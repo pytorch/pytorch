@@ -25,6 +25,18 @@ def meta_ws_enabled() -> bool:
     return bool(knobs.nvidia.use_meta_ws)
 
 
+def use_tma_load_for_template_epilogue() -> bool:
+    """config.triton.enable_tma_load_for_template_epilogue if set, otherwise
+    whether Meta Triton autoWS is enabled, which schedules TMA-loaded epilogue
+    inputs with the accumulator. Without that scheduling, TMA epilogue loads
+    slow fused epilogues down."""
+    from . import config
+
+    if config.triton.enable_tma_load_for_template_epilogue is not None:
+        return config.triton.enable_tma_load_for_template_epilogue
+    return meta_ws_enabled()
+
+
 @functools.cache
 def has_two_ctas() -> bool:
     try:

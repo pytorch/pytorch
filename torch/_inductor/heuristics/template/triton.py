@@ -23,7 +23,11 @@ from torch.utils._sympy.functions import Min, Mod
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
-from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...autows_utils import (
+    has_two_ctas,
+    meta_ws_enabled,
+    use_tma_load_for_template_epilogue,
+)
 from ...kernel.bmm import bmm_template
 from ...kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
@@ -3496,7 +3500,7 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
             "TMA_SIZE": TMA_DESCRIPTOR_SIZE,
             "TMA_EXPERIMENTAL_API": not has_triton_stable_tma_api(),
             "tma_store": config.triton.enable_template_tma_store,
-            "tma_load_for_template_epilogue": config.triton.enable_tma_load_for_template_epilogue,
+            "tma_load_for_template_epilogue": use_tma_load_for_template_epilogue(),
             "transpose_discontiguous_tensor_descriptors_override": True,
         }
 
