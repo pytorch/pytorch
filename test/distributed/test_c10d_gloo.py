@@ -266,6 +266,10 @@ class RendezvousEnvTest(TestCase):
             for var in ("WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "RANK"):
                 os.environ.pop(var, None)
 
+
+class RendezvousEnvTestCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
     @requires_gloo()
     @retry_on_connect_failures
     def test_device_id_cpu(self):
