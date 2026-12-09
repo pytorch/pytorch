@@ -604,6 +604,17 @@ bool check_mem_efficient_hardware_support(sdp_params const& params, bool debug) 
     }
     return false;
   }
+  if (!mem_eff_attention_built_for_cc(dprops->major * 10 + dprops->minor)) {
+    if (debug) {
+      TORCH_WARN(
+          "Mem Efficient attention was not built for compute capability ",
+          dprops->major,
+          '.',
+          dprops->minor,
+          '.');
+    }
+    return false;
+  }
 #endif
   return true;
 }

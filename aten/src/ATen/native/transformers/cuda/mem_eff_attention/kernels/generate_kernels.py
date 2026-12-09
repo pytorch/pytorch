@@ -327,9 +327,11 @@ def write_decl_impl(
     cat_to_kernels: dict[tuple[str, int, int], list[T]] = collections.defaultdict(list)
 
     dispatch_all = ""
+    built_for_cc = []
     declarations = cpp_file_header + "#pragma once\n"
     # declarations += f"#ifndef {disable_def}\n"
     declarations += f"""#include {impl_file}\n"""
+    declarations += "#include <ATen/native/cuda/cutlass_common.cuh>\n"
     declarations += """using namespace PyTorchMemEffAttention;\n"""
 
     # Declaration of kernel functions
@@ -352,15 +354,35 @@ def write_decl_impl(
                 _call = f"if ({k.dispatch_cond}) {_call}"
             declarations += f"    {_call}"
         declarations += "}\n\n"
+        # Only instantiate the kernels of a category for its dtype, and only if
+        # some targeted arch gives them a body (see KERNEL_IMPL_TEMPLATE).
+        built_for_cc.append(
+            f"({cat_sm} <= cc && cc <= {cat_sm_max} && "
+            f"at::cuda::detail::cuda_arch_list_has({cat_sm}0, {cat_sm_max + 1}0))"
+        )
         dispatch_all += f"""
-    if (std::is_same_v<DT, {DTYPES[cat_dt]}> && {cat_sm} <= cc && cc <= {cat_sm_max}) {{
-        {dispatch_category_fn}(cb, cc);
+    if constexpr (std::is_same_v<DT, {DTYPES[cat_dt]}>) {{
+        if ({cat_sm} <= cc && cc <= {cat_sm_max}) {{
+            if constexpr (at::cuda::detail::cuda_arch_list_has({cat_sm}0, {cat_sm_max + 1}0)) {{
+                {dispatch_category_fn}(cb, cc);
+            }} else {{
+                at::cuda::detail::cutlass_arch_not_built("memory-efficient attention");
+            }}
+        }}
     }}"""
 
     declarations += f"""
 template <typename DT, typename T>
 void dispatch_{family_name}(T cb, int cc = 0) {{
 {dispatch_all}
+}}
+"""
+    built_cond = "\n        || ".join(dict.fromkeys(built_for_cc))
+    declarations += f"""
+// Whether dispatch_{family_name} has kernels for compute capability cc, as opposed
+// to raising cutlass_arch_not_built.
+static constexpr bool {family_name}_built_for_cc(int cc) {{
+    return {built_cond};
 }}
 """
     # declarations += f"#endif // {disable_def}\n"

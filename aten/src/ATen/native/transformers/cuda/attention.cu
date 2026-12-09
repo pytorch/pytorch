@@ -2292,3 +2292,17 @@ at::Tensor& _fill_mem_eff_dropout_mask_(
 
 } // namespace native
 } // namespace at
+
+namespace sdp {
+
+// Lets sdp_utils.cpp, which sees no __CUDA_ARCH_LIST__, route to another
+// backend when this build has no mem-efficient kernels for the device.
+bool mem_eff_attention_built_for_cc([[maybe_unused]] int cc) {
+#if defined(USE_MEM_EFF_ATTENTION) && !defined(USE_ROCM)
+  return cutlassF_built_for_cc(cc);
+#else
+  return false;
+#endif
+}
+
+} // namespace sdp
