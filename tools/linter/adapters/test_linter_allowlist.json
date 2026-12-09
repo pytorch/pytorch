@@ -566,7 +566,6 @@
   "test/test_tensorboard.py",
   "test/test_testing.py",
   "test/test_torch.py",
-  "test/test_transformers.py",
   "test/test_tsan.py",
   "test/test_type_hints.py",
   "test/test_typing.py",
