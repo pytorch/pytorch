@@ -4915,6 +4915,9 @@ class TestConvolutionNNCUDA(NNTestCase):
             torch.bfloat16: 1e-1,
         }[dtype]
 
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        fills_gpu_channels = max(1024, 6 * sm_count)
+
         configs = [
             (1, 64, 1, 2049, 4, 3, True, 0),
             (1, 64, 1, 513, 4, 0, False, 3),  # padW=0 (causal conv after F.pad)
@@ -4925,40 +4928,40 @@ class TestConvolutionNNCUDA(NNTestCase):
             (1, 64, 1, 257, 2, 1, True, 1),
             (2, 64, 1, 1023, 6, 5, False, 3),
             (1, 64, 1, 513, 8, 7, True, 1),
-            (3, 1024, 1, 2049, 4, 3, False, 1),  # grad_weight's 1D kernel at batch > 2
+            (3, fills_gpu_channels, 1, 2049, 4, 3, False, 1),  # grad_weight's 1D kernel at batch > 2
             (1, 1, 1, 7, 4, 3, True, 0),  # short W fallback
         ]
         for B, C, dm, W, kW, padW, use_bias, offset in configs:
             outC = C * dm
-            raw = torch.randn(B * C * W + offset + 8, device=device, dtype=dtype)
+            raw = make_tensor((B * C * W + offset + 8,), device=device, dtype=dtype, low=-2, high=2)
             x = (
                 raw[offset : offset + B * C * W]
                 .view(B, C, W)
                 .detach()
                 .requires_grad_(True)
             )
-            w = torch.randn(outC, 1, kW, device=device, dtype=dtype, requires_grad=True)
+            w = make_tensor((outC, 1, kW), device=device, dtype=dtype, low=-2, high=2, requires_grad=True)
             b = (
-                torch.randn(outC, device=device, dtype=dtype, requires_grad=True)
+                make_tensor((outC,), device=device, dtype=dtype, low=-2, high=2, requires_grad=True)
                 if use_bias
                 else None
             )
             with torch.backends.cudnn.flags(enabled=False):
                 y = F.conv1d(x, w, b, stride=1, padding=padW, dilation=1, groups=C)
                 # Exercise non-16B-aligned grad_output as well
-                go_raw = torch.randn(y.numel() + offset + 8, device=device, dtype=dtype)
+                go_raw = make_tensor((y.numel() + offset + 8,), device=device, dtype=dtype, low=-2, high=2)
                 go = go_raw[offset : offset + y.numel()].view_as(y)
                 grads = torch.autograd.grad(y, (x, w, b) if use_bias else (x, w), go)
 
                 y2 = F.conv1d(x, w, b, stride=1, padding=padW, dilation=1, groups=C)
                 grads2 = torch.autograd.grad(y2, (x, w, b) if use_bias else (x, w), go)
-                self.assertTrue(torch.equal(y, y2))
+                self.assertEqual(y, y2, atol=0, rtol=0)
                 for g1, g2 in zip(grads, grads2):
-                    self.assertTrue(torch.equal(g1, g2))
+                    self.assertEqual(g1, g2, atol=0, rtol=0)
 
             xr = x.detach().cpu().double().requires_grad_(True)
             wr = w.detach().cpu().double().requires_grad_(True)
-            br = b.detach().cpu().double().requires_grad_(True) if use_bias else None
+            br = b.detach().cpu().double().requires_grad_(True) if b is not None else None
             yr = F.conv1d(xr, wr, br, stride=1, padding=padW, dilation=1, groups=C)
             gradsr = torch.autograd.grad(
                 yr, (xr, wr, br) if use_bias else (xr, wr), go.detach().cpu().double()
@@ -5015,6 +5018,38 @@ class TestConvolutionNNCUDA(NNTestCase):
             (gw,) = torch.autograd.grad(y, (w,), positive(*y.shape))
             self.assertFalse(gw.isnan().any())
             self.assertTrue(gw[..., 1:].isfinite().all())
+
+        # Verify the vectorized 1D CUDA kernels actually dispatch on CUDA (not ROCm).
+        if not TEST_WITH_ROCM and torch.profiler.kineto_available():
+            xp = make_tensor((1, 64, 2049), device=device, dtype=dtype, low=-2, high=2, requires_grad=True)
+            wp = make_tensor((64, 1, 4), device=device, dtype=dtype, low=-2, high=2, requires_grad=True)
+            with (
+                torch.backends.cudnn.flags(enabled=False),
+                torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof,
+            ):
+                yp = F.conv1d(xp, wp, stride=1, padding=3, dilation=1, groups=64)
+                torch.autograd.grad(yp, (xp, wp), torch.ones_like(yp))
+                torch.cuda.synchronize()
+
+            kernel_names = [event.name for event in prof.events()]
+            self.assertTrue(any("conv_depthwise1d_forward_kernel" in name for name in kernel_names))
+            self.assertTrue(any("conv_depthwise1d_backward_input_kernel" in name for name in kernel_names))
+            if dtype != torch.float64:
+                self.assertTrue(any("conv_depthwise1d_grad_weight_kernel" in name for name in kernel_names))
+
+                # Also verify the fills_gpu branch (batch > 2, channels >= 6 * sm_count) dispatches 1D grad_weight.
+                xb = make_tensor((3, fills_gpu_channels, 2049), device=device, dtype=dtype, low=-2, high=2)
+                wb = make_tensor((fills_gpu_channels, 1, 4), device=device, dtype=dtype, low=-2, high=2, requires_grad=True)
+                with (
+                    torch.backends.cudnn.flags(enabled=False),
+                    torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof_b,
+                ):
+                    yb = F.conv1d(xb, wb, stride=1, padding=3, dilation=1, groups=fills_gpu_channels)
+                    torch.autograd.grad(yb, (wb,), torch.ones_like(yb))
+                    torch.cuda.synchronize()
+
+                fills_gpu_kernels = [event.name for event in prof_b.events()]
+                self.assertTrue(any("conv_depthwise1d_grad_weight_kernel" in name for name in fills_gpu_kernels))
 
 
 instantiate_device_type_tests(
