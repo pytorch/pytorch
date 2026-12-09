@@ -530,8 +530,9 @@ def empty_permuted(
         return torch.empty([size[l] for l in physical_layout], **kwargs).permute(perm)
 
 
-# Longest kernel lowered to shifted multiply-adds; wider kernels keep the extern kernel.
-# 4 covers the short convs of linear attention and state space layers, the measured use case.
+# Longest kernel lowered to shifted multiply-adds; wider kernels keep the extern kernel
+# because each tap adds a shifted load and padded taps split into multiple kernels past
+# realize_opcount_threshold. 4 covers short convs in linear attention and state space layers.
 _MAX_SHIFTED_CONV1D_WIDTH = 4
 
 
@@ -561,6 +562,8 @@ def convolution(
         or input.device.type != "cuda"
         # Not measured on ROCm yet.
         or torch.version.hip is not None
+        or weight.device != input.device
+        or (bias is not None and bias.device != input.device)
         or input.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or weight.dtype != input.dtype
         or (bias is not None and (bias.dtype != input.dtype or bias.dim() != 1))
@@ -604,7 +607,7 @@ def convolution(
             sym_eq([input.size(1), weight.size(0), weight.size(1)], [groups, groups, 1])
         )
         and (bias is None or statically_known_true(sym_eq(bias.size(0), groups)))
-        and all(statically_known_true(p >= 0) for p in output_padding)
+        and statically_known_true(output_padding[0] >= 0)
         and statically_known_true(out_width >= 1)
         # An empty sequence is allowed only in an empty batch.
         and (
@@ -614,10 +617,11 @@ def convolution(
     ):
         return NotImplemented
 
-    # TODO: fuse conv(padding=3)[..., :T] + SiLU into one kernel. Each tap gets a two-sided
-    # mask, so Inductor writes an fp32 sum after 3 taps (realize_opcount_threshold): 110 us vs
-    # 47 us with the pad outside the conv ([1, 4096, 8192] bf16, GB300). Until then, fp16
-    # keeps cuDNN's fp16 kernel there, which beats that fp32 sum on H100: 172.7 vs 182.9 us.
+    # TODO: fuse conv(padding=3)[..., :T] + SiLU into one kernel. Each padded tap adds a
+    # two-sided mask, so Inductor writes an fp32 partial sum starting at 3 taps
+    # (realize_opcount_threshold): 110 us vs 47 us with pad outside ([1, 4096, 8192] bf16,
+    # GB300); needs a per-tap mask merge in pointwise lowering. Until then, fp16 keeps cuDNN
+    # here to avoid an H100 forward regression (172.7 vs 182.9 us; GB300 wins 159.2 -> 109.1 us).
     if input.dtype == torch.float16 and pad > 0 and width_hint >= 3:
         return NotImplemented
 

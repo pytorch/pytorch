@@ -35,6 +35,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
+    SM80OrLater,
     SM90OrLater,
     TEST_MULTIGPU,
     tf32_on_and_off,
@@ -928,10 +929,14 @@ class CudaReproTests(TestCase):
             torch.randn(64, 1, kernel_width, device=device_type, dtype=dtype),
             torch.randn(64, device=device_type, dtype=dtype) if bias else None,
         ]
-        leaves = [t.requires_grad_() if t is not None else None for t in leaves]
-        grad_leaves = [t for t in leaves if t is not None]
+        leaves = [
+            leaf.requires_grad_() if leaf is not None else None for leaf in leaves
+        ]
+        grad_leaves = [leaf for leaf in leaves if leaf is not None]
+
         out, codes = run_fw_bw_and_get_code(lambda: torch.compile(fn)(*leaves))
-        grads = [t.grad for t in grad_leaves]
+        grads = [leaf.grad for leaf in grad_leaves]
+
         self.assertEqual(len(codes), 2)
         if dtype == torch.float16 and padding > 0 and kernel_width >= 3:
             self.assertRegex(codes[0], _EXTERN_CONV_CALL)
@@ -970,13 +975,17 @@ class CudaReproTests(TestCase):
             return F.conv1d(x, weight, padding=2, groups=64)
 
         # Eager skips taps outside x, so the borders next to an inf weight stay finite.
-        for x in (
-            torch.randn(3, 17, 64, device=device_type).transpose(1, 2),
-            torch.randn(0, 64, 10, device=device_type),
+        for name, x in (
+            (
+                "inf_weight_transposed",
+                torch.randn(3, 17, 64, device=device_type).transpose(1, 2),
+            ),
+            ("inf_weight_empty_batch", torch.randn(0, 64, 10, device=device_type)),
         ):
-            out, codes = run_and_get_code(torch.compile(conv, dynamic=False), x)
-            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
-            self.assertEqual(out, conv(x))
+            with self.subTest(case=name):
+                out, codes = run_and_get_code(torch.compile(conv, dynamic=False), x)
+                self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+                self.assertEqual(out, conv(x))
 
         # Without padding, the taps keep the transposed input's strides. The output must still
         # be contiguous, as in eager, so that a view can merge C and T.
@@ -988,44 +997,52 @@ class CudaReproTests(TestCase):
 
         x = torch.randn(3, 17, 64, device=device_type).transpose(1, 2)
         for kernel_width in (1, 4):
-            weight_no_pad = torch.randn(64, 1, kernel_width, device=device_type)
-            out, codes = run_and_get_code(
-                torch.compile(conv_no_pad, dynamic=False), x, weight_no_pad
-            )
-            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
-            self.assertEqual(out.stride(), conv_no_pad(x, weight_no_pad).stride())
+            with self.subTest(case=f"transposed_no_pad_k{kernel_width}"):
+                weight_no_pad = torch.randn(64, 1, kernel_width, device=device_type)
+                out, codes = run_and_get_code(
+                    torch.compile(conv_no_pad, dynamic=False), x, weight_no_pad
+                )
+                self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+                self.assertEqual(out.stride(), conv_no_pad(x, weight_no_pad).stride())
 
-            flat = torch.compile(conv_no_pad_flat, dynamic=False)(x, weight_no_pad)
-            self.assertEqual(flat, conv_no_pad_flat(x, weight_no_pad))
+                flat = torch.compile(conv_no_pad_flat, dynamic=False)(x, weight_no_pad)
+                self.assertEqual(flat, conv_no_pad_flat(x, weight_no_pad))
 
-        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
-        compiled_conv = torch.compile(conv, backend=counter)
         inputs = [
             torch.randn(2, 64, 300, device=device_type),
             torch.randn(3, 64, 17, device=device_type),
         ]
-        for x in inputs:
-            torch._dynamo.mark_dynamic(x, 0)
-            torch._dynamo.mark_dynamic(x, 2)
-        out, codes = run_and_get_code(compiled_conv, inputs[0])
-        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
-        self.assertEqual(out, conv(inputs[0]))
-        self.assertEqual(compiled_conv(inputs[1]), conv(inputs[1]))
-        self.assertEqual(counter.frame_count, 1)
+
+        with self.subTest(case="dynamic_bt"):
+            counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+            compiled_conv = torch.compile(conv, backend=counter)
+            for inp in inputs:
+                torch._dynamo.mark_dynamic(inp, 0)
+                torch._dynamo.mark_dynamic(inp, 2)
+            out, codes = run_and_get_code(compiled_conv, inputs[0])
+            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+            self.assertEqual(out, conv(inputs[0]))
+            self.assertEqual(compiled_conv(inputs[1]), conv(inputs[1]))
+            self.assertEqual(counter.frame_count, 1)
 
         # Under dynamic=True, a weight passed as an input has a symbolic width. The width
         # is specialized, and B and T stay dynamic (one frame).
-        dynamic_weight = torch.randn(64, 1, 4, device=device_type)
-        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
-        compiled_conv_no_pad = torch.compile(conv_no_pad, backend=counter, dynamic=True)
-        out, codes = run_and_get_code(compiled_conv_no_pad, inputs[0], dynamic_weight)
-        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
-        self.assertEqual(out, conv_no_pad(inputs[0], dynamic_weight))
-        self.assertEqual(
-            compiled_conv_no_pad(inputs[1], dynamic_weight),
-            conv_no_pad(inputs[1], dynamic_weight),
-        )
-        self.assertEqual(counter.frame_count, 1)
+        with self.subTest(case="dynamic_kernel_width"):
+            dynamic_weight = torch.randn(64, 1, 4, device=device_type)
+            counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+            compiled_conv_no_pad = torch.compile(
+                conv_no_pad, backend=counter, dynamic=True
+            )
+            out, codes = run_and_get_code(
+                compiled_conv_no_pad, inputs[0], dynamic_weight
+            )
+            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+            self.assertEqual(out, conv_no_pad(inputs[0], dynamic_weight))
+            self.assertEqual(
+                compiled_conv_no_pad(inputs[1], dynamic_weight),
+                conv_no_pad(inputs[1], dynamic_weight),
+            )
+            self.assertEqual(counter.frame_count, 1)
 
     def test_short_depthwise_conv1d_keeps_extern_conv(self):
         """Convs outside the short depthwise conv1d case keep the extern kernel."""
@@ -1038,21 +1055,21 @@ class CudaReproTests(TestCase):
 
         # The config switch and an ATen-only max-autotune keep the extern conv.
         w = weight(64, 1, 4)
-        for patch in (
+        for config_overrides in (
             {"decompose_short_depthwise_conv1d": False},
             {"max_autotune": True, "max_autotune_conv_backends": "ATEN"},
         ):
-            with self.subTest(str(patch)), config.patch(patch):
+            with self.subTest(str(config_overrides)), config.patch(config_overrides):
                 out, codes = run_and_get_code(
-                    torch.compile(lambda x, w: depthwise(x, w)), x, w
+                    torch.compile(lambda inp, wt: depthwise(inp, wt)), x, w
                 )
                 self.assertRegex(codes[0], _EXTERN_CONV_CALL)
                 self.assertEqual(out, depthwise(x, w))
 
         # A malformed output_padding still reaches ATen's check, as in eager.
-        def conv_bad_output_padding(x, w):
+        def conv_bad_output_padding(inp, wt):
             return torch.ops.aten.convolution(
-                x, w, None, [1], [0], [1], False, [0, 0], 64
+                inp, wt, None, [1], [0], [1], False, [0, 0], 64
             )
 
         with self.assertRaisesRegex(RuntimeError, "output_padding"):
@@ -1061,6 +1078,21 @@ class CudaReproTests(TestCase):
                 decomposition_table=select_decomp_table(),
                 tracing_mode="fake",
             )(x, w)
+
+        # Cross-device weight or bias still reaches ATen's convolution device check.
+        for label, args, pattern in (
+            ("cpu_weight", (x, torch.randn(64, 1, 4), None), "weight is on cpu"),
+            ("cpu_bias", (x, w, torch.randn(64)), "bias is on cpu"),
+        ):
+            with (
+                self.subTest(case=label),
+                self.assertRaisesRegex(RuntimeError, pattern),
+            ):
+                make_fx(
+                    lambda inp, wt, b: depthwise(inp, wt, b),
+                    decomposition_table=select_decomp_table(),
+                    tracing_mode="fake",
+                )(*args)
 
         cases = {
             "kernel_width_5": (depthwise, x, weight(64, 1, 5)),
@@ -1085,13 +1117,13 @@ class CudaReproTests(TestCase):
                 weight(64, 1, 4, dtype=torch.float16),
             ),
         }
-        for name, (conv, x, w) in cases.items():
+        for name, (conv, case_x, case_w) in cases.items():
             with self.subTest(name):
                 out, codes = run_and_get_code(
-                    torch.compile(lambda x, w: conv(x, w)), x, w
+                    torch.compile(lambda inp, wt: conv(inp, wt)), case_x, case_w
                 )
                 self.assertRegex(codes[0], _EXTERN_CONV_CALL)
-                self.assertEqual(out, conv(x, w))
+                self.assertEqual(out, conv(case_x, case_w))
 
     # TODO: Abstract this out, test more extensively
     @torch._dynamo.config.patch(assume_static_by_default=False)
