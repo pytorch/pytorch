@@ -1636,6 +1636,16 @@
       "Hints": []
     }
   ],
+  "GB8455": [
+    {
+      "Gb_type": "method-wrapper comparison with undecidable identity",
+      "Context": "{self} {op} {other}",
+      "Explanation": "Dynamo cannot tell at trace time whether the two method-wrappers share the descriptor and the bound object.",
+      "Hints": [
+        "This graph break may be difficult to debug. Please report an issue to PyTorch for assistance."
+      ]
+    }
+  ],
   "GB0095": [
     {
       "Gb_type": "Set Exception object `__traceback__` attribute to not-`None`",
@@ -3205,6 +3215,16 @@
       "Gb_type": "builtin isinstance() with classinfo that does not support issubclass()",
       "Context": "isinstance({arg}, {isinstance_type})",
       "Explanation": "issubclass({arg_type}, {member}) raised TypeError: {e}. Dynamo emulates isinstance() with issubclass() for this argument and cannot determine the result.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2815": [
+    {
+      "Gb_type": "Call to a wrapped bound method",
+      "Context": "{self.im_func}",
+      "Explanation": "Dynamo does not support calling this wrapped bound method.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
@@ -5635,6 +5655,16 @@
       "Gb_type": "tp_descr_set_impl not implemented",
       "Context": "{type(self).__name__} has tp_descr_set slot but no tp_descr_set_impl override",
       "Explanation": "The type {self.python_type_name()} has a tp_descr_set C slot but Dynamo has no model for it.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5747": [
+    {
+      "Gb_type": "functools.partial instance dictionary",
+      "Context": "partial.__dict__",
+      "Explanation": "Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]

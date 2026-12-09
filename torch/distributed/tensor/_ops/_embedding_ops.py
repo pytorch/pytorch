@@ -87,9 +87,11 @@ def embedding_dense_backward_strategy(
     # colwise backward: weight grad shard on dim 1, grad_out shard on last dim, indices replicate
     strategies.append([Shard(1), Shard(grad_out_ndim - 1), Replicate()])
 
-    # batch dim sharding: weight grad partial, grad_out/indices shard on same dim
-    for i in range(len(indices_shape)):
-        strategies.append([Partial(), Shard(i), Shard(i)])
+    # Shard-local frequency scaling cannot be combined by summing weight gradients.
+    scale_grad_by_freq = args_schema[4]
+    if not scale_grad_by_freq:
+        for i in range(len(indices_shape)):
+            strategies.append([Partial(), Shard(i), Shard(i)])
 
     # grad_out partial, indices replicate, weight grad partial
     strategies.append([Partial(), Partial(), Replicate()])
