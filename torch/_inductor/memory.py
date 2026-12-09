@@ -12,7 +12,7 @@ from torch._utils_internal import signpost_event
 from torch.utils._ordered_set import OrderedSet
 
 from . import config
-from .ir import MultiOutputLayout, NoneLayout
+from .ir import FallbackKernel, MultiOutput, MultiOutputLayout, NoneLayout
 from .utils import (
     contains_collective,
     contains_wait,
@@ -91,9 +91,154 @@ class FreeableInputBuffer:
         return hash(self.name)
 
 
+class _UnsupportedStorageAlias(Exception):
+    pass
+
+
+def _reshape_aliases_input(node):
+    """Return whether a reshape fallback can view its input under the graph's
+    shape constraints, or None when that cannot be proven."""
+    from torch._subclasses.fake_impls import _compute_stride
+    from torch.fx.experimental.symbolic_shapes import (
+        _ShapeEnvGuardError,
+        GuardOnDataDependentSymNode,
+    )
+
+    source = node.inputs[0]
+    sizevars = V.graph.sizevars
+    try:
+        # Planning must not specialize the compiled graph to a sample layout.
+        with sizevars.shape_env.error_on_new_guards():
+            shape = sizevars.to_symints_or_ints(source.get_size())
+            stride = sizevars.to_symints_or_ints(source.get_stride())
+            # Direct single-output fallbacks carry the result layout on the node.
+            for output in torch.utils._pytree.tree_leaves(node.outputs) or [node]:
+                if isinstance(output, MultiOutput) or output is node:
+                    new_shape = sizevars.to_symints_or_ints(output.get_size())
+                    if _compute_stride(shape, stride, new_shape) is None:
+                        return False
+        return True
+    except (_ShapeEnvGuardError, GuardOnDataDependentSymNode):
+        return None
+
+
+def _resolve_storage_owners(
+    name_to_buf: dict[str, SchedulerBuffer],
+) -> dict[str, str]:
+    """Map each scheduler buffer to the name owning the storage backing it.
+
+    A fallback-kernel output that returns a view of its input (or of another
+    view) lives in storage owned elsewhere, so it allocates and frees nothing
+    itself. Ownership follows mutation renames, alias annotations and the
+    output schemas of fallback kernels; a multi-output fallback's results own
+    fresh storage allocated at the call.
+
+    Buffers whose alias relationships cannot be proven (cyclic aliases,
+    multiple candidate owners, mixed alias/copy outputs, or a reshape whose
+    view-ness is not provable under the graph's shape constraints) map to
+    themselves, keeping today's accounting, which is conservative for them.
+    """
+    mutation_names = V.graph.scheduler.mutation_real_name
+    # Cache logical buffer name -> storage owner. An owner can also be a graph input.
+    owners: dict[str, str] = {}
+    # Fallback calls whose outputs own fresh storage rather than aliasing inputs.
+    allocating_fallbacks: OrderedSet[str] = OrderedSet()
+
+    def storage_owner(name, visiting=None):
+        if name in owners:
+            return owners[name]
+        if visiting is None:
+            visiting = OrderedSet()
+        if name in visiting:
+            raise _UnsupportedStorageAlias(f"Cyclic storage aliases at {name}")
+        visiting.add(name)
+        # Mutation renames take precedence over the buffer's alias annotations.
+        target = mutation_names.get(name)
+        if target is None and name in name_to_buf:
+            buf = name_to_buf[name]
+            aliases = buf.get_aliases()
+            if isinstance(buf.node, MultiOutput):
+                parent_name = buf.node.input_name(0)
+                # Resolve the call first: its schema may show that this
+                # extraction owns a fresh output allocation.
+                storage_owner(parent_name, visiting.copy())
+                if parent_name in allocating_fallbacks:
+                    aliases = ()
+            if isinstance(buf.node, FallbackKernel) and aliases:
+                schema = getattr(buf.node.op_overload, "_schema", None)
+                if schema is None:
+                    raise _UnsupportedStorageAlias(
+                        f"Unknown fallback aliases at {name}"
+                    )
+                return_aliases = [
+                    result.alias_info is not None for result in schema.returns
+                ]
+                # One call-level alias cannot describe a mixture of fresh
+                # outputs and outputs that share an input's storage.
+                if any(return_aliases) and not all(return_aliases):
+                    raise _UnsupportedStorageAlias(f"Mixed fallback outputs at {name}")
+                if not any(return_aliases):
+                    # Mutable inputs can carry alias annotations even when
+                    # every returned tensor owns a fresh allocation.
+                    allocating_fallbacks.add(name)
+                    aliases = ()
+            if len(aliases) > 1:
+                raise _UnsupportedStorageAlias(f"Ambiguous storage aliases at {name}")
+            if aliases:
+                target = aliases[0]
+                # reshape can copy noncontiguous inputs, and its schema alone
+                # does not establish ownership of its runtime output.
+                if (
+                    isinstance(buf.node, FallbackKernel)
+                    and buf.node.op_overload == torch.ops.aten.reshape.default
+                ):
+                    aliases_input = _reshape_aliases_input(buf.node)
+                    if aliases_input is None:
+                        raise _UnsupportedStorageAlias(
+                            f"Unresolved reshape storage at {name}"
+                        )
+                    if not aliases_input:
+                        allocating_fallbacks.add(name)
+                        target = None
+            elif isinstance(buf.node, MultiOutput) and not buf.node.should_allocate():
+                # An extraction without its own alias annotation can still
+                # share storage through a parent that aliases an input.
+                parent_name = buf.node.input_name(0)
+                parent_owner = storage_owner(parent_name, visiting.copy())
+                if (
+                    parent_name not in allocating_fallbacks
+                    and parent_owner != parent_name
+                ):
+                    target = parent_owner
+        owner = storage_owner(target, visiting) if target is not None else name
+        owners[name] = owner
+        return owner
+
+    for name in name_to_buf:
+        try:
+            storage_owner(name)
+        except Exception:
+            # Unprovable for this buffer: keep today's accounting for it.
+            torch_log.info(
+                "Falling back to per-buffer accounting for %s", name, exc_info=True
+            )
+            owners[name] = name
+    return owners
+
+
+def _safe_resolve_storage_owners(name_to_buf):
+    """Resolve storage owners, or return {} when the graph context (e.g. a
+    test mock) does not provide the scheduler state the resolver needs."""
+    try:
+        return _resolve_storage_owners(name_to_buf)
+    except AttributeError:
+        return {}
+
+
 def get_freeable_input_buf(
     nodes: list[BaseSchedulerNode],
     graph_inputs: OrderedSet[str],
+    name_to_buf: dict[str, SchedulerBuffer] | None = None,
 ) -> dict[str, FreeableInputBuffer]:
     """
     Create and keep track of all input buffers that can be freed during the program
@@ -122,6 +267,16 @@ def get_freeable_input_buf(
     )
     dep_name_to_size: dict[str, int] = dict()
 
+    if name_to_buf is None:
+        name_to_buf = getattr(getattr(V.graph, "scheduler", None), "name_to_buf", None)
+    storage_owners = _safe_resolve_storage_owners(name_to_buf or {})
+    # successors of nodes reading a view of a graph input, keyed by the input
+    view_succ_nodes: dict[str, OrderedSet[BaseSchedulerNode]] = collections.defaultdict(
+        OrderedSet
+    )
+    view_succ_nodes_for_ordering: dict[str, OrderedSet[BaseSchedulerNode]] = (
+        collections.defaultdict(OrderedSet)
+    )
     for node in nodes:
         for dep in node.read_writes.reads:
             if dep.name in graph_inputs:
@@ -132,6 +287,21 @@ def get_freeable_input_buf(
                     if not (isinstance(dep, WeakDep) and dep.is_fake):
                         dep_name_to_succ_nodes[dep.name].add(node)
                         dep_name_to_size[dep.name] = _dep_size_hint(dep)
+            else:
+                owner = storage_owners.get(dep.name)
+                if owner is not None and owner in graph_inputs:
+                    view_succ_nodes_for_ordering[owner].add(node)
+                    if not (isinstance(dep, WeakDep) and dep.is_fake):
+                        view_succ_nodes[owner].add(node)
+
+    # A view of a freeable input keeps the input's storage alive until the
+    # view's last consumer.
+    for input_name in view_succ_nodes:
+        if input_name in dep_name_to_size:
+            dep_name_to_succ_nodes[input_name] |= view_succ_nodes[input_name]
+            dep_name_to_succ_nodes_for_ordering[input_name] |= (
+                view_succ_nodes_for_ordering[input_name]
+            )
 
     # create FreeableInputBuffer objects and add them to the returned dictionary
     name_to_freeable_input_buf: dict[str, FreeableInputBuffer] = dict()
@@ -149,6 +319,7 @@ def get_freeable_input_buf(
 
 def compute_size_for_scheduler_buffer(
     name_to_buf: dict[str, SchedulerBuffer],
+    storage_owners: dict[str, str] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """
     Compute the size of each scheduler buffer, including (1) memory allocated when
@@ -189,7 +360,7 @@ def compute_size_for_scheduler_buffer(
     Returns:
         A dictionary mapping a scheduler buffer to a tuple of (size_alloc, size_free).
     """
-    from .ir import MultiOutput
+    from .ir import Layout, MultiOutput
     from .scheduler import OutputNode
 
     sched_buf_to_size: dict[str, tuple[int, int]] = dict()
@@ -217,8 +388,15 @@ def compute_size_for_scheduler_buffer(
             )
             return size_alloc
         else:
+            layout = sched_buf.node.layout
+            if not isinstance(layout, Layout):
+                raise AssertionError(f"Unexpected layout {type(layout).__name__}")
+            # An allocation spans the layout's storage extent, which for a
+            # padded (or broadcast) layout differs from its logical numel.
+            # The view offset is excluded: it prefixes storage owned upstream.
             buf_size = V.graph.sizevars.optimization_hint(
-                sched_buf.node.get_numel(), fallback=0
+                layout.storage_size() - layout.offset,
+                fallback=0,
             ) * get_dtype_size(sched_buf.node.get_dtype())
             sched_buf_to_size[sched_buf.get_name()] = (
                 0 if user_of_MultiOutputLayout else buf_size,
@@ -232,6 +410,16 @@ def compute_size_for_scheduler_buffer(
         if sched_buf.get_name() not in sched_buf_to_size:
             _compute_and_update_buf_size(sched_buf)
 
+    # A fallback-kernel output that views storage owned elsewhere (another
+    # buffer or a graph input) allocates and frees nothing itself; the owner's
+    # storage stays live until the view's last use. Buffers with unprovable
+    # alias relationships own their storage and keep the accounting above.
+    if storage_owners is None:
+        storage_owners = _safe_resolve_storage_owners(name_to_buf)
+    for name, owner in storage_owners.items():
+        if owner != name:
+            sched_buf_to_size[name] = (0, 0)
+
     return sched_buf_to_size
 
 
@@ -243,8 +431,9 @@ def assign_memory_planning_info_for_scheduler_buffers(
     For each SchedulerBuffer, assign its size info and successor nodes.
     A buffer's successor nodes determines when a buffer can be freed.
     """
+    storage_owners = _safe_resolve_storage_owners(name_to_buf)
     # get buffer sizes
-    sched_buf_to_size = compute_size_for_scheduler_buffer(name_to_buf)
+    sched_buf_to_size = compute_size_for_scheduler_buffer(name_to_buf, storage_owners)
 
     # get buffer's successor nodes for memory lifetime (excludes is_fake WeakDeps)
     # and for ordering (includes all deps)
@@ -272,6 +461,16 @@ def assign_memory_planning_info_for_scheduler_buffers(
         dep_name_to_succ_nodes_for_ordering[real_buf_name] |= (
             dep_name_to_succ_nodes_for_ordering[mutating_buf_name]
         )
+
+    # A view of a buffer keeps the owner's storage alive until the view's last
+    # consumer, exactly like an in-place mutation keeps the original buffer's.
+    # The extra ordering edges are transitively implied by the direct ones.
+    for view_name, owner in storage_owners.items():
+        if owner != view_name and owner in name_to_buf:
+            dep_name_to_succ_nodes[owner] |= dep_name_to_succ_nodes[view_name]
+            dep_name_to_succ_nodes_for_ordering[owner] |= (
+                dep_name_to_succ_nodes_for_ordering[view_name]
+            )
 
     # populate the MemoryPlanningInfoForBuffer attribute to each scheduler buffer
     # note: there are scheduler buffers not in dep_name_to_succ_nodes (e.g., graph outputs)
@@ -1036,11 +1235,22 @@ def prepare_planning_info(
         int: peak memory estimation
         dict[str, FreeableInputBuffer]: name to freeable input buffer
     """
-    name_to_freeable_input_buf = get_freeable_input_buf(nodes, graph_inputs)
+    name_to_freeable_input_buf = get_freeable_input_buf(
+        nodes, graph_inputs, name_to_buf
+    )
     assign_memory_planning_info_for_scheduler_buffers(nodes, name_to_buf)
     assign_memory_planning_info_for_scheduler_nodes(
         nodes, name_to_fused_node, name_to_buf, name_to_freeable_input_buf
     )
+
+    # a returned view keeps its owner's storage alive through graph exit
+    storage_owners = _safe_resolve_storage_owners(name_to_buf)
+    returned_owners = [
+        storage_owners[name]
+        for name in graph_outputs
+        if storage_owners.get(name, name) != name
+    ]
+    graph_outputs.update(returned_owners)
 
     # the default
     estimated_peak_memory, _ = estimate_peak_memory(
