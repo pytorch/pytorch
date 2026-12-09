@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextvars
 import functools
 import threading
-import warnings
 import weakref
 from typing import Any, Self, TYPE_CHECKING, TypeGuard
 
@@ -230,9 +229,10 @@ def no_graph(
 
     The function must return ``None`` and write CUDA results into tensors
     allocated before the call. Replay passes each CUDA tensor argument while it
-    is alive, else a non-owning alias of its memory, so tensors created before
-    the capture must keep their storage (no ``resize_`` or ``set_``) while the
-    graph may be replayed. Lists, tuples and dicts are copied at capture.
+    is alive, else a plain-``Tensor`` alias of its memory that does not own it.
+    So the storage of tensors created before the capture must stay allocated
+    and unchanged (no ``resize_`` or ``set_``) while the graph may be replayed.
+    Lists, tuples and dicts are copied at capture.
 
     CUDA tensor arguments must be plain strided tensors or ``nn.Parameter``. Under
     grad mode, tensor arguments must not require grad: breaks are not
@@ -441,8 +441,10 @@ class breakable_graph:
       through breaks, use ``torch.autograd.set_multithreading_enabled(False)``.
     * Captures cannot be nested or overlap across threads.
     * Capturing again, also after a failure, requires
-      :meth:`BreakableCUDAGraph.reset`. If a failed break's exception is caught
-      inside the context, the rest of the body runs eagerly and exit raises.
+      :meth:`BreakableCUDAGraph.reset`. A break rejected for its arguments
+      leaves the capture valid. Any other failed break fails the capture: if
+      its exception is caught inside the context, the rest of the body runs
+      eagerly and exit raises.
 
     ``TORCH_LOGS="breakable_cuda_graphs"`` logs capture steps and names unjoined
     streams in errors. It enables GPU tracing, which slows CUDA event and
@@ -483,7 +485,7 @@ class breakable_graph:
         cuda_graph: BreakableCUDAGraph,
         *,
         pool: _GraphPool | None = None,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
         enable_annotations: bool = False,
         annotation_config: dict[str, Any] | None = None,
@@ -590,6 +592,10 @@ class breakable_graph:
                 if self._stream is not None
                 else self._default_capture_stream()
             )
+            if capture_stream.device.type != "cuda":
+                raise ValueError(
+                    f"breakable_graph needs a CUDA stream, got {capture_stream}."
+                )
             if not isinstance(capture_stream, torch.cuda.Stream):
                 capture_stream = torch.cuda.Stream(
                     stream_id=capture_stream.stream_id,
@@ -644,16 +650,15 @@ class breakable_graph:
             graph_ctx = self._graph_ctx
             if exc_type is not None or self._failed:
                 # Close best-effort; never mask an unwinding exception with an
-                # Exception from cleanup.
+                # Exception from cleanup. A note, unlike a warning, cannot be
+                # turned into an exception by the warnings filter.
                 if graph_ctx is not None:
                     try:
                         graph_ctx.__exit__(exc_type, exc_val, exc_tb)
                     except Exception as e:
-                        if exc_type is None:
+                        if exc_val is None:
                             raise
-                        warnings.warn(
-                            f"breakable_graph cleanup failed: {e}", stacklevel=2
-                        )
+                        exc_val.add_note(f"breakable_graph cleanup also failed: {e!r}")
                 if exc_type is None:
                     raise RuntimeError(
                         "breakable_graph capture failed; an exception was caught "

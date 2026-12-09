@@ -184,8 +184,9 @@ capture.
 
 Eager functions must return `None` and write CUDA results into tensors allocated
 before the call, like `static_output` above. Replay passes their CUDA tensor
-arguments while alive, else non-owning aliases, so tensors created before the
-capture must keep their storage while the graph may be replayed. Lists, tuples
+arguments while alive, else non-owning plain-tensor aliases, so the storage of
+tensors created before the capture must stay allocated while the graph may be
+replayed. Lists, tuples
 and dicts are copied at capture. CUDA tensor arguments must be plain strided
 tensors or `nn.Parameter`, and in grad mode no argument may require grad.
 
