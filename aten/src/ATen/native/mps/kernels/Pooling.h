@@ -5,7 +5,7 @@
 C10_METAL_CONSTEXPR int32_t pool2d_tile_rows = 2;
 C10_METAL_CONSTEXPR int32_t pool2d_s1_tile_cols = 8;
 C10_METAL_CONSTEXPR int32_t pool2d_s1_max_kw = pool2d_s1_tile_cols - 1;
-// grad_input columns computed by each thread of avg_pool2d_backward
+// grad_input columns computed by each thread of pool2d_backward
 C10_METAL_CONSTEXPR int32_t pool2d_backward_tile_cols = 4;
 
 // N is the maximum allowed number of dimensions in the input and outputs. The
@@ -38,10 +38,10 @@ struct PoolingBackwardParams {
   int32_t dims;
   int32_t pooling_dims;
   ::c10::metal::array<idx_type_t, N> grad_input_sizes;
-  ::c10::metal::array<idx_type_t, N> grad_input_strides;
+  ::c10::metal::array<int64_t, N> grad_input_strides;
   ::c10::metal::array<idx_type_t, N> grad_output_sizes;
-  ::c10::metal::array<idx_type_t, N> grad_output_strides;
-  ::c10::metal::array<idx_type_t, N> indices_strides;
+  ::c10::metal::array<int64_t, N> grad_output_strides;
+  ::c10::metal::array<int64_t, N> indices_strides;
 };
 
 template <unsigned N = 5, typename idx_type_t = int32_t>
@@ -49,8 +49,8 @@ struct MaxUnpoolingParams {
   int32_t dims;
   int32_t pooling_dims;
   ::c10::metal::array<idx_type_t, N> input_sizes;
-  ::c10::metal::array<idx_type_t, N> input_strides;
+  ::c10::metal::array<int64_t, N> input_strides;
   ::c10::metal::array<idx_type_t, N> output_sizes;
-  ::c10::metal::array<idx_type_t, N> output_strides;
-  ::c10::metal::array<idx_type_t, N> indices_strides;
+  ::c10::metal::array<int64_t, N> output_strides;
+  ::c10::metal::array<int64_t, N> indices_strides;
 };
