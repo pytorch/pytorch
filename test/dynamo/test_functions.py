@@ -3137,6 +3137,31 @@ partial_fn = functools.partial(fn, scale=2)
         if consumer == "instancecheck":
             self.assertEqual(counter.frame_count, 1)
 
+    def test_wrapped_skip_function_missing_attr_recompile_hint(self):
+        target = torch.fx.Node.__init__
+        failures = []
+
+        def fn(x):
+            wrapped = torch.no_grad()(target)
+            try:
+                wrapped._dynamo_hint_probe
+            except AttributeError:
+                pass
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(target, "_dynamo_hint_probe", 1, create=True):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not hasattr(", failures[0])
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn("missing '_dynamo_hint_probe' attribute", failures[0])
+        self.assertIn("wrapper is never called", failures[0])
+
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_wrapped_skip_function_metadata_in_helper(self):
         def helper(x, target):
