@@ -69,7 +69,7 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_FR_CPP_STACK``, ``TORCH_NCCL_TRACE_CPP_STACK``
   - **All NCCL backends.** Whether to collect cpp stack traces for flight recorder. Default: ``0``.
 * - ``TORCH_FR_DUMP_TEMP_FILE``, ``TORCH_NCCL_DEBUG_INFO_TEMP_FILE``
-  - **All NCCL backends.** Prefix of the file into which the debugging info is dumped; the rank is appended. Default: ``$XDG_CACHE_HOME/torch/comm_lib_trace_rank_`` (``XDG_CACHE_HOME`` defaults to ``~/.cache``).
+  - **All NCCL backends.** Prefix of the file into which the debugging info is dumped; the rank is appended. In a torchelastic restart (``TORCHELASTIC_RESTART_COUNT`` = n > 0) the file name is prefixed with ``restart<n>.``, so the attempts do not overwrite each other's dumps; ``fr_trace`` analyzes one attempt, the one with the most dumps unless ``--restart`` picks another. Default: ``$XDG_CACHE_HOME/torch/comm_lib_trace_rank_`` (``XDG_CACHE_HOME`` defaults to ``~/.cache``).
 * - ``TORCH_FR_DUMP_DYNAMIC_FILE_NAME``
   - **All NCCL backends.** If set to ``1``, reread ``TORCH_FR_DUMP_TEMP_FILE`` at each dump and use its value as the full file path, without appending the rank. The ``TORCH_NCCL_DEBUG_INFO_TEMP_FILE`` alias is not reread. Default: ``0``.
 * - ``TORCH_INCLUDE_STACK_TRACE``

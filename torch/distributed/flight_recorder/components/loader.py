@@ -10,7 +10,7 @@ import os
 import pickle
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -58,6 +58,14 @@ def read_dump(prefix: str, filename: str) -> dict[str, str | int | list[Any]]:
 
 
 exp = re.compile(r"([\w\-\_]*?)(\d+)$")
+# A torchelastic restart's dumps: restart<n>.<prefix><rank>, next to the first
+# attempt's <prefix><rank> (see DebugInfoWriter::getWriter).
+_restart_file = re.compile(r"restart(\d+)\.")
+
+
+def _restart_of(filename: str) -> int:
+    m = _restart_file.match(filename)
+    return int(m.group(1)) if m else 0
 
 
 def _determine_prefix(files: list[str]) -> str:
@@ -130,5 +138,28 @@ def read_dir(
             raise AssertionError(
                 f"no files loaded from {args.trace_dir} with prefix {prefix}"
             )
+        # Dumps of different attempts do not match up: keep one attempt. By
+        # default the one with the most dumps (the latest of those): an attempt
+        # cut short, e.g. at startup, can leave a single dump.
+        counts = Counter(_restart_of(f) for f in details)
+        restart = getattr(args, "restart", None)
+        if restart is None and len(counts) > 1:
+            restart = max(counts, key=lambda r: (counts[r], r))
+        if restart is not None:
+            if restart not in counts:
+                raise AssertionError(
+                    f"no dumps of restart {restart} in {args.trace_dir}; "
+                    f"found restarts {sorted(counts)}"
+                )
+            if len(counts) > 1:
+                logger.warning(
+                    "%s holds dumps of torchelastic restarts %s (restart: "
+                    "dumps); analyzing restart %s only (--restart picks another)",
+                    args.trace_dir,
+                    dict(sorted(counts.items())),
+                    restart,
+                )
+            details = {f: d for f, d in details.items() if _restart_of(f) == restart}
+            version = str(next(iter(details.values()))["version"])
         logger.debug("loaded %s files in %ss", filecount, tb - t0)
         return details, version

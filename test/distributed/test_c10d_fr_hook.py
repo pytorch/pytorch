@@ -835,6 +835,27 @@ class AbstractFlightRecorderHookTest:
         self.assertIn(self._name("all_reduce"), names)
         hook.remove()
 
+    def test_restart_dumps_to_its_own_file(self):
+        # A torchelastic restart must not overwrite the first attempt's dump.
+        pg = self._init_pg()
+        hook = self._fr_hook(pg)
+        dist.all_reduce(torch.ones(4, device=self.device))
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        with mock.patch.dict(os.environ, {"TORCHELASTIC_RESTART_COUNT": "2"}):
+            torch._C._distributed_c10d._dump_fr_trace_file(
+                self.rank, backend=self.backend_name
+            )
+        prefix = os.environ["TORCH_FR_DUMP_TEMP_FILE"]
+        restart_file = os.path.join(
+            os.path.dirname(prefix),
+            f"restart2.{os.path.basename(prefix)}{self.rank}",
+        )
+        with open(restart_file, "rb") as f:
+            self.assertIn("entries", pickle.load(f))
+        self.assertFalse(os.path.exists(self._dump_file_name()))
+        hook.remove()
+
     def test_control_plane_dump_file(self):
         # Over the real control plane rather than _get_handler, because the
         # backend to dump arrives as a query parameter and Python cannot
