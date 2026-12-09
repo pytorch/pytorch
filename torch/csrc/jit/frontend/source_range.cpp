@@ -1,6 +1,7 @@
 #include <c10/util/irange.h>
 #include <torch/csrc/jit/frontend/source_range.h>
 #include <torch/csrc/jit/serialization/source_range_serialization.h>
+#include <functional>
 #include <iostream>
 #include <regex>
 
@@ -94,7 +95,7 @@ StringCordView StringCordView::substr(size_t start, size_t size) const {
       // end is within the string
       last_line = end.line_;
     }
-    for (size_t i = begin.line_ + 1; i < last_line; i++) {
+    for (const auto i : c10::irange(begin.line_ + 1, last_line)) {
       pieces.push_back(pieces_[i]);
     }
     if (end.has_next()) {
@@ -185,7 +186,7 @@ StringCordView::IteratorImpl& StringCordView::IteratorImpl::operator+=(
 
 size_t SourceRangeHasher::operator()(const torch::jit::SourceRange& key) const {
   return (
-      std::hash<uintptr_t>()(reinterpret_cast<uintptr_t>(key.source().get())) ^
+      std::hash<const void*>()(key.source().get()) ^
       std::hash<size_t>()(key.start()) ^ std::hash<size_t>()(key.end()));
 }
 

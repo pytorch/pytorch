@@ -23,6 +23,12 @@ from torch._library.opaque_object import is_custom_class
 from torch._logging import getArtifactLogger
 from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
 from torch._subclasses.meta_utils import safe_is_leaf
+from torch.amp.autocast_mode import (
+    _check_autocast_dtype_enabled_balanced,
+    _get_autocast_enabled,
+    _preserve_autocast_dtypes,
+    _preserve_autocast_nesting,
+)
 from torch.fx.experimental.proxy_tensor import disable_autocast_cache
 from torch.fx.experimental.symbolic_shapes import is_concrete_int
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -45,6 +51,7 @@ from .functional_utils import (
     from_fun,
     has_data_mutation,
     has_metadata_mutation,
+    has_same_metadata,
     MetadataKey,
     to_fun,
     ViewMetaSequence,
@@ -60,7 +67,7 @@ from .schemas import (
     ViewAndMutationMeta,
 )
 from .subclass_utils import create_subclass_meta
-from .utils import _get_autocast_states, KNOWN_TYPES, simple_wraps, strict_zip
+from .utils import KNOWN_TYPES, simple_wraps, strict_zip
 
 
 if TYPE_CHECKING:
@@ -200,7 +207,6 @@ def run_functionalized_fw_and_collect_metadata(
         output_info: list[OutputAliasInfo] = []
 
         prior_grad_enabled = torch.is_grad_enabled()
-        prior_autocast_states = _get_autocast_states()
 
         # See Note [Disabling Functionalize TLS Above Python Functionalization]
         disable_above = torch._C._ExcludeDispatchKeyGuard(
@@ -217,7 +223,27 @@ def run_functionalized_fw_and_collect_metadata(
         fake_mode = detect_fake_mode()
         if fake_mode and (shape_env := fake_mode.shape_env):
             suppress_pending = shape_env.ignore_fresh_unbacked_symbols()
-        with disable_above, mode, suppress_pending, disable_autocast_cache():
+        # Autocast tracing-state contract for this metadata pass:
+        # - dtype / enabled: must balance across the traced region; mismatch
+        #   raises. Prefer `with torch.autocast(...)`. make_fx dtype safety
+        #   relies on the dtype check; _create_graph restores nesting only.
+        # - cache / nesting: cleaned up after tracing only (cache forced off by
+        #   disable_autocast_cache; Dynamo may emit unbalanced nesting). Cleanup
+        #   is not runtime support across graph breaks.
+        # Unmanaged _enter/_exit_autocast split by a graph break leaves enabled
+        # unbalanced in the first graph and is rejected here.
+        with (
+            disable_above,
+            _preserve_autocast_nesting(),
+            _preserve_autocast_dtypes() as prior_autocast_dtypes,
+            mode,
+            suppress_pending,
+            disable_autocast_cache(),
+        ):
+            # Snapshot enabled after ExcludeDispatchKeyGuard enters. Enabled is
+            # the Autocast* excluded-key bit; disable_above restores the full
+            # local excluded set on exit, so no separate enabled preserve.
+            prior_autocast_enabled = _get_autocast_enabled()
             # precondition: The passed in function already handles unflattening inputs + flattening outputs
             flat_f_args = pytree.tree_map(_to_fun, flat_args)
             flat_f_args_descs = flat_args_descs
@@ -244,12 +270,10 @@ def run_functionalized_fw_and_collect_metadata(
                 fake_mode.epoch += 1
                 fake_mode.reset_nt_tensor_id_counter()
 
-        if prior_autocast_states != _get_autocast_states():
-            raise RuntimeError(
-                "AOTAutograd does not support tracing graphs that mutate the autocast state. "
-                "Dynamo will only insert autocast context managers (e.g. with torch.autocast(..)) into the graph, "
-                "which will unwind all of their mutations to autocast state before the graph exits. "
-                "If you encounter this error while using torch.compile, please file a bug."
+            # Check before context managers exit so ExcludeDispatchKeyGuard /
+            # preserve helpers have not yet restored TLS.
+            _check_autocast_dtype_enabled_balanced(
+                prior_autocast_dtypes, prior_autocast_enabled
             )
 
         # Inspect the state of the input tensor functional wrapper to detect input mutation info
@@ -384,6 +408,9 @@ def run_functionalized_fw_and_collect_metadata(
                 #     "RuntimeError: Output 0 of UnbindBackward0 is a view and is being modified inplace. This view is
                 #      the output of a function that returns multiple views. Such functions do not allow the output
                 #      views to be modified inplace. You should replace the inplace operation by an out-of-place one."
+                #     A regenerated alias says SelectBackward0 instead: functionalization rebuilds one output of a
+                #     multi-output view directly rather than replaying the op. The error is the same, because it is
+                #     keyed off CreationMeta rather than off the grad_fn. See [Note: multi-output view replay].
                 # (b) What if we take a view of o_k and mutate it, o_k.view(o_k.shape).mul_(2)?
                 #     Autograd raises the same error- the "multi-output-view"ness of an alias propagates to future views.
                 # (c) What if we mutate o_k under no_grad?
@@ -633,6 +660,34 @@ from a multi-output view call"
                 existing_out_idx = out_tensor_ids[id(out_alias)]
                 output_type = OutputType.alias_of_intermediate_base_is_user_output
                 base_idx = existing_out_idx
+            elif (
+                o._base is not None
+                and not is_traceable_wrapper_subclass(o)
+                and has_same_metadata(o, o._base)
+                and id(o._base) in out_tensor_ids
+            ):
+                # o is a no-op view of another user output, but not
+                # differentiable, so none of the branches above fired. Left as
+                # non_alias, the backend is free to collapse the view and return
+                # one object for both outputs while eager returns two; an eager
+                # resize_() on the alias across a graph break then corrupts the
+                # base. Regenerate the view at runtime instead.
+                # See https://github.com/pytorch/pytorch/issues/191449
+                #
+                # Two shapes of this bug are knowingly still broken here and are
+                # tracked in #191449, which stays open for them: t.detach() leaves ._base as None so
+                # it never reaches this arm, and traceable wrapper subclasses
+                # are excluded because their view_meta_sequence is not captured
+                # and the as_strided fallback in gen_alias_from_base is not
+                # supported by e.g. DTensor. For both, the issue's own repro
+                # still returns a base of shape (12,) where eager gives (1,).
+                #
+                # o._base.requires_grad would imply o.requires_grad
+                # (DifferentiableViewMeta), which the branch above already
+                # handles, so o._base is never a saved intermediate base and
+                # this index is always in user-output space.
+                output_type = OutputType.alias_of_intermediate_base_is_user_output
+                base_idx = out_tensor_ids[id(o._base)]
             else:
                 output_type = OutputType.non_alias
                 base_idx = None
@@ -686,6 +741,9 @@ from a multi-output view call"
                     view_meta_sequence = ViewMetaSequence(o)
 
             requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
+            requires_grad_for_backward = requires_grad and (
+                o._base is None or grad_fn is not None
+            )
             out_info = OutputAliasInfo(
                 output_type=output_type,
                 raw_type=type(o),
@@ -695,8 +753,19 @@ from a multi-output view call"
                 # A view created under no_grad() inherits requires_grad from
                 # its base but has no grad_fn and does not participate in
                 # differentiation.
-                requires_grad_for_backward=requires_grad
-                and (o._base is None or grad_fn is not None),
+                requires_grad_for_backward=requires_grad_for_backward,
+                replay_under_no_grad=(
+                    output_type
+                    in (
+                        OutputType.alias_of_input,
+                        OutputType.alias_of_intermediate,
+                        OutputType.alias_of_intermediate_save_as_output,
+                        OutputType.alias_of_intermediate_base_is_user_output,
+                    )
+                    and prior_grad_enabled
+                    and requires_grad
+                    and not requires_grad_for_backward
+                ),
                 view_meta_sequence=view_meta_sequence,
             )
             output_info.append(out_info)

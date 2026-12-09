@@ -1,9 +1,10 @@
 # mypy: allow-untyped-defs
+import contextlib
 import dataclasses
 import functools
 import itertools
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, cast
 
 import sympy
@@ -11,6 +12,7 @@ from sympy import Expr
 
 from torch import SymInt
 from torch.fx.experimental._size_hinting import (
+    _current_consistent_hints,
     _guarding_hint_or_throw_base,
     _maybe_realize_expr,
     _optimization_hint_base,
@@ -24,6 +26,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
+    _is_wide_add,
     FloorDiv,
     Max,
     Min,
@@ -52,6 +55,29 @@ log = logging.getLogger(__name__)
 
 
 Width = int | IntInfinity
+
+
+_RANGE_BOUND_OPS = (
+    sympy.StrictLessThan,
+    sympy.LessThan,
+    sympy.StrictGreaterThan,
+    sympy.GreaterThan,
+)
+
+
+def is_range_bound(expr: sympy.Basic) -> bool:
+    """Whether expr bounds a quantity against a constant, e.g. "u0 >= 4".
+
+    Eq/Ne and relations with symbols on both sides are shape contracts, not
+    sampled ranges. Compound And/Or are not inspected.
+
+    Sound only because canonicalize_bool_expr sign-splits, leaving "u0 <= u1"
+    two-sided. Its docstring claims it moves every non-constant term to the
+    rhs, which would make this match contracts too; it does not do that.
+    """
+    return isinstance(expr, _RANGE_BOUND_OPS) and (
+        not expr.lhs.free_symbols or not expr.rhs.free_symbols
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,8 +220,10 @@ def simplify_index_in_vec_range(index: sympy.Expr, var: sympy.Expr, vec_length: 
     if index.has(ModularIndexing):
         index = index.replace(ModularIndexing(var, div, mod), visit_modular_indexing)
 
-    if not index.has(sympy.Rel):
-        index = sympy.simplify(index)
+    # Avoid full-expression sympy.simplify here.  This helper only needs to
+    # expose lane-uniform FloorDiv/ModularIndexing terms for later stride
+    # analysis, and sympy's general simplifier can be superlinear on the large
+    # dynamic-shape index expressions produced by real models.
     if index != original_index:
         return simplify_index_in_vec_range(index, var, vec_length)
 
@@ -289,6 +317,11 @@ class SizeVarAllocator:
         self._optimization_hint_cache = self._lru_cache(
             self._optimization_hint_uncached
         )
+        # Set by optimization_hint_overrides(); the key is the same values, hashable.
+        self._optimization_hint_overrides: dict[sympy.Symbol, int] | None = None
+        self.optimization_hint_overrides_key: (
+            frozenset[tuple[sympy.Symbol, int]] | None
+        ) = None
         self.stride_vars = self.make_stride_vars_cache()
         self.simplify_with_ranges = self.make_simplify_with_ranges_cache()
         self._simplify_loops = self.make_simplify_loops_cache()
@@ -652,7 +685,8 @@ class SizeVarAllocator:
         self, numerator: Expr, denominator: Expr | int
     ) -> bool:
         """
-        Return a bool indicating if it is sound to optimize for the numerator being a multiple of the denominator.
+        Return whether the numerator is provably an integer multiple of the denominator.
+        This does not establish ordering, positivity, or a nonzero denominator.
         """
         # Use cheap structural equality, not statically_known_equals —
         # the latter constructs sympy.Eq(wide, wide) which has measurable
@@ -675,15 +709,51 @@ class SizeVarAllocator:
         ):
             return False
 
-        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
-            return gcd != 1 and (
-                gcd == denominator or self.simplify(gcd - denominator) == 0
+        def is_integer_quotient(quotient: sympy.Basic) -> bool:
+            # SymPy can report integer=True for expressions with fractional
+            # coefficients. Do not let that certify a half-multiple as divisible.
+            return quotient.is_integer is True and all(
+                coefficient.q == 1 for coefficient in quotient.atoms(sympy.Rational)
             )
 
-        try:
-            if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
+        quotient = numerator / denominator
+        if is_integer_quotient(quotient):
+            return True
+
+        def gcd_matches_denominator(gcd: sympy.Basic) -> bool:
+            # Check only whether the nontrivial GCD equals denominator or its
+            # negation. Polynomial GCD may normalize H=2048-u to -H.
+            return gcd != 1 and (
+                gcd == denominator
+                or gcd == -denominator
+                or self.simplify(gcd - denominator) == 0
+                or self.simplify(gcd + denominator) == 0
+            )
+
+        def proves_integer_multiple(gcd: sympy.Basic) -> bool:
+            # 1. Check whether the GCD equals denominator or -denominator.
+            # 2. Prove that numerator / denominator is integer.
+            # Together, these prove numerator = k * denominator for an integer k,
+            # not numerator == denominator. Matching the GCD alone is insufficient
+            # because polynomial GCD can also match for a half-multiple like H/2.
+            if not gcd_matches_denominator(gcd):
+                return False
+            # A sum of integer multiples is an integer multiple. Check each term
+            # cheaply before considering polynomial cancellation of the whole sum.
+            if all(
+                is_integer_quotient(term / denominator)
+                for term in sympy.Add.make_args(numerator)
+            ):
                 return True
-            if gcd_covers_denominator(safe_gcd(numerator, denominator)):
+            # Avoid expensive cancellation for unresolved sums with many terms.
+            if _is_wide_add(numerator) or _is_wide_add(denominator):
+                return False
+            return is_integer_quotient(sympy.cancel(quotient))
+
+        try:
+            if proves_integer_multiple(simple_floordiv_gcd(numerator, denominator)):
+                return True
+            if proves_integer_multiple(safe_gcd(numerator, denominator)):
                 return True
         except sympy.PolynomialError:
             pass
@@ -936,14 +1006,12 @@ class SizeVarAllocator:
     def evaluate_expr(
         self,
         left: Expr | sympy.logic.boolalg.Boolean,
-        size_oblivious: bool = False,
         fallback_value: bool | None = None,
     ) -> bool:
         if not isinstance(left, (Expr, sympy.logic.boolalg.Boolean)):
             raise AssertionError(type(left))
         return self.shape_env.evaluate_expr(
             sympy.sympify(left),
-            size_oblivious=size_oblivious,
             fallback_value=fallback_value,
         )
 
@@ -1090,9 +1158,10 @@ class SizeVarAllocator:
         """Convert a sequence of sympy expressions to SymInts, or return ints as is."""
         return [self.to_symint_or_int(e) for e in exprs]
 
-    def guarding_hint_or_throw(self, expr: Expr | int) -> int:
+    def guarding_hint_or_throw(self, expr: Expr | int) -> int | float:
         """
-        Return a concrete integer hint for an expression that is safe to use for guarding.
+        Return a concrete hint for an expression that is safe to use for guarding.
+        Float expressions return a Python float.
 
         This method evaluates the expression using only backed-symbols hints. Unlike
         optimization_hint(), this method does NOT use heuristics or fallback values
@@ -1134,13 +1203,56 @@ class SizeVarAllocator:
         hints. If not provided, fallback will be used along with some heuristics
         that try to maximize consistency with the shape environment.
 
+        Inside torch.fx.experimental._size_hinting.consistent_hints(), hints
+        are computed from one shared per-symbol assignment; see
+        ConsistentHintState. Inside optimization_hint_overrides(), the given
+        symbols take the given values.
+
         Special cases:
         - Complex numbers (containing sympy.I): raises an error since tensor
           dimensions cannot be complex.
         - Infinity (int_oo, sympy.oo): returns sys.maxsize.
         - NaN (sympy.nan): returns the fallback value.
         """
+        overrides = self._optimization_hint_overrides
+        if overrides is not None and isinstance(expr, Expr):
+            # Expand precomputed sizes and apply the shape env's replacements first,
+            # so that the overrides (keyed by canonical symbols) reach every symbol.
+            expanded = sympy_subs(expr, self.inv_precomputed_replacements)
+            expr = expanded.xreplace(self.replacements).xreplace(overrides)
+        state = _current_consistent_hints()
+        if state is not None and state.shape_env is self.shape_env:
+            # Hints differ inside this ShapeEnv's context, so skip the cache.
+            return _optimization_hint_base(
+                self.shape_env, expr, self.inv_precomputed_replacements, fallback
+            )
         return self._optimization_hint_cache(expr, fallback)
+
+    @contextlib.contextmanager
+    def optimization_hint_overrides(
+        self, values: dict[sympy.Symbol, int] | None
+    ) -> Iterator[None]:
+        """Context manager: inside `with sizevars.optimization_hint_overrides(values):`,
+        optimization_hint first replaces each symbol in values by its value, then
+        computes the hint of the result as usual (None: no override). For heuristics
+        that should target other sizes than the example inputs'. Guards, guarding
+        hints and replace_backed_symbols_with_hints are unaffected, so the generated
+        code stays correct for every input."""
+        previous = (
+            self._optimization_hint_overrides,
+            self.optimization_hint_overrides_key,
+        )
+        self._optimization_hint_overrides = values
+        self.optimization_hint_overrides_key = (
+            None if values is None else frozenset(values.items())
+        )
+        try:
+            yield
+        finally:
+            (
+                self._optimization_hint_overrides,
+                self.optimization_hint_overrides_key,
+            ) = previous
 
     def _optimization_hint_uncached(
         self, expr: Expr | int, fallback: int | None
@@ -1223,7 +1335,7 @@ class SizeVarAllocator:
     def guarding_hints_or_throw(
         self,
         exprs: Iterable[Expr | int],
-    ) -> tuple[int, ...]:
+    ) -> tuple[int | float, ...]:
         return tuple(self.guarding_hint_or_throw(x) for x in exprs)
 
     def _lru_cache(self, fn, maxsize=None):
@@ -1556,15 +1668,22 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
     divisor = sympy.Wild("divisor", integer=True)
     mod1 = sympy.Wild("modulus", integer=True)
     mod2 = sympy.Wild("modulus2", integer=True)
-    for term1 in expr.args:
+    # sympy matching is slow, and a term can only match a pattern containing
+    # ModularIndexing or FloorDiv if it contains that function. Substituting a
+    # match can simplify the function away (FloorDiv(64 * x, 64) is x), in
+    # which case every term is still tried.
+    modular_terms = [term for term in expr.args if term.has(ModularIndexing)]
+    floordiv_terms = [term for term in expr.args if term.has(FloorDiv)]
+    for term1 in modular_terms:
         m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
         if m1:
-            for term2 in expr.args:
-                m2 = term2.match(
-                    m1[scale]
-                    * m1[mod1]
-                    * ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
-                )
+            pattern = (
+                m1[scale]
+                * m1[mod1]
+                * ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
+            )
+            for term2 in modular_terms if pattern.has(ModularIndexing) else expr.args:
+                m2 = term2.match(pattern)
                 if m2 and term1 != term2:
                     expr = join_dimensions(
                         expr
@@ -1574,13 +1693,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
                         * ModularIndexing(m1[base], m1[divisor], m1[mod1] * m2[mod2])
                     )
                     return expr
-    for term1 in expr.args:
+    for term1 in modular_terms:
         m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
         if m1:
-            for term2 in expr.args:
-                m2 = term2.match(
-                    m1[scale] * m1[mod1] * FloorDiv(m1[base], m1[divisor] * m1[mod1])
-                )
+            pattern = m1[scale] * m1[mod1] * FloorDiv(m1[base], m1[divisor] * m1[mod1])
+            for term2 in floordiv_terms if pattern.has(FloorDiv) else expr.args:
+                m2 = term2.match(pattern)
                 if m2 is not None:  # in case of success we get an empty dict here
                     expr = join_dimensions(
                         expr
