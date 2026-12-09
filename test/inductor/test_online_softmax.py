@@ -548,6 +548,35 @@ class TestOnlineSoftmax(TestCase):
         self.assertFalse(act[3].isnan().any())
         torch.testing.assert_close(ref[3], act[3])
 
+    @parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_persistent_stored_max_propagates_nan(self, dtype):
+        """
+        A persistent kernel that stores the softmax max returns NaN for a row
+        with a NaN, as amax does.
+        """
+        x = torch.randn(4, 1024, device=GPU_TYPE, dtype=dtype)
+        x[0, 0] = float("nan")
+        x[1, 1023] = float("nan")
+
+        ref = _prepare_softmax(x, -1)
+        act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, -1)
+
+        self.assertEqual(code.count("for r0_offset in"), 0)
+        self.assertEqual(ref[0], act[0], equal_nan=True)
+        self.assertTrue(act[1][:2].isnan().all())
+
+    @inductor_config.patch(strict_signed_zero=True)
+    def test_persistent_prepare_softmax_signed_zero(self):
+        x = torch.zeros(2, 1024, device=GPU_TYPE)
+        x[0, 1::2] = -0.0
+        x[1, ::2] = -0.0
+
+        ref_max = torch.compile(lambda t: t.amax(dim=-1, keepdim=True))(x)
+        act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, -1)
+
+        self.assertEqual(code.count("for r0_offset in"), 0)
+        self.assertEqual(ref_max.view(torch.int32), act[0].view(torch.int32))
+
 
 @requires_nvidia_cuda
 @inductor_config.patch(SCALAR_ACCUMULATOR_CONFIG)

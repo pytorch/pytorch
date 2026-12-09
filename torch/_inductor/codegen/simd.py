@@ -1706,7 +1706,25 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return OpsWrapper._unwrap((mean, m2, rnumel))
 
     def prepare_softmax_twopass_fallback(self, dtype, value):
-        vmax = ops.reduction(dtype, dtype, "fmax", value)
+        # fmax skips max's NaN and signed-zero rules. A NaN input still reaches the
+        # sum through exp(x - max), but a max that leaves the kernel would hide it.
+        nodes = OrderedSet(self.features.scheduler_nodes())
+        max_is_kernel_output = any(
+            isinstance(node.node, ir.ComputedBuffer)
+            and isinstance(node.node.data, ir.MultiOutputReduction)
+            and node.node.get_reduction_type() == "online_softmax_reduce"
+            and node.node.data.output_index == 0
+            and any(
+                user.node not in nodes
+                for buf in node.get_outputs()
+                for user in buf.users
+            )
+            for node in self.features.reduction_nodes()
+        )
+        max_type = (
+            "max" if max_is_kernel_output or config.strict_signed_zero else "fmax"
+        )
+        vmax = ops.reduction(dtype, dtype, max_type, value)
         sub = ops.sub(value, vmax)
         exp = ops.exp(sub)
         vsum = ops.reduction(dtype, dtype, "sum", exp)
