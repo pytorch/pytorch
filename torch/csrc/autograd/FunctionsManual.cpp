@@ -1129,7 +1129,33 @@ Tensor logsumexp_backward(
     grad = unsqueeze_multiple(grad, dim, self.dim());
     result = unsqueeze_multiple(result, dim, self.dim());
   }
-  return grad * (self - result).exp().conj();
+  // The gradient is grad * softmax(self). exp(self - result) is softmax(self)
+  // only if result is exact; rounding result scales every entry of a slice by
+  // the same factor, which is far from 1 when |result| is large. A slice whose
+  // result is not finite gets 0 if every input is finite (the forward
+  // overflowed) and NaN otherwise.
+  //
+  // softmax is fused over the last dim. Its backward has no legacy vmap
+  // batching rule, so when this gradient will itself be differentiated,
+  // normalize exp(self - result) by its sum instead. On CPU the softmax kernel
+  // is slower than that formula for rows narrower than about 64 elements in
+  // float32 and 128 in other dtypes.
+  const int64_t min_cpu_softmax_width =
+      self.scalar_type() == at::kFloat ? 64 : 128;
+  if (!at::GradMode::is_enabled() && self.dim() > 0 && dim.size() == 1 &&
+      at::maybe_wrap_dim(dim[0], self.dim()) == self.dim() - 1 &&
+      !self.is_complex() && !at::isTensorSubclassLike(self) &&
+      (!self.is_cpu() || self.sym_size(-1) >= min_cpu_softmax_width)) {
+    return at::_softmax(self, self.dim() - 1, /*half_to_float=*/false) *
+        (grad * result.isfinite());
+  }
+  // The sum is 0 when the forward overflowed or every exponential underflowed,
+  // and adding 1 keeps those gradients 0. It is NaN for the other non-finite
+  // results. The sum can be well below 1, so normalize before multiplying by
+  // grad, or grad / sums can overflow in float16.
+  auto exps = (self - result).exp();
+  auto sums = exps.sum(dim, /*keepdim=*/true);
+  return grad * (exps / (sums + (sums == 0))).conj();
 }
 
 Tensor logcumsumexp_backward(
@@ -6905,6 +6931,25 @@ static Tensor _norm_jvp(
   return result_t;
 }
 
+// Helper for {batch,layer}_norms below only
+// Computes (mean, invstd) of `input_p` over `dims` (keepdim) in the op math
+// dtype, as the kernels do. This is used instead of the kernels' saved
+// mean/invstd, which are non-differentiable outputs: they carry no tangent, so
+// consuming them silently drops the d(mean) and d(invstd) terms once the jvp
+// formula is itself differentiated.
+static std::tuple<Tensor, Tensor> _mean_invstd(
+    const Tensor& input_p,
+    IntArrayRef dims,
+    double eps) {
+  const auto opmath = at::toOpMathType(input_p.scalar_type());
+  auto [var_p, mean_p] = at::var_mean(
+      input_p.to(opmath),
+      dims,
+      /*correction=*/c10::Scalar(0),
+      /*keepdim=*/true);
+  return {std::move(mean_p), at::rsqrt(var_p + at::Scalar(eps))};
+}
+
 // Helper for {batch,layer,group}_norms below only
 // Computes the jvp for `input * weight + bias` where weight and bias may be
 // undefined Possibly modifies the input inplace
@@ -7005,29 +7050,26 @@ Tensor layer_norm_jvp(
     const Tensor& weight_t,
     const Tensor& bias_p,
     const Tensor& bias_t,
-    const Tensor& saved_mean,
-    const Tensor& saved_invstd,
-    c10::SymIntArrayRef normalized_shape) {
+    c10::SymIntArrayRef normalized_shape,
+    double eps) {
   auto dims = std::vector<int64_t>{};
-  auto view_size = input_t.sizes().vec();
   auto view_size_affine = input_t.sizes().vec();
 
   int64_t numel = 1;
-  for (const auto i : c10::irange(view_size.size())) {
-    if (i < view_size.size() - normalized_shape.size()) {
+  for (const auto i : c10::irange(view_size_affine.size())) {
+    if (i < view_size_affine.size() - normalized_shape.size()) {
       view_size_affine[i] = 1;
     } else {
       numel *= input_t.size(static_cast<int64_t>(i));
-      view_size[i] = 1;
       dims.push_back(static_cast<int64_t>(i));
     }
   }
-  auto mean_p = saved_mean.view(view_size);
-  auto invstd_p = saved_invstd.view(view_size);
+  auto [mean_p, invstd_p] = _mean_invstd(input_p, dims, eps);
   auto result_t = _norm_jvp(input_p, input_t, mean_p, invstd_p, dims, numel);
 
   std::optional<Tensor> result_p = weight_p.defined()
-      ? std::optional<Tensor>((input_p - mean_p) * invstd_p)
+      ? std::optional<Tensor>(
+            ((input_p - mean_p) * invstd_p).to(input_p.scalar_type()))
       : std::nullopt;
   return _affine_jvp(
       result_p,
