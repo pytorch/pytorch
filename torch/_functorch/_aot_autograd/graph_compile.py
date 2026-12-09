@@ -33,11 +33,10 @@ from torch._dynamo.utils import (
     dynamo_timed,
     lazy_format_graph_code,
 )
-from torch._guards import CompileContext, require_python_fake_mode, TracingContext
+from torch._guards import CompileContext, TracingContext
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger, trace_structured
-from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
@@ -66,9 +65,10 @@ from .descriptors import AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
 from .input_output_analysis import (
     _storage_overlap_partition,
-    add_input_mutation_storage_overlap_partition_guard,
+    _use_storage_overlap_partition_guard,
+    storage_overlap_partition_guard,
 )
-from .logging_utils import track_graph_compiling
+from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
     _should_disable_saved_tensors_hooks,
     AOTDedupeWrapper,
@@ -98,6 +98,7 @@ from .schemas import (
     SubclassMeta,
     ViewAndMutationMeta,
 )
+from .streams import _SYNC_OPS, get_stream
 from .subclass_utils import (
     compute_inner_input_info_from_subclass_meta,
     compute_inner_mutated_inp_indices_from_subclass_meta,
@@ -108,6 +109,7 @@ from .utils import (
     contain_metadata_mutation_ops,
     get_default_generator,
     make_boxed_func,
+    maybe_wrap_compiled_graph,
     simple_wraps,
     strict_zip,
     unlift_tokens,
@@ -197,31 +199,30 @@ aten = torch.ops.aten
 DispatchReturn = tuple[Callable[..., Any], ViewAndMutationMeta]
 
 
-def _create_wrappers_for_dispatch(
-    needs_autograd: bool, inputs_mutated_in_bw: list[Tensor]
-) -> list[CompilerWrapper]:
-    """
-    Wrappers that run on every dispatch function
-    """
-    return [
-        AOTDedupeWrapper(),
-        AOTSyntheticBaseWrapper(
-            trace_joint=needs_autograd, inputs_mutated_in_bw=inputs_mutated_in_bw
-        ),
-    ]
-
-
 def _bw_mutated_inputs_overlapping_other_inputs(
-    flat_args: list[FxValue], fw_metadata: ViewAndMutationMeta
-) -> list[Tensor]:
+    aot_state: AOTState, synthetic_base_wrapper: AOTSyntheticBaseWrapper
+) -> list[int]:
+    """
+    Indices into synthetic_base_wrapper's inputs of the inputs mutated in the
+    backward that overlap another input. aot_state's flat_args and fw_metadata
+    are the wrapper's outputs.
+    """
+    fw_metadata = aot_state.fw_metadata
     bw_mutated = fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw
     if not bw_mutated:
         return []
-    tensors = {i: a for i, a in enumerate(flat_args) if isinstance(a, Tensor)}
+    tensors = {i: a for i, a in enumerate(aot_state.flat_args) if isinstance(a, Tensor)}
     indices = list(tensors)
-    groups = _storage_overlap_partition(list(tensors.values()))
+    groups = _storage_overlap_partition(aot_state.aot_config, list(tensors.values()))
     overlapping = {indices[j] for group in groups for j in group}
-    return [tensors[i] for i in bw_mutated if i in overlapping]
+    result = [i for i in bw_mutated if i in overlapping]
+    if not synthetic_base_wrapper.needs_post_compile:
+        return result
+    # The wrapper's outputs are its synthetic bases followed by its other inputs.
+    num_bases = len(synthetic_base_wrapper.base_groups)
+    if any(i < num_bases for i in result):
+        raise AssertionError(f"synthetic bases mutated only in the backward: {result}")
+    return [synthetic_base_wrapper.other_arg_indices[i - num_bases] for i in result]
 
 
 def aot_stage1_graph_capture(
@@ -248,22 +249,52 @@ def aot_stage1_graph_capture(
     orig_flat_args = aot_state.flat_args
     orig_flat_args_descs = aot_state.flat_args_descs
     orig_fw_metadata = aot_state.fw_metadata
+    # The joint trace updates the metadata in place (static_input_indices for
+    # effect tokens, the backward mutations it finds), so a retrace starts from
+    # a copy taken before it.
+    retrace_fw_metadata = copy.copy(orig_fw_metadata)
+    retrace_fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw = (
+        list(orig_fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw)
+    )
     tracing_context = TracingContext.try_get()
     num_aot_guards = (
         len(tracing_context.guards_context.aotautograd_guards)
         if tracing_context is not None
         else 0
     )
+    # With the killswitch off, backward mutations get neither a retrace nor an
+    # overlap guard. The guard is computed before tracing, which can apply
+    # in-graph input mutations such as set_() to these fake inputs.
+    use_partition_guard = _use_storage_overlap_partition_guard()
+    bw_mutation_guard = (
+        storage_overlap_partition_guard(aot_config, orig_flat_args)
+        if use_partition_guard and aot_state.needs_autograd
+        else None
+    )
+    # A retrace reuses the fake inputs, so it is only sound if the first trace
+    # leaves their aliasing alone, which in-graph set_() and resize_() don't.
+    # Export rejects synthetic bases.
+    can_retrace = (
+        use_partition_guard
+        and not aot_config.is_export
+        and not any(
+            i.mutates_storage_metadata or i.mutation_inductor_storage_resize
+            for i in orig_fw_metadata.input_info
+        )
+    )
 
     # Synthetic bases are decided before the joint trace, from forward-only
     # mutation info. If the joint trace finds an input mutated in the backward
     # that overlaps another input, retrace once treating it as mutated so its
-    # aliases are regenerated from a synthetic base.
-    inputs_mutated_in_bw: list[Tensor] = []
+    # aliases are regenerated from a synthetic base. Aliases that can't get a
+    # synthetic base stay separate inputs, so some overlap can remain.
+    inputs_mutated_in_bw: list[int] = []
     while True:
-        wrappers = _create_wrappers_for_dispatch(
-            aot_state.needs_autograd, inputs_mutated_in_bw
+        synthetic_base_wrapper = AOTSyntheticBaseWrapper(
+            trace_joint=aot_state.needs_autograd,
+            inputs_mutated_in_bw=inputs_mutated_in_bw,
         )
+        wrappers: list[CompilerWrapper] = [AOTDedupeWrapper(), synthetic_base_wrapper]
         (
             flat_fn,
             aot_state.flat_args,
@@ -324,34 +355,28 @@ def aot_stage1_graph_capture(
                     fw_metadata=aot_state.fw_metadata,
                 )
 
-        if maybe_subclass_meta is not None:
+        # After a retrace, any overlap left is in aliases that merge_view_inputs
+        # couldn't build a synthetic base for.
+        if maybe_subclass_meta is not None or inputs_mutated_in_bw or not can_retrace:
             break
-        overlapping = _bw_mutated_inputs_overlapping_other_inputs(
-            aot_state.flat_args, aot_state.fw_metadata
+        inputs_mutated_in_bw = _bw_mutated_inputs_overlapping_other_inputs(
+            aot_state, synthetic_base_wrapper
         )
-        if not overlapping:
+        if not inputs_mutated_in_bw:
             break
-        if inputs_mutated_in_bw:
-            raise AssertionError(
-                "inputs mutated in the backward still alias other inputs after "
-                "retracing with synthetic bases"
-            )
-        inputs_mutated_in_bw = overlapping
         aot_state.flat_args = orig_flat_args
         aot_state.flat_args_descs = orig_flat_args_descs
-        aot_state.fw_metadata = orig_fw_metadata
-        orig_fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw.clear()
+        aot_state.fw_metadata = retrace_fw_metadata
         if tracing_context is not None:
             del tracing_context.guards_context.aotautograd_guards[num_aot_guards:]
 
-    # merge_view_inputs only guards input aliasing for forward mutations. After
-    # a retrace the backward mutation shows up as a synthetic-base mutation.
+    # merge_view_inputs only guards input aliasing for forward mutations.
     has_bw_mutation = bool(
-        inputs_mutated_in_bw
-        or aot_state.fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+        aot_state.fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw
     )
     if has_bw_mutation and not any(i.mutates_data for i in orig_fw_metadata.input_info):
-        add_input_mutation_storage_overlap_partition_guard(aot_config, orig_flat_args)
+        if tracing_context is not None and bw_mutation_guard is not None:
+            tracing_context.guards_context.aotautograd_guards.append(bw_mutation_guard)
 
     if config.selective_decompose:
         from torch.fx.experimental.proxy_tensor import selective_decompose
@@ -409,7 +434,7 @@ def _apply_tensorify_python_scalars(module: torch.fx.GraphModule) -> None:
     Util to apply tensorify_python_scalars.
     """
     # TODO(anijain2305) - Add tensorify_python_scalars to the HOP graph passes.
-    fake_mode = require_python_fake_mode(detect_fake_mode())
+    fake_mode = detect_fake_mode()
     if fake_mode is not None and fake_mode.shape_env is not None:
         tensorify_python_scalars(module, fake_mode.shape_env, fake_mode)
 
@@ -665,10 +690,10 @@ def _aot_stage2c_make_inference_function(
 
 
 def collect_fw_donated_buffer_idxs(
-    fw_ins: list[FakeTensor | None],
-    user_fw_outs: list[FakeTensor | None],
-    bw_outs: list[FakeTensor | None],
-    saved_tensors: list[FakeTensor | None],
+    fw_ins: list[Tensor | None],
+    user_fw_outs: list[Tensor | None],
+    bw_outs: list[Tensor | None],
+    saved_tensors: list[Tensor | None],
 ) -> list[int]:
     """
     Checks if the saved tensors are donated buffers, which means a saved tensor is not
@@ -1471,8 +1496,75 @@ def _materialize_fx_output_containers(x: Any) -> Any:
     return x
 
 
-# Inline Autograd saved_tensors_hooks into epilogue of forward graph
-# and prologue of backward graph.
+def _storage_refs(n: torch.fx.node.Argument) -> set[StorageWeakRef]:
+    if not isinstance(n, torch.fx.Node):
+        return set()
+    return {
+        StorageWeakRef(t.untyped_storage())
+        for t in pytree.tree_leaves(n.meta.get("val"))
+        if is_fake_tensor(t) and not is_sparse_any(t)
+    }
+
+
+def _pack_insert_points(
+    fw_g: torch.fx.Graph,
+    hooked: set[torch.fx.Node],
+    num_user_outs: int,
+) -> dict[torch.fx.Node, torch.fx.Node | None]:
+    """Maps each hooked saved tensor to the node its pack hook goes right after:
+    the last forward use of its storage, or None (right before the output node)
+    when the caller owns that storage."""
+    # The caller owns the storage of forward inputs, user outputs and saved
+    # tensors without a hook, so packing a tensor that shares it frees nothing.
+    pinned: set[StorageWeakRef] = set()
+    for i, out in enumerate(fw_g.output_node().args[0]):  # type: ignore[arg-type]
+        if i < num_user_outs or out not in hooked:
+            pinned |= _storage_refs(out)
+    order: dict[torch.fx.Node, int] = {}
+    # The last node that produces or reads each storage. Uses through any alias
+    # (views, split chunks, their bases) keep the storage alive.
+    last_use: dict[StorageWeakRef, torch.fx.Node] = {}
+    for n in fw_g.nodes:
+        order[n] = len(order)
+        if n.op == "output":
+            continue
+        refs = _storage_refs(n)
+        if n.op == "placeholder":
+            pinned |= refs
+        for inp in n.all_input_nodes:
+            refs |= _storage_refs(inp)
+        for ref in refs:
+            last_use[ref] = n
+    points: dict[torch.fx.Node, torch.fx.Node | None] = {}
+    for saved in hooked:
+        refs = _storage_refs(saved)
+        points[saved] = (
+            None
+            if not refs or refs & pinned
+            else max((last_use[r] for r in refs), key=order.__getitem__)
+        )
+    return points
+
+
+def _uses_streams(g: torch.fx.Graph) -> bool:
+    from torch._inductor.fx_passes.control_dependencies import control_deps
+
+    return any(
+        get_stream(n) is not None or n.target in _SYNC_OPS or n.target is control_deps
+        for n in g.nodes
+    )
+
+
+def _first_use(
+    users: list[torch.fx.Node], order: dict[torch.fx.Node, int]
+) -> torch.fx.Node | None:
+    uses = [u for u in users if u.op != "output"]
+    return min(uses, key=order.__getitem__) if uses else None
+
+
+# Inline Autograd saved_tensors_hooks into the forward and backward graphs:
+# each pack right after the last forward use of its saved tensor's storage,
+# each unpack right before the first backward use of its result.
 # This changes forward graph outputs and inputs.
 # Pack hook can return tensors, sym scalars, constants.
 # All tensors to save for backward will be grouped together at front.
@@ -1591,11 +1683,37 @@ def maybe_inline_graph_saved_tensors_hooks(
         structured_logs.append(f"allow_set:{allow_set}")
         structured_logs.append(f"exclude_set:{exclude_set}")
 
+    def _filtered_out(saved: torch.fx.Node) -> bool:
+        return ((allow_set is not None) and (saved.name not in allow_set)) or (
+            (exclude_set is not None) and (saved.name in exclude_set)
+        )
+
+    hooked: set[torch.fx.Node] = {
+        saved
+        # pyrefly: ignore [not-iterable]
+        for saved in fw_outs_saved_for_bw
+        if isinstance(saved, torch.fx.Node)
+        and not _filtered_out(saved)
+        and isinstance(saved.meta["val"], torch.Tensor)
+    }
+    # The stream passes insert cross-stream syncs before the hooks are inlined
+    # and do not revisit them, and inlined hook nodes carry no stream. Moving a
+    # hook across a sync could race with another stream, so a graph that uses
+    # streams keeps its hooks at the graph boundary.
+    pack_points: dict[torch.fx.Node, torch.fx.Node | None] = (
+        {}
+        if _uses_streams(fw_g)
+        else _pack_insert_points(fw_g, hooked, num_inner_fwd_outputs)
+    )
+    bw_uses_streams = _uses_streams(bw_g)
+    # A noop pack hook replaces its saved tensor with a renamed copy, which may
+    # be another pack's insertion point.
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
+    bw_order = {n: i for i, n in enumerate(bw_g.nodes)}
+
     # pyrefly: ignore [not-iterable]
     for saved in fw_outs_saved_for_bw:
-        if ((allow_set is not None) and (saved.name not in allow_set)) or (  # type: ignore[union-attr]
-            (exclude_set is not None) and (saved.name in exclude_set)  # type: ignore[union-attr]
-        ):
+        if _filtered_out(saved):  # type: ignore[arg-type]
             if isinstance(saved.meta["val"], torch.Tensor):  # type: ignore[union-attr]
                 fw_outs_packed_tensors.append(saved)
             continue
@@ -1658,7 +1776,14 @@ def maybe_inline_graph_saved_tensors_hooks(
             )
         env = {pack_g_inputs[0]: saved}
         fw_pack_out_args = None
-        with fw_g.inserting_before(fw_out_n):
+        saved_n = saved
+        if not isinstance(saved_n, torch.fx.Node):
+            raise AssertionError(f"saved tensor must be a Node, got {type(saved_n)}")
+        # Pack right after the last forward use of the saved tensor's storage.
+        pack_after = pack_points.get(saved_n)
+        if pack_after is not None:
+            pack_after = replaced.get(pack_after, pack_after)
+        with fw_g.inserting_before(fw_out_n if pack_after is None else pack_after.next):
             for node in pack_g.nodes:
                 if node.op == "placeholder":
                     continue
@@ -1709,6 +1834,8 @@ def maybe_inline_graph_saved_tensors_hooks(
                 n.meta = copy.copy(_n.meta)
                 _n.replace_all_uses_with(n)
                 fw_g.erase_node(_n)
+                if _n is saved:
+                    replaced[saved_n] = n
             if isinstance(n.meta["val"], torch.Tensor):
                 fw_outs_packed_tensors.append(n)
             elif is_sym_node(n):
@@ -1785,9 +1912,12 @@ def maybe_inline_graph_saved_tensors_hooks(
                 # Inline values of non-Tensor, non-SymScalars
                 env[unp_in_n] = val
 
-        # Inserting unpack hook after placeholders.
+        # Unpack right before the first backward use of the saved tensor.
         bw_unpack_out_n = None
-        with bw_g.inserting_before(bw_g_inputs[-1].next):
+        unpack_before = (
+            None if bw_uses_streams else _first_use(original_bw_g_input_users, bw_order)
+        )
+        with bw_g.inserting_before(unpack_before or bw_g_inputs[-1].next):
             for node in unpack_g.nodes:
                 if node.op == "placeholder":
                     continue
@@ -2154,9 +2284,24 @@ def _categorize_saved_tensors_for_backward(
     fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]
     num_fw_outs_saved_for_bw = len(fw_outs_saved_for_bw)
 
+    # Inputs the backward writes back to with copy_. Their forward graph index
+    # is their index in the runtime args, which don't include effect tokens.
+    num_tokens = len(fw_metadata.tokens)
+    input_idx = {
+        n.name: i - num_tokens
+        for i, n in enumerate(fw_module.graph.find_nodes(op="placeholder"))
+    }
+    bw_copy_dsts = {
+        n.args[0].name
+        for n in bw_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.copy_.default
+        )
+        if n.args[0].op == "placeholder"
+    }
     num_symints_saved_for_bw = 0
     num_opaque_objects_saved_for_bw = 0
     saved_tensor_is_graph_input: list[bool] = []
+    saved_tensor_inputs_mutated_in_bw: dict[int, int] = {}
     for idx, node in enumerate(fw_outs_saved_for_bw):
         if is_sym_node(node):
             num_symints_saved_for_bw += 1
@@ -2164,6 +2309,10 @@ def _categorize_saved_tensors_for_backward(
             num_opaque_objects_saved_for_bw += 1
         elif isinstance(node, torch.fx.Node) and "val" in getattr(node, "meta", {}):
             if is_fake_tensor(node.meta["val"]):
+                if node.op == "placeholder" and node.name in bw_copy_dsts:
+                    saved_tensor_inputs_mutated_in_bw[
+                        len(saved_tensor_is_graph_input)
+                    ] = input_idx[node.name]
                 # If the saved_tensor is a view, a graph intermediate,
                 # and returned from the autograd.Function output, we need to
                 # detach() it to prevent a reference cycle. Record
@@ -2195,9 +2344,11 @@ def _categorize_saved_tensors_for_backward(
             f"got {len(saved_tensor_is_graph_input)} != {num_tensors_saved_for_bw}"
         )
     fw_metadata.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    fw_metadata.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
     inner_meta.num_symints_saved_for_bw = num_symints_saved_for_bw
     inner_meta.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
     inner_meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    inner_meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
 
     # See Note [Activations with no version counter checks in eager]
     # Count tensors saved with no version counter check.
@@ -2530,6 +2681,7 @@ def _aot_stage2b_bw_compile(
 
                     placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
             compiled_bw_func = None
+            graph_name = get_aot_graph_name()
             if (
                 num_symints_saved_for_bw > 0
                 or aot_config.force_non_lazy_backward_lowering
@@ -2563,6 +2715,12 @@ def _aot_stage2b_bw_compile(
                         "failed to eagerly compile backwards for dynamic, suppressing in case backwards not needed",
                         exc_info=True,
                     )
+            # Outside the try: a wrapper raising is a consumer bug, not a
+            # backward-lowering failure, and must not be reported as one.
+            if compiled_bw_func is not None:
+                compiled_bw_func = maybe_wrap_compiled_graph(
+                    compiled_bw_func, "backward", graph_name=graph_name
+                )
             # Compiled autograd will run the bw_module in the backward pass,
             # so recompilation need happen anyway if the backward pass is ever
             # called.
@@ -2973,9 +3131,15 @@ def _aot_stage2b_compile_forward_or_inference(
                 fw_module, adjusted_flat_args, aot_config.decompositions
             )
 
+        graph_name = get_aot_graph_name()
         with TracingContext.report_output_strides() as fwd_output_strides:
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
+        compiled_fw_func = maybe_wrap_compiled_graph(
+            compiled_fw_func,
+            "inference" if is_inference else "forward",
+            graph_name=graph_name,
+        )
 
         # Make boxed if needed
         if not getattr(compiled_fw_func, "_boxed_call", False):
