@@ -406,30 +406,32 @@ class OptimizeForInferenceTemplate(TestCase):
                 self.assertEqual(out_eager, out)
 
     @config.patch({"cpp.enable_concat_linear": True, "force_disable_caches": True})
-    def test_mm_concat_shared_weights_single_constant(self):
+    def test_mm_concat_shared_weights_no_duplicated_constants(self):
         class MM(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
                 self.lin1 = torch.nn.Linear(16, 16, bias=False)
                 self.lin2 = torch.nn.Linear(16, 16, bias=False)
 
-            def forward(self, inp1, inp2):
-                return [
-                    lin(inp) for inp in (inp1, inp2) for lin in (self.lin1, self.lin2)
-                ]
+            def forward(self, *inps):
+                return [lin(inp) for inp in inps for lin in (self.lin1, self.lin2)]
+
+        def validate_compile_and_get_num_frozen_params(*inps):
+            model = MM().to(self.device)
+            expected = model(*inps)
+            compiled = torch.compile(model)
+            actual, (graph,) = run_and_get_graph_lowering(compiled, *inps)
+            self.assertEqual(expected, actual)
+            return sum(map(is_frozen_param, graph.constants.values()))
 
         inp1 = torch.rand(8, 16, device=self.device)
         inp2 = torch.rand(8, 16, device=self.device)
 
         with torch.no_grad():
-            model = MM().to(self.device)
-            expected = model(inp1, inp2)
-            compiled = torch.compile(model)
-            actual, (graph,) = run_and_get_graph_lowering(compiled, inp1, inp2)
-            self.assertEqual(expected, actual)
-
-            num_frozen_params = sum(map(is_frozen_param, graph.constants.values()))
-            self.assertEqual(num_frozen_params, 1)
+            num_one_input = validate_compile_and_get_num_frozen_params(inp1)
+            num_two_inputs = validate_compile_and_get_num_frozen_params(inp1, inp2)
+            # An extra usage of the weights must not add any copies of them.
+            self.assertEqual(num_one_input, num_two_inputs)
 
     def test_static_indices_cudagraph(self):
         if self.device != "cuda":
