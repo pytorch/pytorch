@@ -1323,10 +1323,23 @@ class CUDAGraphNode:
         self._copy_inputs_and_remove_from_src(self.reconstructed_inputs, new_inputs)
 
         # Copy sources can alias managed inputs; release them before checking deaths.
-        torch._check(
-            self._check_liveness(
+        dead = self._check_liveness(
+            self.expected_dead_indices_after_graph, self.path_weakrefs
+        )
+        if not dead:
+            # A tensor that died during recording can be kept alive by an
+            # uncollected reference cycle; collect before reporting it as live.
+            gc.collect()
+            dead = self._check_liveness(
                 self.expected_dead_indices_after_graph, self.path_weakrefs
-            ),
+            )
+            if dead:
+                log.debug(
+                    "gc.collect() freed an input that a reference cycle kept alive "
+                    "during cudagraph replay"
+                )
+        torch._check(
+            dead,
             lambda: "TODO: graph recording observed an input tensor deallocate during graph "
             " recording that did not occur during replay. Please file an issue.",
         )
