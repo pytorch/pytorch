@@ -114,6 +114,7 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
+    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -6340,15 +6341,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # tmp0 in the triton code is either a scalar, or single-element tensor
         # so if we emit tl.sum directly, it will only give 1 instead of RBLOCK * 1
         # To avoid this, we broadcast to the expected shape first.
-        value = self._map_tuple_or_scalar(
-            lambda v: self.cse.generate(
+        def broadcast_value(v: CSEVariable) -> CSEVariable:
+            if v.shape is not None and tuple(str(s) for s in v.shape) == value_shape:
+                return v
+            return self.cse.generate(
                 self.compute,
                 f"tl.broadcast_to({v}, {dense_size_str})",
                 dtype=v.dtype,
                 shape=value_shape,
-            ),
-            value,
-        )
+            )
+
+        value = self._map_tuple_or_scalar(broadcast_value, value)
 
         arg_index_reduction_types = ("argmax", "argmin")
         arg_value_reduction_types = ("argmax_value", "argmin_value")
@@ -6498,7 +6501,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
-            self.features.select_index_dtype()
+            self.get_index_dtype_as_torch_dtype()
             if reduction_type in arg_reduction_types
             else None
         )
@@ -6657,6 +6660,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dim,
                         dtype,
                     )
+                elif self.cooperative_reduction:
+                    saved_cse = self.cse
+                    self.cse = self.cse.scoped_copy()
+                    try:
+                        result_var = self.prepare_softmax_twopass_fallback(dtype, value)
+                    finally:
+                        self.cse = saved_cse
                 else:
                     # All data is loaded to register anyway, no need to do
                     # online softmax
@@ -6975,7 +6985,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peer_val = self.codegen_cooperative_reduction_peer_combine(
                     block_value_name, src_dtype, default
                 )
-                index_dtype = self.features.select_index_dtype()
+                index_dtype = self.get_index_dtype_as_torch_dtype()
                 peer_idx_input = f"{result_prefix}_bidx"
                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
@@ -8308,9 +8318,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": (
-                config.triton.enable_fp_fusion and not config.emulate_precision_casts
-            ),
+            "enable_fp_fusion": triton_fp_fusion_enabled(),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
