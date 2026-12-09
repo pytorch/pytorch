@@ -1874,6 +1874,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             *,
             prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
             all_reduce_comm: AllReduce = DefaultAllReduce(),
+            reduce_buffers_in_current_stream: bool = False,
         ):
             nonlocal reduce_scatter_streams
             reduce_scatter_streams.add(reduce_scatter_stream)
@@ -1894,6 +1895,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 force_sum_reduction_for_comms,
                 prepare_reduce_scatter_inputs=prepare_reduce_scatter_inputs,
                 all_reduce_comm=all_reduce_comm,
+                reduce_buffers_in_current_stream=reduce_buffers_in_current_stream,
             )
 
         with (

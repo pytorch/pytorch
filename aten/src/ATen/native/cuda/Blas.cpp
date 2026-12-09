@@ -343,10 +343,9 @@ static bool canUseAddmmCudaLtWithDistinctCAndD(
     return false;
   }
   // Match the existing cuBLASLt shape guard (k > 1, n > 1), and additionally
-  // exclude m == 1 as a defensive backstop: that is where cuBLASLt was seen to
-  // leave D unwritten for alpha == 0 and beta == 1, which is only correct while
-  // C has already been copied into D and the two pointers alias. The caller
-  // (addmm_out_cuda_impl) already excludes alpha == 0 from this path.
+  // exclude m == 1: on a degenerate row cuBLASLt may pick a kernel that leaves
+  // D unwritten, which is only correct while C has already been copied into D
+  // and the two pointers alias.
   return mat1.sizes()[0] > 1 && mat2.sizes()[0] > 1 && mat2.sizes()[1] > 1;
 #endif
 }
@@ -1130,7 +1129,9 @@ TORCH_IMPL_FUNC(addmv_out_cuda)(const Tensor &self, const Tensor &mat, const Ten
 Tensor& _int_mm_out_cuda(const Tensor& self, const Tensor& mat2, Tensor& result) {
   // NOTE: cuBLAS is currently broken for some combination of transposed inputs.
   check_mm_shapes(self, mat2, "_int_mm");
+#ifndef USE_ROCM
   TORCH_CHECK(self.size(0) > 16, "self.size(0) needs to be greater than 16, but got ", self.size(0));
+#endif
   TORCH_CHECK(self.size(1) > 0 && self.size(1) % 8 == 0, "self.size(1) needs to be greater than 0 and a multiple of 8, but got ", self.size(1));
   TORCH_CHECK(mat2.size(1) > 0 && mat2.size(1) % 8 == 0, "mat2.size(1) needs to be greater than 0 and a multiple of 8, but got ", mat2.size(1));
 
@@ -1141,6 +1142,10 @@ Tensor& _int_mm_out_cuda(const Tensor& self, const Tensor& mat2, Tensor& result)
   TORCH_CHECK(result.dim() == 2, "Expected result to be of dimension 2 but got ", result.dim());
 
   TORCH_CHECK(result.is_contiguous(), "Expected result to be contiguous.");
+
+  if (result.numel() == 0) {
+    return result;
+  }
 
   cublasCommonArgs args(self, mat2, result);
 

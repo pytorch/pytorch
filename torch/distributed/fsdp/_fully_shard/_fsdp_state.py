@@ -465,6 +465,23 @@ class FSDPState(_State):
                 # until backward. Release it at every non-finalized boundary so
                 # gradient accumulation does not retain the buffer.
                 self._comm_ctx.release_all_gather_state_on_current_stream()
+                if not manual_finalization:
+                    # With reduce_buffers_in_current_stream, a state also holds
+                    # temporaries such as the reduce output. Release it here so
+                    # the next forward does not keep them. Manual finalization
+                    # releases the states in finalize_backward.
+                    states = self._comm_ctx.reduce_scatter_states
+                    for rs_state in states:
+                        if (
+                            rs_state.param_group.reduce_buffers_in_current_stream
+                            and rs_state.event is not None
+                        ):
+                            rs_state.allocation_stream.wait_event(rs_state.event)
+                    states[:] = [
+                        rs_state
+                        for rs_state in states
+                        if not rs_state.param_group.reduce_buffers_in_current_stream
+                    ]
             self._state_ctx.post_backward_final_callback_queued = False
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:

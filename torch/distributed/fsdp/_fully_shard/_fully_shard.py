@@ -1225,6 +1225,9 @@ class FSDPModule:
         creates can reuse memory that the current stream freed, e.g.
         activations. FSDP holds these buffers until the current stream waits
         for the reduction to finish. CPU offload keeps them on FSDP's streams.
+        The sharded gradients then belong to the current stream: if you free
+        them on another stream, make the current stream wait on that stream
+        first.
 
         This helps when the sharded gradients are created after the activation
         peak, e.g. in eager mode with gradient accumulation and deferred

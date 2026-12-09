@@ -1269,6 +1269,24 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertEqual(out.dim(), 3)
             self.assertEqual(out.size(1), 2)
 
+    def test_to_copy_keeps_symbolic_sizes(self):
+        # bmm's out_dtype meta converts its output with .to(), which runs the
+        # C++ _to_copy kernel; it must not specialize symbolic sizes.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            u0_expr = u0.node.expr
+            u1_expr = u1.node.expr
+            a = torch.empty(4, u0, 8, dtype=torch.float16, device="cpu")
+            b = torch.empty(4, 8, u1, dtype=torch.float16, device="cpu")
+            out = torch.bmm(a, b, torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out.size(1).node.expr, u0_expr)
+        self.assertEqual(out.size(2).node.expr, u1_expr)
+        self.assertNotIn(u0_expr, shape_env.replacements)
+        self.assertNotIn(u1_expr, shape_env.replacements)
+
     def test_batch_tensor(self):
         x = torch.rand((3, 4, 5))
         b = _add_batch_dim(x, 0, 0)
@@ -2463,6 +2481,21 @@ def forward(self, x_1):
         self.assertEqual(out[1].dtype, eye.dtype)
         self.assertEqual(out[2].dtype, eye.dtype)
 
+    def test_out_overloads_return_out(self):
+        with FakeTensorMode():
+            x = torch.rand(4, 4)
+            y = torch.rand(2, 4)
+            out = torch.empty(4, 4)
+            copy_result = torch.ops.aten.copy.out(x, y[0], out=out)
+            scatter_result = torch.ops.aten.slice_scatter.out(x, y, out=out, start=2)
+            z = torch.rand(4, 4, dtype=torch.complex64)
+            # The math-bits fallback asserts that out= returns its cloned out.
+            conj_out = torch.empty_like(z).conj()
+            conj_result = torch.ops.aten.copy.out(z, z, out=conj_out)
+        self.assertIs(copy_result, out)
+        self.assertIs(scatter_result, out)
+        self.assertIs(conj_result, conj_out)
+
     @unittest.skipIf(
         TEST_ACCELERATOR, "Only execute when an accelerator is not present"
     )
@@ -2993,6 +3026,27 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             self.assertIs(maybe_get_fake_mode(z), mode)
             self.assertEqual(z.shape, x.shape)
 
+    @parametrize("op_name", ["upsample_bilinear2d", "upsample_trilinear3d"])
+    @parametrize("channels", [3, 15, 16])
+    @parametrize("align_corners", [False, True])
+    def test_upsample_channels_last_small_channels(
+        self, device, op_name, channels, align_corners
+    ):
+        spatial = (4, 5) if op_name == "upsample_bilinear2d" else (4, 5, 6)
+        memory_format = (
+            torch.channels_last if len(spatial) == 2 else torch.channels_last_3d
+        )
+        x = torch.randn(2, channels, *spatial, device=device).contiguous(
+            memory_format=memory_format
+        )
+        op = getattr(torch.ops.aten, op_name).default
+        args = ([3] * len(spatial), align_corners)
+        expected = op(x, *args)
+        with FakeTensorMode() as mode:
+            actual = op(mode.from_tensor(x), *args)
+        self.assertTrue(expected.is_contiguous(memory_format=memory_format))
+        self.checkMetaProps(expected, actual)
+
     def test_upsample_bilinear_small_channels(self, device):
         out = []
         mode = FakeTensorMode()
@@ -3047,6 +3101,28 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                 x = torch.empty(*spatial, 3, dtype=dtype, device=device)
                 x = x.movedim(-1, 0)[None]
                 out.append(op(x, *args))
+        self.checkMetaProps(out[0], out[1])
+
+    @parametrize(
+        "op_name",
+        [
+            "upsample_nearest1d",
+            "_upsample_nearest_exact1d",
+            "upsample_nearest2d",
+            "_upsample_nearest_exact2d",
+            "upsample_nearest3d",
+            "_upsample_nearest_exact3d",
+        ],
+    )
+    def test_upsample_nearest_empty_batch(self, device, op_name):
+        op = getattr(torch.ops.aten, op_name).default
+        spatial_rank = int(op_name[-2])
+        out = []
+        mode = FakeTensorMode()
+        for context in [contextlib.nullcontext, lambda: mode]:
+            with context():
+                x = torch.empty((0, 4) + (8,) * spatial_rank, device=device)
+                out.append(op(x, [4] * spatial_rank))
         self.checkMetaProps(out[0], out[1])
 
     @parametrize(
@@ -3176,7 +3252,8 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             copy1 = torch.ops.aten.copy.default(x1, x2)
             copy2 = torch.ops.aten.copy.default(x2, x1)
             out = torch.empty(4, device="cpu")
-            torch.ops.aten.copy.out(x1, x2, out=out)
+            copy3 = torch.ops.aten.copy.out(x1, x2, out=out)
+        self.assertIs(copy3, out)
         self.checkType(copy1, "cpu", (4,))
         self.checkType(copy2, self.device_type, (4,))
         self.checkType(out, "cpu", (4,))
@@ -3223,7 +3300,7 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             r3 = torch.ops.aten.slice_scatter.out(x1, y1, out=out, start=2)
         self.checkType(r1, "cpu", (4, 4))
         self.checkType(r2, self.device_type, (4, 4))
-        self.checkType(r3, "cpu", (4, 4))
+        self.assertIs(r3, out)
         self.checkType(out, "cpu", (4, 4))
 
     @unittest.skipIf(

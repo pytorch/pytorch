@@ -3490,6 +3490,34 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test(score_mod_scale, dtype, device=device)
 
     @supported_platform
+    @common_utils.parametrize("op", ["scatter", "index_put", "setitem", "index_fill"])
+    def test_captured_buffer_mutated_by_index_write(self, device, op):
+        # score_mod must read the mask after the write, not the zeros it started from
+        q, k, v = (torch.randn(1, 1, 2, 16, device=device) for _ in range(3))
+        idx = torch.tensor([[0, 1], [0, 1]], device=device)
+
+        def attention(q, k, v, idx):
+            mask = torch.zeros(2, 2, dtype=torch.bool, device=device)
+            rows = torch.arange(2, device=device)[:, None]
+            if op == "scatter":
+                mask = mask.scatter(-1, idx, True)
+            elif op == "index_put":
+                mask = mask.index_put((rows, idx), torch.tensor(True, device=device))
+            elif op == "setitem":
+                mask[rows, idx] = True
+            else:
+                mask = mask.index_fill(1, idx[0], True)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(mask[q_idx, kv_idx], score, -float("inf"))
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        expected = attention(q, k, v, idx)
+        actual = torch.compile(attention, fullgraph=True)(q, k, v, idx)
+        self.assertEqual(actual, expected, atol=5e-3, rtol=0)
+
+    @supported_platform
     @skip_on_cpu
     @dtypes(torch.float16)
     @dtypesIfCUDA(torch.float16)
@@ -3807,6 +3835,29 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         )
         torch.testing.assert_close(out_only, out_legacy, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(aux_lse.lse, lse_legacy, atol=1e-6, rtol=1e-6)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    def test_lse_only_backward(self, device):
+        # Differentiating only the logsumexp gives the backward grad_out=None.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+
+        def lse_sum(q, k, v):
+            _, aux = flex_attention(q, k, v, return_aux=AuxRequest(lse=True))
+            return aux.lse.sum()
+
+        inputs = [t.requires_grad_() for t in (q, k, v)]
+        grads = torch.autograd.grad(lse_sum(*inputs), inputs)
+        grads_compiled = torch.autograd.grad(
+            torch.compile(lse_sum, fullgraph=True)(*inputs), inputs
+        )
+        for grad, grad_compiled in zip(grads, grads_compiled):
+            self.assertEqual(grad_compiled, grad, atol=2e-2, rtol=2e-2)
+        self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
 
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,

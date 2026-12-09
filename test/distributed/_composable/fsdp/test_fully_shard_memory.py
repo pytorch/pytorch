@@ -17,6 +17,7 @@ from torch.distributed.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from torch.distributed.fsdp._fully_shard._fsdp_collectives import DefaultReduceScatter
 from torch.distributed.tensor import init_device_mesh, Shard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
@@ -503,6 +504,99 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
         for param in model.parameters():
             param.register_post_accumulate_grad_hook(optim_hook)
+
+    # This test is CUDA-specific because it relies on torch.cuda._sleep.
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
+    def test_grad_freed_by_hook_with_reduce_buffers_in_current_stream(self):
+        """A backward without hooks allocates the sharded gradients on the
+        current stream. In a later backward, a post-accumulate-grad hook frees
+        each gradient while a slow reduce-scatter still has to add into it. The
+        current stream must not reuse that memory before the add and the hook
+        finish."""
+        meshes = {
+            "fsdp": init_device_mesh(device_type.type, (2,)),
+            "hsdp_1x2": init_device_mesh(
+                device_type.type, (1, 2), mesh_dim_names=("replicate", "shard")
+            ),
+        }
+        self.run_subtests(
+            {"mesh_name": list(meshes)},
+            lambda mesh_name: self._test_grad_freed_by_hook(meshes[mesh_name]),
+        )
+
+    def _test_grad_freed_by_hook(self, mesh):
+        dim = 2048
+        sleep_cycles = int(100 * get_cycles_per_ms())
+        overwrite_numels: list[int] = []
+        kept: list[torch.Tensor] = []
+
+        class OverwriteFreedMemory(torch.autograd.Function):
+            # Stands in for the next layer's backward: allocates on the current
+            # stream, where a freed gradient block may be reused, and writes it
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                for numel in overwrite_numels:
+                    kept.append(torch.full((numel,), 777.0, device=grad.device))
+                return grad
+
+        class OverwriteModule(nn.Module):
+            def forward(self, x):
+                return OverwriteFreedMemory.apply(x)
+
+        class SlowReduceScatter(DefaultReduceScatter):
+            def __call__(self, *args, **kwargs):
+                torch.cuda._sleep(sleep_cycles)
+                return super().__call__(*args, **kwargs)
+
+        def run(with_hooks: bool) -> dict[str, torch.Tensor]:
+            torch.manual_seed(0)
+            layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
+            model = nn.Sequential(
+                layers[0], OverwriteModule(), layers[1], OverwriteModule(), layers[2]
+            ).to(device_type)
+            for layer in layers:
+                fully_shard(layer, mesh=mesh)
+            fully_shard(model, mesh=mesh)
+            model.set_reduce_buffers_in_current_stream(True)
+            for module in (*layers, model):
+                module.set_custom_reduce_scatter(SlowReduceScatter())
+            torch.manual_seed(1 + self.rank)
+            inputs = [torch.randn(32, dim, device=device_type) for _ in range(2)]
+            model(inputs[0]).sum().backward()
+            torch.cuda.synchronize()
+            grads: dict[str, torch.Tensor] = {}
+            if with_hooks:
+
+                def make_hook(name):
+                    def hook(param):
+                        grads[name] = param.grad.to_local().clone()
+                        param.grad = None
+
+                    return hook
+
+                for name, param in model.named_parameters():
+                    param.register_post_accumulate_grad_hook(make_hook(name))
+                overwrite_numels.append(
+                    layers[2].weight.grad.to_local().untyped_storage().nbytes() // 4
+                )
+            model(inputs[1]).sum().backward()
+            torch.cuda.synchronize()
+            overwrite_numels.clear()
+            kept.clear()
+            if not with_hooks:
+                for name, param in model.named_parameters():
+                    grads[name] = param.grad.to_local().clone()
+            return grads
+
+        expected = run(with_hooks=False)
+        actual = run(with_hooks=True)
+        for name, grad in expected.items():
+            self.assertEqual(actual[name], grad, msg=f"{name} differs")
 
 
 class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):

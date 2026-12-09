@@ -723,6 +723,21 @@ def foreach_reduce(
         getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", None)
         for fsdp_param in fsdp_params
     )
+    # A backward without hooks can allocate the sharded gradients on the current
+    # stream. A hook can then free one while the comm stream still adds into it,
+    # so the returned state holds them. See Note [Reduce buffers on the current
+    # stream].
+    held_grads = (
+        [
+            cast(DTensor, fsdp_param.sharded_param.grad)._local_tensor
+            for fsdp_param in fsdp_params
+            if fsdp_param.sharded_param.grad is not None
+        ]
+        if reduce_buffers_in_current_stream
+        and has_grad_hooks
+        and not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
+        else []
+    )
     if (
         world_size == 1
         and all_reduce_group is None
@@ -745,6 +760,7 @@ def foreach_reduce(
             device,
             div_factors,
             reduce_buffers_in_current_stream and not has_grad_hooks,
+            held_grads,
         )
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -790,6 +806,9 @@ def foreach_reduce(
     #   holds the copies when they become the gradients (all grads None, no
     #   post-accumulate-grad hooks), since holding a temporary until the
     #   group's next post_backward costs memory.
+    # - With post-accumulate-grad hooks, the ReduceScatterState holds the
+    #   existing sharded gradients, which an earlier backward may have allocated
+    #   on the current stream, until the hooks finish.
     # CPU offload keeps all of them on the comm streams.
     on_current_stream = reduce_buffers_in_current_stream and not any(
         fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
@@ -984,6 +1003,9 @@ def foreach_reduce(
     if held_by_reduce_scatter_state:
         held_buffers = [reduce_scatter_input, reduce_output, *sharded_grads]
         reduce_scatter_event = post_reduce_event
+    elif held_grads:
+        held_buffers = [reduce_scatter_input, *held_grads]
+        reduce_scatter_event = post_reduce_event
     elif reduce_output is reduce_scatter_input and all_reduce_input is None:
         reduce_scatter_event = post_reduce_event
     if held_by_all_reduce_state and copies_on_current_stream:
@@ -1007,6 +1029,7 @@ def _reduce_single_rank(
     device: torch.device,
     div_factors: list[float],
     casts_on_current_stream: bool,
+    held_grads: list[torch.Tensor],
 ) -> tuple[
     list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
 ]:
@@ -1016,7 +1039,7 @@ def _reduce_single_rank(
     divisions of the buffered path, so the results match it bitwise. Returns the
     reduce-dtype copies of the gradients, which the reduce-scatter stream reads,
     and with ``casts_on_current_stream`` the casts, in place of the
-    reduce-scatter input.
+    reduce-scatter input. The returned buffers also include ``held_grads``.
     """
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -1029,7 +1052,7 @@ def _reduce_single_rank(
     unsharded_grads.clear()
     # See Note [Reduce buffers on the current stream]: with
     # casts_on_current_stream, the returned state holds the casts
-    held_buffers = list(reduce_grads)
+    held_buffers = [*reduce_grads, *held_grads]
     reduce_scatter_stream.wait_stream(current_stream)
     with device_handle.stream(reduce_scatter_stream):
         for fsdp_param, reduce_grad in zip(fsdp_params, reduce_grads):
@@ -1102,6 +1125,11 @@ def _copy_to_new_buffer(
     """Copies ``tensor`` into a buffer allocated from ``allocation_stream``'s
     pool. See Note [Reduce buffers on the current stream]."""
     device_handle = _get_device_handle(tensor.device.type)
+    current_stream = device_handle.current_stream()
+    if current_stream != allocation_stream:
+        # Code between the caller's wait and here, e.g. an all-reduce hook, can
+        # enqueue work on the allocation stream that frees a block this reuses
+        current_stream.wait_stream(allocation_stream)
     with device_handle.stream(allocation_stream):
         new_tensor = torch.empty(
             tensor.size(), dtype=dtype or tensor.dtype, device=tensor.device

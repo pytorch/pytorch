@@ -137,17 +137,14 @@ bool gemm_and_bias(
     // Pass a non-null c_ptr to compute D = alpha * A @ B + beta * C with C and D
     // at distinct addresses, which avoids having to copy C into D first.
     // c_ptr and bias are mutually exclusive (asserted): a bias is applied by the
-    // epilogue with beta == 0, or is itself the C operand in the Split-K
-    // workaround in CUDABlas.cpp, so there is no C operand to point elsewhere. The
+    // epilogue with beta == 0, so there is no C operand to point elsewhere. The
     // two live in one function because everything around the operands -- the
     // reduction-scheme masks, SM carveout, alignment preferences and heuristic
     // selection -- is identical, and duplicating it drifts.
     // c_ld is the leading dimension of C, which need not match result_ld: C and
     // D are separate tensors and may be padded differently.
-    // beta is ignored when a bias is supplied: the epilogue applies the bias
-    // and the GEMM accumulates with beta == 0. The one exception is the
-    // fp16/bf16 Split-K workaround, which adds the bias as a C operand scaled
-    // by beta, and is therefore only used when beta == 1.
+    // beta is ignored when a bias is supplied, since the epilogue applies the
+    // bias and the GEMM accumulates with beta == 0.
     const C_Dtype* c_ptr = nullptr,
     int64_t c_ld = 0,
     at::opmath_type<Dtype> beta = 1);
