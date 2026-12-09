@@ -471,6 +471,11 @@ force_fuse_int_mm_with_mul = False
 # (may improve perf at the cost of accuracy for some models).
 keep_addmm_fused_for_half_dtypes = True
 
+# Rewrite relu and tanh-approximated gelu of addmm into _addmm_activation, which
+# fuses the activation into the cuBLASLt epilogue on CUDA. Off in fbcode until
+# it is evaluated internally.
+fuse_addmm_activation = not is_fbcode()
+
 use_mixed_mm: bool = Config(
     default=True, deprecated=True, deprecation_message="does not do anything"
 )

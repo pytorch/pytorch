@@ -66,6 +66,7 @@ from ..pattern_matcher import (
     CallFunctionVarArgs,
     filter_nodes,
     fwd_only,
+    gen_register_replacement,
     get_arg_value,
     get_mutation_region_id,
     Ignored,
@@ -1154,6 +1155,123 @@ def decompose_scan_to_while_loop(gm: torch.fx.GraphModule):
         raise AssertionError("scan is not lowered to while_loop")
 
 
+@functools.cache
+def register_addmm_activation_fusions():
+    """
+    Rewrite relu and tanh-approximated gelu of addmm, as nn.Linear produces it
+    for any input rank, into _addmm_activation, which fuses the activation into
+    the cuBLASLt epilogue.
+    """
+
+    def is_valid_addmm_activation_fusion(match: Match) -> bool:
+        if not config.fuse_addmm_activation:
+            return False
+
+        # Exclude ROCm
+        if torch.version.hip:
+            return False
+
+        # Leave the GEMM to autotuning or to native matmul codegen
+        if config.max_autotune or config.max_autotune_gemm:
+            return False
+        if config.triton.native_matmul:
+            return False
+
+        # See Note [Preserving FlexGEMM body GEMMs]
+        if any(node.meta.get(_PRESERVE_FLEX_GEMM_GEMM_OP) for node in match.nodes):
+            return False
+
+        inp = match.kwargs["inp"].meta["val"]
+
+        if not inp.is_cuda:
+            return False
+
+        # Restrict to reduced precision GEMMs (fp16, bf16 and TF32). For fp32 without
+        # TF32, cuBLASLt picks slower kernels with the epilogue than cuBLAS does for a
+        # plain mm, and runs gelu as a separate kernel.
+        if inp.dtype == torch.float32:
+            if torch.backends.cuda.matmul.fp32_precision != "tf32":
+                return False
+        elif inp.dtype not in (torch.float16, torch.bfloat16):
+            return False
+
+        # addmm goes through the cuBLASLt interface, which fuses the activation, only
+        # when beta == 1. This can be relaxed once the non-Lt path is retired.
+        if match.kwargs["beta"] != 1:
+            return False
+
+        output = match.output_node()
+        # The reduced precision gelu pattern does not constrain the dtypes it casts to
+        if output.meta["val"].dtype != inp.dtype:
+            return False
+
+        return not all(
+            is_pointwise_use(use, lambda target: torch.Tag.reduction in target.tags)
+            for use in output.users
+        )
+
+    beta_alpha_workaround = {"beta": 1.3, "alpha": 1.2}
+
+    def addmm_nd(op, inp, x, m2, **kwargs):
+        # nn.Linear calls addmm directly on 2-D input and otherwise wraps it into
+        # the flatten and unflatten of _flatten_nd_linear. Every match is retraced
+        # with its own shapes, so reshapes other than exactly these do not match.
+        if x.dim() == 2:
+            return op(inp, x, m2, **kwargs)
+        out = op(inp, x.view(math.prod(x.shape[:-1]), x.shape[-1]), m2, **kwargs)
+        return out.view(*x.shape[:-1], out.shape[-1])
+
+    def addmm_relu_pattern(inp, x, m2, beta, alpha):
+        return aten.relu(addmm_nd(aten.addmm, inp, x, m2, beta=beta, alpha=alpha))
+
+    def addmm_gelu_pattern(inp, x, m2, beta, alpha):
+        out = addmm_nd(aten.addmm, inp, x, m2, beta=beta, alpha=alpha)
+        return aten.gelu(out, approximate="tanh")
+
+    def addmm_relu_replacement(inp, x, m2, beta, alpha):
+        return addmm_nd(aten._addmm_activation, inp, x, m2, beta=beta, alpha=alpha)
+
+    def addmm_gelu_replacement(inp, x, m2, beta, alpha):
+        return addmm_nd(
+            aten._addmm_activation, inp, x, m2, beta=beta, alpha=alpha, use_gelu=True
+        )
+
+    def fwd_only_with_reshapes(*args, **kwargs):
+        # Post-grad passes run after view_to_reshape
+        gm = fwd_only(*args, **kwargs)
+        view_to_reshape(gm)
+        gm.recompile()
+        return gm
+
+    # For reduced precision inputs Inductor decomposes gelu with an upcast to
+    # float32, so it needs its own pattern. relu is not decomposed.
+    for (pattern, replacement, dtype), x_shape in itertools.product(
+        (
+            (addmm_relu_pattern, addmm_relu_replacement, torch.float),
+            (addmm_gelu_pattern, addmm_gelu_replacement, torch.float),
+            (addmm_gelu_pattern, addmm_gelu_replacement, torch.half),
+        ),
+        ((4, 2), (2, 2, 2)),
+    ):
+        half = "_half" if dtype == torch.half else ""
+        nd = "_nd" if len(x_shape) > 2 else ""
+        args = [torch.empty(s, dtype=dtype) for s in ((3,), x_shape, (2, 3))]
+        gen_register_replacement(
+            pattern.__name__ + half + nd,
+            # pyrefly: ignore [bad-argument-type]
+            pattern,
+            # pyrefly: ignore [bad-argument-type]
+            replacement,
+            args,
+            # pyrefly: ignore [bad-argument-type]
+            trace_fn=fwd_only_with_reshapes,
+            # pyrefly: ignore [bad-argument-type]
+            pass_dicts=pass_patterns[1],
+            extra_check=is_valid_addmm_activation_fusion,
+            scalar_workaround=beta_alpha_workaround,
+        )
+
+
 @init_once_fakemode
 def lazy_init(input_device: torch.device | None = None):
     if torch._C._has_mkldnn:
@@ -1182,6 +1300,8 @@ def lazy_init(input_device: torch.device | None = None):
         pass_dicts=pass_patterns[1],
         extra_check=prepare_softmax_extra_check,
     )
+
+    register_addmm_activation_fusions()
 
 
 def reorder_for_locality(graph: torch.fx.Graph):

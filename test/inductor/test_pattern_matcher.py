@@ -47,7 +47,12 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, xfailIfSM89
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
+    tf32_enabled,
+    tf32_off,
+    xfailIfSM89,
+)
 from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -2482,6 +2487,183 @@ class TestPatternMatcher(TestCase):
         # compiled should not be significantly worse than eager
         self.assertLessEqual(compiled_err, 3.0 * eager_err + 1e-4)
 
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    @parametrize("activation", ("relu", "gelu_tanh", "gelu"))
+    # float16 stands in for bfloat16, which has the same gelu decomposition
+    @parametrize("dtype", (torch.float32, torch.float16))
+    @parametrize("explicit_kwargs", (False, True))
+    @inductor_config.patch(fuse_addmm_activation=True)
+    def test_addmm_activation_fusion(self, activation, dtype, explicit_kwargs):
+        # cuBLASLt has epilogues for relu and tanh-approximated gelu, not exact gelu
+        act, fusable = {
+            "relu": (F.relu, True),
+            "gelu_tanh": (lambda x: F.gelu(x, approximate="tanh"), True),
+            "gelu": (F.gelu, False),
+        }[activation]
+        # Matching must not depend on alpha and beta being passed explicitly
+        kwargs = {"alpha": 0.8, "beta": 1.0} if explicit_kwargs else {}
+
+        def f(inp, m1, m2):
+            return act(torch.addmm(inp, m1, m2, **kwargs))
+
+        args = (
+            torch.rand(4, device=GPU_TYPE, dtype=dtype),
+            torch.rand(3, 2, device=GPU_TYPE, dtype=dtype),
+            torch.rand(2, 4, device=GPU_TYPE, dtype=dtype),
+        )
+        # fp32 is only rewritten with TF32
+        with tf32_enabled():
+            actual, code = run_and_get_code(torch.compile(f), *args)
+            expected = f(*args)
+        # Eager rounds the fp16 addmm result before the activation and the epilogue
+        # does not, and TF32 kernels may round their inputs differently
+        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
+        self.assertEqual("_addmm_activation" in code[0], fusable)
+
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    @parametrize("activation", ("relu", "gelu_tanh"))
+    @parametrize("dtype", (torch.float32, torch.float16))
+    @parametrize("x_shape", ((2, 3, 4), (2, 1, 3, 4)))
+    @parametrize("dynamic", (False, True))
+    @inductor_config.patch(fuse_addmm_activation=True)
+    def test_linear_nd_activation_fusion(self, activation, dtype, x_shape, dynamic):
+        # nn.Linear flattens N-D input for addmm and unflattens the result
+        act = {
+            "relu": F.relu,
+            "gelu_tanh": lambda x: F.gelu(x, approximate="tanh"),
+        }[activation]
+
+        def f(x, w, b):
+            return act(F.linear(x, w, b))
+
+        args = (
+            torch.rand(x_shape, device=GPU_TYPE, dtype=dtype),
+            torch.rand(5, 4, device=GPU_TYPE, dtype=dtype),
+            torch.rand(5, device=GPU_TYPE, dtype=dtype),
+        )
+        with tf32_enabled():
+            actual, code = run_and_get_code(torch.compile(f, dynamic=dynamic), *args)
+            expected = f(*args)
+        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
+        self.assertIn("_addmm_activation", code[0])
+
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    @parametrize("case", ("bmm", "baddbmm", "matmul", "non_contiguous", "other_view"))
+    def test_addmm_activation_fusion_needs_linear_addmm(self, case):
+        # Only addmm has an activation epilogue, and only nn.Linear's own flatten
+        # and unflatten around it are matched
+        B, S, K, N = 2, 3, 4, 5
+
+        def f(x, w, b):
+            if case == "bmm":
+                y = torch.bmm(x, w.t().expand(B, K, N)) + b
+            elif case == "baddbmm":
+                y = torch.baddbmm(b, x, w.t().expand(B, K, N))
+            elif case == "matmul":
+                y = x @ w.t() + b
+            elif case == "non_contiguous":
+                # nn.Linear uses matmul and add instead of addmm here
+                y = F.linear(x.transpose(0, 1), w, b)
+            else:
+                # addmm, but unflattened to a different shape
+                y = torch.addmm(b, x.view(-1, K), w.t()).view(S, B, N)
+            return F.relu(y)
+
+        args = (
+            torch.rand(B, S, K, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(N, K, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(N, device=GPU_TYPE, dtype=torch.float16),
+        )
+        actual, code = run_and_get_code(torch.compile(f), *args)
+        self.assertEqual(actual, f(*args))
+        self.assertNotIn("_addmm_activation", code[0])
+
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    def test_addmm_activation_fusion_keeps_dtype(self):
+        # Matches the reduced precision gelu pattern, but _addmm_activation would
+        # return float16 rather than float64
+        def f(inp, m1, m2):
+            y = torch.addmm(inp, m1, m2).float()
+            return F.gelu(y, approximate="tanh").double()
+
+        args = (
+            torch.rand(4, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(3, 2, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(2, 4, device=GPU_TYPE, dtype=torch.float16),
+        )
+        actual, code = run_and_get_code(torch.compile(f), *args)
+        self.assertEqual(actual, f(*args))
+        self.assertNotIn("_addmm_activation", code[0])
+
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    def test_addmm_activation_fusion_needs_beta_one(self):
+        def f(inp, m1, m2):
+            return F.relu(torch.addmm(inp, m1, m2, beta=0.5))
+
+        args = (
+            torch.rand(4, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(3, 2, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(2, 4, device=GPU_TYPE, dtype=torch.float16),
+        )
+        actual, code = run_and_get_code(torch.compile(f), *args)
+        self.assertEqual(actual, f(*args))
+        self.assertNotIn("_addmm_activation", code[0])
+
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    @parametrize("dtype", (torch.float32, torch.float64))
+    def test_addmm_activation_fusion_needs_reduced_precision(self, dtype):
+        # Without TF32, fp32 is not rewritten, and neither is fp64
+        def f(inp, m1, m2):
+            return F.relu(torch.addmm(inp, m1, m2))
+
+        args = (
+            torch.rand(4, device=GPU_TYPE, dtype=dtype),
+            torch.rand(3, 2, device=GPU_TYPE, dtype=dtype),
+            torch.rand(2, 4, device=GPU_TYPE, dtype=dtype),
+        )
+        with tf32_off():
+            actual, code = run_and_get_code(torch.compile(f), *args)
+            self.assertEqual(actual, f(*args))
+        self.assertNotIn("_addmm_activation", code[0])
+
+    @unittest.skipIf(
+        GPU_TYPE != "cuda" or torch.version.hip, "cuBLASLt epilogues are CUDA-only"
+    )
+    @parametrize(
+        "config_patch",
+        (
+            subtest({"fuse_addmm_activation": False}, name="opt_out"),
+            subtest({"max_autotune_gemm": True}, name="max_autotune_gemm"),
+            subtest({"triton.native_matmul": True}, name="native_matmul"),
+        ),
+    )
+    def test_addmm_activation_fusion_skipped(self, config_patch):
+        # The fusion can be turned off, and must not take the GEMM away from
+        # autotuning or native matmul
+        def f(inp, m1, m2):
+            return F.relu(torch.addmm(inp, m1, m2))
+
+        args = (
+            torch.rand(4, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(3, 2, device=GPU_TYPE, dtype=torch.float16),
+            torch.rand(2, 4, device=GPU_TYPE, dtype=torch.float16),
+        )
+        with inductor_config.patch(config_patch):
+            _, code = run_and_get_code(torch.compile(f), *args)
+        self.assertNotIn("_addmm_activation", code[0])
+
     def test_addmm_alpha_beta_with_pointwise(self):
         # Test that addmm with alpha/beta != 1 is unfused correctly with pointwise ops
         # See https://github.com/pytorch/pytorch/issues/167313
@@ -2521,12 +2703,13 @@ class TestPatternMatcher(TestCase):
 
     def test_serialized_patterns_up_to_date(self):
         import torch.utils._pytree as pytree
-        from torch._inductor.fx_passes import joint_graph
+        from torch._inductor.fx_passes import joint_graph, post_grad
         from torch._inductor.pattern_matcher import _known_precompiled_patterns
 
         # Ensure the patterns are loaded
         os.environ.pop("PYTORCH_GEN_PATTERNS", None)
         joint_graph.lazy_init()
+        post_grad.lazy_init()
 
         with torch._subclasses.FakeTensorMode() as mode:
             for precompiled in _known_precompiled_patterns:
