@@ -5055,8 +5055,9 @@ class SIMDScheduling(BaseScheduling):
         - V.graph records the buffers the kernel no longer writes, e.g. intermediates
           that stay in registers, so later code does not allocate or free them.
         This must happen once per launch: when a combo kernel is built in an int32 and
-        an int64 version, both are built first, and this runs once, with the int32
-        version, whose memory the wrapper plans as for a single kernel (see
+        an int64 version, both are built first, and this runs once (for a combo
+        kernel, once per sub-kernel), with the int32 version, whose memory the wrapper
+        plans as for a single kernel (see
         ConditionalMultiKernel.branch_buffers for what the int64 version allocates
         in its branch)."""
         if not only_gen_src_code:
