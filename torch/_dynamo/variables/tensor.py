@@ -36,10 +36,12 @@ import torch.random
 from torch import sym_float, sym_int
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import compiled_autograd
+from torch._guards import ReconstructionStatus
 from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
 )
+from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental.symbolic_shapes import (
     guard_scalar,
@@ -406,12 +408,12 @@ class TensorVariable(VariableTracker):
         *VariableTracker._nonvar_fields,
     }
 
-    def can_reconstruct_value(
+    def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         if type(self) is TensorVariable and isinstance(self.proxy, torch.fx.Proxy):
-            return True
-        return None
+            return ReconstructionStatus.PROVEN
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen) -> str:
         if id(self.proxy) in codegen.graph_outputs:
@@ -1107,7 +1109,7 @@ class TensorVariable(VariableTracker):
             size_len = len(size_var.items)
         # Ensure we don't unpack a scalar tensor.
         if size_len == 0:
-            raise AssertionError("Can't unpack scalar tensors.")
+            raise_type_error(tx, "iteration over a 0-d tensor")
 
         if self.valid_size():
             length = self.size[0]
@@ -1387,7 +1389,16 @@ class TensorVariable(VariableTracker):
             return None
 
         source = TensorPropertySource(self.source, TensorProperty.STORAGE_OFFSET)
-        install_guard(source.make_guard(GuardBuilder.EQUALS_MATCH))
+        install_guard(
+            source.make_guard(GuardBuilder.EQUALS_MATCH),
+            recompile_hint=(
+                "Dynamo guards this tensor's storage offset because it "
+                "traced a storage_offset() call whose result may affect "
+                "calculations or control flow. Even empty views can have "
+                "different offsets if their slices start at different "
+                "positions, so a later empty view can fail this guard."
+            ),
+        )
         return ConstantVariable.create(storage_offset, source=source)
 
     def _method_size_stride(
@@ -2858,10 +2869,10 @@ class TensorVariable(VariableTracker):
         input_node = self.as_proxy().node
         if input_node.op == "placeholder":
             ev = input_node.meta.get("example_value")
-            if ev is not None and hasattr(ev, "fake_mode"):
+            if is_fake_tensor(ev):
                 from torch._subclasses.fake_impls import fast_detach
 
-                snapshot = fast_detach(ev.fake_mode, ev)
+                snapshot = fast_detach(maybe_get_fake_mode(ev), ev)
                 tx.output._shallow_copy_placeholder_snapshots.setdefault(
                     input_node, snapshot
                 )
@@ -3251,19 +3262,23 @@ class SymNodeVariable(VariableTracker):
         *VariableTracker._nonvar_fields,
     }
 
-    def can_reconstruct_value(
+    def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         if type(self) is not SymNodeVariable or not isinstance(
             self.proxy, torch.fx.Proxy
         ):
-            return None
+            return ReconstructionStatus.UNKNOWN
         if (
             codegen.graph_output_var is None
             and not codegen.reconstruction_graph_outputs
         ):
-            return None
-        return True if type(self.sym_num) in (torch.SymInt, torch.SymBool) else None
+            return ReconstructionStatus.UNKNOWN
+        return (
+            ReconstructionStatus.PROVEN
+            if type(self.sym_num) in (torch.SymInt, torch.SymBool)
+            else ReconstructionStatus.UNKNOWN
+        )
 
     def debug_repr(self) -> str:
         return repr(self.sym_num)
