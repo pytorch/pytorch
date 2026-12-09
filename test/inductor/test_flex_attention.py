@@ -7163,6 +7163,83 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(out_eager, out_compiled, atol=3e-3, rtol=2e-3)
 
     @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps  # no backward
+    def test_direct_hops_dynamic_kv_heads(self, device):
+        # Direct HOP calls skip the public API's mark_static on the head dims, so
+        # automatic dynamic shapes make Hkv symbolic after the first recompile.
+        # GQA_SHARED_HEADS is a template constexpr and must still be a concrete int.
+        kernel_options = {
+            "BACKEND": "AUTO",
+            "PRESCALE_QK": False,
+            "ROWS_GUARANTEED_SAFE": False,
+            "BLOCKS_ARE_CONTIGUOUS": False,
+            "WRITE_DQ": True,
+            "OUTPUT_LOGSUMEXP": True,
+            "OUTPUT_MAX": False,
+        }
+        kv_len = 256
+        scale = 0.125
+
+        def fwd(q, k, v, block_mask):
+            return flex_attention_hop(
+                q, k, v, _identity, block_mask, scale, kernel_options
+            )[:2]
+
+        def bwd(q, k, v, out, lse, grad_out, block_mask):
+            return torch.ops.higher_order.flex_attention_backward(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad_out,
+                None,
+                _identity,
+                None,
+                block_mask,
+                scale,
+                kernel_options,
+                (),
+                (),
+            )[:3]
+
+        # q_len=64 is decode-eligible: decode runs while the GQA ratio is static and
+        # falls back to the main template once Hkv (and so the ratio) is symbolic.
+        q_len = 64
+        block_mask = create_block_mask(
+            _causal_mask, 1, None, q_len, kv_len, device=device
+        ).as_tuple()
+        fwd_counter = CompileCounterWithBackend("inductor")
+        bwd_counter = CompileCounterWithBackend("inductor")
+        fwd_compiled = torch.compile(fwd, backend=fwd_counter, fullgraph=True)
+        bwd_compiled = torch.compile(bwd, backend=bwd_counter, fullgraph=True)
+        for kv_heads in (8, 4, 2):
+            q = torch.randn(2, 8, q_len, 64, device=device)
+            k, v = (
+                torch.randn(2, kv_heads, kv_len, 64, device=device) for _ in range(2)
+            )
+            grad_out = torch.randn_like(q)
+            with torch.no_grad(), temp_float32_matmul_precision("highest"):
+                out, lse = fwd(q, k, v, block_mask)
+                self.assertEqual(
+                    fwd_compiled(q, k, v, block_mask),
+                    (out, lse),
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+                self.assertEqual(
+                    bwd_compiled(q, k, v, out, lse, grad_out, block_mask),
+                    bwd(q, k, v, out, lse, grad_out, block_mask),
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+        # Hkv=8 compiles statically; Hkv=4 makes Hkv symbolic and guards on the
+        # ratio 2, so Hkv=2 (ratio 4) must recompile rather than reuse that kernel.
+        self.assertEqual(fwd_counter.frame_count, 3)
+        self.assertEqual(bwd_counter.frame_count, 3)
+
+    @supported_platform
     def test_dynamic_shapes_with_max_autotune(self, device):
         make_tensor = functools.partial(
             torch.ones,
