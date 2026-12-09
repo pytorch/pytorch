@@ -574,7 +574,7 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
                 "coordinate_descent_tuning": True,
                 "worker_start_method": method,
                 "triton.reduction_loop_unroll_factor": 8,
-                "triton.reduction_loop_unroll_max_loads": 3,
+                "triton._reduction_loop_unroll_max_loads": 3,
             }
         ):
             shutdown_compile_workers()

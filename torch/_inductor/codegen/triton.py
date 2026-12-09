@@ -8086,20 +8086,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self, tree: IterationRangesRoot, partitioned: bool, /
     ) -> str:
         """
-        Unroll hint for the innermost reduction loop. When the block does not
-        divide a static reduction size, Triton cannot prove the loop's bounds
-        mask is always true, the compiled loop stays rolled once it is long
-        enough (with Triton 3.8 and 3.9, from about 18 iterations of
-        R0_BLOCK=1024 with 8 warps), and a small tile then leaves each thread
-        with a single load in flight. The condition is
-        a constexpr, so configs whose block divides the size keep LLVM's own
-        unrolling, large tiles, which already issue several loads per thread,
-        are left alone, and loops with fewer than `factor` full blocks are not
-        unrolled. Loops without loads or with more than
-        reduction_loop_unroll_max_loads loads per iteration get no hint, and loops that update welford
-        accumulators use at most reduction_loop_unroll_welford_factor (and so
-        need only that many full blocks), because unrolling them further raises
-        register pressure more than it helps.
+        Unroll hint for the innermost reduction loop. When the block
+        does not divide a static reduction size, Triton cannot prove the
+        loop's bounds mask is always true, the compiled loop stays
+        rolled once it is long enough (with Triton 3.8 and 3.9, from
+        about 18 iterations of R0_BLOCK=1024 with 8 warps), and a small
+        tile then leaves each thread with a single load in flight. The
+        condition is a constexpr, so configs whose block divides the
+        size keep LLVM's own unrolling, large tiles, which already issue
+        several loads per thread, are left alone, and loops with fewer
+        than `factor` full blocks are not unrolled. Loops without loads
+        or with more than _reduction_loop_unroll_max_loads loads per
+        iteration get no hint, and loops that update welford
+        accumulators use at most _reduction_loop_unroll_welford_factor
+        (and so need only that many full blocks), because unrolling them
+        further raises register pressure more than it helps.
         """
         factor = config.triton.reduction_loop_unroll_factor
         # Partitioned (cooperative and split-as-grid) reductions are excluded for
@@ -8115,11 +8116,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or get_triton_version() < (3, 3)
             # Without loads there is no load latency for unrolling to hide.
             or self.num_loop_loads == 0
-            or self.num_loop_loads > config.triton.reduction_loop_unroll_max_loads
+            or self.num_loop_loads > config.triton._reduction_loop_unroll_max_loads
         ):
             return ""
         if self.loop_has_welford:
-            factor = min(factor, config.triton.reduction_loop_unroll_welford_factor)
+            factor = min(factor, config.triton._reduction_loop_unroll_welford_factor)
             if factor <= 1:
                 return ""
         numel = V.graph.sizevars.simplify(tree.numel)

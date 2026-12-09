@@ -454,7 +454,7 @@ class TestCodegenTriton(InductorTestCase):
                     {
                         "split_reductions": False,
                         "triton.reduction_loop_unroll_factor": factor,
-                        "triton.reduction_loop_unroll_max_loads": 3,
+                        "triton._reduction_loop_unroll_max_loads": 3,
                         # One config, so that the launched one is known.
                         "max_autotune": False,
                         "max_autotune_pointwise": False,
@@ -491,7 +491,7 @@ class TestCodegenTriton(InductorTestCase):
             "triton.tile_reductions": True,
             "triton.prefer_nd_tiling": True,
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_factor_innermost_loop_only(self):
@@ -514,7 +514,7 @@ class TestCodegenTriton(InductorTestCase):
         {
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_max_loads(self):
@@ -558,7 +558,7 @@ class TestCodegenTriton(InductorTestCase):
         {
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
             # Two loops over the row, as with online softmax.
             "online_softmax": True,
         }
@@ -585,7 +585,7 @@ class TestCodegenTriton(InductorTestCase):
         {
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_welford_factor(self):
@@ -593,12 +593,12 @@ class TestCodegenTriton(InductorTestCase):
             return torch.var_mean(x, dim=1)
 
         # The var_mean loop updates welford accumulators, so its factor is
-        # capped by reduction_loop_unroll_welford_factor.
+        # capped by _reduction_loop_unroll_welford_factor.
         x = torch.randn(64, 17920, device=GPU_TYPE)
         for welford_factor in (4, 1):
             torch._dynamo.reset()
             with inductor_config.patch(
-                {"triton.reduction_loop_unroll_welford_factor": welford_factor}
+                {"triton._reduction_loop_unroll_welford_factor": welford_factor}
             ):
                 actual, codes = run_and_get_code(torch.compile(fn), x)
             self.assertEqual(actual, fn(x), atol=1e-4, rtol=1e-4)
@@ -618,8 +618,8 @@ class TestCodegenTriton(InductorTestCase):
     @inductor_config.patch(
         {
             "split_reductions": False,
-            "triton.reduction_loop_unroll_max_loads": 3,
-            "triton.reduction_loop_unroll_welford_factor": 4,
+            "triton._reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_welford_factor": 4,
         }
     )
     def test_reduction_loop_unroll_welford_factor_per_loop(self):
@@ -662,7 +662,7 @@ class TestCodegenTriton(InductorTestCase):
         for max_loads in (3, 4):
             torch._dynamo.reset()
             with inductor_config.patch(
-                {"triton.reduction_loop_unroll_max_loads": max_loads}
+                {"triton._reduction_loop_unroll_max_loads": max_loads}
             ):
                 actual, codes = run_and_get_code(torch.compile(fn), *xs)
             self.assertEqual(actual, fn(*xs), atol=1e-3, rtol=1e-4)
@@ -681,7 +681,7 @@ class TestCodegenTriton(InductorTestCase):
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
             "triton.force_cooperative_reductions": True,
         }
     )
@@ -703,7 +703,7 @@ class TestCodegenTriton(InductorTestCase):
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
             "triton.cooperative_reductions": False,
             "split_reductions": True,
             "triton.split_reductions_as_grid": True,
@@ -729,7 +729,7 @@ class TestCodegenTriton(InductorTestCase):
         {
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_factor_skips_unsatisfiable_sizes(self):
@@ -762,7 +762,7 @@ class TestCodegenTriton(InductorTestCase):
         {
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_factor_skips_loops_without_loads(self):
@@ -783,7 +783,7 @@ class TestCodegenTriton(InductorTestCase):
     @inductor_config.patch(
         {
             "triton.reduction_loop_unroll_factor": 8,
-            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
     def test_reduction_loop_unroll_factor_dynamic_size(self):
