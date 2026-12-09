@@ -27,7 +27,9 @@ from ..pattern_matcher import (
     _merge_custom_context,
     CallFunctionVarArgs,
     CallMethodVarArgs,
+    compute_mutation_region_ids,
     get_arg_value,
+    get_mutation_region_id,
     MatchResult,
     stable_topological_sort,
 )
@@ -886,6 +888,9 @@ class BatchLinearLHSFusion(BatchFusion):
             custom.get("stream", 0),
             custom.get("mempool"),
             custom.get("mempool_device"),
+            # The wide GEMM reads all operands at the group's last node, so no
+            # in-place write may sit between the grouped nodes.
+            get_mutation_region_id(node.graph, node),
         )
         return group_key
 
@@ -1132,6 +1137,10 @@ class BatchLinearLHSFusion(BatchFusion):
         counters["inductor"]["batch_linear_lhs"] += 1
 
 
+# TODO: add a cost gate shared by batch_linear_lhs, batch_linear_rhs and
+# mm_add_k_cat. With all three on, a 1024-wide plus a 1-wide sibling linear
+# (4096 tokens, 2048 features) runs 0.82x vs unfused on H100, and the byte caps
+# cannot catch it. A gate needs timings on more shapes than measured so far.
 @register_fusion("batch_linear_rhs", pre_grad=False)
 class BatchLinearRHSFusion(BatchFusion):
     """
@@ -1141,7 +1150,9 @@ class BatchLinearRHSFusion(BatchFusion):
     splits the result along dim 0.
 
     Concatenates along the independent output-row dimension M (never the
-    contraction dimension K); BLAS tiling can still vary with M.
+    contraction dimension K); BLAS tiling can still vary with M. Off under
+    config.batch_invariant: when M is a batch dim (two inputs through one
+    weight), the fused M grows with the batch size.
     """
 
     def __init__(self, **kwargs) -> None:
@@ -1178,7 +1189,7 @@ class BatchLinearRHSFusion(BatchFusion):
         return symbols <= bound
 
     def match(self, node: torch.fx.Node):
-        if node.meta.get("from_batch_linear_rhs"):
+        if config.batch_invariant or node.meta.get("from_batch_linear_rhs"):
             return None
         devices = self._devices
         if devices is not None:
@@ -1251,6 +1262,9 @@ class BatchLinearRHSFusion(BatchFusion):
             custom.get("stream", 0),
             custom.get("mempool"),
             custom.get("mempool_device"),
+            # The fused GEMM reads all operands at the group's last node, so no
+            # in-place write may sit between the grouped nodes.
+            get_mutation_region_id(node.graph, node),
         )
 
     def fuse(self, graph: torch.fx.Graph, subset: list[torch.fx.Node]):
@@ -1273,7 +1287,7 @@ class BatchLinearRHSFusion(BatchFusion):
         first_lhs_val = batch_lhs[0].meta["val"]  # type: ignore[union-attr]
         align = (
             get_alignment_size_dtype(first_lhs_val.dtype)
-            if first_lhs_val.device.type == "cuda"
+            if _pad_pass_measured(first_lhs_val.device)
             and all(isinstance(s, int) for s in split_sections)
             else 0
         )
@@ -1561,6 +1575,12 @@ class MMAddKCatFusion(BatchFusion):
         if any(_ctx_key(dn) != ctx_key for dn in dead_nodes):
             return False
 
+        # The fused mm reads every term's operands at the root, so no in-place
+        # write may sit between a term and the root.
+        root_region = get_mutation_region_id(graph, node)
+        if any(get_mutation_region_id(graph, dn) != root_region for dn in dead_nodes):
+            return False
+
         k_sizes: list[int] = []
         a_list: list[torch.fx.Node] = []
         b_list: list[torch.fx.Node] = []
@@ -1605,7 +1625,7 @@ class MMAddKCatFusion(BatchFusion):
 
         align = (
             get_alignment_size_dtype(out_val.dtype)
-            if out_val.device.type == "cuda"
+            if _pad_pass_measured(out_val.device)
             else 0
         )
         pad = 0
@@ -2719,6 +2739,8 @@ def get_fusion_candidates(
 
 def apply_group_batch_fusion(graph: torch.fx.GraphModule, rule: GroupBatchFusionBase):
     stable_topological_sort(graph)  # type: ignore[arg-type]
+    # Rules group nodes by mutation region; the ids must follow the sorted order.
+    compute_mutation_region_ids(graph)  # type: ignore[arg-type]
     fused_set = OrderedSet[torch.fx.Node]()
     declined = OrderedSet()
     log_to_scuba = False
@@ -2752,6 +2774,10 @@ def apply_group_batch_fusion(graph: torch.fx.GraphModule, rule: GroupBatchFusion
                 )
                 log_to_scuba = True
     if log_to_scuba:
+        # A fused node is inserted at its group's last member, which can follow
+        # users of the earlier members. Move those users after it.
+        stable_topological_sort(graph)  # type: ignore[arg-type]
+
         from torch.fx._lazy_graph_module import _LazyGraphModule
 
         # Force graph to re-compile otherwise the output python code may be broken

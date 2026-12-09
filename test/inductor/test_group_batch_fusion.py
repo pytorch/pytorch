@@ -3886,7 +3886,8 @@ class TestSiblingLinearBwdFusion(TestCase):
         for r, o in zip(ref, out):
             self.assertEqual(o, r, **tol)
 
-        # torch.use_deterministic_algorithms(True) and batch_invariant=True skip K-cat.
+        # Deterministic mode skips K-cat only; batch_invariant=True also skips
+        # batch_linear_rhs.
         torch._dynamo.reset()
         counters.clear()
         prev_det = torch.are_deterministic_algorithms_enabled()
@@ -3908,6 +3909,7 @@ class TestSiblingLinearBwdFusion(TestCase):
         ):
             run(torch.compile(mod, fullgraph=True))
         self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 0)
 
         # Fuse-level byte cap declines oversized subsets cleanly.
         single_lhs_bytes = T * N1 * x.element_size()
@@ -4063,6 +4065,88 @@ class TestSiblingLinearBwdFusion(TestCase):
             )
         self.assertEqual(out_k, ak @ bk + ck @ dk)
         self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+
+    def test_sibling_linear_fusions_keep_order_and_mutations(self):
+        """Fused graphs stay topologically sorted, and no fusion moves a read of a
+        tensor past an in-place write to it."""
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        def rhs_user_between(a1, a2, x):
+            m1 = torch.mm(a1, x)
+            scaled = m1 * 2
+            m2 = torch.mm(a2, x)
+            return scaled, m2
+
+        def lhs_user_between(x, w1, w2):
+            m1 = torch.mm(x, w1)
+            scaled = m1 * 2
+            m2 = torch.mm(x, w2)
+            return scaled, m2
+
+        def rhs_write_between(a1, a2, x):
+            m1 = torch.mm(a1, x)
+            a1.zero_()
+            m2 = torch.mm(a2, x)
+            return m1 * 1, m2 * 1
+
+        def lhs_write_between(x, w1, w2):
+            m1 = torch.mm(x, w1)
+            w1.zero_()
+            m2 = torch.mm(x, w2)
+            return m1 * 1, m2 * 1
+
+        def k_cat_write_between(a1, b1, a2, b2):
+            m1 = torch.mm(a1, b1)
+            a1.zero_()
+            m2 = torch.mm(a2, b2)
+            return m1 + m2
+
+        def rhs_inputs():
+            return [torch.full((2, 4), 2.0), torch.ones(3, 4), torch.ones(4, 8)]
+
+        def lhs_inputs():
+            return [torch.ones(2, 4), torch.full((4, 3), 2.0), torch.ones(4, 5)]
+
+        def k_cat_inputs():
+            return [
+                torch.full((1, 2), 2.0),
+                torch.ones(2, 1),
+                torch.full((1, 2), 4.0),
+                torch.ones(2, 1),
+            ]
+
+        rhs, lhs, k_cat = (
+            gbf.BatchLinearRHSFusion,
+            gbf.BatchLinearLHSFusion,
+            gbf.MMAddKCatFusion,
+        )
+        # (graph, rule, counter, expected fusions, inputs)
+        cases = [
+            (rhs_user_between, rhs, "batch_linear_rhs", 1, rhs_inputs),
+            (lhs_user_between, lhs, "batch_linear_lhs", 1, lhs_inputs),
+            (rhs_write_between, rhs, "batch_linear_rhs", 0, rhs_inputs),
+            (lhs_write_between, lhs, "batch_linear_lhs", 0, lhs_inputs),
+            (k_cat_write_between, k_cat, "mm_add_k_cat", 0, k_cat_inputs),
+        ]
+        for fn, rule_cls, counter, expected_count, make_inputs in cases:
+            with self.subTest(fn=fn.__name__):
+                # make_fx keeps in-place ops, like a post-grad graph with a
+                # mutation between the sibling matmuls.
+                with FakeTensorMode():
+                    gm = make_fx(fn)(*make_inputs())
+                expected = gm(*make_inputs())
+
+                counters.clear()
+                rule = rule_cls(
+                    graph_search_options={
+                        **gbf.default_graph_search_options,
+                        "min_fuse_set_size": 2,
+                    }
+                )
+                gbf.apply_group_batch_fusion(gm.graph, rule)
+                gm.graph.lint()
+                self.assertEqual(counters["inductor"][counter], expected_count)
+                self.assertEqual(gm(*make_inputs()), expected)
 
 
 if __name__ == "__main__":
