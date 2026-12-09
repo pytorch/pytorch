@@ -404,8 +404,9 @@ class TestFullyShardMemory(FSDPTestContinuous):
         if partial_reduce and mesh_name == "fsdp":
             return
         if padded:
-            # Shard(1) pads the 15-column weights: the first group mixes padded
-            # and unpadded gradients, and the last pads all of them
+            # With 2 shards, Shard(1) pads the 15-column weights on rank 1: its
+            # first group mixes padded and unpadded gradients, and its last pads
+            # all of them
             model = nn.Sequential(
                 nn.Linear(15, 16), nn.Linear(16, 15), nn.Linear(15, 8, bias=False)
             )
