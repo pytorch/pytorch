@@ -71,7 +71,6 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfMPS,
-    skipIfXpu,
     subtest,
     TestCase,
     xfailIfNoAcceleratorTriton,
@@ -1149,6 +1148,9 @@ class TestScheduler(TestCase):
                 side_effect=lambda node: node is snode,
             ),
             patch.object(SchedulerNode, "cancel_reduction_split") as cancel,
+            patch.object(
+                SchedulerNode, "_cancelled_split_layout", return_value=Mock()
+            ) as layout,
             patch.object(ir.ComputedBuffer, "get_default_sizes_body"),
         ):
             unsplit = snode.unsplit_reduction()
@@ -1159,6 +1161,11 @@ class TestScheduler(TestCase):
             unsplit = snode.unsplit_reduction()
             snode._body = object()
             self.assertIsNot(snode.unsplit_reduction(), unsplit)
+            self.assertEqual(cancel.call_count, 3)
+            # A split that can't be cancelled, e.g. with several second stages.
+            layout.return_value = None
+            snode._body = object()
+            self.assertIs(snode.unsplit_reduction(), snode)
         self.assertEqual(cancel.call_count, 3)
 
     def test_tile_fits_reduction_epilogue_columns(self):
@@ -3133,7 +3140,6 @@ class TestScheduler(TestCase):
         {"force_disable_caches": True, "shape_padding": False}
     )
     @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
-    @skipIfXpu(msg="torch-xpu-ops/issues/4853")
     def test_flop_counter_op(self, device, dtype, options):
         if device == "cpu":
             return
