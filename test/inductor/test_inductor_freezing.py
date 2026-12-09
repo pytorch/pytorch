@@ -422,8 +422,12 @@ class OptimizeForInferenceTemplate(TestCase):
         inp2 = torch.rand(8, 16, device=self.device)
 
         with torch.no_grad():
-            compiled = torch.compile(MM().to(self.device))
-            _, (graph,) = run_and_get_graph_lowering(compiled, inp1, inp2)
+            model = MM().to(self.device)
+            expected = model(inp1, inp2)
+            compiled = torch.compile(model)
+            actual, (graph,) = run_and_get_graph_lowering(compiled, inp1, inp2)
+            self.assertEqual(expected, actual)
+
             num_frozen_params = sum(map(is_frozen_param, graph.constants.values()))
             self.assertEqual(num_frozen_params, 1)
 
