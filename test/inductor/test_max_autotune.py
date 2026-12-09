@@ -1724,6 +1724,11 @@ class TestMaxAutotune(TestCase):
         func = scaled_mm if op == "scaled_mm" else mm_func
 
         # Set the specified carveout value
+        num_sms = torch.cuda.get_device_properties(GPU_TYPE).multi_processor_count
+        if carveout is not None and carveout >= num_sms:
+            self.skipTest(f"carveout={carveout} needs more than {num_sms} SMs")
+        # The carveout is process-wide, so put it back for the tests that follow
+        self.addCleanup(torch._C._set_sm_carveout_experimental, None)
         torch._C._set_sm_carveout_experimental(carveout)
         if carveout is None:
             self.assertIsNone(torch._C._get_sm_carveout_experimental())
