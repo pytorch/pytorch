@@ -6242,8 +6242,8 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
         return result
 
-    @staticmethod
     # Building the tracer, not running it; minus the timers that run inside.
+    @staticmethod
     @bytecode_tracing_timed("inline_tracer_setup", exclusive=True)
     def build_inline_tracer(
         parent: Any,

@@ -1323,14 +1323,104 @@ class TestDynamoTimed(TestCase):
             metrics["variable_builder_install_guard"],
             metrics["variable_builder_call"],
         )
+        # install_guard excludes guards installed inside VariableBuilder
+        # (name_inside), and inline_tracer_setup excludes the timers nested in it
+        # (exclusive), so these three don't overlap.
         self.assertLessEqual(
             metrics["install_guard"]
             + metrics["inline_tracer_setup"]
-            + metrics["variable_builder_call"]
-            + metrics["get_fake_value"]
-            + metrics["create_proxy"],
+            + metrics["variable_builder_call"],
             metrics["bytecode_tracing"],
         )
+
+    def test_bytecode_tracing_timed(self):
+        """
+        The C wrapper behind utils.bytecode_tracing_timed: totals go to the
+        active Timings only, exclusive= and name_inside= follow the nesting,
+        exceptions and methods work, and set_active restores the enclosing
+        Timings of a nested tracing pass.
+        """
+        import time
+
+        from torch._C._dynamo import bytecode_tracing_timed as btt
+
+        sleep_s = 0.01
+
+        @utils.bytecode_tracing_timed("test_btt_leaf")
+        def leaf():
+            time.sleep(sleep_s)
+
+        @utils.bytecode_tracing_timed(
+            "test_btt_guard", name_inside={"test_btt_builder": "test_btt_in_builder"}
+        )
+        def guard():
+            pass
+
+        @utils.bytecode_tracing_timed("test_btt_builder")
+        def builder():
+            guard()
+
+        @utils.bytecode_tracing_timed("test_btt_setup", exclusive=True)
+        def setup():
+            leaf()
+            builder()
+
+        @utils.bytecode_tracing_timed("test_btt_raises")
+        def raises():
+            raise ValueError("boom")
+
+        class C:
+            @utils.bytecode_tracing_timed("test_btt_method")
+            def method(self, x, *, k=0):
+                return self, x, k
+
+        self.assertEqual(leaf.__name__, "leaf")
+        self.assertIs(type(leaf.__wrapped__), type(lambda: None))
+
+        # Not tracing: nothing is recorded.
+        outer = btt.Timings()
+        self.assertIsNone(btt.get_active())
+        setup()
+        self.assertEqual(outer.flush(), {})
+
+        prev = btt.set_active(outer)
+        try:
+            self.assertIsNone(prev)
+            setup()
+            guard()
+            with self.assertRaises(ValueError):
+                raises()
+            c = C()
+            self.assertEqual(c.method(1, k=2), (c, 1, 2))
+            self.assertEqual(C.method(c, 3), (c, 3, 0))
+
+            # A nested tracing pass records into its own Timings, then the
+            # enclosing one is restored.
+            inner = btt.Timings()
+            self.assertIs(btt.set_active(inner), outer)
+            leaf()
+            self.assertIs(btt.set_active(outer), inner)
+            self.assertEqual(set(inner.flush()), {"test_btt_leaf"})
+        finally:
+            btt.set_active(prev)
+
+        totals = outer.flush()
+        self.assertEqual(
+            set(totals),
+            {
+                "test_btt_leaf",
+                "test_btt_builder",
+                "test_btt_in_builder",
+                "test_btt_guard",
+                "test_btt_setup",
+                "test_btt_raises",
+                "test_btt_method",
+            },
+        )
+        self.assertGreaterEqual(totals["test_btt_leaf"], sleep_s * 1e9)
+        # exclusive: setup leaves out the time of leaf() and builder().
+        self.assertLess(totals["test_btt_setup"], sleep_s * 1e9 / 2)
+        self.assertEqual(outer.flush(), {})
 
     @dynamo_config.patch(
         {

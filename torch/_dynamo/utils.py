@@ -758,11 +758,6 @@ def deferred_full_gc() -> Generator[None, None, None]:
                 _gc_threshold_saved = None
 
 
-# The BytecodeTracingTimings of the OutputGraph whose bytecode Dynamo is tracing,
-# or None. Set by OutputGraph.mark_bytecode_tracing_start/stop.
-_active_bytecode_tracing_timings: Any = None
-
-
 def bytecode_tracing_timed(
     name: str,
     *,
@@ -776,7 +771,9 @@ def bytecode_tracing_timed(
     pass. Calls made while Dynamo is not tracing bytecode are not timed.
 
     Unlike dynamo_timed, this is cheap enough for functions called thousands of
-    times per frame: no chromium event and no record_function per call.
+    times per frame: the wrapper is implemented in C
+    (torch/csrc/dynamo/bytecode_tracing_timed.cpp) and adds ~60 ns per call,
+    with no chromium event and no record_function per call.
 
     exclusive: leave out the time of timed calls nested inside this one.
     name_inside: {enclosing timer: name}. When the call is nested inside one of
@@ -785,32 +782,10 @@ def bytecode_tracing_timed(
     """
 
     def decorator(fn: Callable[_P, T]) -> Callable[_P, T]:
-        @functools.wraps(fn)
-        def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> T:
-            timings = _active_bytecode_tracing_timings
-            if timings is None:
-                return fn(*args, **kwargs)
-            stack = timings.stack
-            key = name
-            if name_inside:
-                for enclosing, _ in reversed(stack):
-                    if enclosing in name_inside:
-                        key = name_inside[enclosing]
-                        break
-            # [timer, ns spent in timed calls nested inside it]
-            frame: list[Any] = [key, 0]
-            stack.append(frame)
-            t0 = time.time_ns()
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                elapsed = time.time_ns() - t0
-                stack.pop()
-                if stack:
-                    stack[-1][1] += elapsed
-                timings.ns[key] += (elapsed - frame[1]) if exclusive else elapsed
-
-        return wrapper
+        timed = torch._C._dynamo.bytecode_tracing_timed.Timed(
+            fn, name, exclusive=exclusive, name_inside=name_inside
+        )
+        return cast("Callable[_P, T]", functools.update_wrapper(timed, fn))
 
     return decorator
 

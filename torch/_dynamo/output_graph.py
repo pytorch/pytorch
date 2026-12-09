@@ -429,17 +429,28 @@ class WrapperBackend:
 Scope = dict[str, object]
 
 
-@dataclass
+@contextlib.contextmanager
+def _active_bytecode_tracing_timings(
+    timings: "BytecodeTracingTimings",
+) -> Generator[None, None, None]:
+    """Make timings the target of bytecode_tracing_timed on this thread, and
+    restore the enclosing tracing pass's timings on exit."""
+    bytecode_tracing_timed = torch._C._dynamo.bytecode_tracing_timed
+    prev = bytecode_tracing_timed.set_active(timings.c_timings)
+    try:
+        yield
+    finally:
+        bytecode_tracing_timed.set_active(prev)
+
+
 class BytecodeTracingTimings:
     """Wall-clock time (ns) accumulated during Dynamo bytecode tracing by the
     functions decorated with ``torch._dynamo.utils.bytecode_tracing_timed``,
     keyed by timer name. To add a timer, decorate the function."""
 
-    ns: collections.defaultdict[str, int] = dc_field(
-        default_factory=lambda: collections.defaultdict(int)
-    )
-    # Timed calls in progress: [timer, ns spent in timed calls nested inside it].
-    stack: list[list[Any]] = dc_field(default_factory=list)
+    def __init__(self) -> None:
+        # The totals live in C, where the decorated functions add to them.
+        self.c_timings = torch._C._dynamo.bytecode_tracing_timed.Timings()
 
     def report_and_reset(self) -> None:
         """Flush accumulated timings to the bytecode_tracing chromium event
@@ -447,11 +458,9 @@ class BytecodeTracingTimings:
         chromium_log = get_chromium_event_logger()
         # pyrefly: ignore [implicit-any]
         event_data = {}
-        for key, ns_val in self.ns.items():
-            if ns_val > 0:
-                event_data[f"{key}_time_s"] = ns_val / 1e9
-                compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
-        self.ns.clear()
+        for key, ns_val in self.c_timings.flush().items():
+            event_data[f"{key}_time_s"] = ns_val / 1e9
+            compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
         if event_data:
             chromium_log.try_add_event_data("bytecode_tracing", **event_data)
 
@@ -1045,7 +1054,6 @@ class OutputGraph(OutputGraphCommon):
         self.compiler_trace_stack = contextlib.ExitStack()
 
         self.bytecode_tracing_timings = BytecodeTracingTimings()
-        self._enclosing_bytecode_tracing_timings: BytecodeTracingTimings | None = None
 
         # These are the ambient, currently-global saved_tensor_hooks stashed in autograd,
         # that are set for the entire duration of the compiled region.
@@ -1178,11 +1186,9 @@ class OutputGraph(OutputGraphCommon):
         return ParamBufferSource(intermediate_base, parts[1])
 
     def mark_bytecode_tracing_start(self) -> None:
-        self._enclosing_bytecode_tracing_timings = (
-            torch._dynamo.utils._active_bytecode_tracing_timings
-        )
-        torch._dynamo.utils._active_bytecode_tracing_timings = (
-            self.bytecode_tracing_timings
+        # Closed by mark_bytecode_tracing_stop (closing twice is a no-op).
+        self.compiler_trace_stack.enter_context(
+            _active_bytecode_tracing_timings(self.bytecode_tracing_timings)
         )
         self.compiler_trace_stack.enter_context(
             dynamo_timed(
@@ -1205,14 +1211,6 @@ class OutputGraph(OutputGraphCommon):
             )
 
     def mark_bytecode_tracing_stop(self) -> None:
-        # May run twice; only the first call restores the enclosing timings.
-        if (
-            torch._dynamo.utils._active_bytecode_tracing_timings
-            is self.bytecode_tracing_timings
-        ):
-            torch._dynamo.utils._active_bytecode_tracing_timings = (
-                self._enclosing_bytecode_tracing_timings
-            )
         self.bytecode_tracing_timings.report_and_reset()
         self.compiler_trace_stack.close()
         # Record profiler timing for the root function and dump stats

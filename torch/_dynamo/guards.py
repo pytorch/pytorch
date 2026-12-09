@@ -6419,8 +6419,7 @@ def install_guard(
             continue
         if recompile_hint is not None:
             guard.recompile_hint = recompile_hint
-        # skip + 2: this frame and bytecode_tracing_timed's wrapper
-        add(guard, collect_debug_stack=collect_debug_stack, skip=skip + 2)
+        add(guard, collect_debug_stack=collect_debug_stack, skip=skip + 1)
 
 
 # ---------------------------------------------------------------------------
