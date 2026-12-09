@@ -28,6 +28,7 @@ from torch.distributed.tensor._utils import assert_no_mixed_partial_types
 from torch.distributed.tensor.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
@@ -459,6 +460,9 @@ def _optimize_transform_infos(
         if not (src1.is_partial() and src2.is_partial()):
             return False
 
+        if isinstance(src1, _MaskPartial) or isinstance(src2, _MaskPartial):
+            return False
+
         # Only sum and avg can be merged (both use sum reduction, avg just scales)
         partial1 = cast(Partial, src1)
         partial2 = cast(Partial, src2)
@@ -769,6 +773,12 @@ class DTensorRedistributePlanner:
         Generate a string representation of the sequence of state transitions
         (placements and shard orders) as described by the given transform_info.
 
+        If use_strided_shard_as_shard_order is set and the source or the
+        target cannot be normalized into a shard order (the planner then falls
+        back to a greedy plan built from the raw placements), the plan is
+        stringified on the raw placements instead of raising. Other errors
+        (e.g. a plan that does not match its source) still raise.
+
         Args:
             mesh: The DeviceMesh used for the redistribution.
             transform_infos: A sequence of _TransformInfo objects describing each
@@ -788,12 +798,70 @@ class DTensorRedistributePlanner:
             raise AssertionError(
                 f"dimensions mismatch {len(src_placement)} vs {mesh.ndim}"
             )
+        placement, shard_order = src_placement, src_shard_order
+        literal = False
         if use_strided_shard_as_shard_order:
-            src_placement, src_shard_order = (
-                DTensorSpec._normalize_placements_into_shard_order(
-                    src_placement, mesh, use_strided_shard_as_shard_order=True
+            try:
+                placement, shard_order = (
+                    DTensorSpec._normalize_placements_into_shard_order(
+                        src_placement, mesh, use_strided_shard_as_shard_order=True
+                    )
                 )
+                # A target that is not a shard order makes the planner fall
+                # back to a greedy plan on the raw placements, which need not
+                # undo mesh dims in shard order.
+                DTensorSpec._normalize_placements_into_shard_order(
+                    DTensorRedistributePlanner._final_placements(
+                        transform_infos, src_placement
+                    ),
+                    mesh,
+                    use_strided_shard_as_shard_order=True,
+                )
+            except _StridedShardNotDecodableError:
+                literal = True
+        if literal:
+            # The source or target is not a shard order. This is only a debug
+            # trace, so show the raw placements step by step instead of raising.
+            return DTensorRedistributePlanner._stringify_transform_infos_impl(
+                transform_infos, src_placement, None, literal=True
             )
+        return DTensorRedistributePlanner._stringify_transform_infos_impl(
+            transform_infos, placement, shard_order
+        )
+
+    @staticmethod
+    def _final_placements(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+    ) -> tuple[Placement, ...]:
+        """The placements after applying transform_infos to src_placement."""
+        placements = list(src_placement)
+        for transform_info in transform_infos:
+            for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                transform_info
+            ):
+                placements[mesh_dim] = transform_info.src_dst_placements[1]
+        return tuple(placements)
+
+    @staticmethod
+    def _transform_mesh_dims(transform_info: _TransformInfo) -> tuple[int, ...]:
+        if isinstance(transform_info, _FlattenedTransformInfo):
+            return transform_info.original_mesh_dims
+        return (transform_info.mesh_dim,)
+
+    @staticmethod
+    def _stringify_transform_infos_impl(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+        src_shard_order: ShardOrder | None,
+        literal: bool = False,
+    ) -> str:
+        """Replay transform_infos from src_placement and stringify each state.
+
+        With literal=True, only the placements are replayed and each state
+        shows its default shard order, so plans that do not follow a shard
+        order can still be stringified.
+        """
         if src_shard_order is None:
             src_shard_order = DTensorSpec.compute_default_shard_order(src_placement)
         cur_placement = list(src_placement)
@@ -812,13 +880,24 @@ class DTensorRedistributePlanner:
         for transform_info in transform_infos:
             is_flattened = isinstance(transform_info, _FlattenedTransformInfo)
 
-            _update_shard_order_and_placements(
-                transform_info, cur_placement, shard_order_dict
-            )
+            if literal:
+                for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                    transform_info
+                ):
+                    cur_placement[mesh_dim] = transform_info.src_dst_placements[1]
+                new_shard_order = DTensorSpec.compute_default_shard_order(
+                    tuple(cur_placement)
+                )
+            else:
+                _update_shard_order_and_placements(
+                    transform_info, cur_placement, shard_order_dict
+                )
+                new_shard_order = DTensorRedistributePlanner._dict_to_ShardOrder(
+                    shard_order_dict
+                )
 
             new_state = DTensorRedistributePlanner.DistState(
-                tuple(cur_placement),
-                DTensorRedistributePlanner._dict_to_ShardOrder(shard_order_dict),
+                tuple(cur_placement), new_shard_order
             )
             state_list.append(new_state)
             is_flattened_list.append(is_flattened)
@@ -885,7 +964,16 @@ class DTensorRedistributePlanner:
         self,
         placements: tuple[Placement, ...],
         tensor_mesh_dim_tuple: ShardOrder,
+        strided_shard_placements_in_target: set[_StridedShard] | None = None,
+        partial_reduce_ops_in_target: set[str] | None = None,
     ) -> dict["DTensorRedistributePlanner.DistState", float]:
+        # The _StridedShard placements and Partial reduce ops that transitions
+        # may introduce; they come from the src/dst of the current search
+        # (see generate_graph_based_transform_infos).
+        if strided_shard_placements_in_target is None:
+            strided_shard_placements_in_target = self.strided_shard_placements_in_target
+        if partial_reduce_ops_in_target is None:
+            partial_reduce_ops_in_target = self.partial_reduce_ops_in_target
         # We map tensor dimensions to device mesh axes, similar to JAX-style
         # sharding representation. Notation:
         # S(<tensor_dim>)[<list_of_device_dims>] means tensor dimension
@@ -1096,7 +1184,7 @@ class DTensorRedistributePlanner:
         for mesh_dim, placement in enumerate(placements):
             if not isinstance(placement, Replicate):
                 continue
-            for reduce_op in self.partial_reduce_ops_in_target:
+            for reduce_op in partial_reduce_ops_in_target:
                 new_placements = list(placements)
                 new_placements[mesh_dim] = Partial(reduce_op)
 
@@ -1141,7 +1229,7 @@ class DTensorRedistributePlanner:
             )
 
         # Early exit if no StridedShard in target
-        if not self.strided_shard_placements_in_target:
+        if not strided_shard_placements_in_target:
             return all_next_state
 
         ######################################################################
@@ -1155,7 +1243,7 @@ class DTensorRedistributePlanner:
         for mesh_dim, placement in enumerate(placements):
             if not isinstance(placement, Replicate):
                 continue
-            for strided_shard_obj in self.strided_shard_placements_in_target:
+            for strided_shard_obj in strided_shard_placements_in_target:
                 dst_tensor_dim = strided_shard_obj.dim
                 # try convert placement[mesh_dim] to strided_shard_obj
                 new_placements = list(placements)
@@ -1211,7 +1299,11 @@ class DTensorRedistributePlanner:
     # TODO(zpcore): if the dst_state contains special placement like
     # `_MaskPartial`, we will never reach that state. Need to support this case.
     def find_min_cost_path(
-        self, src_state: DistState, dst_state: DistState
+        self,
+        src_state: DistState,
+        dst_state: DistState,
+        strided_shard_placements_in_target: set[_StridedShard] | None = None,
+        partial_reduce_ops_in_target: set[str] | None = None,
     ) -> list["DTensorRedistributePlanner.DistState"]:
         """
         Find the min cost path from src_state to dst_state using Dijkstra's
@@ -1253,6 +1345,8 @@ class DTensorRedistributePlanner:
             next_states = self.get_next_state(
                 current_state.placements,
                 current_state.tensor_dim_to_mesh_dim,
+                strided_shard_placements_in_target,
+                partial_reduce_ops_in_target,
             )
             next_states.update(
                 self._get_shard_to_partial_target_states(current_state, dst_state)
@@ -1338,24 +1432,37 @@ class DTensorRedistributePlanner:
         src_placements, src_shard_order = _try_normalize_spec(src_spec)
         dst_placements, dst_shard_order = _try_normalize_spec(dst_spec)
 
+        # The planner is cached per (mesh, tensor meta) and shared by every
+        # search, so collect these per search: accumulating them on the planner
+        # made a plan depend on what was planned before.
         # In case _StridedShard still exists in placements, collect possible
         # split_factor values in the target placements. Need those values to
         # redistribute from Shard into _StridedShard.
-        for placement in dst_placements:
-            if isinstance(placement, _StridedShard):
-                self.strided_shard_placements_in_target.add(placement)
+        strided_shard_placements_in_target = {
+            p for p in dst_placements if isinstance(p, _StridedShard)
+        }
 
         # Collect Partial reduce ops from src and dst placements. These are used
         # to generate R->P transitions only for reduce ops that are actually
         # present in the redistribution, avoiding unnecessary graph expansion.
-        for placement in itertools.chain(src_placements, dst_placements):
-            if isinstance(placement, Partial):
-                self.partial_reduce_ops_in_target.add(placement.reduce_op)
+        partial_reduce_ops_in_target = {
+            p.reduce_op
+            for p in itertools.chain(src_placements, dst_placements)
+            if isinstance(p, Partial)
+        }
+        # Kept for introspection: the sets used by the latest search.
+        self.strided_shard_placements_in_target = strided_shard_placements_in_target
+        self.partial_reduce_ops_in_target = partial_reduce_ops_in_target
 
         src_state = self.DistState(src_placements, src_shard_order)
         dst_state = self.DistState(dst_placements, dst_shard_order)
         transform_infos: list[_TransformInfo] = []
-        state_path = self.find_min_cost_path(src_state, dst_state)
+        state_path = self.find_min_cost_path(
+            src_state,
+            dst_state,
+            strided_shard_placements_in_target,
+            partial_reduce_ops_in_target,
+        )
         for cur_state, nxt_state in itertools.pairwise(state_path):
             # find the mesh_dim that is different between cur_state and nxt_state
             if cur_state.placements != nxt_state.placements:
