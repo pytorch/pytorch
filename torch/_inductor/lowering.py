@@ -879,6 +879,9 @@ def make_pointwise(
             round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
             preserve_scalar_precision=preserve_scalar_precision,
         )
+        # The device the kernel runs on: a 0-d CPU input of a CUDA op is still CUDA.
+        device = _get_pointwise_device(inputs, override_device)
+
         if allow_alpha:
             if alpha is not None and alpha != 1:
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
@@ -903,7 +906,7 @@ def make_pointwise(
 
                 # pyrefly: ignore [bad-assignment]
                 inputs = list(inputs)
-                if inputs[-1].get_device_or_error().type == "cpu":
+                if device.type == "cpu":
                     # Eager CPU rounds alpha. As an IR constant, mul rounds it too.
                     alpha = promote_constants([inputs[-1], alpha])[1]
                 # pyrefly: ignore [unsupported-operation]
@@ -919,11 +922,11 @@ def make_pointwise(
         fp32_scalar_indices = [
             index
             for index in scalar_inputs
-            if V.graph.has_feature(inputs[index], BackendFeature.OPMATH_SCALAR_CASTING)
+            if V.graph.has_feature(device, BackendFeature.OPMATH_SCALAR_CASTING)
             or (
                 index == 1
                 and not round_scalars_to_tensor_dtype
-                and inputs[index].get_device_or_error().type == "cpu"
+                and device.type == "cpu"
             )
         ]
         loaders = [x.make_loader() for x in inputs]
@@ -990,8 +993,6 @@ def make_pointwise(
                     downcast = ops.to_dtype(out, dtype, use_compute_types=False)
                     return ops.to_dtype(downcast, dtype)
                 return out
-
-        device = _get_pointwise_device(inputs, override_device)
 
         return Pointwise.create(
             device=device,  # type: ignore[arg-type]
@@ -8477,15 +8478,18 @@ def div_prim(a, b):
     def fn(*args):
         return ops.truediv(*args)
 
-    if scalar_divisor is not None and a.get_device().type == "cpu":
-        # Eager CPU divides by a Python scalar in FP32. Passed as a scalar, it skips
-        # the emulated input cast.
+    # Skipped for a scalar dividend (aten.div(s0, s1)): make_pointwise needs a tensor
+    # to type the scalar, and a scalar dividend has no bf16/fp16 input cast to skip.
+    if scalar_divisor is not None and not isinstance(a, ir.BaseConstant):
+        # Eager CPU and CUDA divide by a Python scalar in FP32. Passed as a scalar, it
+        # skips the emulated input cast. On CUDA only a symbolic divisor
+        # (x / x.shape[0]) gets here: constants take the reciprocal above.
+        # TODO: eager CUDA multiplies by float(1.0 / double(s0)) from the host; this
+        # divides by float(s0) on device. The two can differ in the last FP32 bit, and
+        # float32 rounds s0 above 2**24. Exact parity needs an fp64 divide or a
+        # host-computed argument.
         return make_pointwise(fn, preserve_scalar_precision=True)(a, scalar_divisor)
 
-    # TODO: on CUDA a symbolic divisor (x / x.shape[0]) lands here: get_constant_value
-    # skips IndexingConstant, so emulation rounds it (bf16(3000) is 3008). Eager
-    # multiplies by float(1.0 / double(s0)) from the host. Matching that on device needs
-    # an fp64 divide or a host-computed argument: float32 rounds s0 above 2**24.
     return make_pointwise(fn)(a, b)
 
 

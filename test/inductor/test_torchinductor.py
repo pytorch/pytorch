@@ -22807,6 +22807,25 @@ if RUN_GPU and GPU_TYPE == "cuda":
 
             self._check_precision_configs(device, check)
 
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_sub_alpha_cpu_scalar_tensor(self, device, dtype):
+            # The op runs on CUDA even though `other` is a 0-d CPU tensor, so alpha
+            # stays in FP32 as in eager. Subtracting from zeros shows alpha's cast.
+            zeros = torch.zeros(4, device=device, dtype=dtype)
+
+            def fn(zeros, other):
+                return torch.sub(zeros, other, alpha=0.7)
+
+            def check():
+                compiled = torch.compile(fn, fullgraph=True)
+                for value in torch.linspace(-8, 8, 257).to(dtype):
+                    other = value.clone()
+                    self.assertEqual(
+                        compiled(zeros, other), fn(zeros, other), atol=0, rtol=0
+                    )
+
+            self._check_precision_configs(device, check)
+
     instantiate_device_type_tests(
         CudaScalarAddSubPrecisionTest, globals(), only_for="cuda"
     )
@@ -22852,16 +22871,12 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
         @dtypes(torch.bfloat16, torch.float16)
         def test_symbolic(self, device, dtype):
             def fn(x):
-                result = (x * x.shape[0], torch.mul(x.shape[0], x))
-                if torch.device(device).type == "cpu":
-                    # CUDA still rounds a symbolic divisor: TODO in div_prim.
-                    return (*result, x / x.shape[0])
-                return result
+                return x * x.shape[0], torch.mul(x.shape[0], x), x / x.shape[0]
 
             def check():
                 compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-                # bf16 rounds 257 to 256 and fp16 rounds 2049 to 2048.
-                for length in (257, 2049):
+                # bf16 rounds 257 to 256, fp16 rounds 2049 to 2048 and 65536 to inf.
+                for length in (257, 2049, 65536):
                     x = torch.linspace(-1, 1, length, device=device).to(dtype)
                     self.assertEqual(compiled(x), fn(x), atol=0, rtol=0)
 
