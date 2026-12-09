@@ -3613,22 +3613,29 @@ class TestDistributionsDevice(DistributionsTestCase):
         self._check_log_prob(Exponential(rate), ref_log_prob)
         self._check_forward_ad(lambda x: x.exponential_())
 
+        generator = None
+        make_buffer = torch.rand
+        if self._uses_mkl_exponential():
+            generator = torch.Generator(device=rate.device).manual_seed(2)
+            make_buffer = torch.empty
+
         def mean_var(lambd, sample):
-            sample.exponential_(lambd)
+            sample.exponential_(lambd, generator=generator)
             mean = sample.float().mean()
             var = sample.float().var()
             self.assertEqual((1.0 / lambd), mean, atol=2e-2, rtol=2e-2)
             self.assertEqual((1.0 / lambd) ** 2, var, atol=2e-2, rtol=2e-2)
 
-        set_rng_seed(2)  # see Note [Randomized statistical tests]
         for dtype in [torch.float, torch.double, torch.bfloat16, torch.float16]:
             for lambd in [0.2, 0.5, 1.0, 1.5, 2.0, 5.0]:
-                sample_len = 50_000
-                mean_var(lambd, torch.rand(sample_len, dtype=dtype))
+                mean_var(lambd, make_buffer(50_000, dtype=dtype))
+
+    def _uses_mkl_exponential(self):
+        return self.device_type == "cpu" and torch.backends.mkl.is_available()
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_exponential_sample(self):
-        seed = 2 if self.device_type == "cpu" else 1
+        seed = 2 if self._uses_mkl_exponential() else 1
         set_rng_seed(seed)  # see Note [Randomized statistical tests]
         for rate in [1e-5, 1.0, 10.0]:
             self._check_sampler_sampler(
@@ -3791,8 +3798,7 @@ class TestDistributionsDevice(DistributionsTestCase):
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_pareto_sample(self):
-        seed = 3 if self.device_type == "cpu" else 1
-        set_rng_seed(seed)  # see Note [Randomized statistical tests]
+        set_rng_seed(1)  # see Note [Randomized statistical tests]
         for scale, alpha in product([0.1, 1.0, 5.0], [0.1, 1.0, 10.0]):
             self._check_sampler_sampler(
                 Pareto(scale, alpha),

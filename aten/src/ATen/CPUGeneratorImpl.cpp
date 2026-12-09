@@ -1,13 +1,10 @@
 #include <ATen/CPUGeneratorImpl.h>
-#include <ATen/Config.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/core/MT19937RNGEngine.h>
 #include <algorithm>
-#include <cstddef>
-
-#if AT_MKL_ENABLED()
-#include <ATen/mkl/MKLGeneratorImpl.h>
-#endif
+#include <array>
+#include <cstring>
+#include <limits>
 
 namespace at {
 
@@ -48,8 +45,6 @@ struct CPUGeneratorImplState {
   CPUGeneratorImplStateLegacy legacy_pod;
   float next_float_normal_sample;
   bool is_next_float_normal_sample_valid;
-  uint64_t mkl_seed;
-  uint64_t mkl_offset;
 };
 
 /**
@@ -82,6 +77,29 @@ inline static uint64_t make64BitsFrom32Bits(uint32_t hi, uint32_t lo) {
 
 } // namespace detail
 
+namespace {
+
+constexpr uint32_t mkl_state_tag = 0x4d4b4c01;
+
+void pack_mkl_position(uint64_t* words, detail::MKLStreamPosition position) {
+  const auto offset = static_cast<uint64_t>(position.offset);
+  words[0] |= uint64_t{mkl_state_tag} << 32;
+  words[1] |= uint64_t{position.seed} << 32;
+  words[2] |= offset & 0xffffffff00000000ULL;
+  words[3] |= offset << 32;
+}
+
+std::optional<detail::MKLStreamPosition> unpack_mkl_position(const uint64_t* words) {
+  if ((words[0] >> 32) != mkl_state_tag) {
+    return std::nullopt;
+  }
+  const auto offset = (words[2] & 0xffffffff00000000ULL) | (words[3] >> 32);
+  return detail::MKLStreamPosition{
+      static_cast<uint32_t>(words[1] >> 32), static_cast<int64_t>(offset)};
+}
+
+} // namespace
+
 /**
  * CPUGeneratorImpl class implementation
  */
@@ -99,9 +117,7 @@ void CPUGeneratorImpl::set_current_seed(uint64_t seed) {
   next_float_normal_sample_.reset();
   next_double_normal_sample_.reset();
   engine_ = mt19937(seed);
-#if AT_MKL_ENABLED()
-  mkl_generator_.reset();
-#endif
+  mkl_position_ = {};
 }
 
 /**
@@ -149,15 +165,15 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
 
   static_assert(std::is_standard_layout_v<CPUGeneratorImplState>, "CPUGeneratorImplState is not a PODType");
   constexpr size_t size = sizeof(CPUGeneratorImplState);
-  constexpr size_t legacy_size = offsetof(CPUGeneratorImplState, mkl_seed);
+  constexpr size_t extended_size = size + 2 * sizeof(uint64_t);
 
   detail::check_rng_state(new_state);
 
   at::mt19937 engine;
   auto new_state_size = new_state.numel();
 
-  TORCH_CHECK(new_state_size == legacy_size || new_state_size == size,
-            "Expected a CPUGeneratorImplState of size ", legacy_size, " or ", size,
+  TORCH_CHECK(new_state_size == size || new_state_size == extended_size,
+            "Expected a CPUGeneratorImplState of size ", size, " or ", extended_size,
             " but found the input RNG state size to be ", new_state_size);
 
   auto rng_state = new_state.data_ptr_impl<CPUGeneratorImplState>();
@@ -173,16 +189,17 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
   rng_data.seeded_ = legacy_pod->seeded;
   rng_data.next_ = static_cast<uint32_t>(legacy_pod->next);
   engine.set_data(rng_data);
-  TORCH_CHECK(engine.is_valid(), "Invalid mt19937 state");
-#if AT_MKL_ENABLED()
-  std::shared_ptr<MKLGeneratorImpl> mkl_generator;
-  if (new_state_size == size) {
-    mkl_generator = std::make_shared<MKLGeneratorImpl>(rng_state->mkl_seed);
-    mkl_generator->skip_ahead(rng_state->mkl_offset);
+  TORCH_CHECK(engine.is_valid() && legacy_pod->next <= at::MERSENNE_STATE_N &&
+              legacy_pod->next + rng_data.left_ <= at::MERSENNE_STATE_N + 1,
+              "Invalid mt19937 state");
+  auto position = unpack_mkl_position(legacy_pod->state);
+  if (new_state_size == extended_size) {
+    std::array<uint64_t, 2> trailer{};
+    std::memcpy(trailer.data(), reinterpret_cast<const uint8_t*>(rng_state) + size, trailer.size() * sizeof(uint64_t));
+    position = detail::MKLStreamPosition{static_cast<uint32_t>(trailer[0]), static_cast<int64_t>(trailer[1])};
   }
-  // Older states have no MKL position; initialize that stream from the CPU seed.
-  mkl_generator_ = std::move(mkl_generator);
-#endif
+  TORCH_CHECK(!position || position->offset >= 0, "Invalid MKL stream offset");
+  mkl_position_ = position;
   this->engine_ = engine;
   this->next_float_normal_sample_ = rng_state->is_next_float_normal_sample_valid
       ? std::optional<float>(rng_state->next_float_normal_sample)
@@ -199,11 +216,7 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
 c10::intrusive_ptr<c10::TensorImpl> CPUGeneratorImpl::get_state() const {
   using detail::CPUGeneratorImplState;
 
-#if AT_MKL_ENABLED()
-  static const size_t size = sizeof(CPUGeneratorImplState);
-#else
-  static const size_t size = offsetof(CPUGeneratorImplState, mkl_seed);
-#endif
+  constexpr size_t size = sizeof(CPUGeneratorImplState);
   static_assert(std::is_standard_layout_v<CPUGeneratorImplState>, "CPUGeneratorImplState is not a PODType");
 
   auto state_tensor = at::detail::empty_cpu({static_cast<int64_t>(size)}, ScalarType::Byte, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
@@ -232,10 +245,9 @@ c10::intrusive_ptr<c10::TensorImpl> CPUGeneratorImpl::get_state() const {
     accum_state->next_float_normal_sample = *(this->next_float_normal_sample_);
   }
 
-#if AT_MKL_ENABLED()
-  accum_state->mkl_seed = mkl_generator_ ? mkl_generator_->current_seed() : current_seed();
-  accum_state->mkl_offset = mkl_generator_ ? mkl_generator_->get_offset() : 0;
-#endif
+  if (mkl_position_) {
+    pack_mkl_position(accum_state->legacy_pod.state, *mkl_position_);
+  }
 
   memcpy(rng_state, accum_state.get(), size);
   return state_tensor.getIntrusivePtr();
@@ -336,21 +348,26 @@ CPUGeneratorImpl* CPUGeneratorImpl::clone_impl() const {
   gen->set_engine(engine_);
   gen->set_next_float_normal_sample(next_float_normal_sample_);
   gen->set_next_double_normal_sample(next_double_normal_sample_);
-#if AT_MKL_ENABLED()
-  if (mkl_generator_) {
-    gen->mkl_generator_ = mkl_generator_->clone();
-  }
-#endif
+  gen->mkl_position_ = mkl_position_;
   return gen.release();
 }
 
-#if AT_MKL_ENABLED()
-MKLGeneratorImpl& CPUGeneratorImpl::mkl_generator() {
-  if (!mkl_generator_) {
-    mkl_generator_ = std::make_shared<MKLGeneratorImpl>(current_seed());
+detail::MKLStreamPosition CPUGeneratorImpl::reserve_mkl_stream(int64_t count) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const int64_t offset = mkl_position_ ? mkl_position_->offset : 0;
+  TORCH_CHECK(count >= 0 && count <= std::numeric_limits<int64_t>::max() - offset,
+              "MKL stream reservation exceeds the supported offset");
+  if (count == 0) {
+    return mkl_position_.value_or(detail::MKLStreamPosition{});
   }
-  return *mkl_generator_;
+  if (!mkl_position_) {
+    auto engine = engine_;
+    const auto seed = engine.data().next_ == 0 ? static_cast<uint32_t>(engine.seed()) : engine();
+    mkl_position_ = detail::MKLStreamPosition{seed, 0};
+  }
+  const auto start = *mkl_position_;
+  mkl_position_->offset += count;
+  return start;
 }
-#endif
 
 } // namespace at

@@ -12983,6 +12983,20 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
 
 
 class TestCPUGenerator(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize("rate", [1e-40, 1e46])
+    def test_exponential_extreme_rates(self, device, dtype, rate):
+        generator = torch.Generator(device=device).manual_seed(123)
+        torch.empty(1, device=device).bernoulli_(0.5, generator=generator)
+        reference = generator.clone_state()
+        uniform = torch.rand(1024, device=device, dtype=torch.float64, generator=reference)
+        expected = (-torch.log1p(-uniform) / rate).to(dtype)
+        actual = torch.empty(1024, device=device, dtype=dtype).exponential_(rate, generator=generator)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(generator.get_state(), reference.get_state())
+
     def _sample(self, device, dtype, distribution, generator, size=1024, noncontiguous=False):
         result = torch.empty(size * (2 if noncontiguous else 1), device=device, dtype=dtype)
         if noncontiguous:
@@ -13084,31 +13098,65 @@ class TestCPUGenerator(TestCase):
 
     @dtypes(torch.float64)
     @parametrize("distribution", ["exponential_", "bernoulli_"])
-    @parametrize("extended", [False, True])
-    def test_legacy_state(self, device, dtype, distribution, extended):
+    def test_legacy_state(self, device, dtype, distribution):
         generator = torch.Generator(device=device).manual_seed(123)
         torch.randn(3, device=device, generator=generator)
         # CPU states before the MKL extension contain 5056 bytes.
-        state = generator.get_state()[:5056].clone()
-        if extended:
-            state = torch.cat((state, torch.tensor([123, 0], dtype=torch.int64).view(torch.uint8)))
+        state = generator.get_state()
+        self.assertEqual(state.numel(), 5056)
         expected = self._sample(device, dtype, distribution, generator)
         expected_normal = torch.randn(3, device=device, generator=generator)
         generator.set_state(state)
         self.assertEqual(self._sample(device, dtype, distribution, generator), expected, atol=0, rtol=0)
         self.assertEqual(torch.randn(3, device=device, generator=generator), expected_normal, atol=0, rtol=0)
 
-    @unittest.skipIf(not torch.backends.mkl.is_available() or IS_FBCODE, "Requires the MKL RNG kernels")
+    def test_extended_state(self, device):
+        generator = torch.Generator(device=device).manual_seed(123)
+        legacy = generator.get_state()
+        trailer = torch.tensor([456, 801], dtype=torch.int64).view(torch.uint8)
+        generator.set_state(torch.cat((legacy, trailer)))
+        packed = generator.get_state()
+        self.assertEqual(packed.numel(), legacy.numel())
+        self.assertNotEqual(packed, legacy)
+        generator.set_state(packed)
+        self.assertEqual(generator.get_state(), packed)
+        if torch.backends.mkl.is_available():
+            reference = torch.Generator(device=device).manual_seed(456)
+            self._sample(device, torch.float32, "bernoulli_", reference, 801)
+            self.assertEqual(self._sample(device, torch.float32, "bernoulli_", generator),
+                             self._sample(device, torch.float32, "bernoulli_", reference))
+        reference = torch.Generator(device=device).manual_seed(123)
+        self.assertEqual(torch.rand(64, generator=generator), torch.rand(64, generator=reference))
+        before = generator.get_state()
+        trailer = torch.tensor([456, -1], dtype=torch.int64).view(torch.uint8)
+        with self.assertRaisesRegex(RuntimeError, "MKL stream offset"):
+            generator.set_state(torch.cat((legacy, trailer)))
+        self.assertEqual(generator.get_state(), before)
+
+    @unittest.skipUnless(torch.backends.mkl.is_available(), "Requires MKL Bernoulli")
+    def test_advanced_legacy_state(self, device):
+        generator = torch.Generator(device=device).manual_seed(123)
+        first = generator.get_state()
+        torch.rand(31, generator=generator)
+        second = generator.get_state()
+        samples = []
+        for state in (first, second, second):
+            generator.set_state(state)
+            samples.append(self._sample(device, torch.float32, "bernoulli_", generator))
+        self.assertNotEqual(samples[0], samples[1])
+        self.assertEqual(samples[1], samples[2])
+
     @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
     @parametrize("distribution", ["exponential_", "bernoulli_"])
     @parametrize("threads", [1, 4])
     def test_stream_reservation(self, device, dtype, distribution, threads):
         previous_threads = torch.get_num_threads()
         try:
-            torch.set_num_threads(threads)
+            torch.set_num_threads(1)
             generator = torch.Generator(device=device).manual_seed(123)
             expected = self._sample(device, dtype, distribution, generator, 10003)
             generator.manual_seed(123)
+            torch.set_num_threads(threads)
             first = self._sample(device, dtype, distribution, generator, 801)
             second = self._sample(device, dtype, distribution, generator, 9202)
             self.assertEqual(torch.cat((first, second)), expected, atol=0, rtol=0)

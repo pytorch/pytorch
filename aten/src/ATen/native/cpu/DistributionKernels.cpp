@@ -1,5 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/CPUGeneratorImpl.h>
+#include <ATen/Config.h>
 #include <ATen/Dispatch.h>
 #include <ATen/Generator.h>
 #include <ATen/core/DistributionsHelper.h>
@@ -19,9 +20,8 @@
 #include <type_traits>
 
 #if AT_MKL_ENABLED()
-#include <mkl.h>
-#include <ATen/mkl/MKLGeneratorImpl.h>
-#include <cpuinfo.h>
+#include <ATen/mkl/BoundedChunks.h>
+#include <ATen/mkl/VSLStream.h>
 #endif
 
 namespace at::native {
@@ -64,41 +64,25 @@ void bernoulli_scalar_kernel(const TensorBase &self, double p, std::optional<Gen
     scalar_t *self_ptr = self.data_ptr<scalar_t>();
     int *sample_int_ptr = tmp_int_tensor.data_ptr<int>();
 
-    VSLStreamStatePtr main_stream;
-
-    // Get a local copy of the generator's stream and immediately advance its
-    // state before the generation step to avoid multiple threads using the same state.
-    {
-      // See Note [Acquire lock when using random generators]
-      std::lock_guard<std::mutex> lock(generator->mutex_);
-      auto& mkl_generator = generator->mkl_generator();
-      mkl_generator.get_stream_copy(main_stream);
-      mkl_generator.skip_ahead(n);
-    }
+    const auto position = generator->reserve_mkl_stream(n);
 
     auto sample = [&](int64_t begin, int64_t end) {
-      int64_t len = end - begin;
-      if (len > 0) {
-        VSLStreamStatePtr sample_stream;
-        vslCopyStream(&sample_stream, main_stream);
-        vslSkipAheadStream(sample_stream, begin);
-
-        viRngBernoulli(VSL_RNG_METHOD_BERNOULLI_ICDF, sample_stream, len,
-          sample_int_ptr + begin, p);
-        vslDeleteStream(&sample_stream);
+      auto stream = at::mkl::make_stream(position.seed, position.offset + begin);
+      at::mkl::for_each_vsl_chunk<MKL_INT>(begin, end, [&](int64_t index, MKL_INT len) {
+        at::mkl::check_vsl(viRngBernoulli(VSL_RNG_METHOD_BERNOULLI_ICDF, stream.get(), len,
+          sample_int_ptr + index, p), "viRngBernoulli");
 
         // vectorized copy if using buffer and contiguous, i.e., being non-int
         // type and contiguous
         if (!std::is_same_v<scalar_t, int> && contig) {
-          scalar_t *self_seg = self_ptr + begin;
-          int* tmp_seg = sample_int_ptr + begin;
+          scalar_t *self_seg = self_ptr + index;
+          int* tmp_seg = sample_int_ptr + index;
           at::vec::convert<int, scalar_t>(tmp_seg, self_seg, len);
         }
-      }
+      });
     };
 
     parallel_for(0, n, /* grain_size= */ 800, sample);
-    vslDeleteStream(&main_stream);
 
     // copy_ if using buffer and non contiguous
     if (!contig) {
@@ -113,20 +97,34 @@ void exponential_kernel_default(TensorIteratorBase& iter, double lambda, std::op
   templates::cpu::exponential_kernel(iter, lambda, generator);
 }
 
-#if (!AT_MKL_ENABLED() || defined(FBCODE_CAFFE2))
+#if !AT_MKL_ENABLED()
 void exponential_kernel(TensorIteratorBase& iter, double lambda, std::optional<Generator> gen) {
   exponential_kernel_default(iter, lambda, gen);
 }
 #else
+template <typename Sample>
+void fill_mkl_exponential(VSLStreamStatePtr stream, MKL_INT len, Sample* samples, Sample eps, double scale) {
+  if constexpr (std::is_same_v<Sample, double>) {
+    at::mkl::check_vsl(vdRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream, len, samples, eps, scale), "vdRngExponential");
+  } else {
+    at::mkl::check_vsl(vsRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream, len, samples, eps, scale), "vsRngExponential");
+  }
+}
+
 void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<Generator> gen) {
   auto* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
   TORCH_CHECK(isFloatingType(iter.dtype()), "Exponential distribution is a continuous probability distribution. dtype must be a floating point but you specified ", iter.dtype());
   Tensor self = iter.tensor(0);
   if (lambda > 0 && !std::isinf(lambda) && !std::isnan(lambda)) {
+    const double scale = 1.0 / lambda;
     int64_t n = self.numel();
     bool contig = self.is_contiguous();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, self.scalar_type(), "exponential_cpu", [&] {
+      using tmp_scalar_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+      if (scale < std::numeric_limits<tmp_scalar_t>::min() || scale > std::numeric_limits<tmp_scalar_t>::max()) {
+        return exponential_kernel_default(iter, lambda, gen);
+      }
       at::Tensor tmp_tensor;
       constexpr bool is_df = std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, double>;
       if (is_df && contig) {
@@ -138,7 +136,6 @@ void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<G
       }
 
       scalar_t *self_ptr = self.data_ptr<scalar_t>();
-      using tmp_scalar_t = typename std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
       tmp_scalar_t *sample_ptr = tmp_tensor.data_ptr<tmp_scalar_t>();
 
       // Intel MKL vRngExponential variate originally does not exclude 0.
@@ -154,46 +151,24 @@ void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<G
       // Variance:    V[X+eps] = 1/lambda**2
       auto eps = std::numeric_limits<tmp_scalar_t>::min();
 
-      VSLStreamStatePtr main_stream;
-
-      // Get a local copy of the generator's stream and immediately advance its
-      // state before the generation step to avoid multiple threads using the same state.
-      {
-        // See Note [Acquire lock when using random generators]
-        std::lock_guard<std::mutex> lock(generator->mutex_);
-        auto& mkl_generator = generator->mkl_generator();
-        mkl_generator.get_stream_copy(main_stream);
-        mkl_generator.skip_ahead(n);
-      }
+      const auto position = generator->reserve_mkl_stream(n);
 
       auto sample = [&](int64_t begin, int64_t end) {
-        int64_t len = end - begin;
-        if (len > 0) {
-          VSLStreamStatePtr sample_stream;
-          vslCopyStream(&sample_stream, main_stream);
-          vslSkipAheadStream(sample_stream, begin);
+        auto stream = at::mkl::make_stream(position.seed, position.offset + begin);
+        at::mkl::for_each_vsl_chunk<MKL_INT>(begin, end, [&](int64_t index, MKL_INT len) {
 
-          if constexpr (std::is_same_v<scalar_t, double>) {
-            vdRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, sample_stream, len,
-              (double *)(sample_ptr + begin), eps, 1./lambda);
-            vslDeleteStream(&sample_stream);
-          } else {
-            vsRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, sample_stream, len,
-              (float *) (sample_ptr + begin), eps, 1./lambda);
-            vslDeleteStream(&sample_stream);
-          }
+          fill_mkl_exponential(stream.get(), len, sample_ptr + index, eps, scale);
 
           // vectorized copy if using buffer and contiguous
           if (!is_df && contig) {
-            scalar_t *self_seg = self_ptr + begin;
-            tmp_scalar_t *tmp_seg = sample_ptr + begin;
+            scalar_t *self_seg = self_ptr + index;
+            tmp_scalar_t *tmp_seg = sample_ptr + index;
             at::vec::convert<tmp_scalar_t, scalar_t>(tmp_seg, self_seg, len);
           }
-        }
+        });
       };
 
       parallel_for(0, n, /* grain_size= */ 800, sample);
-      vslDeleteStream(&main_stream);
 
       // copy_ if using buffer and non contiguous
       if (!contig) {

@@ -22,6 +22,21 @@ regression testing.
 
 ## Controlling sources of randomness
 
+On CPU builds with Intel MKL, scalar `bernoulli_` and `exponential_` use a
+Philox stream owned by the CPU generator. If the reciprocal
+of the exponential rate is outside the normal range of the MKL sampling type,
+`exponential_` uses the ordinary CPU generator path instead. Seeded results can
+change for operations built on these kernels, including dropout and multinomial
+sampling without replacement. Later `rand` and `randn` draws can also differ
+because these kernels no longer consume the same sequence of MT19937 draws.
+
+CPU generator checkpoints keep their existing byte length on all builds.
+Restoring a checkpoint written before MKL stream tracking initializes Philox
+from the restored MT19937 position on first use, without advancing MT19937.
+New checkpoints preserve both positions. An older reader can recover its
+MT19937 state but cannot replay the new MKL sequence. Use the same version and
+backend when exact replay matters.
+
 ### PyTorch random number generator
 
 You can use {meth}`torch.manual_seed()` to seed the RNG for all devices (both
