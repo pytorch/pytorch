@@ -3,6 +3,7 @@ ROCm Multi-Architecture Support Utilities
 Compile LLVM IR to multi-arch bundles that HIP can load automatically.
 """
 
+import functools
 import logging
 import os
 import re
@@ -110,6 +111,25 @@ def get_rocm_target_archs() -> list[str]:
     return torch.cuda.get_arch_list()
 
 
+@functools.cache
+def _rocm_clang_reads_disjoint_flag() -> bool:
+    """
+    Whether ROCm's clang reads alias scope domains that carry the `i1` flag for
+    disjoint scopes.
+
+    The flag became the second entry of a domain in llvm/llvm-project#218768.
+    A clang from before that change rejects a domain that has the flag, and a
+    clang from after it rejects a domain that does not.
+    """
+    llvm_ir = (
+        "define void @f(ptr %p) {\n  store i8 0, ptr %p, !alias.scope !2\n  ret void\n}\n"
+        '!0 = !{!"domain", i1 false}\n!1 = !{!"scope", !0}\n!2 = !{!1}\n'
+    )
+    cmd = [get_rocm_compiler(), "-x", "ir", "-", "-emit-llvm", "-S", "-o", os.devnull]
+    result = subprocess.run(cmd, input=llvm_ir, capture_output=True, text=True)
+    return result.returncode == 0
+
+
 def _sanitize_llvm_ir_for_rocm(llvm_ir_path: str) -> str:
     """
     Sanitize LLVM IR to be compatible with ROCm's clang.
@@ -121,6 +141,9 @@ def _sanitize_llvm_ir_for_rocm(llvm_ir_path: str) -> str:
     Currently strips:
         - nocreateundeforpoison: function attribute (upstream LLVM, not in ROCm)
         - dwarfAddressSpace: debug metadata field (upstream LLVM, not in ROCm)
+        - i1 false in an alias scope domain: the flag for disjoint scopes, only
+          for a clang that does not read it. False is what a domain means
+          without the flag.
 
     Returns:
         Path to sanitized .ll file, or original path if no changes needed.
@@ -131,6 +154,11 @@ def _sanitize_llvm_ir_for_rocm(llvm_ir_path: str) -> str:
     sanitized = content
     sanitized = re.sub(r"\bnocreateundeforpoison\b\s*", "", sanitized)
     sanitized = re.sub(r",\s*dwarfAddressSpace:\s*\d+", "", sanitized)
+    domain = re.compile(
+        r'^(!\d+ = (?:distinct )?!\{[^,]+), i1 false(?=, !")', re.MULTILINE
+    )
+    if domain.search(sanitized) and not _rocm_clang_reads_disjoint_flag():
+        sanitized = domain.sub(r"\1", sanitized)
 
     if sanitized == content:
         return llvm_ir_path
