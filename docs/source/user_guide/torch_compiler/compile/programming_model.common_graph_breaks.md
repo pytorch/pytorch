@@ -137,26 +137,37 @@ print(fn(torch.ones(3, 3)))
 or `TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1`.
 - Wrap problematic parts of the function in a custom operator
 
+(compile-printing-and-logging)=
 ## Printing and logging
 
-Printing, logging, and issuing warnings can cause graph breaks. If selected calls can safely
-run at the end of the compiled region, register them together with
-`torch._dynamo.config.reorderable_logging_functions`. Apply the policy with
-`torch._dynamo.config.patch` at the workload entry point and keep the context active when
-calling the compiled function, since tracing can happen on the first call or on a later call
-that triggers recompilation.
+Printing, logging, and issuing warnings can cause graph breaks. If a call can safely run at
+the end of the compiled region, register it with
+`torch.compiler.config.reorderable_logging_functions`. Call the logging function directly
+from the function passed to `torch.compile`. Dynamo can silently drop deferred calls in
+inlined functions, including helpers and inlined `nn.Module.forward` methods. If you need
+those calls to run, move them outside the compiled region.
 
-For example, this policy defers calls to `print` and to Transformers' `warning_once` method
-across loggers that use that method. The method still controls whether the warning has
-already been emitted.
+Use `torch.compiler.config.patch` around the calls to the compiled function so the settings
+are in effect whenever Dynamo traces, including during recompilation. The patch temporarily
+replaces the configured set. Take the union with the current set if you want to preserve
+existing registrations. Dynamo reads the set during tracing and can reuse cached compiled
+code after the set changes or the patch exits.
 
-```python
+In this example, two calls to the compiled function print twice and the cached logger method
+emits one warning.
+
+```{code-cell}
 import logging
+from functools import cache
 
-import torch
-from transformers.utils import logging as transformers_logging
 
-logger = transformers_logging.get_logger(__name__)
+class WarningOnceLogger(logging.Logger):
+    @cache
+    def warning_once(self, message):
+        self.warning(message)
+
+
+logger = WarningOnceLogger(__name__)
 
 
 def workload(x):
@@ -166,16 +177,21 @@ def workload(x):
     return y * 2
 
 
-with torch._dynamo.config.patch(
-    reorderable_logging_functions={print, logging.Logger.warning_once},
+with torch.compiler.config.patch(
+    reorderable_logging_functions={print, WarningOnceLogger.warning_once},
 ):
     compiled_workload = torch.compile(workload, backend="eager", fullgraph=True)
-    compiled_workload(torch.ones(4))
+    x = torch.ones(4)
+    compiled_workload(x)
+    compiled_workload(x)
 ```
 
 Create the logger outside the compiled function and register the method that the workload
-calls directly. Register a bound method such as `logger.warning_once` to scope the policy to
-one logger, or register the method on its class to cover all loggers using that implementation.
+calls directly. During tracing, a bound method such as `logger.warning_once` matches that
+logger, and a class attribute such as `WarningOnceLogger.warning_once` matches any logger
+using that implementation. If the logger is passed as an argument, cached code can replay the
+call on another logger of the same type.
+
 Reorderable calls must return `None`, take only positional arguments, and use tensors,
 constants, or format strings as arguments. Keep calls that depend on their original timing
 out of the policy. For example, if a tensor is mutated later in the compiled region, the

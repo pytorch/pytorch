@@ -252,11 +252,19 @@ class ReorderLogsTests(torch._dynamo.test_case.TestCase):
 
     def test_reorder_logger_warning_once(self):
         class WarningOnceLogger(logging.Logger):
-            @cache
-            def warning_once(self, message):
-                self.warning(message)
+            def __init__(self, name):
+                super().__init__(name)
+                self.cached_warning = cache(self.warning)
 
-        warning_logger = WarningOnceLogger(f"{__name__}.warning_once")
+            def warning_once(self, message):
+                self.cached_warning(message)
+
+        previous_logger_class = logging.getLoggerClass()
+        try:
+            logging.setLoggerClass(WarningOnceLogger)
+            warning_logger = logging.getLogger(f"{__name__}.warning_once")
+        finally:
+            logging.setLoggerClass(previous_logger_class)
 
         def workload(x):
             y = x + 1
@@ -264,25 +272,35 @@ class ReorderLogsTests(torch._dynamo.test_case.TestCase):
             print("computed")
             return y * 2
 
-        counter = torch._dynamo.testing.CompileCounter()
         x = torch.ones(4)
-        with (
-            torch._dynamo.config.patch(
-                reorderable_logging_functions={print, WarningOnceLogger.warning_once}
-            ),
-            self.assertLogs(warning_logger, logging.WARNING) as captured,
-            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        for reordered in (
+            warning_logger.warning_once,
+            type(warning_logger).warning_once,
         ):
-            compiled = torch.compile(workload, backend=counter, fullgraph=True)
-            for _ in range(2):
-                self.assertEqual(compiled(x), torch.full_like(x, 4))
+            torch._dynamo.reset()
+            warning_logger.cached_warning.cache_clear()
+            counter = torch._dynamo.testing.CompileCounter()
+            with (
+                torch.compiler.config.patch(
+                    reorderable_logging_functions={print, reordered}
+                ),
+                self.assertLogs(warning_logger, logging.WARNING) as captured,
+                patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            ):
+                compiled = torch.compile(workload, backend=counter, fullgraph=True)
+                for _ in range(2):
+                    self.assertEqual(compiled(x), torch.full_like(x, 4))
 
-        self.assertEqual(counter.frame_count, 1)
-        self.assertEqual(counter.op_count, 2)
-        self.assertEqual(
-            [record.getMessage() for record in captured.records], ["running workload"]
-        )
-        self.assertEqual(stdout.getvalue().splitlines(), ["computed", "computed"])
+            self.assertEqual(counter.frame_count, 1)
+            self.assertEqual(counter.op_count, 2)
+            self.assertEqual(
+                [record.getMessage() for record in captured.records],
+                ["running workload"],
+            )
+            self.assertEqual(stdout.getvalue().splitlines(), ["computed", "computed"])
+            cache_info = warning_logger.cached_warning.cache_info()
+            self.assertEqual(cache_info.misses, 1)
+            self.assertEqual(cache_info.hits, 1)
 
     def test_reorder_callable_logger_method(self):
         class RegisteredLog:
