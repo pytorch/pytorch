@@ -1290,12 +1290,55 @@ def _is_scatter_on_zeros(node: torch.fx.Node) -> bool:
     )
 
 
-def _is_fusible_sole_consumer(use: torch.fx.Node) -> bool:
-    """True if Inductor fuses the add into this sole consumer at equal memory cost."""
-    # copy_ has no users and is_pointwise_use treats it as a view, so all([]) would be True.
-    if use.op == "call_function" and use.target is aten.copy_.default:
+def _is_low_precision_upcast(node: torch.fx.Node) -> bool:
+    """True if `node` is a bf16/fp16 -> fp32/fp64 cast, seen through views and scatters.
+
+    Example:
+        permute(convert_element_type(mm_bf16, float32))   -> True  (AMP matmul gradient)
+        index_put(convert_element_type(y_fp16, float32))  -> True  (an earlier fold into it)
+        y_fp32                                            -> False
+    """
+    while node.op == "call_function" and (
+        _is_view_op(node.target) or _is_accumulating_scatter(node)
+    ):
+        node = node.args[0]
+
+    if (
+        node.op != "call_function"
+        or node.target is not prims.convert_element_type.default
+    ):
         return False
-    return is_pointwise_use(use, lambda op: torch.Tag.reduction in op.tags)
+
+    source_val = node.args[0].meta.get("val")
+    return (
+        isinstance(source_val, torch.Tensor)
+        and source_val.dtype in (torch.bfloat16, torch.float16)
+        and node.args[1] in (torch.float32, torch.float64)
+    )
+
+
+def _is_fusible_sole_consumer(use: torch.fx.Node) -> bool:
+    """True if Inductor fuses the add into this sole consumer at equal memory cost.
+
+    Example:
+        add -> relu, add -> sum, add -> view -> relu   -> True
+        add -> copy_, add -> view -> copy_, add -> mm  -> False
+    """
+    if use.op != "call_function":
+        return False
+
+    target = use.target
+    if isinstance(target, torch._ops.OpOverload) and target._schema.is_mutable:
+        return False
+
+    if target is operator.getitem or _is_view_op(target):
+        return len(use.users) > 0 and all(
+            _is_fusible_sole_consumer(user) for user in use.users
+        )
+
+    return isinstance(target, torch._ops.OpOverload) and (
+        torch.Tag.pointwise in target.tags or torch.Tag.reduction in target.tags
+    )
 
 
 def _is_add_materialized(
@@ -1347,11 +1390,14 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
     When the sum is materialized, replaces zero-fill + trailing add with a single
     copy of the addend. Skips sums made solely of scatters-on-zeros (e.g. bilinear
     upsample backward's 4 parallel corner index_puts) so horizontal fusion stays
-    intact, and skips narrow floating/complex dtypes (bf16/fp16/complex32) where
-    native atomic adds into a large base lose precision quickly.
+    intact.
 
     Example:
         add(y, index_put(zeros, [idx], v, True)) -> index_put(y, [idx], v, True)
+
+        y int64                                    -> folds (exact)
+        y = convert_element_type(y_bf16, float32)  -> folds (e.g. an AMP gradient)
+        y float32, float64 or complex              -> skipped
     """
     # Scatters on zeros, and sums made only of them; folding into such a sum is skipped.
     zero_scatter_sums: OrderedSet[torch.fx.Node] = OrderedSet()
@@ -1385,16 +1431,7 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
         if not isinstance(out, torch.Tensor):
             continue
 
-        # Adding the values one by one into a large base rounds each of them against
-        # the base. bf16/fp16/complex32 lose them fast, so skip. fp32/fp64 are
-        # accepted (skipped in deterministic mode): error grows with duplicate hits.
-        if (out.dtype.is_floating_point or out.dtype.is_complex) and out.dtype not in (
-            torch.float32,
-            torch.float64,
-            torch.complex64,
-            torch.complex128,
-        ):
-            continue
+        is_float = out.dtype.is_floating_point or out.dtype.is_complex
 
         # TODO: chained 2+ scatters feeding one pointwise consumer could also save memory traffic.
         if not _is_add_materialized(node, materialized_memo):
@@ -1402,6 +1439,11 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
 
         for scatter, addend in ((lhs, rhs), (rhs, lhs)):
             if not _is_scatter_on_zeros(scatter) or len(scatter.users) != 1:
+                continue
+
+            # A float fold rounds each hit against |addend|, so its error grows with the
+            # hits on one row. A bf16/fp16 upcast addend already has a larger rounding error.
+            if is_float and not _is_low_precision_upcast(addend):
                 continue
 
             if get_mutation_region_id(graph, scatter) != get_mutation_region_id(
@@ -1442,6 +1484,10 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
                 )
             folded.meta = scatter.meta.copy()
             folded.meta["val"] = out
+            # The loop never visits `folded`; track it if the addend was full(0).
+            if _is_scatter_on_zeros(folded):
+                zero_scatter_sums.add(folded)
+
             node.replace_all_uses_with(folded)
             graph.erase_node(node)
             graph.erase_node(scatter)

@@ -257,15 +257,28 @@ class TestScatterOpt(TestCase):
         def tied_grad(y, idx, v):
             return y + torch.zeros_like(y).index_put((idx,), v, accumulate=True)
 
+        def upcast_tied_grad(y_low, idx, v):
+            return tied_grad(y_low.float(), idx, v)
+
         def chained_scatters(y, idx0, v0, idx1, v1):
             z = torch.zeros_like(y)
             first = y + z.index_put((idx0,), v0, accumulate=True)
             return first + z.index_put((idx1,), v1, accumulate=True)
 
+        def upcast_chained_scatters(y_low, idx0, v0, idx1, v1):
+            return chained_scatters(y_low.float(), idx0, v0, idx1, v1)
+
         def parallel_scatters_on_zeros(idx0, idx1, v0, v1):
-            z = torch.zeros(32, 64)
+            z = torch.zeros(32, 64, dtype=v0.dtype)
             return z.index_put((idx0,), v0, accumulate=True) + z.index_put(
                 (idx1,), v1, accumulate=True
+            )
+
+        def zero_addend_then_scatter_on_zeros(y, idx, v):
+            # Folding z + scatter makes a new scatter on zeros; the second add must skip it.
+            z = torch.zeros_like(y)
+            return (z + z.index_put((idx,), v, accumulate=True)) + z.index_put(
+                (idx,), v, accumulate=True
             )
 
         def transposed_addend(y_t, idx, v):
@@ -274,47 +287,48 @@ class TestScatterOpt(TestCase):
             ).index_put((idx,), v, accumulate=True)
 
         def fused_consumer(y, idx, v):
-            return (
-                y + torch.zeros_like(y).index_put((idx,), v, accumulate=True)
-            ).relu()
+            return tied_grad(y, idx, v).relu()
 
         def fused_reduction(y, idx, v):
-            return (y + torch.zeros_like(y).index_put((idx,), v, accumulate=True)).sum(
-                0
-            )
+            return tied_grad(y, idx, v).sum(0)
 
-        def fused_var_mean(y, idx, v):
-            return torch.var_mean(
-                y + torch.zeros_like(y).index_put((idx,), v, accumulate=True), dim=0
-            )[0]
+        def fused_var_mean(y_low, idx, v):
+            return torch.var_mean(upcast_tied_grad(y_low, idx, v), dim=0)[0]
 
         def scatter_add_op(y, idx2d, v):
             return y + torch.zeros_like(y).scatter_add(0, idx2d, v)
 
         def view_output(y, idx, v):
-            return (y + torch.zeros_like(y).index_put((idx,), v, accumulate=True)).view(
-                -1
-            )
+            return tied_grad(y, idx, v).view(-1)
 
-        def matmul_consumer(y, idx, v, w):
-            return (y + torch.zeros_like(y).index_put((idx,), v, accumulate=True)) @ w
+        def matmul_consumer(y_low, idx, v, w):
+            return upcast_tied_grad(y_low, idx, v) @ w
 
-        y = torch.randn(32, 64)
-        w = torch.randn(64, 16)
-        y_bf16 = y.bfloat16()
-        y_t = torch.randn(64, 32).t()
+        # Integer sums fold exactly; float sums fold only into a bf16/fp16 upcast.
+        y = torch.randint(-100, 100, (32, 64))
+        y_t = torch.randint(-100, 100, (64, 32)).t()
         idx0 = torch.randint(0, 32, (128,))
         idx0_2d = idx0.unsqueeze(1).expand(128, 64)
         idx1 = torch.randint(0, 32, (128,))
-        v0 = torch.randn(128, 64)
-        v0_bf16 = v0.bfloat16()
-        v1 = torch.randn(128, 64)
+        v0 = torch.randint(-100, 100, (128, 64))
+        v1 = torch.randint(-100, 100, (128, 64))
+        y_bf16 = torch.randn(32, 64, dtype=torch.bfloat16)
+        y_fp16 = torch.randn(32, 64, dtype=torch.float16)
+        v0_fp32 = torch.randn(128, 64)
+        v1_fp32 = torch.randn(128, 64)
+        w = torch.randn(64, 16)
+
+        # One row gets 4096 hits of 1e-3 on top of 1000. Folding would round each hit
+        # against 1000, and the result would no longer match eager.
+        y_swamp = torch.full((4, 8), 1000.0)
+        idx_swamp = torch.zeros(4096, dtype=torch.long)
+        v_swamp = torch.full((4096, 8), 1e-3)
 
         def run_case(fn, args, expected_folds, patch):
             with fresh_cache():
                 torch._dynamo.reset()
                 counters.clear()
-                with config.patch(patch):
+                with config.patch({"deterministic": False, **patch}):
                     out = torch.compile(fn)(*args)
                 if out.dtype == torch.bfloat16:
                     self.assertEqual(out, fn(*args), atol=1e-1, rtol=1e-1)
@@ -326,76 +340,83 @@ class TestScatterOpt(TestCase):
                 )
 
         for name, fn, args, expected_folds, patch in (
-            ("tied_grad", tied_grad, (y, idx0, v0), 1, {"deterministic": False}),
-            (
-                "scatter_add_op",
-                scatter_add_op,
-                (y, idx0_2d, v0),
-                1,
-                {"deterministic": False},
-            ),
-            (
-                "chained_scatters",
-                chained_scatters,
-                (y, idx0, v0, idx1, v1),
-                2,
-                {"deterministic": False},
-            ),
-            (
-                "view_output_folds",
-                view_output,
-                (y, idx0, v0),
-                1,
-                {"deterministic": False},
-            ),
+            ("tied_grad", tied_grad, (y, idx0, v0), 1, {}),
+            ("scatter_add_op", scatter_add_op, (y, idx0_2d, v0), 1, {}),
+            ("chained_scatters", chained_scatters, (y, idx0, v0, idx1, v1), 2, {}),
+            ("view_output_folds", view_output, (y, idx0, v0), 1, {}),
             (
                 "matmul_consumer_folds",
                 matmul_consumer,
-                (y, idx0, v0, w),
+                (y_bf16, idx0, v0_fp32, w),
                 1,
-                {"deterministic": False},
+                {},
+            ),
+            (
+                "bf16_upcast_folds",
+                upcast_tied_grad,
+                (y_bf16, idx0, v0_fp32),
+                1,
+                {},
+            ),
+            (
+                "fp16_upcast_folds",
+                upcast_tied_grad,
+                (y_fp16, idx0, v0_fp32),
+                1,
+                {},
+            ),
+            (
+                "bf16_upcast_chained_scatters",
+                upcast_chained_scatters,
+                (y_bf16, idx0, v0_fp32, idx1, v1_fp32),
+                2,
+                {},
+            ),
+            (
+                "fp32_skips",
+                tied_grad,
+                (y_swamp, idx_swamp, v_swamp),
+                0,
+                {},
+            ),
+            (
+                "fp64_skips",
+                tied_grad,
+                (y_swamp.double(), idx_swamp, v_swamp.double()),
+                0,
+                {},
+            ),
+            (
+                "bf16_skips",
+                tied_grad,
+                (y_bf16, idx0, v0_fp32.bfloat16()),
+                0,
+                {},
             ),
             (
                 "parallel_on_zeros",
                 parallel_scatters_on_zeros,
                 (idx0, idx1, v0, v1),
                 0,
-                {"deterministic": False},
+                {},
             ),
             (
-                "transposed_addend",
-                transposed_addend,
-                (y_t, idx0, v0),
-                0,
-                {"deterministic": False},
-            ),
-            (
-                "bf16_skips",
-                tied_grad,
-                (y_bf16, idx0, v0_bf16),
-                0,
-                {"deterministic": False},
-            ),
-            (
-                "single_pointwise_user_skips",
-                fused_consumer,
+                "zero_addend_then_scatter_on_zeros",
+                zero_addend_then_scatter_on_zeros,
                 (y, idx0, v0),
-                0,
-                {"deterministic": False},
+                1,
+                # Otherwise joint-graph constant folding removes z + scatter first.
+                {"joint_graph_constant_folding": False},
             ),
-            (
-                "single_reduction_user_skips",
-                fused_reduction,
-                (y, idx0, v0),
-                0,
-                {"deterministic": False},
-            ),
+            ("transposed_addend", transposed_addend, (y_t, idx0, v0), 0, {}),
+            ("single_pointwise_user_skips", fused_consumer, (y, idx0, v0), 0, {}),
+            ("single_reduction_user_skips", fused_reduction, (y, idx0, v0), 0, {}),
             (
                 "single_var_mean_user_skips",
                 fused_var_mean,
-                (y, idx0, v0),
+                (y_bf16, idx0, v0_fp32),
                 0,
-                {"deterministic": False},
+                {},
             ),
             (
                 "deterministic_skips",
@@ -409,14 +430,14 @@ class TestScatterOpt(TestCase):
                 tied_grad,
                 (y, idx0, v0),
                 0,
-                {"deterministic": False, "batch_invariant": True},
+                {"batch_invariant": True},
             ),
             (
                 "config_disabled",
                 tied_grad,
                 (y, idx0, v0),
                 0,
-                {"deterministic": False, "fold_add_into_scatter_on_zeros": False},
+                {"fold_add_into_scatter_on_zeros": False},
             ),
         ):
             with self.subTest(case=name):
@@ -445,24 +466,40 @@ class TestScatterOpt(TestCase):
             self.assertEqual(w_c.grad, w_ref.grad)
             self.assertEqual(counters["inductor"]["fold_add_into_scatter_on_zeros"], 1)
 
-        # In-place y.add_(scatter) emits add -> copy_; copy_ must not count as fusible.
-        with self.subTest(case="inplace_add_copy_"), fresh_cache():
-            torch._dynamo.reset()
-            counters.clear()
+        # In-place y.add_(scatter) emits add -> copy_, and copying the sum into a flat
+        # buffer emits add -> view -> copy_. Neither copy_ fuses the add, so both fold.
+        def inplace_add(y_in, idx, v):
+            y_in.add_(torch.zeros_like(y_in).index_put((idx,), v, accumulate=True))
 
-            def inplace_add(y_in, idx, v):
-                y_in.add_(torch.zeros_like(y_in).index_put((idx,), v, accumulate=True))
+        def copy_into_flat_buffer(out_buf, y_in, idx, v):
+            out_buf.copy_(tied_grad(y_in, idx, v).view(-1))
 
-            y_c = y.clone()
-            y_ref = y.clone()
-            with config.patch({"deterministic": False}):
-                torch.compile(inplace_add)(y_c, idx0, v0)
-            inplace_add(y_ref, idx0, v0)
-            self.assertEqual(y_c, y_ref)
-            self.assertEqual(counters["inductor"]["fold_add_into_scatter_on_zeros"], 1)
+        for name, fn, out_buf, args in (
+            ("inplace_add_copy_", inplace_add, y.clone(), (idx0, v0)),
+            (
+                "view_copy_",
+                copy_into_flat_buffer,
+                torch.zeros(32 * 64, dtype=y.dtype),
+                (y, idx0, v0),
+            ),
+        ):
+            with self.subTest(case=name), fresh_cache():
+                torch._dynamo.reset()
+                counters.clear()
+                out_buf_ref = out_buf.clone()
+                with config.patch({"deterministic": False}):
+                    torch.compile(fn)(out_buf, *args)
+                fn(out_buf_ref, *args)
+                self.assertEqual(out_buf, out_buf_ref)
+                self.assertEqual(
+                    counters["inductor"]["fold_add_into_scatter_on_zeros"], 1
+                )
 
     def test_fold_add_into_scatter_guards_and_deep_chain(self):
-        """Hand-built FX tests for stream/mempool/mutation-region/complex32 guards and deep chains."""
+        """Hand-built FX tests for stream/mempool/mutation-region/complex32 guards and deep chains.
+
+        Cases use int64 so that only the guard under test can skip the fold.
+        """
         from torch._inductor.fx_passes.post_grad import fold_add_into_scatter_on_zeros
         from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -470,7 +507,7 @@ class TestScatterOpt(TestCase):
             ("complex32_skips", torch.complex32, {}, {}, False, 0),
             (
                 "stream_mismatch_skips",
-                torch.float32,
+                torch.int64,
                 {"stream": 1},
                 {"stream": 2},
                 False,
@@ -478,16 +515,16 @@ class TestScatterOpt(TestCase):
             ),
             (
                 "mempool_mismatch_skips",
-                torch.float32,
+                torch.int64,
                 {"mempool": 1},
                 {"mempool": 2},
                 False,
                 0,
             ),
-            ("mutation_barrier_skips", torch.float32, {}, {}, True, 0),
+            ("mutation_barrier_skips", torch.int64, {}, {}, True, 0),
             (
                 "matching_custom_folds",
-                torch.float32,
+                torch.int64,
                 {"stream": 1, "mempool": 1},
                 {"stream": 1, "mempool": 1},
                 False,
@@ -533,7 +570,7 @@ class TestScatterOpt(TestCase):
                 idx = g.placeholder("idx")
                 val = g.placeholder("val")
                 with FakeTensorMode():
-                    fake_out = torch.empty(64, 8, dtype=torch.float32)
+                    fake_out = torch.empty(64, 8, dtype=torch.int64)
                     y.meta["val"] = fake_out
                     zero = g.call_function(torch.ops.aten.full.default, ([64, 8], 0))
                     zero.meta["val"] = fake_out
