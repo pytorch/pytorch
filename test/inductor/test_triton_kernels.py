@@ -93,6 +93,8 @@ from torch.utils._triton import (
     has_triton_tensor_descriptor_host_tma,
 )
 
+_triton_hint_value: object = None
+
 
 # Module-level NamedTuple for CPU unit tests of #192288 (no GPU/triton needed).
 class ModuleLevelStrides(NamedTuple):
@@ -9140,6 +9142,67 @@ else:
         f(dst, src, 1.5, N)
 
         self.assertEqual(counter.op_count, 2)
+
+    @requires_gpu
+    def test_triton_pruned_config_install_hint(self):
+        def early_prune(configs, named_args, **kwargs):
+            return [configs[0]]
+
+        @triton.autotune(
+            configs=[triton.Config({"BLOCK": 32})],
+            key=[],
+            prune_configs_by={"early_config_prune": early_prune},
+        )
+        @triton.jit
+        def kernel(x, out, BLOCK: tl.constexpr):
+            offsets = tl.arange(0, BLOCK)
+            tl.store(out + offsets, tl.load(x + offsets) + 1)
+
+        def fn(x):
+            out = torch.empty_like(x)
+            kernel[(1,)](x, out)
+            return out
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(32, device=GPU_TYPE)
+        kernel[(1,)](x, torch.empty_like(x))
+        self.assertEqual(compiled(x), x + 1)
+        kernel.configs[0] = triton.Config({"BLOCK": 32})
+        self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn("configs returned by pruning", failures[0])
+
+    @requires_gpu
+    def test_triton_heuristic_result_install_hint(self):
+        with mock.patch.dict(globals(), {"_triton_hint_value": tl.constexpr(1)}):
+            @triton.autotune(configs=[triton.Config({"BLOCK": 32})], key=[])
+            @triton.heuristics({"ADD": lambda args: _triton_hint_value})
+            @triton.jit
+            def kernel(x, out, BLOCK: tl.constexpr, ADD: tl.constexpr):
+                offsets = tl.arange(0, BLOCK)
+                tl.store(out + offsets, tl.load(x + offsets) + ADD)
+
+            def fn(x):
+                out = torch.empty_like(x)
+                kernel[(1,)](x, out)
+                return out
+
+            failures = []
+            compiled = torch._dynamo.optimize(
+                "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+            )(fn)
+            x = torch.ones(32, device=GPU_TYPE)
+            self.assertEqual(compiled(x), x + 1)
+            failures.clear()
+            globals()["_triton_hint_value"] = tl.constexpr(1)
+            self.assertEqual(compiled(x), x + 1)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("___check_obj_id", failures[0])
+            self.assertIn("from @triton.heuristics", failures[0])
 
     @requires_gpu
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
