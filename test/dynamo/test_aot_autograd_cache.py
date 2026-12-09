@@ -65,7 +65,6 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
-    skipIfWindows,
     subtest,
     TEST_CUDA,
     TEST_WITH_ASAN,
@@ -98,6 +97,11 @@ ACC_SUPPORTS_BF16 = _acc_supports_bf16()
 device_type = (
     acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
 )
+
+
+@torch._dynamo.allow_in_graph
+def _opaque_scale(x):
+    return x * 2.0
 
 
 class CustomPreGradPassRemoveIdentMuls(CustomGraphPass):
@@ -934,9 +938,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @skipIfWindows(
-        msg="Known issue: Window can't delete loaded modules, so we can't clear module cache."
-    )
     def test_clear_fx_graph_cache(self):
         """
         Verify the interactions between FXGraphCache and AOTAutogradCache.
@@ -4272,6 +4273,130 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             self.assertRaises(
                 BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
             )
+
+    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_incompatible_function_in_autograd_function_body(self):
+        # The fwd body is hashed as code but the allow_in_graph call it makes is not.
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return _opaque_scale(x)
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return grad_output
+
+        def fn(x):
+            return MyAutogradFunction.apply(x)
+
+        config = self.default_config()
+        inputs = [torch.ones(3, requires_grad=True)]
+        self.assertRaisesRegex(
+            BypassAOTAutogradCache,
+            "_opaque_scale",
+            lambda: self.gen_cache_key(fn, config, inputs),
+        )
+
+    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_incompatible_function_in_autograd_function_backward_body(self):
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x * 3.0
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return _opaque_scale(grad_output)
+
+        def fn(x):
+            return MyAutogradFunction.apply(x)
+
+        config = self.default_config()
+        inputs = [torch.ones(3, requires_grad=True)]
+        self.assertRaisesRegex(
+            BypassAOTAutogradCache,
+            "_opaque_scale",
+            lambda: self.gen_cache_key(fn, config, inputs),
+        )
+
+    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_autograd_function_body_with_tensor_methods_is_cacheable(self):
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x.sin().sum(0, keepdim=True)
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (x,) = ctx.saved_tensors
+                return grad_output.expand_as(x) * x.cos()
+
+        def fn(x):
+            return MyAutogradFunction.apply(x)
+
+        config = self.default_config()
+        inputs = [torch.ones(3, requires_grad=True)]
+        self.gen_cache_key(fn, config, inputs)
+
+    def test_incompatible_function_in_nested_compile_region(self):
+        from torch.compiler import nested_compile_region
+
+        @nested_compile_region
+        def inner(x):
+            return _opaque_scale(x).sum()
+
+        def fn(x):
+            return inner(x) + inner(x.cos())
+
+        config = self.default_config()
+        self.assertRaisesRegex(
+            BypassAOTAutogradCache,
+            "_opaque_scale",
+            lambda: self.gen_cache_key(fn, config),
+        )
+
+    def test_nested_compile_region_with_tensor_methods_is_cacheable(self):
+        from torch.compiler import nested_compile_region
+
+        @nested_compile_region
+        def inner(x):
+            return x.sin().sum()
+
+        def fn(x):
+            return inner(x) + inner(x.cos())
+
+        config = self.default_config()
+        self.gen_cache_key(fn, config)
+
+    @dynamo_config.patch(use_graph_deduplication=True)
+    def test_graph_deduplication_region_with_tensor_methods_is_cacheable(self):
+        # Deduplicated regions become invoke_subgraph bodies; their placeholders
+        # must carry example_value so Tensor method calls on them pass the check.
+        def inner(x, y):
+            return x.sum() + (y * 2).sum()
+
+        def fn(x, y):
+            return inner(x, y) * inner(x, y.sin())
+
+        captured = []
+
+        def backend(gm, example_inputs):
+            captured.append(gm)
+            return gm
+
+        config = self.default_config()
+        inputs = [torch.ones(3), torch.ones(3)]
+        torch._dynamo.reset()
+        torch.compile(fn, backend=backend, fullgraph=True)(*inputs)
+        self.assertTrue(
+            any(
+                n.target is torch.ops.higher_order.invoke_subgraph
+                for n in captured[0].graph.nodes
+            ),
+            "expected graph deduplication to produce an invoke_subgraph",
+        )
+        self.gen_cache_key(fn, config, inputs)
 
     def test_autocast_no_dtype_in_graph_keys_ambient_dtype(self):
         # torch.autocast(device) with no dtype traces _enter_autocast(device,
