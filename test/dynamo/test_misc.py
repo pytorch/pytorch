@@ -13445,6 +13445,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         torch._dynamo.reset()
         opt_fn = torch.compile(fn, backend="aot_eager")
         gate, x = make_inputs(8)
+        torch._dynamo.mark_static(gate, 0)
         with self.assertRaises(
             torch.fx.experimental.symbolic_shapes.ConstraintViolationError
         ):
@@ -13462,6 +13463,52 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 x, 0, specialize_on=[lambda s: s > 16]
             )
             self.assertEqual(opt_cos(x), cos(x))
+
+    def test_specialize_on_size_rewritten_as_expression(self):
+        def make_inputs(rows, *other_sizes):
+            others = [torch.randn(size, 3) for size in other_sizes]
+            for other in others:
+                torch._dynamo.maybe_mark_dynamic(other, 0)
+            x = torch.randn(rows, 3)
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            return *others, x
+
+        # Each guard rewrites x's size: 2*s_a, s_a + 1, s_a + s_b, s_a*s_b.
+        # The calls give x 8 rows, then 32 rows: the second must pick the `s > 16` graph.
+        cases = [
+            (lambda a, x: torch.cat([a, a]) + x, lambda r: make_inputs(r, r // 2)),
+            (lambda a, x: a + x[1:], lambda r: make_inputs(r, r - 1)),
+            (
+                lambda a, b, x: torch.cat([a, b]) + x,
+                lambda r: make_inputs(r, r // 2 - 1, r // 2 + 1),
+            ),
+            (
+                lambda a, b, x: x + (a[:, :1] * b[:, 0]).reshape(-1, 1),
+                lambda r: make_inputs(r, 2, r // 2),
+            ),
+        ]
+        for fn, make_case_inputs in cases:
+            torch._dynamo.reset()
+            counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            opt_fn = torch.compile(fn, backend=counter)
+            for rows in (8, 32):
+                inputs = make_case_inputs(rows)
+                self.assertEqual(opt_fn(*inputs), fn(*inputs))
+            self.assertEqual(counter.frame_count, 2)
+
+        # Neither a nor x is a graph input, so x's size 2*s_a cannot be read at runtime.
+        def unused_sizes(a, x, y):
+            assert x.shape[0] == 2 * a.shape[0]
+            return y.cos()
+
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_fn = torch.compile(unused_sizes, backend=counter)
+        with self.assertLogs(logger="torch._dynamo", level="WARNING") as logs:
+            for rows in (8, 32):
+                opt_fn(*make_inputs(rows, rows // 2), torch.randn(5))
+        self.assertEqual(counter.frame_count, 1)
+        self.assertIn("specialize_on for L['x'].size()[0] is skipped", logs.output[0])
 
     def test_maybe_mark_dynamic_range_with_propagated_dynamic_dim(self):
         def fn(x):
