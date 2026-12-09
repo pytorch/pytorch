@@ -1348,8 +1348,8 @@ def scatter_upon_const_tensor_extra_check(
         if isinstance(select_sz, int) != isinstance(full_sz, int):
             return False
 
-        # Only an empty index can be larger (eager skips its shape check), and the
-        # where would take its size.
+        # Sizes must be equal. A wider index is legal only when it is empty (eager skips
+        # its shape check), and the where would take its width.
         # TODO: the pattern can be updated to support the case that index tensor
         # is shorter. But that will need a more complex condition expression
         # especially for multi-dimensional tensors.
@@ -1426,13 +1426,26 @@ def scatter_upon_const_tensor(
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
 
 
-# Limits of scatter_src_upon_const_tensor for more than one index per row: each index
-# adds a where to the kernel, and each output compares itself with every index.
+# Caps for multi-index scatter_src_upon_const_tensor:
+# - _MAX_SCATTER_SRC_INDICES bounds the chained torch.where count per kernel (largest k timed).
+# - Past _MAX_SCATTER_SRC_COMPARES (e.g. 8 indices on 32k-long rows: 0.77x standalone),
+#   ATen's deterministic scatter wins over comparing every output against all k indices.
+# TODO: evaluate unifying _MAX_SCATTER_SRC_COMPARES and _MAX_SCATTER_ADD_COMPARES once
+# both caps are tuned across the same shape grid.
 _MAX_SCATTER_SRC_INDICES = 16
 _MAX_SCATTER_SRC_COMPARES = 2**17
 
 
 def scatter_src_upon_const_tensor_extra_check(match: Match) -> bool:
+    """Check whether `full + aten.scatter.src` should lower to a chain of `torch.where`s.
+
+    Cases:
+        CPU or mismatched src/selector shapes                      -> False
+        GPU, k == 1 (any mode)                                     -> True
+        GPU, 2 <= k <= 16, deterministic/batch_invariant,
+            k * length <= _MAX_SCATTER_SRC_COMPARES                -> True
+        otherwise                                                  -> False
+    """
     # On CPU, the wheres run slower than ATen's scatter on long rows.
     selector_ft = match.kwargs["selector"].meta["val"]
     if not is_gpu(selector_ft.device.type):
@@ -1446,15 +1459,10 @@ def scatter_src_upon_const_tensor_extra_check(match: Match) -> bool:
     ):
         return False
 
-    # Each output compares itself with every index of its row, so with several indices
-    # Inductor's scatter (fill + indirect store) is often faster, but its stores race on
-    # a repeated index. A scatter these checks reject lowers as use_scatter_fallback
-    # picks: under deterministic algorithms, ATen's deterministic scatter, which sorts
-    # the indices (~30 kernels) and wins past _MAX_SCATTER_SRC_COMPARES (e.g. 8 indices
-    # on 32k-long rows); otherwise Inductor's scatter.
-    # TODO: under config.deterministic or config.batch_invariant alone, that scatter
-    # still races on a repeated index: use_scatter_fallback checks only
-    # torch.are_deterministic_algorithms_enabled().
+    # Rejected scatters lower as `use_scatter_fallback` picks.
+    # TODO: under config.deterministic or config.batch_invariant alone, rejected
+    # multi-index scatters still race on repeated indices: `use_scatter_fallback`
+    # checks only `torch.are_deterministic_algorithms_enabled()`.
     deterministic = config.deterministic_mode_enabled() or config.batch_invariant
     max_indices = _MAX_SCATTER_SRC_INDICES if deterministic else 1
     return scatter_upon_const_tensor_extra_check(
@@ -1508,6 +1516,8 @@ def scatter_src_upon_const_tensor(
         # int64 positions. With int32 ones, the gather below is half the index's size,
         # so the partitioner computes it in the forward and saves it: one more kernel
         # (topk(8) router fwd+bwd on GB300: 10.9 -> 12.3 us).
+        # TODO: time int64 positions in sibling `scatter_add_upon_zeros` too to see if
+        # avoiding that forward gather saves a kernel there as well.
         positions = torch.arange(length, device=selector.device, dtype=torch.int64)
         positions = positions.view(*view_shape)
 
