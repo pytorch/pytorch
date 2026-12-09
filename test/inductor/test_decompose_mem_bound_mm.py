@@ -20,12 +20,21 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     is_navi3_arch,
+    isRocmArchAnyOf,
+    NAVI3_5_ARCH,
     parametrize,
     patch_test_members,
+    preserves_unittest_skip_marks,
     subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
 from torch.testing._internal.triton_utils import requires_gpu
+
+
+# RDNA3 (Navi3) and RDNA3.5 (Navi3.5, e.g. gfx1151) share the hardware GEMM
+# accuracy limitation that the looser tolerance below accounts for.
+def _is_rdna3_x():
+    return is_navi3_arch() or isRocmArchAnyOf(NAVI3_5_ARCH)
 
 
 class MyModule(torch.nn.Module):
@@ -74,6 +83,7 @@ class _TestDecomposeAddMM(torch.nn.Module):
     }
 )
 @instantiate_parametrized_tests
+@preserves_unittest_skip_marks()
 class TestDecomposeMemMM(TestCase):
     def __init__(self, method_name="runTest", methodName="runTest"):
         super().__init__(method_name, methodName)
@@ -236,8 +246,8 @@ class TestDecomposeMemMM(TestCase):
     # GEMMs operations have an accuracy issue caused by hardware limitation
     @patch_test_members(
         {
-            "atol": 2e-3 if is_navi3_arch() else 1e-3,
-            "rtol": 2e-3 if is_navi3_arch() else 1e-3,
+            "atol": 2e-3 if _is_rdna3_x() else 1e-3,
+            "rtol": 2e-3 if _is_rdna3_x() else 1e-3,
         }
     )
     @parametrize(
@@ -352,8 +362,8 @@ class TestDecomposeMemMM(TestCase):
     # GEMMs operations have an accuracy issue caused by hardware limitation
     @patch_test_members(
         {
-            "atol": 8e-3 if is_navi3_arch() else 1e-3,
-            "rtol": 8e-3 if is_navi3_arch() else 1e-3,
+            "atol": 8e-3 if _is_rdna3_x() else 1e-3,
+            "rtol": 8e-3 if _is_rdna3_x() else 1e-3,
         }
     )
     @parametrize(
@@ -533,7 +543,7 @@ class TestDecomposeBmmCpuDynamicShape(TestCase):
         """
         shape_env = ShapeEnv()
         size = shape_env.create_unbacked_symint()
-        torch._check_is_size(size)
+        torch._check(size >= 0)
         return self._bmm_nodes(size, size, shape_env)
 
     def _decomposes(self, node1, node2, options):
@@ -566,7 +576,7 @@ class TestDecomposeBmmCpuDynamicShape(TestCase):
         # small must keep the extern bmm rather than become a plain reduction.
         shape_env = ShapeEnv()
         size = shape_env.create_unbacked_symint()
-        torch._check_is_size(size)
+        torch._check(size >= 0)
         with FakeTensorMode(shape_env=shape_env):
             mat1 = torch.empty(size, 4096, 65, device="cpu")
             mat2 = torch.empty(size, 65, 5, device="cpu")

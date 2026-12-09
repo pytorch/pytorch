@@ -39,7 +39,7 @@ case ${image} in
         MANY_LINUX_VERSION="2_28"
         ;;
     manylinux2_28_aarch64-builder:cpu-aarch64)
-        TARGET=final
+        TARGET=cpu_final
         GPU_IMAGE=arm64v8/almalinux:8
         DOCKER_GPU_BUILD_ARG=" --build-arg DEVTOOLSET_VERSION=13"
         MANY_LINUX_VERSION="2_28_aarch64"
@@ -72,8 +72,7 @@ case ${image} in
         TARGET=cuda_final
         GPU_IMAGE=amd64/almalinux:8
         DOCKER_GPU_BUILD_ARG="--build-arg BASE_CUDA_VERSION=${GPU_ARCH_VERSION} --build-arg DEVTOOLSET_VERSION=13"
-        MANY_LINUX_VERSION="aarch64"
-        DOCKERFILE_SUFFIX="_cuda_aarch64"
+        MANY_LINUX_VERSION="2_28_aarch64"
         ;;
     manylinux2_28-builder:rocm*)
         MANY_LINUX_VERSION="2_28"
@@ -85,6 +84,9 @@ case ${image} in
         if [[ "${DOCKER_TAG_PREFIX}" == "rocm-preview" ]]; then
             THEROCK_INDEX_URL="https://nightly.repo.amd.com/rocm/core/whl-next/"
             ROCM_VERSION=$(tr -d '[:space:]' < "${TOPDIR}/.ci/docker/ci_commit_pins/rocm-preview.txt")
+            # The 10.3 preview runtime reports gfx1250-strict, a separate offload target
+            # whose libraries ship inside device-gfx1250. Stable 10.1 and 10.2 do not.
+            PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH};gfx1250-strict"
             DOCKER_GPU_BUILD_ARG=""
             DOCKER_GPU_BUILD_ARGS=(
                 --build-arg "ROCM_VERSION=${ROCM_VERSION}"

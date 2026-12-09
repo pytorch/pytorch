@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import sys
+import unittest
 
 import torch
 from torch import distributed as dist
@@ -7,9 +8,8 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.nn import Linear, Module
 from torch.optim import SGD
 from torch.testing._internal.common_device_type import (
-    Capability,
     instantiate_device_type_tests,
-    requires_capabilities,
+    onlyAccelerator,
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
@@ -36,15 +36,25 @@ if TEST_WITH_DEV_DBG_ASAN:
 class TestInput(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @classmethod
+    def setUpClass(cls):
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use the current accelerator ({accelerator}), "
+                f"but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
+
     @property
     def world_size(self):
         return 1
 
-    @requires_capabilities(Capability.distributed.backend)
+    @onlyAccelerator
     @skip_if_lt_x_gpu(1)
     @parametrize("input_cls", [subtest(dict, name="dict"), subtest(list, name="list")])
     def test_input_type(self, device, input_cls):
-        """Test FSDP with input being a list or a dict on one accelerator."""
+        """Test FSDP with input being a list or a dict, only single GPU."""
 
         class Model(Module):
             def __init__(self):
@@ -80,7 +90,7 @@ class TestInput(FSDPTestContinuous):
             optim.step()
             optim.zero_grad()
 
-    @requires_capabilities(Capability.distributed.backend)
+    @onlyAccelerator
     @skip_if_lt_x_gpu(1)
     @parametrize("input_cls", [subtest(dict, name="dict"), subtest(list, name="list")])
     def test_input_identity_preserved(self, device, input_cls):
@@ -123,11 +133,6 @@ class TestInput(FSDPTestContinuous):
             self.assertIn("added", in_data)
 
 
-instantiate_device_type_tests(
-    TestInput,
-    globals(),
-    except_for=("cpu",),
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestInput, globals(), allow_xpu=True)
 if __name__ == "__main__":
     run_tests()
