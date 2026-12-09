@@ -1278,6 +1278,25 @@ class TritonTemplateKernel(TritonKernel):
     def gen_defines(self):
         return self.defines
 
+    def override_meta(self, **overrides: Any) -> None:
+        """Render this kernel with some config values replaced, e.g. a CLC
+        config with its static tile schedule. The grid and the constexpr
+        defines both follow the new values."""
+        self.meta = {**self.meta, **overrides}
+        # Rewrite only the overridden lines; the defines also hold values that
+        # aren't in meta (e.g. INDEX_DTYPE).
+        lines = self.defines.splitlines()
+        names = [line.split(":", 1)[0].strip() for line in lines]
+        missing = OrderedSet(overrides) - OrderedSet(names)
+        if missing:
+            raise AssertionError(f"no constexpr define for {sorted(missing)}")
+        self.defines = "".join(
+            f"{name} : tl.constexpr = {overrides[name]}\n"
+            if name in overrides
+            else f"{line}\n"
+            for name, line in zip(names, lines)
+        )
+
     def def_kernel(self, *argnames):
         """
         Hook called from template code to generate function def and
@@ -2192,7 +2211,8 @@ class TritonTemplateKernel(TritonKernel):
                 output_index = self.rename_indexing(output_index)
                 if output_index == contiguous_index:
                     output_index = sympy.Symbol("xindex", integer=True)
-            if subgraph_idx in self.batch_loops:
+            # Batch reduction epilogues index a batched output's tiles by these.
+            if subgraph_idx in self.output_tiles and len(index_symbols) == 3:
                 self.output_index_symbols[subgraph_idx] = index_symbols
 
             self.template_out_shape = val_shape if val_shape else val

@@ -4168,6 +4168,176 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    @unittest.skipIf(not has_tile_prefetch_depth(), "Needs autoWS tile_prefetch_depth")
+    @parametrize(
+        "op,clc",
+        (
+            ("row_sum", True),
+            ("batch_col_sum", True),
+            ("batch_sum", True),
+            ("row_sum", False),
+        ),
+    )
+    def test_blackwell_bmm_reduction_epilogue_clc(self, op, clc):
+        # With CLC on, a config with more than one K tile and more tiles than
+        # SMs runs its tile loop under CLC and still fuses row and per-batch
+        # column sums, whose partials go by tile position. A batch sum
+        # accumulates across a program's tiles in the static order, so its
+        # fused kernel is rendered with the static schedule instead.
+        kernels, code = self._run_bmm_reduction(
+            self.BMM_OPS[op],
+            5247,
+            128,
+            72,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.enable_template_tma_store": True,
+                "triton.blackwell_persistent_clc": clc,
+            },
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        if clc and op != "batch_sum":
+            FileCheck().check("USE_CLC : tl.constexpr = True").check(
+                "tl.clc_tile_scheduler()"
+            ).check("sched.advance()").run(code)
+        else:
+            self.assertIn("USE_CLC : tl.constexpr = False", code)
+            self.assertNotIn("clc_tile_scheduler", code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    @unittest.skipIf(not has_tile_prefetch_depth(), "Needs autoWS tile_prefetch_depth")
+    @parametrize("op,clc", (("row_sum", True), ("batch_sum", True), ("row_sum", False)))
+    def test_blackwell_bmm_reduction_epilogue_clc_two_ctas(self, op, clc):
+        # A 2-CTA config runs its CLC tile loop with whole clusters (two row
+        # tiles per batch here, 1024 tiles) and fuses a row sum; a batch sum
+        # is rendered with the static 2-CTA schedule. Two K tiles and no
+        # stored bmm output put the MMA in the warp-specialized default
+        # region, in both schedules.
+        if not has_two_ctas():
+            self.skipTest("Triton lacks tl.dot(two_ctas=)")
+        kernels, code = self._run_bmm_reduction(
+            self.BMM_OPS[op],
+            512,
+            176,
+            128,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),
+            **{
+                "triton.enable_template_tma_store": True,
+                "triton.blackwell_persistent_clc": clc,
+            },
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        FileCheck().check("TWO_CTAS : tl.constexpr = True").run(code)
+        if clc and op == "row_sum":
+            FileCheck().check("USE_CLC : tl.constexpr = True").check(
+                "tl.clc_tile_scheduler()"
+            ).check("two_ctas=True").run(code)
+        else:
+            self.assertIn("USE_CLC : tl.constexpr = False", code)
+            self.assertNotIn("clc_tile_scheduler", code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    @unittest.skipIf(not has_tile_prefetch_depth(), "Needs autoWS tile_prefetch_depth")
+    @parametrize(
+        "dim,op",
+        (("batch", "row_sum"), ("batch", "batch_sum"), ("m", "row_sum")),
+    )
+    def test_blackwell_bmm_reduction_epilogue_clc_dynamic(self, dim, op):
+        # A dynamic batch or M takes the CLC decision at its hint (more tiles
+        # than SMs here), and the kernel serves other sizes: the helper reruns
+        # it with a smaller batch or M and checks it against eager without a
+        # recompile. A batch sum is rendered static. Row sums don't fuse under
+        # a dynamic M, with or without CLC, so the bmm kernel alone carries
+        # the CLC schedule there.
+        shape = (300, 96, 128, 128) if dim == "batch" else (64, 300, 128, 80)
+        kernels, code = self._run_bmm_reduction(
+            self.BMM_OPS[op],
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            dynamic_batch=dim == "batch",
+            dynamic_m=dim == "m",
+            **{
+                "triton.enable_template_tma_store": True,
+                "triton.blackwell_persistent_clc": True,
+            },
+        )
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertEqual(len(kernels), 1 if dim == "batch" else 2, kernels)
+        FileCheck().check_not(
+            "BATCH_SIZE : tl.constexpr"
+            if dim == "batch"
+            else "LOGICAL_M : tl.constexpr"
+        ).run(code)
+        if op == "row_sum":
+            FileCheck().check("USE_CLC : tl.constexpr = True").check(
+                "tl.clc_tile_scheduler()"
+            ).run(code)
+        else:
+            self.assertIn("USE_CLC : tl.constexpr = False", code)
+            self.assertNotIn("clc_tile_scheduler", code)
+
+    @parametrize(
+        "enabled,k_tiles,batch,has_depth,carveout,num_warps,expected",
+        (
+            (True, 2, 512, True, None, 8, True),
+            (False, 2, 512, True, None, 8, False),
+            (True, 1, 512, True, None, 8, False),  # single K tile
+            (True, 2, 37, True, None, 8, False),  # 37 * 4 = 148 tiles: one wave
+            (True, 2, 512, False, None, 8, False),  # Triton without the depth
+            (True, 2, 512, True, 8, 8, False),  # SM carveout
+            (True, 2, 512, True, None, 2, False),  # no warp specialization
+        ),
+    )
+    def test_blackwell_bmm_clc_tile_schedule(
+        self, enabled, k_tiles, batch, has_depth, carveout, num_warps, expected
+    ):
+        # The bmm template schedules its tiles with CLC under the same rules as
+        # the mm template.
+        kwargs = {
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "K_TILES": k_tiles,
+            "TWO_CTAS": False,
+            "USE_META_WS": True,
+            "num_warps": num_warps,
+            "num_stages": 3,
+        }
+        with (
+            config.patch({"triton.blackwell_persistent_clc": enabled}),
+            mock.patch(
+                "torch._inductor.heuristics.template.bmm.has_tile_prefetch_depth",
+                return_value=has_depth,
+            ),
+            mock.patch(
+                "torch._inductor.heuristics.template.bmm.get_num_sms",
+                side_effect=lambda two_ctas=False: 148,
+            ),
+            mock.patch.object(
+                torch._C, "_get_sm_carveout_experimental", return_value=carveout
+            ),
+        ):
+            use_clc = CUDABlackwellBMMTemplateConfigHeuristic._use_clc(
+                batch, 256, 256, kwargs
+            )
+        self.assertEqual(use_clc, expected)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize(
         "case",
         (
@@ -4865,9 +5035,13 @@ class TestBlackwellBMMTemplate(TestCase):
                 lowerings,
                 {torch.ops.inductor_test.blackwell_bmm.default: lowering},
             ),
+            # These tests check the static persistent schedule.
             config.patch(
                 compile_threads=1,
-                **{"triton.enable_host_side_tma": host_side_tma},
+                **{
+                    "triton.enable_host_side_tma": host_side_tma,
+                    "triton.blackwell_persistent_clc": False,
+                },
             ),
         ):
             return run_and_get_code(
@@ -5226,7 +5400,11 @@ class TestBlackwellBMMTemplate(TestCase):
             mock.patch.object(torch._inductor.utils, "get_max_num_sms", lambda: 147),
             config.patch(
                 compile_threads=1,
-                **{"triton.enable_template_tma_store": True},
+                **{
+                    "triton.enable_template_tma_store": True,
+                    # The static schedule's NUM_SMS stride is what this checks.
+                    "triton.blackwell_persistent_clc": False,
+                },
             ),
         ):
             actual, codes = run_and_get_code(

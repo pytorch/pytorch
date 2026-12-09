@@ -900,6 +900,24 @@ def matrix_results_fit(
     )
 
 
+def epilogue_needs_static_tile_order(
+    template: ir.Buffer, epilogue_nodes: Sequence[scheduler.BaseSchedulerNode]
+) -> bool:
+    """Whether epilogue_nodes sum over just a batched template output's batch
+    dim. Those sums accumulate across a persistent program's tiles in the
+    static tile order (see batch_reduction_partials), so a CLC-scheduled
+    template renders this kernel with its static schedule instead. Other
+    reductions store partials by tile position."""
+    produced = OrderedSet([template.get_name()])
+    for node in epilogue_nodes:
+        produced |= node.get_buffer_names()
+    return any(
+        template_reduction_axis(node, template, produced) == BATCH_AXIS
+        for node in epilogue_nodes
+        if node.is_reduction()
+    )
+
+
 def tile_fits_reduction_epilogue(
     tile: tuple[int, int, int] | None,
     template: ir.Buffer,
@@ -6106,6 +6124,14 @@ class SIMDScheduling(BaseScheduling):
                     f"output tile {tile} can't hold the reduction epilogue of "
                     f"{template.get_name()} (size {template.get_size()}); the "
                     "scheduler's choice pre-check should have rejected it"
+                )
+            if kernel.meta.get("USE_CLC") and epilogue_needs_static_tile_order(
+                template, epilogue_nodes
+            ):
+                # Same config with its static schedule.
+                kernel.override_meta(USE_CLC=False, TILE_PREFETCH_DEPTH=1)
+                render = functools.partial(
+                    render.func, render.args[0], kernel.meta, **render.keywords
                 )
 
         buf_name_to_prologue_group = {}

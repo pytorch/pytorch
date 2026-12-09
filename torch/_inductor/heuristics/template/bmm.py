@@ -12,7 +12,7 @@ from torch._inductor.heuristics.registry import register_template_heuristic
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from ... import config
-from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...autows_utils import has_tile_prefetch_depth, has_two_ctas, meta_ws_enabled
 from ...kernel.bmm import (
     BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS,
     blackwell_ws_persistent_tma_bmm_template,
@@ -227,7 +227,54 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
                 # count the grid launches; an odd count would skip tiles.
                 template_kwargs["NUM_SMS"] = get_num_sms(two_ctas=True)
                 template_kwargs["ctas_per_cga"] = (2, 1, 1)
+            template_kwargs["USE_CLC"] = self._use_clc(batch, m, n, template_kwargs)
+            template_kwargs["TILE_PREFETCH_DEPTH"] = (
+                min(
+                    64,
+                    max(1, config.triton.blackwell_persistent_clc_tile_prefetch_depth),
+                )
+                if template_kwargs["USE_CLC"]
+                else 1
+            )
             yield template_kwargs
+
+    @staticmethod
+    def _use_clc(
+        batch: int | sympy.Expr,
+        m: int | sympy.Expr,
+        n: int,
+        template_kwargs: dict[str, Any],
+    ) -> bool:
+        """Whether to schedule this config's tiles with CLC
+        (config.triton.blackwell_persistent_clc), as for the mm template: the
+        CLC loop needs autoWS and a Triton whose autoWS loops take a tile-id
+        prefetch depth, a single K tile has no K loop to pipeline under it, one
+        wave of tiles gains nothing over the static schedule, and an SM
+        carveout keeps the static grid that honors it. A dynamic batch or M is
+        judged at its hint. A fused batch-sum epilogue needs the static tile
+        order, so its kernel is rendered static (see
+        epilogue_needs_static_tile_order)."""
+        two_ctas = template_kwargs["TWO_CTAS"]
+        if not (
+            config.triton.blackwell_persistent_clc
+            and template_kwargs["USE_META_WS"]
+            # Triton drops warp specialization below these.
+            and template_kwargs["num_warps"] >= 4
+            and template_kwargs["num_stages"] >= 2
+            and template_kwargs["K_TILES"] > 1
+            and has_tile_prefetch_depth()
+            and not torch._C._get_sm_carveout_experimental()
+        ):
+            return False
+        batch, m = (
+            x if isinstance(x, int) else V.graph.sizevars.optimization_hint(x)
+            for x in (batch, m)
+        )
+        grid_m = math.ceil(m / template_kwargs["BLOCK_M"])
+        if two_ctas:
+            grid_m = (grid_m + 1) // 2 * 2
+        tiles = batch * grid_m * math.ceil(n / template_kwargs["BLOCK_N"])
+        return tiles > get_num_sms(two_ctas=two_ctas)
 
     def get_extra_kwargs(
         self,
