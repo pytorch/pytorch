@@ -336,12 +336,15 @@ class TestScatterOpt(TestCase):
             ):
                 torch._dynamo.reset()
                 metrics.reset()
+
                 # Random indices repeat within a row, so outputs accumulate.
                 idx = torch.randint(0, E, (T, k), device=device)
                 x = torch.randn(T, E, dtype=dtype, device=device, requires_grad=True)
                 x_ref = x.detach().clone().requires_grad_()
+
                 torch.compile(gather_bwd)(x, idx).backward()
                 gather_bwd(x_ref, idx).backward()
+
                 self.assertEqual(x.grad, x_ref.grad)
                 self.assertEqual(torch.compile(mask)(idx), mask(idx))
                 # GPU only, and k = 9 is past _MAX_SCATTER_INDICES.
@@ -360,10 +363,13 @@ class TestScatterOpt(TestCase):
             ):
                 torch._dynamo.reset()
                 metrics.reset()
+
                 x = torch.randn(T, E, device=device, requires_grad=True)
                 x_ref = x.detach().clone().requires_grad_()
+
                 torch.compile(router_bwd, dynamic=dynamic)(x).backward()
                 router_bwd(x_ref).backward()
+
                 self.assertEqual(x.grad, x_ref.grad)
                 self.assertEqual(
                     metrics.num_matches_for_scatter_add_upon_zeros,
@@ -371,11 +377,11 @@ class TestScatterOpt(TestCase):
                 )
 
     def test_scatter_add_signed_zero(self):
-        def f(idx, src):
+        def scatter_add(idx, src):
             return torch.zeros(4, 8, device=idx.device).scatter_add(1, idx, src)
 
         # Every index of a row hits the same slot with -0.0: scatter_add gives 0 + -0 = +0.
-        # k > 1 is rewritten on GPU only.
+        # scatter_add_upon_zeros rewrites on GPU only.
         cases = [("cpu", 1)] + ([(GPU_TYPE, 1), (GPU_TYPE, 2)] if HAS_GPU else [])
         for device, k in cases:
             with (
@@ -385,12 +391,20 @@ class TestScatterOpt(TestCase):
             ):
                 torch._dynamo.reset()
                 metrics.reset()
+
                 idx = torch.tensor([[3, 3], [0, 0], [7, 7], [1, 1]], device=device)
                 idx = idx[:, :k]
                 src = torch.full((4, k), -0.0, device=device)
-                out = torch.compile(f)(idx, src)
-                self.assertEqual(torch.signbit(out), torch.signbit(f(idx, src)))
-                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+
+                out = torch.compile(scatter_add)(idx, src)
+
+                self.assertEqual(
+                    torch.signbit(out), torch.signbit(scatter_add(idx, src))
+                )
+                self.assertEqual(
+                    metrics.num_matches_for_scatter_add_upon_zeros,
+                    int(device != "cpu"),
+                )
 
     @unittest.skipUnless(HAS_GPU, "k > 1 is rewritten on GPU only")
     def test_multi_index_scatter_gpu(self):
@@ -428,8 +442,10 @@ class TestScatterOpt(TestCase):
             ):
                 torch._dynamo.reset()
                 metrics.reset()
+
                 self.assertEqual(torch.compile(scatter_value)(idx), scatter_value(idx))
                 self.assertEqual(torch.compile(scatter_add)(idx), scatter_add(idx))
+
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
                 self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
 
@@ -473,12 +489,15 @@ class TestScatterOpt(TestCase):
             ):
                 torch._dynamo.reset()
                 metrics.reset()
+
                 idx_k8 = torch.randint(0, length, (4, 8), device=GPU_TYPE)
                 src = torch.randn(4, 8, device=GPU_TYPE)
                 like = torch.empty(4, length, device=GPU_TYPE)
                 if dynamic_length:
                     torch._dynamo.mark_dynamic(like, 1)
+
                 out = torch.compile(scatter_add_rows)(idx_k8, src, like)
+
                 self.assertEqual(out, scatter_add_rows(idx_k8, src, like))
                 self.assertEqual(
                     metrics.num_matches_for_scatter_add_upon_zeros, matches
@@ -498,11 +517,14 @@ class TestScatterOpt(TestCase):
             torch._dynamo.reset()
             counters.clear()
             metrics.reset()
+
             x = torch.randn(16, 2**15 + 1, device=GPU_TYPE, requires_grad=True)
             scores = torch.randn(16, 2**15 + 1, device=GPU_TYPE)
             compiled = torch.compile(topk_gather_sum, dynamic=True)
+
             for rows in (6, 16):
                 compiled(x, scores[:rows]).backward()
+
             self.assertEqual(counters["stats"]["unique_graphs"], 1)
             self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
 

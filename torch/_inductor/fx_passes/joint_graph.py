@@ -1274,12 +1274,10 @@ for to_dtype in (False, True):
 
 # Limits of scatter_add_upon_zeros for more than one index per row: each index adds a
 # where to the kernel, and each output compares itself with every index of its row.
-# GB300, deterministic algorithms, 4096 rows, vs ATen's sorting scatter_add: 8 indices
-# on 32k-long rows (2**18 compares) run at 1.04x standalone, 1.23x fused; 8 on 64k-long
-# rows at 0.73x standalone.
-# TODO: the cost also grows with the row count, which the cap ignores so the choice does
-# not change with batch size: at 16384 rows, 8 indices on 16k-long rows run at 0.84x
-# standalone (1.40x fused). Picking per graph needs to know whether the wheres fuse.
+# Past 2**18 compares per row, the wheres lose to ATen's sorting scatter_add when
+# they do not fuse into a consumer.
+# TODO: the cost also grows with the row count, which this cap ignores so the choice
+# stays independent of batch size. Picking per graph needs scheduler fusion visibility.
 _MAX_SCATTER_INDICES = 8
 _MAX_SCATTER_ADD_COMPARES = 2**18
 
@@ -1301,8 +1299,8 @@ def _fits_max_compares(
 
 
 def scatter_upon_const_tensor_extra_check(
-    m, max_indices: int = 1, max_compares: int | None = None
-):
+    match: Match, *, max_indices: int = 1, max_compares: int | None = None
+) -> bool:
     """Shape checks shared by the full + scatter rewrites.
 
     `max_indices` caps the indices per row along dim; aten.scatter.value keeps 1.
@@ -1310,12 +1308,13 @@ def scatter_upon_const_tensor_extra_check(
     """
     if not config.optimize_scatter_upon_const_tensor:
         return False
+
     full_shape = [
         dim_size.meta["val"] if isinstance(dim_size, torch.fx.Node) else dim_size
-        for dim_size in m.kwargs["shape"]
+        for dim_size in match.kwargs["shape"]
     ]
-    selector = m.kwargs["selector"]
-    dim = m.kwargs["dim"]
+    selector = match.kwargs["selector"]
+    dim = match.kwargs["dim"]
     if dim < 0:
         dim += len(full_shape)
 
@@ -1327,6 +1326,7 @@ def scatter_upon_const_tensor_extra_check(
     num_indices = selector_ft.size(dim)
     if not (isinstance(num_indices, int) and 1 <= num_indices <= max_indices):
         return False
+
     if max_compares is not None and not _fits_max_compares(
         num_indices, full_shape[dim], max_compares
     ):
@@ -1388,10 +1388,8 @@ def scatter_upon_const_tensor(
 
     TODO: Support tensor values for aten.scatter.src as well (scatter_add into
     zeros is handled by scatter_add_upon_zeros below).
-    TODO: k > 1 indices per row. The where fuses the mask into its consumer (DSv3
-    router fwd, deterministic algorithms, GB300: 41.0 -> 32.0 us), but standalone it
-    loses to ATen's 2-kernel scatter (0.32x at E = 152064, k = 8). Needs a choice
-    that knows whether the mask fuses, i.e. in the scheduler.
+    TODO: Support k > 1 indices per row once the scheduler can decide whether the
+    mask fuses into a consumer; standalone, k > 1 wheres lose to ATen's scatter.
     """
     from torch._inductor import metrics
 
@@ -1453,10 +1451,9 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
     ):
         return False
 
-    # More than one index per row costs a compare per index for every output element.
-    # On GPU, Inductor's atomic scatter_add is usually faster, but its float sum order
-    # changes from run to run and with batch size. Integer adds are exact in any
-    # order, so an integer or bool scatter_add is deterministic already.
+    # Allow k > 1 only when all hold:
+    # - deterministic or batch_invariant: GPU atomics vary sum order across runs/batches
+    # - floating point: integer/bool adds are exact in any order, already deterministic
     # TODO: scatter_adds this check rejects (more indices, a nonzero base) still lower
     # to Inductor's atomics under config.deterministic or config.batch_invariant alone:
     # use_scatter_fallback checks only torch.are_deterministic_algorithms_enabled().
@@ -1464,7 +1461,7 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
     multi_index = deterministic and src_ft.is_floating_point()
     max_indices = _MAX_SCATTER_INDICES if multi_index else 1
     return scatter_upon_const_tensor_extra_check(
-        match, max_indices, max_compares=_MAX_SCATTER_ADD_COMPARES
+        match, max_indices=max_indices, max_compares=_MAX_SCATTER_ADD_COMPARES
     )
 
 
@@ -1502,8 +1499,7 @@ def scatter_add_upon_zeros(
     without atomics, and repeated indices accumulate as in scatter_add.
 
     TODO: with no consumer to fuse into, the where is slower than zeros + scatter_add
-    (GB300, fp32 [4096, 151936] on dim -1: 0.97x; [151936, 4096] on dim 0: 0.67x).
-    Picking per graph needs to know whether the where fuses, i.e. the scheduler.
+    on long rows; picking per graph needs scheduler fusion visibility.
     """
     from torch._inductor import metrics
 
