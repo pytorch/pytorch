@@ -407,6 +407,18 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             ]
             + scalar_acc_configs
         )
+        if (
+            register_intensive
+            and inductor_meta.get("num_reduction", 0) >= 8
+            and "y" not in size_hints
+            and rnumel >= 512
+        ):
+            # Many per-row accumulators (e.g. a dozen int64 sums) leave little
+            # register room per element; a 4-warp, 256-wide row block keeps
+            # more rows in flight than the 8-warp contiguous config.
+            result_configs.append(
+                make_config(1, 256, num_warps=4, register_intensive=True)
+            )
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta
