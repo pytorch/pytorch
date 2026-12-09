@@ -935,6 +935,39 @@ class TestScatterGatherDevice(TestCase):
                 res = inp.clone().scatter_add_(d, idx, src)
             self.assertEqual(res, ref)
 
+
+
+def _row_sized_gather_rows(device, row_bytes):
+    # A row count above both gfx1250 row-sized gather launch thresholds: 4 rows
+    # and 6144 16-byte vectors per multiprocessor.
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    return max(4 * cus, 6144 * 16 * cus // row_bytes) + 7
+
+
+class TestScatterGatherCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @toleranceOverride({
+        torch.float64: tol(atol=1e-12, rtol=1e-12),
+        torch.float32: tol(atol=1e-5, rtol=1e-5),
+        torch.complex64: tol(atol=1e-5, rtol=1e-5),
+        torch.float16: tol(atol=2e-2, rtol=2e-2),
+        torch.bfloat16: tol(atol=2e-2, rtol=2e-2),
+    })
+    @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.complex64)
+    def test_scatter_deterministic_slice_parallel_cuda_bitwise_duplicates(self, device, dtype):
+        # On CUDA's slice-parallel path, duplicates of an index add in opmath
+        # (fp32 for Half/BFloat16) and round once in CPU's order: bitwise equal to CPU.
+        # K = 17 Half/BFloat16 adds fall back to _scatter_via_index_put, which also sums in fp32.
+        with DeterministicGuard(True):
+            for k in (16, 17):
+                out_dup = torch.ones(4, 16, device=device, dtype=dtype)
+                idx_dup = torch.randint(0, 2, (4, k), device=device)
+                src_dup = torch.full((4, k), 0.003, device=device, dtype=dtype)
+                expected_dup = out_dup.cpu().scatter_add(-1, idx_dup.cpu(), src_dup.cpu())
+                actual_dup = out_dup.scatter_add(-1, idx_dup, src_dup).cpu()
+                self.assertEqual(actual_dup, expected_dup, rtol=0, atol=0)
+
     @toleranceOverride({
         torch.float64: tol(atol=1e-12, rtol=1e-12),
         torch.float32: tol(atol=1e-5, rtol=1e-5),
@@ -1021,8 +1054,8 @@ class TestScatterGatherDevice(TestCase):
     @toleranceOverride({torch.float32: tol(atol=1e-4, rtol=1e-4)})
     @dtypes(torch.float32)
     def test_scatter_and_scatter_add_deterministic_fallbacks(self, device, dtype):
-        # Fallbacks: int32 index, K above the cap, 1D tensors, and [K, B, D]
-        # dim=0 batch invariance across slice counts < 4096 and >= 4096.
+        # Fallbacks: int32 index, K above the cap, 1D tensors, TooHard alias,
+        # and [K, B, D] dim=0 batch invariance at the fp32 add cap (K=128).
         with DeterministicGuard(True):
             out = make_tensor((512, 128), device=device, dtype=dtype, low=-2, high=2)
             idx = torch.randint(0, 128, (512, 8), device=device)
@@ -1048,49 +1081,23 @@ class TestScatterGatherDevice(TestCase):
                 out_1d.cpu().scatter_add(0, idx_1d.cpu(), src_1d.cpu()),
             )
 
-            # Sequence-first [K, B, D] with K = 160: slice count crosses 4096 between
-            # B = 64 (2048 slices) and B = 256 (8192 slices); results stay bitwise equal.
+            # TooHard aliasing: non-dense src aliases dense out; must fall back safely.
+            buf = make_tensor((2, 8, 16), device=device, dtype=dtype, low=-2, high=2)
+            idx_alias = torch.randint(0, 8, (2, 4, 8), device=device)
+            ref_out = buf[:, :, :8].cpu().clone()
+            ref_src = buf[:, :4, ::2].cpu().clone()
+            ref_out.scatter_add_(1, idx_alias.cpu(), ref_src)
+            buf[:, :, :8].scatter_add_(1, idx_alias, buf[:, :4, ::2])
+            self.assertEqual(buf[:, :, :8].cpu(), ref_out)
+
+            # Sequence-first [K, B, D] at K = 128 (N-D slice kernel): bitwise batch invariance
+            # between B = 64 (2048 slices) and B = 256 (8192 slices).
             out_seq = make_tensor((32, 256, 32), device=device, dtype=dtype, low=-2, high=2)
-            idx_seq = torch.randint(0, 32, (160, 256, 32), device=device)
-            src_seq = make_tensor((160, 256, 32), device=device, dtype=dtype, low=-2, high=2)
+            idx_seq = torch.randint(0, 32, (128, 256, 32), device=device)
+            src_seq = make_tensor((128, 256, 32), device=device, dtype=dtype, low=-2, high=2)
             full_seq = out_seq.scatter_add(0, idx_seq, src_seq)
             small_seq = out_seq[:, :64, :].scatter_add(0, idx_seq[:, :64, :], src_seq[:, :64, :])
             self.assertEqual(full_seq[:, :64, :], small_seq, atol=0, rtol=0)
-
-
-def _row_sized_gather_rows(device, row_bytes):
-    # A row count above both gfx1250 row-sized gather launch thresholds: 4 rows
-    # and 6144 16-byte vectors per multiprocessor.
-    cus = torch.cuda.get_device_properties(device).multi_processor_count
-    return max(4 * cus, 6144 * 16 * cus // row_bytes) + 7
-
-
-class TestScatterGatherCUDA(TestCase):
-    hw_classification = HardwareClassification.CUDA
-
-    @toleranceOverride({
-        torch.float64: tol(atol=1e-12, rtol=1e-12),
-        torch.float32: tol(atol=1e-5, rtol=1e-5),
-        torch.complex64: tol(atol=1e-5, rtol=1e-5),
-        torch.float16: tol(atol=2e-2, rtol=2e-2),
-        torch.bfloat16: tol(atol=2e-2, rtol=2e-2),
-    })
-    @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.complex64)
-    def test_scatter_deterministic_slice_parallel_cuda_bitwise_duplicates(self, device, dtype):
-        # On CUDA's slice-parallel path, duplicates of an index add in opmath
-        # (fp32 for Half/BFloat16) and round once in CPU's order: bitwise equal to CPU.
-        # K = 17 Half/BFloat16 adds fall back to _scatter_via_index_put, which also sums in fp32.
-        with DeterministicGuard(True):
-            for k in (16, 17):
-                out_dup = torch.ones(4, 16, device=device, dtype=dtype)
-                idx_dup = torch.randint(0, 2, (4, k), device=device)
-                src_dup = torch.full((4, k), 0.003, device=device, dtype=dtype)
-                expected_dup = out_dup.cpu().scatter_add(-1, idx_dup.cpu(), src_dup.cpu())
-                actual_dup = out_dup.scatter_add(-1, idx_dup, src_dup).cpu()
-                if k == 16:
-                    self.assertEqual(actual_dup, expected_dup, rtol=0, atol=0)
-                else:
-                    self.assertEqual(actual_dup, expected_dup)
 
     def test_scatter_deterministic_slice_parallel_cuda_dispatch(self, device):
         if not torch.profiler.kineto_available():
@@ -1117,7 +1124,7 @@ class TestScatterGatherCUDA(TestCase):
             names = run_and_capture(lambda: out.scatter(-1, idx_copy, src_copy))
             self.assertTrue(any("scatter_deterministic_2d_lastdim_kernel" in n for n in names))
 
-            # fp32 adds cap at K = 128 even for dim=0 with >= 4096 slices.
+            # fp32 adds stay on the N-D slice kernel up to K = 128.
             out0 = make_tensor((32, 4096), device=device, dtype=torch.float32)
             idx128 = torch.randint(0, 32, (128, 4096), device=device)
             src128 = make_tensor((128, 4096), device=device, dtype=torch.float32)

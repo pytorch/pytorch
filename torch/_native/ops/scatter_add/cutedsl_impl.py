@@ -80,9 +80,9 @@ def _has_sm90_plus() -> bool:
 
 def _deterministic() -> bool:
     # Our kernels use non-deterministic atomicAdd. Under
-    # torch.use_deterministic_algorithms(True), aten's scatter_add falls
-    # into _scatter_via_index_put instead; we must decline to preserve
-    # that behavior.
+    # torch.use_deterministic_algorithms(True), aten uses its deterministic
+    # scatter_add path (slice kernel or _scatter_via_index_put); we must
+    # decline to preserve determinism.
     return torch.are_deterministic_algorithms_enabled()
 
 
