@@ -10,9 +10,14 @@
 #include <torch/csrc/autograd/utils/error_messages.h>
 
 #include <ATen/ATen.h>
+#include <ATen/FakeTensor.h>
 #include <ATen/FuncTorchTLS.h>
+#include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/MemoryOverlap.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/Exception.h>
+#include <c10/util/ScopeExit.h>
 
 #include <memory>
 #include <mutex>
@@ -48,6 +53,7 @@ DifferentiableViewMeta::DifferentiableViewMeta(
       creation_meta_(creation_meta) {
   is_view_ = true;
   if (backward_info_.has_value()) {
+    view_chain_override_ = at::getDeterministicAlgorithmsOverride();
     self_impl->set_version_counter(
         impl::version_counter(backward_info_.value().base_));
     attr_version_ = self_impl->version_counter().current_version();
@@ -248,7 +254,9 @@ c10::intrusive_ptr<Node> rebase_history(
   return fn;
 }
 
-void create_cpp_hook(const at::TensorBase& self, bool is_retains_grad_hook) {
+void create_cpp_hook(
+    const at::TensorBase& self,
+    bool /*is_retains_grad_hook*/) {
   const auto& fn = self.grad_fn();
   std::shared_ptr<hooks_list>& list =
       materialize_autograd_meta(self)->cpp_hooks_list_;
@@ -447,10 +455,51 @@ using at::Tensor;
 VariableHooks variableHooks;
 at::impl::VariableHooksRegisterer registerVariableHooks(&variableHooks);
 
+// See [Note: multi-output view replay]. Functionalization rebuilds one output
+// of a multi-output view as a plain select or slice, which autograd would
+// otherwise let the user mutate in place.
+static void mark_multi_output_view(const at::Tensor& self) {
+  auto* meta = impl::get_view_autograd_meta(self);
+  // Only DEFAULT is ours to overwrite: a view created under no-grad or
+  // inference mode already holds a more specific reason to reject a mutation.
+  if (meta != nullptr && meta->has_bw_view() &&
+      meta->get_creation_meta() == CreationMeta::DEFAULT) {
+    meta->set_creation_meta(CreationMeta::MULTI_OUTPUT_NODE);
+  }
+}
+
+struct MultiOutputViewMarkerRegisterer {
+  MultiOutputViewMarkerRegisterer() {
+    at::functionalization::impl::setMultiOutputViewMarker(
+        &mark_multi_output_view);
+  }
+};
+MultiOutputViewMarkerRegisterer registerMultiOutputViewMarker;
+
+namespace {
+
+c10::intrusive_ptr<at::TensorImpl> shallow_copy_for_data(
+    const at::TensorBase& self,
+    const c10::VariableVersion& version_counter,
+    bool allow_tensor_metadata_change) {
+  if (self.is_fake() &&
+      !c10::impl::tls_is_dispatch_key_excluded(c10::DispatchKey::Fake) &&
+      !c10::impl::FakeTensorModeTLS::in_kernel_invocation()) {
+    return at::impl::fake_tensor_data(
+               at::Tensor(self), version_counter, allow_tensor_metadata_change)
+        .getIntrusivePtr();
+  }
+  return self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+      version_counter, allow_tensor_metadata_change);
+}
+
+} // namespace
+
 at::TensorBase VariableHooks::variable_data(const at::TensorBase& self) const {
   TORCH_CHECK(
       self.defined(), "cannot call variable_data() on undefined tensor");
-  auto self_impl_copy = self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+  auto self_impl_copy = shallow_copy_for_data(
+      self,
       /*version_counter=*/0,
       /*allow_tensor_metadata_change=*/false);
   self_impl_copy->set_autograd_meta(nullptr);
@@ -459,7 +508,8 @@ at::TensorBase VariableHooks::variable_data(const at::TensorBase& self) const {
 
 at::TensorBase VariableHooks::tensor_data(const at::TensorBase& self) const {
   TORCH_CHECK(self.defined(), "cannot call tensor_data() on undefined tensor");
-  auto self_impl_copy = self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+  auto self_impl_copy = shallow_copy_for_data(
+      self,
       /*version_counter=*/self.unsafeGetTensorImpl()->version_counter(),
       /*allow_tensor_metadata_change=*/
       self.unsafeGetTensorImpl()->allow_tensor_metadata_change());
@@ -527,6 +577,9 @@ void VariableHooks::set_data(
   // hatch for changing a tensor's metadata regardless of its
   // `allow_tensor_metadata_change_` value, and the users are responsible for
   // ensuring this is the behavior they want.
+  // Releasing the old mode can run Python. Keep it alive until storage, keys,
+  // and any subclass metadata have all been replaced.
+  auto old_fake_mode = self.unsafeGetTensorImpl()->fake_tensor_mode();
   self.unsafeGetTensorImpl()->shallow_copy_from(new_data.getIntrusivePtr());
 }
 
@@ -702,6 +755,19 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
       // TODO: Potentially the following logic can be replaced by special logic
       // in VariableType_x.cpp
       //       that would provide a way to recreate the grad_fn chain.
+      //
+      // The rebuilt node represents the original view chain on the mutated
+      // base. Neither the policy at this read nor a prior rebuild belongs to
+      // it. See Note [Scoped deterministic algorithms].
+      const auto& base_grad_fn = view_info.base_.grad_fn();
+      const auto previous_override = at::getDeterministicAlgorithmsOverride();
+      at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+          diff_view_meta->view_chain_override(),
+          base_grad_fn ? base_grad_fn->deterministic_algorithms_override()
+                       : std::nullopt));
+      auto restore_override = c10::make_scope_exit([&previous_override]() {
+        at::setDeterministicAlgorithmsOverride(previous_override);
+      });
       if (view_info.has_view_fn()) {
         auto& view_fn = view_info.view_fn();
         Tensor diff_view;
@@ -936,16 +1002,6 @@ void VariableHooks::set_grad_dtype(
     const std::optional<c10::ScalarType>& grad_dtype) const {
   auto* meta = impl::materialize_autograd_meta(self);
   meta->set_grad_dtype(grad_dtype, self);
-}
-
-void VariableHooks::mark_multi_output_view(const at::TensorBase& self) const {
-  auto* meta = impl::get_view_autograd_meta(self);
-  // Only DEFAULT is ours to overwrite: a view created under no-grad or
-  // inference mode already holds a more specific reason to reject a mutation.
-  if (meta != nullptr && meta->has_bw_view() &&
-      meta->get_creation_meta() == CreationMeta::DEFAULT) {
-    meta->set_creation_meta(CreationMeta::MULTI_OUTPUT_NODE);
-  }
 }
 
 std::optional<at::ScalarType> AutogradMeta::grad_dtype(
