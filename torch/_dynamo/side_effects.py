@@ -359,11 +359,12 @@ class SideEffects:
     ) -> bool:
         """Record an attribute mutation for deferred validation.
 
-        Returns True if successfully deferred, False if we cannot read the
-        original value (tp_getattro_impl raises NotImplementedError or an
-        observed exception, e.g. the attribute doesn't exist yet) or the
-        original is not a python constant — caller should fall back to
-        check_allowed_side_effect.
+        Returns True if deferred. Returns False (caller falls back to
+        `check_allowed_side_effect`) when:
+        (a) `tp_getattro_impl` raises `NotImplementedError`,
+        (b) reading the attribute raises an observed exception (e.g. a missing
+            attribute), or
+        (c) the original value is not a Python constant.
         """
         key = (id(item), name)
         if not value.is_python_constant():
@@ -388,6 +389,7 @@ class SideEffects:
                 # must not reach user code.
                 handle_observed_exception(tx)
                 return False
+
             if not original_vt.is_python_constant():
                 return False
             original = original_vt.as_python_constant()

@@ -1513,13 +1513,15 @@ class GraphModule(torch.nn.Module):
         ):
             torch.compile(f, backend="eager", fullgraph=True)(x)
 
-        # Without fullgraph, only the checkpoint call breaks the graph.
+        # Without fullgraph, checkpoint breaks the graph and the trailing cos()
+        # still compiles.
         torch._dynamo.reset()
         cnt = CompileCounter()
         out = torch.compile(f, backend=cnt)(x)
         self.assertEqual(out, x.sin().cos())
         self.assertEqual(obj.val, 1)
-        self.assertGreaterEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
 
     def test_side_effect_set_attr_outer_obj_getattr_raises_in_checkpoint(self):
         # Dynamo reads the old value before the store, but Python's setattr
@@ -1547,9 +1549,12 @@ class GraphModule(torch.nn.Module):
             torch.compile(f, backend="eager", fullgraph=True)(x)
 
         torch._dynamo.reset()
-        out = torch.compile(f, backend="eager")(x)
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
         self.assertEqual(out, x.sin().cos())
         self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
 
     def test_side_effect_set_existing_attr_nonlocal_obj(self):
         def f(x):
