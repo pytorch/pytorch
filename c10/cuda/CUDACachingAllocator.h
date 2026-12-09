@@ -154,6 +154,21 @@ class CUDAAllocator : public DeviceAllocator {
   virtual void endAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id) = 0;
+  // Like beginAllocateToPool, except that the pool doesn't grow: an
+  // allocation routed to it that finds no free block is served as if no pool
+  // were routed, from the default pool, unless it's on a capturing stream (a
+  // graph must not bake in default-pool memory). Ended by endAllocateToPool.
+  // Not allowed for a pool with a custom allocator.
+  virtual void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*mempool_id*/,
+      std::function<bool(cudaStream_t)> /*filter*/) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support beginAllocateToPoolNoGrow. "
+        "If you need it, please file an issue describing your use case.");
+  }
   // Notify the allocator that a CUDA stream capture has actually started /
   // ended. Distinct from begin/endAllocateToPool, which only routes
   // allocations into a private mempool and can be invoked without an active
@@ -208,30 +223,6 @@ class CUDAAllocator : public DeviceAllocator {
         false,
         name(),
         " does not yet support setNoSplit. "
-        "If you need it, please file an issue describing your use case.");
-  }
-  // Until endBorrowFromPool, allocations matching `filter` (as in
-  // beginAllocateToPool) reuse the pool's free blocks tagged with
-  // `pool_stream`. On a miss they use the default pool, so the pool never
-  // grows. The caller orders the borrowing streams and `pool_stream`.
-  virtual void beginBorrowFromPool(
-      c10::DeviceIndex device,
-      MempoolId_t mempool_id,
-      cudaStream_t pool_stream,
-      std::function<bool(cudaStream_t)> filter) {
-    TORCH_CHECK(
-        false,
-        name(),
-        " does not yet support beginBorrowFromPool. "
-        "If you need it, please file an issue describing your use case.");
-  }
-  virtual void endBorrowFromPool(
-      c10::DeviceIndex device,
-      MempoolId_t mempool_id) {
-    TORCH_CHECK(
-        false,
-        name(),
-        " does not yet support endBorrowFromPool. "
         "If you need it, please file an issue describing your use case.");
   }
 
@@ -505,6 +496,13 @@ inline void beginAllocateToPool(
   get()->beginAllocateToPool(device, mempool_id, std::move(filter));
 }
 
+inline void beginAllocateToPoolNoGrow(
+    c10::DeviceIndex device,
+    MempoolId_t mempool_id,
+    std::function<bool(cudaStream_t)> filter) {
+  get()->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
+}
+
 inline void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->endAllocateToPool(device, mempool_id);
 }
@@ -595,17 +593,6 @@ inline void setUseOnOOM(
 }
 inline void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->setNoSplit(device, mempool_id);
-}
-inline void beginBorrowFromPool(
-    c10::DeviceIndex device,
-    MempoolId_t mempool_id,
-    cudaStream_t pool_stream,
-    std::function<bool(cudaStream_t)> filter) {
-  get()->beginBorrowFromPool(
-      device, mempool_id, pool_stream, std::move(filter));
-}
-inline void endBorrowFromPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
-  get()->endBorrowFromPool(device, mempool_id);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);
