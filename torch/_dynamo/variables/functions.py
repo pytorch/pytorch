@@ -2094,6 +2094,16 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             # A function decorated with use_mem_pool: rebuild the context from
             # the decorator's arguments, as for the `with` form.
             args_var = self.im_self.tp_getattro_impl(tx, "_args")
+            no_grow = self.im_self.tp_getattro_impl(tx, "_no_grow")
+            if not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             use_mem_pool = torch.cuda.use_mem_pool
             ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
             return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
