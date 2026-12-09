@@ -16,9 +16,6 @@ TORCH_API at::Tensor eq(const at::Tensor & self, const at::Tensor & other);
 namespace native {
 
 bool mps_equal(const Tensor& self, const Tensor &src) {
-  TORCH_CHECK(self.device() == src.device(),
-              "Expected all tensors to be on the same device, but found at least two devices, ",
-              self.device(), " and ", src.device(), "!");
   if (self.sizes() != src.sizes()) {
     return false;
   }
