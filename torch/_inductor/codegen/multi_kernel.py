@@ -658,6 +658,16 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
         buf.writeline("}, arg_index=arg_index)")
 
 
+def _kept_in_registers(kernel: Any) -> OrderedSet[str]:
+    """The buffers kernel keeps in registers instead of writing them: its
+    removed_buffers or, for a combo kernel, those of its sub-kernels."""
+    from .triton_combo_kernel import ComboKernel
+
+    if isinstance(kernel, ComboKernel):
+        return OrderedSet[str]().union(*(k.removed_buffers for k in kernel.sub_kernels))
+    return kernel.removed_buffers
+
+
 class ConditionalMultiKernel(MultiKernelBase):
     """
     Launches the first sub-kernel whose condition holds.
@@ -670,14 +680,7 @@ class ConditionalMultiKernel(MultiKernelBase):
     a multi-kernel; each emits its own launch inside its branch.
     """
 
-    def __init__(
-        self,
-        choices: list[tuple[sympy.Basic, Any]],
-        version_buffers: list[OrderedSet[str]] | None = None,
-    ):
-        """version_buffers: for each choice, buffers it writes that are not allocated
-        before the `if`: its branch allocates them right before its launch and frees
-        them right after it."""
+    def __init__(self, choices: list[tuple[sympy.Basic, Any]]):
         if len(choices) < 2:
             raise AssertionError(f"expected at least 2 choices, got {choices}")
         if choices[-1][0] is not sympy.true:
@@ -690,23 +693,17 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
-        if version_buffers is None:
-            version_buffers = [OrderedSet() for _ in choices]
-        if len(version_buffers) != len(choices):
-            raise AssertionError(
-                f"expected one buffer set per choice: {version_buffers}"
-            )
-        for kernel, buffers in zip(self.kernels, version_buffers):
-            # Each buffer some choice removes but this one writes must be in buffers.
-            if missing := self.removed_buffers - kernel.removed_buffers - buffers:
-                raise AssertionError(f"{missing} are not allocated for {kernel}")
-        self.version_buffers = version_buffers
+        removed = self.removed_buffers
+        # For each choice, the buffers it writes that are not allocated before the
+        # `if`: its branch allocates them right before its launch and frees them right
+        # after it.
+        self.branch_buffers = [removed - _kept_in_registers(k) for k in self.kernels]
 
     @property
     def removed_buffers(self):
-        # A buffer that some choice removes is only used inside the kernel: the
-        # choices that write it allocate it in their branch.
-        return OrderedSet[str]().union(*(k.removed_buffers for k in self.kernels))
+        # Buffers not allocated before the `if`: those that some choice keeps in
+        # registers.
+        return OrderedSet[str]().union(*(_kept_in_registers(k) for k in self.kernels))
 
     @property
     def kernel_name(self) -> str:
@@ -742,7 +739,7 @@ class ConditionalMultiKernel(MultiKernelBase):
             wrapper.generate_workspace_allocation(ws)
         branches = []
         for (cond, kernel), buffers in zip(
-            self.choices, self.version_buffers, strict=True
+            self.choices, self.branch_buffers, strict=True
         ):
             with wrapper.capture_lines() as lines:
                 for name in buffers:
