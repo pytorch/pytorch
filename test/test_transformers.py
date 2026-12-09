@@ -120,6 +120,10 @@ isLessThanSM80Device = torch.cuda.is_available() and torch.cuda.get_device_capab
 
 @cache
 def _device_memory_capacity(device):
+    # Host-only builds have no device memory to report; treat it as unbounded so
+    # the memory-based skips below stay inert instead of raising.
+    if not torch.accelerator.is_available():
+        return math.inf
     return torch.accelerator.get_memory_info(device)[1]
 
 
@@ -4000,6 +4004,7 @@ class TestSDPAAccelerator(NNTestCase):
         unittest.skip('cuDNN attention is not supported on this system'),
         lambda p: p['fused_kernel'] == SDPBackend.CUDNN_ATTENTION and (not PLATFORM_SUPPORTS_CUDNN_ATTENTION),
     )
+    @onlyAccelerator
     def test_mqa_singleton_head_broadcast_native_cuda(self, device, fused_kernel: SDPBackend):
         """Native GQA backends should accept implicit MQA broadcasting."""
         if fused_kernel == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION:
@@ -4018,6 +4023,7 @@ class TestSDPAAccelerator(NNTestCase):
 
         self.assertEqual(actual, expected, atol=1e-3, rtol=1e-2)
 
+    @onlyAccelerator
     @skipIfMPS
     def test_flash_attention_rejects_different_dk_dv(self, device):
         q = torch.empty(1, 1, 128, 192, dtype=torch.float16, device=device)
@@ -8212,19 +8218,12 @@ class TestAttnBias(NNTestCase):
         with self.assertRaisesRegex(ValueError, "CausalBias should not be used with causal=True"):
             scaled_dot_product_attention(query, key, value, attn_mask=attn_bias, is_causal=True, dropout_p=0.0)
 
-if NOTEST_CPU:
-    device_types = ("cuda", "mps", "mtia")
-else:
-    device_types = ("cpu", "cuda", "mps", "mtia")
+except_types = ("cpu",) if NOTEST_CPU else None
 
-if TEST_XPU:
-    device_types += ("xpu", )
-
-
-instantiate_device_type_tests(TestTransformersAccelerator, globals(), only_for=device_types, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAFailureModes, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAAccelerator, globals(), only_for=("cuda", "xpu", "mps"), allow_mps=True, allow_xpu=True)
-instantiate_device_type_tests(TestAttnBias, globals(), only_for=device_types, allow_xpu=True)
+instantiate_device_type_tests(TestTransformersAccelerator, globals(), except_for=except_types, allow_xpu=True)
+instantiate_device_type_tests(TestSDPAFailureModes, globals(), except_for=except_types, allow_mps=True, allow_xpu=True)
+instantiate_device_type_tests(TestSDPAAccelerator, globals(), except_for=except_types, allow_mps=True, allow_xpu=True)
+instantiate_device_type_tests(TestAttnBias, globals(), except_for=except_types, allow_xpu=True)
 
 if __name__ == '__main__':
     run_tests()
