@@ -1143,10 +1143,8 @@ realize_broadcast_reuse_threshold = 64
 # Realize GPU broadcast producers containing expensive transcendental ops
 # (pow/sin/cos/exp/log/erf) when they have at least this many ops, broadcast
 # factor, and expanded output elements (avoiding launch overhead on small
-# decode tensors and cheap sigmoid/tanh gates). Off under batch_invariant.
-# realize_heavy_broadcast_opcount_threshold also gates ComputedBuffer.make_loader
-# so realized zero-read heavy transcendental buffers are not re-inlined on CPU/GPU,
-# except under batch_invariant.
+# decode tensors and cheap sigmoid/tanh gates). Consumers then load the stored
+# buffer even when it has no reads. Off under deterministic and batch_invariant.
 realize_heavy_broadcast_opcount_threshold = 10
 realize_heavy_broadcast_reuse_threshold = 16
 realize_heavy_broadcast_min_numel = 2_500_000

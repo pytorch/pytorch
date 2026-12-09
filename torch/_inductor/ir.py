@@ -961,6 +961,8 @@ class IRNode:
         represents graph fanout and can trigger fanout-based realization
         heuristics. When false, the reuse comes from loop-level indexing, such
         as a broadcast expand, and should not be treated as graph fanout.
+        `expanded_numel` is the broadcast output's element count; only `expand`
+        sets it.
         """
 
     def realize_hint(self) -> None:
@@ -6366,17 +6368,34 @@ class ExtraIndexingConstraints:
     exprs: list[sympy.Expr]
 
 
+# Ops that cost far more than an add on GPU. sigmoid and tanh are left out so
+# cheap activation gates (SiLU, GELU-tanh) stay fused into their consumers.
 _HEAVY_TRANSCENDENTAL_OPS = frozenset(
     (
         "pow",
-        "sin",
-        "cos",
         "exp",
+        "exp2",
+        "expm1",
         "log",
         "log10",
         "log1p",
         "log2",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "sinh",
+        "cosh",
+        "asinh",
+        "acosh",
+        "atanh",
         "erf",
+        "erfc",
+        "erfinv",
+        "lgamma",
     )
 )
 
@@ -6406,6 +6425,9 @@ class ComputedBuffer(OperationBuffer):
     _original_reduction_ranges: Sequence[_IntLike] | None = None
     # See Reduction.create_multilayer_split_as_grid.
     _grid_split_factor: int | None = None
+    # Set by StorageBox.mark_reuse. make_loader then loads this buffer even when it
+    # has no reads, since re-inlining it would undo the realization.
+    _realized_for_heavy_broadcast: bool = False
 
     @contextlib.contextmanager
     def with_original_inner_fn(self, layout: Layout) -> Iterator[None]:
@@ -6540,12 +6562,7 @@ class ComputedBuffer(OperationBuffer):
             and self.name not in V.graph.mutated_buffers
             and self.num_reads() == 0
             and not self._force_realize
-            # Always re-inlined under batch_invariant: whether a broadcast realizes this
-            # buffer depends on batch size, and the realized bf16 copy is rounded.
-            and (
-                config.batch_invariant
-                or not _is_heavy_transcendental_pointwise(self.data)
-            )
+            and not self._realized_for_heavy_broadcast
         ):
             # inline this op rather than generating ops.load()
             return self.data.make_loader()
@@ -12082,13 +12099,7 @@ class StorageBox(MutableBox):
             )
         )
 
-    def should_realize_on_reuse(
-        self,
-        users: int,
-        *,
-        graph_reuse: bool = True,
-        expanded_numel: int | None = None,
-    ) -> bool:
+    def should_realize_on_reuse(self, users: int, *, graph_reuse: bool = True) -> bool:
         """
         A heuristic to decide if we should realize a tensor
         that is used multiple times.
@@ -12120,18 +12131,6 @@ class StorageBox(MutableBox):
                     return True
             if self.has_large_inner_fn():
                 return True
-            # Skipped under batch_invariant: expanded_numel grows with batch size, and
-            # a realized bf16 producer is rounded while a fused one stays fp32.
-            if (
-                not is_cpu(self.data)
-                and not graph_reuse
-                and not config.batch_invariant
-                and expanded_numel is not None
-                and expanded_numel >= config.realize_heavy_broadcast_min_numel
-                and users >= config.realize_heavy_broadcast_reuse_threshold
-                and _is_heavy_transcendental_pointwise(self.data)
-            ):
-                return True
             broadcast_reuse = users >= config.realize_broadcast_reuse_threshold
             return (graph_reuse or broadcast_reuse) and (
                 self.num_reads() > config.realize_reads_threshold
@@ -12145,9 +12144,28 @@ class StorageBox(MutableBox):
         graph_reuse: bool = True,
         expanded_numel: int | None = None,
     ) -> None:
-        if self.should_realize_on_reuse(
-            users, graph_reuse=graph_reuse, expanded_numel=expanded_numel
-        ):
+        # A large GPU broadcast reloads its producer once per output element:
+        # store an expensive transcendental producer once and load it instead.
+        # Off in deterministic modes, which keep should_realize_on_reuse's boundary.
+        realize_heavy_broadcast = (
+            expanded_numel is not None
+            and expanded_numel >= config.realize_heavy_broadcast_min_numel
+            and users >= config.realize_heavy_broadcast_reuse_threshold
+            and not config.deterministic_mode_enabled()
+            and _is_heavy_transcendental_pointwise(self.data)
+            and not is_cpu(self.data)
+        )
+        if realize_heavy_broadcast:
+            self.realize()
+            if not isinstance(self.data, ComputedBuffer):
+                raise RuntimeError(
+                    "Expected ComputedBuffer after realize(), got "
+                    f"{type(self.data).__name__}"
+                )
+            self.data._realized_for_heavy_broadcast = True
+            return
+
+        if self.should_realize_on_reuse(users, graph_reuse=graph_reuse):
             self.realize()
 
     def num_reads(self) -> int:

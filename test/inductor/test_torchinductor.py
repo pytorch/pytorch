@@ -10362,19 +10362,12 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             codes_exp[0].count(marker),
         )
 
+    @skip_if_not_triton
     def test_zero_read_heavy_transcendental_not_reinlined(self):
-        # Realized zero-read heavy transcendental Pointwise buffers (e.g.
-        # positional-encoding pow/sin/cos tables) must not be re-inlined by
-        # ComputedBuffer.make_loader into downstream consumers (CPU & Triton GPU).
-        if self.device == "mps":
-            raise unittest.SkipTest("Triton/CPU codegen check")
-
-        def fn_cpu():
-            pos = torch.arange(1024, device=self.device, dtype=torch.float32)
-            t = torch.sin(pos * 0.01) * torch.cos(pos * 0.02) + torch.exp(pos * -1e-3)
-            return t, t * 2.0
-
-        def fn_gpu():
+        # The 16x broadcast of a zero-read sin/cos table (16.7M elements) realizes it.
+        # ComputedBuffer.make_loader must then load it: re-inlining it would
+        # recompute sin/cos in every consumer.
+        def fn():
             pos = torch.arange(512, -512, -1, device=self.device, dtype=torch.float32)[
                 :, None
             ]
@@ -10390,20 +10383,15 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             expanded = table.unsqueeze(1).expand(-1, 16, -1).clone()
             return tuple(expanded.to(torch.bfloat16) for _ in range(4))
 
-        fn = fn_cpu if self.device == "cpu" else fn_gpu
         out, codes = run_and_get_code(torch.compile(fn, fullgraph=True))
         ref = fn()
         for got, exp in zip(out, ref):
             self.assertEqual(got, exp, atol=1e-2, rtol=1e-2)
-        code = "\n".join(codes)
-        if self.device == "cpu":
-            # Matches both scalar (`std::sin(`) and vectorized AVX/NEON (`.sin()`): 2 on base -> 1 here.
-            self.assertEqual(code.count("std::sin(") + code.count(".sin()"), 1)
-        else:
-            # Final bf16 copy kernel reads the realized table; must not compute sin/pow.
-            last_kernel = code.split("def triton_")[-1]
-            self.assertNotIn("sin(", last_kernel)
-            self.assertNotIn("pow(", last_kernel)
+
+        # Final bf16 copy kernel reads the realized table; must not compute sin/pow.
+        last_kernel = "\n".join(codes).split("def triton_")[-1]
+        self.assertNotIn("sin(", last_kernel)
+        self.assertNotIn("pow(", last_kernel)
 
     @skip_if_not_triton
     @config.patch(fx_graph_cache=False)
@@ -10463,6 +10451,25 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertIn("exp(", "\n".join(codes_s).split("def triton_")[-1])
 
     @skip_if_not_triton
+    @config.patch(fx_graph_cache=False)
+    def test_realize_heavy_broadcast_select_scatter(self):
+        # select_scatter loads src at all 4096 rows (a graph_fanout expand of 4M
+        # elements): the heavy src is stored once and the scatter kernel loads it.
+        def fn(x, w):
+            src = (
+                torch.exp(w) * torch.sin(w)
+                + torch.cos(w * 0.5)
+                - torch.log1p(w.abs()) * 0.25
+            )
+            return torch.select_scatter(x, src, 0, 3)
+
+        x = torch.randn(4096, 1024, device=self.device, dtype=torch.bfloat16)
+        w = torch.randn(1024, device=self.device, dtype=torch.bfloat16)
+        out, codes = run_and_get_code(torch.compile(fn), x, w)
+        self.assertEqual(out, fn(x, w), atol=2e-2, rtol=2e-2)
+        self.assertNotIn("sin(", "\n".join(codes).split("def triton_")[-1])
+
+    @skip_if_not_triton
     @config.patch(deterministic=False, batch_invariant=True, fx_graph_cache=False)
     def test_realize_heavy_broadcast_batch_invariant(self):
         # 352 rows x 7168 crosses realize_heavy_broadcast_min_numel, 64 rows do not.
@@ -10484,10 +10491,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             outs.append(torch.compile(fn)(x[:rows].contiguous(), w))
         self.assertEqual(outs[0].view(torch.int16), outs[1][:64].view(torch.int16))
 
-    @config.patch(deterministic=False, batch_invariant=True, fx_graph_cache=False)
-    def test_zero_read_heavy_transcendental_batch_invariant(self):
-        # Broadcast to 2 rows realizes the zero-read p; 1 row needs no broadcast.
-        # A realized bf16 p must still be re-inlined, or row 0 is rounded differently.
+    @config.patch(fx_graph_cache=False)
+    def test_small_zero_read_heavy_transcendental_reinlined(self):
+        # Broadcast to 2 rows realizes the zero-read p (large inner fn); 1 row needs no
+        # broadcast. p is too small for the heavy broadcast rule, so consumers re-inline
+        # it: no extra kernel, and row 0 is not rounded through a bf16 copy of p.
         def fn(x):
             pos = torch.arange(128, device=x.device, dtype=torch.bfloat16) / 128
             p = pos
@@ -10499,8 +10507,42 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         outs = []
         for rows in (1, 2):
             torch._dynamo.reset()
-            outs.append(torch.compile(fn)(x[:rows].contiguous()))
+            out, codes = run_and_get_code(torch.compile(fn), x[:rows].contiguous())
+            outs.append(out)
         self.assertEqual(outs[0].view(torch.int16), outs[1][:1].view(torch.int16))
+        if is_triton_backend(self.device):
+            self.assertEqual("\n".join(codes).count("def triton_"), 1)
+
+    @config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_expand_reuse_batch_invariant(self):
+        # At 64 rows, expand reuses p 64 times. Outside batch_invariant that can realize
+        # p as a bf16 copy (5 reads; exp on CPU), while 1 row needs no expand.
+        def five_reads(a, b, c, d, e, x):
+            return (a + b + c + d + e).expand(x.shape[0], -1) * x
+
+        def exp_only(a, b, c, d, e, x):
+            return torch.exp(a).expand(x.shape[0], -1) * x
+
+        torch.manual_seed(0)
+        producer_inputs = [
+            torch.randn(1, 128, device=self.device, dtype=torch.bfloat16)
+            for _ in range(5)
+        ]
+        x = torch.randn(64, 128, device=self.device, dtype=torch.bfloat16)
+        for deterministic in (False, True):
+            for fn in (five_reads, exp_only):
+                outs = []
+                with config.patch(deterministic=deterministic):
+                    for rows in (1, 64):
+                        torch._dynamo.reset()
+                        outs.append(
+                            torch.compile(fn)(*producer_inputs, x[:rows].contiguous())
+                        )
+                self.assertEqual(
+                    outs[0].view(torch.int16),
+                    outs[1][:1].view(torch.int16),
+                    msg=f"{fn.__name__}, deterministic={deterministic}",
+                )
 
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"

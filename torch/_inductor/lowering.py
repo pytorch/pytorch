@@ -1595,7 +1595,15 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
         # are unbacked, because typically the size will be non-zero.  However,
         # this cannot be done directly as below as we'll choke on the size_hint
         # here
-        if x_size_product > 0 and not free_unbacked_symbols(sizes):
+        #
+        # batch_invariant skips broadcast reuse: the reuse count grows with a
+        # broadcast batch dim, and a realized bf16 producer is rounded while a
+        # fused one stays fp32.
+        if (
+            x_size_product > 0
+            and not free_unbacked_symbols(sizes)
+            and not config.batch_invariant
+        ):
             # Broadcast loop reuse is not graph fanout; keep the graph-fanout
             # read-count heuristic from materializing cheap expanded producers.
             # graph_fanout=True is for consumers that cannot hoist the broadcast
