@@ -1311,14 +1311,13 @@ class TestInductorDynamic(DynamicShapesTestCase):
         from torch._inductor.codegen.triton import TritonKernel
 
         should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
-        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
-        rebuilt_keeping = []
+        check_same_graph_effects = SIMDScheduling._check_same_graph_effects
+        rebuilt = []
 
-        def recording_union(kernels):
-            keep = union_must_keep_buffers(kernels)
-            if keep is not None:
-                rebuilt_keeping.append(keep)
-            return keep
+        def recording_check(kernels):
+            # Only called after the int64 version was rebuilt to match the int32 one.
+            rebuilt.append(kernels)
+            return check_same_graph_effects(kernels)
 
         def only_persistent_version(self):
             has_int64_hints = (
@@ -1343,8 +1342,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
             ),
             unittest.mock.patch.object(
                 SIMDScheduling,
-                "_union_must_keep_buffers",
-                staticmethod(recording_union),
+                "_check_same_graph_effects",
+                staticmethod(recording_check),
             ),
         ):
             x = torch.randn(64, 512, device=device)
@@ -1355,7 +1354,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
 
-        self.assertFalse(rebuilt_keeping)
+        self.assertFalse(rebuilt)
         call = code[code.index("def call(") :]
         before_if = call[: call.index(" <= ")]
         y_before_if = "buf0 = empty_strided_cuda((s77, 512)" in before_if
@@ -1390,20 +1389,20 @@ else:
     @onlyAccelerator
     def test_dual_index_dtype_rebuild_fallback(self, device):
         """When the versions do not make the same in-place updates (forced here),
-        the version that keeps y in registers is rebuilt to also write it, so that
-        both versions write the same buffers and y is allocated before the `if`."""
+        the int64 version is rebuilt from the example's hints, like the int32
+        version, so that both make the same choices: here both are persistent and
+        keep y in registers. The int32 version is not rebuilt."""
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch._inductor.codegen.triton import TritonKernel
 
         should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
-        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
-        rebuilt_keeping = []
+        check_same_graph_effects = SIMDScheduling._check_same_graph_effects
+        rebuilt = []
 
-        def recording_union(kernels):
-            keep = union_must_keep_buffers(kernels)
-            if keep is not None:
-                rebuilt_keeping.append(keep)
-            return keep
+        def recording_check(kernels):
+            # Only called after the int64 version was rebuilt to match the int32 one.
+            rebuilt.append(kernels)
+            return check_same_graph_effects(kernels)
 
         def with_example_hints_only(self):
             if V.graph.sizevars.optimization_hint_overrides_key is not None:
@@ -1428,8 +1427,8 @@ else:
             ),
             unittest.mock.patch.object(
                 SIMDScheduling,
-                "_union_must_keep_buffers",
-                staticmethod(recording_union),
+                "_check_same_graph_effects",
+                staticmethod(recording_check),
             ),
         ):
             x = torch.randn(64, 512, device=device)
@@ -1439,16 +1438,16 @@ else:
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
 
-        self.assertTrue(rebuilt_keeping)
+        self.assertTrue(rebuilt)
         self.assertExpectedInline(
             _dispatch_block(code),
             """\
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 """,
         )
 
@@ -1466,14 +1465,13 @@ else:
         from torch._inductor.codegen.triton import TritonKernel
 
         should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
-        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
-        rebuilt_keeping = []
+        check_same_graph_effects = SIMDScheduling._check_same_graph_effects
+        rebuilt = []
 
-        def recording_union(kernels):
-            keep = union_must_keep_buffers(kernels)
-            if keep is not None:
-                rebuilt_keeping.append(keep)
-            return keep
+        def recording_check(kernels):
+            # Only called after the int64 version was rebuilt to match the int32 one.
+            rebuilt.append(kernels)
+            return check_same_graph_effects(kernels)
 
         def only_persistent_version(self):
             has_int64_hints = (
@@ -1510,8 +1508,8 @@ else:
                 ),
                 unittest.mock.patch.object(
                     SIMDScheduling,
-                    "_union_must_keep_buffers",
-                    staticmethod(recording_union),
+                    "_check_same_graph_effects",
+                    staticmethod(recording_check),
                 ),
             ):
                 _, (codes[flag], *_) = run_and_get_code(compiled, x, w)
@@ -1521,7 +1519,7 @@ else:
                         args = (torch.randn(rows, 32, device=device), w)
                         self._assert_dual_launch(compiled, fn, args, rows * 512)
 
-        self.assertFalse(rebuilt_keeping)
+        self.assertFalse(rebuilt)
         block = _dispatch_block(codes[True])
         int32_kernel = re.search(r"(triton_\w+)\.run\(", block).group(1)
         (flag_off_kernel,) = re.findall(r"(triton_\w+)\.run\(", codes[False])
