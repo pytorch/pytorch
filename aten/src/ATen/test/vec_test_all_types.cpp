@@ -848,9 +848,9 @@ namespace {
         UVT maxCorrect = std::is_same_v<UVT, float> ? (UVT)4e+36 : (UVT)2e+305;
         auto builder = TestingCase<vec>::getBuilder();
 #if defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)
-        // Windows scalar lgamma can lose accuracy just above large negative
-        // integers. These inputs are two examples from the random test. Check
-        // SLEEF against mpmath's log(abs(gamma(x))) at 90 digits.
+        // Check AVX2 and AVX512 on all platforms against 90-digit mpmath
+        // references for two inputs where Windows scalar lgamma lost accuracy.
+        // Windows DEFAULT calls that same scalar function.
         if constexpr (std::is_same_v<UVT, float>) {
             builder.addCustom({{std::nextafter(-53.0f, 0.0f)}, -147.85446f});
         } else {
@@ -866,9 +866,10 @@ namespace {
             NAME_INFO(lgamma),
             [](UVT x) -> UVT {
 #if defined(_WIN32) && (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512))
-                // Just above a large negative integer, UCRT's reflection formula
-                // takes the sine of an angle near -pi. Reduce around the nearest
-                // integer instead to keep the angle near zero.
+                // UCRT lgamma can lose accuracy near negative poles. For every
+                // noninteger below -1, compute the reference by reflection.
+                // Reducing x around the nearest integer keeps the sine argument
+                // near zero when x is close to a pole.
                 // https://developercommunity.visualstudio.com/t/UCRT-lgammadouble-loses-accuracy-one-U/11190697
                 if (x < -1 && x != std::trunc(x)) {
                     constexpr double pi = c10::pi<double>;
