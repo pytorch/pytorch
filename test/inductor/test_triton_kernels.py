@@ -9417,7 +9417,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9444,7 +9446,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
-            fusible_store(out_ptr, x + x, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + x, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a):
             out = torch.empty_like(a)
@@ -9475,7 +9479,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             idx = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = idx < n
             x = tl.load(X + idx, mask=mask)
-            fusible_store(Y, x * 2, (n,), (1,), (tl.program_id(0) * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                Y, x * 2, (n,), (1,), (tl.program_id(0) * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a):
             out = torch.empty_like(a)
@@ -9498,7 +9504,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def add(a, b):
             out = torch.empty_like(a)
@@ -9526,7 +9534,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def add(a, b):
             out = torch.empty_like(a)
@@ -9598,7 +9608,14 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
             original_out = tl.load(out_ptr + offs, mask=mask)
-            fusible_store(out_ptr, x + y + original_out, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr,
+                x + y + original_out,
+                (n_elements,),
+                (1,),
+                (pid * BLOCK_SIZE,),
+                (BLOCK_SIZE,),
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9665,7 +9682,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.ones_like(a)
@@ -9694,7 +9713,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out_first_half = torch.empty(
@@ -9721,7 +9742,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=3, num_allocs=2, num_deallocs=3)
 
     @requires_gpu_and_triton
-    def test_no_fusion_for_multiple_reads_on_mutated_tensor(self):
+    def test_fusion_multiple_epilogue_outputs(self):
         @triton.jit
         def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
             pid = tl.program_id(0)
@@ -9729,7 +9750,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9746,8 +9769,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
 
         out, code = run_and_get_code(torch.compile(fn), a, b)
         self.assertEqual(out, fn(a, b), atol=0.05, rtol=0.05)
-        # two kernels: user defined `add_kernel`, and the generated one for both sigmoid and relu
-        self.check_code(code[0], num_kernels=2, num_allocs=3, num_deallocs=3)
+        # relu is written through fusible_store and sigmoid is stored by the epilogue,
+        # so the kernel output is never allocated.
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=2)
 
     @requires_gpu_and_triton
     def test_no_fusion_for_atomic_store(self):
@@ -9790,7 +9814,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9820,7 +9846,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             a = tl.load(a_ptr + offs, mask=mask)
             b = tl.load(b_ptr + offs, mask=mask)
             out = a + b
-            fusible_store(out_ptr, out, (numel,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, out, (numel,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b, c):
             out = torch.empty_like(a)
@@ -9845,7 +9873,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9869,7 +9899,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9917,7 +9949,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            fusible_store(out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,))
+            fusible_store(
+                out_ptr, x + y, (n_elements,), (1,), (pid * BLOCK_SIZE,), (BLOCK_SIZE,)
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)

@@ -696,11 +696,12 @@ class TritonKernelSource:
 class UserDefinedTritonKernelEpilogue:
     """An epilogue fused into a user-defined Triton kernel."""
 
-    # The replacement output, written through the kernel's fusible_store.
-    node: ir.ComputedBuffer
+    # The epilogue buffer passed as the kernel's output argument in place of
+    # the removed kernel output, if any.
+    output: str | None
     # New kernel parameter -> buffer pairings the kernel reads.
     inputs: dict[str, str]
-    # New kernel parameter -> buffer pairings the kernel writes, other than the replacement output.
+    # New kernel parameter -> buffer pairings the kernel writes.
     outputs: dict[str, str]
     # The fused kernel source.
     src: str
@@ -5285,7 +5286,7 @@ class PythonWrapperCodegen(CodeGen):
         cache_key.extend(str(inductor_meta))
 
         if epilogue_fusion is not None:
-            cache_key.append((epilogue_fusion.node.get_name(), epilogue_fusion.src))
+            cache_key.append(epilogue_fusion.src)
 
         cache_key = tuple(cache_key)
         if cache_key in self.user_defined_kernel_cache:

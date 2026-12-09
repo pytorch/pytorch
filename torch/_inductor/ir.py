@@ -9700,8 +9700,10 @@ class UserDefinedTritonKernel(ExternKernel):
                     **epilogue_fusion.outputs,
                 }.items()
             }
-            kernel_kwargs = {**self.kwargs, mutable_arg_name: epilogue_fusion.node}
-            epilogue_out_override = {mutable_arg_name: epilogue_fusion.node}
+            if epilogue_fusion.output is not None:
+                output = V.graph.get_buffer(epilogue_fusion.output)
+                kernel_kwargs = {**self.kwargs, mutable_arg_name: output}
+                epilogue_out_override = {mutable_arg_name: output}
 
         (
             new_name,

@@ -5236,7 +5236,6 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
         scheduler: Scheduler,
         kernel_node: ExternKernelSchedulerNode,
         epilogue_nodes: list[SchedulerNode],
-        writing_node: BaseSchedulerNode,
     ) -> None:
         if not isinstance(kernel_node.node, ir.UserDefinedTritonKernel):
             raise AssertionError(
@@ -5246,51 +5245,18 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
         super().__init__(scheduler, snodes)
         self.kernel_node = kernel_node
         self.epilogue_nodes = epilogue_nodes
-        # The epilogue node whose buffer, the replacement output, the kernel's fusible_store writes.
-        self.writing_node = writing_node
         self.min_order = self.kernel_node.min_order
-        self.outputs = [buf for node in epilogue_nodes for buf in node.outputs]
+        self.outputs = [buf for node in snodes for buf in node.outputs]
 
     @staticmethod
-    def _legal_writing_node(
-        kernel: ir.UserDefinedTritonKernel,
-        epilogue_nodes: Sequence[BaseSchedulerNode],
-    ) -> BaseSchedulerNode | None:
-        """The epilogue node whose buffer replaces the kernel output, or None."""
-        # Its buffer must be used outside the fused kernel, and it is written
-        # through the kernel's store, at the kernel output's addresses. So it
-        # must have the kernel output's layout, modulo dtype. Any contiguous
-        # layout of the same numel also works, e.g. (M, N // g, g) for an (M, N)
-        # output.
-        scheduler = epilogue_nodes[0].scheduler
-        fused_node_names = OrderedSet(node.get_name() for node in epilogue_nodes)
-        output = kernel.mutable_args[0]
-        layout1 = output.get_layout()
-        for node in epilogue_nodes:
-            if not isinstance(node.node, ComputedBuffer):
-                raise AssertionError(
-                    f"expected a ComputedBuffer, got {type(node.node)}"
-                )
-            layout2 = node.node.get_layout()
-            if (
-                not all(
-                    scheduler.can_buffer_be_removed_through_fusion(
-                        name, fused_node_names
-                    )
-                    for name in node.get_buffer_names()
-                )
-                and layout1.device == layout2.device
-                and (
-                    (layout1.size, layout1.stride) == (layout2.size, layout2.stride)
-                    or (
-                        layout1.is_contiguous()
-                        and layout2.is_contiguous()
-                        and output.get_numel() == node.node.get_numel()
-                    )
-                )
-            ):
-                return node
-        return None
+    def _kernel_and_epilogue(
+        node1: ExternKernelSchedulerNode | FusedExternTritonKernelSchedulerNode,
+        node2: BaseSchedulerNode,
+    ) -> tuple[ExternKernelSchedulerNode, list[BaseSchedulerNode]]:
+        """Split node1 and node2 into the user kernel node and the epilogue nodes."""
+        if isinstance(node1, FusedExternTritonKernelSchedulerNode):
+            return node1.kernel_node, [*node1.epilogue_nodes, *node2.get_nodes()]
+        return node1, list(node2.get_nodes())
 
     @staticmethod
     def _tiling(
@@ -5329,30 +5295,32 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
 
     @staticmethod
     def can_fuse_epilogue(
-        node1: ExternKernelSchedulerNode,
+        node1: ExternKernelSchedulerNode | FusedExternTritonKernelSchedulerNode,
         node2: BaseSchedulerNode,
         why: WhyNoFuse,
     ) -> bool:
         """Whether node2 can be fused into node1's fusible_store as an epilogue."""
-        if not isinstance(node1.node, ir.UserDefinedTritonKernel):
+        kernel_node, candidates = (
+            FusedExternTritonKernelSchedulerNode._kernel_and_epilogue(node1, node2)
+        )
+        if not isinstance(kernel_node.node, ir.UserDefinedTritonKernel):
             why("node1 is extern but not a triton kernel")
             return False
 
-        kernel = node1.node
+        kernel = kernel_node.node
         if not kernel.can_fuse_epilogue():
             why("node1's triton kernel doesn't support epilogue fusion")
             return False
 
-        # node2 is a SchedulerNode, or a FusedSchedulerNode
         # Every epilogue node must be pointwise or a reduction.
         epilogue_nodes = [
             node
-            for node in node2.get_nodes()
+            for node in candidates
             if isinstance(node, SchedulerNode)
             and isinstance(node.node, ComputedBuffer)
             and type(node.node.data) in (Pointwise, ir.Reduction)
         ]
-        if len(epilogue_nodes) != len(node2.get_nodes()):
+        if len(epilogue_nodes) != len(candidates):
             why("epilogue nodes must be pointwise or reductions")
             return False
 
@@ -5367,20 +5335,9 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
                 f"expected one mutable arg, got {len(kernel.mutable_args)}"
             )
         output = kernel.mutable_args[0]
-        fused_buffer_names = (
-            OrderedSet([written_buffer_name]) | node2.get_buffer_names()
+        fused_buffer_names = OrderedSet([written_buffer_name]).union(
+            *(node.get_buffer_names() for node in epilogue_nodes)
         )
-
-        # One epilogue node must write the replacement output, through the
-        # kernel's fusible_store. The epilogue stores its other outputs itself.
-        if (
-            FusedExternTritonKernelSchedulerNode._legal_writing_node(
-                kernel, epilogue_nodes
-            )
-            is None
-        ):
-            why("no epilogue output can replace the kernel output")
-            return False
 
         # A pointwise node must read a full size fused buffer at its own write index.
         output_numel = output.get_numel()
@@ -5418,17 +5375,6 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
                 kernel, epilogue_nodes, fused_buffer_names, tiling["r0_"], why
             ):
                 return False
-
-        # The kernel output must only be read by the epilogue.
-        if any(
-            other is not node1
-            and other is not node2
-            and other not in epilogue_nodes
-            and written_buffer_name in other.used_buffer_names()
-            for other in node1.scheduler.nodes
-        ):
-            why("output buffer has other users")
-            return False
 
         return True
 
@@ -5505,37 +5451,35 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
     @classmethod
     def epilogue_fuse(
         cls,
-        node1: ExternKernelSchedulerNode,
+        node1: ExternKernelSchedulerNode | FusedExternTritonKernelSchedulerNode,
         node2: BaseSchedulerNode,
     ) -> FusedSchedulerNode:
-        if not isinstance(node1.node, ir.UserDefinedTritonKernel):
+        kernel_node, epilogue_nodes = cls._kernel_and_epilogue(node1, node2)
+        if not isinstance(kernel_node.node, ir.UserDefinedTritonKernel):
             raise AssertionError(
-                "expected node1.node to be an ir.UserDefinedTritonKernel"
+                "expected kernel_node.node to be an ir.UserDefinedTritonKernel"
             )
-        scheduler = node1.scheduler
-
-        if len(node1.node.mutation_outputs) != 1:
-            raise AssertionError(
-                f"expected one mutation output, got {len(node1.node.mutation_outputs)}"
-            )
-        # pyrefly: ignore[bad-assignment]
-        mutated_name: str = node1.node.mutation_outputs[0].name
-        # Node1's mutated tensor becomes an intermediary tensor.
-        # Thus, remove node1 from the respective allocated buffer's users
-        # for `Scheduler.dead_node_elimination` to remove.
+        scheduler = kernel_node.scheduler
+        mutated_name = kernel_node.node.mutation_outputs[0].get_name()
         real_name = scheduler.mutation_real_name.get(mutated_name, mutated_name)
-        scheduler.name_to_buf[real_name].users.remove(NodeUser(node1))
-        epilogue_nodes = typing.cast(list[SchedulerNode], list(node2.get_nodes()))
-        writing_node = cls._legal_writing_node(node1.node, epilogue_nodes)
-        if writing_node is None:
-            raise AssertionError("expected a writing node")
-        return cls(scheduler, node1, epilogue_nodes, writing_node)
+        real_users = scheduler.name_to_buf[real_name].users
+        fused_node_names = OrderedSet(node.get_name() for node in epilogue_nodes)
+        # If the epilogue consumes every use of the kernel's output, the tensor
+        # the kernel mutates becomes an intermediate. Thus, remove the kernel
+        # from that buffer's users for `Scheduler.dead_node_elimination` to
+        # remove it, which also drops the fused kernel's store of it. A grown
+        # epilogue may consume the last use, so this is checked on every fusion.
+        if NodeUser(kernel_node) in real_users and all(
+            user.is_weak or user.get_name() in fused_node_names
+            for user in scheduler.name_to_buf[mutated_name].users
+        ):
+            real_users.remove(NodeUser(kernel_node))
+        # can_fuse_epilogue checked that every epilogue node is a SchedulerNode.
+        return cls(
+            scheduler, kernel_node, typing.cast(list[SchedulerNode], epilogue_nodes)
+        )
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
-        if not isinstance(self.writing_node.node, ir.ComputedBuffer):
-            raise AssertionError(
-                "expected writing_node.node to be an ir.ComputedBuffer"
-            )
         if not isinstance(self.kernel_node.node, ir.UserDefinedTritonKernel):
             raise AssertionError(
                 "expected kernel_node.node to be an ir.UserDefinedTritonKernel"
@@ -5573,7 +5517,7 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
         )
         src = fused_user_kernel.codegen()
         epilogue = UserDefinedTritonKernelEpilogue(
-            node=self.writing_node.node,
+            output=fused_user_kernel.replacement_output,
             inputs=fused_user_kernel.epilogue_inputs(),
             outputs=fused_user_kernel.epilogue_outputs(),
             src=src,
@@ -11700,10 +11644,13 @@ class Scheduler:
             return False
 
         if isinstance(
-            node1, ExternKernelSchedulerNode
+            node1, (ExternKernelSchedulerNode, FusedExternTritonKernelSchedulerNode)
         ) and not FusedExternTritonKernelSchedulerNode.can_fuse_epilogue(
             node1, node2, why
         ):
+            return False
+        if isinstance(node2, FusedExternTritonKernelSchedulerNode):
+            why("node2 is a user triton kernel with a fused epilogue")
             return False
 
         if (
@@ -12086,9 +12033,7 @@ class Scheduler:
                     ):
                         remaining.remove(rd)
                     elif isinstance(cd, StarDep) and (
-                        self.fusable_stardep_write_and_read_on_empty_tensor(
-                            rd, cd, node1.node
-                        )
+                        self.fusable_stardep_write_and_read_on_empty_tensor(rd, cd)
                     ):
                         remaining.remove(rd)
 
@@ -12325,11 +12270,12 @@ class Scheduler:
     # we relax the conditions for fusion and additionally allow matching a writing StarDep with any read dep.
     # This makes use of the fact that `f(UB) = UB`.
     def fusable_stardep_write_and_read_on_empty_tensor(
-        self, read: Dep, write: StarDep, writing_node: ir.Operation | None
+        self, read: Dep, write: StarDep
     ) -> bool:
-        if not isinstance(writing_node, ir.UserDefinedTritonKernel):
+        writer = self.name_to_buf[write.name].defining_op
+        if writer is None or not isinstance(writer.node, ir.UserDefinedTritonKernel):
             return False
-        if not writing_node.can_fuse_epilogue():
+        if not writer.node.can_fuse_epilogue():
             return False
         read_name = self.mutation_renames.get(read.name, read.name)
         write_name = self.mutation_renames.get(write.name, write.name)
@@ -12501,16 +12447,18 @@ class Scheduler:
             score = MixOrderReduction.get_fusion_score(node1, node2)
             return _construct_return_value(score, 0, True)
 
-        # For UserDefinedTritonKernel, the write deps are StarDep that won't
-        # match the epilogue's MemoryDep via set intersection.  For templates,
+        # For UserDefinedTritonKernel, alone or with a fused epilogue, the write
+        # deps are StarDep that won't match the epilogue's MemoryDep via set
+        # intersection.  For templates,
         # view/reshape between the template output and epilogue can produce
         # different index expressions that don't match via set intersection.
         # Fall back to name-based matching so that the fusion score reflects
         # the actual shared buffers.
         if (
-            (
-                isinstance(node1.node, ir.UserDefinedTritonKernel)
-                and node1.node.can_fuse_epilogue()
+            any(
+                isinstance(node.node, ir.UserDefinedTritonKernel)
+                and node.node.can_fuse_epilogue()
+                for node in node1.get_nodes()
             )
             or node1.is_template()
             or node2.is_template()
@@ -14402,13 +14350,9 @@ class BaseScheduling:  # noqa: docstring_linter
             return FusedMixOrderReductions(node1, node2)
         elif isinstance(node1, FusedNestedReductions):
             return node1.fuse_with(node2)
-        elif isinstance(node1, ExternKernelSchedulerNode) and isinstance(
-            node2, (SchedulerNode, FusedSchedulerNode)
-        ):
-            if not isinstance(node1.node, ir.UserDefinedTritonKernel):
-                raise AssertionError(
-                    "expected node1.node to be an ir.UserDefinedTritonKernel"
-                )
+        elif isinstance(
+            node1, (ExternKernelSchedulerNode, FusedExternTritonKernelSchedulerNode)
+        ) and isinstance(node2, (SchedulerNode, FusedSchedulerNode)):
             return FusedExternTritonKernelSchedulerNode.epilogue_fuse(node1, node2)
         else:
             nodes = [*node1.get_nodes(), *node2.get_nodes()]
