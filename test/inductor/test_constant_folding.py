@@ -65,7 +65,16 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
-    @parametrize("case", ["written_in_place", "resize", "irecv", "index_out_of_bounds"])
+    @parametrize(
+        "case",
+        [
+            "written_in_place",
+            "resize",
+            "irecv",
+            "index_out_of_bounds",
+            "negative_int_power",
+        ],
+    )
     def test_not_folded(self, case):
         def fn(x):
             table = torch.arange(16.0).cumsum(0)
@@ -77,14 +86,20 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
             elif case == "index_out_of_bounds":
                 # Eager raises IndexError; the compiled kernel checks the index when it runs.
                 table = table.index_select(0, torch.full([1], 99))
+            elif case == "negative_int_power":
+                # Eager raises RuntimeError on integer negative power; folding skips it.
+                table = torch.arange(1, 17).pow(-1).cumsum(0)
             else:
                 # The functional irecv writes the received values into its input.
                 received = torch.ops._c10d_functional.irecv.default(table, 0, 0, "0")
                 x = x + torch.ops._c10d_functional.wait_tensor.default(received)
             return x + table
 
+        counters.clear()
         gm = make_fx(fn, tracing_mode="fake")(torch.randn(16))
         self.assertFalse(fold_constructor_subgraphs(gm, max_bytes=64 * 1024))
+        if case in ("index_out_of_bounds", "negative_int_power"):
+            self.assertEqual(counters["inductor"]["constructor_fold_eager_errors"], 1)
 
     @parametrize("existing", ["buffer", "parameter"])
     def test_name_taken(self, existing):
@@ -149,9 +164,8 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
         )
 
         # OpOverload whose schema aliases a non-first argument must also clone.
-        lib = torch.library.Library("_test_const_fold_alias", "DEF")
-        lib.define("alias_second(Tensor a, Tensor(b) b) -> Tensor(b)")
-        try:
+        with torch.library._scoped_library("_test_const_fold_alias", "DEF") as lib:
+            lib.define("alias_second(Tensor a, Tensor(b) b) -> Tensor(b)")
             op = torch.ops._test_const_fold_alias.alias_second.default
             gm_alias = make_fx(
                 lambda x: (x, torch.arange(16.0).cumsum(0)), tracing_mode="fake"
@@ -174,8 +188,6 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
                 ),
                 1,
             )
-        finally:
-            lib._destroy()
 
     def test_impure_op_not_folded(self):
         from torch.fx.node import _side_effectful_functions
@@ -348,22 +360,6 @@ class TestFoldConstructorSubgraphs(TestCase):
         else:
             self.assertEqual(compiled, fn(x), atol=0, rtol=0)
         self.assertGreaterEqual(num_folded(), 1)
-
-    def test_eager_error_not_folded(self, device):
-        def fn(x):
-            # Eager raises for an integer to a negative power; Inductor's kernel does not.
-            return x + torch.arange(1, 17, device=device).pow(-1).cumsum(0)
-
-        x = torch.randn(16, device=device)
-        out = torch.compile(fn)(x)
-        self.assertEqual(num_folded(), 0)
-        self.assertGreaterEqual(
-            counters["inductor"]["constructor_fold_eager_errors"], 1
-        )
-
-        torch._dynamo.reset()
-        with config.patch(constant_fold_constructor_subgraphs=False):
-            self.assertEqual(out, torch.compile(fn)(x), atol=0, rtol=0)
 
     @skipCPUIf(True, "every process can run eager on the CPU")
     def test_missing_device_not_folded(self, device):
