@@ -3820,6 +3820,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             "variant", ("default", "no_graph_partition", "no_keep_output_stride")
         )
         def test_clone_live_output_on_new_generation(self, device, variant):
+            from torch._inductor.graph_tree_backend import get_allocator_interface
+
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x * x
@@ -3835,16 +3837,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ]
                 live_outputs = []
                 free_calls = 0
-                orig_free = torch._C._free_And_Remove_DeleterFn
+                allocator = get_allocator_interface()
+                orig_free = allocator.free_and_remove_deleter
 
                 def spy_free(storage_ptr):
                     nonlocal free_calls
-                    self.assertTrue(torch._C._has_Standard_Deleter(storage_ptr))
+                    self.assertTrue(allocator.has_standard_deleter(storage_ptr))
                     free_calls += 1
                     return orig_free(storage_ptr)
 
                 with unittest.mock.patch.object(
-                    torch._C, "_free_And_Remove_DeleterFn", spy_free
+                    allocator, "free_and_remove_deleter", spy_free
                 ):
                     out = self.run_next_generation(foo, inputs[0])
                     expected = out.detach().clone()
@@ -3856,12 +3859,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     record_old_data_ptr = record_out.untyped_storage().data_ptr()
                     self.save_live_outputs(live_outputs, record_out)
                     self.assertEqual(free_calls, 1)
-                    self.assertTrue(torch._C._has_Standard_Deleter(cdata(out)))
+                    self.assertTrue(allocator.has_standard_deleter(cdata(out)))
 
                     replay_out = self.replay_next_generation(foo, inputs[2])
                     node = self.curr_node()
                     self.assertEqual(free_calls, 2)
-                    self.assertTrue(torch._C._has_Standard_Deleter(cdata(record_out)))
+                    self.assertTrue(allocator.has_standard_deleter(cdata(record_out)))
                     self.assertIs(replay_out, node.cached_tensor_outputs[0])
                     self.assertTrue(torch._C._is_cached_tensor(replay_out))
                     replay_old_data_ptr = replay_out.untyped_storage().data_ptr()
@@ -3870,7 +3873,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     next_out = self.replay_next_generation(foo, inputs[3])
                     self.save_live_outputs(live_outputs, next_out)
                     self.assertEqual(free_calls, 2)
-                    self.assertTrue(torch._C._has_Standard_Deleter(cdata(replay_out)))
+                    self.assertTrue(allocator.has_standard_deleter(cdata(replay_out)))
 
             self.assertEqual(out, expected)
             self.assertEqual(out + out, expected + expected)
@@ -5144,6 +5147,73 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertIsNotNone(self.get_manager())
             # One graph for forward (backward is disabled)
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
+
+        @torch._functorch.config.patch("enable_autograd_cache", True)
+        @torch._inductor.config.patch("fx_graph_cache", True)
+        @torch._inductor.config.patch("fx_graph_remote_cache", False)
+        @torch._dynamo.config.patch("specialize_float", True)
+        def test_cudagraph_annotation_disable_bwd_only_cache_hit(self, device):
+            # A cache hit gives the backward a cudagraphs box of its own, as the
+            # compile did.
+            @torch._dynamo.override_cudagraphs(bwd=False)
+            def helper(x):
+                return (x * x).sin()
+
+            def fn(x):
+                return helper(x)
+
+            AOTAutogradCache.clear()
+            for hits in (0, 1):
+                torch._dynamo.reset()
+                counters.clear()
+                fn_compiled = torch.compile(fn, mode="reduce-overhead")
+                for _ in range(3):
+                    inp = torch.randn(4, 4, device=device, requires_grad=True)
+                    torch.compiler.cudagraph_mark_step_begin()
+                    out = fn_compiled(inp)
+                    out.sum().backward()
+                self.assertEqual(out, inp.detach().pow(2).sin())
+                self.assertEqual(inp.grad, 2 * inp.detach() * inp.detach().pow(2).cos())
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], hits)
+                # The override is reported once, on a hit as on a compile.
+                self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
+                # One graph for forward (backward is disabled)
+                self.assertEqual(self.get_manager().new_graph_id().id, 1)
+
+        @torch._functorch.config.patch("enable_autograd_cache", True)
+        @torch._inductor.config.patch("fx_graph_cache", True)
+        @torch._inductor.config.patch("fx_graph_remote_cache", False)
+        @torch._dynamo.config.patch("specialize_float", True)
+        @parametrize("overridden_first", (True, False))
+        def test_cudagraph_annotation_disable_bwd_only_cache_key(
+            self, device, overridden_first
+        ):
+            # A backward kept out and one that was not are different cache
+            # entries: neither compile is served the other's.
+            def helper(x):
+                return (x * x).sin()
+
+            overridden = torch._dynamo.override_cudagraphs(bwd=False)(helper)
+
+            AOTAutogradCache.clear()
+            for override in (overridden_first, not overridden_first):
+                torch._dynamo.reset()
+                counters.clear()
+
+                def fn(x):
+                    return overridden(x) if override else helper(x)
+
+                fn_compiled = torch.compile(fn, mode="reduce-overhead")
+                for _ in range(3):
+                    inp = torch.randn(4, 4, device=device, requires_grad=True)
+                    torch.compiler.cudagraph_mark_step_begin()
+                    out = fn_compiled(inp)
+                    out.sum().backward()
+                self.assertEqual(inp.grad, 2 * inp.detach() * inp.detach().pow(2).cos())
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                # The backward is a CUDA graph unless the override keeps it out.
+                graphs = 1 if override else 2
+                self.assertEqual(self.get_manager().new_graph_id().id, graphs)
 
         def test_cudagraph_annotation_disable_fwd_only(self, device):
             @torch._dynamo.override_cudagraphs(fwd=False)

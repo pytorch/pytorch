@@ -15,6 +15,7 @@
 
 #ifdef USE_MPS
 #include <ATen/mps/MPSAllocatorInterface.h>
+#include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/mps/MPSSleep.h>
 #include <ATen/native/mps/MetalShaderLibrary.h>
@@ -68,6 +69,20 @@ static PyObject* MPSModule_isMacOSorNewer(
   } else {
     Py_RETURN_FALSE;
   }
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* MPSModule_hasMpp(PyObject* /*_unused*/, PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+#ifdef USE_MPS
+  if (at::mps::has_mpp()) {
+    Py_RETURN_TRUE;
+  } else {
+    Py_RETURN_FALSE;
+  }
+#else
+  Py_RETURN_FALSE;
+#endif
   END_HANDLE_TH_ERRORS
 }
 
@@ -301,6 +316,7 @@ static struct PyMethodDef _MPSModule_methods[] = {
      MPSModule_isMacOSorNewer,
      METH_VARARGS,
      nullptr},
+    {"_mps_has_mpp", MPSModule_hasMpp, METH_NOARGS, nullptr},
     {"_mps_get_default_generator",
      MPSModule_getDefaultMPSGenerator,
      METH_NOARGS,
@@ -512,7 +528,7 @@ void initModule(PyObject* module) {
               self.startEncoding();
               for (auto idx : c10::irange(args.size())) {
                 if (THPVariable_Check(args[idx].ptr())) {
-                  auto t = THPVariable_Unpack(args[idx].ptr());
+                  const auto& t = THPVariable_Unpack(args[idx].ptr());
                   self.setArg(idx, t);
                   if (!threads) {
                     threads = {static_cast<uint64_t>(t.numel())};
