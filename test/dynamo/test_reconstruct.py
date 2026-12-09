@@ -19,6 +19,7 @@ from torch._dynamo.source import LocalSource
 from torch._dynamo.variables.base import AttributeMutationNew
 from torch._dynamo.variables.lazy import LazyConstantVariable, LazyVariableTracker
 from torch._dynamo.variables.tensor import TensorVariable
+from torch._guards import ReconstructionStatus
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -65,11 +66,19 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             self.assertIsNone(value.source)
             self.assertIsInstance(value.mutation_type, AttributeMutationNew)
             codegen = PyCodegen(tx.output.root_tx)
-            self.assertIs(codegen.can_reconstruct(value, allow_cache=False), True)
+            self.assertIs(
+                codegen.can_reconstruct(value, allow_cache=False),
+                ReconstructionStatus.PROVEN,
+            )
             attrs = tx.output.side_effects.store_attr_mutations.get(value, {})
             self.assertEqual(bool(attrs), pending_attr)
             status = tx.output.can_reconstruct_continuation(tx)
-            self.assertIs(status, None if pending_attr else True)
+            self.assertIs(
+                status,
+                ReconstructionStatus.UNKNOWN
+                if pending_attr
+                else ReconstructionStatus.PROVEN,
+            )
             proofs.append(True)
 
         def fn(x, inspect, pending_attr):
@@ -99,7 +108,10 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             }
             imports = tx._import_source_memo.copy()
             for _ in range(2):
-                self.assertIs(codegen.can_reconstruct(value, allow_cache=False), True)
+                self.assertIs(
+                    codegen.can_reconstruct(value, allow_cache=False),
+                    ReconstructionStatus.PROVEN,
+                )
             self.assertEqual(set(tx.output.guards), guards)
             self.assertEqual(tx.output.code_options, options)
             self.assertEqual(
@@ -149,8 +161,11 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             cache = vars(value._cache).copy()
             guards = set(tx.output.guards)
             codegen = PyCodegen(tx.output.root_tx)
-            self.assertIs(codegen.can_reconstruct(value), True)
-            self.assertIsNone(codegen.can_reconstruct(value, allow_cache=False))
+            self.assertIs(codegen.can_reconstruct(value), ReconstructionStatus.PROVEN)
+            self.assertIs(
+                codegen.can_reconstruct(value, allow_cache=False),
+                ReconstructionStatus.UNKNOWN,
+            )
             self.assertFalse(value.is_realized())
             self.assertEqual(vars(value._cache), cache)
             self.assertEqual(set(tx.output.guards), guards)
@@ -165,6 +180,27 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
         for payload in (11, 42) if scalar else ([None], [None, None]):
             self.assertIs(compiled(payload), payload)
         self.assertTrue(proofs)
+
+    @torch._dynamo.config.patch(replay_side_effects=False)
+    def test_continuation_ignores_mutation_when_replay_is_disabled(self):
+        def inspect(ctx):
+            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
+            self.assertIs(
+                tx.output.can_reconstruct_continuation(tx),
+                ReconstructionStatus.PROVEN,
+            )
+
+        def fn(x, items):
+            items.append(iter({1: x}))
+            y = x.sin()
+            comptime(inspect)
+            torch._dynamo.graph_break()
+            return y.cos()
+
+        x = torch.randn(3)
+        items = []
+        self.assertEqual(torch.compile(fn, backend="eager")(x, items), x.sin().cos())
+        self.assertEqual(items, [])
 
     @contextlib.contextmanager
     def register_bytecode_hook(self, fn):
@@ -982,7 +1018,12 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
 
             tensor = torch.randn(16)
             counter = torch._dynamo.testing.CompileCounter()
-            compiled = torch.compile(create_tma, backend=counter, fullgraph=fullgraph)
+            reasons = []
+            compiled = torch._dynamo.optimize(
+                counter,
+                nopython=fullgraph,
+                guard_fail_fn=lambda failure: reasons.append(failure.reason),
+            )(create_tma)
             self.assertEqual(compiled(tensor)[1].padding, "zero")
             self.assertEqual(counter.frame_count, 1)
 
@@ -1003,6 +1044,16 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                 result, descriptor = compiled(tensor)
                 self.assertEqual(result, tensor + 1)
                 self.assertEqual(descriptor.padding, "zero")
+                if default_kind != "positional_length":
+                    self.assertEqual(len(reasons), 1)
+                    default_attr = (
+                        "__defaults__"
+                        if default_kind == "positional"
+                        else "__kwdefaults__"
+                    )
+                    self.assertIn(default_attr, reasons[0])
+                    self.assertIn("with 'padding' equal to its default", reasons[0])
+                    self.assertIn("reconstructed by calling from_tensor", reasons[0])
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @parametrize(
@@ -1915,9 +1966,13 @@ class ReconstructDeviceTest(torch._dynamo.test_case.TestCase):
                 tx.output.root_tx, reconstruction_graph_outputs=True
             )
             for _ in range(2):
-                self.assertIsNone(ordinary.can_reconstruct(value, allow_cache=False))
                 self.assertIs(
-                    continuation.can_reconstruct(value, allow_cache=False), True
+                    ordinary.can_reconstruct(value, allow_cache=False),
+                    ReconstructionStatus.UNKNOWN,
+                )
+                self.assertIs(
+                    continuation.can_reconstruct(value, allow_cache=False),
+                    ReconstructionStatus.PROVEN,
                 )
             self.assertEqual(set(tx.output.guards), guards)
             self.assertEqual(tuple(tx.output.root_tracer.graph.nodes), nodes)
@@ -1977,19 +2032,24 @@ class ReconstructDeviceTest(torch._dynamo.test_case.TestCase):
             nodes = tuple(tx.output.root_tracer.graph.nodes)
             options = tx.output.code_options.copy()
             for _ in range(2):
-                self.assertIs(cg.can_reconstruct(value), True)
+                self.assertIs(cg.can_reconstruct(value), ReconstructionStatus.PROVEN)
             if kind == "realized_lazy":
                 cache = value._cache.__dict__.copy()
                 overridden = PyCodegen(
                     tx.output.root_tx,
                     overridden_sources={value.source: LocalSource("missing_local")},
                 )
-                self.assertIsNone(overridden.can_reconstruct(value))
                 self.assertIs(
-                    overridden.can_reconstruct(value, allow_cache=False), True
+                    overridden.can_reconstruct(value), ReconstructionStatus.UNKNOWN
+                )
+                self.assertIs(
+                    overridden.can_reconstruct(value, allow_cache=False),
+                    ReconstructionStatus.PROVEN,
                 )
                 overridden.value_from_source = False
-                self.assertIs(overridden.can_reconstruct(value), True)
+                self.assertIs(
+                    overridden.can_reconstruct(value), ReconstructionStatus.PROVEN
+                )
                 self.assertEqual(value._cache.__dict__, cache)
             self.assertEqual(set(tx.output.guards), guards)
             self.assertEqual(tuple(tx.output.root_tracer.graph.nodes), nodes)
