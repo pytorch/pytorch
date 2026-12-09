@@ -1242,16 +1242,23 @@ print("RETRIED")
                     self.assertTrue(default == torch._C._BlasBackend.Cublas)
 
         _check_default()
-        # "Default" can be set but is immediately reset internally to the actual default value.
+        # "Default" is kept internally, while the getter resolves it to the default backend.
         self.assertTrue(
             torch.backends.cuda.preferred_blas_library("default")
             != torch._C._BlasBackend.Default
         )
         _check_default()
+        if not IS_WINDOWS:
+            self.assertTrue(torch._C._is_blas_preferred_backend_default())
+            with blas_library_context("cublas"):
+                self.assertFalse(torch._C._is_blas_preferred_backend_default())
+            self.assertTrue(torch._C._is_blas_preferred_backend_default())
         self.assertTrue(
             torch.backends.cuda.preferred_blas_library("cublas")
             == torch._C._BlasBackend.Cublas
         )
+        if not IS_WINDOWS:
+            self.assertFalse(torch._C._is_blas_preferred_backend_default())
         self.assertTrue(
             torch.backends.cuda.preferred_blas_library("hipblas")
             == torch._C._BlasBackend.Cublas

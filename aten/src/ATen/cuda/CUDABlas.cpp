@@ -457,9 +457,10 @@ using detail::CuBlasLtGroupedMatrixLayout;
   } while (0)
 
 #ifndef USE_ROCM
-// On SM120, cuBLAS/cuBLASLt selects a split-K=1 WMMA kernel for skinny BF16
-// TN GEMMs when m * n * k < 2^21. Querying cuBLASLt with fake_n = 8 crosses
-// 2^21 whenever m * k >= 2^21 / 8 = 2^18.
+// On SM120, cuBLAS/cuBLASLt (tested on 13.1-13.10, issue #203976) selects a
+// split-K=1 WMMA kernel for skinny BF16 TN GEMMs when m * n * k < 2^21.
+// Querying cuBLASLt with fake_n = 8 crosses 2^21 whenever
+// m * k >= 2^21 / 8 = 2^18.
 constexpr int64_t kSm120SkinnyFakeN = 8;
 
 static inline bool is_sm120_skinny_bf16_gemm(
@@ -1710,7 +1711,8 @@ void gemm_internal<at::BFloat16>(CUDABLAS_GEMM_ARGTYPES(at::BFloat16))
 #endif
 #ifndef USE_ROCM
   // Only redirect when the user left the backend on Default, so an explicit
-  // preferred_blas_library("cublas") still stays on cublasGemmEx.
+  // preferred_blas_library("cublas") (or TORCH_BLAS_PREFER_CUBLASLT=0 on
+  // Windows, where setBlasPreferredBackend is a no-op) stays on cublasGemmEx.
   if (preferred == BlasBackend::Cublas &&
       at::globalContext().isBlasPreferredBackendDefault() &&
       at::globalContext().allowBF16ReductionCuBLAS() !=

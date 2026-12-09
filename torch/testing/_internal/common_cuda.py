@@ -187,7 +187,11 @@ def has_device_side_assert(output):
 
 @contextlib.contextmanager
 def blas_library_context(backend):
-    prev_backend = torch.backends.cuda.preferred_blas_library()
+    prev_backend = (
+        torch._C._BlasBackend.Default
+        if torch._C._is_blas_preferred_backend_default()
+        else torch.backends.cuda.preferred_blas_library()
+    )
     torch.backends.cuda.preferred_blas_library(backend)
     try:
         yield

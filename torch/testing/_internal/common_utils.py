@@ -2915,7 +2915,11 @@ def setLinalgBackendsToDefaultFinally(fn):
 def setBlasBackendsToDefaultFinally(fn):
     @wraps(fn)
     def _fn(*args, **kwargs):
-        _preferred_backend = torch.backends.cuda.preferred_blas_library()
+        _preferred_backend = (
+            torch._C._BlasBackend.Default
+            if torch._C._is_blas_preferred_backend_default()
+            else torch.backends.cuda.preferred_blas_library()
+        )
         try:
             fn(*args, **kwargs)
         finally:
