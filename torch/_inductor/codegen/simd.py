@@ -968,7 +968,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         replacements = {}
 
         # Sorted so that new vars get the same names in every process.
-        floor_divs = sorted(cast(set[FloorDiv], index.atoms(FloorDiv)), key=str)
+        floor_divs = sorted(cast(OrderedSet[FloorDiv], index.atoms(FloorDiv)), key=str)
         for floor_div in floor_divs:
             var, divisor = floor_div.args
             entry = self.range_tree_nodes.get(var)
