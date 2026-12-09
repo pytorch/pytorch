@@ -7026,6 +7026,16 @@ class TestPrecompileCudagraphs(TestCase):
         self.assertGreater(served["captured"], 0)
         self.assertEqual(served["skips"], 0)
 
+    # With donated buffers, the first backward of a CUDA graph without trees is
+    # wrong, under torch.compile and so in an artifact served as it was captured:
+    # https://github.com/pytorch/pytorch/issues/203535
+    @unittest.expectedFailure
+    def test_a_training_artifact_serves_cudagraphs_without_trees_as_captured(self):
+        step = self.mod.step
+        config = {"triton.cudagraphs": True, "triton.cudagraph_trees": False}
+        y, _ = self._capture_step(step, grad=True, options=config)
+        self._serve_in_fresh_process(y, expected_grad=self._eager_grad(step))
+
     @parametrize("how", ["ambient", "options"])
     def test_an_artifact_captured_without_cudagraphs_serves_none(self, how):
         if how == "ambient":
