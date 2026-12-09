@@ -1393,6 +1393,7 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             self.assertEqual(uv.size(0), 2)
         finally:
             torch.set_num_threads(prev_num_threads)
+
     @onlyAccelerator
     @dtypes(
         torch.uint8,
@@ -1546,7 +1547,6 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
                 atol=0,
                 rtol=0,
             )
-
 
 
 class TestSortAndSelectCPU(SortTestHelpers, TestCase):
