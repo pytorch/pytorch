@@ -7503,11 +7503,13 @@ def quantize_tensor_dual(
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
           Note that the output scale size is still controlled by ``scaling_type``
-          and ``swizzle_type``. Note: currently only ``False`` is supported.
-          Default: ``False``.
+          and ``swizzle_type``. Default: ``False``.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
+          With square scaling, ``qdata`` and ``qdata_reverse`` contain identical
+          values with different strides; the scale tensors retain their respective
+          swizzled layouts.
           For example, for input of shape ``(M, K)`` and the
           ``mxfp8`` format, both quantized tensors have shape ``(M, K)``.
           When ``dim=(0, 1)``, the dim-K result is contiguous; the dim-M result has strides
