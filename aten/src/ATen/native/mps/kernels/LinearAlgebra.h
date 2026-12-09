@@ -63,6 +63,18 @@ struct GemvDims {
   int64_t bias_r, bias_c;
 };
 
+// Rank-1 GEMV kernel shapes shared by Gemv.h, GemmHeuristics.cpp, and
+// Matmul.mm; the tunable dispatch thresholds live in mps_tuning.json.
+C10_METAL_CONSTEXPR int kGemvWideLoadBytes = 16; // 128-bit vector loads
+C10_METAL_CONSTEXPR int kGemvT2dSimdgroups = 16; // simdgroups/TG for t2d
+C10_METAL_CONSTEXPR int kGemvNtSkSimdgroups = 4; // K-split simdgroups/row
+C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
+// A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
+// unroll, at most one element per load byte); closer than that to INT32_MAX
+// the host dispatches the _i64 kernels.
+C10_METAL_CONSTEXPR int64_t kGemvMaxKOvershoot =
+    2 * kGemvNtSkSimdgroups * c10::metal::simdgroup_size * kGemvWideLoadBytes;
+
 struct SvdParams {
   uint32_t m; // staged rows = max(orig m,n) >= n
   uint32_t n; // staged cols = k = min(orig m,n)
@@ -105,6 +117,12 @@ struct LUSmallInvParams {
   index_t X_rstride;
   index_t X_cstride;
 };
+
+// lu_solve walks the factor in diagonal tiles of this many rows.
+C10_METAL_CONSTEXPR uint32_t kLUSolveTS = 32;
+// Tail tiles up to this many rows use trsmDiagSolveLU's direct instantiation.
+// It skips tile padding but costs rows^2 per column: wins at 16, loses at 31.
+C10_METAL_CONSTEXPR uint32_t kLUSolveDirectMaxRows = kLUSolveTS / 2;
 
 // for LU streaming-panel kernels
 C10_METAL_CONSTEXPR unsigned kLUStreamNT = 256;
