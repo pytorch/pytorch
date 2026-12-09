@@ -65,7 +65,7 @@ from .codegen.common import (
 )
 from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
-from .codegen.subgraph import SubgraphChoiceCaller
+from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
     texpr,
     TMACompatibilityChecker,
@@ -4230,6 +4230,45 @@ class ExternKernelCaller(ChoiceCaller):
         return f"extern_{self.choice.name}"
 
 
+def prefer_extern_choice(
+    best_choice: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> ChoiceCaller:
+    """Keeps the fastest extern choice unless ``best_choice`` beats it by
+    ``V.choices.extern_choice_preference``. Timings stay raw."""
+    if isinstance(best_choice, ExternKernelCaller):
+        return best_choice
+    pref = V.choices.extern_choice_preference(timings)
+    if not pref > 1.0:
+        return best_choice
+    externs = [
+        c
+        for c, t in timings.items()
+        if isinstance(c, ExternKernelCaller) and not math.isinf(t)
+    ]
+    if not externs:
+        return best_choice
+    extern = min(externs, key=timings.__getitem__)
+    if timings[extern] < timings[best_choice] * pref:
+        log.debug(
+            "Extern %s within %.2fx of template %s, keeping the extern",
+            extern.name,
+            pref,
+            best_choice.name,
+        )
+        return extern
+    return best_choice
+
+
+def extern_preference_factor(
+    winner: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> float:
+    """Factor a fused template's timing is scaled by before it is compared with the
+    unfused ``winner``: templates must beat an extern winner by the preference."""
+    if not isinstance(winner, ExternKernelCaller):
+        return 1.0
+    return max(1.0, V.choices.extern_choice_preference(timings))
+
+
 @functools.cache
 def get_mm_log_filename() -> str | None:
     mm_file_name = os.environ.get("TORCHINDUCTOR_MM_LOGGING_FILE", None)
@@ -4507,6 +4546,25 @@ def filter_choices_by_desc_regex(choices: list[ChoiceCaller]) -> list[ChoiceCall
     return choices
 
 
+def _maybe_pretune_tunableop(choice: ChoiceCaller) -> None:
+    """Widen TunableOp coverage when an extern (aten) kernel wins autotune.
+
+    Fires on every concrete extern-winner path (single-choice, deterministic,
+    empty-timings fallback, best-choice) so all of them are covered, not just
+    the deferred multi-template path handled by
+    Scheduler.finalize_multi_template_buffers. These paths fire while lowering,
+    before finalize() decides layouts, so a GEMM whose operand is still
+    flexible is skipped here; #201769 defers the ladder past that instead.
+    Function-local tunableop import: select_algorithm is imported widely and
+    must not gain a module-level edge.
+    """
+    if not isinstance(choice, ExternKernelCaller):
+        return
+    from . import tunableop
+
+    tunableop.maybe_range_pretune(choice)
+
+
 def _classify_kernel_operation(
     name: str, choices: list[ChoiceCaller], input_nodes
 ) -> str:
@@ -4745,11 +4803,13 @@ class AlgorithmSelectorCache(PersistentCache):
             if not isinstance(choices[0], CUTLASSTemplateCaller):
                 # CUTLASSTemplateCaller still needs to go through the autotuning process to retrieve workspace size.
                 node = choices[0].output_node()
+                _maybe_pretune_tunableop(choices[0])
                 return node, choices[0]
 
-        if config.deterministic:
+        if config.deterministic_mode_enabled():
             choice = self.pick_deterministic_choice(choices)
             node = choice.output_node()
+            _maybe_pretune_tunableop(choice)
             return node, choice
 
         inputs_key = create_inputs_key(input_nodes)
@@ -4930,6 +4990,7 @@ class AlgorithmSelectorCache(PersistentCache):
                         "Autotuning returned empty timings, falling back to first `ExternKernelCaller`: %s",
                         node,
                     )
+                    _maybe_pretune_tunableop(choice)
                     return node, choice
             node = choices[0].output_node()
             choice = choices[0]
@@ -4937,6 +4998,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 "Autotuning returned empty timings, falling back to first choice: %s",
                 node,
             )
+            _maybe_pretune_tunableop(choice)
             return node, choice
 
         # if we got any timings at all, pick the best of those
@@ -4982,6 +5044,7 @@ class AlgorithmSelectorCache(PersistentCache):
                     )
                     best_choice = min(fallback_choices, key=lambda c: timings[c])
 
+        best_choice = prefer_extern_choice(best_choice, timings)
         best_choice = V.choices.override_best_choice(best_choice, timings)
 
         # Test-only: force choosing decomposition (non-fallback) if available
@@ -4998,6 +5061,7 @@ class AlgorithmSelectorCache(PersistentCache):
 
         choice = best_choice
         node = choice.output_node()
+        _maybe_pretune_tunableop(choice)
 
         log.debug("Autotuning selected choice: %s", node)
         return node, choice
@@ -6054,6 +6118,13 @@ class AlgorithmSelectorCache(PersistentCache):
                 timing = float("inf")
             except NotImplementedError:
                 log.warning("Not yet implemented", exc_info=True)
+                timing = float("inf")
+            except SubgraphCompileError:
+                log.exception(
+                    "Subgraph benchmark compile failed during autotuning for %s. "
+                    "Ignoring this choice.",
+                    choice,
+                )
                 timing = float("inf")
             except RuntimeError as e:
                 msg = str(e)

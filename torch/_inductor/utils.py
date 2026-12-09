@@ -2386,6 +2386,18 @@ def kpack_supported() -> bool:
     return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
 
 
+def mfma_supported() -> bool:
+    """Whether the current ROCm arch has MFMA, so matrix_instr_nonkdim matters.
+
+    Enabled on gfx908 (CDNA1), gfx90a (CDNA2), gfx942 (CDNA3) and gfx950 (CDNA4).
+    On archs without MFMA (gfx906, and the WMMA archs gfx11/gfx12 incl. gfx1250)
+    Triton builds the same kernel for nonkdim 0 and 16, so sweeping it only
+    duplicates autotune candidates. A new MFMA arch must be added here to keep its
+    nonkdim=16 candidates.
+    """
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
+
+
 def get_default_kpack(block_k: int = 16) -> int:
     if not torch.version.hip:
         return 0
@@ -3333,6 +3345,20 @@ def use_flydsl_gemm_template(layout: Layout) -> bool:
     if _get_flydsl_device_arch(device_index) != "gfx950":
         return False
     return True
+
+
+def flydsl_device_properties(device: torch.device) -> DeviceProperties:
+    # An index-less device resolves to 0, as in use_flydsl_gemm_template.
+    index = device.index if device.index is not None else 0
+    return DeviceProperties.create(torch.device(device.type, index))
+
+
+def flydsl_xcc_count(device: torch.device) -> int:
+    """XCCs the FlyDSL gfx950 kernels swizzle tiles across. A compute partition
+    enumerates as its own device with its own XCC count. Without a reported
+    count (torch not built with ROCm 7.0+), assume gfx950's 32 CUs per XCC."""
+    props = flydsl_device_properties(device)
+    return props.xcc_count or max(1, props.multi_processor_count // 32)
 
 
 def use_blackwell_cutedsl_grouped_mm(
@@ -4743,6 +4769,23 @@ def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
 
 
+def triton_fp_fusion_enabled() -> bool:
+    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
+
+    Which multiply-adds Triton contracts can depend on the block size and
+    num_warps, so by default deterministic mode turns it off: otherwise the
+    result depends on the config autotuning picks. Setting
+    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
+    """
+    from torch._inductor import config
+
+    if config.emulate_precision_casts:
+        return False
+    if config.triton.enable_fp_fusion is not None:
+        return config.triton.enable_fp_fusion
+    return not (config.deterministic_mode_enabled() or config.batch_invariant)
+
+
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
@@ -5320,9 +5363,15 @@ def upcast_compute_type(dtype: torch.dtype) -> torch.dtype:
     if (
         dtype in (torch.float16, torch.bfloat16)
         and config.triton.codegen_upcast_to_fp32
-        and get_current_backend() == "triton"
     ):
-        return torch.float32
+        if get_current_backend() == "triton":
+            return torch.float32
+        from .codegen.common import BackendFeature
+        from .virtualized import V
+
+        device = V.graph.get_current_device_or_throw()
+        if V.graph.has_feature(device, BackendFeature.UPCAST_TO_FP32):
+            return torch.float32
     return dtype
 
 

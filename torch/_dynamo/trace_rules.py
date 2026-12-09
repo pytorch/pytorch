@@ -47,6 +47,7 @@ import torch._inductor.test_operators
 import torch.distributed
 import torch.utils._content_store
 from torch._environment import is_fbcode
+from torch._utils import normalize_path_separator
 from torch.utils import _config_module
 
 from . import config
@@ -215,6 +216,12 @@ manual_torch_name_rule_map: dict[
     "torch._C._to_dlpack": SkipFunctionVariable,
     "torch._C._group_tensors_by_device_and_dtype": TorchInGraphFunctionVariable,
     "torch.to_dlpack": SkipFunctionVariable,
+    # Graph break on these deterministic-policy accessors (see
+    # torch.deterministic_policy). GlobalStateGuard guards on the resolved
+    # policy, so code around a scope can still compile.
+    "torch._C._get_deterministic_algorithms_default": SkipFunctionVariable,
+    "torch._C._get_deterministic_algorithms_override": SkipFunctionVariable,
+    "torch._C._set_deterministic_algorithms_override": SkipFunctionVariable,
     "torch._check": TorchInGraphFunctionVariable,
     "torch._check_with": TorchInGraphFunctionVariable,
     "torch._check_index": TorchInGraphFunctionVariable,
@@ -605,6 +612,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._commit_update",
         "torch._C._compile_graph_to_code_table",
         "torch._C._construct_CUDA_Tensor_From_Storage_And_Metadata",
+        "torch._C._construct_XPU_Tensor_From_Storage_And_Metadata",
         "torch._C._construct_storage_from_data_pointer",
         "torch._C._conv_determine_backend_memory_format",
         "torch._C._copy_backend_meta",
@@ -1491,23 +1499,36 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._warn",
         "torch._C._will_engine_execute_node",
         "torch._C._wrap_tensor_impl",
+        "torch._C._xpu_beginAllocateCurrentThreadToPool",
+        "torch._C._xpu_checkPoolLiveAllocations",
         "torch._C._xpu_emptyCache",
+        "torch._C._xpu_endAllocateToPool",
+        "torch._C._xpu_free_and_remove_deleter",
         "torch._C._xpu_exchangeDevice",
         "torch._C._xpu_getArchFlags",
         "torch._C._xpu_getCurrentStream",
         "torch._C._xpu_getCurrentRawStream",
+        "torch._C._xpu_getCheckpointState",
         "torch._C._xpu_getDeviceCount",
         "torch._C._xpu_getDevice",
         "torch._C._xpu_getMemoryInfo",
         "torch._C._xpu_getStreamFromExternal",
+        "torch._C._xpu_graph_pool_handle",
+        "torch._C._xpu_has_standard_deleter",
+        "torch._C._xpu_isHistoryEnabled",
         "torch._C._xpu_isInBadFork",
         "torch._C._xpu_init",
+        "torch._C._xpu_memorySnapshot",
         "torch._C._xpu_maybeExchangeDevice",
         "torch._C._xpu_memoryStats",
+        "torch._C._xpu_recordMemoryHistory",
+        "torch._C._xpu_releasePool",
         "torch._C._xpu_resetAccumulatedMemoryStats",
         "torch._C._xpu_resetPeakMemoryStats",
+        "torch._C._xpu_setCheckpointPoolState",
         "torch._C._xpu_setStream",
         "torch._C._xpu_synchronize",
+        "torch._C._xpu_xpuCachingAllocator_raw_delete",
         "torch._C.autocast_decrement_nesting",
         "torch._C.autocast_increment_nesting",
         "torch._C.clear_autocast_cache",
@@ -1613,6 +1634,8 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._foreach_atan",
         "torch._foreach_ceil_",
         "torch._foreach_ceil",
+        "torch._foreach_clamp_",
+        "torch._foreach_clamp",
         "torch._foreach_clamp_max_",
         "torch._foreach_clamp_max",
         "torch._foreach_clamp_min_",
@@ -3067,16 +3090,19 @@ torch_non_c_binding_in_graph_functions = dict.fromkeys(
         "torch.xpu.get_device_properties",
         "torch.xpu.get_gencode_flags",
         "torch.xpu.get_stream_from_external",
+        "torch.xpu.graphs.graph_pool_handle",
         "torch.xpu.init",
         "torch.xpu.is_available",
         "torch.xpu.is_bf16_supported",
         "torch.xpu.is_initialized",
+        "torch.xpu.memory._record_memory_history",
         "torch.xpu.memory.empty_cache",
         "torch.xpu.memory.max_memory_allocated",
         "torch.xpu.memory.max_memory_reserved",
         "torch.xpu.memory.mem_get_info",
         "torch.xpu.memory.memory_allocated",
         "torch.xpu.memory.memory_reserved",
+        "torch.xpu.memory.memory_snapshot",
         "torch.xpu.memory.memory_stats_as_nested_dict",
         "torch.xpu.memory.memory_stats",
         "torch.xpu.memory.reset_accumulated_memory_stats",
@@ -4160,6 +4186,7 @@ def get_ngb_suppress_module_paths() -> set[str]:
 
 @functools.cache
 def is_ngb_suppressed_module(filename: str) -> bool:
+    filename = normalize_path_separator(filename)
     return filename.startswith(tuple(get_ngb_suppress_module_paths()))
 
 
@@ -4299,6 +4326,7 @@ def _lookup_inner(
                 reasons.add("get_torch_obj_rule_map")
             return rule
     elif name is not None and filename is not None and not is_direct_call:
+        filename = normalize_path_separator(filename)
         if name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX):
             rule = get_torch_obj_rule_map().get(
                 filename + "#" + TORCH_DYNAMO_RESUME_IN_PREFIX, None
