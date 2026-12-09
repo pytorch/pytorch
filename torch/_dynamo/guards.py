@@ -110,6 +110,7 @@ from torch._dynamo.source import (
     get_local_source_name,
     IndexedSource,
     is_from_flatten_script_object_source,
+    is_from_global_source,
     is_from_local_source,
     is_from_optimizer_source,
     is_from_skip_guard_source,
@@ -5998,11 +5999,12 @@ def make_dupe_guard(
                 f" Please do a clone for corresponding input."
             )
 
-        # Note - both must be local, or global, or we will run afoul of a lack of merging in how we currently
-        # reconcile guards builder scopes in compile_check_fn. This technically means we miss a guard here,
-        # so maybe we should do this refactor before we land this...
-        # TODO(voz): Combine local and global guard builders.
-        if ser_source_is_local == source_is_local:
+        # One GuardBuilder sees both L[...] and G[...], so a local source can be
+        # checked against a global one, e.g. `L['w']._base is G['base']`.
+        is_local_and_global = (
+            ser_source_is_local and is_from_global_source(obj_source)
+        ) or (source_is_local and is_from_global_source(dupe_source))
+        if ser_source_is_local == source_is_local or is_local_and_global:
             # Note - this is a little aggressive - these being duplicate input does not always matter.
             # However, this should always be a sound guard to add here.
             return functools.partial(GuardBuilder.DUPLICATE_INPUT, source_b=dupe_source)

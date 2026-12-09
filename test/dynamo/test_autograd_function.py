@@ -10,6 +10,7 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 import torch._dynamo.utils
+import torch._inductor.config
 import torch.autograd.forward_ad as fwAD
 from torch._dynamo.testing import AotEagerAndRecordGraphs
 from torch.testing._internal.common_utils import (
@@ -3892,6 +3893,64 @@ class GraphModule(torch.nn.Module):
             torch.compile(nn_param_base, fullgraph=True, backend=backend)(true_leaf),
             nn_param_base(true_leaf),
         )
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_get_attr_buffer(self, backend):
+        """._base on a module buffer installed as get_attr, not as a graph input."""
+        base = torch.arange(24, dtype=torch.float32).reshape(4, 6).clone()
+        x = torch.ones(2, 3)
+
+        def derived_base(v):
+            return v.view(-1)._base
+
+        def alias_base(v):
+            return v.contiguous()._base
+
+        class BufferBase(torch.nn.Module):
+            def __init__(self, v, read_base):
+                super().__init__()
+                self.register_buffer("v", v)
+                self.read_base = read_base
+
+            def forward(self, x):
+                return x.sum() + self.read_base(self.v).sum() * 3
+
+        with torch._dynamo.config.patch(install_free_tensors=True):
+            for read_base in (derived_base, alias_base):
+                torch._dynamo.reset()
+                mod = BufferBase(base[0:2], read_base)
+                cmod = torch.compile(mod, backend=backend, fullgraph=True)
+                self.assertEqual(cmod(x), mod(x))
+
+            # A leaf buffer swapped for a same-shape view must recompile.
+            torch._dynamo.reset()
+            mod = BufferBase(torch.ones(2, 6), derived_base)
+            cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+            cmod = torch.compile(mod, backend=cnt, fullgraph=True)
+            self.assertEqual(cmod(x), mod(x))
+            mod.v = base[0:2]
+            self.assertEqual(cmod(x), mod(x))
+            self.assertEqual(cnt.frame_count, 2)
+
+        if backend == "inductor":
+            with torch.no_grad(), torch._inductor.config.patch(freezing=True):
+                for read_base in (derived_base, alias_base):
+                    torch._dynamo.reset()
+                    mod = BufferBase(base[0:2], read_base).eval()
+                    cmod = torch.compile(mod, backend=backend, fullgraph=True)
+                    self.assertEqual(cmod(x), mod(x))
+
+    def test_view_input_base_attr_export_raises(self):
+        # The exported program cannot guard which tensor a view input is a view of.
+        class ReadBase(torch.nn.Module):
+            def forward(self, x):
+                return x._base.sum() + x.sum()
+
+        base = torch.ones(4, 6)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Tensor._base access on view graph input"
+        ):
+            torch.export.export(ReadBase(), (base[0:2],), strict=True)
 
 
 class SinWithZeroJvp(torch.autograd.Function):
