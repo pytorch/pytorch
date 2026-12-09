@@ -53,17 +53,6 @@ class ChunkAllShardingPlanner(ShardingPlanner):
 class TestShardingPlan(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def init_pg(self, backend="nccl"):
-        super().init_pg(backend=backend)
-        # ShardedTensorTestBase binds the current accelerator. Bind the
-        # device type of this variant instead so CUDA and PrivateUse1
-        # variants each select their own per-rank device on a mixed host.
-        device_type = getattr(self, "device_type", None)
-        if device_type == "privateuse1":
-            device_type = torch._C._get_privateuse1_backend_name()
-        if device_type is not None:
-            torch.get_device_module(device_type).set_device(self.rank)
-
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_sharding_plan_errors(self, device):
