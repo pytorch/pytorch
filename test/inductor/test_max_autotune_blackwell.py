@@ -381,6 +381,95 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("template_pdl", (False, True))
+    def test_blackwell_template_pdl(self, template_pdl: bool):
+        """Host-TMA templates wait for the previous grid and signal dependents; a
+        template is PDL-launched only when the previous kernel on its stream is
+        such a template (the second GEMM here)."""
+
+        def f(a, b, c):
+            return torch.mm(torch.mm(a, b), c)
+
+        def inputs():
+            return tuple(
+                torch.randn(m, n, device=GPU_TYPE, dtype=torch.float16)
+                for m, n in ((256, 512), (512, 384), (384, 128))
+            )
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.cudagraphs": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.host_side_tma_with_cudagraphs": True,
+                "triton.template_pdl": template_pdl,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            compiled = torch.compile(f)
+            _, code = run_and_get_code(compiled, *inputs())
+            for _ in range(3):
+                args = inputs()
+                torch.testing.assert_close(
+                    compiled(*args), f(*args), atol=5e-2, rtol=5e-2
+                )
+
+        self.assertEqual(code[0].count("def triton_tem_"), 2)
+        self.assertEqual(
+            code[0].count("tl.extra.cuda.gdc_wait()"), 2 if template_pdl else 0
+        )
+        self.assertEqual(
+            code[0].count("tl.extra.cuda.gdc_launch_dependents()"),
+            2 if template_pdl else 0,
+        )
+        self.assertEqual(code[0].count("'launch_pdl': True"), 1 if template_pdl else 0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_template_pdl_not_with_enable_pdl(self):
+        """The template's PDL signal may run at kernel start, while enable_pdl
+        kernels wait only before reads of matching buffers: a following store-only
+        kernel that reuses the template's input buffer would overwrite it while the
+        template still reads it. template_pdl is therefore off under enable_pdl."""
+        K = 8192
+
+        def f(x, b):
+            y = torch.relu(torch.mm(x.sin(), b))
+            z = torch.full((K, 256), 3.0, device=x.device, dtype=x.dtype)
+            return y, z
+
+        x = torch.randn(256, K, device=GPU_TYPE, dtype=torch.float16)
+        b = torch.randn(K, 256, device=GPU_TYPE, dtype=torch.float16) * 0.05
+        ref = torch.relu(x.sin().float() @ b.float())
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.cudagraphs": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.host_side_tma_with_cudagraphs": True,
+                "triton.template_pdl": True,
+                "triton.enable_pdl": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            compiled = torch.compile(f)
+            (_, _), code = run_and_get_code(compiled, x, b)
+            for _ in range(20):
+                y, _ = compiled(x, b)
+                torch.testing.assert_close(y.float(), ref, atol=0.5, rtol=5e-2)
+
+        self.assertIn("HOST_SIDE_TMA : tl.constexpr = True", code[0])
+        self.assertIn("TEMPLATE_PDL : tl.constexpr = False", code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize("graph_partition", (False, True))
     @parametrize("dynamic_dim", ("M", "K"))
     def test_blackwell_host_side_tma_with_cudagraphs_skipped_dynamic_graph(

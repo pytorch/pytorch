@@ -6299,6 +6299,8 @@ class Scheduler:
         self.nodes = [self.create_scheduler_node(n) for n in nodes]
         self.previous_nodes: list[BaseSchedulerNode] | None = None
         self.current_node: BaseSchedulerNode | None = None
+        # Template nodes whose kernel signals PDL dependents at kernel end.
+        self.pdl_trigger_nodes: OrderedSet[BaseSchedulerNode] = OrderedSet()
         self.update_zero_dim_cpu_tensor()
         # some new constants could have been created above
         self.available_buffer_names.update(V.graph.constants.keys())

@@ -3222,6 +3222,18 @@ def use_host_side_tma(kernel_inputs: KernelInputs | None = None) -> bool:
     return True
 
 
+def use_template_pdl(host_side_tma: bool) -> bool:
+    """Whether the Blackwell persistent TMA mm template takes part in PDL (TEMPLATE_PDL).
+
+    Such a template waits for the previous grid before touching memory and signals
+    its dependents. The compiler may move the signal up to kernel start, so every
+    PDL-launched kernel after it must also wait before touching memory.
+    config.triton.enable_pdl kernels wait only before reads of matching buffers (or
+    not at all), so the two are not combined.
+    """
+    return host_side_tma and config.triton.template_pdl and not config.triton.enable_pdl
+
+
 def use_triton_tma_template(
     *matrices: IRNode, output_layout: Layout, add_guards: bool = False
 ) -> bool:

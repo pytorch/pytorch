@@ -58,6 +58,7 @@ from ...utils import (
     tma_inner_dim,
     triton_type,
     use_host_side_tma,
+    use_template_pdl,
     use_triton_xpu_template,
     using_b200,
     using_rocm_rdna3,
@@ -3578,12 +3579,14 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 and not (use_meta_ws or USE_META_WS)
             )
             two_ctas = template_kwargs.get("TWO_CTAS", False)
+            host_side_tma = use_host_side_tma(kernel_inputs)
             out = {
                 **template_kwargs,
                 "NUM_SMS": get_num_sms(two_ctas=two_ctas),
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
-                "HOST_SIDE_TMA": use_host_side_tma(kernel_inputs),
+                "HOST_SIDE_TMA": host_side_tma,
+                "TEMPLATE_PDL": use_template_pdl(host_side_tma),
             }
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
