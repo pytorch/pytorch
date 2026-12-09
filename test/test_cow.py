@@ -643,12 +643,12 @@ class TestCOWFallbackCudaOnly(TestCase):
 
 
 instantiate_device_type_tests(
-    TestCOW, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestCOW, globals(), except_for=("cpu", "hpu", "privateuse1"), allow_xpu=True
 )
 instantiate_device_type_tests(
     TestCOWFallback,
     globals(),
-    only_for=("cuda", "xpu"),
+    except_for=("cpu", "hpu", "privateuse1"),
     allow_xpu=True,
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
