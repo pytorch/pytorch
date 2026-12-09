@@ -2,7 +2,6 @@
 import functools
 import itertools
 import logging
-import math
 import operator
 import typing
 from collections import Counter
@@ -21,14 +20,8 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import (
-    _device_is_available,
-    get_gpu_type,
-    GPU_TYPES,
-    is_strict_cuda_triton,
-)
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch._library.utils import zip_schema
-from torch._prims_common import is_integer_dtype
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -524,16 +517,7 @@ class UniformValueConstantFolder(ConstantFolder):
             # making uniform values non-uniform. Also crashes on 0-d tensors.
             if input_tensor.element_size() != output_dtype.itemsize:
                 return self.unknown_value
-            result = super(ConstantFolder, self).run_node(node)
-            # A floating-point full can lose the NaN bits encoded by the bitcast.
-            if (
-                output_dtype.is_floating_point
-                and is_integer_dtype(input_tensor.dtype)
-                and is_strict_cuda_triton(input_tensor.device)
-                and math.isnan(result.item())
-            ):
-                return self.unknown_value
-            return result
+            return super(ConstantFolder, self).run_node(node)
 
         # view ops, return input tensor, the first argument
         if hasattr(node.target, "overloadpacket") and (
