@@ -6,6 +6,7 @@ import random
 import re
 import threading
 import warnings
+from functools import partial
 
 import torch
 import torch._dynamo
@@ -144,16 +145,6 @@ dtensor_fails = {
     xfail("linalg.lstsq", "grad_oriented"),
     xfail("masked_select"),
     xfail("nn.functional.ctc_loss"),
-    # 0-dim tensor edge cases: strategies don't handle scalar tensors
-    xfail("transpose"),
-    xfail("polar"),
-    # conv stride+padding: TP convolution rejects stride != 1 with padding
-    xfail("nn.functional.conv1d"),
-    xfail("nn.functional.conv2d"),
-    xfail("nn.functional.conv3d"),
-    xfail("nn.functional.conv_transpose1d"),
-    xfail("nn.functional.conv_transpose2d"),
-    xfail("nn.functional.conv_transpose3d"),
     # "cannot resize variables that require grad" from test harness
     xfail("resize_"),
     xfail("resize_as_"),
@@ -227,16 +218,12 @@ dtensor_multi_threaded_fails = {
 # Ops that fail to compile with DTensor + torch.compile(fullgraph=True).
 # These are compile-time failures, NOT numeric correctness issues.
 dtensor_compiled_fails = {
-    xfail("cartesian_prod"),
     xfail("flatten"),
-    xfail("kron"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
     xfail("view"),
     xfail("view_as"),
-    # No sharding strategy for aten.transpose_copy.int on 0-d inputs.
-    xfail("transpose_copy"),
     # View-type ops that decompose into as_strided (at autograd level).
     # DTensor only answers as_strided when it is a permutation of the base
     # dims, which these are not.
@@ -294,7 +281,6 @@ if not torch._dynamo.config.use_cpp_fake_tensor:
         # FakeTensor dispatches prim::device into PlacementTrackingMode, where
         # sharding propagation fails. C++ FakeTensor answers it from the
         # TensorImpl without dispatching.
-        xfail("nn.functional.binary_cross_entropy_with_logits"),
         xfail("nn.functional.logsigmoid"),
         xfail("nn.functional.multilabel_soft_margin_loss"),
     }
@@ -352,7 +338,6 @@ dtensor_fails_no_strategy = {
     xfail("as_strided_scatter"),
     xfail("block_diag"),
     xfail("cdist"),
-    xfail("complex"),
     xfail("exponential"),
     xfail("fft.ihfft2"),
     xfail("fft.ihfftn"),
@@ -416,6 +401,33 @@ OP_DB_WORLD_SIZE = 4
 DEVICE_TYPE = "cpu"
 
 
+def _generate_samples_under_lock(lock, make_samples):
+    """Generate OpInfo samples in one rank thread at a time, then sync all ranks.
+
+    Rank threads share the process-global torch, Python and NumPy RNGs, so rank
+    threads generating samples concurrently interleave their draws and get different
+    non-tensor args (e.g. a random scalar). ``lock`` must be shared by all ranks.
+    The fixed seed covers draws a sample function makes before returning its
+    iterator; the caller's RNG state is restored afterwards.
+    """
+    with lock:
+        python_rng_state = random.getstate()
+        numpy_rng_state = np.random.get_state() if TEST_NUMPY else None
+        try:
+            with freeze_rng_state():
+                torch.manual_seed(SEED)
+                random.seed(SEED)
+                if TEST_NUMPY:
+                    np.random.seed(SEED)
+                samples = list(make_samples())
+        finally:
+            random.setstate(python_rng_state)
+            if numpy_rng_state is not None:
+                np.random.set_state(numpy_rng_state)
+    dist.barrier()
+    return samples
+
+
 class DTensorOpsMixin:
     @property
     def world_size(self) -> int:
@@ -475,25 +487,7 @@ class DTensorOpsMixin:
                 yield from valid_samples()
                 return
 
-            # Threaded ranks share process-global RNG state. Materialize samples
-            # with a fixed RNG state so non-tensor args match across ranks.
-            with sample_lock:
-                python_rng_state = random.getstate()
-                numpy_rng_state = np.random.get_state() if TEST_NUMPY else None
-                try:
-                    with freeze_rng_state():
-                        torch.manual_seed(SEED)
-                        random.seed(SEED)
-                        if TEST_NUMPY:
-                            np.random.seed(SEED)
-                        samples = list(valid_samples())
-                finally:
-                    random.setstate(python_rng_state)
-                    if numpy_rng_state is not None:
-                        np.random.set_state(numpy_rng_state)
-
-            dist.barrier()
-            yield from samples
+            yield from _generate_samples_under_lock(sample_lock, valid_samples)
 
         def test():
             for args, kwargs in iter_samples():
@@ -759,9 +753,6 @@ ops_unbacked_dtensor_dde = {
     xfail("_unsafe_masked_index"),
     xfail("addmm"),
     xfail("addmm", "decomposed"),
-    xfail("addr"),
-    xfail("alias_copy"),
-    xfail("aminmax"),
     xfail("argsort"),
     xfail("argwhere"),
     xfail("as_strided"),
@@ -776,8 +767,6 @@ ops_unbacked_dtensor_dde = {
     xfail("constant_pad_nd"),
     xfail("cumprod"),
     xfail("diagonal_scatter"),
-    xfail("dist"),
-    xfail("fill"),
     xfail("flatten"),
     xfail("flip"),
     xfail("fliplr"),
@@ -798,7 +787,6 @@ ops_unbacked_dtensor_dde = {
     xfail("linalg.lu_factor"),
     xfail("linalg.lu_factor_ex"),
     xfail("lu"),
-    xfail("masked_fill"),
     xfail("masked_scatter"),
     xfail("masked_select"),
     xfail("matmul"),
@@ -807,9 +795,7 @@ ops_unbacked_dtensor_dde = {
     xfail("min", "reduction_with_dim"),
     xfail("mode"),
     xfail("msort"),
-    xfail("mv"),
     xfail("narrow"),
-    xfail("narrow_copy"),
     xfail("new_empty"),
     xfail("new_empty_strided"),
     xfail("new_full"),
@@ -824,7 +810,6 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.conv_transpose2d"),
     xfail("nn.functional.conv_transpose3d"),
     xfail("nn.functional.cosine_embedding_loss"),
-    xfail("nn.functional.glu"),
     xfail("nn.functional.hinge_embedding_loss"),
     xfail("nn.functional.interpolate", "nearest"),
     xfail("nn.functional.interpolate", "nearest-exact"),
@@ -834,30 +819,19 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.multilabel_soft_margin_loss"),
     xfail("nn.functional.pad", "constant"),
     xfail("nn.functional.poisson_nll_loss"),
-    xfail("nn.functional.soft_margin_loss"),
-    xfail("nn.functional.triplet_margin_loss"),
-    xfail("nn.functional.triplet_margin_with_distance_loss"),
     xfail("nn.functional.upsample_nearest"),
     xfail("nonzero_static"),
-    xfail("permute_copy"),
     xfail("prod"),
     xfail("quantile"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
-    xfail("rsub"),
-    xfail("rot90"),
     xfail("scatter"),
     xfail("scatter_add"),
     xfail("select_scatter"),
     xfail("sort"),
-    xfail("squeeze_copy"),
-    xfail("std_mean"),
     xfail("topk"),
-    xfail("transpose_copy"),
     xfail("unflatten"),
-    xfail("unsqueeze_copy"),
-    xfail("vdot"),
     xfail("view"),
     xfail("view_as"),
     xfail("view_as_complex"),
@@ -971,7 +945,7 @@ class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
     @skipOps(
         ops_dde_xfail
         | ops_unbacked_dtensor_dde
-        | dtensor_fails_no_strategy
+        | (dtensor_fails_no_strategy - {xfail("squeeze_copy")})
         | ops_unbacked_skip,
     )
     def test_unbacked_dtensor_op_db(self, dtype, op):
@@ -985,6 +959,8 @@ class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
 
 
 class TestSingleDimStrategies(DTensorOpTestBase):
+    _sample_lock = threading.Lock()
+
     @property
     def world_size(self) -> int:
         return 2
@@ -1017,12 +993,13 @@ class TestSingleDimStrategies(DTensorOpTestBase):
         },
     )
     def test_single_dim_strategy(self, dtype, op):
-        torch.manual_seed(42)
         mesh = init_device_mesh(DEVICE_TYPE, (self.world_size,))
         sharding_prop = DTensor._op_dispatcher.sharding_propagator
 
         try:
-            samples = list(op.sample_inputs(DEVICE_TYPE, dtype, requires_grad=False))
+            lock = self.__class__._sample_lock
+            make_samples = partial(op.sample_inputs, DEVICE_TYPE, dtype)
+            samples = _generate_samples_under_lock(lock, make_samples)
         except Exception:
             self.skipTest(f"Failed to get sample inputs for {op.name}")
         if not samples:

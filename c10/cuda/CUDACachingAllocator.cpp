@@ -59,6 +59,7 @@
 
 TORCH_SDT_DEFINE_SEMAPHORE(malloc)
 TORCH_SDT_DEFINE_SEMAPHORE(free)
+TORCH_SDT_DEFINE_SEMAPHORE(gpu_reserved_memory_increase)
 
 // add these definitions so that we can compile with CUDA < 12.3
 // borrowed from
@@ -221,6 +222,7 @@ struct BlockPool {
   const bool is_small;
   PrivatePool* owner_PrivatePool;
   int64_t get_free_blocks_call_count{0};
+  int64_t* free_clock{nullptr};
 
   // Add a Block into blocks set with updating gc counter.
   std::pair<decltype(blocks)::iterator, bool> insert_into_blocks(Block* block);
@@ -251,6 +253,7 @@ struct Block {
   Block* next{nullptr}; // next block if split from a larger allocation
   int event_count{0}; // number of outstanding CUDA events
   int64_t gc_count_base{0}; // get_free_blocks_call_count when Block is inserted
+  int64_t free_tick{0};
   std::shared_ptr<GatheredContext> context_when_allocated;
   // only set for the first block in the segment (when prev == null)
   // this records the frame information when cudaMalloc was called
@@ -305,6 +308,9 @@ struct Block {
 std::pair<decltype(BlockPool::blocks)::iterator, bool> BlockPool::
     insert_into_blocks(Block* block) {
   block->gc_count_base = get_free_blocks_call_count;
+  if (free_clock) {
+    block->free_tick = ++*free_clock;
+  }
   auto inserted = blocks.insert(block);
   auto inserted_by_addr = blocks_by_addr.insert(block);
   TORCH_INTERNAL_ASSERT(inserted.second == inserted_by_addr.second);
@@ -692,6 +698,12 @@ struct ExpandableSegment {
     return rangeFromHandles(begin, end);
   }
 
+  size_t unmappableBytes(SegmentRange range) const {
+    auto begin = segmentRight(range.ptr);
+    auto end = segmentLeft(range.ptr + range.size);
+    return begin >= end ? 0 : (end - begin) * segment_size_;
+  }
+
   // Setup IPC sharing for range.
   // Returns the (larger) range that was actually shared.
   // Serializes data to std::ostream that can be passed to the
@@ -836,12 +848,9 @@ struct ExpandableSegment {
             c10::make_scope_exit([&myfd]() { close(static_cast<int>(myfd)); });
         CUmemGenericAllocationHandle handle = 0;
 #ifdef USE_ROCM
-#if ROCM_VERSION >= 70100
-        void* myfd_handle =
-            reinterpret_cast<void*>(static_cast<uintptr_t>(myfd));
-#else
-        void* myfd_handle = (void*)(uintptr_t)&myfd;
-#endif
+        void* myfd_handle = c10::cuda::hipMemImportTakesFdByValue()
+            ? reinterpret_cast<void*>(static_cast<uintptr_t>(myfd))
+            : static_cast<void*>(&myfd);
         C10_CUDA_CHECK(hipMemImportFromShareableHandle(
             &handle, myfd_handle, hipMemHandleTypePosixFileDescriptor));
 #else
@@ -1110,14 +1119,14 @@ struct ExpandableSegment {
       }
     }
   }
-  size_t numSegments(size_t size) {
+  size_t numSegments(size_t size) const {
     return (size + segment_size_ - 1) / segment_size_;
   }
-  size_t segmentLeft(char* p) {
+  size_t segmentLeft(char* p) const {
     auto size = p - ptr();
     return size / segment_size_;
   }
-  size_t segmentRight(char* p) {
+  size_t segmentRight(char* p) const {
     auto size = p - ptr();
     return numSegments(size);
   }
@@ -1174,6 +1183,9 @@ struct ExpandableSegment {
   }
   SegmentRange unmap(SegmentRange range) {
     return SegmentRange(nullptr, 0);
+  }
+  size_t unmappableBytes(SegmentRange /*range*/) const {
+    return 0;
   }
   SegmentRange share(SegmentRange range, std::ostream& ss) {
     return SegmentRange(nullptr, 0);
@@ -1690,6 +1702,9 @@ class DeviceCachingAllocator {
   std::vector<OutOfMemoryObserver> oom_observers_;
   std::vector<OomRejectionObserver> oom_rejection_observers_;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  int64_t free_clock_{0};
+
   std::vector<AllocatorTraceTracker> trace_trackers_;
 
   // mapping from block to a stream_set, containing streams on which the block
@@ -1716,6 +1731,8 @@ class DeviceCachingAllocator {
       : device_id(id),
         large_blocks(/*small=*/false),
         small_blocks(/*small=*/true) {
+    large_blocks.free_clock = &free_clock_;
+    small_blocks.free_clock = &free_clock_;
     C10_CUDA_CHECK(cudaGetDeviceProperties(&device_prop, id));
 
     setMemoryFraction(CUDAAllocatorConfig::per_process_memory_fraction());
@@ -1820,6 +1837,11 @@ class DeviceCachingAllocator {
 
   void attachOomRejectionObserver(OomRejectionObserver observer) {
     oom_rejection_observers_.emplace_back(std::move(observer));
+  }
+
+  AllocFailReclaimHook exchangeAllocFailReclaimHook(AllocFailReclaimHook hook) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return std::exchange(alloc_fail_reclaim_hook_, std::move(hook));
   }
 
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
@@ -1940,6 +1962,14 @@ class DeviceCachingAllocator {
         is_expandable_segments_active);
     params.stat_types = get_stat_types_for_pool(pool);
 
+#if TORCH_HAVE_SDT
+    // `allocated` is cumulative, so its delta is the memory newly reserved by
+    // this call even if the retry path below releases cached blocks.
+    const auto& reserved_stat =
+        stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)];
+    const int64_t reserved_before = reserved_stat.allocated;
+#endif
+
     // First, try to get a block from the existing pool.
     bool block_found =
         // Search pool
@@ -1982,13 +2012,21 @@ class DeviceCachingAllocator {
           block_found = alloc_block(params, false, context, lock);
         }
 
+        bool hook_retried = false;
+        if (!block_found && alloc_fail_reclaim_hook_ &&
+            C10_LIKELY(!is_capture_context()) &&
+            run_alloc_fail_reclaim_hook(params, context, lock)) {
+          hook_retried = true;
+          block_found = alloc_block(params, true, context, lock);
+        }
+
         // Free all non-split cached blocks and retry alloc. Only skip this
         // during actual graph capture; user mempools should be able to reclaim
         // cached memory.
         if (!block_found && C10_LIKELY(!is_capture_context())) {
           release_cached_blocks(context, {0, 0});
           drain_deferred_custom_frees_outside_lock(lock);
-          block_found = alloc_block(params, true, context, lock);
+          block_found = alloc_block(params, !hook_retried, context, lock);
         }
       }
     }
@@ -2208,6 +2246,22 @@ class DeviceCachingAllocator {
         params.block, params.size(), params.is_expandable_segments_active);
     Block* block = alloc_found_block(
         params, orig_size, std::move(context), split_remainder);
+#if TORCH_HAVE_SDT
+    if (TORCH_SDT_IS_ENABLED(gpu_reserved_memory_increase)) {
+      const int64_t reserved_increase =
+          reserved_stat.allocated - reserved_before;
+      if (reserved_increase > 0) {
+        TORCH_SDT_WITH_SEMAPHORE(
+            gpu_reserved_memory_increase,
+            block->ptr,
+            device_id,
+            orig_size,
+            size,
+            reserved_increase,
+            reinterpret_cast<uintptr_t>(stream));
+      }
+    }
+#endif
     if (has_active_captures) {
       capture_tracker_.recordAllocation(block, allocation_context);
     }
@@ -2774,7 +2828,7 @@ class DeviceCachingAllocator {
       }
       offset = static_cast<const char*>(block->ptr) -
           static_cast<const char*>(base_block->ptr);
-      cudaIpcMemHandle_t handle;
+      cudaIpcMemHandle_t handle{};
       C10_CUDA_CHECK(cudaIpcGetMemHandle(&handle, base_block->ptr));
       ss.write(reinterpret_cast<const char*>(&handle), CUDA_IPC_HANDLE_SIZE);
     } else {
@@ -4616,6 +4670,108 @@ class DeviceCachingAllocator {
     return true;
   }
 
+  void collect_reclaim_candidates(
+      BlockPool& pool,
+      bool is_small_pool,
+      std::vector<Block*>& blocks,
+      std::vector<ReclaimCandidate>& candidates) {
+    for (Block* block : pool.blocks) {
+      const bool is_expandable = block->expandable_segment_ != nullptr;
+      size_t reclaimable = 0;
+      if (is_expandable) {
+        reclaimable = block->expandable_segment_->unmappableBytes(
+            SegmentRange{block->ptr, block->size});
+      } else if (!block->is_split()) {
+        reclaimable = block->size;
+      }
+      if (reclaimable == 0) {
+        continue;
+      }
+      candidates.push_back(ReclaimCandidate{
+          blocks.size(),
+          block->stream,
+          block->size,
+          reclaimable,
+          static_cast<size_t>(free_clock_ - block->free_tick),
+          is_expandable,
+          is_small_pool,
+          !is_expandable ||
+              block->expandable_segment_->getMappedSize() == reclaimable});
+      blocks.push_back(block);
+    }
+  }
+
+  size_t release_reclaim_candidate(
+      Block* block,
+      const std::shared_ptr<GatheredContext>& context) {
+    const size_t before = total_allocated_memory;
+    if (!block->expandable_segment_) {
+      release_block(block, context);
+      return before - total_allocated_memory;
+    }
+    unmap_block(block, context);
+    if (!block->prev && !block->next) {
+      release_expandable_segment(block);
+    }
+    return before - total_allocated_memory;
+  }
+
+  std::vector<size_t> call_alloc_fail_reclaim_hook(
+      const ReclaimContext& reclaim_context,
+      c10::ArrayRef<ReclaimCandidate> candidates) {
+    try {
+      return alloc_fail_reclaim_hook_(reclaim_context, candidates);
+    } catch (const std::exception& e) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release: ",
+          e.what());
+    } catch (...) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release.");
+    }
+    return {};
+  }
+
+  bool run_alloc_fail_reclaim_hook(
+      const AllocParams& p,
+      const std::shared_ptr<GatheredContext>& context,
+      std::unique_lock<std::recursive_mutex>& lock) {
+    auto drain_deferred_frees = c10::make_scope_exit(
+        [&]() { drain_deferred_custom_frees_outside_lock(lock); });
+    std::vector<Block*> blocks;
+    std::vector<ReclaimCandidate> candidates;
+    collect_reclaim_candidates(large_blocks, false, blocks, candidates);
+    collect_reclaim_candidates(small_blocks, true, blocks, candidates);
+    if (candidates.empty()) {
+      return false;
+    }
+    const ReclaimContext reclaim_context{
+        device_id,
+        p.stream(),
+        p.size(),
+        p.alloc_size,
+        total_allocated_memory,
+        allowed_memory_maximum,
+        &stats,
+        device_prop.totalGlobalMem,
+        p.pool->is_small,
+        p.is_expandable_segments_active};
+    const std::vector<size_t> chosen =
+        call_alloc_fail_reclaim_hook(reclaim_context, candidates);
+    std::vector<bool> released(blocks.size(), false);
+    size_t freed = 0;
+    for (const size_t id : chosen) {
+      if (id >= blocks.size() || released[id]) {
+        continue;
+      }
+      released[id] = true;
+      freed += release_reclaim_candidate(blocks[id], context);
+    }
+    return freed > 0;
+  }
+
   /**
    * If mempool_id is {0,0} (the default pool) and there are no
    * currently capturing memory pools, free the default pool's blocks
@@ -5102,6 +5258,9 @@ class NativeCachingAllocator : public CUDAAllocator {
   // allows this allocator to be turned on and off programmatically
   bool enable_ = true;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  std::mutex alloc_fail_reclaim_hook_mutex_;
+
   // Shard allocation region to have independent mutexes to reduce contention.
   static constexpr size_t kNumMutexShard = 67;
 
@@ -5149,12 +5308,17 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   void init(int device_count) override {
+    std::lock_guard<std::mutex> lock(alloc_fail_reclaim_hook_mutex_);
     const auto size = static_cast<int64_t>(device_allocator.size());
     if (size < device_count) {
       device_allocator.resize(device_count);
       for (const auto i : c10::irange(size, device_count)) {
         device_allocator[i] = std::make_unique<DeviceCachingAllocator>(
             static_cast<c10::DeviceIndex>(i));
+        if (alloc_fail_reclaim_hook_) {
+          device_allocator[i]->exchangeAllocFailReclaimHook(
+              alloc_fail_reclaim_hook_);
+        }
       }
     }
   }
@@ -5407,6 +5571,18 @@ class NativeCachingAllocator : public CUDAAllocator {
     }
   }
 
+  void setAllocFailReclaimHook(AllocFailReclaimHook hook) override {
+    std::vector<AllocFailReclaimHook> previous;
+    {
+      std::lock_guard<std::mutex> lock(alloc_fail_reclaim_hook_mutex_);
+      previous.reserve(device_allocator.size() + 1);
+      previous.push_back(std::exchange(alloc_fail_reclaim_hook_, hook));
+      for (auto& allocator : device_allocator) {
+        previous.push_back(allocator->exchangeAllocFailReclaimHook(hook));
+      }
+    }
+  }
+
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) override {
     for (auto& allocator : device_allocator) {
       allocator->attachAllocatorTraceTracker(tracker);
@@ -5435,6 +5611,13 @@ class NativeCachingAllocator : public CUDAAllocator {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
+  }
+
+  bool mappedBySelf(const void* ptr) {
+    Block* block = get_allocated_block(ptr);
+    return block != nullptr &&
+        !(block->pool->owner_PrivatePool &&
+          block->pool->owner_PrivatePool->allocator());
   }
 
   ShareableHandle shareIpcHandle(void* ptr) override {
@@ -5959,6 +6142,10 @@ void local_raw_delete(void* ptr) {
 }
 
 } // namespace Native
+
+bool isMappedByNativeAllocator(const void* ptr) {
+  return Native::allocator.mappedBySelf(ptr);
+}
 
 } // namespace cuda::CUDACachingAllocator
 

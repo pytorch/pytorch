@@ -8,6 +8,7 @@
 #include <ATen/autocast_mode.h>
 #include <ATen/core/NestedIntSymNodeImpl.h>
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/core/symbol.h>
 
 #include <ATen/functorch/BatchedTensorImpl.h>
 #include <torch/library.h>
@@ -20,6 +21,7 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/disable_torch_function.h>
+#include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/tensor_new.h>
 
 #include <c10/util/Synchronized.h>
@@ -506,6 +508,16 @@ static PyObject* pyobject_dispatch_vectorcall(
     return PyObject_Vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
+#ifndef PYTORCH_DISABLE_PER_OP_PROFILING
+  // The C++ Dispatcher records each call for the profiler (RecordFunction in
+  // Dispatcher::callBoxed); let it handle the call while anything listens.
+  // This check doesn't sample callbacks: callBoxed does, and sampling here too
+  // would record a call with probability p^2 instead of p.
+  if (at::hasCallbacksForScope(at::RecordScope::FUNCTION)) [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
+#endif
   c10::SmallVector<PyObject*, 64> normalized_args;
   std::vector<py::object> owned_args;
   if (!pyobject_dispatch_try_normalize_args(
@@ -677,6 +689,35 @@ class SetExcludeDispatchKeyGuard {
 static std::vector<c10::impl::LocalDispatchKeySet>& dynamoDispatchKeySetStack() {
   static thread_local std::vector<c10::impl::LocalDispatchKeySet> stack;
   return stack;
+}
+
+// Save the current local dispatch key set onto a C++ thread-local stack, to be
+// restored by _dynamo_restore_local_dispatch_key_set. torch.compile's per-call
+// wrapper uses these to preserve dispatch state across the compiled call, so
+// they are raw C functions rather than pybind11 bindings, whose dispatch costs
+// more than the work.
+static PyObject* dynamo_save_local_dispatch_key_set(
+    PyObject* /*self*/,
+    PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+  dynamoDispatchKeySetStack().push_back(
+      c10::impl::tls_local_dispatch_key_set());
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* dynamo_restore_local_dispatch_key_set(
+    PyObject* /*self*/,
+    PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+  auto& stack = dynamoDispatchKeySetStack();
+  TORCH_CHECK(
+      !stack.empty(),
+      "_dynamo_restore_local_dispatch_key_set called with an empty stack");
+  c10::impl::_force_tls_local_dispatch_key_set(stack.back());
+  stack.pop_back();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
 }
 
 void initDispatchBindings(PyObject* module) {
@@ -1081,22 +1122,48 @@ void initDispatchBindings(PyObject* module) {
             c10::parseDispatchKey(dispatch));
       });
 
+  const auto call_safe_kernel = [](const c10::SafeKernelFunction& self,
+                                   c10::DispatchKeySet keyset,
+                                   const py::args& args,
+                                   const py::kwargs& kwargs,
+                                   bool allow_numbers) {
+    const auto& op = self.opHandle();
+    auto stack = [&] {
+      torch::jit::ToIValueAllowNumbersAsTensors guard(allow_numbers);
+      return torch::jit::createStackForSchema(
+          op.schema(), args, kwargs, /*self=*/std::nullopt);
+    }();
+    self.callBoxed(op, keyset, &stack);
+    return torch::jit::createPyObjectForStack(std::move(stack));
+  };
+
   // Bind SafeKernelFunction class
   py::class_<c10::SafeKernelFunction>(m, "_SafeKernelFunction")
       .def(
           "call_boxed",
-          [](const c10::SafeKernelFunction& self,
-             c10::DispatchKeySet keyset,
-             const py::args& args,
-             const py::kwargs& kwargs) {
+          [call_safe_kernel](
+              const c10::SafeKernelFunction& self,
+              c10::DispatchKeySet keyset,
+              const py::args& args,
+              const py::kwargs& kwargs) {
             const auto& op = self.opHandle();
-            auto stack = torch::jit::createStackForSchema(
-                op.schema(),
-                args,
-                kwargs,
-                /*self=*/std::nullopt);
-            self.callBoxed(op, keyset, &stack);
-            return torch::jit::createPyObjectForStack(std::move(stack));
+            const auto symbol = c10::Symbol::fromQualString(op.schema().name());
+            const bool allow_numbers = symbol.is_prims() ||
+                symbol.is_nvprims() ||
+                (symbol.is_aten() &&
+                 torch::should_allow_numbers_as_tensors(
+                     symbol.toUnqualString()));
+            return call_safe_kernel(self, keyset, args, kwargs, allow_numbers);
+          })
+      .def(
+          "_call_boxed_from_python_kernel",
+          [call_safe_kernel](
+              const c10::SafeKernelFunction& self,
+              c10::DispatchKeySet keyset,
+              const py::args& args,
+              const py::kwargs& kwargs) {
+            // Python kernels receive wrapped Tensor scalars as numbers.
+            return call_safe_kernel(self, keyset, args, kwargs, true);
           })
       .def(
           "__repr__",
@@ -1327,22 +1394,21 @@ void initDispatchBindings(PyObject* module) {
     auto* impl = tensor.unsafeGetTensorImpl();
     return impl->key_set();
   });
-  // Save the current local dispatch key set onto a C++ thread-local stack, to
-  // be restored by _dynamo_restore_local_dispatch_key_set. Used by
-  // torch.compile's per-call wrapper to preserve dispatch state across the
-  // compiled call without constructing pybind11 DispatchKeySet instances.
-  m.def("_dynamo_save_local_dispatch_key_set", []() {
-    dynamoDispatchKeySetStack().push_back(
-        c10::impl::tls_local_dispatch_key_set());
+  static auto dynamo_dispatch_key_set_methods = std::to_array<PyMethodDef>({
+      {"_dynamo_save_local_dispatch_key_set",
+       dynamo_save_local_dispatch_key_set,
+       METH_NOARGS,
+       nullptr},
+      {"_dynamo_restore_local_dispatch_key_set",
+       dynamo_restore_local_dispatch_key_set,
+       METH_NOARGS,
+       nullptr},
+      {nullptr, nullptr, 0, nullptr},
   });
-  m.def("_dynamo_restore_local_dispatch_key_set", []() {
-    auto& stack = dynamoDispatchKeySetStack();
-    TORCH_CHECK(
-        !stack.empty(),
-        "_dynamo_restore_local_dispatch_key_set called with an empty stack");
-    c10::impl::_force_tls_local_dispatch_key_set(stack.back());
-    stack.pop_back();
-  });
+  TORCH_CHECK(
+      PyModule_AddFunctions(module, dynamo_dispatch_key_set_methods.data()) ==
+          0,
+      "failed to add dispatch key set functions to torch._C");
   m.def("_dispatch_tls_local_include_set", []() {
     return c10::impl::tls_local_dispatch_key_set().included_;
   });

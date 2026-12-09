@@ -57,7 +57,6 @@ from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
     HAS_CUDA_AND_TRITON,
-    is_big_gpu,
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._triton import has_triton_tma_device
@@ -1525,8 +1524,7 @@ class TestFP8Lowering(TestCase):
     @skipIfXpu(msg="torch-xpu-ops/issues/4852")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @unittest.skipIf(
-        not has_triton_tma_device() or not is_big_gpu(),
-        "Need device-side TMA support in Triton and max-autotune",
+        not has_triton_tma_device(), "Need device-side TMA support in Triton"
     )
     @parametrize("dtype", (torch.bfloat16, torch.float32))
     @parametrize("shape", ("16,32,32", "1024,1024,512"))
@@ -1582,6 +1580,7 @@ class TestFP8Lowering(TestCase):
                 "triton.enable_persistent_tma_matmul": True,
                 "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
                 "max_autotune_gemm_backends": "TRITON",
+                "max_autotune_gemm_min_sms": 0,
                 "max_autotune": True,
             }
         ):
@@ -1686,8 +1685,7 @@ class TestFP8Lowering(TestCase):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @unittest.skipIf(
-        not has_triton_tma_device() or not is_big_gpu(),
-        "Need device-side TMA support in Triton and max-autotune",
+        not has_triton_tma_device(), "Need device-side TMA support in Triton"
     )
     @onlyOn(("cuda", "xpu"))
     @skipIfXpu(msg="torch-xpu-ops/issues/4852")
@@ -1744,6 +1742,7 @@ class TestFP8Lowering(TestCase):
                 "triton.enable_persistent_tma_matmul": True,
                 "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
                 "max_autotune_gemm_backends": "TRITON",
+                "max_autotune_gemm_min_sms": 0,
                 "max_autotune": True,
             }
         ):
@@ -1884,6 +1883,7 @@ class TestFP8Lowering(TestCase):
                 "triton.enable_persistent_tma_matmul": True,
                 "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
                 "max_autotune_gemm_backends": "TRITON",
+                "max_autotune_gemm_min_sms": 0,
                 "max_autotune": True,
             }
         ):
@@ -2507,7 +2507,7 @@ class TestFP8Lowering(TestCase):
             raise unittest.SkipTest(
                 "MX FP8 block swizzle requires gfx950 or gfx1250 and ROCm 7.14"
             )
-        if use_32_8 and evaluate_gfx_arch_within(["gfx1250"]):
+        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
             swizzle = SwizzleType.SWIZZLE_128
         elif use_32_8:
             swizzle = SwizzleType.SWIZZLE_32_8
@@ -2527,7 +2527,7 @@ class TestFP8Lowering(TestCase):
         reference = (A.double() * A_scale.double().repeat_interleave(BLOCK_SIZE, 1)) @ (
             B.double() * B_scale.double().repeat_interleave(BLOCK_SIZE, 1)
         ).t()
-        if use_32_8 and evaluate_gfx_arch_within(["gfx1250"]):
+        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
             A_scale = to_mx_swizzled_gfx1250(A_scale)
             B_scale = to_mx_swizzled_gfx1250(B_scale)
         else:
@@ -2576,7 +2576,9 @@ class TestFP8Lowering(TestCase):
         # using a smaller K would size the MX 1x32 scales for fewer K-blocks
         # than the data has (XPU rejects this; CUDA only masks it via the
         # to_blocked() zero-padding below).
-        if torch.version.hip and evaluate_gfx_arch_within(["gfx1250"]):
+        if torch.version.hip and evaluate_gfx_arch_within(
+            ["gfx1250", "gfx1250-strict"]
+        ):
             raise unittest.SkipTest(
                 "gfx1250 MX scaling requires SWIZZLE_128, which v1 _scaled_mm cannot express"
             )
