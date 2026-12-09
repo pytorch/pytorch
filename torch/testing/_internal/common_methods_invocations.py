@@ -11141,11 +11141,10 @@ class foreach_norm_sample_func(foreach_inputs_sample_func):
             raise AssertionError("num_input_tensors should not be in kwargs")
         _foreach_inputs_kwargs = {k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()}
         _foreach_inputs_kwargs["requires_grad"] = requires_grad
-        for ord in (0, 1, 2, -1, -2, float('inf'), float('-inf')):
+        # Negative and +/-inf norms are undefined on empty tensors (same filter as __call__).
+        for ord in (0, 1, 2):
             input = sample_inputs_foreach(None, device, dtype, NUM_SIZE0_TENSORS, zero_size=True, **_foreach_inputs_kwargs)
-            disable_fastpath = True
-            if ord in (0, 1, 2, float('inf')) and dtype in floating_types_and(torch.half, torch.bfloat16):
-                disable_fastpath = False
+            disable_fastpath = dtype not in floating_types_and(torch.half, torch.bfloat16)
             yield ForeachSampleInput(input, ord=ord, disable_fastpath=disable_fastpath)
 
     def __call__(self, opinfo, device, dtype, requires_grad, **kwargs):
