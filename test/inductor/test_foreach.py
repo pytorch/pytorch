@@ -1171,9 +1171,10 @@ class ForeachTests(TestCase):
     @parametrize(
         "case", ("mul_computed", "add_computed", "mul_item", "mul_view", "add_swapped")
     )
+    @parametrize("numel", (1, 1 << 20))
     @parametrize("device", ("cpu", GPU_TYPE))
     @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
-    def test_inplace_foreach_reads_other_target(self, device, case, dtype):
+    def test_inplace_foreach_reads_other_target(self, device, case, dtype, numel):
         # y's update reads x, which the same foreach op writes: it must read the old x.
         # Inductor has no complex codegen, so complex64 runs ATen's foreach kernels.
         def fn(x, y):
@@ -1208,7 +1209,7 @@ class ForeachTests(TestCase):
     )
     @parametrize("device", ("cpu", GPU_TYPE))
     def test_inplace_foreach_shared_buffer_views_read_other_target(self, device):
-        """Views sharing one target buffer still realize all updates before mutating."""
+        """Views sharing one target buffer still realize computed inputs before any target is mutated."""
 
         def fn(buf, ones):
             first = buf[:2]
@@ -1225,6 +1226,37 @@ class ForeachTests(TestCase):
         compiled = compile_fx_inner(gm, [buf_ind.clone(), ones])
         (out,) = compiled([buf_ind, ones])
         self.assertEqual(out, buf_eager)
+
+    @requires_gpu
+    def test_inplace_foreach_computed_input_large_no_fuse(self):
+        # Many blocks on GPU catch fusing a computed input into the foreach kernel
+        # where sub-kernel 0 mutates x while sub-kernel 1 reads x.
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._inductor.decomposition import select_decomp_table
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for case in ("unrealized", "pre_realized"):
+
+            def fn(x, y):
+                if case == "unrealized":
+                    t = x * 2
+                    torch._foreach_add_([x, y], [torch.ones_like(x), t])
+                    return x + 0, y + 0
+                t = x.sin()
+                torch._foreach_add_([x, y], [torch.ones_like(x), t])
+                return x + 0, y + 0, t
+
+            x = torch.randn((1024, 1024), device=GPU_TYPE)
+            y = torch.randn((1024, 1024), device=GPU_TYPE)
+            gm = make_fx(fn, decomposition_table=select_decomp_table())(
+                x.clone(), y.clone()
+            )
+            xs_eager = [x.clone(), y.clone()]
+            xs_compiled = [x.clone(), y.clone()]
+            expected = fn(*xs_eager)
+            actual = compile_fx_inner(gm, xs_compiled)(list(xs_compiled))
+            self.assertEqual(actual, expected)
+            self.assertEqual(xs_compiled, xs_eager)
 
     @requires_gpu
     def test_multi_device(self):

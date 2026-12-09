@@ -729,15 +729,15 @@ def _has_disjoint_strides(tensor: torch.Tensor) -> bool:
 
 
 # Note [foreach in-place reads of another target]
-# An in-place foreach op writes targets in list order, so an input that reads a
-# target written by another entry (or a partial view of its own target) must see
-# the old value. Two layers enforce this invariant:
-# 1. Here (`_foreach_input_aliases_other_target`): direct storage aliases stay
-#    functional so ATen fallback kernels (e.g. complex64) never alias inputs
-#    with mutated targets.
-# 2. `register_foreach_inplace` in `torch/_inductor/lowering.py`: lazy IR
-#    inputs reading another entry's target buffer (e.g. `x[0] + 1`) are
-#    realized across all entries before any target is mutated.
+# An in-place foreach op in the graph runs its entries in list order, as eager
+# does on CPU: in `_foreach_add_([x, y], [y, x])`, `y` adds the new `x`. Two
+# layers keep eager semantics intact:
+# 1. Here (`_foreach_input_aliases_other_target`): a functional foreach whose
+#    input aliases another target or partial view (e.g. `_foreach_mul([x, y], x[0])`)
+#    stays functional so it reads the old value.
+# 2. `register_foreach_inplace` in `torch/_inductor/lowering.py`: an input that
+#    eager computed before the op (e.g. `x[0] + 1`) is realized and marked
+#    no-fuse before any target is written.
 def _foreach_input_aliases_other_target(
     node: torch.fx.Node,
     mutated_args: Sequence[torch.fx.Node],

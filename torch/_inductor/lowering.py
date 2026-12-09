@@ -9717,45 +9717,40 @@ def register_foreach_inplace(aten_op, outplace_aten_op, outplace_op):
 
     def fn(*args, **kwargs):
         targets = args[0]
-        results = outplace_op(*args, **kwargs)
-
-        # See Note [foreach in-place reads of another target] in reinplace.py.
-        # Compute all updates before writing any target when an input reads
-        # another entry's target buffer (including views sharing one buffer).
         target_indices_by_name: dict[str, list[int]] = defaultdict(list)
         for j, target in enumerate(targets):
             target_name = target.maybe_get_name()
             if target_name is not None:
                 target_indices_by_name[target_name].append(j)
 
-        input_entries = []
+        # See Note [foreach in-place reads of another target] in reinplace.py.
         for value in (*args[1:], *kwargs.values()):
-            if isinstance(value, (list, tuple)):
-                input_entries.extend(enumerate(value))
-            else:
-                # A scalar tensor input is read by every entry.
-                input_entries.extend((i, value) for i in range(len(targets)))
-
-        reads_other_target = any(
-            isinstance(entry, TensorBox)
-            and any(
-                any(j != i for j in target_indices_by_name.get(name, ()))
-                for name in entry.get_read_names()
+            # A scalar tensor input is read by every entry.
+            entries = (
+                enumerate(value)
+                if isinstance(value, (list, tuple))
+                else ((i, value) for i in range(len(targets)))
             )
-            for i, entry in input_entries
-        )
-        if reads_other_target:
-            for result in results:
-                result.realize()
-            return [
-                mutate_to(target, result) for target, result in zip(targets, results)
-            ]
+            for i, entry in entries:
+                if isinstance(entry, TensorBox) and any(
+                    j != i
+                    for read_name in entry.get_read_names()
+                    for j in target_indices_by_name.get(read_name, ())
+                ):
+                    # Eager computed this input before the op: store it now, in a
+                    # kernel of its own, before any target is written.
+                    buffer_name = entry.realize()
+                    if (
+                        buffer_name is not None
+                        and buffer_name not in target_indices_by_name
+                    ):
+                        V.graph.no_fuse_buffer_names.add(buffer_name)
 
-        mut_results = []
-        for target, result in zip(targets, results):
-            mut_results.append(mutate_to(target, result, unsafe_alias=True))
-
-        return mut_results
+        results = outplace_op(*args, **kwargs)
+        return [
+            mutate_to(target, result, unsafe_alias=True)
+            for target, result in zip(targets, results)
+        ]
 
     _register_foreach_lowering(aten_op, fn)
 
