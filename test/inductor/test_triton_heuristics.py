@@ -1922,8 +1922,9 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(num_warps(103, 10), [4, 8])
         self.assertEqual(num_warps(103, 10, rnumel=1536), [4, 8])
         self.assertEqual(num_warps(103, 10, num_load=8), [4, 8])
-        # Other rows, heavy or mix-order kernels, other GPUs and batch_invariant keep
-        # the existing configs.
+
+        # Other rows, heavy or mix-order kernels, other GPUs, batch_invariant,
+        # and the off switch keep the existing configs.
         self.assertEqual(num_warps(103, 10, rnumel=1024), [1])
         self.assertEqual(num_warps(103, 10, rnumel=4096), [8])
         self.assertEqual(num_warps(103, 10, num_load=9), [8])
@@ -1932,6 +1933,10 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(num_warps(100, 10), [8])
         self.assertEqual(num_warps(103, 10, device_type="hip"), [8])
         self.assertEqual(num_warps(103, 10, batch_invariant=True), [8])
+        self.assertEqual(
+            num_warps(103, 10, sm103_persistent_inner_reduction_2048=False), [8]
+        )
+
         # Deterministic mode keeps one config: the 4-warp one.
         (picked,) = filter_reduction_configs_for_determinism(
             {"deterministic": True}, configs(103, 10)
@@ -1941,6 +1946,7 @@ class TestTritonHeuristics(TestCase):
     @skipIfRocm
     @skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
     def test_sm103_inner_2048_reduction_is_persistent(self):
+        from torch._inductor.codegen import triton as triton_codegen
         from torch._inductor.utils import run_and_get_code
 
         def softmax_code(cc, ncol=2048, max_ncol=None, config_patches=None):
@@ -1973,6 +1979,33 @@ class TestTritonHeuristics(TestCase):
         ):
             code = softmax_code(103, config_patches=config_patches)
             self.assertIn("def triton_red_fused", code)
+
+        # When disabled, persistent kernels on sm_103 also propagate the flag to
+        # inductor_meta so reduction.py skips the 4-warp candidate.
+        real_props = triton_codegen.triton_meta_device_props
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            config.patch(
+                {
+                    "triton.sm103_persistent_inner_reduction_2048": False,
+                    "compile_threads": 1,
+                }
+            ),
+            patch.object(
+                triton_codegen,
+                "triton_meta_device_props",
+                lambda dev: real_props(dev)._replace(type="cuda", cc=103),
+            ),
+        ):
+            x_small = torch.randn(512, 1024, device="cuda")
+            code_disabled_persist = "\n".join(
+                get_code(torch.compile(lambda t: torch.softmax(t, dim=-1)), x_small)
+            )
+        self.assertIn(
+            "'sm103_persistent_inner_reduction_2048': False", code_disabled_persist
+        )
+
         # A dynamic row of up to 2048 runs persistent only when its hint is above
         # 1024, so its configs are sized for R0_BLOCK=2048.
         self.assertIn("def triton_red_fused", softmax_code(103, 512, max_ncol=2048))

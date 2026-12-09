@@ -796,19 +796,15 @@ class InductorChoices:
         if config.triton.multi_kernel:
             threshold *= 16
 
-        # sm_103 (B300/GB300): keep rows of up to 2048 in registers. A looped kernel
-        # reads the row once per pass (softmax over 2048: 1.5x slower looped).
-        # Not for a row hinted at or below the threshold (a bounded dynamic row):
-        # its configs are sized from the hint, with too few warps for R0_BLOCK=2048.
-        # TODO: also under batch_invariant, once a persistent kernel's bits stop
-        # depending on its row mask. TritonKernel._has_constant_xmask drops the mask
-        # when the row count is a multiple of 4096, which changes FMA contraction.
+        # sm_103: keep INNER rows of up to 2048 in registers (softmax over 2048: 1.5x faster than looped on GB300).
+        # Skip rows hinted at or below the threshold: their configs are sized from the hint.
+        # TODO: enable under batch_invariant (for the same 1.5x softmax speedup) once _has_constant_xmask
+        # stops changing FMA contraction at row counts divisible by 4096.
         if (
             config.triton.sm103_persistent_inner_reduction_2048
             and reduction_hint == ReductionHint.INNER
             and not config.batch_invariant
-            and V.graph.sizevars.optimization_hint(features.reduction_numel)
-            > threshold
+            and V.graph.sizevars.optimization_hint(features.reduction_numel) > threshold
         ):
             device = features.reduction_nodes()[0].get_device()
             if device is not None and device.type == "cuda":

@@ -30,9 +30,12 @@ SCALAR_ACCUMULATOR_CONFIG = {
     "split_reductions": False,
     "triton.scalar_accumulators": True,
 }
-# Some GPUs run rows of 2048 as persistent reductions, which have no online
-# softmax loop. Tests of the looped path turn persistent reductions off.
-LOOPED_REDUCTION_CONFIG = {"triton.persistent_reductions": False}
+
+# On sm_103, rows of 2048 run as persistent reductions (no online softmax loop).
+# Keep persistent_reductions=True so non-2048 cases (e.g. nrow=2, V=50304) retain
+# default persistent-heuristic coverage.
+LOOPED_REDUCTION_CONFIG = {"triton.sm103_persistent_inner_reduction_2048": False}
+
 requires_nvidia_cuda = unittest.skipUnless(
     GPU_TYPE == "cuda" and torch.version.hip is None,
     "scalar online-softmax accumulators are CUDA-only",
@@ -202,7 +205,7 @@ class TestOnlineSoftmax(TestCase):
             self.assertTrue(code.count("def triton") >= num_kernels)
         else:
             if nrow == 2 and dim == 0:
-                # A 2-element reduction is unrolled
+                # persistent reduction triggered
                 expected_num_loop = 0
             else:
                 # A single loop due to online softmax
@@ -559,16 +562,27 @@ class TestOnlineSoftmax(TestCase):
         torch.testing.assert_close(ref[3], act[3])
 
     @parametrize("dtype", [torch.bfloat16, torch.float32])
-    @parametrize("stored", ["max", "scaled_max"])
+    @parametrize("stored", ["max", "scaled_max", "where", "nan_to_num", "cross_row"])
     def test_persistent_stored_max_propagates_nan(self, dtype, stored):
         """
-        A persistent kernel that stores the softmax max, or a fused op of the max
-        that does not read the sum, returns NaN for a row with a NaN, as amax does.
+        A persistent kernel whose consumer of xmax does not provably propagate
+        the matching row's xsum NaN must use `max` (not `fmax`), matching amax.
         """
+        cond = torch.ones(4, 1, device=GPU_TYPE, dtype=torch.bool)
 
         def f(x):
             xmax, xsum = _prepare_softmax(x, -1)
-            return (xmax if stored == "max" else xmax * 2.0), xsum
+            if stored == "max":
+                out = xmax
+            elif stored == "scaled_max":
+                out = xmax * 2.0
+            elif stored == "where":
+                out = torch.where(cond, xmax, xsum)
+            elif stored == "nan_to_num":
+                out = xmax + torch.nan_to_num(xsum)
+            else:
+                out = xmax + xsum.flip(0)
+            return out, xsum
 
         x = torch.randn(4, 1024, device=GPU_TYPE, dtype=dtype)
         x[0, 0] = float("nan")
@@ -580,6 +594,19 @@ class TestOnlineSoftmax(TestCase):
         self.assertEqual(code.count("for r0_offset in"), 0)
         self.assertEqual(ref[0], act[0], equal_nan=True)
         self.assertTrue(act[1][:2].isnan().all())
+
+    @parametrize("fn", [torch.softmax, torch.log_softmax])
+    def test_persistent_softmax_keeps_fmax(self, fn):
+        """Standard softmax/log_softmax still use fast `fmax` and propagate NaN."""
+        x = torch.randn(4, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        x[0, 0] = float("nan")
+
+        ref = fn(x, dim=-1)
+        act, (code,) = run_and_get_code(torch.compile(lambda t: fn(t, dim=-1)), x)
+
+        self.assertEqual(code.count("for r0_offset in"), 0)
+        self.assertIn("triton_helpers.fmax2", code)
+        self.assertEqual(ref, act, equal_nan=True)
 
     @inductor_config.patch(strict_signed_zero=True)
     def test_persistent_prepare_softmax_signed_zero(self):
