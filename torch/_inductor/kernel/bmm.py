@@ -8,6 +8,7 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 from torch._inductor.kernel.mm_common import load_kernel_template
+from torch.utils._ordered_set import OrderedSet
 
 from .. import config as inductor_config, ir, lowering as L
 from ..kernel_inputs import MMKernelInputs
@@ -231,6 +232,76 @@ _BMM_DOT_DECOMPOSE_DTYPES = (
 )
 
 
+def _output_feeds_reduction(node: torch.fx.Node | None, max_depth: int = 8) -> bool:
+    """Whether node's output reaches a reduction through views and pointwise
+    ops within max_depth users. The Blackwell WS BMM template is only worth
+    offering (and compiling and benchmarking) for a bmm whose output can feed
+    a reduction epilogue: on its own it doesn't beat the other choices. This
+    is a superset of what the scheduler fuses; outside an FX lowering (node
+    None) the template is offered. An online softmax
+    (prims.prepare_softmax_online, as attention's softmax becomes) is not a
+    reduction the template epilogue hosts, so it doesn't count."""
+    if node is None:
+        return True
+    if not inductor_config.triton.template_reduction_epilogue:
+        return False
+    reductions = OrderedSet(
+        [
+            aten.sum,
+            aten.mean,
+            aten.amax,
+            aten.amin,
+            aten.max,
+            aten.min,
+            aten.var,
+            aten.var_mean,
+            aten.std,
+            aten.std_mean,
+            aten.prod,
+            aten.logsumexp,
+            aten._softmax,
+            aten._log_softmax,
+            aten.native_layer_norm,
+            aten._fused_rms_norm,
+            aten.argmax,
+            aten.argmin,
+        ]
+    )
+    # Ops that only cast or reshape the output. _unsafe_view, e.g. from
+    # matmul's decomposition, is not a view in its schema.
+    pass_through = OrderedSet(
+        [
+            aten._to_copy,
+            aten._unsafe_view,
+            aten.alias,
+            torch.ops.prims.convert_element_type,
+        ]
+    )
+    frontier, seen = [node], OrderedSet([node])
+    for _ in range(max_depth):
+        users = []
+        for n in frontier:
+            for user in n.users:
+                if user in seen or user.op != "call_function":
+                    continue
+                seen.add(user)
+                target = user.target
+                if not isinstance(target, torch._ops.OpOverload):
+                    continue
+                if target.overloadpacket in reductions:
+                    return True
+                if (
+                    torch.Tag.pointwise in target.tags
+                    or target.is_view
+                    or target.overloadpacket in pass_through
+                ):
+                    users.append(user)
+        if not users:
+            return False
+        frontier = users
+    return False
+
+
 @L.register_lowering(aten.bmm)
 def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     """
@@ -397,6 +468,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         if (
             out_dtype is None
             and use_triton_template(layout, check_max_autotune=True)
+            and _output_feeds_reduction(V.graph.current_node)
             and use_triton_blackwell_bmm_template(mat1, mat2, layout)
         ):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
@@ -548,9 +620,11 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
             kernel_inputs = MMKernelInputs(
                 [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
             )
-        if use_triton_template(
-            layout, check_max_autotune=True
-        ) and use_triton_blackwell_bmm_template(mat1, mat2, layout):
+        if (
+            use_triton_template(layout, check_max_autotune=True)
+            and _output_feeds_reduction(V.graph.current_node)
+            and use_triton_blackwell_bmm_template(mat1, mat2, layout)
+        ):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
 
     # Single unified call for all templates
