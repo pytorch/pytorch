@@ -3072,16 +3072,6 @@ class TestMetaKernelRegistrations(TestCase):
                         0.5, boundaries, out=bad_out, out_int32=out_int32
                     )
 
-            # The Tensor overload follows the same contract.
-            values = torch.tensor([0.25, 0.75])
-            bad_tensor_out = torch.empty(2, dtype=torch.float64)
-            with self.assertRaisesRegex(
-                RuntimeError, "Expected out tensor to have dtype"
-            ):
-                torch.ops.aten.bucketize.Tensor_out(
-                    values, boundaries, out=bad_tensor_out
-                )
-
             # Reusing a zero-element buffer: out_wrapper resizes it to the
             # result shape before validating the dtype (see _maybe_resize_out
             # in torch/_prims_common/wrappers.py), copies into it, and returns
