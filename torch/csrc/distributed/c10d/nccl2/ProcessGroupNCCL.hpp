@@ -293,6 +293,16 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
           nullptr) override;
 
   std::shared_ptr<c10::Allocator> getMemAllocator() override;
+  // dist._new_mem_pool registration (see Backend.hpp). The segments are kept
+  // in allocatorSegments_ and registered with every communicator this process
+  // group creates until they are freed.
+  void checkSegmentRegistration(c10::Device device, bool symmetric) override;
+  void registerSegment(
+      void* ptr,
+      size_t size,
+      c10::Device device,
+      bool symmetric) override;
+  void deregisterSegment(void* ptr) override;
   at::Tensor allocateTensor(long size, at::TensorOptions options) override;
   bool supportsTensorAlloc(c10::DeviceIndex deviceIdx) override;
   void setTimeout(std::chrono::milliseconds timeout) override;
@@ -349,7 +359,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // symm -- upgrade the pool's existing segments to collective
   // NCCL_WIN_COLL_SYMMETRIC windows. Segments the pool allocates afterwards are
   // upgraded by register_address. Collective when symm is set: every rank must
-  // call it with the same pool contents, in the same order.
+  // call it with the same pool contents, in the same order. For a pool from
+  // dist._new_mem_pool, whose segments its allocator registers, it only checks
+  // that this process group is one of the pool's groups and that symm does not
+  // ask for windows the pool lacks; deregisterMemPool does nothing.
   void registerMemPool(at::cuda::MemPool* pool, bool symm = false);
   void deregisterMemPool(at::cuda::MemPool* pool);
 
@@ -363,9 +376,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       void* addr,
       size_t len,
       const std::optional<c10::MempoolId_t>& pool = std::nullopt);
-  // from_allocator_hook only controls diagnostics: tearing a symmetric window
-  // down from the hook is the uncollective path worth warning about.
-  void deregister_address(void* addr, bool from_allocator_hook = false);
+  void deregister_address(void* addr);
   // Returns {window handle, byte offset of ptr within the segment}, or
   // {nullptr, 0} if ptr is not inside a window-registered segment.
   std::pair<ncclWindow_t, size_t> lookupSegmentWindow(const void* ptr);
@@ -657,9 +668,12 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void checkTensorsDevice(const std::vector<at::Tensor>& tensors) const;
   void runAbortHooks();
 
+  // Registers the hook's segments and allocatorSegments_ with the new
+  // communicator.
   void attachMemoryHook();
   // Drops every registration and window. Without a communicator (after an
-  // abort), it makes no NCCL calls.
+  // abort), it makes no NCCL calls. allocatorSegments_ stay for the next
+  // communicator.
   void detachMemoryHook();
   // Aborts nccl_comm_, then drops every registration and window.
   void abortCommAndDetachMemory(
@@ -750,10 +764,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
-  // Guards memoryRegistrationHandles_ and registeredMemPools_:
-  // register/deregister_address run on allocator threads while window ops look
-  // segments up on the main thread. Aborting nccl_comm_ holds it too, so
-  // registration does not call NCCL on a communicator that is being aborted.
+  // Guards memoryRegistrationHandles_, registeredMemPools_, allocatorSegments_
+  // and allocator_segments_attached_: register/deregister_address run on
+  // allocator threads while window ops look segments up on the main thread.
+  // Aborting nccl_comm_ holds it too, so registration does not call NCCL on a
+  // communicator that is being aborted.
   std::mutex memory_registration_mutex_;
   // Declared in order: from ABORTED on, the communicator is torn down.
   enum class RegistrationState {
@@ -765,7 +780,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     // that failed: new registrations raise and a pending one stops.
     ABORTED,
     // Aborting the communicator failed. NCCL may still use registered memory,
-    // so the process group cannot be reused. Final.
+    // so the process group cannot be reused and deregisterSegment raises.
+    // Final.
     ABORT_FAILED,
   };
   // Atomic: teardown and reconfigure() cannot take memory_registration_mutex_
@@ -781,6 +797,24 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Caller must hold memory_registration_mutex_ and have checked that `addr`
   // is not already registered.
   void registerAddressLocked(void* addr, size_t len);
+  // Window deregistration errors raise for allocator segments and are logged
+  // for hook segments. Caller must hold memory_registration_mutex_.
+  void deregisterAddressLocked(void* addr, bool raiseWindowErrors);
+
+  // A segment from registerSegment, kept until deregisterSegment so that each
+  // communicator this process group creates registers it, in call order.
+  struct AllocatorSegment {
+    void* ptr;
+    size_t size;
+    c10::Device device;
+    bool symmetric;
+  };
+  std::vector<AllocatorSegment> allocatorSegments_;
+  // Whether allocatorSegments_ are registered with nccl_comm_: set once
+  // attachMemoryHook registered them, cleared when the comm is detached or
+  // aborted.
+  bool allocator_segments_attached_{false};
+  void registerAllocatorSegmentLocked(const AllocatorSegment& segment);
 
   // Abort hooks (c10d::Backend API; storage was in torchcomms' TorchCommBackend
   // base, folded in here). Guarded because the watchdog thread fires them while
