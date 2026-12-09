@@ -1022,6 +1022,13 @@ class FSDPModule:
         compute stream; there is no extra stream and no ``record_stream``. This
         helps only when the reduce-scatter is exposed.
 
+        With :meth:`set_reduce_buffers_in_current_stream`, and without an
+        all-reduce, an all-reduce hook, post-accumulate-grad hooks, or CPU
+        offload, each retained entry also holds the reduce-scatter output and
+        the cast and padding copies, which FSDP allocates on the compute
+        stream. The entry is then released after the post-reduce ops
+        (division, casts, accumulation) finish, not only the reduce-scatter.
+
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
                 flight (the memory<->overlap dial); must be ``>= 1``. ``1`` is
@@ -1201,6 +1208,48 @@ class FSDPModule:
                 state = module._get_fsdp_state()
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.unshard_async_op = unshard_in_current_stream
+
+    def set_reduce_buffers_in_current_stream(
+        self, enabled: bool, *, recurse: bool = True
+    ) -> None:
+        """
+        Sets whether FSDP allocates its gradient reduction buffers on the
+        current stream instead of on its reduce-scatter and all-reduce streams.
+        The current stream is the one that is current when FSDP reduces the
+        gradients, normally the one backward runs on. The reduce-scatter and
+        all-reduce still run on their own streams. Defaults to ``False``.
+
+        The CUDA caching allocator does not reuse memory freed on one stream
+        for allocations on another. With this set, the reduce-scatter output,
+        the dtype cast and padding copies, and the sharded gradients that FSDP
+        creates can reuse memory that the current stream freed, e.g.
+        activations. FSDP holds these buffers until the current stream waits
+        for the reduction to finish. CPU offload keeps them on FSDP's streams.
+        The sharded gradients then belong to the current stream: if you free
+        them on another stream, make the current stream wait on that stream
+        first.
+
+        This helps when the sharded gradients are created after the activation
+        peak, e.g. in eager mode with gradient accumulation and deferred
+        gradient reduction, or when a CUDA graph capture creates them in the
+        graph's memory pool. Do not set it when long-lived gradients are
+        created in eager mode and a CUDA graph is captured later: they then
+        split cached blocks outside the graph's memory pool, and the graph
+        cannot reuse the rest of those blocks.
+
+        Args:
+            enabled (bool): Whether to allocate the gradient reduction buffers
+                on the current stream.
+            recurse (bool): Whether to set for all FSDP submodules or just the
+                passed-in module.
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        for module in modules:
+            if isinstance(module, FSDPModule):
+                state = module._get_fsdp_state()
+                for fsdp_param_group in state._fsdp_param_groups:
+                    fsdp_param_group.reduce_buffers_in_current_stream = enabled
 
     def get_all_gather_copy_in_stream(self) -> torch.Stream:
         """
