@@ -61,6 +61,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..guards import strip_local_scope
 from ..source import AttrSource, DictGetItemSource
 from ..utils import (
     proxy_args_kwargs,
@@ -78,7 +79,11 @@ from .sets import DictKeySetVariable, FrozensetVariable, OrderedSetVariable, Set
 if TYPE_CHECKING:
     from torch._dynamo.output_graph import SubgraphTracer
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
-    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from torch._subclasses.fake_tensor import (
+        CppFakeTensorMode,
+        FakeTensor,
+        FakeTensorMode,
+    )
     from . import AutogradFunctionContextVariable
 
 from collections.abc import Generator, Iterable
@@ -1030,7 +1035,10 @@ def _call_while_loop(
 
 
 def are_same_graph_modules(
-    fn_name: str, a_mod: GraphModule, b_mod: GraphModule, fake_mode: "FakeTensorMode"
+    fn_name: str,
+    a_mod: GraphModule,
+    b_mod: GraphModule,
+    fake_mode: "FakeTensorMode | CppFakeTensorMode",
 ) -> bool:
     from torch._subclasses._fake_tensor_utils import _CacheKeyState
     from torch._subclasses.fake_tensor import extract_tensor_metadata
@@ -2489,7 +2497,7 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
 
         # Specialize into one of the branches since pred is constant
         pred, true_fn, false_fn, operands = args
-        if type(args[0]) is ConstantVariable:
+        if ConstantVariable.is_constant_vt(args[0]):
             warnings.warn(
                 "Pred is a Python constant. When used with torch.cond, it specializes on one of the branches."
                 " If you want torch.cond to preserve two branches, please make the predicate a boolean tensor or a SymBool.",
@@ -2501,8 +2509,8 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 return false_fn.call_function(tx, unpack_iterable(tx, operands), {})
 
         # predicate
-        if type(pred.realize()) not in (
-            ConstantVariable,
+        pred = pred.realize()
+        if not ConstantVariable.is_constant_vt(pred) and type(pred) not in (
             TensorVariable,
             SymNodeVariable,
         ):
@@ -2714,7 +2722,7 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
             )
 
         index, branches, operands = args
-        if type(index) is ConstantVariable:
+        if ConstantVariable.is_constant_vt(index):
             # Specialize into one of the branches since index is constant.
             warnings.warn(
                 "Index is a Python constant. When used with torch.switch, it specializes on one of the branches."
@@ -2728,8 +2736,8 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
             )
 
         # index
-        if type(index.realize()) not in (
-            ConstantVariable,
+        index = index.realize()
+        if not ConstantVariable.is_constant_vt(index) and type(index) not in (
             TensorVariable,
             SymNodeVariable,
         ):
@@ -4259,7 +4267,21 @@ def _guard_flex_gemm_constant(vt: VariableTracker) -> Any:
     """Specialize static metadata and guard nested option key sets."""
     vt = vt.realize()
     if isinstance(vt, ConstDictVariable):
-        vt.install_dict_keys_match_guard()
+        name = strip_local_scope(vt.source.name) if vt.source else "dict"
+        option_role = (
+            "a nested option mapping"
+            if isinstance(vt.source, DictGetItemSource)
+            else "the FlexGEMM kernel_options mapping"
+        )
+        vt.install_dict_keys_match_guard(
+            recompile_hint=(
+                f"`{name}` ({option_role}) became static "
+                "kernel-option metadata while tracing, including option names in "
+                "nested dictionaries. A newly added option name would otherwise "
+                "be omitted from the specialization. Keep the same option keys, "
+                "including nested option keys."
+            )
+        )
         return {
             key.vt.as_python_constant(): _guard_flex_gemm_constant(value)
             for key, value in vt.items.items()
@@ -5231,6 +5253,8 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
     ) -> VariableTracker:
         from .builder import wrap_fx_proxy
 
+        kwargs = dict(kwargs)
+        out_dtype = kwargs.pop("out_dtype", ConstantVariable.create(None))
         (
             query,
             key,
@@ -5267,7 +5291,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         # Store the invocation as a call
         # Norm_kwargs contains the score_function and we don't want to proxy this because
         # Proxying user defined functions is not supported.
-        inp_args, _ = proxy_args_kwargs(proxied_args, {})
+        inp_args, inp_kwargs = proxy_args_kwargs(proxied_args, {"out_dtype": out_dtype})
 
         # Compose the ordered HOO args:
         # - inp_args: [query, key, value, block_mask, scale, kernel_options]
@@ -5290,7 +5314,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
                         score_mod_lifted_args,
                         mask_fn_lifted_args,
                     ),
-                    kwargs={},
+                    kwargs=inp_kwargs,
                 ),
                 example_value=None,
             )

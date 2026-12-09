@@ -173,7 +173,7 @@ def get_split_k(B: int, H: int, Mk: int, device: torch.device) -> int:
     return split_k
 
 
-def create_flex_decoding_kernel(*args, **kwargs):
+def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     """Flex decode lowering that is optimized for small Q_LEN and GQA packing"""
     (
         query,
@@ -373,6 +373,8 @@ def create_flex_decoding_kernel(*args, **kwargs):
                 cur_kernel_options[k[4:]] = v
             if k.startswith("bwd_"):
                 cur_kernel_options.pop(k)
+        # The decode kernel has no XCC remap.
+        cur_kernel_options.pop("NUM_XCCS", None)
         # Performance tuning
         cur_kernel_options.setdefault(
             "BLOCK_N", min(conf.block_n, SPARSE_KV_BLOCK_SIZE)
@@ -525,7 +527,7 @@ def create_flex_decoding_kernel(*args, **kwargs):
     output = lowerings[aten.sum](buf_ACC, axis=1)
     L_unseq = lowerings[aten.unsqueeze](g_L, 3)
     output = lowerings[aten.div](output, L_unseq)
-    output = lowerings[prims.convert_element_type](output, query.get_dtype())
+    output = lowerings[prims.convert_element_type](output, out_dtype)
 
     return (
         output,
