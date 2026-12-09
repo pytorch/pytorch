@@ -213,6 +213,31 @@ class InductorChoices:
         heuristics = self.get_config_heuristics(device_type)
         return heuristics.get_depthwise_conv_configs()
 
+    def should_peel_conv_bias(
+        self,
+        x: ir.IRNode,
+        weight: ir.IRNode,
+        bias: ir.IRNode,
+        *,
+        stride: Sequence[int],
+        padding: Sequence[int],
+        dilation: Sequence[int],
+        transposed: bool,
+        output_padding: Sequence[int],
+        groups: int,
+    ) -> bool:
+        """Decide whether to peel bias out of ``aten.convolution`` into a separate add.
+
+        By default, Inductor peels bias on non-CPU devices because cuDNN is
+        slower with fused bias and peeling exposes the bias add to pointwise
+        epilogue fusion. Backends whose native convolution kernel applies bias
+        in-kernel off the higher-precision accumulator (where peeling introduces
+        extra rounding or offers no speedup) can override this to return
+        ``False`` so ``aten_convolution`` keeps ``bias`` intact.
+        """
+        device = x.get_device()
+        return device is None or device.type != "cpu"
+
     # Flex attention configs
     # TODO(coconutruben): break out flexattention/decode configs into the new retrieval mechanism
     def get_flex_attention_fwd_configs(

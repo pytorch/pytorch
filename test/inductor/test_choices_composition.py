@@ -571,5 +571,308 @@ class MultiTemplateFusionDecisionContractTest(TestCase):
         self.assertEqual(len(self.reached_later_checks), 1)
 
 
+class _PeelConvBiasChoices(InductorChoices):
+    def __init__(self, decision: bool) -> None:
+        super().__init__()
+        self.decision = decision
+        self.seen_calls: list[dict[str, Any]] = []
+
+    def uuid(self) -> str:
+        return f"peel-conv-bias:{self.decision}"
+
+    def should_peel_conv_bias(
+        self,
+        x: Any,
+        weight: Any,
+        bias: Any,
+        *,
+        stride: Any,
+        padding: Any,
+        dilation: Any,
+        transposed: bool,
+        output_padding: Any,
+        groups: int,
+    ) -> bool:
+        self.seen_calls.append(
+            {
+                "x": x,
+                "weight": weight,
+                "bias": bias,
+                "stride": stride,
+                "padding": padding,
+                "dilation": dilation,
+                "transposed": transposed,
+                "output_padding": output_padding,
+                "groups": groups,
+            }
+        )
+        return self.decision
+
+
+class ConvBiasPeelingChoicesTest(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._prior_factory = config.inductor_choices_class
+        self._prior_handler = getattr(threadlocal, _choices._key, _UNSET)
+        self._prior_registrations = registered_inductor_choices()
+        config.inductor_choices_class = None
+        for key, _ in self._prior_registrations:
+            unregister_inductor_choices(key)
+        if hasattr(threadlocal, _choices._key):
+            delattr(threadlocal, _choices._key)
+
+    def tearDown(self) -> None:
+        config.inductor_choices_class = None
+        for key, _ in registered_inductor_choices():
+            unregister_inductor_choices(key)
+        for key, factory in self._prior_registrations:
+            register_inductor_choices(key, factory)
+        config.inductor_choices_class = self._prior_factory
+        if hasattr(threadlocal, _choices._key):
+            delattr(threadlocal, _choices._key)
+        if self._prior_handler is not _UNSET:
+            setattr(threadlocal, _choices._key, self._prior_handler)
+        super().tearDown()
+
+    def test_should_peel_conv_bias_defaults(self) -> None:
+        choices = InductorChoices()
+        kwargs: dict[str, Any] = {
+            "stride": (1, 1),
+            "padding": (0, 0),
+            "dilation": (1, 1),
+            "transposed": False,
+            "output_padding": (0, 0),
+            "groups": 1,
+        }
+        for device, expected in (
+            (torch.device("cpu"), False),
+            (torch.device("cuda"), True),
+            (torch.device("xpu"), True),
+            (torch.device("meta"), True),
+            (None, True),
+        ):
+            with self.subTest(device=device):
+                node = SimpleNamespace(get_device=lambda d=device: d)
+                self.assertEqual(
+                    choices.should_peel_conv_bias(node, node, node, **kwargs),
+                    expected,
+                )
+
+    def test_registered_choices_compose_should_peel_conv_bias(self) -> None:
+        part = _PeelConvBiasChoices(decision=False)
+        register_inductor_choices("no-peel", lambda: part)
+        node = SimpleNamespace(get_device=lambda: torch.device("cuda"))
+        result = V.choices.should_peel_conv_bias(
+            node,
+            node,
+            node,
+            stride=(1, 1),
+            padding=(1, 1),
+            dilation=(1, 1),
+            transposed=False,
+            output_padding=(0, 0),
+            groups=1,
+        )
+        self.assertFalse(result)
+        self.assertEqual(len(part.seen_calls), 1)
+        self.assertEqual(part.seen_calls[0]["padding"], (1, 1))
+
+    def test_should_peel_conv_bias_controls_cpu_lowering(self) -> None:
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.conv2d(x, w, b, padding=1)
+
+        x = torch.randn(1, 4, 4, 4, dtype=torch.float32)
+        w = torch.randn(4, 4, 3, 3, dtype=torch.float32)
+        b = torch.randn(4, dtype=torch.float32)
+        ref = fn(x, w, b)
+
+        # Default CPU choices do not peel bias.
+        torch._dynamo.reset()
+        try:
+            with config.patch({"force_disable_caches": True}):
+                compiled = torch.compile(fn, fullgraph=True)
+                actual, codes = run_and_get_code(compiled, x, w, b)
+            emitted = "\n".join(
+                line
+                for line in "\n".join(codes).splitlines()
+                if not line.lstrip().startswith("#")
+            )
+            self.assertNotIn("bias=None", emitted)
+            torch.testing.assert_close(actual, ref)
+        finally:
+            torch._dynamo.reset()
+
+        # Overriding should_peel_conv_bias to True peels bias even on CPU.
+        peel_choices = _PeelConvBiasChoices(decision=True)
+        register_inductor_choices("force-peel", lambda: peel_choices)
+        torch._dynamo.reset()
+        try:
+            with config.patch({"force_disable_caches": True}):
+                compiled = torch.compile(fn, fullgraph=True)
+                actual, codes = run_and_get_code(compiled, x, w, b)
+            emitted = "\n".join(
+                line
+                for line in "\n".join(codes).splitlines()
+                if not line.lstrip().startswith("#")
+            )
+            self.assertIn("bias=None", emitted)
+            self.assertGreaterEqual(len(peel_choices.seen_calls), 1)
+            torch.testing.assert_close(actual, ref)
+        finally:
+            torch._dynamo.reset()
+
+    def test_no_peel_with_bias_skips_triton_templates_and_keeps_bias(self) -> None:
+        from torch._inductor.kernel import conv as conv_kernel
+
+        no_peel = _PeelConvBiasChoices(decision=False)
+
+        def _make_node(
+            name: str,
+            size: tuple[int, ...],
+            stride: tuple[int, ...],
+        ) -> Any:
+            layout = ir.FixedLayout(
+                torch.device("cuda"), torch.float16, list(size), list(stride)
+            )
+            return ir.TensorBox.create(ir.InputBuffer(name=name, layout=layout))
+
+        for transposed, kernel_hw, with_bias in (
+            (False, (1, 1), True),
+            (False, (3, 3), True),
+            (True, (3, 3), True),
+            (False, (3, 3), False),
+        ):
+            with self.subTest(
+                transposed=transposed, kernel_hw=kernel_hw, with_bias=with_bias
+            ):
+                kh, kw = kernel_hw
+                x = _make_node("x", (1, 4, 4, 4), (64, 16, 4, 1))
+                w = _make_node("w", (4, 4, kh, kw), (4 * kh * kw, kh * kw, kw, 1))
+                b = _make_node("b", (4,), (1,)) if with_bias else None
+                out_layout = ir.FixedLayout(
+                    torch.device("cuda"), torch.float16, [1, 4, 4, 4], [64, 16, 4, 1]
+                )
+
+                sizevars = SimpleNamespace(
+                    guard_int=lambda v: int(v),
+                    guard_int_seq=lambda seq: tuple(int(v) for v in seq),
+                    guarding_hints_or_throw=lambda seq: tuple(int(v) for v in seq),
+                    statically_known_equals=lambda a, b: a == b,
+                    statically_known_gt=lambda a, b: a > b,
+                )
+                graph = SimpleNamespace(
+                    layout_opt=False,
+                    num_channels_last_conv=0,
+                    sizevars=sizevars,
+                )
+                captured_choices: list[Any] = []
+                captured_args: list[Any] = []
+
+                def fake_autotune(
+                    op_name: str,
+                    choices_list: list[Any],
+                    args: list[Any],
+                    layout: Any,
+                ) -> tuple[str, None]:
+                    captured_choices.extend(choices_list)
+                    captured_args.extend(args)
+                    return "selected_node", None
+
+                dummy_cfg = SimpleNamespace(
+                    num_stages=1,
+                    num_warps=4,
+                    kwargs={"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 16},
+                )
+
+                with (
+                    V.set_graph_handler(graph),
+                    V.set_choices_handler(no_peel),
+                    config.patch(
+                        {
+                            "conv_1x1_as_mm": False,
+                            "max_autotune": True,
+                            "max_autotune_conv_backends": "TRITON",
+                        }
+                    ),
+                    patch.object(
+                        no_peel,
+                        "get_conv_configs",
+                        return_value=lambda *args, **kw: iter([dummy_cfg]),
+                    ),
+                    patch.object(
+                        conv_kernel, "_conv_template_allow_tf32", return_value=False
+                    ),
+                    patch.object(conv_kernel, "conv_layout", return_value=out_layout),
+                    patch.object(
+                        ir.ExternKernel,
+                        "require_stride_order",
+                        side_effect=lambda node, order: node,
+                    ),
+                    patch.object(
+                        ir.ExternKernel,
+                        "realize_input",
+                        side_effect=lambda node: node,
+                    ),
+                    patch.object(
+                        conv_kernel, "use_triton_template", return_value=True
+                    ),
+                    patch.object(conv_kernel, "use_ck_conv_template", return_value=False),
+                    patch.object(
+                        conv_kernel, "autotune_select_algorithm", side_effect=fake_autotune
+                    ),
+                    patch.object(
+                        conv_kernel.aten_convolution,
+                        "bind",
+                        side_effect=lambda args, layout, ordered_kwargs, **kw: (
+                            "aten_conv",
+                            list(args),
+                        ),
+                    ) as aten_bind,
+                    patch.object(
+                        conv_kernel.aten_conv1x1_via_mm,
+                        "bind",
+                        return_value=("conv1x1_via_mm",),
+                    ) as conv1x1_bind,
+                    patch.object(
+                        conv_kernel.conv2d_template,
+                        "maybe_append_choice",
+                        side_effect=lambda c, **kw: c.append(("triton_conv2d",)),
+                    ) as conv2d_tpl,
+                    patch.object(
+                        conv_kernel.conv2d_bwd_input_template,
+                        "maybe_append_choice",
+                        side_effect=lambda c, **kw: c.append(("triton_conv2d_bwd",)),
+                    ) as conv2d_bwd_tpl,
+                ):
+                    result = conv_kernel.convolution(
+                        x,
+                        w,
+                        b,
+                        stride=(1, 1),
+                        padding=(0, 0),
+                        dilation=(1, 1),
+                        transposed=transposed,
+                        output_padding=(0, 0),
+                        groups=1,
+                    )
+
+                self.assertEqual(result, "selected_node")
+                if with_bias:
+                    # Triton conv templates do not accept bias and must be skipped;
+                    # fallback to aten_convolution preserves bias in args.
+                    conv1x1_bind.assert_not_called()
+                    conv2d_tpl.assert_not_called()
+                    conv2d_bwd_tpl.assert_not_called()
+                    aten_bind.assert_called_once()
+                    self.assertEqual(len(captured_args), 3)
+                    self.assertEqual(captured_choices, [("aten_conv", [x, w, b])])
+                else:
+                    # Control: bias-less conv still reaches Triton conv templates.
+                    conv2d_tpl.assert_called()
+                    self.assertIn(("triton_conv2d",), captured_choices)
+
+
 if __name__ == "__main__":
     run_tests()
