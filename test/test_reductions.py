@@ -24,13 +24,13 @@ from torch.testing._internal.common_utils import (
     gradcheck, gradgradcheck,
     skipIfMPS,
     skipIfTorchDynamo, HardwareClassification,
-    IS_WINDOWS)
+    IS_WINDOWS, isRocmArchAnyOf, MI450_ARCH)
 from torch.testing._internal.common_device_type import (
     OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
-    precisionOverride, skipXPUIf)
+    precisionOverride)
 from torch.testing._internal.common_methods_invocations import (
-    ReductionOpInfo, ReductionPythonRefInfo, reduction_ops, reference_masked_ops)
+    ReductionOpInfo, reduction_ops, reference_masked_ops)
 
 
 
@@ -99,6 +99,43 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
             result.append(1)
 
     return result
+
+def _reduce_rows_ops(dim):
+    # Order-independent results, including argmax/argmin (16-bit rounding makes
+    # ties common), must equal CPU; nansum, norms and variances are compared
+    # with a float64 reference.
+    exact = {
+        "amax": lambda t: torch.amax(t, dim),
+        "amin": lambda t: torch.amin(t, dim),
+        "argmax": lambda t: torch.argmax(t, dim),
+        "argmin": lambda t: torch.argmin(t, dim),
+        "max": lambda t: tuple(torch.max(t, dim)),
+        "min": lambda t: tuple(torch.min(t, dim)),
+        "aminmax": lambda t: tuple(torch.aminmax(t, dim=dim)),
+    }
+    approx = {
+        "nansum": lambda t: t.nansum(dim),
+        "vector_norm": lambda t: torch.linalg.vector_norm(t, dim=dim),
+        "var": lambda t: t.var(dim),
+    }
+    return exact, approx
+
+def _reduce_rows_refs(x_cpu, dims):
+    x64 = x_cpu.double()
+    refs = {}
+    for dim in dims:
+        exact, approx = _reduce_rows_ops(dim)
+        refs[dim] = ({k: f(x_cpu) for k, f in exact.items()}, {k: f(x64) for k, f in approx.items()})
+    return refs
+
+def _check_reduce_rows(test, x, refs, tol):
+    for dim, (exact_refs, approx_refs) in refs.items():
+        exact, approx = _reduce_rows_ops(dim)
+        msg = f"{tuple(x.shape)} {x.stride()} offset={x.storage_offset()} {dim=}"
+        for name, f in exact.items():
+            test.assertEqual(f(x), exact_refs[name], atol=0, rtol=0, msg=f"{name} {msg}")
+        for name, f in approx.items():
+            test.assertEqual(f(x).double(), approx_refs[name], **tol, msg=f"{name} {msg}")
 
 class TestReductionsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -307,7 +344,7 @@ class TestReductionsDevice(TestCase):
         See discussion here https://github.com/pytorch/pytorch/issues/61901
         """
         t = make_tensor((0, 2, 3), dtype=torch.float, device=device)
-        for dim in [0] + [[0, 2]] if op.supports_multiple_dims else []:
+        for dim in [0] + ([[0, 2]] if op.supports_multiple_dims else []):
             args, kwargs = next(op.generate_args_kwargs(t, dim=dim))
             if op.identity is not None:
                 # Reducing along empty slice should return identity
@@ -319,13 +356,8 @@ class TestReductionsDevice(TestCase):
                 self.assertEqual(result, torch.full_like(result, torch.nan))
             else:
                 # Reducing along empty slice should raise an error
-                if isinstance(op, ReductionPythonRefInfo):
-                    # ref reductions throw RuntimeError for this
-                    with self.assertRaises(RuntimeError):
-                        op(t, *args, dim=dim, **kwargs)
-                else:
-                    with self.assertRaises(IndexError):
-                        op(t, *args, dim=dim, **kwargs)
+                with self.assertRaisesRegex(IndexError, "Expected reduction dim"):
+                    op(t, *args, dim=dim, **kwargs)
 
     @skipIfMPS
     @ops(reduction_ops, dtypes=OpDTypes.none)
@@ -333,7 +365,7 @@ class TestReductionsDevice(TestCase):
         """Tests that reducing a nonempty slice of an empty tensor returns an
         empty tensor with the dimensions reduced."""
         t = make_tensor((0, 2, 3), dtype=torch.float, device=device)
-        for dim in [1] + [[1, 2]] if op.supports_multiple_dims else []:
+        for dim in [1] + ([[1, 2]] if op.supports_multiple_dims else []):
             args, kwargs = next(op.generate_args_kwargs(t, dim=dim))
             result = op(t, *args, dim=dim, **kwargs)
             self.assertEqual(result.shape, _reduced_shape(t.shape, dim=dim))
@@ -1693,6 +1725,7 @@ class TestReductionsDevice(TestCase):
             test_dtype_bfloat16(True, True)
 
     @onlyAccelerator
+    @largeMPSBufferTest(4 * (2**31 + 1))
     @largeTensorTest("10GB")
     @serialTest()
     def test_bucketization_int32_overflow(self, device):
@@ -1857,7 +1890,6 @@ class TestReductionsDevice(TestCase):
 
     @dtypes(torch.int32, torch.int64)
     @skipIfMPS
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5092")
     def test_nansum_int_out_dtype_matches_inductor(self, device, dtype):
         # Eager/inductor parity for #183318.
         out_dtype = dtype
@@ -3718,6 +3750,45 @@ class TestReductionsDevice(TestCase):
         with ctx:
             self.assertEqual(torch.mean(t), expected)
 
+    @skipIfMPS
+    @dtypes(torch.bfloat16, torch.half)
+    def test_reduce_contiguous_rows_vectorized(self, device, dtype):
+        # 16-bit reductions along the contiguous dim of 64 rows: widths around
+        # the 128-element vectorization threshold and from 512 elements up
+        # (8-element vectors with the default lanes on gfx1250), tails of many
+        # lengths, starts 1 and 4 elements off, rows 515 elements apart (each
+        # row starts at a different alignment), the strided dim, rows with NaN
+        # (head, middle, tail), +-inf and ties, and full reductions on both
+        # sides of 2^20 elements. var keeps the default configuration and
+        # serves as a control.
+        torch.manual_seed(0)
+        tol = dict(atol=1e-3, rtol=2 * torch.finfo(dtype).eps)
+        for cols in (127, 128, 129, 250, 255, 256, 257, 511, 512, 1000, 1024, 1025, 1031, 2047, 2048, 2056, 5000):
+            x_cpu = torch.randn(64, cols, dtype=dtype)
+            if cols in (128, 257, 1031):
+                x_cpu[0, 0] = x_cpu[1, cols // 2] = x_cpu[2, cols - 1] = float("nan")
+                x_cpu[3, cols // 3] = float("inf")
+                x_cpu[4] = float("-inf")
+                x_cpu[5, ::7] = 9.0
+                x_cpu[6] = 1.5
+            refs = _reduce_rows_refs(x_cpu, (-1, 0))
+            _check_reduce_rows(self, x_cpu.to(device), refs, tol)
+            for shift in (1, 4):
+                flat = torch.cat([x_cpu.new_zeros(shift), x_cpu.flatten()]).to(device)
+                _check_reduce_rows(self, flat[shift:].view(64, cols), refs, tol)
+        rows_515_apart = torch.randn(4, 300, 515, dtype=dtype)
+        refs = _reduce_rows_refs(rows_515_apart[..., :512], (-1, 0))
+        _check_reduce_rows(self, rows_515_apart.to(device)[..., :512], refs, tol)
+        for numel, shift in product((2**20 - 1, 2**20 + 3), (0, 1)):
+            x_cpu = torch.randn(shift + numel, dtype=dtype)
+            if shift:
+                x_cpu[numel // 3] = float("nan")
+            xs_cpu, xs = x_cpu[shift:], x_cpu.to(device)[shift:]
+            for op in (torch.amax, torch.aminmax):
+                self.assertEqual(op(xs), op(xs_cpu), atol=0, rtol=0, msg=f"{op.__name__} {numel=} {shift=}")
+            for op in (torch.nansum, torch.linalg.vector_norm):
+                self.assertEqual(op(xs).double(), op(xs_cpu.double()), **tol, msg=f"{op.__name__} {numel=} {shift=}")
+
 
 class TestReductionsGeneric(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -3787,6 +3858,79 @@ class TestReductionsGeneric(TestCase):
 class TestReductionsCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    @dtypes(torch.bool, torch.uint8, torch.int8, torch.half, torch.bfloat16, torch.int16)
+    def test_all_any_contiguous_rows(self, device, dtype):
+        # any/all along the contiguous dim at row widths around the vectorized
+        # load widths, compared exactly with CPU. A vectorized row reduces its
+        # unaligned head and its tail one element per lane, so the single nonzero
+        # (or zero) of a row is placed at each of the first and last 16 columns,
+        # in rows that start at several offsets from a 16-byte boundary.
+        def at_offset(t, offset):
+            return torch.cat([t.new_zeros(offset), t.flatten()])[offset:].view_as(t)
+
+        def check(x_cpu, name, dims=(-1, 0)):
+            x = x_cpu.to(device)
+            for dim in dims:
+                for op in (torch.any, torch.all):
+                    expected = op(x_cpu, dim)
+                    expected_keepdim = op(x_cpu, dim, keepdim=True)
+                    for offset in (0, 1, 7, 15):
+                        t = at_offset(x, offset)
+                        msg = f"{op.__name__} {name} {tuple(x.shape)} {dim=} {offset=}"
+                        self.assertEqual(op(t, dim), expected, atol=0, rtol=0, msg=msg)
+                        self.assertEqual(op(t, dim, keepdim=True), expected_keepdim, atol=0, rtol=0, msg=f"{msg} keepdim")
+
+        torch.manual_seed(0)
+        shapes = [(4096, 256), (1024, 1280), (512, 8192), (64, 8193), (3, 17), (5, 1)]
+        shapes += [(64, cols) for cols in (63, 64, 65, 127, 128, 129, 135, 136, 143, 144, 160, 200, 241, 249, 250, 255, 256, 257, 271, 300)]
+        for rows, cols in shapes:
+            edges = sorted(set(range(min(cols, 16))) | set(range(max(cols - 16, 0), cols)))
+            # Row r has its nonzero at column r % cols, then each edge column has
+            # 16 rows of its own (16 different row alignments for an odd width),
+            # and the last row is all zero.
+            hot = torch.cat([torch.arange(rows) % cols, torch.tensor(edges).repeat_interleave(16)])
+            sparse = torch.zeros(hot.numel() + 1, cols, dtype=torch.uint8)
+            sparse[torch.arange(hot.numel()), hot] = 1
+            dense = (torch.rand(rows, cols) > 0.5).to(torch.uint8)
+            for name, base in (("one nonzero per row", sparse), ("one zero per row", 1 - sparse), ("dense", dense)):
+                check(base.to(dtype), name)
+
+        # A single row (one output) and a reduction without a dim take the
+        # default configuration; a few cases as controls.
+        for cols, col in ((256, 0), (4096, 4095), (8193, 4096)):
+            row = torch.zeros(1, cols, dtype=torch.uint8)
+            row[0, col] = 1
+            for name, base in ((f"single row, nonzero at {col}", row), (f"single row, zero at {col}", 1 - row)):
+                x_cpu = base.to(dtype)
+                check(x_cpu, name, dims=(-1,))
+                for op in (torch.any, torch.all):
+                    self.assertEqual(op(at_offset(x_cpu.to(device), 1)), op(x_cpu), msg=f"{op.__name__} {name} no dim")
+
+        for op in (torch.any, torch.all):
+            empty = torch.zeros(4, 0, dtype=dtype, device=device)
+            self.assertEqual(op(empty, -1), op(empty.cpu(), -1))
+        if dtype == torch.bool:
+            # Bool bytes other than 0 and 1 read as True.
+            raw = torch.randint(0, 256, (64, 300), dtype=torch.uint8)
+            raw[::2] = raw[::2] * (raw[::2] > 200)
+            for op in (torch.any, torch.all):
+                self.assertEqual(op(raw.to(device).view(torch.bool), -1), op(raw != 0, -1), atol=0, rtol=0)
+        if dtype.is_floating_point:
+            # -0 is False; NaN, inf and denormals are True.
+            special = torch.zeros(5, 512, dtype=dtype)
+            special[0] = -0.0
+            special[1, 300] = float("nan")
+            special[2, 511] = float("-inf")
+            # gfx1250 reads a bf16 denormal as zero in any/all with some
+            # compilers, on the default path as well, so that row is left out
+            # there.
+            if dtype == torch.half or not isRocmArchAnyOf(MI450_ARCH):
+                special[3, 7] = torch.finfo(dtype).tiny / 2
+            special[4] = 1.0
+            special[4, 0] = -0.0
+            for op in (torch.any, torch.all):
+                self.assertEqual(op(special.to(device), -1), op(special, -1), atol=0, rtol=0)
+
     # CUDA median with dim returns the first occurrence of the median value
     @dtypes(torch.int8, torch.int32, torch.half, torch.float)
     def test_median_dim_index_is_first_occurrence(self, device, dtype):
@@ -3800,6 +3944,41 @@ class TestReductionsCudaOnly(TestCase):
                 values, indices = op(t, dim)
                 is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
                 self.assertEqual(indices, is_median.int().argmax(dim))
+
+    @dtypes(torch.bfloat16)
+    def test_reduce_contiguous_rows_vectorized_many_rows(self, device, dtype):
+        # The row counts at which the configuration of 16-bit contiguous rows
+        # changes on gfx1250, computed from the device properties: rows of up
+        # to 2048 elements take 8 or 16 lanes once num_rows * lanes reaches
+        # multi_processor_count * max_threads_per_multi_processor (rows of 256
+        # elements take 8 lanes, rows of 2047 or 2048 elements 16), checked one
+        # row below and at the threshold; otherwise the default grid (blocks of
+        # 16 rows) decides, against a wave of max_threads_per_multi_processor
+        # // 512 blocks on every CU: half a wave and one wave for rows of 1024
+        # or 1025 elements, one wave for rows of 200, checked at the threshold
+        # and one row above. Each case runs aligned and 1 element off; odd
+        # widths start each row at a different alignment.
+        if not isRocmArchAnyOf(MI450_ARCH):
+            self.skipTest("the row-count thresholds are those of gfx1250")
+        props = torch.cuda.get_device_properties(device)
+        num_mp = props.multi_processor_count
+        wave_threads = num_mp * max(props.max_threads_per_multi_processor, 512)
+        wave_blocks = num_mp * max(props.max_threads_per_multi_processor // 512, 1)
+        torch.manual_seed(0)
+        tol = dict(atol=1e-3, rtol=2 * torch.finfo(dtype).eps)
+        cases = ((256, wave_threads // 8, -1), (2047, wave_threads // 16, -1), (2048, wave_threads // 16, -1),
+                 (1024, 8 * wave_blocks, 1), (1025, 8 * wave_blocks, 1), (1024, 16 * wave_blocks, 1),
+                 (200, 16 * wave_blocks, 1))
+        for cols, rows, step in cases:
+            for num_rows in (rows, rows + step):
+                x_cpu = torch.randn(num_rows, cols, dtype=dtype)
+                x_cpu[0, 0] = x_cpu[num_rows - 1, cols - 1] = float("nan")
+                x_cpu[num_rows // 2, ::5] = 9.0
+                refs = _reduce_rows_refs(x_cpu, (-1,))
+                x = x_cpu.to(device)
+                _check_reduce_rows(self, x, refs, tol)
+                flat = torch.cat([x.new_zeros(1), x.flatten()])
+                _check_reduce_rows(self, flat[1:].view(num_rows, cols), refs, tol)
 
 
 class TestReductionsCpuOnly(TestCase):

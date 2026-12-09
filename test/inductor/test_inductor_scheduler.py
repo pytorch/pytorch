@@ -76,7 +76,6 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfMPS,
-    skipIfXpu,
     subtest,
     TestCase,
     xfailIfNoAcceleratorTriton,
@@ -1155,6 +1154,10 @@ class TestScheduler(TestCase):
         node.node = Mock(spec=ir.ComputedBuffer)
         node.node.get_reduction_type.return_value = "sum"
         node.node.get_dtype.return_value = torch.float32
+        node.node._split_size = None
+        node.node.get_output_spec.return_value = ir.FixedLayout(
+            torch.device("cuda"), torch.float32, [8], [1]
+        )
         return node
 
     def test_unsplit_reduction_cached_per_loop_state(self):
@@ -1168,6 +1171,9 @@ class TestScheduler(TestCase):
                 side_effect=lambda node: node is snode,
             ),
             patch.object(SchedulerNode, "cancel_reduction_split") as cancel,
+            patch.object(
+                SchedulerNode, "_cancelled_split_layout", return_value=Mock()
+            ) as layout,
             patch.object(ir.ComputedBuffer, "get_default_sizes_body"),
         ):
             unsplit = snode.unsplit_reduction()
@@ -1178,6 +1184,11 @@ class TestScheduler(TestCase):
             unsplit = snode.unsplit_reduction()
             snode._body = object()
             self.assertIsNot(snode.unsplit_reduction(), unsplit)
+            self.assertEqual(cancel.call_count, 3)
+            # A split that can't be cancelled, e.g. with several second stages.
+            layout.return_value = None
+            snode._body = object()
+            self.assertIs(snode.unsplit_reduction(), snode)
         self.assertEqual(cancel.call_count, 3)
 
     def test_tile_fits_reduction_epilogue_columns(self):
@@ -1262,10 +1273,10 @@ class TestScheduler(TestCase):
         """benchmark_mix_order_reduction times the mix-order kernel at the
         split size codegen_mix_order_reduction picks, including autotuning."""
         scheduling = object.__new__(SIMDScheduling)
-        node = Mock(node1=self._mock_base_snode("node1"))
+        node = Mock(node1=self._mock_base_snode("node1"), row_groups=1)
         split_sizes = []
 
-        def create_kernel(kernel_features, split_size):
+        def create_kernel(kernel_features, split_size, *, row_groups=1):
             split_sizes.append(split_size)
             return Mock(fixed_config=None, rsplit_size=split_size)
 
@@ -1279,8 +1290,8 @@ class TestScheduler(TestCase):
             patch.multiple(
                 SIMDScheduling,
                 _split_mix_order_reduction_epilogue=Mock(return_value=([], [])),
-                _mix_order_kernel_features=Mock(return_value=([], Mock())),
-                _mix_order_split_size=Mock(return_value=16),
+                _mix_order_kernel_features=Mock(return_value=([], {}, Mock())),
+                _pick_mix_order_split_size=Mock(return_value=16),
                 _create_kernel_for_mix_order_reduction=Mock(side_effect=create_kernel),
                 _generate_kernel_code_for_mix_order_reduction=Mock(
                     return_value=("ws", "src")
@@ -3603,7 +3614,6 @@ class TestScheduler(TestCase):
         {"force_disable_caches": True, "shape_padding": False}
     )
     @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
-    @skipIfXpu(msg="torch-xpu-ops/issues/4853")
     def test_flop_counter_op(self, device, dtype, options):
         if device == "cpu":
             return
