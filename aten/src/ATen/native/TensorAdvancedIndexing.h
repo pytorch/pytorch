@@ -64,6 +64,12 @@ using scatter_reduce_two_fn = void (*)(
     const Tensor& index,
     const Tensor& src,
     const ReductionType& reduce);
+using scatter_deterministic_slice_fn = void (*)(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src,
+    bool accumulate);
 
 DECLARE_DISPATCH(index_put_with_sort_fn, index_put_with_sort_stub)
 DECLARE_DISPATCH(
@@ -76,6 +82,9 @@ DECLARE_DISPATCH(scatter_add_fn, scatter_add_stub)
 DECLARE_DISPATCH(scatter_reduce_fn, scatter_reduce_stub)
 DECLARE_DISPATCH(scatter_scalar_reduce_fn, scatter_scalar_reduce_stub)
 DECLARE_DISPATCH(scatter_reduce_two_fn, scatter_reduce_two_stub)
+DECLARE_DISPATCH(
+    scatter_deterministic_slice_fn,
+    scatter_deterministic_slice_stub)
 
 TORCH_API Tensor& index_out(
     Tensor& result,

@@ -707,10 +707,24 @@ void gather_cuda_kernel(const Tensor& result, const Tensor& self, int64_t dim, c
     "gather_out_cuda", tensor_assign);
 }
 
+void scatter_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+  // When indices are not unique, the behavior is non-deterministic
+  globalContext().alertNotDeterministic("scatter_cuda_");
+  cuda_scatter_gather_base_kernel<>()(
+    self, dim, index, src,
+    "scatter_cuda_", tensor_assign);
+}
+
 void scatter_fill_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Scalar& src) {
   cuda_scatter_fill_base_kernel<>()(
     self, dim, index, src,
     "scatter_fill_cuda_", tensor_assign);
+}
+
+void scatter_add_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+  cuda_scatter_gather_base_kernel</*is_scatter_like=*/true, /*cast_to_opaque=*/false>()(
+    self, dim, index, src,
+    "scatter_add_cuda_", reduce_add);
 }
 
 namespace {
@@ -729,6 +743,58 @@ struct ScatterSliceMeta {
   int num_slice_dims;
 };
 
+// Scatters one slice in order k = 0..K-1, so every run gives the same bits.
+// When opmath_t is wider than scalar_t (Half, BFloat16), an add sums all
+// duplicates of an index in opmath_t and rounds once, like the CPU kernel.
+// Example: bf16 out = 1.0, src = [0.003] * 32, all to one index:
+//   rounding after each add -> 1.0 (0.003 is under half a bf16 step at 1.0)
+//   rounding once           -> 1.09375, the CPU result
+template <typename scalar_t, bool Accumulate>
+__device__ __forceinline__ void scatter_deterministic_one_slice(
+    scalar_t* __restrict__ out,
+    int64_t out_dim_stride,
+    const int64_t* __restrict__ index,
+    int64_t idx_dim_stride,
+    const scalar_t* __restrict__ src,
+    int64_t src_dim_stride,
+    int64_t self_dim_size,
+    int64_t index_dim_size) {
+  using acc_t = at::opmath_type<scalar_t>;
+  for (int64_t k = 0; k < index_dim_size; ++k) {
+    const int64_t dst = index[k * idx_dim_stride];
+    CUDA_KERNEL_ASSERT_VERBOSE(
+        dst >= 0 && dst < self_dim_size &&
+            "scatter gather kernel index out of bounds",
+        "Expected 0 <= idx_dim < index_size (%ld), but got idx_dim = %ld",
+        self_dim_size,
+        dst);
+    scalar_t* dst_ptr = out + dst * out_dim_stride;
+    if constexpr (!Accumulate) {
+      *dst_ptr = src[k * src_dim_stride];
+    } else if constexpr (std::is_same_v<acc_t, scalar_t>) {
+      *dst_ptr = *dst_ptr + src[k * src_dim_stride];
+    } else {
+      // Skip k if an earlier k had the same index: that one summed both.
+      bool seen = false;
+      for (int64_t j = 0; j < k && !seen; ++j) {
+        seen = index[j * idx_dim_stride] == dst;
+      }
+      if (seen) {
+        continue;
+      }
+
+      acc_t sum = static_cast<acc_t>(*dst_ptr) +
+          static_cast<acc_t>(src[k * src_dim_stride]);
+      for (int64_t j = k + 1; j < index_dim_size; ++j) {
+        if (index[j * idx_dim_stride] == dst) {
+          sum += static_cast<acc_t>(src[j * src_dim_stride]);
+        }
+      }
+      *dst_ptr = static_cast<scalar_t>(sum);
+    }
+  }
+}
+
 // Deterministic 2D last-dim fast path: each thread owns one independent row
 // and processes k = 0..K-1 in order with zero atomics.
 template <typename scalar_t, bool Accumulate>
@@ -746,25 +812,21 @@ __global__ void scatter_deterministic_2d_lastdim_kernel(
   for (int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        r < num_rows;
        r += stride) {
-    scalar_t* out_row = out + r * out_row_stride;
-    const int64_t* idx_row = index + r * idx_row_stride;
-    const scalar_t* src_row = src + r * src_row_stride;
-    for (int64_t k = 0; k < index_dim_size; ++k) {
-      const int64_t dst = idx_row[k];
-      CUDA_KERNEL_ASSERT(dst >= 0 && dst < self_dim_size);
-      if constexpr (Accumulate) {
-        using acc_t = at::opmath_type<scalar_t>;
-        out_row[dst] = static_cast<scalar_t>(
-            static_cast<acc_t>(out_row[dst]) + static_cast<acc_t>(src_row[k]));
-      } else {
-        out_row[dst] = src_row[k];
-      }
-    }
+    scatter_deterministic_one_slice<scalar_t, Accumulate>(
+        out + r * out_row_stride,
+        /*out_dim_stride=*/1,
+        index + r * idx_row_stride,
+        /*idx_dim_stride=*/1,
+        src + r * src_row_stride,
+        /*src_dim_stride=*/1,
+        self_dim_size,
+        index_dim_size);
   }
 }
 
 // General N-D slice-parallel deterministic scatter / scatter_add: each thread
-// owns one independent slice across all dims != dim and loops k = 0..K-1 in order.
+// owns one independent slice across all dims != dim and loops k = 0..K-1 in
+// order.
 template <typename scalar_t, bool Accumulate>
 __global__ void scatter_deterministic_slice_nd_kernel(
     scalar_t* __restrict__ out,
@@ -788,22 +850,15 @@ __global__ void scatter_deterministic_slice_nd_kernel(
       idx_off += coord * meta.idx_strides[d];
       src_off += coord * meta.src_strides[d];
     }
-    scalar_t* out_slice = out + out_off;
-    const int64_t* idx_slice = index + idx_off;
-    const scalar_t* src_slice = src + src_off;
-    for (int64_t k = 0; k < meta.index_dim_size; ++k) {
-      const int64_t dst = idx_slice[k * meta.idx_dim_stride];
-      CUDA_KERNEL_ASSERT(dst >= 0 && dst < meta.self_dim_size);
-      scalar_t* dst_ptr = out_slice + dst * meta.out_dim_stride;
-      if constexpr (Accumulate) {
-        using acc_t = at::opmath_type<scalar_t>;
-        *dst_ptr = static_cast<scalar_t>(
-            static_cast<acc_t>(*dst_ptr) +
-            static_cast<acc_t>(src_slice[k * meta.src_dim_stride]));
-      } else {
-        *dst_ptr = src_slice[k * meta.src_dim_stride];
-      }
-    }
+    scatter_deterministic_one_slice<scalar_t, Accumulate>(
+        out + out_off,
+        meta.out_dim_stride,
+        index + idx_off,
+        meta.idx_dim_stride,
+        src + src_off,
+        meta.src_dim_stride,
+        meta.self_dim_size,
+        meta.index_dim_size);
   }
 }
 
@@ -822,9 +877,8 @@ void launch_scatter_deterministic_slice(
       std::min<int64_t>((num_slices + BLOCK - 1) / BLOCK, 65535));
   const auto stream = at::cuda::getCurrentCUDAStream();
 
-  const bool fast_2d_lastdim =
-      ndim == 2 && dim == 1 &&
-      self.stride(1) == 1 && index.stride(1) == 1 && src.stride(1) == 1;
+  const bool fast_2d_lastdim = ndim == 2 && dim == 1 && self.stride(1) == 1 &&
+      index.stride(1) == 1 && src.stride(1) == 1;
 
   ScatterSliceMeta meta{};
   if (!fast_2d_lastdim) {
@@ -893,27 +947,19 @@ void launch_scatter_deterministic_slice(
 
 } // namespace
 
-void scatter_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
-  if (globalContext().deterministicAlgorithms()) {
-    launch_scatter_deterministic_slice</*Accumulate=*/false>(self, dim, index, src);
-    return;
+void scatter_deterministic_slice_cuda_kernel(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src,
+    bool accumulate) {
+  if (accumulate) {
+    launch_scatter_deterministic_slice</*Accumulate=*/true>(
+        self, dim, index, src);
+  } else {
+    launch_scatter_deterministic_slice</*Accumulate=*/false>(
+        self, dim, index, src);
   }
-  // When indices are not unique, the behavior is non-deterministic
-  globalContext().alertNotDeterministic("scatter_cuda_");
-  cuda_scatter_gather_base_kernel<>()(
-    self, dim, index, src,
-    "scatter_cuda_", tensor_assign);
-}
-
-void scatter_add_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
-  if (globalContext().deterministicAlgorithms() &&
-      !at::isIntegralType(self.scalar_type(), /*includeBool=*/true)) {
-    launch_scatter_deterministic_slice</*Accumulate=*/true>(self, dim, index, src);
-    return;
-  }
-  cuda_scatter_gather_base_kernel</*is_scatter_like=*/true, /*cast_to_opaque=*/false>()(
-    self, dim, index, src,
-    "scatter_add_cuda_", reduce_add);
 }
 
 void scatter_reduce_cuda_kernel(const Tensor& self, const int64_t dim, const Tensor& index,
@@ -986,5 +1032,8 @@ REGISTER_DISPATCH(scatter_add_stub, &scatter_add_cuda_kernel)
 REGISTER_DISPATCH(scatter_reduce_stub, &scatter_reduce_cuda_kernel)
 REGISTER_DISPATCH(scatter_scalar_reduce_stub, &scatter_scalar_reduce_cuda_kernel)
 REGISTER_DISPATCH(scatter_reduce_two_stub, &scatter_reduce_two_cuda_kernel)
+REGISTER_DISPATCH(
+    scatter_deterministic_slice_stub,
+    &scatter_deterministic_slice_cuda_kernel)
 
 } // namespace at::native
