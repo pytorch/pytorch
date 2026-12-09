@@ -2307,6 +2307,9 @@ static bool can_use_deterministic_slice_scatter(
   if (mut_out.device().type() != DeviceType::CUDA) {
     return false;
   }
+
+  // Must match the AT_DISPATCH_* dtype lists in
+  // ScatterGatherKernel.cu:launch_scatter_deterministic_slice.
   const auto st = mut_out.scalar_type();
   const bool supported_fp_or_complex = st == ScalarType::Float ||
       st == ScalarType::Double || st == ScalarType::Half ||
@@ -2322,31 +2325,27 @@ static bool can_use_deterministic_slice_scatter(
       index.scalar_type() != ScalarType::Long) {
     return false;
   }
+
   const int64_t ndim = mut_out.dim();
   if (ndim < 2 || ndim > 12 || index.dim() != ndim || src.dim() != ndim) {
     return false;
   }
+
+  // Per-op K caps independent of slice count so path selection is batch-invariant
+  // for every layout. Half/BFloat16 adds sum duplicates in fp32 (O(K^2)): K <= 16.
   const int64_t k = index.size(dim);
-  if (k <= 0) {
-    return false;
-  }
-  // Largest K where one thread per slice beats _scatter_via_index_put (GB300).
-  // Adds above K = 128 need >= 4096 slices; only dim == 0 checks this, as other
-  // dims' slice count includes the batch size, which must not pick the path.
-  // Half/BFloat16 adds sum duplicates in fp32 in an O(K^2) scan: K <= 16.
-  const int64_t num_slices = index.numel() / k;
   int64_t max_k = 256;
-  if (accumulate && at::isReducedFloatingType(st)) {
-    max_k = 16;
-  } else if (accumulate && (dim != 0 || num_slices < 4096)) {
-    max_k = 128;
+  if (accumulate) {
+    max_k = at::isReducedFloatingType(st) ? 16 : 128;
   }
   if (k > max_k) {
     return false;
   }
+
   if (at::has_internal_overlap(mut_out) != MemOverlap::No) {
     return false;
   }
+
   // Check storage aliasing first so non-overlapping broadcast or sliced
   // src/index tensors (where get_overlap_status returns TooHard) still take
   // the slice-parallel fast path.
@@ -2358,6 +2357,7 @@ static bool can_use_deterministic_slice_scatter(
       at::get_overlap_status(mut_out, index) != MemOverlapStatus::No) {
     return false;
   }
+
   return true;
 }
 
