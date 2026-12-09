@@ -8254,9 +8254,11 @@ def _new_mem_pool(
     the pool's tensors: it delays block reuse by GPU timing, so ranks could
     allocate new segments at different points.
 
-    ``groups`` is fixed for the life of the pool. After group membership
-    changes, joining ranks must create matching pools before any rank allocates
-    from them.
+    ``groups`` is fixed for the life of the pool. ``register_mem_pool`` only
+    validates the group and symmetric setting; requesting ``symm=True`` for
+    a ``symmetric=False`` pool raises. ``deregister_mem_pool`` is a no-op, and
+    ``register_mem_pool`` on another group raises. After group membership changes,
+    joining ranks must create matching pools before any rank allocates from them.
 
     Args:
         groups (list[ProcessGroup]): The groups whose backends use the pool.

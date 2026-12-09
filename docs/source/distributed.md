@@ -647,8 +647,8 @@ With `nccl` and `nccl-lazy`:
   {meth}`~torch.distributed.distributed_c10d.Window.wait_signal` for how signals are counted.
 - **Teardown.** {meth}`~torch.distributed.distributed_c10d.Window.tensor_deregister` only drops the window's
   bookkeeping; the segment stays registered with NCCL until the allocator
-  frees it, and every rank must free its segments in the same order or
-  teardown can hang. To avoid this, register the pool with
+  frees it. Segment window teardown is local; ranks may free segments in
+  different orders after outstanding operations using them finish. Register the pool with
   `backend.register_mem_pool` (either `symm` value) and tear down in this order on every rank:
   synchronize outstanding window work, call `tensor_deregister` on every
   window backed by the pool, call `backend.deregister_mem_pool(pool)`, free
@@ -714,7 +714,7 @@ assert buf[prev_rank * count : (prev_rank + 1) * count].eq(prev_rank).all()
 
 # Collective, stream-ordered (does not block the host).
 win.tensor_deregister()
-# Collective: tear down the segments' NCCL windows before freeing them.
+# Local: tear down the segments' NCCL windows before freeing them.
 backend.deregister_mem_pool(pool)
 del win, src, buf, pool
 dist.destroy_process_group()
