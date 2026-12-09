@@ -6458,14 +6458,20 @@ def _buildEquivalentAffineTransforms3d(device, input_size, output_size, angle_ra
 # end TestNN.test_affine_* helpers
 
 
-# Runs fn and reports whether the NHWC gather kernel of the bilinear backward
-# ran. The ROCm gather tests pin that routing; their tolerances alone do not.
-def _bilinear_backward_runs_nhwc_gather(fn):
+# Runs fn and returns its result and the names of the profiled events, which
+# include the GPU kernels it launched. The ROCm bilinear kernel-path tests pin
+# routing with it; their tolerances alone do not.
+def _run_and_list_gpu_kernels(fn):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         result = fn()
         torch.cuda.synchronize()
-    ran = any("upsample_bilinear2d_backward_gather_nhwc_out_frame" in e.name for e in prof.events())
-    return result, ran
+    return result, [e.name for e in prof.events()]
+
+
+# Runs fn and reports whether the NHWC gather kernel of the bilinear backward ran.
+def _bilinear_backward_runs_nhwc_gather(fn):
+    result, kernels = _run_and_list_gpu_kernels(fn)
+    return result, any("upsample_bilinear2d_backward_gather_nhwc_out_frame" in k for k in kernels)
 
 
 class TestNNDeviceType(NNTestCase):
@@ -9681,6 +9687,29 @@ class TestNNDeviceType(NNTestCase):
         torch._C._nn.upsample_bilinear2d(x, [oh, ow], align_corners, scale, scale, out=out)
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
+    @largeTensorTest("8GB", "cuda")
+    def test_upsamplingBilinear2d_nchw_per_element_int64(self, device):
+        # 8192 * 256 planes of 32x32 is 2^31 outputs, past 32-bit indexing, and
+        # a 32x32 plane is far below the plane-kernel cut on these archs, so the
+        # forward takes the int64 instantiation of the per-element kernel.
+        x = make_tensor((8192, 256, 8, 8), device=device, dtype=torch.half, low=-1, high=1)
+
+        def interpolate(t):
+            return F.interpolate(t, size=(32, 32), mode="bilinear", align_corners=False)
+
+        out, kernels = _run_and_list_gpu_kernels(lambda: interpolate(x))
+        upsample = [k for k in kernels if "upsample_bilinear2d" in k]
+        self.assertTrue(
+            any("upsample_bilinear2d_out_frame_per_element<c10::Half, float, long>" in k for k in upsample),
+            upsample)
+        # A single image takes a 32-bit indexed kernel, which evaluates the same
+        # expressions, so the first and last images must match it exactly.
+        for i in (0, x.size(0) - 1):
+            self.assertEqual(out[i:i + 1], interpolate(x[i:i + 1]), atol=0, rtol=0)
 
     @onlyCUDA
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
