@@ -270,10 +270,8 @@ class XpuProfilerTest(TestCase):
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_xpu_filter_excludes_driver(self):
-        # A fine-grained XPU request must be able to leave XPU_DRIVER out even
-        # when ProfilerActivity.CPU is requested alongside it: the CPU group is
-        # inserted unfiltered, so it must not carry the host-side XPU activity
-        # types itself.
+        # A bare ProfilerActivity.CPU must not add back the XPU_DRIVER records
+        # that the XPU dict leaves out.
         a = torch.rand([8, 16], device="xpu")
         b = torch.rand([16, 32], device="xpu")
         with torch.profiler.profile(
@@ -287,26 +285,16 @@ class XpuProfilerTest(TestCase):
                 },
             ],
         ) as p:
-            result = torch.matmul(a, b)
+            torch.matmul(a, b)
+            torch.xpu.synchronize()
 
-        self.assertTrue(result.numel() > 0)
-
-        with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tmp:
-            p.export_chrome_trace(tmp.name)
-            with open(tmp.name) as f:
-                data = json.load(f)
-
-        count_cats = defaultdict(int)
-        for event in data["traceEvents"]:
-            if event.get("ph") == "X":
-                count_cats[event.get("cat")] += 1
-
+        categories = self.complete_event_categories(self.trace_events(p))
         if Verbose:
-            print(f"{count_cats=}")
+            print(f"{categories = }")
 
-        self.assertIn("kernel", count_cats)
-        self.assertIn("xpu_runtime", count_cats)
-        self.assertNotIn("xpu_driver", count_cats)
+        self.assertIn("kernel", categories)
+        self.assertIn("xpu_runtime", categories)
+        self.assertNotIn("xpu_driver", categories)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_ac2g_flows_end_on_device(self):

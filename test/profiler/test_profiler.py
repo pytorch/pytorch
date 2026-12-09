@@ -70,6 +70,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    set_warn_always_context,
     skipIfCppFakeTensor,
     skipIfRocm,
     skipIfTorchDynamo,
@@ -2461,9 +2462,12 @@ torch.ones(10) * 2
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @parametrize("name", ["XPU_RUNTIME", "XPU_DRIVER"])
-    def test_activity_filter_xpu_host_type_not_in_cpu_group(self, name):
-        """Host-side XPU activity types are requested through ProfilerActivity.XPU."""
-        with self.assertRaisesRegex(RuntimeError, "non-member activity type name"):
+    def test_activity_filter_xpu_host_type_in_cpu_group_deprecated(self, name):
+        """A CPU dict still accepts the host-side XPU types, with a warning."""
+        with (
+            set_warn_always_context(True),
+            self.assertWarnsRegex(UserWarning, "ProfilerActivity.CPU is deprecated"),
+        ):
             with profile(activities=[{ProfilerActivity.CPU: [name]}]):
                 torch.randn(2)
 
