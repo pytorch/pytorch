@@ -1073,8 +1073,9 @@ class Vectorized8 : public Vectorizedi {
         return blend<0x3FFFFFFFFFFFFFFF>(a, b);
       case 63:
         return blend<0x7FFFFFFFFFFFFFFF>(a, b);
+      default:
+        return b;
     }
-    return b;
   }
   static Vectorized<T> loadu(const void* ptr) {
     return _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr));
@@ -1361,7 +1362,7 @@ Vectorized<T> inline int_elementwise_binary_512(
   a.store(values_a.data());
   b.store(values_b.data());
   for (int i = 0; i != Vectorized<T>::size(); i++) {
-    values_a[i] = op(values_a[i], values_b[i]);
+    values_a[i] = static_cast<T>(op(values_a[i], values_b[i]));
   }
   return Vectorized<T>::loadu(values_a.data());
 }
@@ -1609,7 +1610,7 @@ std::
     return _mm512_cvtepu8_epi32(
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
   } else {
-    auto a = Vectorized<uint8_t>::loadu(ptr, count);
+    auto a = Vectorized<uint8_t>::loadu(ptr, static_cast<uint8_t>(count));
     return _mm512_cvtepu8_epi32(_mm512_castsi512_si128(a));
   }
 }

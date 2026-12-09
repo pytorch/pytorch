@@ -4,9 +4,11 @@
 // NCCLCachingAllocatorHook: a process-wide singleton that watches allocator
 // SEGMENT_ALLOC/SEGMENT_FREE trace events and forwards them to every
 // registered ProcessGroupNCCL as register_address/deregister_address, so
-// segments from the NCCL mempool are registered with each communicator
-// (ncclCommRegister eagerly; the collective NCCL_WIN_COLL_SYMMETRIC window
-// registration happens lazily via ensureSegmentWindow).
+// segments of private MemPools are registered with each communicator
+// (ncclCommRegister, plus the collective NCCL_WIN_COLL_SYMMETRIC window for new
+// segments of a pool registered with register_mem_pool(symm=True)).
+// Default-pool segments are registered only with
+// TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK=1.
 
 #pragma once
 
