@@ -326,7 +326,12 @@ class CUDAGraphTreeAllocatorInterface(GraphTreeAllocatorInterface):
 
 class XPUGraphTreeGraphInterface(GraphTreeGraphInterface):
     def create_graph(self, *, num_generators: int = 0) -> GraphTreeGraph:
-        return torch.xpu.XPUGraph()
+        from torch._inductor import config
+
+        return torch.xpu.XPUGraph(
+            keep_graph=config.cudagraph_keep_graph,
+            num_rng_states=max(8, 1 + num_generators),
+        )
 
     def create_stream(self, device_index: int) -> torch.xpu.Stream:
         return torch.xpu.Stream(device=device_index)
