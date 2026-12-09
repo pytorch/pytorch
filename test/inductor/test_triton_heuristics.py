@@ -982,7 +982,7 @@ class TestTritonHeuristics(TestCase):
                     "max_autotune": max_autotune,
                     "reduction_hint": ReductionHint.OUTER,
                     "deterministic": deterministic,
-                    "enable_experimental_large_output_outer_reductions": enabled,
+                    "large_output_outer_plan": enabled,
                 },
                 triton_meta={"device": self._fake_cuda_device_properties(major=major)},
             )
@@ -992,12 +992,6 @@ class TestTritonHeuristics(TestCase):
 
         self.assertIn(candidate, config_set())
         self.assertNotIn(candidate, config_set(enabled=False))
-        with config.patch(
-            {
-                "triton.enable_experimental_large_output_outer_reductions": True,
-            }
-        ):
-            self.assertNotIn(candidate, config_set(enabled=False))
         self.assertNotIn(candidate, config_set(deterministic=True))
         self.assertNotIn(candidate, config_set(max_autotune=False))
         self.assertNotIn(candidate, config_set(major=9))
