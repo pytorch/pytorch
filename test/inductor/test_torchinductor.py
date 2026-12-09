@@ -10370,7 +10370,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     def test_stack_inputs_share_math(self):
         # A cat whose inputs are all size-1 and read the same memory reads them
         # unmasked, so the inputs of one [cos, -sin, sin, cos] stack share its
-        # loads, cos and sin. Flux's 3D RoPE cats 3 such stacks.
+        # loads, cos and sin. A 3-axis RoPE cats 3 such stacks.
         def rope(angle):
             stacked = torch.stack(
                 [angle.cos(), -angle.sin(), angle.sin(), angle.cos()], -1
@@ -10412,6 +10412,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         pos = torch.randn(64, 3, device=self.device) * 8
         omega = torch.rand(64, device=self.device)
+
         cases = (
             (rope_1d, {"cos": 1, "sin": 1, "load": 2}),
             (rope_3d, {"cos": 3, "sin": 3, "load": 6}),
@@ -10421,6 +10422,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             (offset_slices, {"exp": 1, "sin": 1, "load": 1}),
             (mixed_sizes, {"exp": 1, "sin": 1, "load": 4}),
         )
+
         for fn, op_counts in cases:
             with self.subTest(fn.__name__):
                 compiled = torch.compile(fn, fullgraph=True)

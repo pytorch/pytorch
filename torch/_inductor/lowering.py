@@ -2062,16 +2062,19 @@ def pointwise_cat(inputs, dim=0):
     # dim, so it can be read there without a mask. If all inputs make the same
     # direct loads, every element needs them: read unmasked, CSE shares them and
     # their math. Triton only: other backends run only the selected masked body.
-    read_unmasked = is_triton(inputs[0]) and all(
+    all_size_one = is_triton(inputs[0]) and all(
         V.graph.sizevars.statically_known_equals(inp.get_size()[dim], 1)
         for inp in inputs
     )
-    if read_unmasked:
+    read_unmasked = False
+
+    if all_size_one:
         # Trace every input on inputs[0]'s size, as inner_fn reads them, so sizes
         # spelled differently (s // 2 and (s + 1) // 2) still give equal reads.
         ranges = inputs[0].get_size()
         with patch.object(ir.FlexibleLayout, "allow_indexing", True):
             first_reads = extract_read_writes(inputs_loaders[0], ranges).reads
+
             # Only direct loads: a StarDep has no index, and a gather's index is
             # named by trace order (tmp3), so equal reads may load other addresses.
             read_unmasked = all(
@@ -2678,10 +2681,9 @@ def cat(inputs, dim=0):
 
         return count
 
-    # TODO: pointwise_cat runs every input's math at each output element; only
-    # stacks whose inputs read the same memory share it. For large multi-axis
-    # concatenations of independent stacks, ConcatKernel avoids redundant compute,
-    # while small tensors prefer one fused kernel; choosing needs a size-aware cost model.
+    # TODO: pointwise_cat runs every input's math at each output element (Triton).
+    # ConcatKernel runs it once per input: ~2x faster at 16k rows, ~2.4x slower at 64
+    # (3 kernels). Choosing between them needs a size-aware cost model.
 
     # as inputs increase, possibility for register spilling also increases.
     # Past a certain threshold we only fuse if the input kernels are simple.
