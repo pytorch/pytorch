@@ -7,6 +7,8 @@ endif(MSVC)
 list(APPEND ATen_CPU_TEST_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/Dict_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/MaybeOwned_test.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/accelerator_blob_hooks_default_test.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/accelerator_blob_hooks_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/accelerator_event_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/accelerator_graph_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/apply_utils_test.cpp

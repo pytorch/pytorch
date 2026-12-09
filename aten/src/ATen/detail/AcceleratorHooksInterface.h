@@ -1,13 +1,37 @@
 #pragma once
 
 #include <ATen/core/Generator.h>
+#include <ATen/core/TensorBase.h>
 
 #include <c10/core/Allocator.h>
 #include <c10/core/Device.h>
 #include <c10/core/Stream.h>
+#include <c10/core/TensorOptions.h>
+#include <c10/util/OptionalArrayRef.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
 
 namespace at {
+
+namespace detail {
+
+// Generic at::from_blob() construction (plain StorageImpl + TensorImpl), and
+// the default of AcceleratorHooksInterface::fromBlob(). Defined in
+// ATen/templates/Functions.cpp.
+TORCH_API TensorBase make_tensor_from_blob(
+    c10::DataPtr&& data_ptr,
+    std::size_t size_bytes,
+    IntArrayRef sizes,
+    OptionalIntArrayRef strides,
+    std::optional<int64_t> storage_offset,
+    const TensorOptions& options,
+    bool resizeable,
+    c10::Allocator* allocator);
+
+} // namespace detail
 
 // AcceleratorHooksInterface is a shared interface provided by all
 // accelerators to allow generic code.
@@ -87,6 +111,40 @@ struct TORCH_API AcceleratorHooksInterface {
   virtual Generator getNewGenerator(
       [[maybe_unused]] DeviceIndex device_index = -1) const {
     TORCH_CHECK(false, "Backend doesn`t support getNewGenerator()");
+  }
+
+  // fromBlob() and toBlob() are where a tensor enters (at::from_blob, DLPack
+  // import) and leaves (DLPack export) as an external buffer. Backends whose
+  // tensors are more than a plain strided buffer (custom TensorImpl, internal
+  // memory layouts) override them; the defaults are the generic behavior.
+
+  // May return a TensorImpl/StorageImpl subclass, but must honor every
+  // argument the way the default does.
+  virtual TensorBase fromBlob(
+      c10::DataPtr&& data_ptr,
+      std::size_t size_bytes,
+      IntArrayRef sizes,
+      OptionalIntArrayRef strides,
+      std::optional<int64_t> storage_offset,
+      const TensorOptions& options,
+      bool resizeable,
+      c10::Allocator* allocator) const {
+    return detail::make_tensor_from_blob(
+        std::move(data_ptr),
+        size_bytes,
+        sizes,
+        strides,
+        storage_offset,
+        options,
+        resizeable,
+        allocator);
+  }
+
+  // Returns a tensor whose data pointer, sizes and strides fully describe its
+  // contents, e.g. a copy out of an internal layout, or throws. Non-owning
+  // exports cannot keep a new tensor alive and only accept `src` back.
+  virtual TensorBase toBlob(const TensorBase& src) const {
+    return src;
   }
 };
 
