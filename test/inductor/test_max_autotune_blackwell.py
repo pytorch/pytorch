@@ -6,8 +6,8 @@ import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor import config
 from torch._inductor.autows_utils import (
-    has_autows_clc,
     has_meta_ws,
+    has_tile_prefetch_depth,
     has_two_ctas,
     meta_ws_enabled,
 )
@@ -210,7 +210,7 @@ class TestMaxAutotuneBlackwell(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @unittest.skipIf(not has_meta_ws(), "Needs Meta Triton autoWS")
-    @unittest.skipIf(not has_autows_clc(), "Needs Triton's AutoWS CLC fixes")
+    @unittest.skipIf(not has_tile_prefetch_depth(), "Needs autoWS tile_prefetch_depth")
     @parametrize(
         "two_ctas,tma_store,op_name",
         (
@@ -223,8 +223,8 @@ class TestMaxAutotuneBlackwell(TestCase):
     def test_blackwell_persistent_tma_clc_tile_schedule(
         self, two_ctas, tma_store, op_name
     ):
-        # With CLC on (2-CTA needs its own flag), the autoWS template's tile
-        # loop is a CLC while loop over a grid of all tiles, with the tile-id
+        # With CLC on, the autoWS template's tile loop is a CLC while loop over
+        # a grid of all tiles (1-CTA and 2-CTA configs alike), with the tile-id
         # prefetch depth, and the result matches eager, with and without the
         # TMA store epilogue (only the TMA store offers 2-CTA configs). The
         # shape has more tiles than SMs for every config (one wave keeps the
@@ -248,7 +248,6 @@ class TestMaxAutotuneBlackwell(TestCase):
                 "triton.enable_template_tma_store": tma_store,
                 "triton.enable_host_side_tma": False,
                 "triton.blackwell_persistent_clc": True,
-                "triton.blackwell_persistent_clc_two_ctas": two_ctas,
                 "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
                 "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
                 "test_configs.autotune_choice_desc_regex": (
@@ -1743,16 +1742,12 @@ class TestBlackwellAutoWSConfigs(TestCase):
     @parametrize("enabled", (False, True))
     @parametrize("two_ctas", (False, True))
     @parametrize("k", (64, 4096))
-    @parametrize("two_ctas_enabled", (False, True))
     @parametrize("op_name", ("mm", "scaled_mm"))
     @parametrize("has_clc", (False, True))
-    def test_clc_tile_schedule(
-        self, enabled, two_ctas, k, two_ctas_enabled, op_name, has_clc
-    ):
-        # CLC is on by default for 1-CTA configs and needs its own flag for
-        # 2-CTA configs. It is autoWS-only and mm/addmm-only, needs Triton's
-        # AutoWS CLC fixes and a multi-tile K loop, and its configs get the
-        # tile-id prefetch depth.
+    def test_clc_tile_schedule(self, enabled, two_ctas, k, op_name, has_clc):
+        # CLC is autoWS-only and mm/addmm-only, applies to 1-CTA and 2-CTA
+        # configs alike, needs autoWS loops that take a tile-id prefetch depth
+        # and a multi-tile K loop, and its configs get that depth.
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -1773,13 +1768,12 @@ class TestBlackwellAutoWSConfigs(TestCase):
             config.patch(
                 {
                     "triton.blackwell_persistent_clc": enabled,
-                    "triton.blackwell_persistent_clc_two_ctas": two_ctas_enabled,
                     "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
                 }
             ),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
             mock.patch(
-                "torch._inductor.heuristics.template.triton.has_autows_clc",
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
                 return_value=has_clc,
             ),
             mock.patch.object(
@@ -1803,13 +1797,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
         ):
             heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
             configs = list(heuristic._get_template_configs_impl(kernel_inputs, op_name))
-        expected = (
-            enabled
-            and (two_ctas_enabled or not two_ctas)
-            and has_clc
-            and op_name == "mm"
-            and k > 64
-        )
+        expected = enabled and has_clc and op_name == "mm" and k > 64
         self.assertEqual(len(configs), 1)
         self.assertEqual(configs[0]["USE_CLC"], expected)
         self.assertEqual(configs[0]["TILE_PREFETCH_DEPTH"], 4 if expected else 1)
@@ -1845,15 +1833,10 @@ class TestBlackwellAutoWSConfigs(TestCase):
             "TWO_CTAS": two_ctas,
         }
         with (
-            config.patch(
-                {
-                    "triton.blackwell_persistent_clc": True,
-                    "triton.blackwell_persistent_clc_two_ctas": True,
-                }
-            ),
+            config.patch({"triton.blackwell_persistent_clc": True}),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
             mock.patch(
-                "torch._inductor.heuristics.template.triton.has_autows_clc",
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
                 return_value=True,
             ),
             mock.patch(
@@ -1910,7 +1893,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
             config.patch({"triton.blackwell_persistent_clc": True}),
             mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
             mock.patch(
-                "torch._inductor.heuristics.template.triton.has_autows_clc",
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
                 return_value=True,
             ),
             mock.patch.object(
