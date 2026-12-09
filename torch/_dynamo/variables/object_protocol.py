@@ -506,6 +506,11 @@ def pycallable_check(obj_type: type) -> bool:
     return type_implements_tp_call(obj_type)
 
 
+def wrapper_check(obj_type: type) -> bool:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1306
+    return obj_type is types.MethodWrapperType
+
+
 def pyiter_send(
     tx: "InstructionTranslatorBase", iter_: VariableTracker, arg: VariableTracker
 ) -> VariableTracker:
