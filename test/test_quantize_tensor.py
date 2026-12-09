@@ -7,8 +7,8 @@ import torch
 from torch.nn import functional as F
 from torch.nn.functional import SwizzleType
 from torch.testing._internal.common_cuda import (
-    IS_SM10X,
     PLATFORM_SUPPORTS_MX_GEMM,
+    PLATFORM_SUPPORTS_MXFP4_GEMM,
     PLATFORM_SUPPORTS_MXFP8_CAST,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -28,7 +28,6 @@ from torch.testing._internal.common_quantized import (
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
-    IS_WINDOWS,
     parametrize,
     run_tests,
     skipIfNoCuteDSL,
@@ -1539,10 +1538,8 @@ class TestMXFPReferenceNumerics(TestCase):
         # Copy-pasted from the MXFP8 test instead of parametrized for simplicity.
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("MXFP cast is not implemented on this platform")
-        if TEST_WITH_ROCM or not PLATFORM_SUPPORTS_MX_GEMM:
-            self.skipTest("requires NVIDIA MX GEMM with SWIZZLE_32_4_4 support")
-        if IS_WINDOWS or "USE_MSLK" not in torch.__config__.show() or not IS_SM10X:
-            self.skipTest("MXFP4 scaled_mm requires MSLK on NVIDIA SM10x")
+        if TEST_WITH_ROCM or not PLATFORM_SUPPORTS_MXFP4_GEMM:
+            self.skipTest("requires NVIDIA MXFP4 GEMM with SWIZZLE_32_4_4 support")
         mat_a = torch.randn((128, 256), dtype=torch.bfloat16, device=device)
         mat_b = torch.randn((256, 192), dtype=torch.bfloat16, device=device)
         swizzle = SwizzleType.SWIZZLE_32_4_4
