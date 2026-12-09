@@ -125,9 +125,12 @@ def with_comms(func=None, init_rpc=True, backend="nccl"):
                 backend_name = self.backend(device_type)
             except ValueError:
                 sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
-        if backend_name != dist.Backend.GLOO:
+            # The mapped backend may also be missing from this build. Check it here
+            # rather than in init_pg so the variant is skipped; callers without a
+            # device_type keep init_pg's error, which is their admission contract.
             if not dist.is_backend_available(backend_name):
                 sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
+        if backend_name != dist.Backend.GLOO:
             # Count the devices of the test's own type: torch.accelerator reports
             # PrivateUse1 whenever it is registered, which is the wrong count for
             # a CUDA or XPU variant on a host that registers both.
