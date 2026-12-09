@@ -7241,6 +7241,27 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(normal_lookup(x), torch.tensor(3.0))
         self.assertEqual(direct_descriptor_call(x), torch.tensor(10.0))
 
+    def test_type_method_metaclass_shadow(self):
+        # A metaclass override that is not a plain function must not fall back
+        # to type.__instancecheck__ / type.__subclasscheck__.
+        class Meta(type):
+            @functools.lru_cache  # noqa: B019
+            def __instancecheck__(cls, inst):
+                return "meta-instancecheck"
+
+            @functools.lru_cache  # noqa: B019
+            def __subclasscheck__(cls, sub):
+                return "meta-subclasscheck"
+
+        class Foo(metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + 1, Foo.__instancecheck__(3), Foo.__subclasscheck__(int)
+
+        x = torch.tensor(1.0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
     def test_member_descriptor_isinstance_on_class(self):
         class A:
             __slots__ = ("x",)

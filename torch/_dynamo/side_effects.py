@@ -914,15 +914,9 @@ class SideEffects:
             # TODO(anijain2305) - Is it possible to remove this specialization?
             obj = nn_module_new(user_cls)
         else:
-            base_cls: Any
-            if isinstance(base_cls_vt, variables.BuiltinVariable):
-                base_cls = base_cls_vt.fn
-            elif isinstance(base_cls_vt, variables.TypeVariable):
-                base_cls = base_cls_vt._fn
-            elif isinstance(base_cls_vt, variables.UserDefinedClassVariable):
-                base_cls = base_cls_vt.value
-            else:
+            if not isinstance(base_cls_vt, variables.TypeVariable):
                 raise RuntimeError(f"Unexpected base_cls_vt {base_cls_vt}")
+            base_cls = base_cls_vt.as_python_constant()
 
             if not variables.UserDefinedClassVariable.is_supported_new_method(
                 base_cls.__new__
