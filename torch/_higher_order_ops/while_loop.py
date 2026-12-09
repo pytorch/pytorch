@@ -775,10 +775,23 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         carries, additional_inputs = split_into_chunks(
             carries_and_inputs, [num_carried_inputs, num_additional_inputs]
         )
+
+        # A zero-iteration stack contains the initial carries as a placeholder,
+        # so its length alone cannot tell backward whether the body ran.
+        def cond_with_marker(body_ran, *args):
+            return cond_fn(*args)
+
+        def body_with_marker(body_ran, *args):
+            return (torch.ones_like(body_ran), *body_fn(*args))
+
         with torch._C._AutoDispatchBelowAutograd():
-            fw_outputs = while_loop_stack_output_op(
-                cond_fn, body_fn, carries, additional_inputs
+            body_ran, *fw_outputs = while_loop_stack_output_op(
+                cond_with_marker,
+                body_with_marker,
+                (torch.zeros((), dtype=torch.bool), *carries),
+                additional_inputs,
             )
+        ctx.body_ran = body_ran[-1]
 
         if hasattr(ctx, "fw_cond_fn"):
             raise AssertionError("ctx already has fw_cond_fn attribute")
@@ -888,6 +901,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 init_grad_additional_inputs,
                 ctx.fw_outputs,
                 ctx.additional_inputs,
+                ctx.body_ran,
             )
         )
 
@@ -898,13 +912,13 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 grad_additional_inputs,
                 fw_carries,
                 additional_inputs,
+                body_ran,
             ) = pytree.tree_unflatten(flat_args, spec)
             if not isinstance(fw_carries[0], torch.Tensor):
                 raise AssertionError(
                     f"expected fw_carries[0] to be torch.Tensor, got {type(fw_carries[0])}"
                 )
-            # excluding the last iteration's output
-            return idx < fw_carries[0].size(0)
+            return (idx < fw_carries[0].size(0)) & body_ran
 
         def body_fn(*flat_args):
             (
@@ -913,6 +927,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 grad_additional_inputs,
                 fw_carries,
                 additional_inputs,
+                _,
             ) = pytree.tree_unflatten(flat_args, spec)
             reversed_idx = fw_carries[0].size(0) - idx - 1
             selected_fw_carries = [
@@ -949,6 +964,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             *init_grad_additional_inputs,
             *fw_carries,
             *ctx.additional_inputs,
+            ctx.body_ran,
         )
 
         cond_gm = materialize_as_graph(
@@ -981,7 +997,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                     *init_grad_carries,
                     *init_grad_additional_inputs,
                 ),
-                (*fw_carries, *ctx.additional_inputs),
+                (*fw_carries, *ctx.additional_inputs, ctx.body_ran),
             )
         _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
             bw_outs, [1, len(init_grad_carries), len(init_grad_additional_inputs)]
