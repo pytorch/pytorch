@@ -408,11 +408,16 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         )
     )
 
+    # With out_dtype, ATen and bmm_template are tested (test_triton_bmm_out_dtype).
+    # The templates below are not, so they skip out_dtype, as in tuned_mm.
+
     # The shared-A specialisation carries an extra BLOCK_Q dimension that the
     # shared mm config heuristics do not know about, so its choices are added
     # directly here. They autotune against aten and the stock template as usual.
-    if use_triton_template(layout, check_max_autotune=False) and _use_bmm_shared_a(
-        mat1, mat2, layout
+    if (
+        out_dtype is None
+        and use_triton_template(layout, check_max_autotune=False)
+        and _use_bmm_shared_a(mat1, mat2, layout)
     ):
         log.info(
             "bmm_shared_a: offering specialised choices for bmm batch=%s m=%s n=%s k=%s",
@@ -431,7 +436,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     _, is_nonzero = _is_static_problem(layout)
     batch_stride_largest_or_zero = is_batch_stride_largest_or_zero(mat1, mat2, layout)
     if (
-        batch_stride_largest_or_zero
+        out_dtype is None
+        and batch_stride_largest_or_zero
         and is_nonzero
         and use_cutlass_template(layout, m, n, k)
         and _use_cutlass_for_op(name)
@@ -442,7 +448,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             choices, layout, kernel_inputs.nodes()
         )  # type: ignore[arg-type]
 
-    if use_cpp_bmm_template(layout, mat1, mat2):
+    if out_dtype is None and use_cpp_bmm_template(layout, mat1, mat2):
         from ..codegen.cpp_bmm_template import CppBmmTemplate
 
         CppBmmTemplate.add_choices(
@@ -451,10 +457,14 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             kernel_inputs.nodes(),
         )
 
-    if use_ck_gemm_template(layout, m, n, k):
+    if out_dtype is None and use_ck_gemm_template(layout, m, n, k):
         CKGemmTemplate.add_ck_gemm_choices(choices, layout, kernel_inputs.nodes())
 
-    if is_nonzero and use_nv_universal_gemm_template(layout, m, n, k, mat1, mat2):
+    if (
+        out_dtype is None
+        and is_nonzero
+        and use_nv_universal_gemm_template(layout, m, n, k, mat1, mat2)
+    ):
         from ..codegen.nv_universal_gemm import add_nv_universal_gemm_choices
 
         add_nv_universal_gemm_choices(choices, layout, kernel_inputs)
