@@ -512,8 +512,8 @@ static Conv1dKernel conv1d_pick_kernel(const Tensor& input,
                                        int64_t dilation,
                                        int64_t groups) {
   using namespace mps;
-  // matmul2d on M1/M2 misreads operands whose row stride exceeds this many elements.
-  constexpr int64_t kPreApple9MppMaxStride = std::numeric_limits<uint16_t>::max();
+  // matmul2d on M1/M2 and on macOS 26.2 misreads operands whose row stride exceeds this many elements.
+  constexpr int64_t kMppMaxStride = std::numeric_limits<uint16_t>::max();
   const auto channels = input.size(1);
   const auto length = input.size(3);
   const auto channels_per_group = weight.size(1);
@@ -551,9 +551,14 @@ static Conv1dKernel conv1d_pick_kernel(const Tensor& input,
   // Largest operand row stride: input (NCL row or NLC position step) versus weight row.
   const auto operand_stride =
       std::max(nlc ? conv_stride * channels : length + padding, (merged ? kernel_size : 1) * channels_per_group);
-  if (!is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS) && operand_stride > kPreApple9MppMaxStride) {
+  if (!is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS) && operand_stride > kMppMaxStride) {
     return Conv1dKernel::Conv3d;
   }
+  TORCH_CHECK(operand_stride <= kMppMaxStride || is_macos_at_least(MacOSVersion::MACOS_26_3),
+              "conv1d on MPS would return incorrect results for this input on macOS 26.2 because of a bug in Apple's "
+              "Metal framework (matmul2d with a row stride of ",
+              operand_stride,
+              " > 65535 elements). Update to macOS 26.3 or newer to run this convolution on MPS.");
   return merged ? Conv1dKernel::MppNlcMerged : nlc ? Conv1dKernel::MppNlc : Conv1dKernel::MppNcl;
 }
 
