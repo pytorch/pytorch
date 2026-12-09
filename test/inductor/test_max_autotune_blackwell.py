@@ -3501,13 +3501,16 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         tol=0,
         dynamic_batch=False,
         dynamic_m=False,
+        extra_configs=(),
+        fused_ms=None,
         **patches,
     ):
-        """Run fn on a (B, M, K) @ (B, K, N) bmm with only test_config and its
-        num_stages - 1 twin as choices, keeping every fusion the gates allow, and
-        compare against eager. extra_input adds a third input, of shape
-        (B, M, N) or the given shape. Returns the generated kernel names and the
-        code."""
+        """Run fn on a (B, M, K) @ (B, K, N) bmm with only test_config, its
+        num_stages - 1 twin and extra_configs as choices, keeping every fusion
+        the gates allow, and compare against eager. extra_input adds a third
+        input, of shape (B, M, N) or the given shape. fused_ms(code) times a
+        fused kernel from its source (0 by default). Returns the generated
+        kernel names and the code."""
         # Small integers make the bmm and the sums exact, so results don't
         # depend on summation order and must match eager bitwise.
         a = torch.randint(-1, 2, (B, M, K), device=GPU_TYPE).to(torch.bfloat16)
@@ -3521,7 +3524,15 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             # Epilogues are only benchmarked, and so reductions only fused,
             # when autotuning has more than one choice.
             dataclasses.replace(test_config, num_stages=test_config.num_stages - 1),
+            *extra_configs,
         ]
+
+        def benchmark_codegened_module(self, mod, *args, **kwargs):
+            if fused_ms is None:
+                return 0.0, ""
+            with open(mod.__file__) as f:
+                return fused_ms(f.read()), ""
+
         with (
             config.patch(
                 {
@@ -3539,7 +3550,7 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
                 CUDABlackwellBMMTemplateConfigHeuristic, "bmm_configs", configs
             ),
             mock.patch.object(
-                Scheduler, "benchmark_codegened_module", return_value=(0.0, "")
+                Scheduler, "benchmark_codegened_module", benchmark_codegened_module
             ),
             # Unfused kernels take 1 ms, so the nodes that run after a fused
             # kernel cost no more than the unfused epilogue they replace (real
@@ -3710,6 +3721,41 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         )
         self.assertTrue(any(k.startswith("triton_tem_fused") for k in kernels), kernels)
         FileCheck().check("two_ctas=True").run(code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device() or not meta_ws_enabled(),
+        "Need Blackwell with device-side TMA support and meta WS (2-CTA)",
+    )
+    def test_blackwell_bmm_reduction_epilogue_falls_back_from_failed_candidate(self):
+        """When every benchmarked fused candidate fails (here the 2-CTA one,
+        timed inf as when it spills registers), the fastest 1-CTA choice that
+        hosts the reduction epilogue is benchmarked once instead, and the
+        fusion is kept rather than dropped."""
+        orig_choice_timings = MultiTemplateBuffer.choice_timings
+
+        def choice_timings(self, hint_override=None):
+            # Rank the 2-CTA choices first.
+            timings = orig_choice_timings(self, hint_override)
+            two_ctas = [c for c in timings if c.output_two_ctas]
+            return dict.fromkeys([*two_ctas, *timings], 1.0)
+
+        with mock.patch.object(MultiTemplateBuffer, "choice_timings", choice_timings):
+            kernels, code = self._run_bmm_reduction(
+                self.BMM_OPS["row_sum"],
+                64,
+                176,
+                64,
+                128,
+                BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),
+                extra_configs=(BlackwellBMMConfig(128, 128, 64, 3, 8),),
+                fused_ms=lambda src: (
+                    float("inf") if "TWO_CTAS : tl.constexpr = True" in src else 0.0
+                ),
+                **{"triton.enable_template_tma_store": True},
+            )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        FileCheck().check("TWO_CTAS : tl.constexpr = False").run(code)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
