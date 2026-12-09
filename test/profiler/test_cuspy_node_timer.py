@@ -363,7 +363,16 @@ class TestCuspyNodeTimerCUDA(TestCase):
         from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
 
         from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
 
+        # CUPTI 13.5.76 (CUDA 13.5.1) adds a source graph node id to MEMCPY2, so it no
+        # longer exercises the rejection. TODO: remove once the test is updated
+        # (https://github.com/pytorch/pytorch/issues/208933).
+        if int(ActivityKind.MEMCPY2) in SOURCE_GRAPH_NODE_FIELD:
+            self.skipTest(
+                "MEMCPY2 has a source graph node id on this CUPTI, see "
+                "https://github.com/pytorch/pytorch/issues/208933"
+            )
         with self.assertRaisesRegex(ValueError, "key_space='source'"):
             NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
 
