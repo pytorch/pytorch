@@ -5035,6 +5035,8 @@ class CheckFunctionManager:
         save_guards: bool = False,
         strict_error: bool = False,
         guard_build_local_state: Any | None = None,
+        *,
+        skip_caching_precompile_filter: bool = False,
     ) -> None:
         guards = output_graph.guards if output_graph else None
         self._weakrefs: dict[int, ReferenceType[object]] = {}
@@ -5065,8 +5067,14 @@ class CheckFunctionManager:
         if not justknobs_check("pytorch/compiler:guard_nn_modules"):
             log.warning("guard_nn_modules is turned off using justknobs killswitch")
 
+        # Restores pass skip_caching_precompile_filter: the guards were chosen at
+        # save time, and dropping identity guards here would let a call reuse a
+        # graph traced for a different object.
         # TODO Be more explicit about the behavior for the users.
-        if torch._dynamo.config.caching_precompile:
+        if (
+            torch._dynamo.config.caching_precompile
+            and not skip_caching_precompile_filter
+        ):
             _guard_filter_fn = guard_filter_fn or (lambda gs: [True for g in gs])
 
             def guard_filter_fn(guards: Sequence[GuardFilterEntry]) -> Sequence[bool]:
