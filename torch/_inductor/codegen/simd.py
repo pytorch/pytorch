@@ -437,12 +437,51 @@ class IterationRangesEntry(IterationRanges):
         return self.name == other.name
 
 
+def finishes_in_place(node: scheduler.BaseSchedulerNode) -> bool:
+    """Whether the per-tile partials of reduction node, which a template stores
+    at the index of node's output, land in that output's row-major order, so
+    codegen_reduced_buffer can rebind the output to the finished partials: the
+    output must own a contiguous layout at offset 0. For the first stage of a
+    split reduction, the output is its second stage's, whose layout the whole
+    reduction stores with."""
+    buffer = node.node
+    if isinstance(buffer, ir.ComputedBuffer) and buffer._split_size is not None:
+        users = node.get_outputs()[0].users
+        if len(users) != 1 or not isinstance(
+            users[0].node, scheduler.BaseSchedulerNode
+        ):
+            return False
+        buffer = users[0].node.get_outputs()[0].node
+    if not isinstance(buffer, ir.Buffer):
+        return False
+    layout = buffer.get_output_spec()
+    return (
+        type(layout) in (ir.FixedLayout, ir.FlexibleLayout)
+        and layout.is_contiguous()
+        and V.graph.sizevars.statically_known_equals(layout.offset, 0)
+    )
+
+
 def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
-    """Write the wrapper expression reduced, an fp32 tensor, to buffer_name,
-    whose kernel left it unwritten."""
+    """Rebind buffer_name, whose kernel left it unwritten, to the wrapper
+    expression reduced: the finished fp32 partials, in row-major order. See
+    finishes_in_place."""
     buffer = V.graph.get_buffer(buffer_name)
     if not isinstance(buffer, ir.Buffer):
         raise AssertionError(type(buffer))
+    layout = buffer.get_output_spec()
+    if not (
+        type(layout) in (ir.FixedLayout, ir.FlexibleLayout)
+        and layout.is_contiguous()
+        and V.graph.sizevars.statically_known_equals(layout.offset, 0)
+    ):
+        # The partials are in the order of the output's index, so any other
+        # layout would read them in the wrong order. Fail loudly rather than
+        # producing wrong results.
+        raise AssertionError(
+            f"reduction partials can't finish into {type(layout).__name__} "
+            f"{layout} of {buffer_name}"
+        )
 
     # Restore the exact original shape via .view() to handle keepdim
     # and multi-dimensional reductions correctly.
@@ -450,36 +489,13 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
         V.graph.wrapper_code.codegen_python_sizevar(s) for s in buffer.get_layout().size
     ]
     reduced += f".view([{', '.join(final_shape)}])"
-
-    spec = buffer.get_output_spec()
-    owning = type(spec) in (ir.FixedLayout, ir.FlexibleLayout)
-    if owning and buffer.get_layout().is_contiguous():
-        # The workspace tensor is in torch.float, need a cast if the
-        # buffer is not.
-        if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
-            reduced += f".to({buffer_dtype})"
-        V.graph.wrapper_code.writeline(f"{buffer_name} = {reduced}")
-        # mark the buffer as allocated, so we don't try to allocate
-        # it again when it's later used
-        V.graph.wrapper_code.allocated.add(buffer_name)
-    elif owning or isinstance(spec, ir.NonOwningLayout):
-        # reduced is contiguous, so a rebinding would give a buffer with
-        # strides other than its layout's, and for a view into another
-        # buffer's storage (e.g. a cat destination) would leave the
-        # underlying region never written. Write through the buffer instead.
-        # copy_() also handles any dtype conversion from the torch.float
-        # workspace. See https://github.com/pytorch/pytorch/issues/193061
-        V.graph.wrapper_code.codegen_allocation(buffer)
-        V.graph.wrapper_code.writeline(f"{buffer_name}.copy_({reduced})")
-    else:
-        # Rebinding the name silently drops the write for any spec
-        # that must be written through rather than bound (e.g.
-        # MutationLayoutSHOULDREMOVE, CommBufferLayout). Fail loudly
-        # rather than producing wrong results.
-        raise AssertionError(
-            f"unsupported workspace reduction output spec "
-            f"{type(spec).__name__} for {buffer_name}"
-        )
+    # The workspace tensor is in torch.float, need a cast if the buffer is not.
+    if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
+        reduced += f".to({buffer_dtype})"
+    V.graph.wrapper_code.writeline(f"{buffer_name} = {reduced}")
+    # mark the buffer as allocated, so we don't try to allocate
+    # it again when it's later used
+    V.graph.wrapper_code.allocated.add(buffer_name)
 
 
 # Column reductions finish in the wrapper by reducing per-tile partials with
@@ -542,6 +558,7 @@ def template_reduction_axis(
         and unsplit.node.get_reduction_type() in COLUMN_REDUCTION_OPS
         and unsplit.node.get_dtype() in (torch.float32, torch.bfloat16, torch.float16)
         and reads(unsplit, col_major)
+        and finishes_in_place(node)
     ):
         return 1
     return None
