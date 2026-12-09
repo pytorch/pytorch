@@ -56,7 +56,6 @@ from torch.profiler import kineto_available
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     MI300_ARCH,
     parametrize,
     skipIfRocmArch,
@@ -2411,5 +2410,5 @@ instantiate_parametrized_tests(TestSmallBmmTemplate)
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU and is_big_gpu():
+    if HAS_GPU and is_big_gpu():
         run_tests()

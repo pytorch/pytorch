@@ -22,7 +22,6 @@ from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
-    IS_WINDOWS,
     parametrize,
     run_tests,
 )
@@ -592,6 +591,4 @@ instantiate_parametrized_tests(TestDecompOnlyCpu)
 
 
 if __name__ == "__main__":
-    # We don't support torch.compile() on Windows
-    if not IS_WINDOWS:
-        run_tests()
+    run_tests()
