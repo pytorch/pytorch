@@ -709,11 +709,6 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
               self.dtype(),
               " != ",
               other.dtype())
-  TensorArg args[]{{output, "out", 0}, {self, "mat1", 1}, {other, "mat2", 2}};
-  checkAllSameGPU("mm", args);
-
-  TORCH_CHECK(output.is_mps());
-
   // Edge case behaviors must match _int_mm_out_cpu CPU implementation
   // Transpose inputs if needed
   // Outer or inner dimension is 0
@@ -781,11 +776,6 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
                                               Tensor& result,
                                               LinearAlgebraOpType opType) {
   using namespace mps;
-
-  TORCH_CHECK(input.is_mps());
-  TORCH_CHECK(batch1.is_mps());
-  TORCH_CHECK(batch2.is_mps());
-  TORCH_CHECK(result.is_mps());
 
   // Reject what the reference rejects; MPSGraph would abort rather than raise. baddbmm is already
   // covered by its meta function.
@@ -928,11 +918,7 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
                                   Tensor& output) {
   using namespace mps;
 
-  TORCH_CHECK(output.is_mps());
   TORCH_CHECK(self.dim() == 2 && other.dim() == 2, "tensors must be 2-D");
-
-  TensorArg args[]{{output, "out", 0}, {bias, "self", 1}, {self, "mat1", 2}, {other, "mat2", 3}};
-  checkAllSameGPU(__func__, args);
 
   IntArrayRef mat1_sizes = self.sizes();
   IntArrayRef mat2_sizes = other.sizes();
