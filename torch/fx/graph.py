@@ -12,7 +12,6 @@ import math
 import os
 import pprint
 import re
-import struct
 import types
 import typing
 import warnings
@@ -105,9 +104,6 @@ def _register_custom_builtin(name: str, import_str: str, obj: object) -> None:
 
 _register_custom_builtin("inf", "from math import inf", math.inf)
 _register_custom_builtin("nan", "from math import nan", math.nan)
-_register_custom_builtin(
-    "struct_unpack", "from struct import unpack as struct_unpack", struct.unpack
-)
 _register_custom_builtin("NoneType", "NoneType = type(None)", type(None))
 _register_custom_builtin("torch", "import torch", torch)
 _register_custom_builtin("device", "from torch import device", torch.device)
@@ -631,12 +627,6 @@ class CodeGen:
                 cls = arg.__class__
                 clsname = add_global(cls.__name__, cls)
                 return f"{clsname}.{arg.name}"
-            elif isinstance(arg, float) and math.isnan(arg):
-                # repr() loses the sign and payload of a NaN.
-                packed = struct.pack(">d", arg)
-                if packed == struct.pack(">d", math.nan):
-                    return blue("nan")
-                return f"struct_unpack('>d', {packed!r})[0]"
             elif isinstance(arg, complex):
                 if (
                     arg.real == 0.0
