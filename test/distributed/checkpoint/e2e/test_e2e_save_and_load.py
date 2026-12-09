@@ -8,7 +8,6 @@ from io import BytesIO
 from typing import Any
 
 import torch
-
 import torch.distributed as dist
 import torch.distributed.checkpoint as DCP
 import torch.distributed.checkpoint.state_dict_saver as saver
@@ -44,6 +43,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
 )
+from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
@@ -399,7 +399,7 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
                 )
 
 
-class TestCheckpointOrderingAndOverwrite(DTensorContinuousTestBase):
+class TestCheckpointOrdering(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
     world_size = NUM_DEVICES
 
@@ -462,11 +462,18 @@ class TestCheckpointOrderingAndOverwrite(DTensorContinuousTestBase):
         DCP.save(sd, checkpoint_id=self.temp_dir)
         DCP.load(sd, checkpoint_id=self.temp_dir)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(4)
-    @with_comms
+
+class TestCheckpointOverwrite(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.GENERIC
+    world_size = 4
+    device_type = "cpu"
+
+    @classmethod
+    def backend_str(cls, device):
+        return "gloo"
+
     @with_temp_dir
-    def test_overwrite(self, device):
+    def test_overwrite(self):
         t1, t2 = torch.randn(10), torch.randn(10)
         DCP.save({"random": t1}, checkpoint_id=self.temp_dir)
         DCP.save(
@@ -606,7 +613,7 @@ instantiate_device_type_tests(
     allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestCheckpointOrderingAndOverwrite,
+    TestCheckpointOrdering,
     globals(),
     except_for=("cpu",),
     allow_xpu=True,
