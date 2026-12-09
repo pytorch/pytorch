@@ -2746,6 +2746,16 @@ class VariableBuilder:
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
         elif isinstance(value, collections.deque):
+            # A subclass shadowing deque.maxlen would hide the real value from the guard.
+            maxlen_attr = inspect.getattr_static(type(value), "maxlen")
+            if maxlen_attr is not collections.deque.maxlen:
+                unimplemented(
+                    gb_type="deque subclass shadowing maxlen",
+                    context=f"type: {type(value).__name__}",
+                    explanation="The deque subclass defines its own `maxlen`, which "
+                    "hides the deque's real maxlen, so Dynamo cannot guard on it.",
+                    hints=["Don't shadow deque.maxlen in a deque subclass."],
+                )
             self.install_guards(GuardBuilder.TYPE_MATCH)
             self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
             # maxlen is baked into the DequeVariable as a constant, so guard on
@@ -2763,10 +2773,11 @@ class VariableBuilder:
                 )
                 for i in range(collections.deque.__len__(value))
             ]
+            maxlen = collections.deque.maxlen.__get__(value)
             result = UserDefinedDequeVariable(
                 value,
                 items=output,  # type: ignore[arg-type]
-                maxlen=ConstantVariable.create(value.maxlen),
+                maxlen=ConstantVariable.create(maxlen),
                 source=self.source,
             )
             return self.tx.output.side_effects.track_object_existing(

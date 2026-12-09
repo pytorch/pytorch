@@ -1850,18 +1850,63 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         self.state += 1
         return result
 
+    def _copy_deque(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # deque_copy preserves maxlen: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L596-L643
+        return DequeVariable(
+            list(self.items),
+            maxlen=self.maxlen,
+            mutation_type=ValueMutationNew(),
+        )
+
     def copy(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # deque_copy preserves maxlen: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L890
-        return DequeVariable(
-            list(self.items),
-            maxlen=self.maxlen,
-            mutation_type=ValueMutationNew(),
+        return self._copy_deque(tx)
+
+    def reduce(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # deque___reduce___impl. A subclass's reduce state includes its __dict__.
+        if isinstance(self, variables.UserDefinedDequeVariable):
+            unimplemented(
+                gb_type="__reduce__ on a deque subclass",
+                context=f"{self.python_type_name()}.__reduce__",
+                explanation="Dynamo models __reduce__ only for an exact deque. A "
+                "subclass's reduce state includes its instance attributes, so "
+                "copy.deepcopy and pickling of a deque subclass are not traced.",
+                hints=["Deep-copy the deque subclass outside the compiled region."],
+            )
+        if self.maxlen.as_python_constant() is None:
+            ctor_args = TupleVariable([])
+        else:
+            ctor_args = TupleVariable([TupleVariable([]), self.maxlen])
+        return TupleVariable(
+            [
+                VariableTracker.build(tx, collections.deque),
+                ctor_args,
+                ConstantVariable.create(None),
+                self.tp_iter_impl(tx),
+            ]
         )
+
+    def reduce_ex(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # object.__reduce_ex__ takes a C int protocol, then defers to __reduce__.
+        protocol = specialize_symnode(pynumber_index(tx, args[0])).as_python_constant()
+        if not -(2**31) <= protocol < 2**31:
+            msg = "Python int too large to convert to C int"
+            raise_observed_exception(OverflowError, tx, args=[msg])
+        return self.reduce(tx, [], {})
 
     def pop(
         self,
@@ -1975,6 +2020,8 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         "remove": Method(remove),
         "copy": Method(copy),
         "__copy__": Method(copy),
+        "__reduce__": Method(reduce),
+        "__reduce_ex__": Method(reduce_ex),
         "__reversed__": Method(deque_reversed),
     }
 

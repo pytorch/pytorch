@@ -5889,6 +5889,18 @@ class UserDefinedDequeVariable(UserDefinedObjectVariable, DequeVariable):
         # state) in place with the correct semantics.
         return DequeVariable.tp_init_impl(self, tx, args, kwargs)
 
+    def _copy_deque(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # deque_copy calls Py_TYPE(d)(d[, maxlen]) for a subclass and requires a deque back.
+        ctor_args: list[VariableTracker] = [self]
+        if self.maxlen.as_python_constant() is not None:
+            ctor_args.append(self.maxlen)
+        result = self._class_vt(tx).call_function(tx, ctor_args, {})
+        if not issubclass(result.python_type(), collections.deque):
+            name = self.python_type_name()
+            got = result.python_type_name()
+            raise_type_error(tx, f"{name}() must return a deque, not {got}")
+        return result
+
 
 class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
     """

@@ -4450,6 +4450,26 @@
       ]
     }
   ],
+  "GB8287": [
+    {
+      "Gb_type": "__reduce__ on a deque subclass",
+      "Context": "{self.python_type_name()}.__reduce__",
+      "Explanation": "Dynamo models __reduce__ only for an exact deque. A subclass's reduce state includes its instance attributes, so copy.deepcopy and pickling of a deque subclass are not traced.",
+      "Hints": [
+        "Deep-copy the deque subclass outside the compiled region."
+      ]
+    }
+  ],
+  "GB0688": [
+    {
+      "Gb_type": "deque subclass shadowing maxlen",
+      "Context": "type: {type(value).__name__}",
+      "Explanation": "The deque subclass defines its own `maxlen`, which hides the deque's real maxlen, so Dynamo cannot guard on it.",
+      "Hints": [
+        "Don't shadow deque.maxlen in a deque subclass."
+      ]
+    }
+  ],
   "GB7151": [
     {
       "Gb_type": "generator function over a skipped function",

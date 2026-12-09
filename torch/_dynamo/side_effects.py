@@ -193,13 +193,6 @@ def _manual_set_update(set_from: Any, set_to: Any) -> None:
     set.update(set_to, set_from)
 
 
-def _manual_deque_update(deque_from: Any, deque_to: Any) -> None:
-    # Call the deque methods directly, not any overridden subclass methods.
-    # deque_to keeps its (read-only) maxlen, so extend re-applies eviction.
-    collections.deque.clear(deque_to)
-    collections.deque.extend(deque_to, deque_from)
-
-
 _MUTABLE_GETATTRIBUTES: tuple[Any, ...] = (
     object.__getattribute__,
     dict.__getattribute__,
@@ -1937,33 +1930,16 @@ def _codegen_user_defined_deque_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.UserDefinedDequeVariable):
         raise AssertionError(type(var))
-    # Update the deque to the updated items. Be careful in calling the deque
-    # methods and not the overridden methods.
-    varname_map = {}
-    for name in _manual_deque_update.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
+    # Update the deque to the updated items and maxlen. Be careful in calling
+    # the deque methods and not the overridden methods.
+    cg.load_import_from("collections", "deque")
+    cg.load_method("__init__")
     cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["deque_to"]),
-        ]
-    )
-
     cg(var, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["deque_from"]),
-        ]
-    )
-
-    deque_update_insts = bytecode_from_template(
-        _manual_deque_update, varname_map=varname_map
-    )
-
+    cg(var.maxlen)
     ctx.suffixes.append(
         [
-            *deque_update_insts,
+            *create_call_method(3),
             create_instruction("POP_TOP"),
         ]
     )

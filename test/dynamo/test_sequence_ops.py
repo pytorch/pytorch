@@ -592,6 +592,155 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         with self.assertRaises(TypeError):
             d.copy(1)
 
+    @make_dynamo_test
+    def test_deque_subclass_copy(self):
+        import copy
+
+        d = UserDefinedDeque([1, 2])
+        for e in (d.copy(), copy.copy(d)):
+            self.assertIs(type(e), UserDefinedDeque)
+            self.assertEqual(list(e), [1, 2])
+        self.assertEqual(UserDefinedDeque([1], maxlen=3).copy().maxlen, 3)
+        self.assertTrue(UserDefinedDequeCustomInit([1]).copy().inited)
+
+    def test_deque_subclass_copy_input(self):
+        def fn(d):
+            c = d.copy()
+            return type(c), c is d, c.maxlen, list(c)
+
+        d = UserDefinedDeque([1, 2], maxlen=3)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(d)
+        self.assertEqual(res, (UserDefinedDeque, False, 3, [1, 2]))
+
+    def test_deque_subclass_maxlen_survives_reconstruction(self):
+        def copy_fn(d):
+            return d.copy()
+
+        def new_fn():
+            return UserDefinedDeque([1, 2], maxlen=3)
+
+        d = UserDefinedDeque([1, 2], maxlen=3)
+        copied = torch.compile(copy_fn, backend="eager", fullgraph=True)(d)
+        created = torch.compile(new_fn, backend="eager", fullgraph=True)()
+        self.assertIsNot(copied, d)
+        for e in (copied, created):
+            self.assertIs(type(e), UserDefinedDeque)
+            self.assertEqual(e.maxlen, 3)
+            e.extend([9, 10])
+            self.assertEqual(list(e), [2, 9, 10])
+        self.assertEqual(list(d), [1, 2])
+
+    def test_deque_subclass_input_reinit_maxlen(self):
+        def fn(d):
+            d.__init__([7, 8], maxlen=1)
+
+        d = UserDefinedDeque([1, 2], maxlen=3)
+        torch.compile(fn, backend="eager", fullgraph=True)(d)
+        self.assertEqual(d.maxlen, 1)
+        self.assertEqual(list(d), [8])
+
+    def test_deque_subclass_replay_without_collections_import(self):
+        code = """\
+from collections import deque
+
+class D(deque):
+    pass
+
+def fn(d):
+    d.append(3)
+    return d.copy()
+"""
+        ns = {}
+        exec(compile(code, "<test>", "exec"), ns)
+        d = ns["D"]([1, 2], maxlen=3)
+        c = torch.compile(ns["fn"], backend="eager", fullgraph=True)(d)
+        self.assertEqual(list(d), [1, 2, 3])
+        self.assertIs(type(c), ns["D"])
+        self.assertEqual(c.maxlen, 3)
+        self.assertEqual(list(c), [1, 2, 3])
+
+    def test_deque_subclass_copy_new_returns_non_deque(self):
+        class BadDeque(collections.deque):
+            def __new__(cls, *args, **kwargs):
+                return [42]
+
+        def fn(d):
+            try:
+                d.copy()
+            except TypeError as e:
+                return str(e)
+
+        d = collections.deque.__new__(BadDeque)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(d)
+        self.assertEqual(res, "BadDeque() must return a deque, not list")
+
+    @make_dynamo_test
+    def test_deque_reduce(self):
+        cls, args, state, it = collections.deque([1, 2]).__reduce__()
+        self.assertIs(cls, collections.deque)
+        self.assertEqual(args, ())
+        self.assertIsNone(state)
+        self.assertEqual(list(it), [1, 2])
+        _, args, _, it = collections.deque([1, 2, 3], maxlen=2).__reduce_ex__(4)
+        self.assertEqual(args, ((), 2))
+        self.assertEqual(list(it), [2, 3])
+        with self.assertRaisesRegex(TypeError, "cannot be interpreted as an integer"):
+            collections.deque().__reduce_ex__("4")
+        with self.assertRaisesRegex(OverflowError, "convert to C int"):
+            collections.deque().__reduce_ex__(2**40)
+
+    @make_dynamo_test
+    def test_deque_deepcopy(self):
+        import copy
+
+        mut = [10]
+        d = collections.deque([mut], maxlen=3)
+        e = copy.deepcopy(d)
+        self.assertEqual(list(d), list(e))
+        self.assertEqual(e.maxlen, 3)
+        mut[0] = 11
+        self.assertNotEqual(list(d), list(e))
+
+    def test_deque_deepcopy_input(self):
+        import copy
+
+        def fn(d):
+            return copy.deepcopy(d)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        for d in (collections.deque([[1], [2]]), collections.deque([[1]], maxlen=4)):
+            e = opt_fn(d)
+            self.assertEqual(e, d)
+            self.assertEqual(e.maxlen, d.maxlen)
+            self.assertIsNot(e[0], d[0])
+
+    def test_deque_subclass_deepcopy_graph_breaks(self):
+        import copy
+
+        def fn(d):
+            return copy.deepcopy(d)
+
+        d = UserDefinedDeque([[1]], maxlen=3)
+        msg = "__reduce__ on a deque subclass"
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(d)
+
+    def test_deque_subclass_shadowing_maxlen(self):
+        class ShadowingDeque(collections.deque):
+            maxlen = 5
+
+        def fn(d):
+            d.append(9)
+
+        d = ShadowingDeque(range(1, 8))
+        torch.compile(fn, backend="eager")(d)
+        self.assertEqual(list(d), [1, 2, 3, 4, 5, 6, 7, 9])
+        self.assertIsNone(collections.deque.maxlen.__get__(d))
+        torch._dynamo.reset()
+        msg = "deque subclass shadowing maxlen"
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(ShadowingDeque())
+
     # --- deque iterator mutation detection ---
 
     @make_dynamo_test
