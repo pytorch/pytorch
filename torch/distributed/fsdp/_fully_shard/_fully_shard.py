@@ -391,7 +391,8 @@ class FSDPModule:
         unshard, which is useful for CUDA graph capture, at the cost of higher
         memory usage. By default, FSDP frees the unsharded parameter storage
         when resharding, or calls ``AllGather.release_output`` on a
-        parameter-major all-gather output; keeping the storage skips that call.
+        parameter-major all-gather output; keeping the storage skips that call,
+        but CUDA graph capture is not supported yet for such groups.
 
         Args:
             keep (bool): Whether to keep the unsharded parameter storage after
@@ -787,9 +788,10 @@ class FSDPModule:
         to have better control over the communication and memory usage.
         See `Comm` and `ReduceScatter` for details. A comm that sets
         ``AllGather.supports_parameter_major_output`` gets parameter-major calls
-        only if set before the first forward or :meth:`unshard`, and rank-major
-        calls otherwise; it must not be replaced once the unsharded parameters
-        view its output.
+        for a group only if set before the lazy initialization (the first forward
+        or an explicit :meth:`unshard`) that precedes the group's first
+        all-gather, and rank-major calls otherwise; it must not be replaced once
+        the unsharded parameters view its output.
 
         Args:
             comm (AllGather): Custom all-gather communication.
