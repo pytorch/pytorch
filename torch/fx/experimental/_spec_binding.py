@@ -170,7 +170,7 @@ def _bind_spec_to_call(
     sig: inspect.Signature,
     args: Any,
     kwargs: dict[str, Any],
-    params: ParamsSpec,
+    params_spec: ParamsSpec,
     *,
     respect_keyword_parameter_kinds: bool = False,
 ) -> tuple[
@@ -179,14 +179,24 @@ def _bind_spec_to_call(
     set[str],
     set[str],
 ]:
-    """Match specs to call slots without flattening nested argument values.
+    r"""Match the parameter portion of a ``ShapesSpec`` to an actual call.
 
-    Positional entries carry the parameter name or the index within *args.
-    The sets identify which named and **kwargs specs were consumed.
+    ``params_spec`` is the original ``ParamsSpec``, keyed by the callable's
+    parameter names, indexes within ``*args``, or keys within ``**kwargs``.
+    ``sig`` is the callable's signature; ``args`` and ``kwargs`` are the
+    arguments the caller actually supplied.
+
+    For ``f(x, *rest, mask=None, **kw)`` called as ``f(a, b, mask=m, other=o)``,
+    the positional result has entries labeled ``"x"`` and ``0``: ``a`` gets
+    the named spec for ``x``, and ``b`` gets the first ``*args`` spec. The
+    keyword result maps ``"mask"`` to its named spec and ``"other"`` to its
+    ``**kwargs`` spec. Missing specs become ``None``; nested specs are
+    returned unchanged. The last two results are the matched named and
+    ``**kwargs`` keys, which export uses to report unused spec entries.
     """
-    named = params._named_args
-    varargs = params._varargs or []
-    varkw = params._varkw or {}
+    named = params_spec._named_args
+    varargs = params_spec._varargs or []
+    varkw = params_spec._varkw or {}
     pos_params = list(sig.parameters.values())
     varargs_idx = next(
         (
@@ -206,8 +216,9 @@ def _bind_spec_to_call(
     for i in range(len(args) - len(positional)):
         positional.append((i, varargs[i] if i < len(varargs) else None))
 
-    # Export retains its existing named-first matching. Dynamo's wrapper
-    # remap must distinguish a positional-only name from a **kwargs key.
+    # For f(x, /, **kw), the call f(a, x=b) passes a to the positional-only
+    # parameter x and puts b in kw["x"]. Dynamo must read the **kwargs spec
+    # for b. Export keeps its existing rule of preferring a matching named spec.
     keyword_names = (
         {
             p.name
