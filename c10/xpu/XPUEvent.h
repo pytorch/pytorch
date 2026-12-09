@@ -28,13 +28,13 @@ struct XPUEvent {
 #endif
     auto& device = c10::xpu::get_raw_device(device_index);
     // IPC is only supported for reusable events.
-    reusable_ = C10_XPU_CHECK(device.has(sycl::aspect::ext_oneapi_ipc_event));
+    reusable_ = device.has(sycl::aspect::ext_oneapi_ipc_event);
     TORCH_CHECK(
         reusable_,
         "XPUEvent reconstructed from an IPC handle must be reusable.");
     event_ = std::make_unique<sycl::event>(
-        C10_XPU_CHECK(sycl::ext::oneapi::experimental::ipc::event::open(
-            handle_data, c10::xpu::get_device_context())));
+        sycl::ext::oneapi::experimental::ipc::event::open(
+            handle_data, c10::xpu::get_device_context()));
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
     if (interp) [[unlikely]] {
       (*interp)->trace_gpu_event_creation(
@@ -88,7 +88,7 @@ struct XPUEvent {
       return true;
     }
 
-    return C10_XPU_CHECK(event().get_info<event::command_execution_status>()) ==
+    return event().get_info<event::command_execution_status>() ==
         event_command_status::complete;
   }
 
@@ -117,8 +117,8 @@ struct XPUEvent {
 
     if (reusable_) {
 #if SYCL_COMPILER_VERSION >= 20260200
-      C10_XPU_CHECK(sycl::ext::oneapi::experimental::enqueue_signal_event(
-          stream.queue(), *event_));
+      sycl::ext::oneapi::experimental::enqueue_signal_event(
+          stream.queue(), *event_);
 #endif
     } else {
       assignEvent(stream.queue());
@@ -140,13 +140,13 @@ struct XPUEvent {
     if (isCreated()) {
       if (reusable_) {
 #if SYCL_COMPILER_VERSION >= 20260200
-        C10_XPU_CHECK(sycl::ext::oneapi::experimental::enqueue_wait_event(
-            stream.queue(), *event_));
+        sycl::ext::oneapi::experimental::enqueue_wait_event(
+            stream.queue(), *event_);
 #endif
       } else {
         std::vector<sycl::event> event_list{event()};
         // Make this stream wait until event_ is completed.
-        C10_XPU_CHECK(stream.queue().ext_oneapi_submit_barrier(event_list));
+        stream.queue().ext_oneapi_submit_barrier(event_list);
       }
 
       const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
@@ -175,10 +175,8 @@ struct XPUEvent {
 
     using namespace sycl::info::event_profiling;
     // Block until both of the recorded events are completed.
-    uint64_t end_time_ns =
-        C10_XPU_CHECK(other.event().get_profiling_info<command_end>());
-    uint64_t start_time_ns =
-        C10_XPU_CHECK(event().get_profiling_info<command_end>());
+    uint64_t end_time_ns = other.event().get_profiling_info<command_end>();
+    uint64_t start_time_ns = event().get_profiling_info<command_end>();
     // Return the elapsed time in milliseconds.
     return 1e-6 *
         (static_cast<double>(end_time_ns) - static_cast<double>(start_time_ns));
@@ -191,7 +189,7 @@ struct XPUEvent {
         (*interp)->trace_gpu_event_synchronization(
             c10::kXPU, reinterpret_cast<uintptr_t>(event_.get()));
       }
-      C10_XPU_CHECK(event().wait_and_throw());
+      event().wait_and_throw();
     }
   }
 
@@ -211,11 +209,9 @@ struct XPUEvent {
     TORCH_CHECK(reusable_, "XPUEvent must be reusable to support IPC.");
     // Reject re-exporting an event that was itself imported from an IPC handle.
     TORCH_CHECK(
-        C10_XPU_CHECK(event().ext_oneapi_ipc_enabled()),
+        event().ext_oneapi_ipc_enabled(),
         "XPUEvent ipc_handle() requires the event to be constructed with enable_ipc=True.");
-    auto handle = C10_XPU_CHECK(
-        sycl::ext::oneapi::experimental::ipc::event::get(*event_));
-    return handle.data();
+    return sycl::ext::oneapi::experimental::ipc::event::get(*event_).data();
   }
 #endif
 
@@ -224,11 +220,9 @@ struct XPUEvent {
     event_.reset();
     if (enable_timing_) {
       event_ = std::make_unique<sycl::event>(
-          C10_XPU_CHECK(
-              sycl::ext::oneapi::experimental::submit_profiling_tag(queue)));
+          sycl::ext::oneapi::experimental::submit_profiling_tag(queue));
     } else {
-      event_ = std::make_unique<sycl::event>(
-          C10_XPU_CHECK(queue.ext_oneapi_submit_barrier()));
+      event_ = std::make_unique<sycl::event>(queue.ext_oneapi_submit_barrier());
     }
   }
 
@@ -244,7 +238,7 @@ struct XPUEvent {
     if (enable_ipc_) {
       auto& device = c10::xpu::get_raw_device(device_index_);
       TORCH_CHECK(
-          C10_XPU_CHECK(device.has(sycl::aspect::ext_oneapi_ipc_event)),
+          device.has(sycl::aspect::ext_oneapi_ipc_event),
           "Requires the ext_oneapi_ipc_event extension, "
           "which is not supported on this device. ",
           "Please upgrade to a newer driver.");
@@ -261,11 +255,11 @@ struct XPUEvent {
 #if SYCL_COMPILER_VERSION >= 20260200
     if (reusable_) {
       namespace syclex = sycl::ext::oneapi::experimental;
-      event_ = std::make_unique<sycl::event>(C10_XPU_CHECK(syclex::make_event(
+      event_ = std::make_unique<sycl::event>(syclex::make_event(
           c10::xpu::get_device_context(),
           syclex::properties{
               syclex::enable_ipc{enable_ipc_},
-              syclex::enable_profiling{enable_timing_}})));
+              syclex::enable_profiling{enable_timing_}}));
     }
 #endif
   }

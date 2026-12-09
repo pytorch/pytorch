@@ -3,7 +3,6 @@
 #include <ATen/xpu/MemPool.h>
 #include <ATen/xpu/XPUContext.h>
 #include <ATen/xpu/XPUGraph.h>
-#include <c10/xpu/XPUException.h>
 #include <c10/xpu/XPUFunctions.h>
 
 #include <cstddef>
@@ -96,7 +95,7 @@ void XPUGraphImpl::capture_begin(
   }
 
   auto filter = [this](sycl::queue* queue) {
-    return C10_XPU_CHECK(queue->ext_oneapi_get_state()) == queue_state::recording &&
+    return queue->ext_oneapi_get_state() == queue_state::recording &&
         capture_id_ == queue->ext_oneapi_get_graph().get_id();
   };
 
@@ -116,17 +115,15 @@ void XPUGraphImpl::capture_begin(
         sycl::property_list{property::graph::enable_native_recording{}};
   }
 
-  auto graph_impl =
-      C10_XPU_CHECK(xpuGraph_t(capture_stream_.queue(), sycl_property));
+  auto graph_impl = xpuGraph_t(capture_stream_.queue(), sycl_property);
   graph_ = std::make_unique<xpuGraph_t>(std::move(graph_impl));
   // acquire the capture_id_ once graph is instantiated
   capture_id_ = graph_->get_id();
 
-  C10_XPU_CHECK(graph_->begin_recording(capture_stream_.queue()));
+  graph_->begin_recording(capture_stream_.queue());
 
   TORCH_INTERNAL_ASSERT(
-      C10_XPU_CHECK(capture_stream_.queue().ext_oneapi_get_state()) ==
-      queue_state::recording);
+      capture_stream_.queue().ext_oneapi_get_state() == queue_state::recording);
 
   c10::xpu::XPUCachingAllocator::markCaptureBegin(capture_dev_);
   {
@@ -142,7 +139,7 @@ void XPUGraphImpl::capture_end() {
       stream == capture_stream_,
       "Capture must end on the same stream it began on.");
 
-  C10_XPU_CHECK(graph_->end_recording());
+  graph_->end_recording();
 
   {
     std::lock_guard<std::mutex> lock(currently_capturing_graphs_mutex);
@@ -158,7 +155,7 @@ void XPUGraphImpl::capture_end() {
     wholegraph_increments = generator_state->capture_epilogue(capture_id_);
   }
 
-  const bool graph_is_empty = C10_XPU_CHECK(graph_->empty());
+  const bool graph_is_empty = graph_->empty();
   if (graph_is_empty) {
     TORCH_WARN(
         "The XPU Graph is empty. This usually means that the graph was ",
@@ -187,7 +184,7 @@ void XPUGraphImpl::instantiate() {
         "instantiate() is intended to be called by the user only when keep_graph=true");
     graph_exec_.reset();
   }
-  auto graph_exec_impl = C10_XPU_CHECK(graph_->finalize());
+  auto graph_exec_impl = graph_->finalize();
   graph_exec_ = std::make_unique<xpuGraphExec_t>(std::move(graph_exec_impl));
   has_graph_exec_ = true;
 }
@@ -212,7 +209,7 @@ void XPUGraphImpl::replay() {
   }
 
   auto& queue = at::xpu::getCurrentXPUStream().queue();
-  C10_XPU_CHECK(queue.ext_oneapi_graph(*graph_exec_));
+  queue.ext_oneapi_graph(*graph_exec_);
 }
 
 void XPUGraphImpl::reset() {
@@ -256,7 +253,7 @@ void XPUGraphImpl::debug_dump(const std::string& debug_path) {
     TORCH_WARN("DEBUG: calling debug_dump()");
     if (has_graph_) {
       TORCH_WARN("DEBUG: calling print_graph(verbose=1) to ", debug_path);
-      C10_XPU_CHECK(graph_->print_graph(debug_path, /* verbose = */ 1));
+      graph_->print_graph(debug_path, /* verbose = */ 1);
       if (!keep_graph_) {
         graph_.reset();
         has_graph_ = false;

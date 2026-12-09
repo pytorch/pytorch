@@ -1,5 +1,4 @@
 #include <torch/csrc/xpu/XPUPluggableAllocator.h>
-#include <c10/xpu/XPUException.h>
 
 namespace torch::xpu::XPUPluggableAllocator {
 
@@ -70,7 +69,7 @@ void XPUPluggableAllocator::copy_data(
     void* dest,
     const void* src,
     std::size_t count) const {
-  C10_XPU_CHECK(c10::xpu::getCurrentXPUStream().queue().memcpy(dest, src, count));
+  c10::xpu::getCurrentXPUStream().queue().memcpy(dest, src, count);
 }
 
 void XPUPluggableAllocator::recordStream(
