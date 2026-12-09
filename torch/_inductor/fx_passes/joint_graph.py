@@ -21,7 +21,7 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES, is_gpu
 from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
@@ -1275,7 +1275,8 @@ def scatter_upon_const_tensor_extra_check(m):
     if not config.optimize_scatter_upon_const_tensor:
         return False
     full_shape = [
-        s.meta["val"] if isinstance(s, torch.fx.Node) else s for s in m.kwargs["shape"]
+        dim_size.meta["val"] if isinstance(dim_size, torch.fx.Node) else dim_size
+        for dim_size in m.kwargs["shape"]
     ]
     selector = m.kwargs["selector"]
     dim = m.kwargs["dim"]
@@ -1286,9 +1287,6 @@ def scatter_upon_const_tensor_extra_check(m):
     if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
         return False
 
-    # Actually we can support small size larger than 1. It would be a bit
-    # tedious. E.g., we load all the index values (not many) and compare
-    # them with the position in tensor to decide what value to return.
     # Checked before the sizes below, so a selector this rejects adds no size guard.
     if not statically_known_true(selector_ft.size(dim) == 1):
         return False
@@ -1309,11 +1307,13 @@ def scatter_upon_const_tensor_extra_check(m):
         if isinstance(select_sz, int) != isinstance(full_sz, int):
             return False
 
+        # Only an empty index can be larger (eager skips its shape check), and the
+        # where would take its size.
         # TODO: the pattern can be updated to support the case that index tensor
         # is shorter. But that will need a more complex condition expression
         # especially for multi-dimensional tensors.
         # Skip it for now.
-        if not guard_or_false(select_sz >= full_sz):
+        if not guard_or_false(select_sz == full_sz):
             return False
 
     return True
@@ -1383,8 +1383,14 @@ def scatter_upon_const_tensor(
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
 
 
-def scatter_add_upon_zeros_extra_check(m):
-    background_val = m.kwargs["background_val"]
+def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
+    selector_ft = match.kwargs["selector"].meta["val"]
+    # On CPU, the gather's per-element bounds check breaks inner-loop vectorization,
+    # making the where slower than zeros + scatter_add.
+    if not is_gpu(selector_ft.device.type):
+        return False
+
+    background_val = match.kwargs["background_val"]
     # Only a +0 fill. Reject bool (False == 0 in Python), a symbolic fill (an fx Node)
     # and -0.0 (eager keeps -0.0 at untouched slots).
     if (
@@ -1395,14 +1401,14 @@ def scatter_add_upon_zeros_extra_check(m):
     ):
         return False
 
-    src_ft = m.kwargs["src"].meta["val"]
-    selector_ft = m.kwargs["selector"].meta["val"]
+    src_ft = match.kwargs["src"].meta["val"]
     if src_ft.dim() != selector_ft.dim() or not all(
-        statically_known_true(a == b) for a, b in zip(src_ft.shape, selector_ft.shape)
+        statically_known_true(src_sz == selector_sz)
+        for src_sz, selector_sz in zip(src_ft.shape, selector_ft.shape)
     ):
         return False
 
-    return scatter_upon_const_tensor_extra_check(m)
+    return scatter_upon_const_tensor_extra_check(match)
 
 
 @register_graph_pattern(
@@ -1447,17 +1453,17 @@ def scatter_add_upon_zeros(
         length = shape[dim]
         view_shape = [1] * len(shape)
         view_shape[dim] = length
-        indices = torch.arange(length, device=selector.device, dtype=torch.int64).view(
-            *view_shape
-        )
-        # Gathering selector from the arange returns the same values while keeping
+        positions = torch.arange(length, device=selector.device, dtype=torch.int64)
+        positions = positions.view(*view_shape)
+
+        # Gathering selector from the positions returns the same values while keeping
         # scatter_add's out-of-bounds error check.
-        selector = torch.gather(indices.expand(shape), dim, selector)
+        selector = torch.gather(positions.expand(shape), dim, selector)
 
         # Add onto +0.0 as scatter_add does: a -0.0 src gives +0.0, and a NaN src the
         # device add's NaN.
         total = torch.zeros((), dtype=src.dtype, device=src.device)
-        total = total + torch.where(selector == indices, src, 0)
+        total = total + torch.where(selector == positions, src, 0)
 
         # torch.where(mask, bool_src, 0) promotes to int64; cast back to self's dtype.
         return total.to(dtype)
