@@ -3017,6 +3017,10 @@ class TestMaxAutotune(TestCase):
             "test_configs.max_mm_configs": 1,
             "triton.num_decompose_k_splits": 4,
             "triton.decompose_k_threshold": 32,
+            # Pre-existing gap, not this change: the generated template code
+            # cache key misses compile-specific state (#201005), and these
+            # tests compile one graph twice, so render templates fresh.
+            "enable_caching_generated_triton_templates": False,
         }
         if dynamic_k is not None:
             patches["triton.decompose_k_dynamic_k"] = dynamic_k
