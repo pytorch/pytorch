@@ -93,6 +93,29 @@ def _permute_strides(out: torch.Tensor, query_strides: tuple[int, ...]) -> torch
     return new_out
 
 
+def _resolve_out_dtype(
+    query_dtype: torch.dtype, out_dtype: torch.dtype | None
+) -> torch.dtype:
+    """Resolve the ``out_dtype`` keyword argument of the flex_attention HOP.
+
+    The output may be the query dtype or a wider fp16/bf16/fp32 dtype. For fp16/bf16
+    queries this is the ``torch.mm(..., out_dtype=...)`` contract (fp32 only); fp8
+    queries may also widen to fp16/bf16.
+    """
+    if out_dtype is None or out_dtype == query_dtype:
+        return query_dtype
+    if (
+        query_dtype.is_floating_point
+        and out_dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and out_dtype.itemsize > query_dtype.itemsize
+    ):
+        return out_dtype
+    raise ValueError(
+        "out_dtype must be the query dtype or a wider float16, bfloat16, or float32 "
+        f"dtype, got query dtype {query_dtype} and out_dtype {out_dtype}"
+    )
+
+
 class FlexAttentionHOP(HigherOrderOperator):
     def __init__(self) -> None:
         super().__init__("flex_attention", cacheable=True)
@@ -108,6 +131,8 @@ class FlexAttentionHOP(HigherOrderOperator):
         kernel_options: dict[str, Any],
         score_mod_other_buffers: tuple = (),
         mask_mod_other_buffers: tuple = (),
+        *,
+        out_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         validate_subgraph_args_types(score_mod_other_buffers + mask_mod_other_buffers)
         # pyrefly: ignore [missing-attribute]
@@ -121,6 +146,7 @@ class FlexAttentionHOP(HigherOrderOperator):
             kernel_options,
             score_mod_other_buffers,
             mask_mod_other_buffers,
+            out_dtype=out_dtype,
         )
 
 
@@ -229,6 +255,8 @@ def math_attention(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Eager implementation
 
@@ -281,11 +309,18 @@ def math_attention(
 
     post_mod_scores = torch._safe_softmax(post_mod_scores, dim=-1)
 
+    post_mod_scores = post_mod_scores.to(query.dtype)
+    value = value.to(query.dtype)
+    out_dtype = _resolve_out_dtype(query.dtype, out_dtype)
+    if out_dtype != query.dtype:
+        # P and V are already rounded to the query dtype, so an fp32 matmul matches the
+        # kernels' fp32-accumulated PV.
+        post_mod_scores, value = post_mod_scores.float(), value.float()
+
     # NB: kernel computes in ln2 space, we always convert back at the top level op, so
     # for math impl we divide by log(2) because we will multiply by log(2)
-
     return (
-        post_mod_scores.to(query.dtype) @ value.to(query.dtype),
+        (post_mod_scores @ value).to(out_dtype),
         logsumexp / math.log(2),
         max_scores / math.log(2),
     )
@@ -301,6 +336,8 @@ def _flex_attention_autocast_impl(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple,
     mask_mod_other_buffers: tuple,
+    *,
+    out_dtype: torch.dtype | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Forward-only autocast shim: cast Q/K/V to the active autocast dtype, then
@@ -330,6 +367,7 @@ def _flex_attention_autocast_impl(
             kernel_options,
             score_mod_other_buffers,
             mask_mod_other_buffers,
+            out_dtype=out_dtype,
         )
 
 
@@ -344,6 +382,8 @@ def flex_attention_autocast_cuda(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _flex_attention_autocast_impl(
         query,
@@ -355,6 +395,7 @@ def flex_attention_autocast_cuda(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
 
 
@@ -369,6 +410,8 @@ def flex_attention_autocast_privateuse1(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _flex_attention_autocast_impl(
         query,
@@ -380,6 +423,7 @@ def flex_attention_autocast_privateuse1(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
 
 
@@ -394,6 +438,8 @@ def flex_attention_autocast_cpu(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _flex_attention_autocast_impl(
         query,
@@ -405,6 +451,7 @@ def flex_attention_autocast_cpu(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
 
 
@@ -419,6 +466,8 @@ def flex_attention_autocast_xpu(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _flex_attention_autocast_impl(
         query,
@@ -430,6 +479,7 @@ def flex_attention_autocast_xpu(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
 
 
@@ -444,6 +494,8 @@ def sdpa_dense(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     out, lse, max_scores = math_attention(
         query,
@@ -455,6 +507,7 @@ def sdpa_dense(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
     out = _permute_strides(out, query.stride())
     return out, lse, max_scores
@@ -471,6 +524,8 @@ def trace_flex_attention(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Traces the flex_attention operator with the given score_mod function and other_buffers.
 
@@ -490,6 +545,7 @@ def trace_flex_attention(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
     example_vals = [query.new_zeros((), requires_grad=query.requires_grad)] + [
         query.new_zeros((), dtype=torch.int) for _ in range(4)
@@ -527,7 +583,7 @@ def trace_flex_attention(
     proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, node_args)
     with torch.fx.experimental.proxy_tensor.set_original_aten_op(flex_attention):
         out_proxy = proxy_mode.tracer.create_proxy(
-            "call_function", flex_attention, proxy_args, {}
+            "call_function", flex_attention, proxy_args, {"out_dtype": out_dtype}
         )
     return track_tensor_tree(
         example_out,
@@ -549,6 +605,8 @@ def flex_attention_proxy_torch_dispatch_mode(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if mode is None:
         raise AssertionError("Mode should always be enabled for python fallback key")
@@ -563,6 +621,7 @@ def flex_attention_proxy_torch_dispatch_mode(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        out_dtype=out_dtype,
     )
 
 
@@ -578,6 +637,8 @@ def flex_attention_functionalize(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Defines the functionalization rules for the flex_attention operator.
 
@@ -650,6 +711,7 @@ def flex_attention_functionalize(
             kernel_options,
             score_mod_other_buffers_unwrapped,
             mask_mod_other_buffers_unwrapped,
+            out_dtype=out_dtype,
         )
     return ctx.wrap_tensors(out)  # type: ignore[return-value, arg-type]
 
@@ -665,6 +727,8 @@ def flex_attention_fake_impl(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if has_user_subclass(
         (
@@ -687,7 +751,7 @@ def flex_attention_fake_impl(
     logsumexp = query.new_empty(batch_size, num_heads, seq_len_q, dtype=torch.float32)
     max_scores = query.new_empty(batch_size, num_heads, seq_len_q, dtype=torch.float32)
     out_shape = (batch_size, num_heads, seq_len_q, v_head_dim)
-    out = query.new_empty(out_shape)
+    out = query.new_empty(out_shape, dtype=_resolve_out_dtype(query.dtype, out_dtype))
     out = _permute_strides(out, query.stride())
     return out, logsumexp, max_scores
 
@@ -831,6 +895,7 @@ class FlexAttentionAutogradOp(torch.autograd.Function):
         block_mask: tuple[Any, ...],
         scale: float,
         kernel_options: dict[str, Any],
+        out_dtype: torch.dtype | None,
         mask_mod_other_buffers: tuple[Any, ...],
         *score_mod_other_buffers: tuple[Any, ...],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -863,6 +928,7 @@ class FlexAttentionAutogradOp(torch.autograd.Function):
                 kernel_options,
                 score_mod_other_buffers,
                 mask_mod_other_buffers,
+                out_dtype=out_dtype,
             )
         # no grads for you sir
         ctx.mark_non_differentiable(max_scores)
@@ -928,7 +994,7 @@ class FlexAttentionAutogradOp(torch.autograd.Function):
         )
         # We have asserted that mask_mod_other_buffers do not require grad,
         # but score_mod_other_buffers can require grad.
-        none_grads = [None] * 6
+        none_grads = [None] * 7
         _sparsity_ctx = (
             annotate({"sparsity_hint": ctx._sparsity_hint})
             if ctx._sparsity_hint > 0
@@ -989,6 +1055,8 @@ def flex_attention_autograd(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple[Tensor, ...] = (),
     mask_mod_other_buffers: tuple[Tensor, ...] = (),
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
 
@@ -1024,6 +1092,7 @@ def flex_attention_autograd(
             block_mask,
             scale,
             kernel_options,
+            out_dtype,
             mask_mod_other_buffers,
             *score_mod_other_buffers,
         )
@@ -1097,8 +1166,12 @@ def sdpa_dense_backward(
     key = torch.repeat_interleave(key, G, dim=1)
     value = torch.repeat_interleave(value, G, dim=1)
 
+    # grad_out is wider than the inputs when out_dtype is; the backward runs in the
+    # input dtype.
     if grad_out is None:
-        grad_out = torch.zeros_like(out)
+        grad_out = torch.zeros_like(out, dtype=query.dtype)
+    else:
+        grad_out = grad_out.to(query.dtype)
     if grad_logsumexp is None:
         grad_logsumexp = torch.zeros_like(logsumexp)
 

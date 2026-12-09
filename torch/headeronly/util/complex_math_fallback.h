@@ -7,7 +7,8 @@
 
 // Kept out of complex_math.h so that, where these fallbacks are unused, the
 // CPU_CAPABILITY identifier never appears in the headers GCC precompiles.
-// Otherwise GCC rejects the PCH for every per-CPU_CAPABILITY kernel source.
+// Otherwise GCC rejects the PCH for the per-CPU_CAPABILITY kernel sources that
+// use it (e.g. the .DEFAULT copies).
 
 #include <cmath>
 #include <complex>
