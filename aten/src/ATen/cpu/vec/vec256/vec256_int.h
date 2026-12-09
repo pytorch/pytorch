@@ -1221,7 +1221,7 @@ Vectorized<T> inline int_elementwise_binary_256(
   a.store(values_a.data());
   b.store(values_b.data());
   for (int i = 0; i != Vectorized<T>::size(); i++) {
-    values_a[i] = op(values_a[i], values_b[i]);
+    values_a[i] = static_cast<T>(op(values_a[i], values_b[i]));
   }
   return Vectorized<T>::loadu(values_a.data());
 }
@@ -1230,6 +1230,7 @@ template <>
 Vectorized<int8_t> inline operator*(
     const Vectorized<int8_t>& a,
     const Vectorized<int8_t>& b) {
+  // We don't have an instruction for multiplying int8_t
   __m256i mask00FF = _mm256_set1_epi16(0x00FF);
   __m256i a_lo = _mm256_srai_epi16(_mm256_slli_epi16(a, 8), 8);
   __m256i b_lo = _mm256_srai_epi16(_mm256_slli_epi16(b, 8), 8);
@@ -1685,12 +1686,12 @@ inline Vectorized<uint8_t> Vectorized<uint8_t>::le(
   return (*this <= other) & Vectorized<uint8_t>(1);
 }
 
-constexpr int8_t top_bit_set{-128}; // 0x80
-
 template <bool left_shift>
 Vectorized<int16_t> inline shift_256_16(
     const Vectorized<int16_t>& a,
     const Vectorized<int16_t>& b) {
+  constexpr int8_t top_bit_set{-128}; // 0x80
+
   // No vector instruction for shifting int16_t, so emulating it instead.
 
   // Control masks for shuffle operation, treating 256 bits as an
@@ -1825,6 +1826,8 @@ template <
 Vectorized<T> inline shift_256_8(
     const Vectorized<T>& a,
     const Vectorized<T>& b) {
+  constexpr int8_t top_bit_set{-128}; // 0x80
+
   // No vector instruction for shifting int8_t/uint8_t, so emulating
   // it instead.
 

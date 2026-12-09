@@ -15,7 +15,11 @@ import torch.distributed.tensor._random as random
 import torch.nn as nn
 from torch._export.wrappers import mark_subclass_constructor_exportable_experimental
 from torch._logging import LazyString
-from torch.distributed._local_tensor import maybe_run_for_local_tensor
+from torch.distributed._local_tensor import (
+    enabled_local_tensor_mode,
+    LocalTensor,
+    maybe_run_for_local_tensor,
+)
 from torch.distributed.device_mesh import (
     _mesh_resources,
     _register_distributed_opaque_types,
@@ -150,8 +154,8 @@ class _ToTorchTensor(torch.autograd.Function):
             if not (len(shape) == len(stride) == len(other)):
                 return False
             return check_contiguous_sizes_strides(
-                shape, stride, false_if_dde=True
-            ) and check_contiguous_sizes_strides(shape, other, false_if_dde=True)
+                shape, stride
+            ) and check_contiguous_sizes_strides(shape, other)
 
         def strides_may_match(shape, stride, other):
             return (
@@ -447,11 +451,17 @@ class DTensor(torch.Tensor):
             stride=outer_stride,
             dtype=old_tensor_meta.dtype,
         )
+        # DTensorSpec leaves shard_order as None exactly when
+        # use_strided_shard_as_shard_order is True, so the saved shard_order
+        # also encodes the flag. Pass it explicitly: a _StridedShard spec with
+        # the flag False (e.g. a view output) would otherwise default to True
+        # and conflict with its shard_order.
         unflatten_spec = DTensorSpec(
             mesh,
             placements,
             tensor_meta=unflatten_tensor_meta,
             shard_order=shard_order,
+            use_strided_shard_as_shard_order=shard_order is None,
         )
         # pyrefly: ignore [bad-argument-type]
         return DTensor(
@@ -1089,6 +1099,11 @@ def distribute_tensor(
 
     if local_tensor is None:
         raise AssertionError("distributing a tensor should not be None")
+    if not isinstance(local_tensor, LocalTensor):
+        if (mode := enabled_local_tensor_mode()) is not None:
+            # Each rank needs independent storage, so plain inputs cannot be aliased.
+            plain_tensor = local_tensor
+            local_tensor = mode.rank_map(lambda _: plain_tensor.clone())
     # detach the local tensor passed to DTensor since after the construction
     # of DTensor, autograd would work on top of DTensor instead of local tensor
     spec = DTensorSpec(
