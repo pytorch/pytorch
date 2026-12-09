@@ -415,8 +415,8 @@ def _blockscaled_tma_impl_dual(
     Quantize both matrix axes of an N-D tensor in one kernel launch.
 
     Only ``quant_block_size=(1, 32)`` is supported, giving 1x32 or 32x32 scaling
-    blocks and swizzled scales. Square scaling is only supported for MXFP8
-    and preserves the scale shapes.
+    blocks and swizzled scales. Square scaling is only supported for MXFP8.
+    Scale shapes are the same for 1x32 and 32x32 scaling.
 
     Args:
         input (Tensor): CUDA tensor with the layout and dtypes described by
