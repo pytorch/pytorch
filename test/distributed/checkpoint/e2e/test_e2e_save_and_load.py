@@ -8,6 +8,7 @@ from io import BytesIO
 from typing import Any
 
 import torch
+
 import torch.distributed as dist
 import torch.distributed.checkpoint as DCP
 import torch.distributed.checkpoint.state_dict_saver as saver
@@ -325,9 +326,7 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
         else:
             DCP.save(sd, checkpoint_id=self.temp_dir)
 
-        loaded_stateful_obj = TestStatefulObj(
-            torch.rand(10, 10, device=local_device)
-        )
+        loaded_stateful_obj = TestStatefulObj(torch.rand(10, 10, device=local_device))
         loaded_train_state = TestTrainState()
         dist_model, dist_optim = self._create_model(device, compile, model_type)
 
