@@ -1149,7 +1149,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
         recompile, correct results, and no 2**31 guard. To reach both kernels with small
         inputs, the int32 limit is lowered from 2**31 to 64K elements (the generated
         check becomes `size <= 65536`). cooperative=True repeats this with cooperative
-        reductions, whose two kernels share one scratch workspace. Its shapes keep rows
+        reductions, each of whose two kernels allocates its own scratch workspace in its
+        branch. Its shapes keep rows
         <= the example's 8: a cooperative kernel launches rows * RSPLIT co-resident
         blocks, with RSPLIT picked from the row hint."""
 
@@ -1362,6 +1363,68 @@ else:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
     del buf0
+""",
+        )
+
+    @onlyAccelerator
+    def test_dual_index_dtype_workspace_in_branch(self, device):
+        """When only one version of a reduction is a cooperative reduction, only that
+        version's branch allocates the cooperative scratch workspace, right before its
+        launch, and frees it right after."""
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_cooperative_reduction = TritonKernel.should_use_cooperative_reduction
+
+        def with_example_hints_only(self):
+            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+                return False
+            return should_use_cooperative_reduction(self)
+
+        def fn(x):
+            return x.sum(-1)
+
+        def make(rows):
+            # Integer values keep the cooperative kernel's sums exact.
+            x = torch.randint(-8, 8, (rows, 512), device=device).float()
+            torch._dynamo.mark_dynamic(x, 0)
+            return x
+
+        compiled = torch.compile(fn)
+        with (
+            config.patch(
+                {
+                    "dual_index_dtype_kernels": True,
+                    "triton.force_cooperative_reductions": True,
+                }
+            ),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel,
+                "should_use_cooperative_reduction",
+                with_example_hints_only,
+            ),
+        ):
+            _, (code, *_) = run_and_get_code(compiled, make(8))
+            # Past the lowered int32 limit and below it, in both orders. The int32
+            # (cooperative) kernel only runs with rows <= the example's 8: it launches
+            # rows * RSPLIT co-resident blocks.
+            for rows in [256, 3, 256, 8]:
+                x = make(rows)
+                self._assert_dual_launch(compiled, fn, (x,), x.numel())
+
+        call = code[code.index("def call(") :]
+        self.assertNotIn("workspace", call[: call.index(" <= ")])
+        self.assertExpectedInline(
+            _dispatch_block(code),
+            """\
+if 512*s77 <= 65536:
+    workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
+    raw_stream0 = get_raw_stream(0)
+    triton_unk_fused_sum_0.run(arg0_1, buf0, semaphores_cuda_0, workspace_0, s77, 512, stream=raw_stream0)
+    del workspace_0
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_sum_1.run(arg0_1, buf0, s77, 512, stream=raw_stream0)
 """,
         )
 

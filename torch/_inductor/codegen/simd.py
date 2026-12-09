@@ -93,6 +93,7 @@ from .multi_kernel import (
     BenchmarkedMultiKernel,
     ConditionalMultiKernel,
     leaf_kernels,
+    merge_launch_workspaces,
     MultiKernelBase,
     SizeHintMultiKernel,
 )
@@ -5145,11 +5146,12 @@ class SIMDScheduling(BaseScheduling):
            builds an int32 and an int64 kernel, the int64 one with hints past int32,
            and wraps them in a ConditionalMultiKernel.
         2. Define (_define_node_schedule_kernels), on the leaf kernels from step 1:
-           merge their workspaces, then turn each leaf into its complete Triton source
-           (decorator with size_hints, signature, setup lines, body) and write its
-           definition (`name = async_compile.triton(...)`) into the output module,
-           which sets its kernel_name. This runs once, after every leaf exists,
-           because the merged workspace size is part of each source.
+           turn each leaf into its complete Triton source (decorator with size_hints,
+           signature, setup lines, body) and write its definition
+           (`name = async_compile.triton(...)`) into the output module, which sets its
+           kernel_name. This runs once, after every leaf exists and the leaves that
+           one launch can run share their workspaces (merge_launch_workspaces),
+           because the workspace size is part of each source.
         3. Emit: allocate the nodes' output buffers in the wrapper (mark_run) and
            write the launch of the kernel from step 1.
         """
@@ -5193,6 +5195,7 @@ class SIMDScheduling(BaseScheduling):
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
+        merge_launch_workspaces(final_kernel)
         kernels = leaf_kernels(final_kernel)
         num_leaves = len(kernels)
         self._define_node_schedule_kernels(kernels, node_schedule)
@@ -5307,17 +5310,16 @@ class SIMDScheduling(BaseScheduling):
         self, kernels: list[SIMDKernel], node_schedule: list[NodeScheduleEntry]
     ) -> None:
         """Define step of codegen_node_schedule, on every leaf kernel built by
-        _create_node_schedule_kernel for one launch: merge their workspaces, then
-        turn each leaf into its complete Triton source (codegen_kernel adds the
-        decorator with size_hints, the signature and the setup lines around the
-        body) and write its definition (`name = async_compile.triton(...)`) into the
-        output module, setting its kernel_name and code_hash.
+        _create_node_schedule_kernel for one launch: turn each leaf into its complete
+        Triton source (codegen_kernel adds the decorator with size_hints, the
+        signature and the setup lines around the body) and write its definition
+        (`name = async_compile.triton(...)`) into the output module, setting its
+        kernel_name and code_hash.
 
-        Runs once, after all the leaves exist: the merged workspace size is part of
-        each source.
+        Runs once, after all the leaves exist and their workspaces are merged
+        (merge_launch_workspaces): the workspace size is part of each source.
         """
         num_choices = len(kernels)
-        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
 
         # Collect config_patches from operations (e.g., decomposition ops with
         # coordinate_descent_tuning) and apply during kernel codegen
