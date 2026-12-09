@@ -10,8 +10,9 @@ from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import HardwareClassification, run_tests
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorContinuousTestBase,
+from torch.testing._internal.distributed._shard.sharded_tensor import (
+    ShardedTensorTestBase,
+    with_comms,
 )
 
 
@@ -78,10 +79,11 @@ class MyShardedLinear(torch.nn.Module):
         return self.linear2(self.gelu(self.linear1(inp)))
 
 
-class TestShardedOptimizer(DTensorContinuousTestBase):
+class TestShardedOptimizer(ShardedTensorTestBase):
     world_size = 4
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_sharded_optim(self, device):
         device_type = torch.device(device).type
@@ -142,6 +144,7 @@ class TestShardedOptimizer(DTensorContinuousTestBase):
                 self.assertNotEqual(val, new_val)
                 self.assertEqual(new_val, local_model.param)
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_named_params_with_sharded_tensor(self, device):
         device_type = torch.device(device).type
