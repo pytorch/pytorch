@@ -11,15 +11,12 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/native/cuda/UpSample.cuh>
 #include <ATen/native/cuda/KernelUtils.cuh>
-#ifndef USE_ROCM
 #include <ATen/native/cuda/MemoryAccess.cuh>
-#endif
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/cuda/detail/KernelUtils.h>
 #include <ATen/native/cuda/LaunchUtils.h>
 #ifdef USE_ROCM
 #include <ATen/detail/CUDAHooksInterface.h>
-#include <ATen/native/cuda/MemoryAccess.cuh>
 #include <c10/util/irange.h>
 #include <vector>
 #endif
@@ -841,13 +838,14 @@ static void upsample_bilinear2d_out_cuda_template(
     return;
   }
 
-#ifdef USE_ROCM
-  // Output planes too small to fill the device get one thread per output
-  // element instead of the plane loop in upsample_bilinear2d_out_frame. The
-  // condition must match the channels_last heuristic below.
+  // heuristic: only use channels_last path when it's faster than the contiguous path
   const bool channels_last_path =
       memory_format == at::MemoryFormat::ChannelsLast && channels >= 16 &&
       output.is_contiguous(memory_format);
+
+#ifdef USE_ROCM
+  // Output planes too small to fill the device get one thread per output
+  // element instead of the plane loop in upsample_bilinear2d_out_frame.
   if (!channels_last_path && use_per_element_kernels(output)) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half, at::ScalarType::BFloat16,
@@ -862,9 +860,7 @@ static void upsample_bilinear2d_out_cuda_template(
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half, at::ScalarType::BFloat16,
       input.scalar_type(), "upsample_bilinear2d_out_frame", [&] {
-    // heuristic: only use channels_last path when it's faster than the contiguous path
-    if (memory_format == at::MemoryFormat::ChannelsLast && channels >= 16 && \
-          output.is_contiguous(memory_format)) {
+    if (channels_last_path) {
       using accscalar_t = at::acc_type<scalar_t, true>;
 
       const int channels = input.size(1);
