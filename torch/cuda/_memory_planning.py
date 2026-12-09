@@ -165,7 +165,7 @@ def _stream_capture_info(stream: int, *, ordering_only: bool = False) -> list[in
     those it would fully depend on if ``ordering_only``); ``[]`` if it is not
     being captured."""
     drv = _driver()
-    get = getattr(drv, "cuStreamGetCaptureInfo_v3", drv.cuStreamGetCaptureInfo)
+    get: Any = getattr(drv, "cuStreamGetCaptureInfo_v3", drv.cuStreamGetCaptureInfo)
     status, _, _, deps, edges, num = _check(get(stream))
     if status != drv.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
         return []
@@ -176,7 +176,8 @@ def _stream_capture_info(stream: int, *, ordering_only: bool = False) -> list[in
 
 def _graph_edges(graph: int, num: int) -> Any:
     drv = _driver()
-    return _check(getattr(drv, "cuGraphGetEdges_v2", drv.cuGraphGetEdges)(graph, num))
+    get: Any = getattr(drv, "cuGraphGetEdges_v2", drv.cuGraphGetEdges)
+    return _check(get(graph, num))
 
 
 def _graph_size(graph: int) -> tuple[int, int]:
@@ -708,6 +709,8 @@ class MemoryPlannedGraph:
             :func:`torch.cuda.graph`. ``"thread_local"`` lets other threads
             keep running eager CUDA work during the blocks.
     """
+
+    __module__ = "torch.cuda"
 
     def __init__(self, *, capture_error_mode: str = "global") -> None:
         self.capture_error_mode = capture_error_mode
