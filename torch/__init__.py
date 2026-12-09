@@ -9,6 +9,7 @@ on an NVIDIA GPU with compute capability >= 3.0.
 """
 
 import builtins
+import contextlib
 import ctypes
 import functools
 import glob
@@ -23,7 +24,11 @@ import threading
 import typing
 import typing_extensions
 import warnings
-from collections.abc import Callable as _Callable, Sequence as _Sequence
+from collections.abc import (
+    Callable as _Callable,
+    Iterator as _Iterator,
+    Sequence as _Sequence,
+)
 from types import ModuleType as _ModuleType
 from typing import (
     Any as _Any,
@@ -118,6 +123,7 @@ __all__ = [
     "chunk",
     "compile",
     "cond",
+    "deterministic_policy",
     "enable_grad",
     "export",
     "get_default_device",
@@ -1819,6 +1825,10 @@ def use_deterministic_algorithms(
     .. note:: :func:`torch.set_deterministic_debug_mode` offers an alternative
         interface for this feature.
 
+    .. note:: This sets the process-wide default. Inside a
+        :func:`torch.deterministic_policy` scope, the scope's setting stays in
+        effect for that thread until the scope exits.
+
     The following normally-nondeterministic operations will act
     deterministically when ``mode=True``:
 
@@ -1856,7 +1866,8 @@ def use_deterministic_algorithms(
         * :func:`torch.Tensor.index_copy` when called on a CPU or CUDA tensor
         * :func:`torch.Tensor.scatter` when `src` type is Tensor and called on CUDA tensor
         * :func:`torch.Tensor.scatter_reduce` when ``reduce='sum'`` or ``reduce='mean'`` and called on CUDA tensor
-        * :class:`torch.nn.MaxPool3d` when attempting to differentiate a CUDA tensor
+        * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
+          with ``return_indices=True`` when attempting to differentiate a CUDA or XPU tensor
         * :func:`torch.nn.functional.interpolate` with ``mode='bilinear'`` and ``antialias=False``
           when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.Embedding` when attempting to differentiate a CUDA tensor
@@ -1873,6 +1884,8 @@ def use_deterministic_algorithms(
     The following normally-nondeterministic operations will throw a
     :class:`RuntimeError` when ``mode=True``:
 
+        * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
+          with ``return_indices=False`` when attempting to differentiate a CUDA or XPU tensor
         * :class:`torch.nn.AvgPool3d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool3d` when attempting to differentiate a CUDA tensor
@@ -1922,9 +1935,11 @@ def use_deterministic_algorithms(
     nondeterministic operations.
 
 
-    When this setting is turned on, the Inductor deterministic mode is also tuned on
-    automatically. In deterministic mode, Inductor would avoid doing on device benchmarking
-    that affect numerics. This includes:
+    When deterministic algorithms are enabled for the current thread, Inductor uses
+    its deterministic mode even if ``torch._inductor.config.deterministic`` is False.
+    This function does not modify that flag: an independent Inductor opt-in remains
+    in effect when deterministic algorithms are disabled. In deterministic mode,
+    Inductor avoids on-device benchmarking that can affect numerics. This includes:
 
       - don't pad matmul input shapes. Without enabling deterministic mode, Inductor would do
         benchmarking to check if padding matmul shape is beneficial.
@@ -1970,25 +1985,107 @@ def use_deterministic_algorithms(
         ...
         RuntimeError: avg_pool3d_backward_cuda does not have a deterministic implementation...
     """
-    import torch._inductor.config as inductor_config
-
-    inductor_config.deterministic = mode
     _C._set_deterministic_algorithms(mode, warn_only=warn_only)
 
 
 def are_deterministic_algorithms_enabled() -> builtins.bool:
-    r"""Returns True if the global deterministic flag is turned on. Refer to
-    :func:`torch.use_deterministic_algorithms` documentation for more details.
+    r"""Returns True if deterministic algorithms are enabled for the current
+    OS thread, using its override if present or the process-wide default
+    otherwise. Refer to :func:`torch.deterministic_policy` and
+    :func:`torch.use_deterministic_algorithms` for more details.
     """
     return _C._get_deterministic_algorithms()
 
 
 def is_deterministic_algorithms_warn_only_enabled() -> builtins.bool:
-    r"""Returns True if the global deterministic flag is set to warn only.
-    Refer to :func:`torch.use_deterministic_algorithms` documentation for more
-    details.
+    r"""Returns True if deterministic algorithms are set to warn only for the
+    current thread. Refer to :func:`torch.are_deterministic_algorithms_enabled`
+    and :func:`torch.use_deterministic_algorithms` for more details.
     """
     return _C._get_deterministic_algorithms_warn_only()
+
+
+def _parse_deterministic_debug_mode(
+    debug_mode: builtins.int | str,
+) -> tuple[builtins.bool, builtins.bool]:
+    # Returns (mode, warn_only) for a torch.set_deterministic_debug_mode value.
+    # NOTE: builtins.int is used here because int in this scope resolves
+    # to torch.int
+    if not isinstance(debug_mode, (builtins.int, str)):
+        raise TypeError(f"debug_mode must be str or int, but got {type(debug_mode)}")
+    settings = {
+        "default": (False, False),
+        "warn": (True, True),
+        "error": (True, False),
+        0: (False, False),
+        1: (True, True),
+        2: (True, False),
+    }
+    if debug_mode not in settings:
+        if isinstance(debug_mode, str):
+            raise RuntimeError(
+                "invalid value of debug_mode, expected one of `default`, "
+                f"`warn`, `error`, but got {debug_mode}"
+            )
+        raise RuntimeError(
+            f"invalid value of debug_mode, expected 0, 1, or 2, but got {debug_mode}"
+        )
+    return settings[debug_mode]
+
+
+@contextlib.contextmanager
+def _deterministic_algorithms_override(
+    setting: tuple[builtins.bool, builtins.bool] | None,
+) -> _Iterator[None]:
+    # Sets this thread's (mode, warn_only) override, or clears it for None,
+    # and restores the previous override on exit.
+    prev = _C._get_deterministic_algorithms_override()
+    _C._set_deterministic_algorithms_override(setting)
+    try:
+        yield
+    finally:
+        _C._set_deterministic_algorithms_override(prev)
+
+
+def deterministic_policy(
+    debug_mode: builtins.int | str,
+) -> contextlib.AbstractContextManager[None]:
+    r"""Context manager that overrides the deterministic debug mode for the
+    current OS thread until the scope exits. Calls to
+    :func:`torch.use_deterministic_algorithms` change the process-wide default
+    without changing an active override. For temporary changes, use a nested
+    scope rather than saving :func:`torch.are_deterministic_algorithms_enabled` and
+    restoring it with the process-wide setter: the getter returns the effective
+    thread setting, not necessarily the process default.
+
+    In eager autograd, a backward op uses the stricter of its forward override
+    and the backward caller's effective mode: ``"error"`` takes precedence over
+    ``"warn"``, which takes precedence over ``"default"``. Ops recorded without
+    an override and leaf gradient accumulation (including post-accumulate-grad
+    hooks) use the caller's mode alone.
+
+    A backward graph compiled with deterministic algorithms disabled cannot run
+    with them enabled, even in warn-only mode. Compiled Autograd does not apply
+    per-node forward overrides.
+
+    ``at::launch`` tasks inherit the launching thread's override. New Python
+    threads and ``at::parallel_for`` workers do not inherit overrides.
+
+    Compiled functions guard on the resolved policy.
+
+    Args:
+        debug_mode(str or int): ``"default"``/0, ``"warn"``/1 or ``"error"``/2,
+            as in :func:`torch.set_deterministic_debug_mode`.
+
+    Example::
+
+        >>> # xdoctest: +SKIP
+        >>> with torch.deterministic_policy("error"):
+        ...     y = model(x)
+    """
+    return _deterministic_algorithms_override(
+        _parse_deterministic_debug_mode(debug_mode)
+    )
 
 
 def set_deterministic_debug_mode(debug_mode: builtins.int | str) -> None:
@@ -2005,34 +2102,8 @@ def set_deterministic_debug_mode(debug_mode: builtins.int | str) -> None:
             nondeterministic operations.
     """
 
-    # NOTE: builtins.int is used here because int in this scope resolves
-    # to torch.int
-    if not isinstance(debug_mode, (builtins.int, str)):
-        raise TypeError(f"debug_mode must be str or int, but got {type(debug_mode)}")
-
-    if isinstance(debug_mode, str):
-        if debug_mode == "default":
-            debug_mode = 0
-        elif debug_mode == "warn":
-            debug_mode = 1
-        elif debug_mode == "error":
-            debug_mode = 2
-        else:
-            raise RuntimeError(
-                "invalid value of debug_mode, expected one of `default`, "
-                f"`warn`, `error`, but got {debug_mode}"
-            )
-
-    if debug_mode == 0:
-        use_deterministic_algorithms(False)
-    elif debug_mode == 1:
-        use_deterministic_algorithms(True, warn_only=True)
-    elif debug_mode == 2:
-        use_deterministic_algorithms(True)
-    else:
-        raise RuntimeError(
-            f"invalid value of debug_mode, expected 0, 1, or 2, but got {debug_mode}"
-        )
+    mode, warn_only = _parse_deterministic_debug_mode(debug_mode)
+    use_deterministic_algorithms(mode, warn_only=warn_only)
 
 
 def get_deterministic_debug_mode() -> builtins.int:
