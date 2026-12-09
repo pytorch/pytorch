@@ -71,10 +71,13 @@ INPUT                  = ../../../aten/src/ATen/ATen.h \
                          ../../../torch/csrc/jit/serialization/import.h \
                          ../../../torch/csrc/jit/api/module.h \
                          ../../../torch/csrc/stable/library.h \
+                         ../../../torch/csrc/stable/dispatcher.h \
                          ../../../torch/csrc/stable/ops.h \
+                         ../../../torch/csrc/stable/pyobject.h \
                          ../../../torch/csrc/stable/tensor_struct.h \
                          ../../../torch/csrc/stable/device_struct.h \
                          ../../../torch/csrc/stable/generator_struct.h \
+                         ../../../torch/csrc/stable/symint.h \
                          ../../../torch/csrc/stable/inference_mode.h \
                          ../../../torch/csrc/stable/accelerator.h \
                          ../../../torch/csrc/stable/cpu.h \
