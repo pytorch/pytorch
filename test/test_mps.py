@@ -1838,14 +1838,14 @@ class TestMPS(TestCaseMPS):
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("case", ["tail", "strided_x", "offset_x"])
     def test_gemv_nt_sk(self, dtype, case):
-        # 64 rows under-fill any GPU with 5+ cores, so pick_nt K-splits: K = 1537 in an aligned leading
+        # 16 rows under-fill any GPU with 5+ cores, so pick_nt K-splits: K = 1537 in an aligned leading
         # dim runs every gemv_nt_sk loop; a strided or 16-byte-misaligned x must fall back to gemv_nt.
-        a = torch.randn(64, 2048, device="mps", dtype=dtype)[:, :1537]
+        a = torch.randn(16, 2048, device="mps", dtype=dtype)[:, :1537]
         x = torch.randn(2 * 1537 + 1, 1, device="mps", dtype=dtype)
         b = x[::2][:1537] if case == "strided_x" else x[1:1538] if case == "offset_x" else x[:1537]
         tol = self._gemv_tol(dtype, 1537)
         self._gemv_check(a, b, **tol)
-        bias = torch.randn(64, 1, device="mps", dtype=dtype)
+        bias = torch.randn(16, 1, device="mps", dtype=dtype)
         out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=0.75)
         self.assertEqual(out_cpu, torch.addmm(bias, a, b, alpha=0.75).cpu(), **tol)
 

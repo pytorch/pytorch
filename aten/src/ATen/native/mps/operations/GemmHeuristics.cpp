@@ -64,6 +64,7 @@ constexpr auto kGemvFields = std::to_array<GemvField>({
     {"nt_wide_outlen", &GemvTuning::nt_wide_outlen, 0, 1 << 30, true},
     {"nt_sk_rows_per_core", &GemvTuning::nt_sk_rows_per_core, 0, 1 << 20, true},
     {"nt_sk_bytes_per_core", &GemvTuning::nt_sk_bytes_per_core, 0, 1 << 30, true},
+    {"nt_sk_min_k", &GemvTuning::nt_sk_min_k, 0, 1 << 30, true},
 });
 
 GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
@@ -274,8 +275,9 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
   return clamp_vec({chosen, t.vec}, align);
 }
 
-// gemv_nt reduces one whole row per simdgroup; split K across 4 simdgroups
-// (NtSk) when output rows under-fill the GPU or the matrix is large per core.
+// gemv_nt reduces one whole row per simdgroup; from nt_sk_min_k up, split K
+// across 4 simdgroups (NtSk) when output rows under-fill the GPU or the matrix
+// is large per core.
 GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
   const GemvTuning t = gemv_tuning(dt, true);
   const int64_t cores = cores_ > 0 ? cores_ : kGemvDefaultCores;
@@ -284,7 +286,7 @@ GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, in
   // ntsk_stride is one full K-step of gemv_nt_sk; large matrices require
   // at least one 2x-unrolled main-loop iteration (2 * ntsk_stride).
   const int64_t ntsk_stride = int64_t{kGemvNtSkSimdgroups} * c10::metal::simdgroup_size * vec16;
-  const bool use_ntsk = (align & (vec16 - 1)) == 0 && K >= ntsk_stride &&
+  const bool use_ntsk = (align & (vec16 - 1)) == 0 && K >= t.nt_sk_min_k &&
       (outlen < t.nt_sk_rows_per_core * cores ||
        (t.nt_sk_bytes_per_core && K >= 2 * ntsk_stride && outlen * K * elem_size >= t.nt_sk_bytes_per_core * cores));
   if (use_ntsk) {
