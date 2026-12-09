@@ -1,6 +1,7 @@
 #include <ATen/native/mps/kernels/Pooling.h>
 #include <c10/metal/atomic.h>
 #include <c10/metal/error.h>
+#include <c10/metal/reduction_utils.h>
 #include <c10/metal/utils.h>
 #include <metal_array>
 #include <metal_stdlib>
@@ -173,7 +174,7 @@ void max_pool_2d_input_iter(
   auto d1 = geom.dilation[1];
 
   const idx_t stride0 = input_strides[0], stride1 = input_strides[1];
-  T max_value = input[stride0 * bounds0.start + stride1 * bounds1.start];
+  T max_value = MaxOp<T>::identity();
   idx_t max_index = idx_t(bounds0.start) * geom.input_sizes[1] + bounds1.start;
 
   for (auto i0 = bounds0.start; i0 < bounds0.end; i0 += d0) {
@@ -291,6 +292,14 @@ PoolOffsets<idx_t> find_pool_offsets(
   return PoolOffsets<idx_t>();
 }
 
+template <typename idx_t>
+idx_t pool_linear_index(uint3 pos, uint3 grid) {
+  if IF_CONSTEXPR (sizeof(idx_t) == 4) {
+    return idx_t(pos.x);
+  }
+  return (idx_t(pos.z) * grid.y + pos.y) * grid.x + pos.x;
+}
+
 // Kernel computes one element of the output per kernel call. idx_t is the
 // type of the offsets and adaptive window bounds, int32_t unless 64-bit
 // indexing is needed.
@@ -300,7 +309,9 @@ kernel void max_pool(
     device T* output [[buffer(1)]],
     constant PoolingParams<5>& params [[buffer(2)]],
     device int64_t* indices [[buffer(3)]],
-    uint tid [[thread_position_in_grid]]) {
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
+  auto tid = pool_linear_index<idx_t>(pos, grid);
   bool return_indices = params.return_indices;
   auto pooling_dims = params.pooling_dims;
   auto dims = params.dims;
@@ -429,7 +440,7 @@ kernel void max_pool2d_dense(
   }
 
   input += offsets.x;
-  opmath_t<T> max_value = input[h_start * stride_h + w_start * stride_w];
+  opmath_t<T> max_value = MaxOp<T>::identity();
   int32_t max_index = h_start * IW + w_start;
   for (auto ih = h_start; ih < h_end; ih += dh) {
     for (auto iw = w_start; iw < w_end; iw += dw) {
@@ -448,22 +459,22 @@ kernel void max_pool2d_dense(
 
 // Finds the element in the grad input which corresponds to the index into the
 // pool, and then adds the grad output element to it.
-template <typename T>
+template <typename T, typename idx_t>
 void max_pool_backward_impl(
     device AtomicType_t<T>* grad_input,
     T grad_output_element,
-    int32_t input_index,
+    idx_t input_index,
     constant int32_t* grad_input_sizes,
-    constant int32_t* grad_input_strides,
-    int32_t grad_input_leading_offset,
+    constant int64_t* grad_input_strides,
+    idx_t grad_input_leading_offset,
     int32_t pooling_dims) {
-  int32_t size_prod = 1;
-  int32_t pool_offset = 0;
+  idx_t size_prod = 1;
+  idx_t pool_offset = 0;
 
   for (auto dim = pooling_dims - 1; dim >= 0; dim--) {
     auto next_size_prod = grad_input_sizes[dim] * size_prod;
-    pool_offset +=
-        grad_input_strides[dim] * ((input_index % next_size_prod) / size_prod);
+    pool_offset += idx_t(grad_input_strides[dim]) *
+        ((input_index % next_size_prod) / size_prod);
     size_prod *= grad_input_sizes[dim];
   }
 
@@ -472,13 +483,13 @@ void max_pool_backward_impl(
 }
 
 // Kernel computes one element of the grad input per kernel call.
-template <typename T>
+template <typename T, typename idx_t>
 void max_pool_backward_kernel_impl(
     device AtomicType_t<T>* grad_input,
     device const T* grad_output,
     device const int64_t* indices,
     constant PoolingBackwardParams<5>& params,
-    uint tid) {
+    idx_t tid) {
   auto pooling_dims = params.pooling_dims;
   auto dims = params.dims;
   auto grad_input_sizes = params.grad_input_sizes.data();
@@ -489,7 +500,7 @@ void max_pool_backward_kernel_impl(
 
   auto leading_dims = dims - pooling_dims;
 
-  auto offsets = find_pool_offsets<int32_t>(
+  auto offsets = find_pool_offsets<idx_t>(
       grad_output_sizes,
       grad_output_strides,
       indices_strides,
@@ -500,7 +511,7 @@ void max_pool_backward_kernel_impl(
       /*return_indices=*/true,
       tid);
 
-  max_pool_backward_impl<T>(
+  max_pool_backward_impl<T, idx_t>(
       grad_input,
       grad_output[offsets.output],
       indices[offsets.indices],
@@ -510,48 +521,51 @@ void max_pool_backward_kernel_impl(
       pooling_dims);
 }
 
-template <typename T, bool serial>
+template <typename T, typename idx_t, bool serial>
 kernel void max_pool_backward(
     device AtomicType_t<T>* grad_input [[buffer(0)]],
     device const T* grad_output [[buffer(1)]],
     device const int64_t* indices [[buffer(2)]],
     constant PoolingBackwardParams<5>& params [[buffer(3)]],
-    uint tid [[thread_position_in_grid]]) {
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
+  const auto tid = pool_linear_index<idx_t>(pos, grid);
   if IF_CONSTEXPR (!serial) {
-    max_pool_backward_kernel_impl<T>(
+    max_pool_backward_kernel_impl<T, idx_t>(
         grad_input, grad_output, indices, params, tid);
     return;
   }
-  uint pool_size = 1;
+  idx_t pool_size = 1;
   for (auto dim = params.dims - params.pooling_dims; dim < params.dims; dim++) {
     pool_size *= params.grad_output_sizes[dim];
   }
-  for (uint pool_idx = 0; pool_idx < pool_size; pool_idx++) {
-    max_pool_backward_kernel_impl<T>(
+  for (idx_t pool_idx = 0; pool_idx < pool_size; pool_idx++) {
+    max_pool_backward_kernel_impl<T, idx_t>(
         grad_input, grad_output, indices, params, tid * pool_size + pool_idx);
   }
 }
 
-template <typename T>
+template <typename T, typename idx_t>
 void max_unpool_impl(
     device T* output,
     T input_element,
-    int32_t input_index,
+    int64_t input_index,
     constant int32_t* output_sizes,
-    constant int32_t* output_strides,
+    constant int64_t* output_strides,
     int32_t pooling_dims,
     device c10::metal::ErrorMessages* error_buffer) {
-  int32_t size_prod = 1;
-  int32_t pool_offset = 0;
+  const auto index = static_cast<idx_t>(input_index);
+  idx_t size_prod = 1;
+  idx_t pool_offset = 0;
 
   for (auto dim = pooling_dims - 1; dim >= 0; dim--) {
     auto next_size_prod = output_sizes[dim] * size_prod;
     pool_offset +=
-        output_strides[dim] * ((input_index % next_size_prod) / size_prod);
+        idx_t(output_strides[dim]) * ((index % next_size_prod) / size_prod);
     size_prod *= output_sizes[dim];
   }
 
-  // Check that the index is within the valid output range
+  // Check the index before narrowing
   if (input_index < 0 || input_index >= size_prod) {
     TORCH_REPORT_ERROR(
         error_buffer,
@@ -567,14 +581,15 @@ void max_unpool_impl(
 }
 
 // Kernel computes one element of the grad input per kernel call.
-template <typename T>
+template <typename T, typename idx_t>
 kernel void max_unpool(
     device T* output [[buffer(0)]],
     device const T* input [[buffer(1)]],
     device const int64_t* indices [[buffer(2)]],
     constant MaxUnpoolingParams<5>& params [[buffer(3)]],
     device c10::metal::ErrorMessages* error_buffer [[buffer(4)]],
-    uint tid [[thread_position_in_grid]]) {
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
   auto pooling_dims = params.pooling_dims;
   auto dims = params.dims;
   auto input_sizes = params.input_sizes.data();
@@ -588,7 +603,7 @@ kernel void max_unpool(
   // NOTE: Since we're doing unpooling, the variable names "input" and "output"
   // are reversed compared to the pooling operations. So in `find_pool_offsets`,
   // we need to map "input" -> "output" and "output" -> "input".
-  auto offsets = find_pool_offsets<int32_t>(
+  auto offsets = find_pool_offsets<idx_t>(
       /*output_sizes=*/input_sizes,
       /*output_strides=*/input_strides,
       indices_strides,
@@ -597,9 +612,9 @@ kernel void max_unpool(
       dims,
       leading_dims,
       /*return_indices=*/true,
-      tid);
+      pool_linear_index<idx_t>(pos, grid));
 
-  max_unpool_impl<T>(
+  max_unpool_impl<T, idx_t>(
       output + offsets.input_leading,
       input[offsets.output],
       indices[offsets.indices],
@@ -760,13 +775,13 @@ void avg_pool_2d_input_iter(
   *output = static_cast<T>(value_sum / divisor);
 }
 
-template <typename T>
+template <typename T, typename idx_t>
 void avg_pool_backward_3d_input_iter(
     device AtomicType_t<T>* grad_input,
     device const T* grad_output,
     constant int32_t* grad_input_sizes,
     constant int64_t* grad_input_strides,
-    int32_t grad_input_leading_offset,
+    idx_t grad_input_leading_offset,
     thread int32_t (&pooling_dim_indices)[3],
     constant int32_t* kernel_size,
     constant int32_t* stride,
@@ -802,13 +817,13 @@ void avg_pool_backward_3d_input_iter(
   auto grad_val = *grad_output / static_cast<T>(divisor);
 
   for (auto i0 = bounds0.start; i0 < bounds0.end; i0++) {
-    auto offset0 = int32_t(grad_input_strides[0]) * i0;
+    auto offset0 = idx_t(grad_input_strides[0]) * i0;
 
     for (auto i1 = bounds1.start; i1 < bounds1.end; i1++) {
-      auto offset1 = int32_t(grad_input_strides[1]) * i1;
+      auto offset1 = idx_t(grad_input_strides[1]) * i1;
 
       for (auto i2 = bounds2.start; i2 < bounds2.end; i2++) {
-        auto offset2 = int32_t(grad_input_strides[2]) * i2;
+        auto offset2 = idx_t(grad_input_strides[2]) * i2;
         auto pool_offset = offset0 + offset1 + offset2;
 
         AtomicType<T>::atomic_add(
@@ -824,8 +839,8 @@ kernel void avg_pool(
     device const T* input [[buffer(0)]],
     device T* output [[buffer(1)]],
     constant PoolingParams<5>& params [[buffer(2)]],
-    uint2 pos [[thread_position_in_grid]],
-    uint2 grid [[threads_per_grid]]) {
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
   auto pooling_dims = params.pooling_dims;
   auto dims = params.dims;
   auto input_sizes = params.input_sizes.data();
@@ -850,7 +865,7 @@ kernel void avg_pool(
       dims,
       leading_dims,
       /*return_indices=*/false,
-      idx_t(pos.y) * grid.x + pos.x);
+      pool_linear_index<idx_t>(pos, grid));
 
   output += offsets.output;
   input += offsets.input_leading;
@@ -890,12 +905,12 @@ kernel void avg_pool(
   }
 }
 
-template <typename T>
+template <typename T, typename idx_t>
 void avg_pool_backward_kernel_impl(
     device AtomicType_t<T>* grad_input,
     device const T* grad_output,
     constant PoolingParams<5>& params,
-    uint tid) {
+    idx_t tid) {
   auto pooling_dims = params.pooling_dims;
   auto dims = params.dims;
   auto grad_input_sizes = params.input_sizes.data();
@@ -911,7 +926,7 @@ void avg_pool_backward_kernel_impl(
   // element of the output. We need to fill it with the proper values below.
   int32_t pooling_dim_indices[3];
 
-  auto offsets = find_pool_offsets<int32_t, int64_t>(
+  auto offsets = find_pool_offsets<idx_t, int64_t>(
       grad_output_sizes,
       grad_output_strides,
       /*indices_strides=*/nullptr,
@@ -926,7 +941,7 @@ void avg_pool_backward_kernel_impl(
   grad_input_sizes += leading_dims;
   grad_input_strides += leading_dims;
 
-  avg_pool_backward_3d_input_iter<T>(
+  avg_pool_backward_3d_input_iter<T, idx_t>(
       grad_input,
       grad_output,
       grad_input_sizes,
@@ -967,8 +982,7 @@ struct MaxPool2d {
     return dilated_rows;
   }
   static acc_t identity() {
-    return numeric_limits<T>::has_infinity ? -numeric_limits<T>::infinity()
-                                           : numeric_limits<T>::lowest();
+    return MaxOp<T>::identity();
   }
   static void reduce(thread acc_t& max_value, acc_t val) {
     update_max(max_value, val);
@@ -1110,12 +1124,14 @@ kernel void adaptive_avg_pool_simd(
     device const T* input [[buffer(0)]],
     device T* output [[buffer(1)]],
     constant PoolingParams<5>& params [[buffer(2)]],
-    uint tid [[thread_position_in_grid]],
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_width [[threads_per_simdgroup]]) {
   auto pooling_dims = params.pooling_dims;
   auto leading_dims = params.dims - pooling_dims;
   int32_t pooling_dim_indices[3];
+  // Grid rows hold whole outputs, of simd_width threads each
   auto offsets = find_pool_offsets<int32_t, int64_t>(
       params.output_sizes.data(),
       params.output_strides.data(),
@@ -1125,7 +1141,7 @@ kernel void adaptive_avg_pool_simd(
       params.dims,
       leading_dims,
       /*return_indices=*/false,
-      tid / simd_width);
+      (pos.z * grid.y + pos.y) * (grid.x / simd_width) + pos.x / simd_width);
   input += offsets.input_leading;
 
   // Pooling dims are right-aligned, so that bounds[2] is the innermost one
@@ -1151,7 +1167,7 @@ kernel void adaptive_avg_pool_simd(
       }
     }
   }
-  sum = simd_sum(sum);
+  sum = c10::metal::simd_sum(sum);
   if (lane == 0) {
     auto count = (bounds[0].end - bounds[0].start) *
         (bounds[1].end - bounds[1].start) * (bounds[2].end - bounds[2].start);
@@ -1255,31 +1271,35 @@ kernel void adaptive_avg_pool_backward(
   grad_input[offsets.output] = static_cast<T>(grad_sum);
 }
 
-template <typename T, bool serial>
+template <typename T, typename idx_t, bool serial>
 kernel void avg_pool_backward(
     device AtomicType_t<T>* grad_input [[buffer(0)]],
     device const T* grad_output [[buffer(1)]],
     constant PoolingParams<5>& params [[buffer(2)]],
-    uint tid [[thread_position_in_grid]]) {
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
+  const auto tid = pool_linear_index<idx_t>(pos, grid);
   if IF_CONSTEXPR (!serial) {
-    avg_pool_backward_kernel_impl<T>(grad_input, grad_output, params, tid);
+    avg_pool_backward_kernel_impl<T, idx_t>(
+        grad_input, grad_output, params, tid);
     return;
   }
-  uint pool_size = 1;
+  idx_t pool_size = 1;
   for (auto dim = params.dims - params.pooling_dims; dim < params.dims; dim++) {
     pool_size *= params.output_sizes[dim];
   }
-  for (uint pool_idx = 0; pool_idx < pool_size; pool_idx++) {
-    avg_pool_backward_kernel_impl<T>(
+  for (idx_t pool_idx = 0; pool_idx < pool_size; pool_idx++) {
+    avg_pool_backward_kernel_impl<T, idx_t>(
         grad_input, grad_output, params, tid * pool_size + pool_idx);
   }
 }
 
-template <typename T, typename idx_t>
-kernel void avg_pool2d_backward(
+template <typename T, typename idx_t, bool is_max>
+kernel void pool2d_backward(
     device T* grad_input [[buffer(0)]],
     device const T* grad_output [[buffer(1)]],
     constant PoolingParams<5>& params [[buffer(2)]],
+    device const int64_t* indices [[buffer(3)]],
     uint3 pos [[thread_position_in_grid]]) {
   constexpr auto tile_cols = pool2d_backward_tile_cols;
   auto dims = params.dims;
@@ -1295,7 +1315,7 @@ kernel void avg_pool2d_backward(
   int32_t n = pos.z / z_size, z = pos.z % z_size;
   int32_t c = cl ? pos.x : z, h = cl ? z : pos.y;
   auto w0 = int32_t(cl ? pos.y : pos.x) * tile_cols;
-  auto w1 = min(w0 + tile_cols - 1, in_sizes[1] - 1);
+  auto w1 = min(w0 + (tile_cols - 1), in_sizes[1] - 1);
   auto oh =
       pool_output_range(h, padding[0], kernel_size[0], stride[0], out_sizes[0]);
   auto ow = pool_output_range(
@@ -1306,6 +1326,13 @@ kernel void avg_pool2d_backward(
   grad_output += n * idx_t(out_strides[0]) + c * idx_t(out_strides[dims - 3]);
   auto out_stride_h = idx_t(out_strides[dims - 2]);
   auto out_stride_w = idx_t(out_strides[dims - 1]);
+  auto index_strides = params.indices_strides.data();
+  if IF_CONSTEXPR (is_max) {
+    indices += n * idx_t(index_strides[0]) + c * idx_t(index_strides[dims - 3]);
+  }
+  const auto row_start = idx_t(h) * in_sizes[1];
+  const auto index_stride_h = idx_t(index_strides[dims - 2]);
+  const auto index_stride_w = idx_t(index_strides[dims - 1]);
 
   opmath_t<T> grad_sum[tile_cols] = {};
   int32_t o[3];
@@ -1314,12 +1341,22 @@ kernel void avg_pool2d_backward(
         in_sizes, o, kernel_size, stride, padding, params.count_include_pad);
     auto row = grad_output + o[0] * out_stride_h;
     for (o[1] = ow.start; o[1] < ow.end; o[1]++) {
+      const auto index =
+          is_max ? indices[o[0] * index_stride_h + o[1] * index_stride_w] : 0;
+      if (is_max && (index < row_start + w0 || index > row_start + w1)) {
+        continue;
+      }
+      const auto col = is_max ? static_cast<int32_t>(index - row_start) : 0;
       auto in_w = get_avg_pool_input_iter_bounds<1>(
           in_sizes, o, kernel_size, stride, padding, params.count_include_pad);
+      if IF_CONSTEXPR (is_max) {
+        in_w = {col, col + 1, 1};
+      }
       opmath_t<T> divisor = params.has_divisor_override
           ? opmath_t<T>(params.divisor_override)
           : opmath_t<T>(in_h.count) * in_w.count;
-      auto grad = static_cast<opmath_t<T>>(row[o[1] * out_stride_w]) / divisor;
+      auto grad = static_cast<opmath_t<T>>(row[o[1] * out_stride_w]) /
+          (is_max ? 1 : divisor);
       for (int32_t v = 0; v < tile_cols; v++) {
         grad_sum[v] += in_w.start <= w0 + v && w0 + v < in_w.end ? grad : 0;
       }
@@ -1349,7 +1386,8 @@ kernel void avg_pool2d_backward(
       device DTYPE* output [[buffer(1)]],                          \
       constant PoolingParams<5>& params [[buffer(2)]],             \
       device int64_t* indices [[buffer(3)]],                       \
-      uint tid [[thread_position_in_grid]]);
+      uint3 pos [[thread_position_in_grid]],                       \
+      uint3 grid [[threads_per_grid]]);
 
 #define REGISTER_AVG_POOL(DTYPE, IDX_T, SUFFIX)                \
   template[[host_name("avg_pool_" #DTYPE SUFFIX)]] kernel void \
@@ -1357,8 +1395,8 @@ kernel void avg_pool2d_backward(
       device const DTYPE* input [[buffer(0)]],                 \
       device DTYPE* output [[buffer(1)]],                      \
       constant PoolingParams<5>& params [[buffer(2)]],         \
-      uint2 pos [[thread_position_in_grid]],                   \
-      uint2 grid [[threads_per_grid]]);
+      uint3 pos [[thread_position_in_grid]],                   \
+      uint3 grid [[threads_per_grid]]);
 
 #define REGISTER_POOL2D_DENSE(OP, DTYPE, CL, KW, NAME) \
   template [[host_name(NAME "_" #DTYPE)]]              \
@@ -1378,42 +1416,55 @@ kernel void avg_pool2d_backward(
   REGISTER_POOL2D_DENSE(OP, DTYPE, false, 6, NAME "nchw_k6") \
   REGISTER_POOL2D_DENSE(OP, DTYPE, false, 7, NAME "nchw_k7")
 
-#define REGISTER_POOL_OP(DTYPE)                                               \
-  REGISTER_MAX_POOL(DTYPE, int32_t, "")                                       \
-  REGISTER_MAX_POOL(DTYPE, int64_t, "_i64")                                   \
-                                                                              \
-  template [[host_name("max_unpool_" #DTYPE)]] kernel void max_unpool<DTYPE>( \
-      device DTYPE * output [[buffer(0)]],                                    \
-      device const DTYPE* input [[buffer(1)]],                                \
-      device const int64_t* indices [[buffer(2)]],                            \
-      constant MaxUnpoolingParams<5>& params [[buffer(3)]],                   \
-      device ::c10::metal::ErrorMessages* error_buffer [[buffer(4)]],         \
-      uint tid [[thread_position_in_grid]]);                                  \
-                                                                              \
-  REGISTER_MAX_POOL2D_DENSE(DTYPE, false, false, "nchw")                      \
-  REGISTER_MAX_POOL2D_DENSE(DTYPE, true, false, "nchw_idx")                   \
-  REGISTER_MAX_POOL2D_DENSE(DTYPE, false, true, "nhwc")                       \
-  REGISTER_MAX_POOL2D_DENSE(DTYPE, true, true, "nhwc_idx")                    \
-  REGISTER_POOL2D_DENSE_OP(MaxPool2d, DTYPE, "max_pool2d_")                   \
+#define REGISTER_MAX_UNPOOL(DTYPE, IDX_T, SUFFIX)                     \
+  template[[host_name("max_unpool_" #DTYPE SUFFIX)]] kernel void      \
+  max_unpool<DTYPE, IDX_T>(                                           \
+      device DTYPE * output [[buffer(0)]],                            \
+      device const DTYPE* input [[buffer(1)]],                        \
+      device const int64_t* indices [[buffer(2)]],                    \
+      constant MaxUnpoolingParams<5>& params [[buffer(3)]],           \
+      device ::c10::metal::ErrorMessages* error_buffer [[buffer(4)]], \
+      uint3 pos [[thread_position_in_grid]],                          \
+      uint3 grid [[threads_per_grid]]);
+
+#define REGISTER_POOL_OP(DTYPE)                             \
+  REGISTER_MAX_POOL(DTYPE, int32_t, "")                     \
+  REGISTER_MAX_POOL(DTYPE, int64_t, "_i64")                 \
+  REGISTER_MAX_UNPOOL(DTYPE, int32_t, "")                   \
+  REGISTER_MAX_UNPOOL(DTYPE, int64_t, "_i64")               \
+  REGISTER_MAX_POOL2D_DENSE(DTYPE, false, false, "nchw")    \
+  REGISTER_MAX_POOL2D_DENSE(DTYPE, true, false, "nchw_idx") \
+  REGISTER_MAX_POOL2D_DENSE(DTYPE, false, true, "nhwc")     \
+  REGISTER_MAX_POOL2D_DENSE(DTYPE, true, true, "nhwc_idx")  \
+  REGISTER_POOL2D_DENSE_OP(MaxPool2d, DTYPE, "max_pool2d_") \
   REGISTER_POOL2D_DENSE_OP(DilatedMaxPool2d, DTYPE, "max_pool2d_dilated_")
 
-#define REGISTER_POOL_BACKWARD_OP_SERIAL(DTYPE, SERIAL)                    \
-  template[[host_name("max_pool_backward_" #DTYPE C10_METAL_SERIAL_SUFFIX( \
-      SERIAL))]] kernel void                                               \
-  max_pool_backward<DTYPE, SERIAL>(                                        \
-      device AtomicType_t<DTYPE> * grad_input [[buffer(0)]],               \
-      device const DTYPE* grad_output_ [[buffer(1)]],                      \
-      device const int64_t* grad_indices_ [[buffer(2)]],                   \
-      constant PoolingBackwardParams<5>& params [[buffer(3)]],             \
-      uint tid [[thread_position_in_grid]]);                               \
-                                                                           \
-  template[[host_name("avg_pool_backward_" #DTYPE C10_METAL_SERIAL_SUFFIX( \
-      SERIAL))]] kernel void                                               \
-  avg_pool_backward<DTYPE, SERIAL>(                                        \
-      device AtomicType_t<DTYPE> * grad_input [[buffer(0)]],               \
-      device const DTYPE* grad_output [[buffer(1)]],                       \
-      constant PoolingParams<5>& params [[buffer(2)]],                     \
-      uint tid [[thread_position_in_grid]]);
+#define REGISTER_MAX_POOL_BACKWARD(DTYPE, IDX_T, SUFFIX, SERIAL)         \
+  template[[host_name("max_pool_backward_" #DTYPE SUFFIX                 \
+                          C10_METAL_SERIAL_SUFFIX(SERIAL))]] kernel void \
+  max_pool_backward<DTYPE, IDX_T, SERIAL>(                               \
+      device AtomicType_t<DTYPE> * grad_input [[buffer(0)]],             \
+      device const DTYPE* grad_output_ [[buffer(1)]],                    \
+      device const int64_t* grad_indices_ [[buffer(2)]],                 \
+      constant PoolingBackwardParams<5>& params [[buffer(3)]],           \
+      uint3 pos [[thread_position_in_grid]],                             \
+      uint3 grid [[threads_per_grid]]);
+
+#define REGISTER_AVG_POOL_BACKWARD(DTYPE, IDX_T, SUFFIX, SERIAL)         \
+  template[[host_name("avg_pool_backward_" #DTYPE SUFFIX                 \
+                          C10_METAL_SERIAL_SUFFIX(SERIAL))]] kernel void \
+  avg_pool_backward<DTYPE, IDX_T, SERIAL>(                               \
+      device AtomicType_t<DTYPE> * grad_input [[buffer(0)]],             \
+      device const DTYPE* grad_output [[buffer(1)]],                     \
+      constant PoolingParams<5>& params [[buffer(2)]],                   \
+      uint3 pos [[thread_position_in_grid]],                             \
+      uint3 grid [[threads_per_grid]]);
+
+#define REGISTER_POOL_BACKWARD_OP_SERIAL(DTYPE, SERIAL)      \
+  REGISTER_MAX_POOL_BACKWARD(DTYPE, int32_t, "", SERIAL)     \
+  REGISTER_MAX_POOL_BACKWARD(DTYPE, int64_t, "_i64", SERIAL) \
+  REGISTER_AVG_POOL_BACKWARD(DTYPE, int32_t, "", SERIAL)     \
+  REGISTER_AVG_POOL_BACKWARD(DTYPE, int64_t, "_i64", SERIAL)
 
 #define REGISTER_ADAPTIVE_AVG_POOL(DTYPE, IDX_T, SUFFIX)                     \
   template [[host_name("adaptive_avg_pool_simd_" #DTYPE #SUFFIX)]]           \
@@ -1421,7 +1472,8 @@ kernel void avg_pool2d_backward(
       device const DTYPE* input [[buffer(0)]],                               \
       device DTYPE* output [[buffer(1)]],                                    \
       constant PoolingParams<5>& params [[buffer(2)]],                       \
-      uint tid [[thread_position_in_grid]],                                  \
+      uint3 pos [[thread_position_in_grid]],                                 \
+      uint3 grid [[threads_per_grid]],                                       \
       uint lane [[thread_index_in_simdgroup]],                               \
       uint simd_width [[threads_per_simdgroup]]);                            \
   template [[host_name("adaptive_avg_pool_backward_scale_" #DTYPE #SUFFIX)]] \
@@ -1439,13 +1491,20 @@ kernel void avg_pool2d_backward(
       device const int2* out_ranges [[buffer(3)]],                           \
       uint tid [[thread_position_in_grid]])
 
-#define REGISTER_AVG_POOL2D_BACKWARD(DTYPE, IDX_T, SUFFIX)                \
-  template[[host_name("avg_pool2d_backward_" #DTYPE SUFFIX)]] kernel void \
-  avg_pool2d_backward<DTYPE, IDX_T>(                                      \
-      device DTYPE * grad_input [[buffer(0)]],                            \
-      device const DTYPE* grad_output [[buffer(1)]],                      \
-      constant PoolingParams<5>& params [[buffer(2)]],                    \
+#define REGISTER_POOL2D_BACKWARD(OP, DTYPE, IDX_T, SUFFIX, IS_MAX)         \
+  template[[host_name(#OP "_pool2d_backward_" #DTYPE SUFFIX)]] kernel void \
+  pool2d_backward<DTYPE, IDX_T, IS_MAX>(                                   \
+      device DTYPE * grad_input [[buffer(0)]],                             \
+      device const DTYPE* grad_output [[buffer(1)]],                       \
+      constant PoolingParams<5>& params [[buffer(2)]],                     \
+      device const int64_t* indices [[buffer(3)]],                         \
       uint3 pos [[thread_position_in_grid]]);
+
+#define REGISTER_POOL2D_BACKWARD_OP(DTYPE)                     \
+  REGISTER_POOL2D_BACKWARD(avg, DTYPE, int32_t, "", false)     \
+  REGISTER_POOL2D_BACKWARD(avg, DTYPE, int64_t, "_i64", false) \
+  REGISTER_POOL2D_BACKWARD(max, DTYPE, int32_t, "", true)      \
+  REGISTER_POOL2D_BACKWARD(max, DTYPE, int64_t, "_i64", true)
 
 #define REGISTER_AVG_POOL_OP(DTYPE)         \
   REGISTER_AVG_POOL(DTYPE, int32_t, "_i32") \
@@ -1477,14 +1536,11 @@ REGISTER_POOL_BACKWARD_OP_SERIAL(half, false);
 REGISTER_POOL_BACKWARD_OP_SERIAL(bfloat, false);
 REGISTER_POOL_BACKWARD_OP_SERIAL(float, true);
 
-REGISTER_AVG_POOL2D_BACKWARD(float, int32_t, "");
-REGISTER_AVG_POOL2D_BACKWARD(half, int32_t, "");
-REGISTER_AVG_POOL2D_BACKWARD(bfloat, int32_t, "");
-REGISTER_AVG_POOL2D_BACKWARD(long, int32_t, "");
-REGISTER_AVG_POOL2D_BACKWARD(float, int64_t, "_i64");
-REGISTER_AVG_POOL2D_BACKWARD(half, int64_t, "_i64");
-REGISTER_AVG_POOL2D_BACKWARD(bfloat, int64_t, "_i64");
-REGISTER_AVG_POOL2D_BACKWARD(long, int64_t, "_i64");
+REGISTER_POOL2D_BACKWARD_OP(float);
+REGISTER_POOL2D_BACKWARD_OP(half);
+REGISTER_POOL2D_BACKWARD_OP(bfloat);
+REGISTER_POOL2D_BACKWARD(avg, long, int32_t, "", false);
+REGISTER_POOL2D_BACKWARD(avg, long, int64_t, "_i64", false);
 
 REGISTER_ADAPTIVE_AVG_POOL_OP(float);
 REGISTER_ADAPTIVE_AVG_POOL_OP(half);
