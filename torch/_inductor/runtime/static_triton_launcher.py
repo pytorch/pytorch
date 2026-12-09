@@ -5,7 +5,7 @@ from collections import OrderedDict
 from functools import cached_property
 from typing import Any
 
-from torch.utils._triton import get_triton_version, has_fbtriton
+from torch.utils._triton import get_triton_version
 
 from ..utils import is_rocm
 from .triton_compat import (
@@ -21,6 +21,19 @@ def _max_tmem_columns(arch: int | str | None) -> int:
     # Mirrors CompiledKernel._init_handles; Triton 3.8 added sm_107's 576 columns:
     # https://github.com/triton-lang/triton/commit/ab592f012f37f2c2ffc9ceda6c5b49b3c37c9036
     return 576 if arch == 107 and get_triton_version() >= (3, 8) else 512
+
+
+def has_static_lds(hsaco: bytes) -> bool:
+    """Whether an AMD code object reserves its kernel's LDS (shared memory) itself.
+
+    Triton allocates LDS statically since triton-lang/triton#12715. Such a kernel
+    must be launched without dynamic LDS, or it asks for its LDS twice. The size
+    is in the code object's metadata, which is msgpack: an integer follows its
+    key, and zero is the byte 0.
+    """
+    key = b".group_segment_fixed_size"
+    at = hsaco.find(key)
+    return at != -1 and hsaco[at + len(key)] != 0
 
 
 @functools.lru_cache(None)
@@ -571,9 +584,7 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
-            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
-            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
-            self.uses_static_lds = get_triton_version() >= min_static_lds_version
+            self.uses_static_lds = has_static_lds(self.cubin_raw)
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:
