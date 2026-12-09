@@ -1687,6 +1687,47 @@ def change_current_allocator(allocator: _CUDAAllocator) -> None:
     torch._C._cuda_changeCurrentAllocator(allocator.allocator())
 
 
+@contextlib.contextmanager
+def _route_capture_allocations(
+    allocator: _CUDAAllocator | torch._C._cuda_CUDAAllocator,
+    pool: tuple[int, int],
+):
+    r"""Make a CUDA graph capture's tensor allocations from ``allocator`` (private).
+
+    Open it before a capture into ``pool`` begins and end it after the capture ends::
+
+        pool = torch.cuda.graph_pool_handle()
+        with torch.cuda.memory._route_capture_allocations(allocator, pool):
+            with torch.cuda.graph(g, pool=pool):
+                fn()
+
+    While it is open, a router is the current allocator. Tensor allocations that the caching
+    allocator would place into ``pool`` go to ``allocator`` at their exact size; everything else
+    (eager code, other streams and devices, raw allocations, :func:`~torch.cuda.use_mem_pool`
+    scopes inside the capture) stays with the caching allocator. ``alloc_fn(size, device, stream)``
+    must return a 256-byte aligned address (``None`` raises :class:`torch.OutOfMemoryError`) and
+    must not call ``cudaMalloc`` or synchronize; ``free_fn`` is called as soon as an allocation
+    dies, and the graph keeps using memory freed during the capture until it is destroyed.
+    :meth:`~torch.Tensor.record_stream` on its memory is ignored. Calls the router does not
+    forward, such as :func:`~torch.cuda.empty_cache` and memory snapshots, do nothing or raise.
+    Requires the native caching allocator; conditional nodes inside the capture are not
+    supported yet and raise when it ends.
+    """
+    if isinstance(allocator, _CUDAAllocator):
+        allocator = allocator.allocator()
+    torch._C._cuda_beginCaptureRouting(allocator, pool)
+    try:
+        yield
+    finally:
+        conditional = torch._C._cuda_endCaptureRouting()
+    # (reached only without an exception in flight)
+    if conditional:
+        raise RuntimeError(
+            "conditional nodes (nested captures) inside a capture whose allocations are "
+            "routed (torch.cuda.memory._route_capture_allocations) are not supported yet"
+        )
+
+
 def _get_current_allocator() -> _CUDAAllocator:
     r"""Return the allocator being currently used.
 

@@ -22,6 +22,15 @@ createCustomAllocator(
 TORCH_CUDA_CPP_API void changeCurrentAllocator(
     const std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>&
         allocator);
+// torch.cuda.memory._route_capture_allocations. Begin, before a capture into
+// `pool` begins, makes a router current that sends the tensor allocations the
+// caching allocator would place into `pool` to `allocator`; end, after the
+// capture ends, makes the caching allocator current again. End is idempotent
+// and returns whether a conditional node began meanwhile (not supported yet).
+TORCH_CUDA_CPP_API void beginCaptureRouting(
+    std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> allocator,
+    c10::cuda::MempoolId_t pool);
+TORCH_CUDA_CPP_API bool endCaptureRouting();
 
 struct _AllocationMetadata {
   _AllocationMetadata();
