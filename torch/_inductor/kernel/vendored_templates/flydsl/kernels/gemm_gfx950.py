@@ -498,10 +498,13 @@ def swizzled_contiguous_idx(idx0, idx1, layout, extent):
 
 # TODO: Move common ROCm synchronization and buffer-load helpers to FlyDSL.
 def __barrier(vmcnt=0):
+    # s_barrier does not wait for LDS reads. Wait for this wave's reads
+    # (lgkmcnt(0)) first, or a refill issued after the barrier can overwrite
+    # data that a queued read has not returned yet.
     llvm.InlineAsmOp(
         None,
         [],
-        f"s_waitcnt vmcnt({vmcnt})\n\ts_barrier",
+        f"s_waitcnt vmcnt({vmcnt}) lgkmcnt(0)\n\ts_barrier",
         "",
         has_side_effects=True,
     )
