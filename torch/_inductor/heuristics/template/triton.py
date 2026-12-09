@@ -23,7 +23,12 @@ from torch.utils._sympy.functions import Min, Mod
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
-from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...autows_utils import (
+    has_smem_operand_ring_first,
+    has_tile_prefetch_depth,
+    has_two_ctas,
+    meta_ws_enabled,
+)
 from ...kernel.bmm import bmm_template
 from ...kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
@@ -3589,10 +3594,61 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
+                "SMEM_OPERAND_RING_FIRST": bool(
+                    use_meta_ws and ws and has_smem_operand_ring_first()
+                ),
+                "USE_CLC": self._use_clc(
+                    kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
+                ),
             }
+            out["TILE_PREFETCH_DEPTH"] = (
+                min(
+                    64,
+                    max(1, config.triton.blackwell_persistent_clc_tile_prefetch_depth),
+                )
+                if out["USE_CLC"]
+                else 1
+            )
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
+
+    @staticmethod
+    def _use_clc(
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        template_kwargs: dict[str, Any],
+        autows: bool,
+    ) -> bool:
+        """Whether to schedule this autoWS config's tiles with CLC
+        (config.triton.blackwell_persistent_clc). The CLC loop needs the
+        autoWS while loop and a Triton whose autoWS loops take a tile-id
+        prefetch depth; only mm/addmm are
+        validated; a single K tile has no K loop to pipeline under it; and with
+        at most one tile per CTA (one wave) the static schedule is the same
+        schedule, since no CTA has a second tile to take over or to hold its SM
+        for, so CLC would only add its fixed cost. Sizes are judged at their
+        hints. An SM carveout keeps the static schedule, whose grid honors it."""
+        two_ctas = template_kwargs.get("TWO_CTAS", False)
+        if not (
+            config.triton.blackwell_persistent_clc
+            and autows
+            and op_name in ("mm", "addmm")
+            and isinstance(kernel_inputs, MMKernelInputs)
+            and has_tile_prefetch_depth()
+            # CLC's grid covers every tile, so it would also take carved-out SMs.
+            and not torch._C._get_sm_carveout_experimental()
+        ):
+            return False
+        m, n, k = kernel_inputs.mnk_hinted()
+        if k <= template_kwargs["BLOCK_K"]:
+            return False
+        tiles_m = math.ceil(m / template_kwargs["BLOCK_M"])
+        if two_ctas:
+            # must match blackwell_persistent_mm_grid's cluster-aligned M tiles
+            tiles_m = (tiles_m + 1) // 2 * 2
+        tiles = tiles_m * math.ceil(n / template_kwargs["BLOCK_N"])
+        return tiles > get_num_sms(two_ctas=two_ctas)
 
     @staticmethod
     def _autows_constraints_ok(

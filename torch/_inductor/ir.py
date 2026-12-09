@@ -2198,9 +2198,12 @@ class Reduction(Loops):
                 strict_reduction=strict_reduction,
             )
 
-            # Find the reduction that get split
+            # Both mix-order fusion and template epilogues can undo this split.
             split_reduction = None
-            if config.triton.mix_order_reduction and isinstance(out, TensorBox):
+            if (
+                config.triton.mix_order_reduction
+                or config.triton.template_reduction_epilogue
+            ) and isinstance(out, TensorBox):
 
                 def _find_split_reduction(
                     cur_node: TensorBox,
@@ -7062,6 +7065,7 @@ class TritonTemplateBuffer(TemplateBuffer):
         load_input_fusion_allowed_inputs: OrderedSet[str] | None = None,
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         output_tile: tuple[int, int, int] | None = None,
+        output_two_ctas: bool = False,
     ) -> None:
         """
         NOTE:[TritonTemplates with multiple outputs]
@@ -7084,6 +7088,7 @@ class TritonTemplateBuffer(TemplateBuffer):
             raise AssertionError("Expected self.name is not None")
         self.epilogue_fusable_outputs = {self.name: self.name}
         self._output_tile = output_tile
+        self._output_two_ctas = output_two_ctas
 
         self.subgraph_inps: list[IRNode | Expr | None] | None = None
         self.subgraph_outs: list[IRNode | None] | None = None
@@ -7119,6 +7124,11 @@ class TritonTemplateBuffer(TemplateBuffer):
         """See TritonTemplateCallerBase.output_tile."""
         return self._output_tile
 
+    @property
+    def output_two_ctas(self) -> bool:
+        """See TritonTemplateCallerBase.output_two_ctas."""
+        return self._output_two_ctas
+
     def get_outputs(self) -> list[Buffer]:
         return [self, *self.mutation_outputs]
 
@@ -7148,7 +7158,9 @@ class ReductionEpilogue:
         if template is None:
             raise AssertionError("expected a template node")
         self.template: TemplateBuffer = template
-        self._triton_tile_fits: dict[tuple[int, int, int] | None, bool] = {}
+        self._triton_tile_fits: dict[
+            tuple[tuple[int, int, int] | None, bool], bool
+        ] = {}
 
     @functools.cached_property
     def triton_supported(self) -> bool:
@@ -7158,14 +7170,16 @@ class ReductionEpilogue:
 
         return template_reduction_epilogue_supported(self.template, self.nodes)
 
-    def triton_tile_fits(self, tile: tuple[int, int, int] | None) -> bool:
-        if tile not in self._triton_tile_fits:
+    def triton_tile_fits(
+        self, tile: tuple[int, int, int] | None, two_ctas: bool = False
+    ) -> bool:
+        if (tile, two_ctas) not in self._triton_tile_fits:
             from .codegen.simd import tile_fits_reduction_epilogue
 
-            self._triton_tile_fits[tile] = tile_fits_reduction_epilogue(
-                tile, self.template, self.nodes
+            self._triton_tile_fits[tile, two_ctas] = tile_fits_reduction_epilogue(
+                tile, self.template, self.nodes, two_ctas
             )
-        return self._triton_tile_fits[tile]
+        return self._triton_tile_fits[tile, two_ctas]
 
     @functools.cached_property
     def nvgemm_min_tile_shape(self) -> tuple[int, int] | None:
@@ -7266,12 +7280,17 @@ class TritonTemplateCallerBase(ChoiceCaller):
     # when the template stores through scalar tile offsets. A tile spans
     # cols * subtiles columns, split into subtiles stored by an unrolled loop.
     output_tile: tuple[int, int, int] | None = None
+    # Whether 2-CTA clusters store those tiles: the grid then rounds each
+    # batch's row tiles up to even, adding a phantom row tile when odd.
+    output_two_ctas: bool = False
 
     def get_make_kernel_render(self) -> Any:
         raise NotImplementedError
 
     def supports_reduction_epilogue(self, epilogue: ReductionEpilogue) -> bool:
-        return epilogue.triton_supported and epilogue.triton_tile_fits(self.output_tile)
+        return epilogue.triton_supported and epilogue.triton_tile_fits(
+            self.output_tile, self.output_two_ctas
+        )
 
 
 _NVUniversalGemmCallerClass: type | None = None
@@ -7348,6 +7367,11 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
         if isinstance(caller, TritonTemplateCallerBase):
             return caller.output_tile
         return None
+
+    @property
+    def output_two_ctas(self) -> bool:
+        caller = self._render_caller
+        return isinstance(caller, TritonTemplateCallerBase) and caller.output_two_ctas
 
     def choice_timings(
         self, hint_override: int | None = None

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import dataclasses
 import enum
 import functools
@@ -941,6 +942,9 @@ class NestedReduction:
         return (
             config.triton.nested_reduction
             and _is_gpu_triton_backend(outer_node, grouped_node)
+            # Template epilogues generate their reductions over the template's
+            # output tiles (see can_fuse_template_reduction_epilogue).
+            and not outer_node.is_template()
             and not outer_node.has_strict_reduction()
             and not grouped_node.has_strict_reduction()
         )
@@ -4407,6 +4411,8 @@ class SchedulerNode(BaseSchedulerNode):
 
     _sizes: tuple[Sequence[sympy.Expr], ...]
     _body: LoopBody
+    # ((_loop_state_gen, _body), copy) from the last unsplit_reduction call.
+    _unsplit_reduction_cache: tuple[tuple[int, LoopBody], SchedulerNode] | None = None
 
     def __init__(
         self,
@@ -4711,6 +4717,31 @@ class SchedulerNode(BaseSchedulerNode):
         with self.node.with_original_inner_fn(layout):
             return self.node.simplify_and_reorder()[1]
 
+    def unsplit_reduction(self) -> SchedulerNode:
+        """For the first stage of a split reduction, a copy that computes the
+        whole reduction; this node is left unchanged. Returns self when self
+        isn't a split first stage, or when its split can't be cancelled."""
+        if (
+            not MixOrderReduction.is_split_reduction(self)
+            or self._cancelled_split_layout() is None
+        ):
+            return self
+        # The fusion search asks for the same node many times. Loop
+        # transformations replace _body or bump _loop_state_gen.
+        key = (self._loop_state_gen, self._body)
+        if self._unsplit_reduction_cache is not None:
+            cached_key, cached = self._unsplit_reduction_cache
+            if cached_key[0] == key[0] and cached_key[1] is key[1]:
+                return cached
+        node = copy.copy(self)
+        node.cancel_reduction_split()
+        if not isinstance(self.node, ir.ComputedBuffer):
+            raise AssertionError("expected self.node to be an ir.ComputedBuffer")
+        # cancel_reduction_split caches the unsplit body.
+        self.node.get_default_sizes_body.clear_cache(self.node)
+        self._unsplit_reduction_cache = (key, node)
+        return node
+
     def expand_dimension_for_pointwise_node(
         self, dimension: int, new_range: int
     ) -> bool:
@@ -4805,6 +4836,9 @@ class SchedulerNode(BaseSchedulerNode):
         )
 
     def is_native_matmul(self) -> bool:
+        # A template with a reduction epilogue fuses with reductions too.
+        if isinstance(self.node, ir.TemplateBuffer):
+            return False
         if not isinstance(self.node, ir.ComputedBuffer):
             raise AssertionError(f"{type(self.node)=}")
         return self.node.get_reduction_type() == "dot"
@@ -6615,6 +6649,76 @@ def _producer_fusion_enabled_inputs(
     return enabled
 
 
+def _has_row_reduction(epilogue: ir.ReductionEpilogue) -> bool:
+    """Whether the epilogue reduces rows of the template output, the only
+    reductions a tile spanning N finishes in the tile; column and batch
+    reductions store partials whatever the tile's width."""
+    from .codegen.simd import template_reduction_axis
+
+    template = epilogue.template
+    produced = OrderedSet([template.get_name()])
+    for node in epilogue.nodes:
+        produced |= node.get_buffer_names()
+    return any(
+        template_reduction_axis(node, template, produced) == 0
+        for node in epilogue.nodes
+        if node.is_reduction()
+    )
+
+
+def _order_reduction_epilogue_candidates(
+    choice_timings: Sequence[tuple[ir.ChoiceCaller, float]],
+    n: sympy.Expr,
+    hosts: Callable[[ir.ChoiceCaller], bool],
+    tie: float = 0.15,
+) -> tuple[list[tuple[ir.ChoiceCaller, float]], ir.ChoiceCaller | None]:
+    """Order the template choices to fusion-benchmark for a row reduction
+    epilogue, so the first one tried (usually the only one, see
+    max_template_fusion_benchmarked_choices) is the one most likely to win
+    fused. A tile spanning the output's N finishes row reductions in the
+    tile, and only such a tile can rescale a row by its own statistic (e.g.
+    an RMSNorm of the output); a narrower one stores partials that the
+    wrapper reduces after the kernel. So when the fastest choice that hosts
+    the epilogue needs partials, the fastest one within tie of it whose tile
+    spans N goes first; failing that, a 2-CTA choice gives way to the fastest
+    1-CTA one, whose fused kernel may still win. Returns the order and the
+    choice moved first, if any: it is benchmarked even if its unfused time
+    alone exceeds the unfused total, as a fused 1-CTA kernel can still beat a
+    2-CTA template plus a separate reduction. A fusion that loses keeps the
+    fastest unfused choice."""
+    # Only Triton choices are moved, and only behind a Triton fastest host:
+    # another backend's fastest host keeps its place.
+    hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
+    if not hosting_any or not isinstance(
+        hosting_any[0][0], ir.TritonTemplateCallerBase
+    ):
+        return list(choice_timings), None
+    hosting: list[tuple[ir.TritonTemplateCallerBase, float]] = [
+        (choice, ms)
+        for choice, ms in hosting_any
+        if isinstance(choice, ir.TritonTemplateCallerBase)
+    ]
+
+    def in_tile(choice: ir.TritonTemplateCallerBase) -> bool:
+        tile = choice.output_tile
+        return tile is not None and V.graph.sizevars.statically_known_geq(
+            tile[1] * tile[2], n
+        )
+
+    best, best_ms = hosting[0]
+    first: ir.TritonTemplateCallerBase | None = None
+    if not in_tile(best):
+        first = next(
+            (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
+            None,
+        )
+        if first is None and best.output_two_ctas:
+            first = next((c for c, _ in hosting if not c.output_two_ctas), None)
+    if first is None:
+        return list(choice_timings), None
+    return sorted(choice_timings, key=lambda item: item[0] is not first), first
+
+
 def _required_producer_inputs(
     multi_node: ir.MultiTemplateBuffer, fused_nodes: Sequence[BaseSchedulerNode]
 ) -> OrderedSet[str]:
@@ -6885,6 +6989,9 @@ class Scheduler:
         self.logged_slow_fusion = OrderedSet[tuple[str, str]]()
         # Templates with a fused node whose device assert generated inputs could trip.
         self.templates_with_unsafe_asserts = OrderedSet[str]()
+        # Template name -> reduction epilogue ops a joint benchmark found worth
+        # fusing into it along with an earlier one (see speedup_by_fusion).
+        self._joint_reduction_partners: dict[str, OrderedSet[str]] = {}
         if config._pre_fusion_custom_pass is not None:
             self.nodes = config._pre_fusion_custom_pass(self.nodes)
 
@@ -8511,6 +8618,15 @@ class Scheduler:
             and config.benchmark_template_fusion
         ):
             return FusionResult.fuse(False)
+        if (
+            template_reduction
+            and template is not None
+            and node2.get_operation_names()
+            <= self._joint_reduction_partners.get(template.get_name(), OrderedSet())
+        ):
+            # Already benchmarked fused jointly with the template's other
+            # reduction epilogues, which won.
+            return FusionResult.fuse(True)
 
         if is_multi_template:
             decision = self._multi_template_fusion_decision(node1, node2)
@@ -8537,6 +8653,10 @@ class Scheduler:
             isinstance(node1, FusedMixOrderReductions)
             or isinstance(node2, FusedMixOrderReductions)
             or MixOrderReduction.can_fuse(node1, node2)
+        ) and not (
+            # A template reduction epilogue times a mix-order node2 with the
+            # mix-order codegen, see benchmark_mix_order_reduction below.
+            template_reduction and isinstance(node2, FusedMixOrderReductions)
         )
         if (
             staged
@@ -8813,7 +8933,20 @@ class Scheduler:
                     multi_node.finalize_as_triton_caller(best)
                 return FusionResult.fuse(True)
 
-            if benchmark_template_fusion:
+            if benchmark_template_fusion and isinstance(node2, FusedMixOrderReductions):
+                self.current_device = device
+                timed = self.get_backend(device).benchmark_mix_order_reduction(node2)
+                if timed is not None:
+                    ms2, path2 = timed
+                else:
+                    # Time the two reductions as separate kernels, which
+                    # overestimates the unfused time by one read of the output.
+                    (ms_a, path2), (ms_b, _) = (
+                        self.benchmark_fused_nodes(n.get_nodes())
+                        for n in (node2.node1, node2.node2)
+                    )
+                    ms2 = ms_a + ms_b
+            elif benchmark_template_fusion:
                 ms2, path2 = (
                     self.benchmark_fused_nodes(node_list_2)
                     if consumer_fusion
@@ -8826,6 +8959,20 @@ class Scheduler:
 
                 ms2 = node2._get_estimated_runtime()
                 ms2_fused = _estimate_fused_epilogue_runtime(node1, node2, ms2)
+
+            reordered_choice = None
+            if (
+                template_reduction
+                and benchmark_template_fusion
+                and _has_row_reduction(epilogue)
+            ):
+                choice_timings_iter, reordered_choice = (
+                    _order_reduction_epilogue_candidates(
+                        choice_timings_iter,
+                        multi_node.get_size()[-1],
+                        lambda c: choice_supports_fusion(c),
+                    )
+                )
 
             future_choices: list[tuple[Any, LambdaFuture | None, ModuleType]] = []
             template_choices = 0
@@ -8854,7 +9001,11 @@ class Scheduler:
                 if is_triton and not choice_supports_fusion(choice):
                     continue
 
-                if benchmark_template_fusion and unfused_time * pref >= ms1 + ms2:
+                if (
+                    benchmark_template_fusion
+                    and unfused_time * pref >= ms1 + ms2
+                    and choice is not reordered_choice
+                ):
                     break
 
                 if template_choices >= config.max_template_fusion_benchmarked_choices:
@@ -8887,6 +9038,151 @@ class Scheduler:
 
             if len(future_choices) == 0:
                 return FusionResult.fuse(False)
+
+            deferred_ms: dict[frozenset[str], float] = {}
+
+            def benchmark_epilogue_tma_plans(
+                choice: torch._inductor.select_algorithm.TritonTemplateCaller,
+            ) -> tuple[ir.ChoiceCaller, float]:
+                """The fastest of choice's variants with all or none of its
+                reduction epilogue's extra outputs and inputs on TMA, and its fused
+                time; choice and inf if both fail too."""
+                best: tuple[ir.ChoiceCaller, float] = (choice, float("inf"))
+                for plan in ("plain", "all"):
+                    variant = choice.with_epilogue_tma_plan(plan)
+                    try:
+                        # pyrefly: ignore [missing-attribute]
+                        with multi_node.swap_as_triton_caller(variant):
+                            future, mod = self.compile_kernel(
+                                node_list_fused, hint_override=variant.hint_override
+                            )
+                            if future is not None:
+                                future.result()
+                            # pyrefly: ignore [bad-argument-type]
+                            ms, _ = self.benchmark_codegened_module(mod, device)
+                    except Exception as e:
+                        fusion_log.debug(
+                            "Exception in %s epilogue TMA plan: %s", plan, e
+                        )
+                        continue
+                    if ms < best[1]:
+                        best = (variant, ms)
+                return best
+
+            def deferred_epilogue_ms(
+                tile: tuple[int, int, int] | None,
+                fused_nodes: Sequence[BaseSchedulerNode] = node_list_fused,
+            ) -> float:
+                # Epilogue nodes reading reduction partials run after the
+                # wrapper finishes them, as separate kernels.
+                from torch._inductor.codegen.simd import finished_after_kernel
+
+                epilogue = [n for n in fused_nodes if not n.is_template()]
+                if tile is None or not any(n.is_reduction() for n in epilogue):
+                    return 0.0
+                _, after = finished_after_kernel(tile, multi_node, epilogue)
+                key = frozenset(n.get_name() for n in after)
+                if key not in deferred_ms:
+                    groups = itertools.groupby(after, lambda n: n.group)
+                    deferred_ms[key] = sum(
+                        self.benchmark_fused_nodes(list(nodes))[0]
+                        for _, nodes in groups
+                    )
+                return deferred_ms[key]
+
+            def joint_reduction_epilogue_partners(
+                choice: torch._inductor.select_algorithm.TritonTemplateCaller,
+                unfused_ms: float,
+            ) -> list[BaseSchedulerNode] | None:
+                """The template's other reduction epilogues if choice, fused
+                with reduction epilogue node2 and with them, beats all of them
+                unfused; None otherwise. node2 can lose fused alone while
+                another reduction still reads the template output, because the
+                fused kernel then stores that output too; fusing them all
+                drops the store, e.g. a norm backward's row and column sums of
+                one GEMM output. Deciding on the pair alone makes the fusion
+                depend on which pair is benchmarked first and on timing noise
+                between them. unfused_ms is the template's and node2's unfused
+                time."""
+                template_bufs = OrderedSet(node1.get_buffer_names())
+                node2_bufs = OrderedSet(node2.get_buffer_names())
+                node2_reads = OrderedSet(dep.name for dep in node2.read_writes.reads)
+                taken = OrderedSet(n.get_name() for n in node_list_fused)
+                # self.nodes is only updated after the fusion rounds; fused
+                # nodes from earlier rounds are what will be fused next.
+                candidates = OrderedSet(self.get_fused_node(n) for n in self.nodes)
+                partners = [
+                    node
+                    for node in candidates
+                    if not any(n.get_name() in taken for n in node.get_nodes())
+                    and not template_bufs.isdisjoint(
+                        dep.name for dep in node.read_writes.reads
+                    )
+                    and node2_bufs.isdisjoint(
+                        dep.name for dep in node.read_writes.reads
+                    )
+                    and node2_reads.isdisjoint(node.get_buffer_names())
+                    and self._is_template_reduction_epilogue(node1, node)
+                    # Random benchmark inputs could trip its device asserts.
+                    and not self._reduction_epilogue_asserts_need_real_inputs(
+                        node.get_nodes()
+                    )
+                    and self.can_fuse(node1, node)
+                ]
+                if not partners:
+                    return None
+                nodes = [
+                    *node_list_fused,
+                    *(n for partner in partners for n in partner.get_nodes()),
+                ]
+                try:
+                    # pyrefly: ignore [missing-attribute]
+                    with multi_node.swap_as_triton_caller(choice):
+                        future, mod = self.compile_kernel(
+                            nodes, hint_override=choice.hint_override
+                        )
+                        if future is not None:
+                            future.result()
+                        # pyrefly: ignore [bad-argument-type]
+                        ms, _ = self.benchmark_codegened_module(mod, device)
+                        # pyrefly: ignore [missing-attribute]
+                        ms += deferred_epilogue_ms(multi_node.output_tile, nodes)
+                    partners_ms = sum(
+                        self.benchmark_fused_nodes(partner.get_nodes())[0]
+                        for partner in partners
+                    )
+                except Exception as e:
+                    fusion_log.debug("Exception in joint reduction epilogue: %s", e)
+                    return None
+                fusion_log.debug(
+                    "joint reduction epilogue of %s with %s and %s: "
+                    "%.4f ms fused vs %.4f ms unfused",
+                    node1.get_name(),
+                    node2.get_name(),
+                    [partner.get_name() for partner in partners],
+                    ms,
+                    unfused_ms + partners_ms,
+                )
+                return partners if ms * pref < unfused_ms + partners_ms else None
+
+            def reduction_epilogue_fallbacks(
+                tried: OrderedSet[ir.ChoiceCaller],
+            ) -> list[torch._inductor.select_algorithm.TritonTemplateCaller]:
+                """The untried Triton choices that host the reduction epilogue,
+                fastest first and 1-CTA before 2-CTA: a 2-CTA choice's fused
+                epilogue can spill where a 1-CTA one doesn't."""
+                hosting = [
+                    choice
+                    for choice, _ in sorted(
+                        choice_timings.items(), key=operator.itemgetter(1)
+                    )
+                    if isinstance(
+                        choice, torch._inductor.select_algorithm.TritonTemplateCaller
+                    )
+                    and choice not in tried
+                    and choice_supports_fusion(choice)
+                ]
+                return sorted(hosting, key=lambda c: c.output_two_ctas)
 
             def benchmark_when_ready() -> bool:
                 nonlocal choice_timings, future_choices, ms1, min_choice, multi_node
@@ -8959,6 +9255,21 @@ class Scheduler:
                                 # pyrefly: ignore [bad-argument-type]
                                 device,
                             )
+                            if (
+                                ms_fused == float("inf")
+                                and reduction_epilogue
+                                and consumer_fusion
+                                and isinstance(
+                                    choice,
+                                    torch._inductor.select_algorithm.TritonTemplateCaller,
+                                )
+                            ):
+                                # Keeping only the extra outputs that fit on TMA can
+                                # spill registers where all or none of them doesn't.
+                                choice, ms_fused = benchmark_epilogue_tma_plans(choice)
+                            if not is_nvgemm_choice and consumer_fusion:
+                                # pyrefly: ignore [missing-attribute]
+                                ms_fused += deferred_epilogue_ms(multi_node.output_tile)
                             new_timings[choice] = ms_fused
                             if ms_fused < min_ms_fused:
                                 min_ms_fused = ms_fused
@@ -9001,8 +9312,61 @@ class Scheduler:
                                 ms_fused_choice = choice
                                 break
 
+                if (
+                    benchmark_template_fusion
+                    and reduction_epilogue
+                    and consumer_fusion
+                    and min_ms_fused == float("inf")
+                ):
+                    # Every benchmarked candidate failed fused (it spilled, or
+                    # didn't compile). Benchmark the next ones until one doesn't,
+                    # up to a few, so compile time grows only in this case.
+                    fallbacks = reduction_epilogue_fallbacks(
+                        OrderedSet(c for c, _, _ in future_choices)
+                    )
+                    for fallback in fallbacks[:3]:
+                        choice, ms_fused = benchmark_epilogue_tma_plans(fallback)
+                        if ms_fused < float("inf"):
+                            # pyrefly: ignore [missing-attribute]
+                            with multi_node.swap_as_triton_caller(choice):
+                                ms_fused += deferred_epilogue_ms(
+                                    # pyrefly: ignore [missing-attribute]
+                                    multi_node.output_tile
+                                )
+                            new_timings[choice] = ms_fused
+                            min_ms_fused, ms_fused_choice = ms_fused, choice
+                            break
+
                 if benchmark_template_fusion:
                     log_fusion(min_ms_fused, ms1, ms2, pref)
+
+                if (
+                    benchmark_template_fusion
+                    and config.triton.joint_template_reduction_epilogue
+                    and reduction_epilogue
+                    and consumer_fusion
+                    and isinstance(
+                        ms_fused_choice,
+                        torch._inductor.select_algorithm.TritonTemplateCaller,
+                    )
+                    and not min_ms_fused * pref < ms1 + ms2
+                    and (
+                        partners := joint_reduction_epilogue_partners(
+                            ms_fused_choice, ms1 + ms2
+                        )
+                    )
+                ):
+                    # The partners' own fusion decisions follow from this one.
+                    self._joint_reduction_partners.setdefault(
+                        # pyrefly: ignore [missing-attribute]
+                        multi_node.get_name(),
+                        OrderedSet(),
+                    ).update(
+                        name
+                        for partner in partners
+                        for name in partner.get_operation_names()
+                    )
+                    min_ms_fused = 0.0
 
                 if (
                     not benchmark_template_fusion or min_ms_fused * pref < ms1 + ms2
@@ -11678,7 +12042,13 @@ class Scheduler:
             if self._fusion_blocked_by_placement(node1, node2):
                 return False
             return node1.can_fuse_with(node2)
-        if isinstance(node2, FusedMixOrderReductions):
+        # Only a Triton template epilogue can generate both reductions of a
+        # mix-order pair, as a row pass and a transposed column pass over the
+        # output tile; nothing else can fuse with the pair.
+        if isinstance(node2, FusedMixOrderReductions) and not (
+            config.triton.template_reduction_epilogue
+            and isinstance(node1.get_template_node(), ir.TritonTemplateBuffer)
+        ):
             return False
 
         return self._can_fuse(
@@ -12125,6 +12495,13 @@ class Scheduler:
         if node1.get_operation_names() & node2.ancestors:
             # node2 depends on node1 outputs
             backend = self.get_backend(device)
+            if (
+                staged_matches is None
+                and node1.is_template()
+                and node2.is_reduction()
+                and backend.can_fuse_template_reduction_epilogue(node1, node2)
+            ):
+                staged_matches = self._template_reduction_epilogue_matches(node1, node2)
             vertical_fusion_legal = (
                 self.can_fuse_vertical(node1, node2)
                 if staged_matches is None
@@ -12174,6 +12551,51 @@ class Scheduler:
         be scheduled before the fusion of node1 and node2.
         """
         return self._can_fuse_vertical_impl(node1, node2, ())
+
+    def _template_reduction_epilogue_matches(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> tuple[MemoryDepMatch, ...]:
+        """Matches of template node1's writes to the reads of node2's
+        reductions. Reductions in a template epilogue read the output tile from
+        registers, so they may traverse it in any loop order. A split reduction
+        is generated whole, so its stage-1 reads match only if the unsplit
+        reduction reads the whole write."""
+        matches = []
+        for snode in node2.get_nodes():
+            if not snode.is_reduction():
+                continue
+            unsplit = (
+                snode.unsplit_reduction() if isinstance(snode, SchedulerNode) else snode
+            )
+            reads = [
+                read.rename(self.mutation_renames) for read in snode.read_writes.reads
+            ]
+            unsplit_reads = [
+                read.rename(self.mutation_renames) for read in unsplit.read_writes.reads
+            ]
+            for write in node1.read_writes.writes:
+                if not isinstance(write, MemoryDep):
+                    continue
+                write = write.rename(self.mutation_renames)
+                normalized = write.normalize_with_stride_order()
+                if unsplit is not snode and not all(
+                    isinstance(read, MemoryDep)
+                    and read.normalize_with_stride_order() == normalized
+                    for read in unsplit_reads
+                    if read.name == write.name
+                ):
+                    continue
+                matches.extend(
+                    MemoryDepMatch(write, read)
+                    for read in reads
+                    if isinstance(read, MemoryDep)
+                    and (
+                        read.name == write.name
+                        if unsplit is not snode
+                        else read.normalize_with_stride_order() == normalized
+                    )
+                )
+        return tuple(matches)
 
     def _can_fuse_vertical_impl(
         self,
@@ -14645,6 +15067,15 @@ class BaseScheduling:  # noqa: docstring_linter
         in milliseconds on randomly generated inputs.
         """
         raise NotImplementedError
+
+    def benchmark_mix_order_reduction(
+        self, node: FusedMixOrderReductions
+    ) -> tuple[float, str] | None:
+        """
+        Benchmark the kernel codegen_mix_order_reduction would emit for node,
+        or return None if the backend can't.
+        """
+        return None
 
     def get_fusion_pair_priority(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
