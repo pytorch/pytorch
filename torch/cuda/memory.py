@@ -1931,6 +1931,12 @@ class use_mem_pool(contextlib.ContextDecorator):
             the current device, given by :func:`~torch.cuda.current_device`,
             if :attr:`device` is ``None`` (default). Must be ``None`` for a
             HostMemPool.
+        no_grow (bool, optional): if ``True``, the pool doesn't grow: an
+            allocation that finds no free block in the pool is served as if no
+            pool were routed, from the default pool. Allocations on a
+            capturing stream still grow the pool: a graph must not use memory
+            of the default pool. Not supported for a HostMemPool or a pool with
+            a custom allocator. Default: ``False``.
 
     .. note::
         This context manager makes only current thread's allocations route to
@@ -1951,17 +1957,26 @@ class use_mem_pool(contextlib.ContextDecorator):
         changes nothing.
     """
 
-    def __init__(self, pool: "MemPool | HostMemPool", device: "Device" = None) -> None:
+    def __init__(
+        self,
+        pool: "MemPool | HostMemPool",
+        device: "Device" = None,
+        *,
+        no_grow: bool = False,
+    ) -> None:
         if isinstance(pool, HostMemPool) and device is not None:
             raise ValueError("device does not apply to a HostMemPool")
+        if isinstance(pool, HostMemPool) and no_grow:
+            raise ValueError("no_grow does not apply to a HostMemPool")
         self._args = (pool, device)
+        self._no_grow = no_grow
         self._pool = pool
         # The device of each open entry, for a MemPool: the same context can be
         # re-entered on another device.
         self._device_indices: list[int] = []
 
     def _recreate_cm(self) -> "use_mem_pool":
-        return type(self)(*self._args)
+        return type(self)(*self._args, no_grow=self._no_grow)
 
     def __enter__(self) -> None:
         if isinstance(self._pool, HostMemPool):
@@ -1975,7 +1990,9 @@ class use_mem_pool(contextlib.ContextDecorator):
                 device = torch.cuda.current_device()
             device_index = _get_device_index(device)
             _check_mem_pool_device(self._pool, device_index)
-            _cuda_beginAllocateCurrentThreadToPool(device_index, self._pool.id)
+            _cuda_beginAllocateCurrentThreadToPool(
+                device_index, self._pool.id, no_grow=self._no_grow
+            )
             self._device_indices.append(device_index)
         if torch.cuda.is_current_stream_capturing():
             try:
