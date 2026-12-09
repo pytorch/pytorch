@@ -1,27 +1,20 @@
 """
-Rewrite GEMMs that read a copy of a strided activation into a bmm that reads it in place.
+Rewrite GEMMs on a contiguous copy of a strided activation T [..., K] into a bmm that reads T in place:
 
-A linear on a non-contiguous activation T [..., K] of 3 or more dims traces to a copy of T and a 2D GEMM:
+    mm(view(clone(T), [P, K]), w)  ->  view(bmm(view(T, [B, R, K]), w.expand(B, K, M)), [P, M])
 
-    y = mm(view(clone(T), [P, K]), w)        # w: [K, M]; addmm with a bias
+and addmm -> baddbmm. The copy comes from matmul, which folds the leading dims of a 3D+ activation into
+the rows of one mm whenever the weight requires grad. The rewrite needs T's leading dims to split into a
+batch group and a row group that each merge into one stride, and every user of the copy to be such a
+GEMM, so the copy dies. The output keeps the mm's layout, so nothing downstream changes.
 
-e.g. a linear over the token axis (T = x.transpose(1, 2)), on a slice (x[:, :-1]), on x.transpose(0, 1)
-or after a head split. matmul folds all leading dims into the rows of one mm, which needs the copy,
-whenever the weight requires grad, even under no_grad. If T's leading dims split into a batch group and
-a row group that each merge into one stride, the same values come from
-
-    y = view(bmm(view(T, [B, R, K]), w.expand(B, K, M)), [P, M])     # baddbmm with a bias
-
-which reads T in place and returns the mm's output layout, so nothing downstream changes. It runs in
-joint_graph_passes before pad_mm, which then pads the bmm as it would have padded the mm. In training
-the copy is usually also the weight gradient's operand, so the clone has other uses and stays; a copy
-only dx = dy @ W reads (W frozen) is rewritten.
+Runs in the joint graph before pad_mm, which then pads the bmm. In training the copy usually also feeds
+the weight gradient, so it has another user and stays.
 """
 
 import itertools
 import math
 import operator
-from typing import Any
 
 import torch
 from torch._dynamo.utils import counters
@@ -29,199 +22,224 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from .. import config
 from ..lowering import fallbacks as lowering_fallbacks
-from ..pattern_matcher import _transfer_meta
+from ..pattern_matcher import (
+    CallFunction,
+    Ignored,
+    KeywordArg,
+    Match,
+    MULTIPLE,
+    PatternMatcherPass,
+    register_graph_pattern,
+)
 from ..utils import is_pointwise_use, is_view
 
 
 aten = torch.ops.aten
+patterns = PatternMatcherPass(pass_name="strided_mm_to_bmm")
 
-# Measured on CUDA (H100, GH200; ROCm also reports "cuda"). MTIA, XPU and MPS also count as GPUs
-# (is_gpu), but their batched GEMM with a stride-0 weight is unmeasured.
-_DEVICE_TYPE = "cuda"
-
-# GEMM kernels tile each batch's [R, M] output in 64-128 row blocks, so for few rows per batch the B
-# GEMMs waste most of their tensor-core work, which the one [B * R, K] x [K, M] mm does not. Below this
-# that costs more than the copy saves (H100 sweep: R = 8 and 16 regress, 32 wins).
+# Per-batch GEMMs tile R in 64-128 row blocks and waste most of their tensor-core work below this
+# (H100 sweep: R = 8 and 16 regress, 32 wins).
 MIN_BATCH_ROWS = 32
-
-# Byte model, per batch in elements (B and the itemsize cancel). The rewrite saves the copy of T
-# (_copy_saved) and adds a re-read of each [K, M] weight per batch, mostly from L2. An addmm becomes a
-# baddbmm, which (unlike addmm's cuBLASLt bias epilogue) first writes the bias broadcast to its [R, M]
-# output and reads it back with beta = 1: a write from HBM and a read partly from L2, 1.5 * R * M,
-# unless post_grad's unfuse_bias_* moves the bias into a pointwise add (_bias_unfused). It fires when
-#     copy_saved > sum(2 * K * M / C + (1.5 * R * M for a fused bias)),
-# i.e. M < C * R for one mm reading a materialized T. C = 2 * (cost of an HBM byte / cost of a re-read
-# weight byte). Peak bandwidths (L2 about 2x HBM on H100) suggest C = 4, but the mm re-reads the weight
-# too, once per row tile, so only part of the bmm's reads are extra; fit on an H100 sweep: C = 16.
+# Byte model in elements per batch (B and the itemsize cancel): the copy of T saved
+# (_copy_elements_saved: 0, R * K or 2 * R * K) against what the bmm adds per GEMM:
+# - a re-read of the [K, M] weight per batch, mostly from L2, charged as 2 * K * M / C. Against a
+#   standalone copy (2 * R * K) the rewrite fires iff M < C * R, i.e. C is the M / R break-even ratio
+#   (fit on an H100 sweep);
+# - a baddbmm that keeps its bias first writes the [R, M] bias broadcast to its output and reads it
+#   back with beta = 1: a write plus a partial (L2) read, 1.5 * R * M.
 WEIGHT_REREAD_C = 16
 ADDMM_BIAS_COST = 1.5
-
-# Without TF32, fp32 GEMMs run on CUDA cores and are compute-bound, so the copy matters less than which
-# cuBLAS kernel each form gets, and the bmm loses when R is not a multiple of its tile: an empirical
-# guard (H100, R = 48: the mm gets a 64x64 tile plus split-K, the bmm a 32x32 tile without).
+# Without TF32 the fp32 GEMMs run on CUDA cores and the bmm loses unless R is a multiple of its tile.
 FP32_CUDA_CORE_ROW_MULTIPLE = 64
 
-_VIEWS = (aten.reshape.default, aten.view.default, aten._unsafe_view.default)
+_VIEWS = (aten.view.default, aten.reshape.default, aten._unsafe_view.default)
+_GEMMS = (aten.mm.default, aten.addmm.default)
 
 
-def _val(n: Any) -> Any:
-    return n.meta.get("val") if isinstance(n, torch.fx.Node) else n
-
-
-def _bias_unfused(gemm: torch.fx.Node) -> bool:
-    """Whether post_grad's unfuse_bias_* moves the bias of an addmm / baddbmm into a pointwise add."""
-    half = _val(gemm).dtype in (torch.float16, torch.bfloat16)
-    if config.keep_addmm_fused_for_half_dtypes and half:
+def should_rewrite(match: Match) -> bool:
+    if not (config.strided_mm_to_bmm and config.numerics == "default"):
         return False
-    return all(is_pointwise_use(u) for u in gemm.users)
+    src = match.kwargs["src"]
+    # mm(mat1, w) and addmm(bias, mat1, w) both have mat1 at args[-2]; the matched GEMM itself is
+    # re-checked by the group walk below
+    view = match.output_node().args[-2]
+    clone = view.args[0]
+    clone_val = clone.meta["val"]
+    # "cuda" includes ROCm; other GPUs are unmeasured
+    if not (
+        clone_val.device.type == "cuda"
+        and clone_val.is_floating_point()
+        and clone_val.is_contiguous()
+        and clone_val.dim() >= 3
+    ):
+        return False
+    K = clone_val.shape[-1]
+    if not isinstance(K, int):
+        return False
+    gemms = _gemms_on_copy(clone, K)
+    if gemms is None:
+        return False
+    R = _batch_rows(src.meta["val"])
+    if R is None or R < MIN_BATCH_ROWS:
+        return False
+    # the precision Inductor's bmm lowering reads (kernel/bmm.py)
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    if (
+        clone_val.dtype == torch.float32
+        and not tf32
+        and R % FP32_CUDA_CORE_ROW_MULTIPLE
+    ):
+        return False
+    # Each GEMM is matched on its own, but the gate sums over all GEMMs on the copy, so a group is
+    # rewritten all or nothing: once one passes, the rest see a smaller cost and pass too.
+    cost = 0.0
+    for gemm in gemms:
+        M = gemm.args[-1].meta["val"].shape[1]
+        cost += 2 * K * M / WEIGHT_REREAD_C
+        if gemm.target is aten.addmm.default and not _will_unfuse_bias(gemm):
+            cost += ADDMM_BIAS_COST * R * M
+    return _copy_elements_saved(src, R, K) > cost
+
+
+_copy = CallFunction(
+    _VIEWS,
+    CallFunction(
+        aten.clone, KeywordArg("src"), memory_format=Ignored(), _users=MULTIPLE
+    ),
+    Ignored(),
+    _users=MULTIPLE,
+)
+
+
+@register_graph_pattern(
+    CallFunction(aten.mm, _copy, KeywordArg("w")),
+    extra_check=should_rewrite,
+    pass_dict=patterns,
+)
+def strided_mm_to_bmm(match: Match, *, src, w):
+    R = _batch_rows(src.meta["val"])
+
+    def repl(src, w):
+        x = src.view(-1, R, src.shape[-1])
+        w = w.expand(x.shape[0], *w.shape)
+        return torch.bmm(x, w).view(-1, w.shape[-1])
+
+    match.replace_by_example(repl, [src, w])
+    counters["inductor"]["strided_mm_to_bmm"] += 1
+
+
+@register_graph_pattern(
+    CallFunction(aten.addmm, KeywordArg("bias"), _copy, KeywordArg("w")),
+    extra_check=should_rewrite,
+    pass_dict=patterns,
+)
+def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
+    R = _batch_rows(src.meta["val"])
+
+    def repl(bias, src, w):
+        x = src.view(-1, R, src.shape[-1])
+        w = w.expand(x.shape[0], *w.shape)
+        return torch.baddbmm(bias, x, w).view(-1, w.shape[-1])
+
+    match.replace_by_example(repl, [bias, src, w])
+    counters["inductor"]["strided_mm_to_bmm"] += 1
+
+
+def _gemms_on_copy(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
+    """The mm / addmm GEMMs reading clone as their [P, K] activation, or None if the copy has other uses."""
+    dtype = clone.meta["val"].dtype
+    gemms = []
+    for view in clone.users:
+        if view.target not in _VIEWS:
+            return None
+        view_val = view.meta["val"]
+        if view_val.ndim != 2 or view_val.shape[1] != K:
+            return None
+        for gemm in view.users:
+            if gemm.target not in _GEMMS or gemm.kwargs:
+                return None
+            if gemm.target is aten.addmm.default:
+                bias, mat1, w = gemm.args
+            else:
+                bias = None
+                mat1, w = gemm.args
+            # w is view: mm(v, v) would keep the copy alive through w
+            if mat1 is not view or w is view or w.meta["val"].dtype != dtype:
+                return None
+            M = w.meta["val"].shape[1]
+            # the byte model compares sizes, so M (like K) must be static to not guard
+            if not isinstance(M, int):
+                return None
+            if bias is not None:
+                bias_val = bias.meta["val"]
+                # the bias shapes that broadcast the same way against [P, M] and [B, R, M]
+                if bias_val.dtype != dtype or list(bias_val.shape) not in ([M], [1, M]):
+                    return None
+            gemms.append(gemm)
+    return gemms
 
 
 def _batch_rows(t: torch.Tensor) -> int | None:
     """
-    R such that t views as [B, R, K] in a layout cuBLAS reads in place (unit stride in one of the last
-    two dims), i.e. t's leading dims split into a batch group and a row group that each merge into one
-    stride, or None. Decided by stride arithmetic that never guards, so a dynamic batch stays dynamic.
+    R such that t views as [B, R, K] with a unit stride in K or R (else bmm copies t anyway): t's leading
+    dims split into a batch group and a row group that each merge into one stride. Never guards.
     """
     known = statically_known_true
     *lead, K = t.shape
     *lead_strides, k_stride = t.stride()
     dims = [(n, s) for n, s in zip(lead, lead_strides) if not known(n == 1)]
-    # dims[i] merges into dims[i + 1]
+    if len(dims) < 2:
+        return None
     merges = [known(s0 == s1 * n1) for (_, s0), (n1, s1) in itertools.pairwise(dims)]
+    r_stride = dims[-1][1]
     for split in range(1, len(dims)):
+        batch_merges = all(merges[: split - 1])
+        row_merges = all(merges[split:])
         R = math.prod(n for n, _ in dims[split:])
-        if not isinstance(R, int) or not all(merges[: split - 1] + merges[split:]):
+        if not (isinstance(R, int) and batch_merges and row_merges):
             continue
-        r_stride = dims[-1][1]
-        if (known(k_stride == 1) and known(r_stride >= max(1, K))) or (
-            known(r_stride == 1) and known(k_stride >= R)
-        ):
+        # cuBLAS reads [R, K] in place with a unit stride in K (row-major) or in R (column-major)
+        # and the other stride at least the row / column length (no overlap)
+        if known(k_stride == 1) and known(r_stride >= max(1, K)):
+            return R
+        if known(r_stride == 1) and known(k_stride >= R):
             return R
     return None
 
 
-def _copy_saved(src: torch.fx.Node, R: int, K: int) -> int:
+def _will_unfuse_bias(addmm: torch.fx.Node) -> bool:
     """
-    HBM elements per batch the rewrite saves by not copying src: the copy's read and write, unless the
-    producer of src (through views) is an Inductor pointwise kernel (or an addmm that post_grad turns
-    into one), which the copy fuses into. Then the copy costs only its write, and only if the producer's
-    output is materialized anyway for another user. A copy fused into a reduction kernel still costs at
-    least as much as a separate one (H100: with x from a sum the rewrite wins 0.57-0.91x), so reductions
-    count as materializing their output.
+    Whether post_grad's unfuse_bias_add_to_pointwise (unfuse_bias_baddbmm_to_pointwise for the baddbmm
+    replacing it) moves the bias into a pointwise add; mirrors should_prefer_unfused_addmm.
     """
-    n, shared = src, len(src.users) > 1
-    while (
-        isinstance(n.target, torch._ops.OpOverload)
-        and is_view(n.target)
-        and isinstance(inp := n.args[0], torch.fx.Node)
-    ):
-        n = inp
+    half = addmm.meta["val"].dtype in (torch.float16, torch.bfloat16)
+    if half and config.keep_addmm_fused_for_half_dtypes:
+        return False
+    return all(is_pointwise_use(u) for u in addmm.users)
+
+
+def _copy_elements_saved(src: torch.fx.Node, R: int, K: int) -> int:
+    """
+    HBM elements per batch the copy of src costs, i.e. what removing it saves:
+    - src comes from a pointwise kernel (through views; an addmm whose bias post_grad unfuses counts):
+      the copy fuses into that kernel, which then writes the contiguous layout directly. Free (0), unless
+      src is also used elsewhere, in which case the copy is one extra write (R * K).
+    - otherwise, including reductions: the copy is its own kernel, a read and a write (2 * R * K).
+    """
+    n = src
+    shared = len(src.users) > 1
+    while isinstance(n.target, torch._ops.OpOverload) and is_view(n.target):
+        n = n.args[0]
         shared = shared or len(n.users) > 1
-    # the other outputs of a multi-output op don't materialize this one
-    if n.target is operator.getitem and isinstance(inp := n.args[0], torch.fx.Node):
-        n = inp
-    fusible = n.op == "call_function" and n.target not in lowering_fallbacks
-    fusible = fusible and torch.Tag.pointwise in getattr(n.target, "tags", ())
-    fusible = fusible or (n.target is aten.addmm.default and _bias_unfused(n))
-    if not fusible:
-        return 2 * R * K
-    return R * K if shared else 0
-
-
-def _match_gemms(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
-    """The mm / addmm GEMMs reading clone as their [P, K] activation, or None if clone has other uses."""
-    dtype = _val(clone).dtype
-    gemms = []
-    for view in clone.users:
-        if view.target not in _VIEWS or list(_val(view).shape[1:]) != [K]:
-            return None
-        for gemm in view.users:
-            if gemm.target not in (aten.mm.default, aten.addmm.default) or gemm.kwargs:
-                return None
-            *bias, mat1, w = gemm.args
-            w_val = _val(w)
-            if mat1 is not view or w is view or w_val.dtype != dtype:
-                return None
-            # A symbolic M would need sym_size nodes for the new view sizes
-            M = w_val.shape[1]
-            if not isinstance(M, int):
-                return None
-            if bias and (
-                _val(bias[0]).dtype != dtype
-                or list(_val(bias[0]).shape) not in ([M], [1, M])
-            ):
-                return None
-            gemms.append(gemm)
-    return gemms
-
-
-def _rewrite(clone: torch.fx.Node, gemm: torch.fx.Node, R: int, K: int) -> None:
-    graph = clone.graph
-    src = clone.args[0]
-
-    def emit(target: Any, *args: Any) -> torch.fx.Node:
-        with graph.inserting_before(gemm):
-            node = graph.call_function(target, args)
-        node.meta["val"] = target(*torch.fx.map_arg(args, _val))
-        _transfer_meta(node.meta, gemm, "strided_mm_to_bmm")
-        return node
-
-    *bias, act, w = gemm.args
-    M = _val(w).shape[1]
-    x = emit(aten.view.default, src, [-1, R, K])
-    B = _val(x).shape[0]
-    # graph args carry symbolic sizes as sym_size nodes
-    batch = emit(aten.sym_size.int, x, 0) if isinstance(B, torch.SymInt) else B
-    w = emit(aten.expand.default, w, [batch, K, M])
-    # baddbmm adds the bias before rounding to the output dtype, like addmm
-    y = (
-        emit(aten.baddbmm.default, *bias, x, w)
-        if bias
-        else emit(aten.bmm.default, x, w)
+    # the other outputs of a multi-output op don't materialize this one, so shared is not updated
+    if n.target is operator.getitem:
+        n = n.args[0]
+    target = n.target
+    tags = getattr(target, "tags", ())
+    pointwise = torch.Tag.pointwise in tags and target not in lowering_fallbacks
+    fuses_with_producer = pointwise or (
+        target is aten.addmm.default and _will_unfuse_bias(n)
     )
-    gemm.replace_all_uses_with(emit(aten.view.default, y, [-1, M]))
-    graph.erase_node(gemm)
-    if not act.users:
-        graph.erase_node(act)
-
-
-def strided_mm_to_bmm_pass(graph: torch.fx.Graph) -> int:
-    count = 0
-    for clone in graph.find_nodes(op="call_function", target=aten.clone.default):
-        src, val = clone.args[0], _val(clone)
-        if not (
-            isinstance(src, torch.fx.Node)
-            and isinstance(val, torch.Tensor)
-            and val.dim() >= 3
-            and val.device.type == _DEVICE_TYPE
-            and val.is_floating_point()
-            and val.is_contiguous()
-            and isinstance(val.shape[-1], int)
-        ):
-            continue
-        K = val.shape[-1]
-        gemms = _match_gemms(clone, K)
-        if not gemms:
-            continue
-        R = _batch_rows(_val(src))
-        if R is None or R < MIN_BATCH_ROWS:
-            continue
-        # the precision Inductor's bmm lowering reads (kernel/bmm.py)
-        tf32 = torch.backends.cuda.matmul.allow_tf32
-        if val.dtype == torch.float32 and not tf32 and R % FP32_CUDA_CORE_ROW_MULTIPLE:
-            continue
-        cost = 0.0
-        for gemm in gemms:
-            M = _val(gemm.args[-1]).shape[1]
-            cost += 2 * K * M / WEIGHT_REREAD_C
-            if gemm.target is aten.addmm.default and not _bias_unfused(gemm):
-                cost += ADDMM_BIAS_COST * R * M
-        if _copy_saved(src, R, K) <= cost:
-            continue
-        for gemm in gemms:
-            _rewrite(clone, gemm, R, K)
-        if not clone.users:
-            graph.erase_node(clone)
-        counters["inductor"]["strided_mm_to_bmm"] += len(gemms)
-        count += len(gemms)
-    return count
+    if fuses_with_producer:
+        return R * K if shared else 0
+    return 2 * R * K

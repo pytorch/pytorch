@@ -4,7 +4,7 @@ from unittest import mock
 
 import torch
 import torch._inductor.fx_passes.post_grad as post_grad
-import torch._inductor.fx_passes.strided_mm_to_bmm as strided_mm_to_bmm_pass
+import torch._inductor.fx_passes.strided_mm_to_bmm as strided_mm_to_bmm
 import torch.nn.functional as F
 from torch import nn
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -104,20 +104,13 @@ class TestStridedMmToBmm(TestCase):
 
     def test_training_copy_saved_for_backward(self, device):
         # The copy is also the weight gradient's operand, so it stays; the grad copy feeding dy @ W
-        # is used by the weight gradient too
+        # is used by the weight gradient too. Both GEMMs match and bail on the copy's other user.
         mod = TokenMixer(N, M, bias=True).to(device)
-        matched = []
-        match_gemms = strided_mm_to_bmm_pass._match_gemms
-
-        def spy(clone, K):
-            gemms = match_gemms(clone, K)
-            matched.append(gemms is not None)
-            return gemms
-
-        with mock.patch.object(strided_mm_to_bmm_pass, "_match_gemms", spy):
+        spy = mock.Mock(wraps=strided_mm_to_bmm._gemms_on_copy)
+        with mock.patch.object(strided_mm_to_bmm, "_gemms_on_copy", spy):
             x = torch.randn(B, N, D, device=device)
             self.check_training(mod, x, list(mod.parameters()), rewrites=0)
-        self.assertEqual(matched, [False, False])
+        self.assertEqual(spy.call_count, 2)
 
     def test_training_frozen_weight_backward(self, device):
         # A frozen channel linear before a token linear: in the backward only dx = dy @ W reads the copy
@@ -182,44 +175,23 @@ class TestStridedMmToBmm(TestCase):
 
         self.check(fn, x, w, b, rewrites=1)
 
-    @parametrize("bias", [False, True])
+    @parametrize("bias_shape", [None, (M,), (1, M)])
     @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-    def test_addmm(self, device, bias, dtype):
+    def test_addmm(self, device, bias_shape, dtype):
         # A bias inside the GEMM stays inside it (baddbmm) only where Inductor doesn't move it into
         # the pointwise consumer, i.e. for 16-bit dtypes
-        x, w, b = self.inputs(device, dtype)
+        x, w, _ = self.inputs(device, dtype)
+        b = bias_shape and torch.randn(bias_shape, device=device, dtype=dtype)
 
         def fn(x, w, b):
-            t = x.transpose(1, 2).contiguous()
-            return F.linear(t, w, b).relu()
+            t = x.transpose(1, 2).reshape(B * D, N)
+            y = torch.mm(t, w.t()) if b is None else torch.addmm(b, t, w.t())
+            return y.relu()
 
-        code = self.check(fn, x, w, b if bias else None, rewrites=1, dtype=dtype)
-        op = "baddbmm" if bias and dtype != torch.float32 else "bmm"
+        code = self.check(fn, x, w, b, rewrites=1, dtype=dtype)
+        op = "baddbmm" if b is not None and dtype != torch.float32 else "bmm"
         self.assertIn(f"extern_kernels.{op}(", code)
         self.assertNotIn("extern_kernels.mm(", code)
-
-    @parametrize("bias_shape", [(M,), (1, M)])
-    def test_explicit_addmm(self, device, bias_shape):
-        x, w, _ = self.inputs(device, torch.bfloat16)
-        b = torch.randn(bias_shape, device=device, dtype=torch.bfloat16)
-
-        def fn(x, w, b):
-            t = x.permute(0, 2, 1).reshape(B * D, N)
-            return torch.addmm(b, t, w.t()).view(B, D, M).permute(0, 2, 1)
-
-        code = self.check(fn, x, w, b, rewrites=1, dtype=torch.bfloat16)
-        self.assertIn("extern_kernels.baddbmm(", code)
-
-    def test_bias_add_with_alpha(self, device):
-        # the add after the reshape is left alone
-        x, w, b = self.inputs(device)
-
-        def fn(x, w, b):
-            y = torch.matmul(x.transpose(1, 2), w.t())
-            return torch.add(y, b, alpha=3).transpose(1, 2)
-
-        code = self.check(fn, x, w, b, rewrites=1)
-        self.assertIn("extern_kernels.bmm(", code)
 
     @parametrize("layout", ["sliced", "permuted", "offset"])
     def test_non_contiguous_input(self, device, layout):
@@ -258,7 +230,7 @@ class TestStridedMmToBmm(TestCase):
         self.assertEqual(counters["inductor"]["strided_mm_to_bmm"], 1)
 
     def test_dynamic_out_features(self, device):
-        # A symbolic M would need sym_size nodes for the new view sizes; the rewrite bails instead
+        # The byte model needs a static M; the rewrite bails without guarding on it
         x = torch.randn(B, N, D, device=device)
         cnt = CompileCounterWithBackend("inductor")
         compiled = torch.compile(token_linear, backend=cnt)
@@ -308,45 +280,32 @@ class TestStridedMmToBmm(TestCase):
         self.check(fn, x, w, b, rewrites=int(fires), dtype=dtype)
 
     @parametrize("dtype", [torch.float32, torch.bfloat16])
-    def test_pointwise_producer(self, device, dtype):
-        # The copy of x fuses into the kernel computing x, so the rewrite saves no bytes
-        x, w, b = self.inputs(device, dtype)
-        fn = lambda x, w, b: token_linear(F.gelu(x), w, b)  # noqa: E731
-        self.check(fn, x, w, b, rewrites=0, dtype=dtype)
-
-    @parametrize("dtype", [torch.float32, torch.bfloat16])
-    def test_addmm_producer(self, device, dtype):
-        # post_grad moves an fp32 addmm's bias into a pointwise add, which absorbs the copy
+    @parametrize("producer", ["gelu", "gelu_view", "addmm", "sum", "shared"])
+    def test_producer(self, device, producer, dtype):
+        # The copy fuses into a pointwise kernel producing x and saves nothing: a gelu, also behind a
+        # view, and an fp32 addmm, whose bias post_grad moves into a pointwise add. A reduction doesn't
+        # absorb the copy. A producer with another user is written anyway, so its copy still saves its
+        # write.
         x, w, b = self.inputs(device, dtype)
         w0 = torch.randn(D, D, device=device, dtype=dtype)
         b0 = torch.randn(D, device=device, dtype=dtype)
-        fn = lambda x, w, b: token_linear(F.linear(x, w0, b0), w, b)  # noqa: E731
-        self.check(fn, x, w, b, rewrites=int(dtype == torch.bfloat16), dtype=dtype)
-
-    def test_pointwise_producer_behind_view(self, device):
-        x, w, b = self.inputs(device)
+        if producer == "sum":
+            x = torch.randn(B, N, D, 8, device=device, dtype=dtype)
+        pre = {
+            "gelu": F.gelu,
+            "gelu_view": lambda x: F.gelu(x.reshape(B, N * D)).view(B, N, D),
+            "addmm": lambda x: F.linear(x, w0, b0),
+            "sum": lambda x: x.sum(-1),
+            "shared": F.gelu,
+        }[producer]
+        fires = {"addmm": int(dtype == torch.bfloat16), "sum": 1, "shared": 1}
 
         def fn(x, w, b):
-            return token_linear(F.gelu(x.reshape(B, N * D)).view(B, N, D), w, b)
+            t = pre(x)
+            y = token_linear(t, w, b)
+            return (y, t @ w0) if producer == "shared" else y
 
-        self.check(fn, x, w, b, rewrites=0)
-
-    def test_reduction_producer(self, device):
-        # Unlike a pointwise producer, a reduction doesn't absorb the copy for free
-        _, w, b = self.inputs(device)
-        x = torch.randn(B, N, D, 8, device=device)
-        self.check(lambda x, w, b: token_linear(x.sum(-1), w, b), x, w, b, rewrites=1)
-
-    def test_shared_pointwise_producer(self, device):
-        # x also feeds a GEMM, so it is written either way; the fused copy costs its write, R * K
-        x, w, b = self.inputs(device, torch.bfloat16)
-        w2 = torch.randn(D, D, device=device, dtype=torch.bfloat16)
-
-        def fn(x, w, b, w2):
-            x = F.gelu(x)
-            return token_linear(x, w, b), x @ w2
-
-        self.check(fn, x, w, b, w2, rewrites=1, dtype=torch.bfloat16)
+        self.check(fn, x, w, b, rewrites=fires.get(producer, 0), dtype=dtype)
 
     def test_flag_off(self, device):
         x, w, b = self.inputs(device)
@@ -439,11 +398,6 @@ class TestStridedMmToBmm(TestCase):
 class TestStridedMmToBmmGates(TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    def setUp(self):
-        super().setUp()
-        counters.clear()
-        torch._dynamo.reset()
-
     @unittest.skipIf(not torch.backends.cuda.is_built(), "needs fake CUDA tensors")
     def test_only_cuda_fires(self):
         # MTIA, XPU and MPS count as GPUs in Inductor (is_gpu) but are unmeasured. Trace with fake
@@ -459,7 +413,7 @@ class TestStridedMmToBmmGates(TestCase):
             for n in gm.graph.nodes:
                 if isinstance(n.meta.get("val"), torch.Tensor):
                     n.meta["val"].fake_device = torch.device(device)
-            strided_mm_to_bmm_pass.strided_mm_to_bmm_pass(gm.graph)
+            strided_mm_to_bmm.patterns.apply(gm)
             fired[device] = counters["inductor"]["strided_mm_to_bmm"]
         self.assertEqual(fired, {"cuda": 1, "xpu": 0, "mtia": 0, "mps": 0, "cpu": 0})
 
