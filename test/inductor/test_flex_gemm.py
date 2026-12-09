@@ -11724,15 +11724,6 @@ class TestFlexGemmPublicAPI(TestCase):
             )
         self.assertEqual(empty_opts, {})
 
-        # Internal-only backends such as NVGEMM are rejected on public wrappers.
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"unsupported FlexGEMM backend: NVGEMM; expected one of \[\'QUACK\', \'TRITON\'\]",
-        ):
-            F.flex_mm(
-                a, b, epilogue_fn=torch.relu, kernel_options={"backend": "NVGEMM"}
-            )
-
     def test_default_backend_selection(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
 

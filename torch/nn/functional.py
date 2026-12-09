@@ -7884,6 +7884,7 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     a :func:`torch.compile` region.
     """
 
+    # TODO: Add "NVGEMM" to FlexGemmKernelOptions once verified across more inputs.
     backend: _typing.Literal["QUACK", "TRITON"]
     r"""Execution backend for compiled FlexGEMM lowering.
 
@@ -7938,9 +7939,6 @@ def _default_flex_gemm_backend(mat_a: Tensor) -> str:
     return "TRITON"
 
 
-_PUBLIC_FLEX_GEMM_BACKENDS = ("QUACK", "TRITON")
-
-
 def _resolve_flex_gemm_kernel_options(
     mat_a: Tensor,
     kernel_options: FlexGemmKernelOptions | None,
@@ -7959,11 +7957,6 @@ def _resolve_flex_gemm_kernel_options(
             default_backend
             if default_backend is not None
             else _default_flex_gemm_backend(mat_a)
-        )
-    elif resolved["backend"] not in _PUBLIC_FLEX_GEMM_BACKENDS:
-        raise RuntimeError(
-            f"unsupported FlexGEMM backend: {resolved['backend']}; "
-            f"expected one of {list(_PUBLIC_FLEX_GEMM_BACKENDS)}"
         )
     return resolved
 
