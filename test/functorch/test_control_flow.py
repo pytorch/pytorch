@@ -12277,6 +12277,7 @@ class GraphModule(torch.nn.Module):
     class while_loop_body_graph_0(torch.nn.Module):
         def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
             ones_like: "b8[]" = torch.ops.aten.ones_like.default(arg0_1, pin_memory = False);  arg0_1 = None
+
             mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, arg1_1)
             add: "f32[3, 3]" = torch.ops.aten.add.Tensor(mul, 1);  mul = None
             t: "f32[3, 3]" = torch.ops.aten.t.default(arg3_1);  arg3_1 = None
@@ -12319,7 +12320,9 @@ class GraphModule(torch.nn.Module):
             sub: "i64[]" = torch.ops.aten.sub.Tensor(rsub, 1);  rsub = None
             _local_scalar_dense: "Sym(u7)" = torch.ops.aten._local_scalar_dense.default(sub);  sub = None
             select: "f32[3, 3]" = torch.ops.aten.select.int(arg4_1, 0, _local_scalar_dense);  arg4_1 = _local_scalar_dense = None
+
             t: "f32[3, 3]" = torch.ops.aten.t.default(arg6_1);  arg6_1 = None
+
             t_1: "f32[3, 3]" = torch.ops.aten.t.default(t);  t = None
             mm: "f32[3, 3]" = torch.ops.aten.mm.default(arg1_1, t_1);  t_1 = None
             t_2: "f32[3, 3]" = torch.ops.aten.t.default(arg1_1)
@@ -12332,6 +12335,7 @@ class GraphModule(torch.nn.Module):
             mul_2: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, select);  arg1_1 = select = None
             add_2: "f32[3, 3]" = torch.ops.aten.add.Tensor(mm, mul_2);  mm = mul_2 = None
             add_3: "f32[3, 3]" = torch.ops.aten.add.Tensor(add_2, mul_1);  add_2 = mul_1 = None
+
             add_4: "i64[]" = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
             add_5: "f32[3]" = torch.ops.aten.add.Tensor(view, arg2_1);  view = arg2_1 = None
             add_6: "f32[3, 3]" = torch.ops.aten.add.Tensor(t_4, arg3_1);  t_4 = arg3_1 = None

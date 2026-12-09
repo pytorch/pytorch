@@ -776,13 +776,16 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             carries_and_inputs, [num_carried_inputs, num_additional_inputs]
         )
 
+        run_cond = _maybe_run_with_interpreter(cond_fn)
+        run_body = _maybe_run_with_interpreter(body_fn)
+
         # A zero-iteration stack contains the initial carries as a placeholder,
         # so its length alone cannot tell backward whether the body ran.
         def cond_with_marker(body_ran, *args):
-            return cond_fn(*args)
+            return run_cond(*args)
 
         def body_with_marker(body_ran, *args):
-            return (torch.ones_like(body_ran), *body_fn(*args))
+            return (torch.ones_like(body_ran), *run_body(*args))
 
         with torch._C._AutoDispatchBelowAutograd():
             body_ran, *fw_outputs = while_loop_stack_output_op(
