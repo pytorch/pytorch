@@ -3806,6 +3806,35 @@ def forward(self, add, tangents_1):
             torch.autograd.grad(loss, inp_x, create_graph=True)
         # Not checking equality of ref and x as Exception is expected
 
+    def test_backward_mutation_saved_input_effect_tokens(self):
+        # The forward saves the caller's buf, found by its index in the runtime
+        # args, which leave out the effect token of torch.linalg.inv.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(m, x, buf):
+            return Fn.apply(x, buf) + torch.linalg.inv(m).sum()
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            return torch.eye(2) * 2, x, torch.zeros(4)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        fn(*ref_args).sum().backward()
+        compiled_fn(*args).sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[1].grad, args[1].grad)
+
     # Partially addresses https://github.com/pytorch/pytorch/issues/106457
     def test_input_mutation_false_aliasing(self):
         def f(a, b):
