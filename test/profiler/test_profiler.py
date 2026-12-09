@@ -504,6 +504,35 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
         has_overhead = any("Lazy Function Loading" in e.name for e in events)
         self.assertFalse(has_overhead)
 
+    def test_functorch_record_shapes_no_memory_leak(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/174273:
+        # record_shapes=True retains weak_intrusive_ptr<TensorImpl> until
+        # profiler exit, so TensorWrapper (jvp/grad) and BatchedTensorImpl (vmap)
+        # must release their underlying value_ tensor in release_resources().
+        x = torch.randn(1024, 1024, device=device)
+        t = torch.randn_like(x)
+        bx = torch.randn(4, 512, 512, device=device)
+        torch.cuda.synchronize()
+        gc.collect()
+        base_mem = torch.cuda.memory_allocated()
+
+        with profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            record_shapes=True,
+        ) as p:
+            for _ in range(10):
+                out, out_t = torch.func.jvp(lambda a: a @ a, (x,), (t,))
+                del out, out_t
+                vout = torch.func.vmap(lambda a: a @ a)(bx)
+                del vout
+            torch.cuda.synchronize()
+            gc.collect()
+            in_prof_mem = torch.cuda.memory_allocated()
+
+        # Without release_resources() overrides, 10 steps pin ~80+ MB until prof exits.
+        self.assertLess(in_prof_mem - base_mem, 16 * 1024 * 1024)
+        self.assertGreater(len(p.key_averages(group_by_input_shape=True)), 0)
+
 
 instantiate_device_type_tests(TestProfilerCUDA, globals(), only_for=("cuda",))
 
