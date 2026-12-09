@@ -47,7 +47,7 @@ class TestCudaPrimaryCtx(TestCase):
         test_script = """
 import torch
 
-param = torch.nn.Parameter(torch.zeros(1, device="cpu"))
+param = torch.nn.Parameter(torch.rand(1, device="cpu"))
 optimizer = torch.optim.Adam([param])
 param.sum().backward()
 optimizer.step()
