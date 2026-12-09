@@ -8164,6 +8164,15 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIn(torch.ops.aten._fused_rms_norm.default, rec_ng.ops)
             self.assertEqual(y_ng.cpu(), y64.float(), rtol=1e-4, atol=1e-4)
 
+            # eps=None uses composite's float epsilon; rows with RMS 1e-3 expose a smaller default.
+            x_small = x.detach() * 1e-3
+            x_small64 = x_small.cpu().double()
+            eps_f32 = torch.finfo(torch.float32).eps
+            y_small64 = x_small64 * torch.rsqrt(x_small64.pow(2).mean(-1, keepdim=True) + eps_f32) * w64.detach()
+            with torch.no_grad():
+                y_small = F.rms_norm(x_small, (128,), w.detach())
+            self.assertEqual(y_small.cpu(), y_small64.float(), rtol=1e-4, atol=1e-4)
+
         # Narrowing weights and fp64 inputs keep the composite fallback on fused backends.
         if dev_type in ("cuda", "xpu"):
             x_lo = torch.randn(8, 64, device=device, dtype=torch.bfloat16)

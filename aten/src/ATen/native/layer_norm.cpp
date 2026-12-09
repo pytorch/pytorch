@@ -387,6 +387,13 @@ Tensor rms_norm_symint(
     }
   }
 
+  // Fused kernels pick their own default eps (MPS uses double epsilon), so
+  // pass composite's default: float epsilon unless the input is fp64.
+  const double fused_eps = eps.value_or(
+      toOpMathType(input.scalar_type()) == ScalarType::Double
+          ? std::numeric_limits<double>::epsilon()
+          : std::numeric_limits<float>::epsilon());
+
   #ifdef USE_MPS
   if (input.device().type() == DeviceType::MPS) {
     return std::get<0>(at::_fused_rms_norm(
@@ -395,10 +402,16 @@ Tensor rms_norm_symint(
             reinterpret_cast<const int64_t*>(normalized_shape.data()),
             normalized_shape.size()),
         *weight_for_fused,
-        eps));
+        fused_eps));
   }
   #endif
-  return std::get<0>(at::_fused_rms_norm(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), *weight_for_fused, eps));
+  return std::get<0>(at::_fused_rms_norm(
+      input,
+      IntArrayRef(
+          reinterpret_cast<const int64_t*>(normalized_shape.data()),
+          normalized_shape.size()),
+      *weight_for_fused,
+      fused_eps));
 }
 
 } // namespace at::native
