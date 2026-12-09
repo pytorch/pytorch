@@ -106,12 +106,14 @@ GemvConfig normalize_gemv_config(GemvConfig config,
                                  int64_t vec_xs,
                                  int64_t vec_offset) {
   const int vec16 = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
-  const bool mat_ok16 = matrix_contiguous && (align & (vec16 - 1)) == 0;
+  const bool matrix_16byte_aligned = matrix_contiguous && (align & (vec16 - 1)) == 0;
   if (config.kernel == GemvKernel::T2D) {
-    return use_t && mat_ok16 ? config : GemvConfig{config.nsimd, matrix_contiguous ? 1 : 2};
+    // T2D loads a full 16 bytes per lane; a misaligned matrix falls back to the scalar-column (vec 1)
+    // standard kernel, and a strided one, which loads per element, to vec 2.
+    return use_t && matrix_16byte_aligned ? config : GemvConfig{config.nsimd, matrix_contiguous ? 1 : 2};
   }
   if (config.kernel == GemvKernel::NtSk) {
-    if (!use_t && mat_ok16 && vec_xs == 1 && (vec_offset % vec16) == 0) {
+    if (!use_t && matrix_16byte_aligned && vec_xs == 1 && (vec_offset % vec16) == 0) {
       return config;
     }
     const GemvTuning t = gemv_tuning(dt, true);

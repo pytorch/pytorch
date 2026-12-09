@@ -1,6 +1,7 @@
 # Owner(s): ["module: mps"]
 # ruff: noqa: F841
 import glob
+import json
 import sys
 import math
 import random
@@ -1842,7 +1843,30 @@ class TestMPS(TestCaseMPS):
         a = torch.randn(64, 2048, device="mps", dtype=dtype)[:, :1537]
         x = torch.randn(2 * 1537 + 1, 1, device="mps", dtype=dtype)
         b = x[::2][:1537] if case == "strided_x" else x[1:1538] if case == "offset_x" else x[:1537]
-        self._gemv_check(a, b, **self._gemv_tol(dtype, 1537))
+        tol = self._gemv_tol(dtype, 1537)
+        self._gemv_check(a, b, **tol)
+        bias = torch.randn(64, 1, device="mps", dtype=dtype)
+        out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=0.75)
+        self.assertEqual(out_cpu, torch.addmm(bias, a, b, alpha=0.75).cpu(), **tol)
+
+    def test_gemv_apple10_picks(self):
+        # A tuning override forces the apple10-only picks on any GPU: long-K gemv_t at vec 2 and large-matrix gemv_nt_sk.
+        knobs = dict(scalar_cols_k=2048, scalar_cols_cores=0, nt_sk_rows_per_core=0, nt_sk_bytes_per_core=1)
+        tuning = {f"apple{n}": {"gemv": dict.fromkeys(("float32", "float16", "bfloat16"), knobs)} for n in range(7, 11)}
+        tols = {dtype: self._gemv_tol(dtype, 4099) for dtype in (torch.float32, torch.float16, torch.bfloat16)}
+        script = f"""
+import torch
+for dtype, tol in {tols}.items():
+    for M, K, N in [(1, 2051, 4096), (512, 4099, 1)]:
+        a = torch.randn(M, 4112, device="mps", dtype=dtype)[:, :K]
+        b = torch.randn(K, N, device="mps", dtype=dtype)
+        torch.testing.assert_close((a @ b).cpu(), a.cpu() @ b.cpu(), **tol)
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(tuning, f)
+            f.flush()
+            env = {**os.environ, "PYTORCH_MPS_TUNING_FILE": f.name}
+            subprocess.check_output([sys.executable, "-c", script], env=env, stderr=subprocess.STDOUT)
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("transpose", [False, True])
