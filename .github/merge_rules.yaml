@@ -88,7 +88,6 @@
   - .ci/docker/manywheel/**
   - .ci/flash-attention/**
   - .ci/libtorch/**
-  - .ci/magma/**
   - .ci/pytorch/binary_*
   - .ci/pytorch/check_binary.sh
   - .ci/pytorch/check_wheel_soabi.py
@@ -108,7 +107,6 @@
   - .github/workflows/_build-triton-wheel-linux.yml
   - .github/workflows/_upload-triton-wheel.yml
   - .github/workflows/build-almalinux-images.yml
-  - .github/workflows/build-magma-*
   - .github/workflows/build-manywheel-images*
   - .github/workflows/build-triton-wheel.yml
   - .github/workflows/create_release.yml
