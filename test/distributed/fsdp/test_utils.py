@@ -10,17 +10,17 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from torch import distributed as dist
-from torch.distributed.fsdp._common_utils import _get_param_to_fqns
+from torch.distributed.fsdp._common_utils import (
+    _get_param_to_fqns,
+    _override_module_mixed_precision,
+)
 from torch.distributed.utils import _apply_to_tensors, _replace_by_prefix
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     parametrize,
     run_tests,
-    subtest,
-    TEST_HPU,
     TEST_WITH_DEV_DBG_ASAN,
-    TEST_XPU,
     TestCase,
 )
 
@@ -36,25 +36,21 @@ if TEST_WITH_DEV_DBG_ASAN:
     )
     sys.exit(0)
 
-if TEST_HPU:
-    list_device = "hpu"
-elif TEST_XPU:
-    list_device = "xpu"
-else:
-    list_device = "cuda"
-
 
 class TestUtils(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize(
-        "device_list",
-        [
-            ["cpu"],
-            [list_device],
-            subtest(["cpu", list_device], name=f"cpu_{list_device}"),
-        ],
+        "device_list_mode",
+        ["cpu", "acc", "mixed"],
     )
-    @skip_if_lt_x_gpu(1)
-    def test_apply_to_tensors(self, device_list):
+    def test_apply_to_tensors(self, device, device_list_mode):
+        device_lists = {
+            "cpu": ["cpu"],
+            "acc": [device],
+            "mixed": ["cpu", device],
+        }
+        device_list = device_lists[device_list_mode]
         expected = 0
 
         def get_a_tensor():
@@ -103,7 +99,10 @@ class TestUtils(TestCase):
         for i, v in enumerate(data):
             self.assertEqual(type(new_data[i]), type(v))
 
-    @skip_if_lt_x_gpu(1)
+
+class TestUtilsGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_replace_by_prefix(self):
         state_dict = {
             "layer.a": torch.tensor(1),
@@ -128,7 +127,6 @@ class TestUtils(TestCase):
                 f"Expected keys {set(original_state_dict.keys())}, got {set(state_dict.keys())}"
             )
 
-    @skip_if_lt_x_gpu(1)
     def test_packed_sequence(self):
         """Test to ensure RNN packed sequences are modified correctly."""
         rnn = nn.RNN(5, 5)
@@ -202,8 +200,33 @@ class TestUtils(TestCase):
             f"(see https://github.com/pytorch/pytorch/issues/168329)",
         )
 
+    def test_override_module_mixed_precision_default_dict_isolation(self):
+        class SubModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = nn.Linear(4, 4)
 
-devices = ("cuda", "hpu", "xpu")
-instantiate_device_type_tests(TestUtils, globals(), only_for=devices, allow_xpu=True)
+        model1 = SubModule()
+        model2 = SubModule()
+
+        # Call without explicit wrap_override_dict
+        _override_module_mixed_precision(model1, [nn.Linear])
+        self.assertTrue(hasattr(model1.lin, "_wrap_overrides"))
+        self.assertEqual(model1.lin._wrap_overrides, {"mixed_precision": None})
+
+        # Mutate the dictionary on model1
+        model1.lin._wrap_overrides["mixed_precision"] = torch.float16
+        model1.lin._wrap_overrides["custom_key"] = 123
+
+        # Call again on model2 without explicit wrap_override_dict
+        _override_module_mixed_precision(model2, [nn.Linear])
+        self.assertTrue(hasattr(model2.lin, "_wrap_overrides"))
+        # Verify model2 does not inherit mutations from model1
+        self.assertEqual(model2.lin._wrap_overrides, {"mixed_precision": None})
+        self.assertNotIn("custom_key", model2.lin._wrap_overrides)
+        self.assertIsNot(model1.lin._wrap_overrides, model2.lin._wrap_overrides)
+
+
+instantiate_device_type_tests(TestUtils, globals(), except_for="cpu", allow_xpu=True)
 if __name__ == "__main__":
     run_tests()

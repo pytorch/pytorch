@@ -16,7 +16,7 @@ fi
 if [[ "$DESIRED_CUDA" == 'xpu' ]]; then
     export VC_YEAR=2022
     export USE_SCCACHE=0
-    export XPU_VERSION=2026.1
+    export XPU_VERSION=2026.2
 fi
 
 echo "Free space on filesystem before build:"
@@ -28,12 +28,15 @@ export NIGHTLIES_PYTORCH_ROOT="$PYTORCH_ROOT"
 if [[ "$OS" == "windows-arm64" ]]; then
     if [[ "$PACKAGE_TYPE" == 'libtorch' ]]; then
         ./windows/arm64/build_libtorch.bat
+    elif [[ "$PACKAGE_TYPE" == 'wheel' && -n "${DESIRED_PYTHONS:-}" ]]; then
+        # Every Python in DESIRED_PYTHONS on this runner, reusing build/.
+        bash ../wheel/windows/build_all.sh
     elif [[ "$PACKAGE_TYPE" == 'wheel' ]]; then
         ./windows/arm64/build_pytorch.bat
     fi
 else
-    # New Python pipeline: install the requested Python, then chain
-    # build_env_setup.py -> build_install_deps.py -> build_wheel.py.
+    # Python pipeline in .ci/wheel/windows: install the requested Python, then
+    # chain build_env_setup.py -> build_install_deps.py -> build_wheel.py.
     # Mirrors the Linux split landed in gh-182409.
     case "$DESIRED_CUDA" in
         cpu)  export GPU_ARCH_TYPE=cpu  ;;
@@ -47,25 +50,13 @@ else
     # VS15INSTALLDIR via vswhere.
     cmd /c "windows\\internal\\vc_install_helper.bat"
 
-    # shellcheck source=./windows/set_desired_python.sh
-    source ./windows/set_desired_python.sh
-
-    ENV_FILE="$(mktemp)"
-    trap 'rm -f "$ENV_FILE"' EXIT
-
-    # Use the interpreter set_desired_python.sh selected, not a bare `python`
-    # (which resolves to the regular exe even for a free-threaded build), so
-    # the pip deps land in it and the wheel's ABI tag matches DESIRED_PYTHON.
-    "$DESIRED_PYTHON_EXE" ./windows/build_env_setup.py --env-out "$ENV_FILE"
-    # shellcheck source=/dev/null
-    source "$ENV_FILE"
-
-    "$DESIRED_PYTHON_EXE" ./windows/build_install_deps.py --env-out "$ENV_FILE"
-    # shellcheck source=/dev/null
-    source "$ENV_FILE"
-
-    cd "$PYTORCH_ROOT"
-    "$DESIRED_PYTHON_EXE" "$PYTORCH_ROOT/.ci/pytorch/windows/build_wheel.py" "$PYTORCH_FINAL_PACKAGE_DIR"
+    if [[ -n "${DESIRED_PYTHONS:-}" ]]; then
+        # Every Python in DESIRED_PYTHONS on this runner, reusing build/
+        # (mirrors .ci/wheel/linux/build_all.sh).
+        bash ../wheel/windows/build_all.sh
+    else
+        bash ../wheel/windows/build.sh
+    fi
 fi
 
 echo "Free space on filesystem after build:"

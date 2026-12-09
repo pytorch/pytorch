@@ -8,8 +8,7 @@ from typing import Any, ClassVar, Literal
 
 import torch
 from torch._inductor import inductor_prims
-from torch._inductor.virtualized import V
-from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
+from torch.fx.experimental.symbolic_shapes import has_free_symbols
 from torch.utils._ordered_set import OrderedSet
 
 from .gemm_epilogue_utils import statically_known_shape_equal
@@ -56,11 +55,14 @@ class GemmReductionGeometry:
 
     @property
     def needs_physical_callbacks(self) -> bool:
-        return self.axis == 0 or self.group > GEMM_REDUCTION_FRAGMENT_WIDTH
+        return self.axis == 0 or self.group >= GEMM_REDUCTION_FRAGMENT_WIDTH
 
     @property
     def group_size(self) -> int:
         return self.group
+
+    def transposed(self) -> "GemmReductionGeometry":
+        return GemmReductionGeometry(self.group, 1 - self.axis)
 
     @classmethod
     def from_output_shape(
@@ -69,11 +71,10 @@ class GemmReductionGeometry:
         if len(output_shape) != 3 or len(gemm_shape) != 2:
             return None
         for axis, group_dim in ((0, 1), (1, 2)):
-            try:
-                group = V.graph.sizevars.optimization_hint(output_shape[group_dim])
-            except (GuardOnDataDependentSymNode, TypeError, ValueError):
+            # The group size is compiled into the kernel, so it must be static.
+            if has_free_symbols(output_shape[group_dim]):
                 continue
-            geometry = cls(group=group, axis=axis)
+            geometry = cls(group=int(output_shape[group_dim]), axis=axis)
             if geometry.matches_output_shape(output_shape, gemm_shape):
                 return geometry
         return None
@@ -420,10 +421,14 @@ NormalizedNode = (
 )
 
 
+# Full reductions (``x.sum()``) normalize with ``dim=None``.
 FUNCTION_REDUCTION_TYPES: dict[Any, tuple[GemmReductionType, bool]] = {
     torch.ops.aten.sum.dim_IntList: ("sum", True),
+    torch.ops.aten.sum.default: ("sum", True),
     torch.ops.aten.mean.dim: ("mean", True),
+    torch.ops.aten.mean.default: ("mean", True),
     torch.ops.aten.prod.dim_int: ("prod", True),
+    torch.ops.aten.prod.default: ("prod", True),
     torch.ops.aten.amax.default: ("max", False),
     torch.ops.aten.amin.default: ("min", False),
 }
@@ -438,8 +443,13 @@ FUNCTION_UNSUPPORTED_REDUCTIONS = frozenset(
         torch.ops.aten.any.default,
         torch.ops.aten.argmax.default,
         torch.ops.aten.argmin.default,
+        torch.ops.aten.max.dim,
+        torch.ops.aten.min.dim,
+        torch.ops.aten.sort.default,
+        torch.ops.aten.sort.stable,
         torch.ops.aten.std.correction,
         torch.ops.aten.std.dim,
+        torch.ops.aten.topk.default,
         torch.ops.aten.var.correction,
         torch.ops.aten.var.dim,
     )
@@ -548,7 +558,7 @@ def normalize_gemm_epilogue_fx_node(node: torch.fx.Node) -> NormalizedNode | Non
     return None
 
 
-def iter_fx_node_inputs(value: Any) -> Iterator[torch.fx.Node]:
+def iter_fx_node_inputs(value: torch.fx.node.Argument) -> Iterator[torch.fx.Node]:
     """Yield FX node inputs nested in args/kwargs-style containers."""
     result: list[torch.fx.Node] = []
     torch.fx.map_arg(value, lambda node: result.append(node))
@@ -577,7 +587,7 @@ class GemmEpilogueGraph:
                 normalized_nodes[node] = normalized
         return cls(dependencies, normalized_nodes)
 
-    def depends_on(self, value: Any, target: torch.fx.Node) -> bool:
+    def depends_on(self, value: torch.fx.node.Argument, target: torch.fx.Node) -> bool:
         """Return whether a value is or transitively depends on the target node."""
         return any(
             node is target or target in self.dependencies.get(node, ())

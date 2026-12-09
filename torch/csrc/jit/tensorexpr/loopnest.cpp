@@ -124,7 +124,7 @@ static bool isValidIdentifierChar(char c, size_t pos) {
 // replaces all invalid characters with underscore
 std::string sanitizeName(const std::string& input_name) {
   std::stringstream sanitized_name;
-  for (size_t i = 0; i < input_name.size(); ++i) {
+  for (const auto i : c10::irange(input_name.size())) {
     if (isValidIdentifierChar(input_name[i], i)) {
       sanitized_name << input_name[i];
     } else {
@@ -1459,14 +1459,10 @@ void LoopNest::sliceHead(
     }
   }
 
-  if (!f) {
-    throw malformed_input("sliceHead attempted on null loop");
-  }
+  TORCH_CHECK(f, "MALFORMED INPUT: sliceHead attempted on null loop");
 
   BlockPtr p = to<Block>(f->get_parent());
-  if (!p) {
-    throw malformed_input("sliceHead attempted on loop with no parent");
-  }
+  TORCH_CHECK(p, "MALFORMED INPUT: sliceHead attempted on loop with no parent");
 
   ExprPtr head_end = alloc<Min>(
       alloc<Add>(f->start(), immLike(f->stop(), factor)), f->stop(), true);
@@ -1502,14 +1498,10 @@ void LoopNest::sliceTail(
     }
   }
 
-  if (!f) {
-    throw malformed_input("sliceTail attempted on null loop");
-  }
+  TORCH_CHECK(f, "MALFORMED INPUT: sliceTail attempted on null loop");
 
   BlockPtr p = to<Block>(f->get_parent());
-  if (!p) {
-    throw malformed_input("sliceTail attempted on loop with no parent");
-  }
+  TORCH_CHECK(p, "MALFORMED INPUT: sliceTail attempted on loop with no parent");
 
   ExprPtr tail_start = alloc<Max>(
       f->start(), alloc<Sub>(f->stop(), immLike(f->stop(), factor)), true);
@@ -1539,14 +1531,11 @@ void LoopNest::splitWithTail(
     int factor,
     ForPtr* inner,
     ForPtr* tail) {
-  if (!f) {
-    throw malformed_input("splitWithTail attempted on null loop");
-  }
+  TORCH_CHECK(f, "MALFORMED INPUT: splitWithTail attempted on null loop");
 
   BlockPtr p = to<Block>(f->get_parent());
-  if (!p) {
-    throw malformed_input("splitWithTail attempted on loop with no parent");
-  }
+  TORCH_CHECK(
+      p, "MALFORMED INPUT: splitWithTail attempted on loop with no parent");
 
   // Normalize the loop to simplify start and stop bound computation
   normalize(f);
@@ -1650,9 +1639,7 @@ void LoopNest::splitWithMask(const ForPtr& f, int factor, ForPtr* inner) {
   // are only materializing predicates at the last, lowering, step.
   if (tail_is_needed) {
     auto start = intValue(f->start());
-    if (!start || *start != 0) {
-      throw unimplemented_lowering();
-    }
+    TORCH_CHECK(start && *start == 0, "UNIMPLEMENTED LOWERING");
 
     ExprPtr predicate =
         CompareSelect::make(ExprHandle(f->var()), ExprHandle(f->stop()), kLT)
@@ -1678,14 +1665,15 @@ std::vector<ForPtr> LoopNest::distributeLoop(
       buildErrorMessage(
           "Expected non-null loop in distributeLoop in the fuser."));
   auto root = loop->get_parent();
-  if (root == nullptr) {
-    throw malformed_input("Loop without parent: ", loop);
-  }
+  TORCH_CHECK(
+      root != nullptr,
+      "MALFORMED INPUT: Loop without parent:  - ",
+      std::to_string(loop));
   auto root_block = to<Block>(root);
-  if (root_block == nullptr) {
-    throw malformed_input(
-        "Loop's parent must be a Block, instead found ", root);
-  }
+  TORCH_CHECK(
+      root_block != nullptr,
+      "MALFORMED INPUT: Loop's parent must be a Block, instead found  - ",
+      std::to_string(root));
 
   // Extract bodies for all the loops after distribution.
   std::vector<BlockPtr> new_loop_bodies;
@@ -1709,7 +1697,7 @@ std::vector<ForPtr> LoopNest::distributeLoop(
 
   // Create loops for all the remaining blocks.
   // Add all the new loops to the parent block.
-  for (size_t i = 1; i < new_loop_bodies.size(); ++i) {
+  for (const auto i : c10::irange(1, new_loop_bodies.size())) {
     auto new_loop = loop->cloneWithNewBody(new_loop_bodies[i]);
     root_block->insert_stmt_after(new_loop, new_loops.back());
     new_loops.push_back(new_loop);
@@ -1775,7 +1763,7 @@ static bool areIndicesLoopIndependent(
   if (expr_list1.size() != expr_list2.size()) {
     return false;
   }
-  for (size_t i = 0; i < expr_list1.size(); ++i) {
+  for (const auto i : c10::irange(expr_list1.size())) {
     const auto& expr1 = expr_list1[i];
     const auto& expr2 = expr_list2[i];
     if (doesExprContainAnyVar(expr1, outer_loop_vars) ||
@@ -1960,7 +1948,7 @@ bool LoopNest::fuseLoops(const std::vector<ForPtr>& loops, ForPtr* fused) {
   const auto& first_loop = loops.front();
   auto first_loop_start = IRSimplifier::simplify(first_loop->start());
   auto first_loop_stop = IRSimplifier::simplify(first_loop->stop());
-  for (size_t i = 1; i < loops.size(); ++i) {
+  for (const auto i : c10::irange(1, loops.size())) {
     const auto& curr_loop = loops[i];
     auto curr_loop_start = IRSimplifier::simplify(curr_loop->start());
     auto curr_loop_stop = IRSimplifier::simplify(curr_loop->stop());
@@ -2025,9 +2013,7 @@ void LoopNest::reorderAxis(const ForPtr& a, const ForPtr& b) {
   }
   // find inner and outer.
   ForPtr outer = findOuterFor(a, b);
-  if (outer == nullptr) {
-    throw std::runtime_error("Reordered a loop not in LoopNest");
-  }
+  TORCH_CHECK(outer != nullptr, "Reordered a loop not in LoopNest");
 
   ForPtr inner = a == outer ? b : a;
   std::deque<ForPtr> internal_axes;
@@ -2144,7 +2130,7 @@ void LoopNest::reorderAxis(const ForPtr& a, const ForPtr& b) {
 }
 
 static bool isTrivialPermutation(const std::vector<size_t>& permutation) {
-  for (size_t i = 0; i < permutation.size(); ++i) {
+  for (const auto i : c10::irange(permutation.size())) {
     if (permutation[i] != i) {
       return false;
     }
@@ -2160,30 +2146,30 @@ static bool isValidPermutation(std::vector<size_t> permutation) {
 std::vector<ForPtr> LoopNest::reorder(
     const std::vector<ForPtr>& loops,
     const std::vector<size_t>& permutation) {
-  if (loops.size() != permutation.size()) {
-    throw malformed_input("invalid permutation size");
-  }
+  TORCH_CHECK(
+      loops.size() == permutation.size(),
+      "MALFORMED INPUT: invalid permutation size");
   if (isTrivialPermutation(permutation)) {
     return loops;
   }
-  if (!isValidPermutation(permutation)) {
-    throw malformed_input("invalid permutation for reorder");
-  }
+  TORCH_CHECK(
+      isValidPermutation(permutation),
+      "MALFORMED INPUT: invalid permutation for reorder");
   if (loops.size() < 2) {
     return loops;
   }
-  if (!areLoopsPerfectlyNested(loops)) {
-    throw malformed_input("reorder is only allowed on perfectly nested loops");
-  }
+  TORCH_CHECK(
+      areLoopsPerfectlyNested(loops),
+      "MALFORMED INPUT: reorder is only allowed on perfectly nested loops");
 
   auto parent = to<Block>(loops.front()->get_parent());
-  if (parent == nullptr) {
-    throw malformed_input("parent of the loops must be a Block");
-  }
+  TORCH_CHECK(
+      parent != nullptr,
+      "MALFORMED INPUT: parent of the loops must be a Block");
 
   // Reorder the loops according to the permutation.
   std::vector<ForPtr> result(loops.size());
-  for (size_t i = 0; i < loops.size(); ++i) {
+  for (const auto i : c10::irange(loops.size())) {
     result[i] = loops[permutation[i]];
   }
 
@@ -2216,9 +2202,7 @@ ForPtr LoopNest::getLoopAt(ForPtr root, const std::vector<int>& indices) const {
   if (indices.empty()) {
     return root;
   }
-  if (root == nullptr) {
-    throw malformed_input("root loop is null");
-  }
+  TORCH_CHECK(root != nullptr, "MALFORMED INPUT: root loop is null");
 
   ForPtr curr = std::move(root);
   for (auto i : indices) {
@@ -2242,12 +2226,12 @@ ForPtr LoopNest::tile(
     int x_factor,
     int y_factor) {
   auto parent = to<Block>(x->get_parent());
-  if (parent == nullptr) {
-    throw malformed_input("parent of the loops must be a Block");
-  }
-  if (!areLoopsPerfectlyNested({x, y})) {
-    throw malformed_input("two loops must be perfectly nested");
-  }
+  TORCH_CHECK(
+      parent != nullptr,
+      "MALFORMED INPUT: parent of the loops must be a Block");
+  TORCH_CHECK(
+      areLoopsPerfectlyNested({x, y}),
+      "MALFORMED INPUT: two loops must be perfectly nested");
 
   // Split x, y axes by x_factor and y_factor
   ForPtr yi, ytail;
@@ -2291,25 +2275,20 @@ bool LoopNest::areLoopsPerfectlyNested(const std::vector<ForPtr>& loops) {
 
 void LoopNest::fullUnroll(const ForPtr& f, StmtPtr* unrolled) {
   BlockPtr p = to<Block>(f->get_parent());
-  if (!f) {
-    throw malformed_input("unroll attempted on null loop");
-  } else if (!p) {
-    throw malformed_input("unroll attempted on loop with no parent");
-  }
+  TORCH_CHECK(f, "MALFORMED INPUT: unroll attempted on null loop");
+  TORCH_CHECK(p, "MALFORMED INPUT: unroll attempted on loop with no parent");
 
   auto start_expr = IRSimplifier::simplify(f->start());
   auto stop_expr = IRSimplifier::simplify(f->stop());
-  if (!start_expr->isConstant()) {
-    throw std::runtime_error("Can't unroll due to non-constant loop start!");
-  }
-  if (!stop_expr->isConstant()) {
-    throw std::runtime_error("Can't unroll due to non-constant loop stop!");
-  }
+  TORCH_CHECK(
+      start_expr->isConstant(), "Can't unroll due to non-constant loop start!");
+  TORCH_CHECK(
+      stop_expr->isConstant(), "Can't unroll due to non-constant loop stop!");
 
   std::vector<StmtPtr> unrolled_stmts;
   int start_val = immediateAs<int>(start_expr);
   int stop_val = immediateAs<int>(stop_expr);
-  for (int current = start_val; current < stop_val; ++current) {
+  for (const auto current : c10::irange(start_val, stop_val)) {
     for (const auto& stmt : f->body()->stmts()) {
       unrolled_stmts.push_back(SubstituteInClone(
           stmt, {{f->var(), getImmediateByType(f->var()->dtype(), current)}}));
@@ -2348,9 +2327,7 @@ bool LoopNest::isNormalized(const ForPtr& f) {
 }
 
 bool LoopNest::normalize(const ForPtr& f) {
-  if (!f) {
-    throw malformed_input("normalize attempted on null loop");
-  }
+  TORCH_CHECK(f, "MALFORMED INPUT: normalize attempted on null loop");
 
   if (isNormalized(f)) {
     // No need to normalize anymore here.
@@ -2374,7 +2351,7 @@ std::vector<ForPtr> LoopNest::getLoopStmtsInLoopNest(
   std::vector<ForPtr> loops(num);
   ForPtr curr_for = f;
   loops[0] = curr_for;
-  for (size_t i = 1; i < num; ++i) {
+  for (const auto i : c10::irange(1, num)) {
     TORCH_INTERNAL_ASSERT(
         curr_for->body()->nstmts() == 1,
         buildErrorMessage("Expected a single stmt in the loop body."));
@@ -2388,13 +2365,11 @@ std::vector<ForPtr> LoopNest::getLoopStmtsInLoopNest(
 }
 
 bool LoopNest::flatten(const std::vector<ForPtr>& loops, ForPtr* flattened) {
-  if (loops.empty()) {
-    throw malformed_input("flatten attempted on empty set of loops");
-  }
+  TORCH_CHECK(
+      !loops.empty(),
+      "MALFORMED INPUT: flatten attempted on empty set of loops");
   BlockPtr p = to<Block>(loops[0]->get_parent());
-  if (!p) {
-    throw malformed_input("flatten attempted on loops with no parent");
-  }
+  TORCH_CHECK(p, "MALFORMED INPUT: flatten attempted on loops with no parent");
 
   if (loops.size() == 1) {
     // This loop nest is already flattened.
@@ -2517,7 +2492,7 @@ void LoopNest::compressBuffer(const BufPtr& buf, const StmtPtr& stmt) {
         indices.size() == dims.size(),
         buildErrorMessage(
             "Expected ranks to match in compressBuffer in the fuser."));
-    for (size_t i = 0; i < indices.size(); ++i) {
+    for (const auto i : c10::irange(indices.size())) {
       auto index_vars = NodeFinder<Var>::find(indices[i]);
       for (const auto& iv : index_vars) {
         if (!loop_vars.contains(iv)) {
@@ -2563,7 +2538,7 @@ void LoopNest::compressBuffer(const BufPtr& buf, const StmtPtr& stmt) {
         buildErrorMessage(
             "Expected ranks to match in compressBuffer in the fuser."));
     std::vector<ExprPtr> new_indices(indices);
-    for (size_t i = 0; i < dims.size(); ++i) {
+    for (const auto i : c10::irange(dims.size())) {
       if (dims[i]) {
         new_indices[i] = immLike(indices[i], 0);
       }
@@ -2827,10 +2802,9 @@ LoopNest::AccessResult LoopNest::cacheAccesses(
         continue;
       }
 
-      if (reduceOp) {
-        throw std::runtime_error(
-            "can only cache accesses used by at most a single reduceOp");
-      }
+      TORCH_CHECK(
+          !reduceOp,
+          "can only cache accesses used by at most a single reduceOp");
 
       reduceOp = ro;
     }
@@ -2839,9 +2813,9 @@ LoopNest::AccessResult LoopNest::cacheAccesses(
   // Check bounds but don't care about AccessKind.
   auto consumer_bounds_info = inferBounds(consumer, false);
   auto bounds_it = consumer_bounds_info.find(producer);
-  if (bounds_it == consumer_bounds_info.end()) {
-    throw std::runtime_error("consumer does not use the Tensor produced");
-  }
+  TORCH_CHECK(
+      bounds_it != consumer_bounds_info.end(),
+      "consumer does not use the Tensor produced");
 
   TORCH_INTERNAL_ASSERT(
       bounds_it->second.size() == 1,
@@ -2857,7 +2831,7 @@ LoopNest::AccessResult LoopNest::cacheAccesses(
   std::vector<ExprPtr> new_loop_vars_expr;
 
   // Determine the size of the cache, and create a loop var for each dimension.
-  for (size_t i = 0; i < info.start.size(); ++i) {
+  for (const auto i : c10::irange(info.start.size())) {
     ExprPtr dim = IRSimplifier::simplify(alloc<Add>(
         alloc<Sub>(info.stop[i], info.start[i]), immLike(info.stop[i], 1)));
 
