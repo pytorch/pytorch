@@ -368,6 +368,30 @@ int roundup_query_length(
       return_softmaxstats && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
 }
 
+// Whether we will use ragged offsets in the dense (non-nested) path
+// to avoid recompilation
+bool can_bucket_cudnn_sdpa(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& o,
+    double dropout_probability) {
+  if (dropout_probability != 0.0) {
+    return false;
+  }
+  if (q.dim() != 4 || k.dim() != 4 || v.dim() != 4 || o.dim() != 4 ||
+      q.numel() > INT_MAX || k.numel() > INT_MAX || v.numel() > INT_MAX ||
+      o.numel() > INT_MAX || q.size(2) > kMaxRoundableSequenceLength ||
+      k.size(2) > kMaxRoundableSequenceLength) {
+    return false;
+  }
+  const auto qm = roundup_query_length(q.size(2), q, k, true);
+  const auto km = roundup_power2(k.size(2));
+  return (is_bshd_contiguous(q) || has_cudnn_sdpa_capacity(q, qm)) &&
+      (is_bshd_contiguous(k) || has_cudnn_sdpa_capacity(k, km)) &&
+      (is_bshd_contiguous(v) || has_cudnn_sdpa_capacity(v, km));
+}
+
 bool forced_cudnn_sdpa_bucketing_enabled(
     const Tensor& q,
     const Tensor& k,
@@ -402,35 +426,50 @@ bool can_force_cudnn_sdpa_bucketing(
     const Tensor& v,
     const Tensor& o,
     double dropout_probability) {
-  if (dropout_probability != 0.0) {
-    TORCH_WARN_ONCE(
-        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 does not support dropout. "
-        "Falling back to regular dense case, which may trigger excessive recompilation.");
-    return false;
-  }
-  if (q.dim() != 4 || k.dim() != 4 || v.dim() != 4 || o.dim() != 4 ||
-      q.numel() > INT_MAX || k.numel() > INT_MAX || v.numel() > INT_MAX ||
-      o.numel() > INT_MAX || q.size(2) > kMaxRoundableSequenceLength ||
-      k.size(2) > kMaxRoundableSequenceLength) {
-    TORCH_WARN_ONCE(
-        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 exceeds the int32 tensor-size or "
-        "sequence-length limit. Falling back to regular dense case, "
-        "which may trigger excessive recompilation.");
-    return false;
-  }
-  const auto qm = roundup_query_length(q.size(2), q, k, true);
-  const auto km = roundup_power2(k.size(2));
-  const bool supported =
-      (is_bshd_contiguous(q) || has_cudnn_sdpa_capacity(q, qm)) &&
-      (is_bshd_contiguous(k) || has_cudnn_sdpa_capacity(k, km)) &&
-      (is_bshd_contiguous(v) || has_cudnn_sdpa_capacity(v, km));
+  const bool supported = can_bucket_cudnn_sdpa(q, k, v, o, dropout_probability);
   if (!supported) {
-    TORCH_WARN_ONCE(
-        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 cannot bucket this tensor layout "
-        "or storage capacity. Falling back to regular dense case, "
-        "which may trigger excessive recompilation.");
+    if (dropout_probability != 0.0) {
+      TORCH_WARN_ONCE(
+          "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 does not support dropout. "
+          "Falling back to regular dense case, which may trigger excessive recompilation.");
+    } else if (
+        q.dim() == 4 && k.dim() == 4 && v.dim() == 4 && o.dim() == 4 &&
+        (q.numel() > INT_MAX || k.numel() > INT_MAX || v.numel() > INT_MAX ||
+         o.numel() > INT_MAX || q.size(2) > kMaxRoundableSequenceLength ||
+         k.size(2) > kMaxRoundableSequenceLength)) {
+      TORCH_WARN_ONCE(
+          "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 exceeds the int32 tensor-size or "
+          "sequence-length limit. Falling back to regular dense case, "
+          "which may trigger excessive recompilation.");
+    } else {
+      TORCH_WARN_ONCE(
+          "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 cannot bucket this tensor layout "
+          "or storage capacity. Falling back to regular dense case, "
+          "which may trigger excessive recompilation.");
+    }
   }
   return supported;
+}
+
+bool can_automatically_bucket_cudnn_sdpa(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& o,
+    const std::optional<Tensor>& attn_bias,
+    double dropout) {
+  static const auto setting =
+      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE");
+  if (setting.has_value() || dropout != 0.0 || q.size(3) > 256 ||
+      v.size(3) > 256) {
+    return false;
+  }
+  static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  return version >= 92500 && props->major == 9 && props->minor == 0 &&
+      ((is_bshd_contiguous(q) && is_bshd_contiguous(o) &&
+        can_bucket_cudnn_sdpa(q, k, v, o, dropout)) ||
+       has_foldable_cudnn_sdpa_layout(q, k, v, o, attn_bias, dropout));
 }
 
 struct CudnnSDPABiasLayout {
@@ -487,6 +526,28 @@ struct CudnnSDPABiasLayout {
     return result.as_strided(descriptor->sizes(), descriptor->strides());
   }
 };
+
+// Describe the bias a promoted call would bind without copying GPU data.
+std::optional<Tensor> bucket_cudnn_sdpa_bias_metadata(
+    const std::optional<Tensor>& bias,
+    const Tensor& q,
+    const Tensor& k,
+    bool fold,
+    bool training) {
+  if (!bias) {
+    return std::nullopt;
+  }
+  if (!fold) {
+    return CudnnSDPABiasLayout(bias, q, k, training).descriptor;
+  }
+  std::optional<Tensor> result = at::empty_strided(
+      bias->sizes(), bias->strides(), bias->options().device(kMeta));
+  result =
+      fold_cudnn_sdpa_bias(result, q.size(0), q.size(1), q.size(2), k.size(2));
+  const auto folded_q = q.view({-1, 1, q.size(2), q.size(3)});
+  const auto folded_k = k.view({-1, 1, k.size(2), k.size(3)});
+  return CudnnSDPABiasLayout(result, folded_q, folded_k, training).descriptor;
+}
 
 struct CudnnSDPAUnsupported : std::exception {
   explicit CudnnSDPAUnsupported(bool cacheable = true) : cacheable(cacheable) {}
@@ -826,6 +887,34 @@ struct MHAGraphCache {
   MapType engine_cache;
   uint64_t hits = 0;
   uint64_t misses = 0;
+
+  // Heuristic: tolerate small shape sets before trading dense kernel speed
+  // for fewer graph builds. This is not a measured break-even threshold.
+  static constexpr size_t kBucketPromotionThreshold = 4;
+
+  // Distinct (s_q, s_kv) pairs per bucketed key, as long-lived as the graphs.
+  struct ShapeHistory {
+    std::array<std::pair<int64_t, int64_t>, kBucketPromotionThreshold>
+        lengths{};
+    size_t count = 0;
+  };
+  std::unordered_map<KeyType, ShapeHistory, ParamsWrapperHash<KeyType>>
+      histories;
+
+  bool should_bucket(const KeyType& key, int64_t sq, int64_t sk) {
+    auto& history = histories[key];
+    if (history.count == history.lengths.size()) {
+      return true;
+    }
+    const auto lengths = std::make_pair(sq, sk);
+    for (size_t i = 0; i < history.count; ++i) {
+      if (history.lengths[i] == lengths) {
+        return false;
+      }
+    }
+    history.lengths[history.count++] = lengths;
+    return history.count == history.lengths.size();
+  }
 
   // Bucketed keys whose graph cuDNN rejected; those calls use dense plans.
   std::unordered_set<KeyType, ParamsWrapperHash<KeyType>> unsupported;
@@ -1887,9 +1976,9 @@ void run_cudnn_SDP_fprop(
   Tensor o = o_out;
   const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
       q, k, v, attn_bias_input, /*is_backward=*/false);
-  const bool folded = force_bucket &&
+  bool folded = force_bucket &&
       has_foldable_cudnn_sdpa_layout(
-                          q, k, v, o, attn_bias_input, dropout_probability);
+                    q, k, v, o, attn_bias_input, dropout_probability);
   if (folded) {
     attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
     fold_cudnn_sdpa_views(q, k, v, o, b, h);
@@ -1944,27 +2033,80 @@ void run_cudnn_SDP_fprop(
   // if use_ragged_in_dense is enabled (to allow multiple sequence lengths to
   // reuse the same cached value/graph)
   auto& cache = getMHAGraphCache_();
-  auto get_graph = [&]() -> fe::graph::Graph* {
-    MHACacheKeyWrapper key(
-        b,
-        h,
+  bool allow_automatic = true;
+  auto make_key = [&](int64_t b_key,
+                      int64_t h_key,
+                      const Tensor& q_key,
+                      const Tensor& k_key,
+                      const Tensor& v_key,
+                      const Tensor& o_key,
+                      const std::optional<Tensor>& attn_bias_key,
+                      const Tensor& stats_key,
+                      bool use_ragged_key) {
+    return MHACacheKeyWrapper(
+        b_key,
+        h_key,
         s_q,
         s_kv,
         d_qk,
         d_v,
-        q,
-        k,
-        v,
-        attn_bias,
-        o,
+        q_key,
+        k_key,
+        v_key,
+        attn_bias_key,
+        o_key,
         Tensor(),
-        softmaxstats,
+        stats_key,
         dropout_probability,
         is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
         return_softmaxstats,
         false,
-        use_ragged);
+        use_ragged_key);
+  };
+  auto get_graph = [&]() -> fe::graph::Graph* {
+    auto key = make_key(b, h, q, k, v, o, attn_bias, softmaxstats, use_ragged);
     auto it = cache.find(key);
+    // Keep exact warm plans. Promote only after enough different length pairs
+    // share a canonical bucket, including the mask representation.
+    if (it == cache.end() && !use_ragged && allow_automatic &&
+        can_automatically_bucket_cudnn_sdpa(
+            q, k, v, o, attn_bias_input, dropout_probability)) {
+      const bool fold = has_foldable_cudnn_sdpa_layout(
+                            q, k, v, o, attn_bias_input, dropout_probability) &&
+          !(is_bshd_contiguous(q) && is_bshd_contiguous(k) &&
+            is_bshd_contiguous(v) && is_bshd_contiguous(o));
+      Tensor cq = q, ck = k, cv = v, co = o;
+      auto cb = b, ch = h;
+      if (fold) {
+        fold_cudnn_sdpa_views(cq, ck, cv, co, cb, ch);
+      }
+      const auto bias_metadata = bucket_cudnn_sdpa_bias_metadata(
+          attn_bias_input, q, k, fold, return_softmaxstats);
+      // Ragged plans write BSH stats; they are returned as BHSD below.
+      Tensor bucket_stats;
+      if (return_softmaxstats) {
+        bucket_stats = at::empty({cb, s_q, ch, 1}, q.options().dtype(kFloat))
+                           .transpose(1, 2);
+      }
+      auto bucket_key =
+          make_key(cb, ch, cq, ck, cv, co, bias_metadata, bucket_stats, true);
+      if (cache.should_bucket(bucket_key, s_q, s_kv)) {
+        if (fold) {
+          attn_bias_input =
+              fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
+          fold_cudnn_sdpa_views(q, k, v, o, b, h);
+          folded = true;
+        }
+        use_ragged = true;
+        bias_layout.emplace(attn_bias_input, q, k, return_softmaxstats);
+        attn_bias = bias_layout->descriptor;
+        if (return_softmaxstats) {
+          softmaxstats = std::move(bucket_stats);
+        }
+        key = std::move(bucket_key);
+        it = cache.find(key);
+      }
+    }
     if (it == cache.end()) {
       if (use_ragged && cache.unsupported.count(key)) {
         // @allow-raw-throw: Internal graph-build fallback sentinel.
@@ -2008,6 +2150,7 @@ void run_cudnn_SDP_fprop(
   } catch (const CudnnSDPAUnsupported&) {
     use_ragged = false;
     o = folded ? o_out.view({b, h, s_q, d_v}) : o_out;
+    allow_automatic = false;
     attn_bias = attn_bias_input;
     if (attn_bias) {
       attn_bias = attn_bias->expand({b, attn_bias->size(1), s_q, s_kv});
@@ -2307,12 +2450,8 @@ void run_cudnn_SDP_bprop(
   Tensor o = o_input, dO = dO_input;
   Tensor dQ = dQ_out, dK = dK_out, dV = dV_out;
   Tensor softmaxstats_input = softmaxstats;
-  const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
-      q, k, v, attn_bias_input, /*is_backward=*/true);
-  const bool folded = force_bucket &&
-      has_foldable_cudnn_sdpa_layout(
-                          q, k, v, o, attn_bias_input, dropout_probability);
-  if (folded) {
+  bool folded = false;
+  auto fold = [&]() {
     attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
     fold_cudnn_sdpa_views(q, k, v, o, b, h);
     dO = dO.contiguous().view({b, 1, s_q, d_v});
@@ -2320,6 +2459,14 @@ void run_cudnn_SDP_bprop(
     dQ = dQ.view({b, 1, s_q, d_qk});
     dK = dK.view({b, 1, s_kv, d_qk});
     dV = dV.view({b, 1, s_kv, d_v});
+    folded = true;
+  };
+  const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
+      q, k, v, attn_bias_input, /*is_backward=*/true);
+  if (force_bucket &&
+      has_foldable_cudnn_sdpa_layout(
+          q, k, v, o, attn_bias_input, dropout_probability)) {
+    fold();
   }
 
   auto attn_bias = attn_bias_input;
@@ -2349,7 +2496,7 @@ void run_cudnn_SDP_bprop(
   bool use_ragged = force_bucket &&
       can_force_cudnn_sdpa_bucketing(q, k, v, o, dropout_probability);
   std::optional<CudnnSDPABiasLayout> bias_layout;
-  if (use_ragged) {
+  auto prepare_ragged = [&]() {
     bias_layout.emplace(attn_bias_input, q, k, true);
     attn_bias = bias_layout->descriptor;
     if (!is_bshd_contiguous(o)) {
@@ -2358,6 +2505,9 @@ void run_cudnn_SDP_bprop(
     dQ = cudnn_sdpa_gradient_buffer(q, dQ);
     dK = cudnn_sdpa_gradient_buffer(k, dK);
     dV = cudnn_sdpa_gradient_buffer(v, dV);
+  };
+  if (use_ragged) {
+    prepare_ragged();
   }
   Tensor dO_;
   auto prepare_grad_output = [&]() {
@@ -2392,27 +2542,81 @@ void run_cudnn_SDP_bprop(
 
   cudnnHandle_t handle = getCudnnHandle();
   auto& cache = getMHAGraphBackwardCache_();
-  auto get_graph = [&]() -> fe::graph::Graph* {
-    MHACacheKeyWrapper key(
-        b,
-        h,
+  bool allow_automatic = true;
+  auto make_key = [&](int64_t b_key,
+                      int64_t h_key,
+                      const Tensor& q_key,
+                      const Tensor& k_key,
+                      const Tensor& v_key,
+                      const std::optional<Tensor>& attn_bias_key,
+                      const Tensor& o_key,
+                      const Tensor& dO_key,
+                      const Tensor& stats_key,
+                      bool use_ragged_key) {
+    return MHACacheKeyWrapper(
+        b_key,
+        h_key,
         s_q,
         s_kv,
         d_qk,
         d_v,
-        q,
-        k,
-        v,
-        attn_bias,
-        o,
-        dO_,
-        softmaxstats_,
+        q_key,
+        k_key,
+        v_key,
+        attn_bias_key,
+        o_key,
+        dO_key,
+        stats_key,
         dropout_probability,
         is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
         true,
         false,
-        use_ragged);
+        use_ragged_key);
+  };
+  auto get_graph = [&]() -> fe::graph::Graph* {
+    auto key =
+        make_key(b, h, q, k, v, attn_bias, o, dO_, softmaxstats_, use_ragged);
     auto it = cache.find(key);
+    // Same policy as the forward pass. The public logsumexp layout is shared
+    // by dense and ragged plans, so each direction may promote independently.
+    if (it == cache.end() && !use_ragged && allow_automatic &&
+        can_automatically_bucket_cudnn_sdpa(
+            q, k, v, o, attn_bias_input, dropout_probability)) {
+      const bool fold_bucket =
+          has_foldable_cudnn_sdpa_layout(
+              q, k, v, o, attn_bias_input, dropout_probability) &&
+          !(is_bshd_contiguous(q) && is_bshd_contiguous(k) &&
+            is_bshd_contiguous(v) && is_bshd_contiguous(o));
+      Tensor cq = q, ck = k, cv = v, co = o;
+      auto cb = b, ch = h;
+      if (fold_bucket) {
+        fold_cudnn_sdpa_views(cq, ck, cv, co, cb, ch);
+      }
+      const auto bias_metadata = bucket_cudnn_sdpa_bias_metadata(
+          attn_bias_input, q, k, fold_bucket, true);
+      auto bucket_key = make_key(
+          cb,
+          ch,
+          cq,
+          ck,
+          cv,
+          bias_metadata,
+          co,
+          co,
+          softmaxstats_.reshape({cb, ch, s_q, 1}),
+          true);
+      if (cache.should_bucket(bucket_key, s_q, s_kv)) {
+        if (fold_bucket) {
+          fold();
+          softmaxstats_ = softmaxstats_input;
+        }
+        use_ragged = true;
+        prepare_ragged();
+        prepare_grad_output();
+        key = std::move(bucket_key);
+        it = cache.find(key);
+      }
+    }
     if (it == cache.end()) {
       if (use_ragged && cache.unsupported.count(key)) {
         // @allow-raw-throw: Internal graph-build fallback sentinel.
@@ -2463,6 +2667,7 @@ void run_cudnn_SDP_bprop(
     dK = folded ? dK_out.view(k.sizes()) : dK_out;
     dV = folded ? dV_out.view(v.sizes()) : dV_out;
     prepare_grad_output();
+    allow_automatic = false;
     attn_bias = attn_bias_input;
     if (attn_bias) {
       attn_bias = attn_bias->expand({b, attn_bias->size(1), s_q, s_kv});
