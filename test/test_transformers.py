@@ -2267,6 +2267,7 @@ class TestSDPAFailureModes(NNTestCase):
                 q, k, v, dropout_p=dropout_p, dropout_mask=dropout_mask)[0]
             self.assertEqual(out, expected, atol=1e-4, rtol=1e-4)
         self.assertNotEqual(replay_offsets[0], replay_offsets[1])
+
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     def test_mem_eff_attention_backward_requires_bias_when_bias_grad(self, device):
