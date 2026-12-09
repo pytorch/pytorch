@@ -235,7 +235,8 @@ namespace {
 // This thread's borrow scope (torch._inductor.cudagraph_trees._begin_borrow):
 // while active, this thread's allocations on the tree's stream made while
 // borrowing is on (borrow_depth > 0) are routed to the tree's pool without
-// growing it (beginAllocateToPoolNoGrow). Everything else allocates normally.
+// growing it (beginAllocateToPool with no_grow). Everything else allocates
+// normally.
 struct BorrowScope {
   bool active = false;
   c10::DeviceIndex device = 0;
@@ -1768,17 +1769,15 @@ static void registerCudaPluggableAllocator(PyObject* module) {
          at::cuda::MempoolId_t mempool_id,
          bool no_grow) {
         auto tid = std::this_thread::get_id();
-        auto filter = [=](cudaStream_t) {
-          auto current_tid = std::this_thread::get_id();
-          return current_tid == tid;
-        };
-        if (no_grow) {
-          c10::cuda::CUDACachingAllocator::beginAllocateToPoolNoGrow(
-              device, mempool_id, filter);
-        } else {
-          c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-              device, mempool_id, filter);
-        }
+
+        c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+            device,
+            mempool_id,
+            [=](cudaStream_t) {
+              auto current_tid = std::this_thread::get_id();
+              return current_tid == tid;
+            },
+            no_grow);
       },
       py::arg("device"),
       py::arg("mempool_id"),
@@ -1988,9 +1987,9 @@ static void registerCudaPluggableAllocator(PyObject* module) {
 
   // Starts this thread's borrow scope: while borrowing is on, its allocations
   // on the tree's stream take the tree's pool's free blocks, and one that finds
-  // none is allocated normally (beginAllocateToPoolNoGrow). The pool's blocks
-  // were allocated on the tree's stream, so only regions running on it can
-  // borrow. Returns false, doing nothing, if a scope is already active, the
+  // none is allocated normally (beginAllocateToPool with no_grow). The pool's
+  // blocks were allocated on the tree's stream, so only regions running on it
+  // can borrow. Returns false, doing nothing, if a scope is already active, the
   // current stream isn't the tree's, or allocations are already routed to the
   // pool.
   m.def(
@@ -2010,11 +2009,14 @@ static void registerCudaPluggableAllocator(PyObject* module) {
         }
         const auto tid = std::this_thread::get_id();
         try {
-          c10::cuda::CUDACachingAllocator::beginAllocateToPoolNoGrow(
-              device, pool, [stream, tid](cudaStream_t target) {
+          c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+              device,
+              pool,
+              [stream, tid](cudaStream_t target) {
                 return target == stream && borrow_depth > 0 &&
                     std::this_thread::get_id() == tid;
-              });
+              },
+              /*no_grow=*/true);
         } catch (const c10::Error&) {
           // Allocations are already routed to the pool: don't borrow.
           return false;

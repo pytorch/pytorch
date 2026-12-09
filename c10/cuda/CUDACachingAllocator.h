@@ -151,24 +151,28 @@ class CUDAAllocator : public DeviceAllocator {
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) = 0;
+  // With no_grow, the pool doesn't grow: an allocation routed to it that finds
+  // no free block in it goes where it would without this scope, to the pool of
+  // the next enclosing scope that routes it, else to the default pool. Not
+  // allowed for a pool with a custom allocator; allocating on a capturing
+  // stream in such a scope raises.
+  // An overload, not a new argument of the one above, so that existing
+  // allocator subclasses keep compiling: no_grow needs an override of this one.
+  virtual void beginAllocateToPool(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      std::function<bool(cudaStream_t)> filter,
+      bool no_grow) {
+    TORCH_CHECK(
+        !no_grow,
+        name(),
+        " does not yet support beginAllocateToPool with no_grow. "
+        "If you need it, please file an issue describing your use case.");
+    beginAllocateToPool(device, mempool_id, std::move(filter));
+  }
   virtual void endAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id) = 0;
-  // Like beginAllocateToPool, except that the pool doesn't grow: an
-  // allocation routed to it that finds no free block is served as if no pool
-  // were routed, from the default pool, unless it's on a capturing stream (a
-  // graph must not bake in default-pool memory). Ended by endAllocateToPool.
-  // Not allowed for a pool with a custom allocator.
-  virtual void beginAllocateToPoolNoGrow(
-      c10::DeviceIndex /*device*/,
-      MempoolId_t /*mempool_id*/,
-      std::function<bool(cudaStream_t)> /*filter*/) {
-    TORCH_CHECK(
-        false,
-        name(),
-        " does not yet support beginAllocateToPoolNoGrow. "
-        "If you need it, please file an issue describing your use case.");
-  }
   // Notify the allocator that a CUDA stream capture has actually started /
   // ended. Distinct from begin/endAllocateToPool, which only routes
   // allocations into a private mempool and can be invoked without an active
@@ -492,15 +496,9 @@ inline void restoreExpandableSegment(
 inline void beginAllocateToPool(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    std::function<bool(cudaStream_t)> filter) {
-  get()->beginAllocateToPool(device, mempool_id, std::move(filter));
-}
-
-inline void beginAllocateToPoolNoGrow(
-    c10::DeviceIndex device,
-    MempoolId_t mempool_id,
-    std::function<bool(cudaStream_t)> filter) {
-  get()->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
+    std::function<bool(cudaStream_t)> filter,
+    bool no_grow = false) {
+  get()->beginAllocateToPool(device, mempool_id, std::move(filter), no_grow);
 }
 
 inline void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
