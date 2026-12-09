@@ -10,6 +10,7 @@ from torch.testing._internal.common_device_type import (
     expectedFailureXPU,
     instantiate_device_type_tests,
     skipCUDAIf,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -17,7 +18,6 @@ from torch.testing._internal.common_utils import (
     requires_cuda_python_bindings,
     run_tests,
     skipIfRocm,
-    subtest,
     TEST_CUDA,
     TEST_CUDA_GRAPH,
     TEST_XPU,
@@ -141,6 +141,8 @@ class TestCOWDevice(TestCase):
             self.assertTrue(torch._C._is_cow_tensor(z))
             self.assertEqual(out, torch.full_like(out, 2))
 
+    # COW cross-stream ordering not yet supported on XPU
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6579")
     @parametrize("captured", [False, True])
     @parametrize("pointer", [False, True])
     def test_materialize_on_another_stream(self, device, captured, pointer):
@@ -189,15 +191,16 @@ class TestCOWDevice(TestCase):
         self.assertEqual(z, x)
         self.assertEqual(y, torch.full_like(y, 2))
 
+    # COW cross-stream lazy clone fallback: https://github.com/intel/torch-xpu-ops/issues/6411
+    # COW cross-stream ordering & synchronization: https://github.com/intel/torch-xpu-ops/issues/6579
+    @skipXPUIf(
+        True,
+        "https://github.com/intel/torch-xpu-ops/issues/6579, "
+        "https://github.com/intel/torch-xpu-ops/issues/6411",
+    )
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
-    @parametrize(
-        "lazy_read",
-        [
-            False,
-            subtest(True, decorators=[expectedFailureXPU]),
-        ],  # https://github.com/intel/torch-xpu-ops/issues/6411
-    )
+    @parametrize("lazy_read", [False, True])
     def test_steal_waits_for_readers(self, device, captured, lazy_read):
         if captured and not _has_graph_support(device):
             raise unittest.SkipTest("requires graph support")
@@ -223,16 +226,12 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(out, inp if lazy_read else inp * 2)
                 self.assertEqual(y, inp + 1)
 
+    # COW cross-stream ordering not yet supported on XPU
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6579")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     @parametrize("read_before_clone", [False, True])
-    @parametrize(
-        "complete",
-        [
-            subtest(False, decorators=[expectedFailureXPU]),
-            True,
-        ],  # https://github.com/intel/torch-xpu-ops/issues/6411
-    )
+    @parametrize("complete", [False, True])
     def test_pointer_materialization_preserves_older_reads(
         self, device, captured, read_before_clone, complete
     ):
@@ -268,6 +267,8 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(x, inp)
                 self.assertEqual(y, inp + 1)
 
+    # COW cross-stream ordering not yet supported on XPU
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6579")
     @parametrize("captured", [False, True])
     @parametrize("pointer", [False, True])
     def test_completed_materialization_allows_stealing(self, device, captured, pointer):
@@ -301,7 +302,7 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(y, inp + 1)
 
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6411
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6579
     @parametrize("captured", [False, True])
     @parametrize("steal", [False, True])
     @parametrize("op", ["const_data_ptr", "data_ptr", "neg", "zero_", "_lazy_clone"])
