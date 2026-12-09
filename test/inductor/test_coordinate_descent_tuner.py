@@ -237,17 +237,17 @@ class TestCoordinateDescentTuner(TestCase):
         self.assertEqual(best_config.kwargs["XBLOCK"], 16)
 
     @parametrize(
-        "precompile_batch_size",
+        "compile_ahead_batch_size",
         [None, 2],
-        name_fn=lambda size: f"precompile_batch_size_{size}",
+        name_fn=lambda size: f"compile_ahead_batch_size_{size}",
     )
     @parametrize("check_all_directions", [False, True])
-    def test_precompile_configs_keeps_search(
-        self, check_all_directions, precompile_batch_size
+    def test_compile_ahead_keeps_search(
+        self, check_all_directions, compile_ahead_batch_size
     ):
         # Fastest at XBLOCK=16, R0_BLOCK=32, num_warps=8: fields keep improving
         # mid-round, so batches are rebuilt around each new best config.
-        # precompile_batch_size=2 holds one field's neighbours per batch.
+        # compile_ahead_batch_size=2 holds one field's neighbours per batch.
         def timing(config):
             return 1 + sum(
                 abs(math.log2(value / target))
@@ -258,7 +258,7 @@ class TestCoordinateDescentTuner(TestCase):
                 )
             )
 
-        def autotune(precompile_configs, events):
+        def autotune(compile_ahead, events):
             def func(config):
                 events.append(("benchmark", triton_config_to_hashable(config)))
                 return timing(config)
@@ -277,8 +277,8 @@ class TestCoordinateDescentTuner(TestCase):
             best = tuner.autotune(
                 func,
                 baseline,
-                precompile_configs=precompile_configs,
-                precompile_batch_size=precompile_batch_size,
+                compile_ahead=compile_ahead,
+                compile_ahead_batch_size=compile_ahead_batch_size,
             )
             return triton_config_to_hashable(best)
 
@@ -288,30 +288,66 @@ class TestCoordinateDescentTuner(TestCase):
         events = []
         batch_sizes = []
 
-        def precompile_configs(configs):
+        def compile_ahead(configs):
             batch_sizes.append(len(configs))
             events.extend(
-                ("precompile", triton_config_to_hashable(config)) for config in configs
+                ("compile_ahead", triton_config_to_hashable(config))
+                for config in configs
             )
 
-        best = autotune(precompile_configs, events)
+        best = autotune(compile_ahead, events)
 
         self.assertEqual(best, serial_best)
+
         # The all-directions batch holds every candidate: it benchmarks them all.
-        if precompile_batch_size is not None and not check_all_directions:
-            self.assertLessEqual(max(batch_sizes), precompile_batch_size)
+        if compile_ahead_batch_size is not None and not check_all_directions:
+            self.assertLessEqual(max(batch_sizes), compile_ahead_batch_size)
+
         benchmarks = [key for kind, key in events if kind == "benchmark"]
         self.assertEqual(benchmarks, [key for _, key in serial_events])
+
         # A batch holds only configs with no timing that no batch sent before, and
         # every benchmark after the baseline's is of a config that an earlier batch
         # compiled.
-        seen = {"benchmark": set(), "precompile": set()}
+        seen = {"benchmark": set(), "compile_ahead": set()}
         for index, (kind, key) in enumerate(events):
-            if kind == "precompile":
-                self.assertNotIn(key, seen["benchmark"] | seen["precompile"])
+            if kind == "compile_ahead":
+                self.assertNotIn(key, seen["benchmark"] | seen["compile_ahead"])
             elif index > 0:
-                self.assertIn(key, seen["precompile"])
+                self.assertIn(key, seen["compile_ahead"])
             seen[kind].add(key)
+
+    def test_compile_ahead_batch_size_skips_cached_neighbours(self):
+        """Cached neighbours must not consume the compile_ahead_batch_size budget."""
+        tuner = CoordescTuner(
+            size_hints={"x": 1024, "r0_": 1024},
+            inductor_meta={"warp_size": 32, "max_threads_per_block": 1024},
+        )
+        baseline = triton.Config(
+            {"XBLOCK": 16, "R0_BLOCK": 16}, num_warps=4, num_stages=1
+        )
+
+        # Pre-cache XBLOCK neighbours so field 0 needs 0 worker compiles.
+        for cfg in tuner.get_neighbour_configs(baseline, "XBLOCK"):
+            tuner.cache_benchmark_result(cfg, 10.0)
+
+        batches = []
+        tuner.autotune(
+            lambda cfg: 1.0 if cfg == baseline else 10.0,
+            baseline,
+            baseline_timing=1.0,
+            compile_ahead=lambda cfgs: batches.append(cfgs),
+            compile_ahead_batch_size=2,
+        )
+
+        # Batch 0 must immediately pack R0_BLOCK's 2 uncompiled neighbours instead
+        # of letting XBLOCK's 2 cached neighbours fill the budget.
+        r0_keys = {
+            triton_config_to_hashable(c)
+            for c in tuner.get_neighbour_configs(baseline, "R0_BLOCK")
+        }
+        self.assertGreaterEqual(len(batches), 1)
+        self.assertEqual({triton_config_to_hashable(c) for c in batches[0]}, r0_keys)
 
     def test_compile_worker_job_skips_autotune_cache(self):
         """A coordesc compile-worker job loads the kernel's module without the
@@ -379,7 +415,7 @@ class TestCoordinateDescentTuner(TestCase):
                         AsyncCompile, "process_pool", return_value=fake_pool
                     ),
                 ):
-                    return autotuner._precompile_configs_in_workers(
+                    return autotuner._compile_ahead_in_workers(
                         "/tmp/kernel.py", configs[:num_configs]
                     )
             finally:
@@ -432,27 +468,45 @@ class TestCoordinateDescentTuner(TestCase):
         )
         return winner.config.kwargs["XBLOCK"]
 
-    @parametrize("case", ["thread_workers", "wrapper_defined_kernel"])
+    @parametrize(
+        "case",
+        [
+            "thread_workers",
+            "wrapper_defined_kernel",
+            "pool_not_started",
+            "compilation_forbidden",
+        ],
+    )
     def test_coordesc_compiles_here_without_subprocess_workers(self, case):
-        """With thread workers, or a kernel def outside its module file, coordinate
-        descent compiles in this process and never touches the process pool."""
+        """With thread workers, a kernel def outside its module file, an unstarted
+        pool, or forbidden compilation, coordesc compiles in this process and never
+        starts or touches the process pool."""
         worker_mode = "thread" if case == "thread_workers" else "process"
+        own_module = case != "wrapper_defined_kernel"
+
+        ready_patch = (
+            mock.patch.object(AsyncCompile, "_ready_future", None)
+            if case == "pool_not_started"
+            else mock.patch.object(
+                AsyncCompile, "is_process_pool_ready", return_value=True
+            )
+        )
+        forbid_patch = mock.patch(
+            "torch.compiler._no_compile.is_compilation_forbidden",
+            return_value=case == "compilation_forbidden",
+        )
+
         with (
             config.patch(compile_threads=4, compile_worker_mode=worker_mode),
-            # use_process_pool() starts the pool when it is not running.
-            mock.patch.object(
-                AsyncCompile, "use_process_pool", return_value=True
-            ) as use_process_pool,
+            ready_patch,
+            forbid_patch,
             mock.patch.object(
                 AsyncCompile, "process_pool", side_effect=AssertionError("pool used")
             ),
         ):
-            winner = self._coordesc_without_gpu(
-                own_module=case == "thread_workers", events=[]
-            )
+            winner = self._coordesc_without_gpu(own_module=own_module, events=[])
 
         self.assertEqual(winner, 16)
-        use_process_pool.assert_not_called()
 
     @parametrize(
         "error", [RuntimeError, BrokenPipeError], name_fn=lambda error: error.__name__
@@ -478,7 +532,7 @@ class TestCoordinateDescentTuner(TestCase):
 
         with (
             config.patch(compile_threads=4, compile_worker_mode="process"),
-            mock.patch.object(AsyncCompile, "use_process_pool", return_value=True),
+            mock.patch.object(AsyncCompile, "is_process_pool_ready", return_value=True),
             mock.patch.object(
                 AsyncCompile,
                 "process_pool",
@@ -491,14 +545,33 @@ class TestCoordinateDescentTuner(TestCase):
         serial_winner = self._coordesc_without_gpu(
             own_module=False, events=serial_events
         )
+
         self.assertEqual(winner, serial_winner)
         self.assertEqual(
             [event for event in events if event[0] == "bench"], serial_events
         )
+
         kinds = [kind for kind, _ in events]
         self.assertEqual(kinds.count("submit"), 1)
         self.assertEqual(kinds.count("submit failed"), 1)
         self.assertEqual(kinds[kinds.index("submit failed") + 1], "job done")
+
+    def test_compile_ahead_worker_failure_counts_metric(self):
+        """A worker job raising an exception increments coordesc_tuning_precompile_failed."""
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.fn = SimpleNamespace(__name__="triton_poi_fake")
+        failing_future: concurrent.futures.Future[None] = concurrent.futures.Future()
+        failing_future.set_exception(ValueError("boom"))
+        fake_pool = SimpleNamespace(submit=lambda *args: failing_future)
+
+        counters.clear()
+        with mock.patch.object(AsyncCompile, "process_pool", return_value=fake_pool):
+            usable = autotuner._compile_ahead_in_workers(
+                "/tmp/kernel.py", [triton.Config({"XBLOCK": 2}, num_warps=1)]
+            )
+
+        self.assertTrue(usable)
+        self.assertEqual(counters["inductor"]["coordesc_tuning_precompile_failed"], 1)
 
     def test_get_neighbour_values(self):
         tuner = CoordescTuner()
