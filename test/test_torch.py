@@ -21,6 +21,7 @@ import unittest
 import warnings
 import types
 import pickle
+import struct
 import textwrap
 import subprocess
 import weakref
@@ -11442,6 +11443,33 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
         torch.set_rng_state(state)
         after = torch.rand(1000)
         self.assertEqual(before, after, atol=0, rtol=0)
+
+    @skipIfTorchDynamo("requires https://github.com/pytorch/torchdynamo/pull/1098")
+    def test_RNGState_invalid_cursor(self):
+        gen = torch.Generator()
+        gen.manual_seed(7)
+        seeded_state = gen.get_state()
+        _ = torch.rand(1, generator=gen)
+        valid_state = gen.get_state()
+
+        # Prefix of CPUGeneratorImplStateLegacy: seed (u64), left (i32),
+        # seeded (i32), next (u64) in native layout.
+        seed, left, seeded, next_idx = struct.unpack_from(
+            "@QiiQ", bytearray(valid_state.tolist()), 0
+        )
+        self.assertEqual(seeded, 1)
+        self.assertEqual(left + next_idx, 625)
+
+        gen.set_state(seeded_state)
+        gen.set_state(valid_state)
+
+        for bad_left, bad_next in [(2, 624), (624, 2), (624, 624), (1, 1 << 32)]:
+            buf = bytearray(valid_state.tolist())
+            struct.pack_into("@QiiQ", buf, 0, seed, bad_left, seeded, bad_next)
+            bad_state = torch.tensor(buf, dtype=torch.uint8)
+            with self.assertRaisesRegex(RuntimeError, "Invalid mt19937 state"):
+                gen.set_state(bad_state)
+        self.assertEqual(gen.get_state(), valid_state)
 
     @skipIfTorchDynamo("requires https://github.com/pytorch/torchdynamo/pull/1098")
     def test_RNGStateAliasing(self):

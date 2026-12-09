@@ -128,9 +128,13 @@ public:
   }
 
   inline bool is_valid() {
+    // operator() decrements left_ first and refreshes when it hits 0, so before
+    // the next refresh it reads state_[next_] through state_[next_ + left_ - 2].
     if ((data_.seeded_ == true)
       && (data_.left_ > 0 && data_.left_ <= MERSENNE_STATE_N)
-      && (data_.next_ <= MERSENNE_STATE_N)) {
+      && (data_.next_ <= MERSENNE_STATE_N)
+      && (data_.next_ + static_cast<uint32_t>(data_.left_) <=
+          static_cast<uint32_t>(MERSENNE_STATE_N + 1))) {
       return true;
     }
     return false;
