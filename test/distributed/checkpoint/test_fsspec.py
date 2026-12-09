@@ -36,6 +36,10 @@ from torch.distributed.checkpoint.utils import CheckpointException
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.fully_sharded_data_parallel import StateDictType
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import (
+    requires_accelerator_dist_backend,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -92,19 +96,12 @@ class MyTestModule(torch.nn.Module):
 class TestFSSpec(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self) -> None:
-        try:
-            backend = self.backend(self.device_type)
-        except ValueError as error:
-            self.skipTest(str(error))
-        if not dist.is_backend_available(backend):
-            self.skipTest(f"Distributed backend {backend} is not available")
-        super().setUp()
-
     @property
     def world_size(self) -> int:
         return 2
 
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @skip_if_lt_x_gpu(2)
     @with_comms(init_rpc=False)
     @with_temp_dir
     def test_fsspec(self, device):
@@ -178,6 +175,8 @@ class TestFSSpec(ShardedTensorTestBase):
             opt_at(optim, 0)["exp_avg_sq"], opt_at(optim_2, 0)["exp_avg_sq"]
         )
 
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @skip_if_lt_x_gpu(2)
     @with_comms(init_rpc=False)
     @with_temp_dir
     def test_overwrite(self, device):
