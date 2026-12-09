@@ -61,6 +61,7 @@ from torch._prims_common import (
     is_boolean_dtype,
     is_contiguous_for_memory_format_or_false,
     is_float_dtype,
+    is_integer_dtype,
     make_channels_last_strides_for,
     StrideType,
 )
@@ -1971,7 +1972,8 @@ class Reduction(Loops):
 
         True when bulk reads are strided or gathered along the reduced dim K and
         read a contiguous run of >= 8 output elements. Direct (non-gathered) reads
-        stop at 64 bytes per output element (K * itemsize <= 64).
+        stop at 64 bytes per output element (K * itemsize <= 64); gathers have no
+        byte cap.
 
         Example:
             x[T, K, D].sum(1) (bf16, K<=32, D>=8)  True   K strided by D
@@ -1981,11 +1983,24 @@ class Reduction(Loops):
             x[T, K, D].sum(1) (int64, K=16, D>=8)  False  16 * 8 > 64 bytes
             x[T, K, 3].sum(1)                      False  contiguous run 3 < 8
             rows[idx[T, K]].sum(1) (K<=32, D>=8)   True   K gathered
+            rows_fp32[idx[T, K]].sum(1) (K=32)     True   gathers have no byte cap
+            (t[idx[T], None] + x_fp64).sum(1)      False  t ignores K; 32 * 8 > 64
             (x * s[T, K, None]).sum(1)             True   s ignores D: no vote
+            x[T, K, D].sin().sum(1)                False  sin, cos, pow: slower
+            x_bf16.sum(1), no fp32 upcast          False  adds in bf16
             y[N, K].sum(-1)                        False  K contiguous
             x.transpose(0, 2).sum(1)               False  D strided
             y = x * 2; return y, y.sum(1)          False  y is computed in graph
         """
+        # Triton reductions accumulate bf16/fp16 in fp32. Without
+        # codegen_upcast_to_fp32, the unrolled sum would add K values in bf16/fp16.
+        if (
+            not config.triton.codegen_upcast_to_fp32
+            and src_dtype in (torch.float16, torch.bfloat16)
+            and reduction_type in ("sum", "prod")
+        ):
+            return False
+
         reduction = Reduction(
             device=device,
             dtype=dst_dtype,
@@ -1996,6 +2011,13 @@ class Reduction(Loops):
             src_dtype=src_dtype,
             reduction_hint=ReductionHint.DEFAULT,
         )
+
+        # Unrolled at K=32, these ran slower than the reduction kernel (sin * cos up
+        # to 7x on bf16); exp, log, tanh, erf and sigmoid ran faster.
+        used_ops = reduction.inner_fn_opcount().used_ops
+        if any(op in used_ops for op in ("sin", "cos", "pow")):
+            return False
+
         buffer = ComputedBuffer(
             name=None,
             layout=FlexibleLayout(
@@ -2019,9 +2041,18 @@ class Reduction(Loops):
         if not range_vars or not reduction_vars:
             return False
 
+        # A gather also moves along K when its index tensor does: rows[idx[T, K]]
+        # does, table[idx[T]] reads the same row for every k.
+        index_moves_along_k = any(
+            isinstance(dep, dependencies.MemoryDep)
+            and not dep.is_indirect()
+            and any(var in dep.index.free_symbols for var in reduction_vars)
+            and is_integer_dtype(V.graph.get_dtype(dep.name))
+            for dep in reads
+        )
+
         innermost = range_vars[-1]
         coalesced = False
-        has_gather = False
         max_direct_itemsize = 0
         for dep in reads:
             if not isinstance(dep, dependencies.MemoryDep):
@@ -2038,12 +2069,15 @@ class Reduction(Loops):
             if any(abs(stride) == 1 for stride in strides):
                 return False
 
+            moves_along_k = any(var in index.free_symbols for var in reduction_vars)
             if dep.is_indirect():
-                has_gather = True
+                # A gather that ignores K is a broadcast operand: no vote.
+                if not (moves_along_k or index_moves_along_k):
+                    continue
             else:
                 # Only bulk reads that move along K determine data layout;
                 # broadcast operands such as w[D] don't vote.
-                if not any(var in index.free_symbols for var in reduction_vars):
+                if not moves_along_k:
                     continue
 
                 # A direct producer realized in this graph would fuse into the
@@ -2077,8 +2111,9 @@ class Reduction(Loops):
             return False
 
         # Direct reads above 64 bytes per output (bf16 K>32, fp32 K>16, int64 K>8)
-        # regressed vs persistent reductions; gathers stay unrolled up to the config cap.
-        if not has_gather and reduction_numel * max_direct_itemsize > 64:
+        # regressed vs persistent reductions, so the cap holds even when the reduction
+        # also gathers; gathers themselves stay unrolled up to the config cap.
+        if reduction_numel * max_direct_itemsize > 64:
             return False
 
         return True

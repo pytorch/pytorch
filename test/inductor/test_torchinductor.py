@@ -23838,16 +23838,29 @@ if RUN_GPU:
                 with self.subTest(case=name):
                     self.assertFalse(self._has_reduction_kernel(fn, *args))
 
-            # Contiguous along K, strided along D, or tiny D (< 8): stays a reduction.
+            # Contiguous along K, strided along D, tiny D (< 8), or sin/cos/pow in the
+            # summed expression: stays a reduction.
             y = torch.randn(T * D, K, device=GPU_TYPE, dtype=torch.bfloat16)
             tiny_d = torch.randn(T, K, 3, device=GPU_TYPE, dtype=torch.bfloat16)
             for name, fn, args in (
                 ("contiguous_K", lambda y: y.float().sum(-1), (y,)),
                 ("strided_D", lambda x: x.float().transpose(0, 2).sum(1), (x,)),
                 ("tiny_D", lambda t: t.float().sum(1), (tiny_d,)),
+                ("sin", lambda x: x.float().sin().sum(1), (x,)),
+                ("pow", lambda x: x.float().abs().pow(2.5).sum(1), (x,)),
             ):
                 with self.subTest(decline=name):
                     self.assertTrue(self._has_reduction_kernel(fn, *args))
+
+            # Triton reductions accumulate bf16 in fp32; an unrolled sum without
+            # codegen_upcast_to_fp32 would add in bf16.
+            with (
+                self.subTest(decline="bf16_sum_without_fp32_upcast"),
+                config.patch({"triton.codegen_upcast_to_fp32": False}),
+            ):
+                torch._dynamo.reset()
+                _, (code,) = run_and_get_code(torch.compile(lambda x: x.sum(1)), x)
+                self.assertTrue("triton_per" in code or "triton_red" in code)
 
             # Direct reads stop at 64 bytes per output (fp32 at K=16, int64 at K=8);
             # a contiguous multi-dim tail (e.g. [T, K, 64, 4]) still unrolls.
@@ -23863,6 +23876,21 @@ if RUN_GPU:
             with self.subTest(case="direct_int64"):
                 self.assertEqual(
                     self._has_reduction_kernel(lambda x: x.sum(1), x_i64),
+                    K > 8,
+                )
+            # table[tok] reads the same row for every k, so it is not a gather along K
+            # and x_fp64 alone sets the byte budget (fp64 at K=8).
+            table = torch.randn(512, D, device=GPU_TYPE, dtype=torch.float64)
+            tok = torch.randint(0, 512, (T,), device=GPU_TYPE)
+            x_fp64 = torch.randn(T, K, D, device=GPU_TYPE, dtype=torch.float64)
+            with self.subTest(case="k_independent_gather"):
+                self.assertEqual(
+                    self._has_reduction_kernel(
+                        lambda t, i, x: (t[i].unsqueeze(1) + x).sum(1),
+                        table,
+                        tok,
+                        x_fp64,
+                    ),
                     K > 8,
                 )
             with self.subTest(case="contiguous_4d_tail"):
@@ -23883,7 +23911,7 @@ if RUN_GPU:
                 return y, y.sum(1)
 
             def permuted(*inputs):
-                y = sum(t.permute(0, 2, 1).sin() for t in inputs)
+                y = sum(t.permute(0, 2, 1).exp() for t in inputs)
                 return y.sum(1), y.amax(1)
 
             self.assertTrue(self._has_reduction_kernel(realized, x))
