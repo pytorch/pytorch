@@ -317,7 +317,7 @@ bool try_mps_gemv(const Tensor& A,
   const auto M = A.size(0);
   const auto N = B.size(1);
   const auto K = A.size(1);
-  const bool few_rows = M > 1 && M <= kGemvRowsMax && N != 1 && K >= 16;
+  const bool few_rows = M > 1 && M <= kGemvRowsMax && N != 1;
   if (M != 1 && N != 1 && !few_rows) {
     return false;
   }
