@@ -2266,8 +2266,9 @@ class TestFxGraphCache(TestCase):
             return x.clone(memory_format=torch.contiguous_format)
 
         if kind == "effectful":
-            lib = torch.library.Library("mylib", "FRAGMENT")
-            self.addCleanup(lib._destroy)
+            lib_ctx = torch.library._scoped_library("mylib", "FRAGMENT")
+            lib = lib_ctx.__enter__()
+            self.addCleanup(lib_ctx.__exit__, None, None, None)
             torch.library._register_effectful_op(name, _EffectType.ORDERED, lib=lib)
 
         def call_op(x):
@@ -2319,10 +2320,10 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(torch.compile(fn)(x), fn(x))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
 
-        # Adding a layout constraint tag changes generated strides, so it must miss.
+        # Adding a layout constraint tag can change generated strides, so it must miss.
         self.reset()
-        op._opoverload.tags.append(torch.Tag.needs_exact_strides)
-        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_exact_strides)
+        op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
         self.assertEqual(torch.compile(fn)(x), fn(x))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
@@ -5584,9 +5585,24 @@ class TestFxGraphCacheHashing(TestCase):
 
         # FakeTensor-wrapped subclasses with unpicklable attrs must hash via metadata.
         with FakeTensorMode():
-            fake = torch.empty((4, 8))
-            sub = _FakeWrappingSub(fake, _UnpicklableAttr())
-        self.assertEqual(get_hash(sub), get_hash(sub))
+            fake1 = torch.empty((4, 8))
+            fake2 = torch.empty((4, 8))
+            sub1 = _FakeWrappingSub(fake1, _UnpicklableAttr())
+            sub2 = _FakeWrappingSub(fake2, _UnpicklableAttr())
+        self.assertEqual(get_hash(sub1), get_hash(sub2))
+        from torch._inductor.codecache import _TensorMetadataRef
+
+        self.assertNotIn("object at 0x", repr(_TensorMetadataRef(torch.zeros(4, 8))))
+
+        # CooR: bare torch.device leaves must strip the compiling rank's device index.
+        with unittest.mock.patch(
+            "torch.fx.experimental.proxy_tensor._coor_device_index_is_current",
+            side_effect=lambda d: d.type == "cuda" and d.index is not None,
+        ):
+            self.assertEqual(
+                get_hash(torch.device("cuda", 0)),
+                get_hash(torch.device("cuda", 3)),
+            )
 
         # Non-fake tensors must honor device_id_agnostic normalization.
         self.assertEqual(

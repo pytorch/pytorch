@@ -1437,27 +1437,27 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         x = torch.randn(64, 32).t()
         op.register_fake(lambda x: x.new_empty(x.shape))
-        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
 
         # The same fake hits.
         self._clear_dynamo_and_codecache()
-        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
         # A fake that keeps the input's strides misses.
         self._clear_dynamo_and_codecache()
         keep_strides = True
         op.register_fake(lambda x: torch.empty_like(x))
-        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
         # Adding a layout-constraint tag misses for both packet and overload calls.
         self._clear_dynamo_and_codecache()
-        op._opoverload.tags.append(torch.Tag.needs_exact_strides)
-        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_exact_strides)
-        self.assertEqual(torch.compile(fn)(x), fn(x))
+        op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 

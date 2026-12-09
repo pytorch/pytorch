@@ -761,6 +761,11 @@ class _TensorMetadataRef:
     def __init__(self, tensor: Tensor) -> None:
         self.tensor = tensor
 
+    def __repr__(self) -> str:
+        t = type(self.tensor)
+        meta = extract_tensor_metadata_for_cache_key(self.tensor)
+        return f"_TensorMetadataRef({t.__module__}.{t.__qualname__}, {meta})"
+
 
 class FxGraphCachePickler(pickle.Pickler):
     """
@@ -886,7 +891,8 @@ class FxGraphCachePickler(pickle.Pickler):
         """Reduce a tensor to metadata only, applying device_id_agnostic if enabled."""
         tensor = ref.tensor
         _, (metadata,) = self._reduce_fake_tensor(tensor)
-        return (_ident, ((type(tensor).__qualname__, metadata),))
+        t = type(tensor)
+        return (_ident, ((f"{t.__module__}.{t.__qualname__}", metadata),))
 
     def _reduce_tensor(
         self, t: Tensor
@@ -1553,19 +1559,34 @@ class FxGraphHashDetails:
                 # metadata only (no `.tolist()`), apply `device_id_agnostic`, and
                 # never fall through to subclass `__reduce_ex__`.
                 leaves.append(_TensorMetadataRef(leaf))
+            elif isinstance(leaf, torch.device):
+                from torch.fx.experimental.proxy_tensor import (
+                    _coor_device_index_is_current,
+                )
+
+                # CooR: strip the compiling rank's device index, matching tensor metadata.
+                leaves.append(
+                    torch.device(leaf.type)
+                    if _coor_device_index_is_current(leaf)
+                    else leaf
+                )
             elif isinstance(leaf, cls.OUTPUT_METADATA_LEAF_TYPES):
                 leaves.append(leaf)
             else:
-                leaves.append(type(leaf).__qualname__)
+                t = type(leaf)
+                leaves.append(f"{t.__module__}.{t.__qualname__}")
         return tuple(leaves)
 
     @classmethod
     def _custom_op_output_metadata(
         cls, node: torch.fx.Node
     ) -> tuple[str, tuple[Any, ...], tuple[Any, ...]] | None:
-        """(op name, op tags, output metadata) when the node runs a custom op,
+        """(op name, op tags, output metadata) for ops outside `BUILTIN_NAMESPACES`,
         called directly or through a HOP such as auto_functionalized_v2 or
-        with_effects, which take the op as an argument."""
+        with_effects, which take the op as an argument.
+
+        Packets return `((overload, tags), ...)`; overloads return a flat tags tuple.
+        """
         if node.op != "call_function":
             return None
 
@@ -1577,15 +1598,15 @@ class FxGraphHashDetails:
         for op in ops:
             if isinstance(op, torch._ops.OpOverloadPacket):
                 # A packet's overloads share its namespace; reading it here avoids
-                # building an OpOverload for every overload name.
+                # building OpOverloads for skipped builtin packets.
                 namespace = op._qualified_op_name.split("::", 1)[0]
             elif isinstance(op, torch._ops.OpOverload):
                 namespace = op.namespace
             else:
                 continue
 
-            # Skip builtin namespaces (`aten`, `prim`, `prims`), whose schemas
-            # and metas ship with torch.
+            # Skip core builtin namespaces (`aten`, `prim`, `prims`); other
+            # namespaces (user custom ops and torch extensions) are keyed.
             if namespace not in BUILTIN_NAMESPACES:
                 if isinstance(op, torch._ops.OpOverloadPacket):
                     tags: tuple[Any, ...] = tuple(
