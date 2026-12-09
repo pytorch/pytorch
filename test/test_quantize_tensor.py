@@ -394,6 +394,24 @@ def _assert_bitwise_eq(a: torch.Tensor, b: torch.Tensor) -> None:
 class TestMXFPReferenceNumerics(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_corner_case_bytes(self, dtype, device):
+        cases = make_nvfp4_semantic_cases(dtype, device=device)
+        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        assert_nvfp4_semantics(qdata, scales, cases)
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_outer_scale_bytes(self, dtype, device):
+        cases = make_nvfp4_outer_scale_cases(dtype, device=device)
+        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        assert_nvfp4_semantics(qdata, scales, cases)
+
     def test_f32_to_e8m0_rceil(self, device):
         # copied from
         # https://github.com/pytorch/ao/blob/3972ed015091f659418dedf12edb980a8ca56b53/test/prototype/mx_formats/test_mx_tensor.py#L113
@@ -1639,24 +1657,6 @@ class TestQuantizeTensorReference(TestCase):
             _f32_to_floatx_unpacked(input, FP4_EBITS, FP4_MBITS),
             torch.tensor([0x7, 0x7], dtype=torch.uint8),
         )
-
-    @parametrize("dtype", (torch.float32, torch.bfloat16))
-    def test_nvfp4_corner_case_bytes(self, dtype):
-        cases = make_nvfp4_semantic_cases(dtype, device="cpu")
-        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
-
-        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
-        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
-        assert_nvfp4_semantics(qdata, scales, cases)
-
-    @parametrize("dtype", (torch.float32, torch.bfloat16))
-    def test_nvfp4_outer_scale_bytes(self, dtype):
-        cases = make_nvfp4_outer_scale_cases(dtype, device="cpu")
-        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
-
-        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
-        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
-        assert_nvfp4_semantics(qdata, scales, cases)
 
     @parametrize("blocksize", (16, 32))
     @parametrize("batched", (False, True))
