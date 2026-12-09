@@ -43,7 +43,6 @@ export_failures = {
 
 # following are failing fake export on gpu device
 fake_export_failures = {
-    xfail("histogram"),
     xfail("masked.amax"),
     xfail("masked.amin"),
     xfail("masked.argmax"),
@@ -83,8 +82,6 @@ if not torch.xpu._is_compiled():
         # https://github.com/intel/torch-xpu-ops/issues/5256
         xfail("nn.functional.max_unpool2d"),
         xfail("nn.functional.max_unpool2d", "grad"),
-        # https://github.com/intel/torch-xpu-ops/issues/5277
-        xfail("nn.functional.scaled_dot_product_attention"),
     }
 
 fake_decomposition_failures = {
@@ -194,7 +191,7 @@ class TestExportOnFakeDevice(TestCase):
     # Running this on all ops in op_db is too slow, so we only run on a selected subset
     @onlyAccelerator
     @unittest.skipIf(
-        IS_WINDOWS,
+        IS_WINDOWS and torch.version.hip is None,
         "Subprocess with simulated CPU machine imports op_db which triggers "
         "get_device_capability(); 0 devices raises Invalid device id on Windows.",
     )
@@ -265,7 +262,7 @@ for op in ops:
 
     @onlyAccelerator
     @unittest.skipIf(
-        IS_WINDOWS,
+        IS_WINDOWS and torch.version.hip is None,
         "Failing on Windows, device_count() changes from 0 to 1 ",
     )
     def test_preserve_original_behavior(self, device):
