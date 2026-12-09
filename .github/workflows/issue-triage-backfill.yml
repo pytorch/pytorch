@@ -71,7 +71,7 @@ jobs:
               echo "Would dispatch triage for #$issue"
             else
               gh workflow run issue-triage-pi.yml --repo "$GITHUB_REPOSITORY" --ref main \
-                -f issues="$issue" -f mode=apply -f backfill=true || rc=1
+                -f issues="$issue" -f mode=apply || rc=1
             fi
           done
           exit "$rc"

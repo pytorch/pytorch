@@ -31,10 +31,6 @@ on:
         type: choice
         default: replay
         options: ["replay", "dry-run", "apply"]
-      backfill:
-        description: "Apply mode only: skip issues that are no longer eligible for backfill"
-        type: boolean
-        default: false
       model:
         description: "Bedrock model ID from .github/actions/pi-agent/allowed-models.json"
         default: global.openai.gpt-6.1-sol
@@ -287,11 +283,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          BACKFILL: ${{ inputs.backfill }}
         run: |
-          flags=(--apply)
-          [[ "$BACKFILL" == "true" ]] && flags+=(--backfill)
           for run in runs/issue-triage-pi-*; do
             issue=${run##*-}; plan="$run/result.json"
-            python3 scripts/issue_triage_pi/apply_plan.py "$REPO" "$issue" "$plan" "${flags[@]}"
+            python3 scripts/issue_triage_pi/apply_plan.py "$REPO" "$issue" "$plan" --apply
           done
