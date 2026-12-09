@@ -19,6 +19,7 @@ if Version(cutlass.__version__) >= Version("4.8.0"):
 else:
     from cutlass.utils import SmemAllocator
 
+from .blockscaled_tma_layout import _get_qdata_storage_dtype
 from .blockscaled_tma_plan import (
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
@@ -1092,6 +1093,13 @@ def _compile_blockscaled_tma(
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
+    qdata_types = {
+        torch.float4_e2m1fn_x2: cutlass.Float4E2M1FN,
+        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+        torch.uint8: cutlass.Uint8,
+    }
+    qdata_element_type = qdata_types[qdata_dtype]
+    qdata_storage_element_type = qdata_types[_get_qdata_storage_dtype(qdata_dtype)]
     do_dim_k = quant_orientation != _QUANT_ORIENTATION_DIM_M
     do_dim_m = quant_orientation != _QUANT_ORIENTATION_DIM_K
 
@@ -1106,14 +1114,9 @@ def _compile_blockscaled_tma(
         is_scale_swizzled,
         is_batched,
         quant_block_size,
-        cutlass.Float4E2M1FN
-        if qdata_dtype == torch.float4_e2m1fn_x2
-        else cutlass.Float8E4M3FN,
+        qdata_element_type,
     )
 
-    qdata_storage_element_type = (
-        cutlass.Uint8 if qdata_dtype == torch.float4_e2m1fn_x2 else cutlass.Float8E4M3FN
-    )
     mInput = _make_dynamic_matrix_fake(input_element_type, is_batched)
     mOutputK = (
         _make_dynamic_matrix_fake(qdata_storage_element_type, is_batched)
