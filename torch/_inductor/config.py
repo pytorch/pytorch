@@ -2436,6 +2436,12 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
+
     # Race a few configs inside the R0_BLOCK group from
     # heuristics/triton_codegen/reduction_rules.group_r0 against Inductor's own
     # at the first call, and keep that group unless one of Inductor's configs
