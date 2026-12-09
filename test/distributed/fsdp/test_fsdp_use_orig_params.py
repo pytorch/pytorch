@@ -603,15 +603,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         self._check_ddp_fsdp_param_parity(ddp_model, fsdp_model)
 
 
-class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
-    """Tests the unshard/reshard flow."""
-
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    @property
-    def world_size(self) -> int:
-        return 2
-
+class _OrigParamsContinuousTest(FSDPTestContinuous):
     @classmethod
     def backend_str(cls, device=None):
         try:
@@ -625,13 +617,23 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
         torch.get_device_module(cls.device_type).set_device(rank)
         # FSDPTestContinuous would bind the default accelerator again.
         super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-        if dist.get_backend(cls.pg) != dist.Backend.GLOO:
+        if dist.get_backend(cls.pg) not in (dist.Backend.GLOO, dist.Backend.MPI):
             cls.pg.bound_device_id = torch.device(cls.device_type, rank)
 
     def setUp(self):
         if torch.get_device_module(self.device_type).device_count() < self.world_size:
             self.skipTest(f"requires {self.world_size} {self.device_type} devices")
         super().setUp()
+
+
+class TestFSDPUseOrigParamsUnshardReshard(_OrigParamsContinuousTest):
+    """Tests the unshard/reshard flow."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @property
+    def world_size(self) -> int:
+        return 2
 
     def _get_fsdp_models_and_optims(
         self,
@@ -961,7 +963,7 @@ class WritebackModel(nn.Module):
         return out.sum()
 
 
-class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
+class TestFSDPUseOrigParamsWriteback(_OrigParamsContinuousTest):
     """Tests parameter and gradient writeback."""
 
     hw_classification = HardwareClassification.ACCELERATOR
@@ -1293,7 +1295,7 @@ class TestFSDPUseOrigParamsFQNs(FSDPTest):
         fsdp_model(inp)
 
 
-class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
+class TestFSDPUseOrigParamsNoSync(_OrigParamsContinuousTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = 2
