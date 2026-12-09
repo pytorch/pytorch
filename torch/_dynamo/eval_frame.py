@@ -635,7 +635,10 @@ class OptimizedModule(torch.nn.Module):
             # This may be a torch.nn.* instance in trace_rules.py which
             # won't trigger a frame evaluation workaround to add an extra
             # frame we can capture
-            self.forward = self.dynamo_ctx(external_utils.wrap_inline(self._orig_mod))
+            self.forward = self.dynamo_ctx(
+                external_utils.wrap_inline(self._orig_mod),
+                _inline_target=self._orig_mod,
+            )
         else:
             # Invoke hooks outside of dynamo then pickup the inner frame
             self.forward = self.dynamo_ctx(self._orig_mod.__call__)
@@ -1070,7 +1073,7 @@ class _TorchDynamoContext:
         self.prior = unset
         return None
 
-    def __call__(self, fn: Any) -> Any:
+    def __call__(self, fn: Any, *, _inline_target: Any = None) -> Any:
         if isinstance(fn, staticmethod):
             return staticmethod(self(fn.__func__))
 
@@ -1207,8 +1210,9 @@ class _TorchDynamoContext:
         except TypeError:
             filename = None
         should_wrap_module_call_impl = OptimizedModule._should_wrap_module_call_impl(fn)
+        public_callable = fn if _inline_target is None else _inline_target
         if config.debug_force_nested_calls and filename not in DONT_WRAP_FILES:
-            fn = external_utils.wrap_inline(fn)
+            _inline_target, fn = fn, external_utils.wrap_inline(fn)
             # Create a new code object for `fn` so that functions have different
             # recompilation caches.
             # Copy hack since deepcopy doesn't actually give a new code object
@@ -1231,7 +1235,22 @@ class _TorchDynamoContext:
             and filename not in DONT_WRAP_FILES
         ):
             # call to a builtin without a frame for us to capture
-            fn = external_utils.wrap_inline(fn)
+            _inline_target, fn = fn, external_utils.wrap_inline(fn)
+
+        enter_exit_hooks = self.enter_exit_hooks
+        if self._dynamic_shapes is not None and _inline_target is not None:
+            # Dynamo checks its per-code cache before the frame callback can
+            # apply the spec. Do not reuse graphs traced with a different spec.
+            fn.__code__ = fn.__code__.replace()
+            enter_exit_hooks = [
+                *enter_exit_hooks,
+                functools.partial(
+                    convert_frame._set_shapes_spec_wrapper,
+                    fn.__code__,
+                    _inline_target,
+                    public_callable,
+                ),
+            ]
 
         def do_nothing(*arg: Any, **kwargs: Any) -> None:
             pass
@@ -1320,7 +1339,7 @@ class _TorchDynamoContext:
                         "a dynamo-optimized function. This is not supported at the moment."
                     )
 
-                cleanups = [enter() for enter in self.enter_exit_hooks]
+                cleanups = [enter() for enter in enter_exit_hooks]
                 prior_skip_guard_eval_unsafe = set_skip_guard_eval_unsafe(
                     _is_skip_guard_eval_unsafe_stance()
                 )
@@ -1553,8 +1572,8 @@ class OptimizeContext(_TorchDynamoContext):
 
             self.enter_exit_hooks.append(call_compiled_autograd)
 
-    def __call__(self, fn: Any) -> Any:
-        result = super().__call__(fn)
+    def __call__(self, fn: Any, *, _inline_target: Any = None) -> Any:
+        result = super().__call__(fn, _inline_target=_inline_target)
         result._is_torch_compile = True  # type: ignore[attr-defined]
         return result
 
