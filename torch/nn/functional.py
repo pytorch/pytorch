@@ -5031,14 +5031,25 @@ def _is_integer(x) -> bool:
     return isinstance(x, Tensor) and not x.is_floating_point()
 
 
-def _statically_known_true(condition: bool | torch.SymBool) -> bool:
+def _statically_known_true(condition: object) -> bool:
     """True only if `condition` is provably true for every symbolic size; adds no guard.
 
-    A wrapper because TorchScript rejects an import statement inside `interpolate`.
+    Returns `False` for tensor conditions (no crash or sync). Plain scalars outside
+    compilation resolve without importing `symbolic_shapes`. Wrapper keeps the import
+    out of `interpolate` for TorchScript.
     """
-    from torch.fx.experimental.symbolic_shapes import statically_known_true
+    if isinstance(condition, Tensor):
+        return False
 
-    return statically_known_true(condition)
+    if not isinstance(condition, torch.SymBool) and not torch.compiler.is_compiling():
+        return bool(condition)
+
+    if isinstance(condition, (bool, torch.SymBool)):
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        return statically_known_true(condition)
+
+    return False
 
 
 @_overload
@@ -5439,12 +5450,11 @@ def interpolate(  # noqa: F811
                 and torch.are_deterministic_algorithms_enabled()
             )
             if use_decomposition and input.is_cuda and torch.version.hip is None:
-                # Each CUDA backward thread loops over every output that reads
-                # its input pixel, so past 1024x the input area the
-                # decomposition is faster. Both are deterministic, so a ratio
-                # not known at trace time keeps the native one: no guard.
+                # Past 1024x the input area, the decomposition beats the native
+                # CUDA gather (see the separable-pass TODO in UpSampleBicubic2d.cu).
+                # Both backwards are deterministic, so an unknown ratio keeps native.
                 if torch._C._get_tracing_state():
-                    # jit.trace records sizes as tensors, so the ratio is unknown too.
+                    # jit.trace records sizes as tensors and the decomposition cannot trace.
                     use_decomposition = False
                 elif output_size is not None:
                     output_area = output_size[0] * output_size[1]
