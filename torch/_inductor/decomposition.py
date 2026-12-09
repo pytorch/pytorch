@@ -5,7 +5,6 @@ import math
 import operator
 import sys
 from collections.abc import Callable, Sequence
-from types import NotImplementedType
 from typing import Any, cast, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
 
@@ -32,7 +31,6 @@ from torch._environment import is_fbcode
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
-    DimsSequenceType,
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
@@ -42,8 +40,6 @@ from torch._prims_common import (
     type_to_dtype,
 )
 from torch._refs import (
-    flip as decomp_flip,
-    index_select as decomp_index_select,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
@@ -160,8 +156,6 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.lerp,
     aten.lerp_,
     aten.special_log_ndtr,  # inductor re-registers with copysign wrapper (#187336)
-    aten.flip.default,  # keep packed shell variants for ATen fallback
-    aten.index_select.default,  # keep packed shell variants for ATen fallback
     aten.roll.default,  # inductor re-registers to roll with two slices where the backend avoids modular indexing
 ]
 
@@ -266,28 +260,8 @@ def adaptive_max_pool3d(input, output_size):
     return values, indices
 
 
-@register_decomposition(aten.flip.default)
-def flip(a: torch.Tensor, dims: DimsSequenceType) -> torch.Tensor | NotImplementedType:
-    if a.dtype in utils._packed_shell_float_dtypes:
-        return NotImplemented
-    return decomp_flip(a, dims)
-
-
-@register_decomposition(aten.index_select.default)
-def index_select(
-    x: torch.Tensor, dim: int, index: torch.Tensor
-) -> torch.Tensor | NotImplementedType:
-    if x.dtype in utils._packed_shell_float_dtypes:
-        return NotImplemented
-    return decomp_index_select(x, dim, index)
-
-
 @register_decomposition([aten.roll.default])
-def roll(
-    a: torch.Tensor, shifts: DimsType, dims: DimsType = ()
-) -> torch.Tensor | NotImplementedType:
-    if a.dtype in utils._packed_shell_float_dtypes:
-        return NotImplemented
+def roll(a: torch.Tensor, shifts: DimsType, dims: DimsType = ()) -> torch.Tensor:
     if V.choices.use_modular_indexing(
         a.device,
         # no graph (and so no sizevars) yet: pass the hint instead of an expr

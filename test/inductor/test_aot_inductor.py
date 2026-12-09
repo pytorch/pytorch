@@ -68,13 +68,13 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import (
     CDNA2OrLater,
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_FP8_GROUPED_GEMM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
     RDNA3OrLater,
     requires_triton_ptxas_compat,
-    SM80OrLater,
     SM90OrLater,
     tf32_on_and_off,
 )
@@ -1945,7 +1945,11 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         "Not yet runnable in fbcode when the model.so is newly generated while older PyTorch is used",
     )
     def test_conv_freezing(self):
-        dtypes = [torch.bfloat16, torch.float] if SM80OrLater else [torch.float]
+        dtypes = (
+            [torch.bfloat16, torch.float]
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
+            else [torch.float]
+        )
         for dtype, groups in itertools.product(dtypes, [1, 2]):
             iC = 2
             oC = 3
@@ -2001,7 +2005,11 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         "Not yet runnable in fbcode when the model.so is newly generated while older PyTorch is used",
     )
     def test_linear_freezing(self):
-        dtypes = [torch.bfloat16, torch.float] if SM80OrLater else [torch.float]
+        dtypes = (
+            [torch.bfloat16, torch.float]
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
+            else [torch.float]
+        )
         for dtype in dtypes:
 
             class LinearModel(torch.nn.Module):
@@ -2762,7 +2770,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
     # scaled_dot_product_flash_attention
     @unittest.skipIf(
-        not SM80OrLater and not HAS_XPU_AND_TRITON,
+        not PLATFORM_SUPPORTS_BF16 and not HAS_XPU_AND_TRITON,
         "bfloat16 only supported in sm80+ or XPU",
     )
     def test_sdpa(self):
@@ -2781,7 +2789,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         self.check_model(Model(), example_inputs)
 
     @unittest.skipIf(
-        not SM80OrLater and not HAS_XPU_AND_TRITON,
+        not PLATFORM_SUPPORTS_BF16 and not HAS_XPU_AND_TRITON,
         "bfloat16 only supported in sm80+ or XPU",
     )
     @unittest.skipIf(
@@ -7371,7 +7379,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         if not TEST_MPS:
             dtypes.append(torch.float64)
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             dtypes.append(torch.bfloat16)
 
         for dtype in dtypes:
@@ -7394,7 +7402,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         }
         if not TEST_MPS:
             dynamic_shapes["x_torch.float64"] = {0: dim0}
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             dynamic_shapes["x_torch.bfloat16"] = {1: dim1}
 
         m = Model()
@@ -7407,7 +7415,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         # Expected results for the following checks:
         # ("unmatched dtype", "unmatched dim value at", "dim value is too", "unmatched stride value at")
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             # 10 dynamic dims
             expected_results = (10, 21, 18, 21)
         elif TEST_MPS:
@@ -10349,6 +10357,63 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         runner.free_inactive_constant_buffer()
 
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
+    def test_free_inactive_buffer_with_runtime_constant_folding(self):
+        if self.device not in ("cpu", "cuda"):
+            raise unittest.SkipTest("requires CPU or CUDA")
+
+        # free_inactive_constant_buffer() frees the inactive buffer's blob and
+        # its folded constants. From the second cycle on, each update writes
+        # into a buffer that was freed.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(64, 128, device=device))
+                self.b = torch.nn.Parameter(torch.randn(64, device=device))
+
+            def forward(self, x):
+                return x @ torch.relu(self.w.t()) + self.b
+
+        model = Model(self.device)
+        x = torch.randn(8, 128, device=self.device)
+        with config.patch(
+            {
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": True,
+            }
+        ):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        if self.device == "cpu":
+            runner = torch._C._aoti.AOTIModelContainerRunnerCpu(so_path, 1)
+        else:
+            runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+                so_path, 1, self.device
+            )
+        with torch.no_grad():
+            self.assertEqual(runner.run([x])[0], model(x), atol=1e-3, rtol=1e-3)
+
+        params = {fqn: p.detach() for fqn, p in model.named_parameters()}
+        names = runner.get_constant_names_to_original_fqns()
+        self.assertTrue(
+            [name for name in names if name.startswith("_FOLDED_CONST_")],
+            msg="Expected runtime-folded constants in generated model",
+        )
+        for k in range(1, 4):
+            new_weights = {
+                name: params[fqn] + k for name, fqn in names.items() if fqn in params
+            }
+            runner.update_constant_buffer(new_weights, True, False)
+            # In the last cycle, run() folds the swapped-in buffer.
+            if k < 3:
+                runner.run_const_fold(True)
+            runner.swap_constant_buffer()
+            expected = x @ torch.relu((params["w"] + k).t()) + (params["b"] + k)
+            self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+            runner.free_inactive_constant_buffer()
+            self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+
     def test_create_with_external_constants(self):
         # AOTInductorModelContainerCreateWithExternalConstants: a runner
         # built from caller-supplied weights must use those weights at
@@ -11733,7 +11798,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             (InBoundsAsStrided(), (x,)),
             # Different attention backends.
             (Attention(), (q,)),
-            *([(Attention(), (q.bfloat16(),))] if SM80OrLater else []),
+            *([(Attention(), (q.bfloat16(),))] if PLATFORM_SUPPORTS_BF16 else []),
         ):
             with self.subTest(type(model).__name__):
                 options = {"aot_inductor.cudagraphs": True}
@@ -13923,7 +13988,7 @@ class TestCppWrapperFallbackProfiling(TestCase):
         """
         # Dense mm only uses CUTLASS 3.x kernels, which need SM90+; on SM80 the
         # CUTLASS backend has no choices and autotuning raises NoValidChoicesError.
-        if not SM90OrLater:
+        if not SM90OrLater and not TEST_WITH_ROCM:
             raise unittest.SkipTest("CUTLASS mm templates require SM90+")
         from torch._inductor.codegen.cutlass.utils import try_import_cutlass
 
