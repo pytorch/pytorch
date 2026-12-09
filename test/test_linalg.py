@@ -10825,7 +10825,7 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             import torch
             from torch.testing._internal.common_device_type import e4m3_type
             from torch.testing._internal.common_quantized import (
-                _bfloat16_to_float4_e2m1fn_x2, ceil_div, to_blocked,
+                _float32_to_float4_e2m1fn_x2, ceil_div, to_blocked,
             )
 
             results_filename = {results_filename!r}
@@ -10850,8 +10850,8 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             def nvfp4_gemm():
                 block = 16
                 # fp4 packs two elements per byte, so the k dimension is halved on-device.
-                matA = _bfloat16_to_float4_e2m1fn_x2(torch.ones((m, k), dtype=torch.bfloat16, device=device))
-                matB = _bfloat16_to_float4_e2m1fn_x2(torch.ones((n, k), dtype=torch.bfloat16, device=device))
+                matA = _float32_to_float4_e2m1fn_x2(torch.ones((m, k), dtype=torch.float32, device=device))
+                matB = _float32_to_float4_e2m1fn_x2(torch.ones((n, k), dtype=torch.float32, device=device))
                 scaleA = to_blocked(torch.ones((m, ceil_div(k, block)), dtype=e4m3_type, device=device))
                 scaleB = to_blocked(torch.ones((n, ceil_div(k, block)), dtype=e4m3_type, device=device))
                 global_scale = torch.ones((), dtype=torch.float32, device=device)
