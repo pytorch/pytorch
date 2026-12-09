@@ -1546,11 +1546,16 @@ def tree_flatten(
         children, context = flatten_fn(node)
 
         # Recursively flatten the children
+        # pyrefly: ignore [not-callable]
         subspecs = [helper(child, leaves) for child in children]
         return TreeSpec(node_type, context, subspecs)
 
     leaves: list[Any] = []
-    treespec = helper(tree, leaves)
+    try:
+        treespec = helper(tree, leaves)
+    finally:
+        # Clear the recursive closure's cell to avoid a reference cycle.
+        helper = None  # type: ignore[assignment]
     return leaves, treespec
 
 
