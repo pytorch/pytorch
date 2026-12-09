@@ -377,6 +377,22 @@ class StrictNumericsCompileTest(TestCase):
             # tensorify cannot handle, so lambd is specialized there.
             self.assertEqual(counter.frame_count, 2)
 
+    @parametrize("op", ("clamp_min", "clamp_max"))
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_clamp_runtime_nan_bound(self, device, op):
+        x = torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float32, device=device)
+        clamp = getattr(torch, op)
+
+        def fn(x, bound):
+            return clamp(x, bound.item())
+
+        compiled = torch.compile(fn, fullgraph=True, options={"numerics": "strict"})
+        for value in (0.5, float("nan")):
+            bound = torch.tensor(value, dtype=x.dtype, device="cpu")
+            self.assertEqual(
+                compiled(x, bound).view(torch.int32), fn(x, bound).view(torch.int32)
+            )
+
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("numerics", ("strict_pointwise", "strict"))
     def test_div_trunc_scalar_output_rounding(self, device, dtype, numerics):
@@ -1041,15 +1057,6 @@ POINTWISE_XFAIL = frozenset(
         ("angle", "bfloat16"),
         ("angle", "float16"),
         ("angle", "float32"),
-        ("clamp", "bfloat16"),
-        ("clamp", "float16"),
-        ("clamp", "float32"),
-        ("clamp_max", "bfloat16"),
-        ("clamp_max", "float16"),
-        ("clamp_max", "float32"),
-        ("clamp_min", "bfloat16"),
-        ("clamp_min", "float16"),
-        ("clamp_min", "float32"),
         ("copysign", "bfloat16"),
         ("copysign", "float16"),
         ("div_floor_rounding", "bfloat16"),
