@@ -729,6 +729,9 @@ void scatter_add_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& inde
 
 namespace {
 
+// Lightweight slice layout passed by value to avoid TensorIterator::build()
+// host overhead (~5-10 us) on small eager MoE/topk scatters; 2D last-dim uses
+// a dedicated division-free kernel below.
 struct ScatterSliceMeta {
   static constexpr int MAX_DIMS = 12;
   int64_t slice_sizes[MAX_DIMS];
@@ -761,14 +764,14 @@ __device__ __forceinline__ void scatter_deterministic_one_slice(
     int64_t index_dim_size) {
   using acc_t = at::opmath_type<scalar_t>;
   for (int64_t k = 0; k < index_dim_size; ++k) {
-    const int64_t dst = index[k * idx_dim_stride];
+    const int64_t dst_index = index[k * idx_dim_stride];
     CUDA_KERNEL_ASSERT_VERBOSE(
-        dst >= 0 && dst < self_dim_size &&
+        dst_index >= 0 && dst_index < self_dim_size &&
             "scatter gather kernel index out of bounds",
         "Expected 0 <= idx_dim < index_size (%ld), but got idx_dim = %ld",
         self_dim_size,
-        dst);
-    scalar_t* dst_ptr = out + dst * out_dim_stride;
+        dst_index);
+    scalar_t* dst_ptr = out + dst_index * out_dim_stride;
     if constexpr (!Accumulate) {
       *dst_ptr = src[k * src_dim_stride];
     } else if constexpr (std::is_same_v<acc_t, scalar_t>) {
@@ -777,7 +780,7 @@ __device__ __forceinline__ void scatter_deterministic_one_slice(
       // Skip k if an earlier k had the same index: that one summed both.
       bool seen = false;
       for (int64_t j = 0; j < k && !seen; ++j) {
-        seen = index[j * idx_dim_stride] == dst;
+        seen = index[j * idx_dim_stride] == dst_index;
       }
       if (seen) {
         continue;
@@ -786,7 +789,7 @@ __device__ __forceinline__ void scatter_deterministic_one_slice(
       acc_t sum = static_cast<acc_t>(*dst_ptr) +
           static_cast<acc_t>(src[k * src_dim_stride]);
       for (int64_t j = k + 1; j < index_dim_size; ++j) {
-        if (index[j * idx_dim_stride] == dst) {
+        if (index[j * idx_dim_stride] == dst_index) {
           sum += static_cast<acc_t>(src[j * src_dim_stride]);
         }
       }
@@ -871,6 +874,7 @@ void launch_scatter_deterministic_slice(
   const int64_t ndim = self.dim();
   TORCH_INTERNAL_ASSERT(ndim >= 2 && ndim <= ScatterSliceMeta::MAX_DIMS);
   const int64_t index_dim_size = index.size(dim);
+  TORCH_INTERNAL_ASSERT(index_dim_size > 0);
   const int64_t num_slices = index.numel() / index_dim_size;
   constexpr int BLOCK = 256;
   const int grid = static_cast<int>(
@@ -926,6 +930,8 @@ void launch_scatter_deterministic_slice(
     }
   };
 
+  // Must match the supported_dtype check in
+  // TensorAdvancedIndexing.cpp:can_use_deterministic_slice_scatter.
   if constexpr (Accumulate) {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
         at::ScalarType::Half,
