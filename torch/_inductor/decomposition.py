@@ -44,6 +44,7 @@ from torch._refs import (
     roll as decomp_roll,
 )
 from torch.fx.experimental.symbolic_shapes import (
+    guard_int,
     guard_or_false,
     optimization_hint,
     statically_known_true,
@@ -52,6 +53,7 @@ from torch.fx.experimental.symbolic_shapes import (
 
 from . import config, inductor_prims
 from .utils import (
+    _use_conv_autotune_backend,
     is_bf16x9_matmul,
     is_gpu,
     needs_fallback_due_to_atomic_add_limitations,
@@ -555,7 +557,8 @@ def convolution(
         taps outside x (x[:, c, -1] and x[:, c, T]) add 0, as in ATen
     """
     if (
-        input.device.type != "cuda"
+        not config.decompose_short_depthwise_conv1d
+        or input.device.type != "cuda"
         # Not measured on ROCm yet.
         or torch.version.hip is not None
         or input.dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -567,14 +570,24 @@ def convolution(
         or len(stride) != 1
         or len(padding) != 1
         or len(dilation) != 1
+        or len(output_padding) != 1
+        # Under max-autotune, the multiply-adds below count as a Triton conv backend.
+        or (
+            (config.max_autotune or config.max_autotune_gemm)
+            and not _use_conv_autotune_backend("TRITON")
+        )
     ):
         return NotImplemented
 
-    # Plain ints only: the kernel width sets the number of taps, and a SymInt compare adds a guard.
+    # The kernel width sets the number of taps. A symbolic width (a weight passed as a graph
+    # input under dynamic=True) is checked on its hint, then specialized once all checks pass.
     kernel_width, pad = weight.size(2), padding[0]
+    width_hint = (
+        kernel_width.hint if isinstance(kernel_width, torch.SymInt) else kernel_width
+    )
     if not (
-        isinstance(kernel_width, int)
-        and 1 <= kernel_width <= _MAX_SHIFTED_CONV1D_WIDTH
+        width_hint is not None
+        and 1 <= width_hint <= _MAX_SHIFTED_CONV1D_WIDTH
         and isinstance(pad, int)
         and pad >= 0
     ):
@@ -603,10 +616,16 @@ def convolution(
 
     # TODO: fuse conv(padding=3)[..., :T] + SiLU into one kernel. Each tap gets a two-sided
     # mask, so Inductor writes an fp32 sum after 3 taps (realize_opcount_threshold): 110 us vs
-    # 47 us with the pad outside the conv ([1, 4096, 8192] bf16, GB300).
+    # 47 us with the pad outside the conv ([1, 4096, 8192] bf16, GB300). Until then, fp16
+    # keeps cuDNN's fp16 kernel there, which beats that fp32 sum on H100: 172.7 vs 182.9 us.
+    if input.dtype == torch.float16 and pad > 0 and width_hint >= 3:
+        return NotImplemented
+
     # TODO: save the conv output in training. The min-cut partitioner recomputes the taps for
     # the next op's backward (e.g. SiLU): +40 us at the same shape. The fix would be in the
     # partitioner, e.g. no recompute of nodes whose original_aten is a conv.
+
+    kernel_width = guard_int(kernel_width)
 
     # Tap k reads x[t + k - pad]. Pad after the multiply, so an inf weight never multiplies a
     # padded 0 (inf * 0 = nan).

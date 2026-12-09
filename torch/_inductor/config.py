@@ -1326,6 +1326,10 @@ comment_origin = False
 # Convert 1x1 convs into matmuls
 conv_1x1_as_mm = False
 
+# Lower the forward of a short depthwise conv1d on CUDA (kernel width <= 4, stride 1) to
+# shifted multiply-adds that fuse with neighboring ops, instead of an extern conv kernel.
+decompose_short_depthwise_conv1d = True
+
 # For reductions with a small output size (usually 1, e.g. x.sum()) there is not enough
 # parallelism to saturate the GPU.  We have two ways of handling this, either `split_reductions`
 # or `triton.cooperative_reductions` which are mutually exclusive.

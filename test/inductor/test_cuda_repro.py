@@ -19,6 +19,7 @@ from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import same
 from torch._inductor import config
 from torch._inductor.compile_fx import compile_fx_inner
+from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.utils import (
@@ -914,8 +915,9 @@ class CudaReproTests(TestCase):
     def test_short_depthwise_conv1d_forward_fuses(
         self, dtype, kernel_width, padding, bias
     ):
-        """The forward of a pad + short depthwise conv1d + SiLU is Triton only; the backward
-        keeps ATen's convolution_backward and gets the saved conv input with dense strides."""
+        """The forward of a pad + short depthwise conv1d + SiLU is Triton only (fp16 with
+        padding and width >= 3 keeps cuDNN); the backward keeps ATen's convolution_backward
+        and gets the saved conv input with dense strides."""
 
         def fn(x, weight, bias):
             x = F.pad(x, [kernel_width - 1, 0])
@@ -931,7 +933,10 @@ class CudaReproTests(TestCase):
         out, codes = run_fw_bw_and_get_code(lambda: torch.compile(fn)(*leaves))
         grads = [t.grad for t in grad_leaves]
         self.assertEqual(len(codes), 2)
-        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+        if dtype == torch.float16 and padding > 0 and kernel_width >= 3:
+            self.assertRegex(codes[0], _EXTERN_CONV_CALL)
+        else:
+            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
         self.assertIn("aten.convolution_backward.default(", codes[1])
 
         # The forward saves the padded input (rows of 1103) for convolution_backward. The rows
@@ -1008,6 +1013,20 @@ class CudaReproTests(TestCase):
         self.assertEqual(compiled_conv(inputs[1]), conv(inputs[1]))
         self.assertEqual(counter.frame_count, 1)
 
+        # Under dynamic=True, a weight passed as an input has a symbolic width. The width
+        # is specialized, and B and T stay dynamic (one frame).
+        dynamic_weight = torch.randn(64, 1, 4, device=device_type)
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled_conv_no_pad = torch.compile(conv_no_pad, backend=counter, dynamic=True)
+        out, codes = run_and_get_code(compiled_conv_no_pad, inputs[0], dynamic_weight)
+        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+        self.assertEqual(out, conv_no_pad(inputs[0], dynamic_weight))
+        self.assertEqual(
+            compiled_conv_no_pad(inputs[1], dynamic_weight),
+            conv_no_pad(inputs[1], dynamic_weight),
+        )
+        self.assertEqual(counter.frame_count, 1)
+
     def test_short_depthwise_conv1d_keeps_extern_conv(self):
         """Convs outside the short depthwise conv1d case keep the extern kernel."""
         x = torch.randn(2, 64, 300, device=device_type)
@@ -1016,6 +1035,33 @@ class CudaReproTests(TestCase):
             return torch.randn(*shape, device=device_type, dtype=dtype)
 
         depthwise = functools.partial(F.conv1d, groups=64)
+
+        # The config switch and an ATen-only max-autotune keep the extern conv.
+        w = weight(64, 1, 4)
+        for patch in (
+            {"decompose_short_depthwise_conv1d": False},
+            {"max_autotune": True, "max_autotune_conv_backends": "ATEN"},
+        ):
+            with self.subTest(str(patch)), config.patch(patch):
+                out, codes = run_and_get_code(
+                    torch.compile(lambda x, w: depthwise(x, w)), x, w
+                )
+                self.assertRegex(codes[0], _EXTERN_CONV_CALL)
+                self.assertEqual(out, depthwise(x, w))
+
+        # A malformed output_padding still reaches ATen's check, as in eager.
+        def conv_bad_output_padding(x, w):
+            return torch.ops.aten.convolution(
+                x, w, None, [1], [0], [1], False, [0, 0], 64
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "output_padding"):
+            make_fx(
+                conv_bad_output_padding,
+                decomposition_table=select_decomp_table(),
+                tracing_mode="fake",
+            )(x, w)
+
         cases = {
             "kernel_width_5": (depthwise, x, weight(64, 1, 5)),
             "dense": (F.conv1d, x, weight(64, 64, 4)),
@@ -1033,6 +1079,11 @@ class CudaReproTests(TestCase):
             ),
             "float64": (depthwise, x.double(), weight(64, 1, 4, dtype=torch.float64)),
             "groups_1": (F.conv1d, x[:, :1], weight(1, 1, 4)),
+            "float16_padding": (
+                functools.partial(depthwise, padding=3),
+                x.half(),
+                weight(64, 1, 4, dtype=torch.float16),
+            ),
         }
         for name, (conv, x, w) in cases.items():
             with self.subTest(name):
