@@ -20,6 +20,7 @@ from torch.fx.experimental.dynamic_spec import (
     IntVar,
     LeafSpec,
     ObjectSpec,
+    ParamsSpec,
     SeqSpec,
     ShapesSpec,
     TensorSpec,
@@ -165,6 +166,114 @@ def _walk_spec(
     return [user_spec]
 
 
+def _bind_spec_to_call(
+    sig: inspect.Signature,
+    args: Any,
+    kwargs: dict[str, Any],
+    params_spec: ParamsSpec,
+    *,
+    respect_keyword_parameter_kinds: bool = False,
+) -> tuple[list[tuple[str | int, IntermediateSpec]], dict[str, IntermediateSpec]]:
+    r"""Find the spec for each argument of one call, without flattening.
+
+    Args:
+        sig: signature of the callable being called (``forward`` for a module).
+        args: positional arguments the caller supplied.
+        kwargs: keyword arguments the caller supplied.
+        params_spec: the ``ParamsSpec`` the user wrote for the callable,
+          keyed by parameter name, by index within ``*args``, and by key
+          within ``**kwargs``.
+        respect_keyword_parameter_kinds: if ``True``, a keyword whose name
+          matches a positional-only parameter uses the ``**kwargs`` spec
+          instead of the named spec. Dynamo's wrapper remap needs this;
+          export keeps the default ``False`` to preserve its behavior.
+
+    Returns:
+        A ``(positional, keyword)`` pair:
+
+        - ``positional``: one ``(label, spec)`` pair per entry of ``args``, in
+          order. ``label`` is the parameter name for arguments bound to named
+          parameters, or the index within ``*args`` for extra arguments.
+        - ``keyword``: a dict from each key in ``kwargs`` to its spec.
+
+        A spec is ``None`` when the user gave none, meaning the argument is
+        static. Nested specs such as ``SeqSpec`` are returned as written;
+        the caller decides whether to walk them.
+
+    Example: for ``f(x, *rest, mask=None, **kw)`` called as
+    ``f(a, b, mask=m, other=o)``, the result is::
+
+        positional = [
+            ("x", named spec for x),  # for a, bound to parameter x
+            (0, first *args spec),    # for b, the first element of *rest
+        ]
+        keyword = {
+            "mask": named spec for mask,     # for m
+            "other": **kwargs spec "other",  # for o, collected into **kw
+        }
+    """
+    named = params_spec._named_args
+    varargs = params_spec._varargs or []
+    varkw = params_spec._varkw or {}
+    pos_params = list(sig.parameters.values())
+
+    # The signature has up to four parameter regions. Each argument in the
+    # call is matched to a spec as follows (spec lookup in parentheses):
+    #   1) named positional: parameters before `*args`, from args[i] where
+    #      i < varargs_idx                    (named[name])
+    #   2) `*args`: from args[i] where i >= varargs_idx
+    #                                         (varargs[i - varargs_idx])
+    #   3) named keyword (KEYWORD_ONLY, or POSITIONAL_OR_KEYWORD passed by
+    #      name): from kwargs[name]           (named[name])
+    #   4) `**kwargs`: from kwargs[name]      (varkw[name])
+    # Python puts every positional argument before every keyword argument, so
+    # the code walks args first (regions 1 and 2), then kwargs (regions 3 and 4).
+    #
+    # Example: `def forward(self, x, y, *args, **kwargs)` called as
+    # `mod(T1, T2, T3, T4, foo=T5, bar=T6)` gives varargs_idx=2. args[:2] is
+    # (T1, T2) for x and y, args[2:] is (T3, T4) for *args, and kwargs holds
+    # foo and bar.
+    #
+    # varargs_idx is the number of positional parameters before `*args`, or
+    # len(pos_params) when the signature has no `*args`.
+    varargs_idx = next(
+        (
+            i
+            for i, p in enumerate(pos_params)
+            if p.kind is inspect.Parameter.VAR_POSITIONAL
+        ),
+        len(pos_params),
+    )
+    positional: list[tuple[str | int, IntermediateSpec]] = []
+    for param in pos_params[: min(len(args), varargs_idx)]:
+        positional.append((param.name, named.get(param.name)))
+    for i in range(len(args) - len(positional)):
+        positional.append((i, varargs[i] if i < len(varargs) else None))
+
+    # For f(x, /, **kw), the call f(a, x=b) passes a to the positional-only
+    # parameter x and puts b in kw["x"]. Dynamo must read the **kwargs spec
+    # for b. Export keeps its existing rule of preferring a matching named spec.
+    keyword_names = (
+        {
+            p.name
+            for p in sig.parameters.values()
+            if p.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        if respect_keyword_parameter_kinds
+        else None
+    )
+    keyword: dict[str, IntermediateSpec] = {}
+    for name in kwargs:
+        if name in named and (keyword_names is None or name in keyword_names):
+            keyword[name] = named[name]
+        elif name in varkw:
+            keyword[name] = varkw[name]
+        else:
+            keyword[name] = None
+    return positional, keyword
+
+
 def _bind_spec_to_args(
     f: Callable[..., Any],
     args: Any,
@@ -195,108 +304,31 @@ def _bind_spec_to_args(
         # all-None list aligned to the flat input layout.
         return [None] * in_spec.num_leaves, flat_args, in_spec
 
-    params_spec_named_args = params_spec._named_args
-    params_spec_varargs = params_spec._varargs  # may be None
-
-    sig = (
-        inspect.signature(f.forward)
-        if isinstance(f, torch.nn.Module)
-        else inspect.signature(f)
-    )
-    pos_params = list(sig.parameters.values())
-
-    # The signature has up to four param regions, bound from the user's
-    # call as follows (spec lookup in parens):
-    #   1) named-positional: params before `*args`, from args[i] where
-    #      i < varargs_idx            (params_spec_named_args[name])
-    #   2) varargs (`*args`): from args[i] where i >= varargs_idx
-    #                                 (params_spec_varargs[i - varargs_idx])
-    #   3) keyword-named (KEYWORD_ONLY, or pos-or-kw passed by name): from
-    #      kwargs[name]               (params_spec_named_args[name])
-    #   4) var-keyword (`**kwargs`): from kwargs[name]
-    #                                 (params_spec_varkw[name])
-    # Python guarantees the call layout is [positionals][kwargs], so we
-    # walk `args` first (regions 1 + 2), then `kwargs.items()` (regions
-    # 3 + 4, same loop).
-    #
-    # Example: `def forward(self, x, y, *args, **kwargs)` called as
-    # `mod(T1, T2, T3, T4, foo=T5, bar=T6)` → varargs_idx=2;
-    # args[:2]=(T1,T2) named; args[2:]=(T3,T4) varargs; kwargs={foo,bar}.
-
-    # `varargs_idx` is how many positional params come before `*args` in the
-    # signature: the first `varargs_idx` of the caller's positional `args`
-    # bind to those named params, and any extras spill into `*args`. It is
-    # len(pos_params) when there is no `*args`.
-    varargs_idx = len(pos_params)
-    for i, p in enumerate(pos_params):
-        if p.kind is inspect.Parameter.VAR_POSITIONAL:
-            varargs_idx = i
-            break
-
-    # Walk the user's actual call structure.
+    sig = inspect.signature(f.forward if isinstance(f, torch.nn.Module) else f)
+    positional, keyword = _bind_spec_to_call(sig, args, kwargs, params_spec)
     total_leaves = in_spec.num_leaves
-    # out_leaf_specs[i] = leaf-spec for flat_args[i] (None = static); keyed
-    # under "*args" since ModuleToTrace.forward only has a varargs signature.
-    # Built by concatenating each arg's leaf-spec list, in call order (which
-    # matches pytree.tree_flatten((args, kwargs))).
     out_leaf_specs: list[LeafSpec] = []
-
-    # Track which named / **kwargs spec entries get bound; leftovers (typo
-    # or spec for an omitted defaulted param) are rejected below.
-    matched_named_keys: set[str] = set()
-    matched_varkw_keys: set[str] = set()
-
-    # Loop 1: named-positional. Spec keyed by signature param name. A key
-    # present with value None means "explicitly static" — it skips binding
-    # but still counts as matched (not flagged as unmatched below).
-    for i, arg_value in enumerate(args[:varargs_idx]):
-        arg_name = pos_params[i].name
-        if arg_name in params_spec_named_args:
-            matched_named_keys.add(arg_name)
-            user_spec = params_spec_named_args[arg_name]
-        else:
-            user_spec = None
-        out_leaf_specs += _walk_spec(
-            user_spec, arg_value, where=f"shapes_spec[{arg_name!r}]"
+    for (slot, user_spec), arg_value in zip(positional, args):
+        where = (
+            f"shapes_spec[{slot!r}]"
+            if isinstance(slot, str)
+            else f"shapes_spec['*args'][{slot}]"
         )
-
-    # Pad varargs spec to the actual `*args` count (missing tail = static)
-    # so Loop 2 can index uniformly without a bounds check.
-    n_actual_varargs = len(args) - varargs_idx
-    params_spec_varargs = list(params_spec_varargs or [])
-    params_spec_varargs += [None] * max(0, n_actual_varargs - len(params_spec_varargs))
-
-    # Loop 2: varargs. Spec keyed by position within `*args`.
-    for user_idx, arg_value in enumerate(args[varargs_idx:]):
-        user_spec = params_spec_varargs[user_idx]
-        out_leaf_specs += _walk_spec(
-            user_spec, arg_value, where=f"shapes_spec['*args'][{user_idx}]"
-        )
-
-    # Loop 3: kwargs. Spec comes from named_args[name] (kwarg matches a
-    # named param) or varkw[name] (kwarg flows through `**kwargs`).
-    params_spec_varkw = params_spec._varkw  # may be None
+        out_leaf_specs += _walk_spec(user_spec, arg_value, where=where)
     for arg_name, arg_value in kwargs.items():
-        if arg_name in params_spec_named_args:
-            user_spec = params_spec_named_args[arg_name]
-            matched_named_keys.add(arg_name)
-        elif params_spec_varkw is not None and arg_name in params_spec_varkw:
-            user_spec = params_spec_varkw[arg_name]
-            matched_varkw_keys.add(arg_name)
-        else:
-            user_spec = None
         out_leaf_specs += _walk_spec(
-            user_spec, arg_value, where=f"shapes_spec[{arg_name!r}]"
+            keyword[arg_name], arg_value, where=f"shapes_spec[{arg_name!r}]"
         )
 
     # Every named / **kwargs spec entry must bind to a passed argument; a
     # leftover is almost always a typo or a spec for an omitted default.
-    unmatched = set(params_spec_named_args) - matched_named_keys
-    if params_spec_varkw is not None:
-        unmatched |= set(params_spec_varkw) - matched_varkw_keys
+    # A keyword argument uses the named spec when one exists, else **kwargs.
+    named = params_spec._named_args
+    passed = [slot for slot, _ in positional if isinstance(slot, str)] + list(kwargs)
+    unmatched = set(named) - set(passed)
+    if params_spec._varkw is not None:
+        unmatched |= set(params_spec._varkw) - (set(kwargs) - set(named))
     if unmatched:
-        n_named_positional = len(args[:varargs_idx])
-        passed = [p.name for p in pos_params[:n_named_positional]] + list(kwargs)
         raise ValueError(
             f"ParamsSpec has entries {sorted(unmatched)!r} that do not match "
             f"any argument passed to export(). Spec keys must be forward "
