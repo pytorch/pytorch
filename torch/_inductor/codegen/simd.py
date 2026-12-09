@@ -5083,12 +5083,14 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _can_allocate_in_branches(kernels: list[Any]) -> bool:
-        """Versions of a kernel built with different size hints can make different
-        persistent or cooperative reduction choices: one can keep an intermediate in
-        registers while another writes it to memory and reads it back. Either way the
-        buffer is only used inside the kernel, so it is not allocated before the `if`:
-        each version that writes it allocates it in its branch (see
-        ConditionalMultiKernel.branch_buffers).
+        """Whether the versions of a kernel may remove different buffers. Versions
+        built with different size hints can make different persistent or cooperative
+        reduction choices: one can keep an intermediate in registers while another
+        writes it to memory and reads it back. Either way, nothing outside the kernel
+        reads the intermediate, so a version that writes it can allocate it for its
+        own launch only. The int32 version's buffers are allocated before the `if`, as
+        with the flag off; an intermediate that only the int64 version writes is
+        allocated in its branch (see ConditionalMultiKernel.branch_buffers).
 
         That is not done for in-place buffers, whose reuse of an input's storage would
         also have to be redone in the branch. Returns False if the versions differ in
