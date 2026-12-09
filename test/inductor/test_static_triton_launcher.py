@@ -180,33 +180,27 @@ class TestStaticTritonLauncherUnit(TestCase):
         ).load_kernel(0)
 
     @parametrize(
-        "binary,version,is_fbtriton,uses_static_lds",
+        "binary,static_lds,uses_static_lds",
         [
-            ("hsaco", (3, 8), True, False),
-            ("hsaco", (3, 9), False, False),
-            ("hsaco", (3, 9), True, True),
-            ("hsaco", (3, 10), False, True),
-            ("cubin", (3, 9), True, False),
-            ("cubin", (3, 10), False, False),
+            ("hsaco", 135040, True),
+            ("hsaco", 0, False),
+            ("hsaco", None, False),
+            ("cubin", None, False),
         ],
     )
     def test_static_lds_launches_without_dynamic_shared_memory(
-        self, binary, version, is_fbtriton, uses_static_lds
+        self, binary, static_lds, uses_static_lds
     ):
         shared = 135040
-        with (
-            mock.patch(
-                "torch._inductor.runtime.static_triton_launcher.get_triton_version",
-                return_value=version,
-            ),
-            mock.patch(
-                "torch._inductor.runtime.static_triton_launcher.has_fbtriton",
-                return_value=is_fbtriton,
-            ),
-        ):
-            kernel = self._global_scratch_kernel(
-                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
+        code = binary.encode()
+        if static_lds is not None:
+            # An AMD code object's metadata is msgpack: the size follows its key.
+            code += b".group_segment_fixed_size" + (
+                b"\xce" + static_lds.to_bytes(4, "big") if static_lds else b"\x00"
             )
+        kernel = self._global_scratch_kernel(
+            asm={binary: code}, global_scratch_size=0, shared=shared
+        )
         self.assertEqual(kernel.uses_static_lds, uses_static_lds)
         kernel.function = None
         kernel.C_impl = mock.Mock()

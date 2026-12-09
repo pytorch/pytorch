@@ -668,17 +668,15 @@ class TestStandaloneInductor(TestCase):
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
         shared = 135040
-        for device_type, asm, version, expected in [
-            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 10), 0),
-            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 9), shared),
-            ("cuda", {"cubin": b"cubin", "ptx": "ptx"}, (3, 10), shared),
+        # An AMD code object's metadata is msgpack: the size follows its key.
+        static_lds = b".group_segment_fixed_size"
+        for device_type, asm, expected in [
+            ("hip", {"hsaco": static_lds + b"\xce" + shared.to_bytes(4, "big")}, 0),
+            ("hip", {"hsaco": static_lds + b"\x00"}, shared),
+            ("cuda", {"cubin": b"cubin", "ptx": "ptx"}, shared),
         ]:
             with (
-                self.subTest(device_type=device_type, version=version),
-                mock.patch(
-                    "torch._inductor.runtime.triton_heuristics.get_triton_version",
-                    return_value=version,
-                ),
+                self.subTest(device_type=device_type, asm=asm),
                 mock.patch(
                     "torch._inductor.codecache.CudaKernelParamCache.set"
                 ) as cache_set,
