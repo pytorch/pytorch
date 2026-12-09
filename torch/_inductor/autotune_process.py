@@ -657,6 +657,7 @@ class BenchmarkRequest:
         )
         self.cudagraph_unroll = max(1, config.autotune_cudagraph_benchmarking_iters)
         self.cudagraph_cold_cache_input_indices: tuple[int, ...] = ()
+        self.config_pre_start_sleep_us = config.benchmark_pre_start_sleep_us
 
     @contextlib.contextmanager
     def apply_benchmark_config(self):
@@ -664,6 +665,7 @@ class BenchmarkRequest:
         with config.patch(
             max_autotune=self.config_max_autotune,
             autotune_cudagraph_benchmarking=self.config_cudagraph_benchmarking,
+            benchmark_pre_start_sleep_us=self.config_pre_start_sleep_us,
         ):
             yield
 
