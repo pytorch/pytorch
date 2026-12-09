@@ -7792,8 +7792,7 @@ def meta_scaled_mm_v2(
     use_fast_accum: bool = False,
 ):
     # Per-recipe scale validation lives in the C++ TORCH_META_FUNC
-    # (validate_scaled_mm_v2_inputs) and runs in eager; for MXFP6 on CUDA the
-    # torch._native override replaces that kernel and runs the checks itself. This
+    # (validate_scaled_mm_v2_inputs) and runs in eager. This
     # Python meta exists because the structured C++ meta sizes its output via
     # IntArrayRef, which specializes symbolic dims under fake-tensor tracing
     # (breaking mark_dynamic and unbacked symints). Same pattern as meta_mm.
