@@ -230,28 +230,24 @@ def find_pypi_package_version(package: str) -> str | None:
 def find_torch_cuda_toolkit_metadata_version() -> str | None:
     from importlib import metadata
 
+    from packaging.requirements import Requirement
+
     try:
         requirements = metadata.distribution("torch").requires or []
     except metadata.PackageNotFoundError:
         return None
 
     for requirement in requirements:
-        package, _, marker = requirement.partition(";")
-        if not package.strip().lower().startswith("cuda-toolkit"):
+        req = Requirement(requirement)
+        if req.name != "cuda-toolkit":
             continue
         # Linux and Windows may pin different cuda-toolkit versions: only
         # consider the requirement whose environment marker matches this platform.
-        if marker.strip():
-            try:
-                from packaging.markers import Marker
-
-                if not Marker(marker.strip()).evaluate():
-                    continue
-            except ImportError:
-                pass
-        match = re.search(r"==\s*(\d+\.\d+\.\d+)", package)
-        if match:
-            return match.group(1)
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        for spec in req.specifier:
+            if spec.operator == "==":
+                return spec.version
     return None
 
 
