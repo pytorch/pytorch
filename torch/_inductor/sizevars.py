@@ -26,6 +26,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
+    _is_wide_add,
     FloorDiv,
     Max,
     Min,
@@ -684,7 +685,8 @@ class SizeVarAllocator:
         self, numerator: Expr, denominator: Expr | int
     ) -> bool:
         """
-        Return a bool indicating if it is sound to optimize for the numerator being a multiple of the denominator.
+        Return whether the numerator is provably an integer multiple of the denominator.
+        This does not establish ordering, positivity, or a nonzero denominator.
         """
         # Use cheap structural equality, not statically_known_equals —
         # the latter constructs sympy.Eq(wide, wide) which has measurable
@@ -707,15 +709,51 @@ class SizeVarAllocator:
         ):
             return False
 
-        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
-            return gcd != 1 and (
-                gcd == denominator or self.simplify(gcd - denominator) == 0
+        def is_integer_quotient(quotient: sympy.Basic) -> bool:
+            # SymPy can report integer=True for expressions with fractional
+            # coefficients. Do not let that certify a half-multiple as divisible.
+            return quotient.is_integer is True and all(
+                coefficient.q == 1 for coefficient in quotient.atoms(sympy.Rational)
             )
 
-        try:
-            if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
+        quotient = numerator / denominator
+        if is_integer_quotient(quotient):
+            return True
+
+        def gcd_matches_denominator(gcd: sympy.Basic) -> bool:
+            # Check only whether the nontrivial GCD equals denominator or its
+            # negation. Polynomial GCD may normalize H=2048-u to -H.
+            return gcd != 1 and (
+                gcd == denominator
+                or gcd == -denominator
+                or self.simplify(gcd - denominator) == 0
+                or self.simplify(gcd + denominator) == 0
+            )
+
+        def proves_integer_multiple(gcd: sympy.Basic) -> bool:
+            # 1. Check whether the GCD equals denominator or -denominator.
+            # 2. Prove that numerator / denominator is integer.
+            # Together, these prove numerator = k * denominator for an integer k,
+            # not numerator == denominator. Matching the GCD alone is insufficient
+            # because polynomial GCD can also match for a half-multiple like H/2.
+            if not gcd_matches_denominator(gcd):
+                return False
+            # A sum of integer multiples is an integer multiple. Check each term
+            # cheaply before considering polynomial cancellation of the whole sum.
+            if all(
+                is_integer_quotient(term / denominator)
+                for term in sympy.Add.make_args(numerator)
+            ):
                 return True
-            if gcd_covers_denominator(safe_gcd(numerator, denominator)):
+            # Avoid expensive cancellation for unresolved sums with many terms.
+            if _is_wide_add(numerator) or _is_wide_add(denominator):
+                return False
+            return is_integer_quotient(sympy.cancel(quotient))
+
+        try:
+            if proves_integer_multiple(simple_floordiv_gcd(numerator, denominator)):
+                return True
+            if proves_integer_multiple(safe_gcd(numerator, denominator)):
                 return True
         except sympy.PolynomialError:
             pass
