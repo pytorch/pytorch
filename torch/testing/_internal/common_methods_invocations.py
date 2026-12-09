@@ -725,6 +725,19 @@ def sample_inputs_equal(op, device, dtype, requires_grad, **kwargs):
             yield SampleInput(lhs, args=(lhs.clone().detach_(),))
 
 
+def error_inputs_equal(op_info, device, **kwargs):
+    if torch.device(device).type == "cpu":
+        return
+    # Shape mismatch and empty inputs must not short-circuit the device check,
+    # and 0-dim CPU tensors are not exempt from it (unlike in TensorIterator ops)
+    err_msg = "same device|not on the expected device"
+    for lhs_shape, rhs_shape in (((S,), (S,)), ((S,), (M,)), ((S, S), (S,)), ((0,), (0,)), ((), ())):
+        lhs = make_tensor(lhs_shape, device=device, dtype=torch.float32)
+        rhs = make_tensor(rhs_shape, device="cpu", dtype=torch.float32)
+        yield ErrorInput(SampleInput(lhs, args=(rhs,)), error_regex=err_msg)
+        yield ErrorInput(SampleInput(rhs, args=(lhs,)), error_regex=err_msg)
+
+
 def sample_inputs_jiterator(op, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
 
@@ -3231,11 +3244,9 @@ def error_inputs_aminmax_amax_amin(op_info, device, **kwargs):
                          error_type=ValueError, error_regex="must not overlap")
 
     # Error Inputs for functions to raise an error on specified zero'd dimension as reduction dim
-    err_msg3 = "reduction"
-    # FIXME: eager and ref impl throw different types of errors
-    error_type = IndexError if 'refs' not in op_info.name else RuntimeError
+    err_msg3 = "Expected reduction dim"
     yield ErrorInput(SampleInput(torch.rand(shape, device=device), kwargs={'dim': 1}),
-                     error_type=error_type, error_regex=err_msg3)
+                     error_type=IndexError, error_regex=err_msg3)
 
 def sample_inputs_aminmax(op_info, device, dtype, requires_grad, **kwargs):
     test_cases: tuple[tuple, dict] = (  # type: ignore[assignment]
@@ -7797,11 +7808,9 @@ def sample_inputs_frexp(op_info, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_isin(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    # isin has two paths based on the size of elements and test_elements.
-    # if elements.numel() < 10 * pow(test_elements.numel(), 0.145):
+    # isin brute-forces the first sample and sorts the second
     yield SampleInput(make_arg((L,)), args=(make_arg((S,)),))
-    # else:
-    yield SampleInput(make_arg((S,)), args=(make_arg((L,)),))
+    yield SampleInput(make_arg((4096,)), args=(make_arg((4096,)),))
 
 def sample_inputs_masked_scatter(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
@@ -12369,11 +12378,11 @@ op_db: list[OpInfo] = [
                                     device_type='cuda', dtypes=[torch.cdouble],
                                     active_if=IS_WINDOWS),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestBwdGradients', 'test_fn_grad',
-                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS),
+                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS and not TEST_WITH_ROCM),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestBwdGradients', 'test_method_grad',
-                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS),
+                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS and not TEST_WITH_ROCM),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestBwdGradients', 'test_inplace_grad',
-                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS),
+                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS and not TEST_WITH_ROCM),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestFwdGradients', 'test_forward_mode_AD',
                                     dtypes=[torch.cdouble], active_if=IS_WINDOWS),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestFwdGradients', 'test_inplace_forward_mode_AD',
@@ -13967,6 +13976,7 @@ op_db: list[OpInfo] = [
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32, torch.int8, torch.bool),
            ref=lambda input, other: (input == other).all(),
            sample_inputs_func=sample_inputs_equal,
+           error_inputs_func=error_inputs_equal,
            supports_autograd=False,
            supports_tracing=False,
            ),
@@ -22332,6 +22342,11 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                          "test_noncontiguous_samples", device_type="mps"),
             DecorateInfo(unittest.expectedFailure, "TestCommon",
                          "test_variant_consistency_eager", device_type="mps"),
+            # The clang-cl CPU kernel does not fuse the coordinate unnormalize into an FMA
+            # (GCC and the GPU kernel do), so one coordinate differs by 1 ulp; bicubic on the
+            # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
+            DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-2, rtol=1e-3)}), "TestCommon",
+                         "test_compare_cpu", device_type="cuda", active_if=IS_WINDOWS and TEST_WITH_ROCM),
        )),
     # TODO: delete this OpInfo once we add meta support for grid_sampler_3d
     OpInfo(
@@ -22341,15 +22356,13 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
         sample_inputs_func=sample_inputs_grid_sampler_2d,
         supports_forward_ad=True,
         supports_gradgrad=True,
-        gradcheck_nondet_tol=1e-15,
+        gradcheck_nondet_tol=GRADCHECK_NONDET_TOL,
         skips=(
             DecorateInfo(slowTest, 'TestDecomp', 'test_comprehensive', dtypes=(torch.float32, torch.float64),
                          active_if=IS_WINDOWS),
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=2e-5, rtol=2e-6),
                                             torch.float16: tol(atol=5e-3, rtol=4e-3)}),
                          "TestConsistency", "test_output_grad_match", device_type="mps"),
-            # https://github.com/pytorch/pytorch/issues/131079
-            DecorateInfo(unittest.skip, "TestBwdGradients", "test_fn_grad", device_type="cuda", dtypes=(torch.float64,), active_if=TEST_WITH_ROCM or TEST_WITH_TORCHINDUCTOR),
             # https://github.com/pytorch/pytorch/issues/179743
             DecorateInfo(unittest.skip, "TestJit", "test_variant_consistency_jit", device_type="cuda", dtypes=(torch.float32,), active_if=IS_LINUX),
             DecorateInfo(unittest.skip, "TestBwdGradients", "test_fn_gradgrad", device_type="xpu"),

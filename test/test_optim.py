@@ -916,6 +916,59 @@ class TestOptimRenewed(TestCase):
     def test_foreach_matches_forloop(self, device, dtype, optim_info):
         self._test_derived_optimizers(device, dtype, optim_info, "foreach")
 
+    @parametrize(
+        "shape",
+        [(4, 4), (4,)],
+        name_fn=lambda shape: "factored" if len(shape) > 1 else "unfactored",
+    )
+    def test_adafactor_default_eps1_mixed_dtype_param_group(self, device, shape):
+        # Values are chosen so a wrong eps1 at either clamp site changes the
+        # result, and so the bf16 parameter actually moves (ulp near 1 is 2^-7).
+        # lr=1 and a large d keep the update unclipped.
+        # grad=1e-3 (between fp32 eps and bf16 eps) exercises the final eps1^2
+        # clamp on every variant and both clamps on the fp32 factored path.
+        # grad=5e-2, factored only, makes the bf16 row-mean clamp visible;
+        # at 1e-3 the final bf16 eps clamp would hide a mistake there.
+        def step(param_dtypes, foreach, grad_val, eps=(None, 1e-3)):
+            params = [
+                torch.ones(shape, device=device, dtype=dt, requires_grad=True)
+                for dt in param_dtypes
+            ]
+            for p in params:
+                p.grad = torch.full_like(p, grad_val)
+            torch.optim.Adafactor(
+                params, lr=1.0, d=1e6, eps=eps, foreach=foreach
+            ).step()
+            return {p.dtype: p.detach() for p in params}
+
+        # eps1 defaults to the eps of each param dtype, so sharing a param group
+        # must give the same result as optimizing each dtype on its own.
+        dtypes = (torch.bfloat16, torch.float32)
+        grad_vals = (1e-3, 5e-2) if len(shape) > 1 else (1e-3,)
+        for grad_val in grad_vals:
+            expected = {}
+            for dt in dtypes:
+                expected.update(step([dt], foreach=False, grad_val=grad_val))
+            # The reference for each dtype must change if it gets the other dtype's eps1
+            for dt, other in zip(dtypes, reversed(dtypes), strict=True):
+                wrong_eps = step(
+                    [dt],
+                    foreach=False,
+                    grad_val=grad_val,
+                    eps=(torch.finfo(other).eps, 1e-3),
+                )
+                self.assertNotEqual(wrong_eps[dt], expected[dt])
+
+            for param_dtypes in (
+                [torch.bfloat16, torch.float32],
+                [torch.float32, torch.bfloat16],
+            ):
+                forloop = step(param_dtypes, foreach=False, grad_val=grad_val)
+                foreach = step(param_dtypes, foreach=True, grad_val=grad_val)
+                for dt in param_dtypes:
+                    self.assertEqual(forloop[dt], expected[dt], atol=0, rtol=0)
+                    self.assertEqual(foreach[dt], forloop[dt])
+
     @onlyAccelerator
     @skipMPS
     @deviceCountAtLeast(2)
