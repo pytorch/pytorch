@@ -6,6 +6,8 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, nvvm, vector
 from cutlass.cutlass_dsl import dsl_user_op, T
 
+from torch._vendor.quack.blockscaled.quantize_utils import QUANT_DTYPE_MAX
+
 
 def _ceil_div(
     num: int | cutlass.Int32 | cutlass.Int64,
@@ -313,10 +315,10 @@ def _blockscaled_quantize_group(
         )
 
     if cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN):
-        reciprocal, scale = _e8m0(amax, 6.0)
+        reciprocal, scale = _e8m0(amax, QUANT_DTYPE_MAX[qdata_dtype])
         qdata = _quantize_fp4_rtne(values, reciprocal, value_count)
     else:
-        reciprocal, scale = _e8m0(amax, 448.0)
+        reciprocal, scale = _e8m0(amax, QUANT_DTYPE_MAX[qdata_dtype])
         qdata = (values * reciprocal).to(cutlass.Float8E4M3FN)
     return qdata, scale
 
