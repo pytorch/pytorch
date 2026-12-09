@@ -4,6 +4,7 @@ import contextlib
 import functools
 import re
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 import torch.utils._pytree as pytree
 from torch import nn
 from torch._dynamo.testing import CompileCounterWithBackend
-from torch._dynamo.utils import same
+from torch._dynamo.utils import counters, same
 from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
@@ -24,8 +25,16 @@ from torch._inductor.codegen.triton import (
     FixedTritonConfig,
     TritonScheduling,
 )
-from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
-from torch._inductor.runtime.triton_heuristics import persistent_reduction
+from torch._inductor.runtime.hints import (
+    DeviceProperties,
+    HeuristicType,
+    TRITON_MAX_MIX_ORDER_XBLOCK,
+)
+from torch._inductor.runtime.triton_heuristics import (
+    CachingAutotuner,
+    Config,
+    persistent_reduction,
+)
 from torch._inductor.scheduler import (
     BaseScheduling,
     FusedMixOrderReductions,
@@ -33,6 +42,7 @@ from torch._inductor.scheduler import (
     SchedulerNode,
 )
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.triton_bundler import TritonBundler
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM80OrLater
@@ -3246,6 +3256,149 @@ class MixOrderReductionHeuristicTest(TestBase):
                 configs = gen_configs(rnumel, rsplit_size, 16)
                 self.assertEqual(configs[: len(base)], base)
                 self.assertEqual(configs[len(base) :], [(s, 1, 2) for s in steps])
+
+    def test_unpipeline_low_occupancy(self):
+        """A pipelined mix-order config that fits fewer than 2 CTAs, or under a
+        quarter of an SM's threads, gets a NUM_STAGES=1 twin (half the warps if
+        only that fits 2 CTAs). The twin replaces it if it fits more CTAs, else
+        both are kept to benchmark, the twin first. Resource usage is mocked as compiled on a
+        B200: 64K registers, 2048 threads, 228 KB shared memory per SM."""
+
+        def launcher(config, n_regs, shared, n_spills=0):
+            return SimpleNamespace(
+                config=config, n_regs=n_regs, shared=shared, n_spills=n_spills
+            )
+
+        def run(num_warps, stages, compiled, coordesc=False, kept=(), **attrs):
+            """compiled maps (num_warps, NUM_STAGES) to (n_regs, shared[, n_spills]);
+            kept lists configs already there. Returns the (num_warps, NUM_STAGES)
+            of the configs kept."""
+            tuner = CachingAutotuner.__new__(CachingAutotuner)
+            tuner.fn = SimpleNamespace(__name__="k")
+            tuner.is_mix_order_reduction = True
+            tuner.heuristic_type = HeuristicType.PERSISTENT_REDUCTION
+            tuner.lookup_table_config = False
+            tuner.inductor_meta = {}
+            tuner.autotune_cache_info = {}
+            tuner.deterministic_mode = False
+            tuner.device_props = DeviceProperties(
+                type="cuda",
+                index=0,
+                multi_processor_count=148,
+                cc=100,
+                major=10,
+                regs_per_multiprocessor=65536,
+                max_threads_per_multi_processor=2048,
+                warp_size=32,
+            )
+            for name, value in attrs.items():
+                setattr(tuner, name, value)
+
+            def make_config(num_warps, stages):
+                kwargs = {"XBLOCK": 1, "RSPLIT_SIZE": 16, "NUM_STAGES": stages}
+                return Config(kwargs, num_warps=num_warps, num_stages=1)
+
+            config = make_config(num_warps, stages)
+            config.found_by_coordesc = coordesc
+            configs = [config] + [make_config(w, s) for w, s in kept]
+            tuner.launchers = [
+                launcher(c, *compiled[(c.num_warps, c.kwargs["NUM_STAGES"])])
+                for c in configs
+            ]
+            tuner.compile_results = [SimpleNamespace(config=c) for c in configs]
+            compiles = []
+
+            def make_launcher(result):
+                c = result.config
+                usage = compiled[(c.num_warps, c.kwargs["NUM_STAGES"])]
+                return launcher(c, *usage), None
+
+            interface = SimpleNamespace(
+                get_device_properties=lambda index: SimpleNamespace(
+                    shared_memory_per_multiprocessor=233472
+                ),
+                exchange_device=lambda index: index,
+                maybe_exchange_device=lambda index: index,
+            )
+            with (
+                mock.patch.object(tuner, "get_device_interface", lambda: interface),
+                mock.patch.object(tuner, "_ensure_kernel_loaded", lambda: None),
+                mock.patch.object(
+                    tuner,
+                    "_precompile_config",
+                    lambda c: compiles.append(c) or SimpleNamespace(config=c),
+                ),
+                mock.patch.object(tuner, "_make_launcher", make_launcher),
+                mock.patch.object(tuner, "is_statically_launchable", lambda: True),
+                mock.patch.object(TritonBundler, "put_static_autotuner") as put,
+            ):
+                tuner._unpipeline_low_occupancy_mix_order("key")
+            final = [l.config for l in tuner.launchers]
+            self.assertEqual([r.config for r in tuner.compile_results], final)
+            if final != configs:
+                put.assert_called_once_with("key", tuner)
+            else:
+                put.assert_not_called()
+                self.assertEqual(compiles, [])
+            return [(c.num_warps, c.kwargs["NUM_STAGES"]) for c in final]
+
+        # 13184 x 4096 rows: 160 registers and 128 KB staged fit one 8-warp CTA.
+        # Unpipelined it still fits one at 8 warps (169 registers), two at 4.
+        wide = {(8, 3): (160, 131112), (8, 1): (169, 8192), (4, 1): (255, 4096)}
+        counters.clear()
+        self.assertEqual(run(8, 3, wide), [(4, 1)])
+        self.assertEqual(counters["inductor"]["mix_order_unpipelined"], 1)
+        # Same CTAs either way (deterministic mode keeps num_warps, or 4 warps
+        # spill): benchmark both, the twin first.
+        self.assertEqual(run(8, 3, wide, deterministic_mode=True), [(8, 1), (8, 3)])
+        spills = {**wide, (4, 1): (255, 4096, 8)}
+        self.assertEqual(run(8, 3, spills), [(8, 1), (8, 3)])
+        # One 16-warp CTA with 2 stages; 8 warps would still fit one.
+        wide16 = {(16, 2): (128, 196676), (16, 1): (124, 64), (8, 1): (229, 32)}
+        self.assertEqual(run(16, 2, wide16), [(16, 1), (16, 2)])
+        # A twin kept by an earlier run (e.g. before an FX graph cache save) is
+        # not compiled again.
+        twin = run(16, 2, wide16, kept=[(16, 1)])
+        self.assertEqual(twin, [(16, 2), (16, 1)])
+        # Five 1-warp CTAs are 160 threads; unpipelined fits 8.
+        narrow = {(1, 3): (220, 43040), (1, 1): (237, 0)}
+        self.assertEqual(run(1, 3, narrow), [(1, 1)])
+        # Two 8-warp CTAs fit: pipelining stays.
+        self.assertEqual(run(8, 3, {(8, 3): (128, 114744)}), [(8, 3)])
+        # Pinned, lookup-table, coordesc and cached configs, or the knob off.
+        for case in (
+            dict(heuristic_type=HeuristicType.FIXED),
+            dict(lookup_table_config=True),
+            dict(coordesc=True),
+            dict(autotune_cache_info={"autotune_cache_state": "hit"}),
+            dict(inductor_meta={"dynamic_disable_pipelining": False}),
+        ):
+            with self.subTest(**case):
+                self.assertEqual(run(8, 3, wide, **case), [(8, 3)])
+
+    def test_static_autotuner_saved_again_replaces_entry(self):
+        """A kernel saved for the FX graph cache again after a precompile pass
+        changed it keeps one entry, the latest."""
+        first, second = (
+            SimpleNamespace(
+                inductor_meta={"kernel_name": name},
+                prepare_for_pickle=lambda: None,
+                prepare_for_caching=lambda: None,
+                restore_after_unpickle=lambda old: None,
+            )
+            for name in ("first", "second")
+        )
+        with (
+            inductor_config.patch(use_static_triton_launcher=True),
+            mock.patch.object(TritonBundler, "_static_autotuners", []) as entries,
+        ):
+            TritonBundler.put_static_autotuner("key", first)
+            TritonBundler.put_static_autotuner("other", first)
+            TritonBundler.put_static_autotuner("key", second)
+        self.assertEqual(
+            [(e.cache_key, e.kernel_name) for e in entries],
+            [("other", "first"), ("key", "second")],
+        )
 
 
 @inductor_config.patch(

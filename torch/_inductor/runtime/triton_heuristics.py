@@ -457,6 +457,29 @@ def _combo_has_reduction_subkernel(inductor_meta: InductorMeta) -> bool:
     )
 
 
+def _cuda_blocks_per_sm(
+    n_regs: int | None,
+    shared: int | None,
+    num_warps: int,
+    props: DeviceProperties,
+    smem_per_sm: int,
+) -> int | None:
+    """CTAs of a compiled kernel that fit on one CUDA SM at once, as limited by
+    registers (allocated per warp in units of 256), threads and shared memory
+    (each CTA also reserves 1 KB). None if a count is unknown."""
+    warp_size = props.warp_size
+    regs_per_sm = props.regs_per_multiprocessor
+    threads_per_sm = props.max_threads_per_multi_processor
+    if None in (n_regs, shared, warp_size) or not regs_per_sm or not threads_per_sm:
+        return None
+    regs_per_warp = ceildiv(n_regs * warp_size, 256) * 256
+    return min(
+        regs_per_sm // (regs_per_warp * num_warps),
+        threads_per_sm // (warp_size * num_warps),
+        smem_per_sm // (shared + 1024),
+    )
+
+
 def _could_dynamic_scale_rblock(
     *,
     size_hints: list[int] | None,
@@ -781,6 +804,8 @@ class CachingAutotuner(KernelInterface):
             size_hints, fn, self.inductor_meta, heuristic_type
         )
         self.configs = [cached_config] if cached_config else configs
+        # A config from autotune_lookup_table, which is used as is.
+        self.lookup_table_config = cached_config is not None
 
         self.heuristic_type = heuristic_type
         self.custom_kernel = custom_kernel
@@ -1011,6 +1036,7 @@ class CachingAutotuner(KernelInterface):
             self._precompile_locked(key)
             return
         self._dynamic_scale_rblock()
+        self._unpipeline_low_occupancy_mix_order(key)
 
     def _fall_back_to_tuning(self, e: Exception) -> None:
         # The pinned config fit the GPU it was tuned on; this one may be smaller, which
@@ -1253,6 +1279,133 @@ class CachingAutotuner(KernelInterface):
         for new_config in self._iter_rblock_scale_candidates():
             self.compile_results.append(self._precompile_config(new_config))  # noqa: B909
         self._make_launchers()
+
+    def _unpipeline_low_occupancy_mix_order(self, static_key: str | None) -> None:
+        """Pipelining a mix-order reduction's loop (NUM_STAGES > 1) stages the
+        loop's loads in shared memory. With wide rows, that staging plus the
+        registers the rows take can leave one CTA per SM, where the kernel runs
+        at a fraction of memory bandwidth. A pipelined config that fits fewer
+        than 2 CTAs, or under a quarter of the SM's threads, gets an unpipelined
+        twin, with half the warps if only that fits 2 CTAs. The twin replaces the
+        config if it fits more CTAs; otherwise both are benchmarked, as an
+        unpipelined loop at the same occupancy can be faster or slower."""
+        # B200 sweep of norm-backward mix-order kernels: unpipelining at a CTA
+        # gain won 1.02-2.8x; at equal CTAs it ranged 0.72-3.5x. 2 CTAs of 4
+        # warps beat 1 CTA of 8 by 1.7x, so halving the warps aims for 2 CTAs.
+        props = self.device_props
+        if (
+            not self.is_mix_order_reduction
+            or self.heuristic_type == HeuristicType.FIXED
+            or self.lookup_table_config
+            or not self.inductor_meta.get("dynamic_disable_pipelining", True)
+            or props.type != "cuda"
+            or (
+                self.autotune_cache_info
+                and self.autotune_cache_info.get("autotune_cache_state") == "hit"
+            )
+        ):
+            return
+        smem_per_sm = getattr(
+            self.get_device_interface().get_device_properties(props.index),
+            "shared_memory_per_multiprocessor",
+            None,
+        )
+        if not smem_per_sm:
+            return
+
+        def blocks(launcher: LauncherType) -> int | None:
+            return _cuda_blocks_per_sm(
+                launcher.n_regs,
+                launcher.shared,
+                launcher.config.num_warps,
+                props,
+                smem_per_sm,
+            )
+
+        def compile_variant(
+            config: Config,
+        ) -> tuple[_KernelCompileResult, LauncherType] | None:
+            try:
+                result = self._precompile_config(config)
+            except (OutOfResources, PTXASError):
+                return None
+            launcher, _ = self._make_launcher(result)
+            return None if launcher is None else (result, launcher)
+
+        from torch._dynamo.device_interface import DeviceGuard
+
+        seen = OrderedSet(triton_config_to_hashable(l.config) for l in self.launchers)
+        changed = False
+        device = _resolve_load_device(props.index, props.type)
+        with DeviceGuard(self.get_device_interface(), device):
+            for i, launcher in enumerate(list(self.launchers)):
+                config = launcher.config
+                n = blocks(launcher)
+                if (
+                    config.kwargs.get("NUM_STAGES", 1) <= 1
+                    or getattr(config, "found_by_coordesc", False)
+                    or n is None
+                    or (
+                        n >= 2
+                        and n * config.num_warps * props.warp_size
+                        >= props.max_threads_per_multi_processor // 4
+                    )
+                ):
+                    continue
+                self._ensure_kernel_loaded()
+                unpipelined = copy.deepcopy(config)
+                unpipelined.num_stages = 1
+                unpipelined.kwargs["NUM_STAGES"] = 1
+                if hasattr(config, "extra_options"):
+                    unpipelined.extra_options = config.extra_options
+                # Kept from an earlier run of this pass, e.g. before an FX graph
+                # cache save: nothing to compile.
+                if triton_config_to_hashable(unpipelined) in seen:
+                    continue
+                choice = compile_variant(unpipelined)
+                if choice is None:
+                    continue
+                # Like RBLOCK tuning, a num_warps change moves the reduction
+                # order, which deterministic mode and strict numerics forbid.
+                if (
+                    (blocks(choice[1]) or 0) < 2
+                    and config.num_warps >= 8
+                    and not self.deterministic_mode
+                    and "strict_reduction_rblock" not in self.inductor_meta
+                ):
+                    halved = copy.deepcopy(unpipelined)
+                    halved.num_warps //= 2
+                    alt = compile_variant(halved)
+                    if alt and (blocks(alt[1]) or 0) >= 2 and not alt[1].n_spills:
+                        choice = alt
+                if triton_config_to_hashable(choice[0].config) in seen:
+                    continue
+                seen.add(triton_config_to_hashable(choice[0].config))
+                # The twin takes the config's place. Without a CTA gain the
+                # config is also kept to benchmark, after the twin, which wins
+                # when benchmarking can't tell them apart (e.g. both spill).
+                keep = (blocks(choice[1]) or 0) <= n
+                for j, result in enumerate(list(self.compile_results)):
+                    if result.config is config:
+                        self.compile_results[j] = choice[0]
+                        if keep:
+                            self.compile_results.append(result)
+                self.launchers[i] = choice[1]
+                if keep:
+                    self.launchers.append(launcher)
+                changed = True
+                counters["inductor"]["mix_order_unpipelined"] += 1
+                log.debug(
+                    "Mix-order kernel %s: %s fits %d CTA(s) per SM, added %s",
+                    self.fn.__name__,
+                    config,
+                    n,
+                    choice[0].config,
+                )
+        # The FX graph cache saved this kernel before this pass; save it again
+        # so a warm load doesn't redo (and recompile) it.
+        if changed and static_key is not None and self.is_statically_launchable():
+            TritonBundler.put_static_autotuner(static_key, self)
 
     def compile_by_disabling_pipelining(self, config):
         self._ensure_kernel_loaded()

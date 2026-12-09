@@ -215,6 +215,9 @@ class TritonBundler:
             new_kernel.prepare_for_caching()
             new_kernel._reload_kernel = None
 
+            # A kernel saved again after a precompile pass changed it replaces
+            # its earlier entry.
+            entries[:] = [entry for entry in entries if entry.cache_key != key]
             entries.append(
                 StaticallyLaunchedAutotuner(
                     key,
