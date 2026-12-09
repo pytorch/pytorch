@@ -47,8 +47,7 @@ def _prepare_blockscaled_tma_launch(
 ) -> _PreparedBlockscaledTmaLaunch:
     r"""Allocate output storage for a prevalidated launch plan."""
 
-    pack_factor = 2 if spec.qdata_dtype == torch.float4_e2m1fn_x2 else 1
-    storage_dtype = torch.uint8 if pack_factor == 2 else spec.qdata_dtype
+    pack_factor = spec.pack_factor
     output_m = scale_m = None
     if spec.do_dim_m:
         if spec.s_num_row_blk_m is None:
@@ -63,7 +62,7 @@ def _prepare_blockscaled_tma_launch(
             (spec.B_product, spec.K, spec.M // pack_factor)
             if spec.is_batched
             else (spec.K, spec.M // pack_factor),
-            dtype=storage_dtype,
+            dtype=spec.storage_dtype,
             device=input.device,
         )
         scale_m = torch.empty(
@@ -86,7 +85,7 @@ def _prepare_blockscaled_tma_launch(
             (spec.B_product, spec.M, spec.K // pack_factor)
             if spec.is_batched
             else (spec.M, spec.K // pack_factor),
-            dtype=storage_dtype,
+            dtype=spec.storage_dtype,
             device=input.device,
         )
         # Every slot is written by the kernel, so zero-initialization would launch a redundant
@@ -268,7 +267,7 @@ def _blockscaled_tma_impl_on_current_device(
     )
     output_k, output_m = launch.output_k, launch.output_m
     tma_input = input
-    pack_factor = 2 if spec.qdata_dtype == torch.float4_e2m1fn_x2 else 1
+    pack_factor = spec.pack_factor
     if spec.is_batched:
         B0, _, B1, _ = input.shape
         tma_input = input.permute(1, 3, 2, 0)

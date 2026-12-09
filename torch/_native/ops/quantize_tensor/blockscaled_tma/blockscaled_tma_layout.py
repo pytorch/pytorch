@@ -41,6 +41,10 @@ def _layout_ceil_div(num: int, den: int) -> int:
     return num // den + (num % den != 0)
 
 
+def _get_qdata_storage_dtype(qdata_dtype: torch.dtype) -> torch.dtype:
+    return torch.uint8 if qdata_dtype == torch.float4_e2m1fn_x2 else qdata_dtype
+
+
 class _BlockscaledTmaSpec(NamedTuple):
     """Validated, normalized host-side description of one quantization request."""
 
@@ -61,6 +65,14 @@ class _BlockscaledTmaSpec(NamedTuple):
     s_num_col_blk_k: int | None
     s_num_row_blk_m: int | None
     s_num_col_blk_m: int | None
+
+    @property
+    def storage_dtype(self) -> torch.dtype:
+        return _get_qdata_storage_dtype(self.qdata_dtype)
+
+    @property
+    def pack_factor(self) -> int:
+        return 2 if self.qdata_dtype == torch.float4_e2m1fn_x2 else 1
 
 
 def normalize_quantize_dim(dim: object, ndim: int) -> _SingleQuantDim:
@@ -533,7 +545,7 @@ def infer_blockscaled_tma_outputs(
         qdata_dtype=qdata_dtype,
         scaling_algorithm=scaling_algorithm,
     )
-    pack_factor = 2 if qdata_dtype == torch.float4_e2m1fn_x2 else 1
+    pack_factor = spec.pack_factor
     batch = (spec.B_product,) if spec.is_batched else ()
     result_k = result_m = None
     if spec.do_dim_k:
