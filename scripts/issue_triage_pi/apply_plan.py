@@ -9,11 +9,12 @@ explicitly close-enabled umbrella policy may close the issue. Labels are only ev
 requests redact download links using a fixed policy, never a model-written body.
 
 Usage:
-  apply_plan.py <owner/repo> <issue> <plan.json> [--apply] [--replay]
+  apply_plan.py <owner/repo> <issue> <plan.json> [--apply] [--replay] [--backfill]
 
 Without --apply nothing is written (dry run). --replay evaluates the plan
 against the issue as it was before the triage bot acted (labels from before its
-first label event) and compares it with the labels added since.
+first label event) and compares it with the labels added since. --backfill skips
+issues that are no longer open or have acquired a triage exclusion label.
 """
 
 from __future__ import annotations
@@ -114,6 +115,7 @@ class Effects:
     umbrella_action: str = ""
     possible_duplicate: int | None = None
     redact_body: bool = False
+    backfill_skipped: bool = False
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -632,8 +634,41 @@ def redact_external_links(body: str) -> str:
     return redacted.replace("<" + REDACTED_LINK + ">", REDACTED_LINK)
 
 
-def current_reference_effects(repo: str, issue: int, plan: dict) -> Effects:
+def backfill_eligible(issue: dict, *, added_labels: list[str] | None = None) -> bool:
+    excluded_labels = {
+        BOT_TRIAGED,
+        TRIAGE_REVIEW,
+        "triaged",
+        "no automated triage",
+        "fx",
+        "ci: sev",
+        "caffe2",
+        "nnc",
+    }
+    labels = {label["name"].casefold() for label in issue["labels"]}
+    if added_labels:
+        # The final close check runs after this run has posted its own labels.
+        labels.difference_update(
+            label.casefold() for label in added_labels if label.casefold() != "no automated triage"
+        )
+    return (
+        issue["state"] == "open"
+        and not excluded_labels & labels
+        and not any(label.startswith("oncall:") for label in labels)
+    )
+
+
+def current_reference_effects(
+    repo: str,
+    issue: int,
+    plan: dict,
+    *,
+    backfill: bool = False,
+    added_labels: list[str] | None = None,
+) -> Effects:
     current, comments = fetch_issue(repo, issue, all_comments=True)
+    if backfill and not backfill_eligible(current, added_labels=added_labels):
+        return Effects(backfill_skipped=True)
     return plan_effects(
         plan,
         {label["name"] for label in current["labels"]},
@@ -656,18 +691,23 @@ def post_labels(repo: str, issue: int, labels: list[str]) -> None:
 
 
 def apply_effects(
-    repo: str, issue: int, effects: Effects, *, plan: dict | None = None
+    repo: str, issue: int, effects: Effects, *, plan: dict | None = None, backfill: bool = False
 ) -> Effects:
     """Write only on the source issue; recheck related-issue plans before writes."""
     if plan is not None and ("umbrella" in plan or "possible_duplicate" in plan):
-        effects = current_reference_effects(repo, issue, plan)
+        effects = current_reference_effects(repo, issue, plan, backfill=backfill)
+        if effects.backfill_skipped:
+            return effects
     elif effects.umbrella_action or effects.possible_duplicate is not None:
         raise ValueError(
             "related-issue effects require the plan for trusted revalidation"
         )
     if effects.redact_body:
         # Use the current body, not the model's input snapshot or proposed prose.
-        current = json.loads(gh_api([f"repos/{repo}/issues/{issue}"]))["body"] or ""
+        latest = json.loads(gh_api([f"repos/{repo}/issues/{issue}"]))
+        if backfill and not backfill_eligible(latest):
+            return Effects(backfill_skipped=True)
+        current = latest["body"] or ""
         redacted = redact_external_links(current)
         if redacted != current:
             gh_api(
@@ -696,7 +736,13 @@ def apply_effects(
     if effects.close and effects.umbrella_action:
         if plan is None:
             raise ValueError("umbrella closure requires a plan")
-        checked = current_reference_effects(repo, issue, plan)
+        checked = current_reference_effects(
+            repo, issue, plan, backfill=backfill, added_labels=effects.add_labels
+        )
+        if checked.backfill_skipped:
+            effects.close = False
+            effects.notes.append("umbrella closure skipped: issue is no longer eligible for backfill")
+            return effects
         effects.duplicate_issue_id = checked.duplicate_issue_id
         if not checked.close:
             effects.close = False
@@ -780,6 +826,9 @@ def main() -> int:
         action="store_true",
         help="plan was made on the issue as it was before the triage bot acted",
     )
+    parser.add_argument(
+        "--backfill", action="store_true", help="skip issues already handled or closed"
+    )
     args = parser.parse_args()
 
     plan = json.loads(args.plan.read_text())
@@ -789,6 +838,9 @@ def main() -> int:
     else:
         issue, bot_comments = fetch_issue(args.repo, args.issue)
     current = {label["name"] for label in issue["labels"]}
+    if args.backfill and not backfill_eligible(issue):
+        publish(f"Skipped backfill for #{args.issue}: issue is no longer eligible.")
+        return 0
 
     if args.replay:
         pages = json.loads(
@@ -816,7 +868,12 @@ def main() -> int:
         duplicate_target=fetch_possible_duplicate(args.repo, args.issue, plan),
     )
     if args.apply:
-        effects = apply_effects(args.repo, args.issue, effects, plan=plan)
+        effects = apply_effects(
+            args.repo, args.issue, effects, plan=plan, backfill=args.backfill
+        )
+        if effects.backfill_skipped:
+            publish(f"Skipped backfill for #{args.issue}: issue is no longer eligible.")
+            return 0
 
     labels_after = existing | set(effects.add_labels)
     state_after = (

@@ -9,7 +9,10 @@ from unittest.mock import patch
 
 from apply_plan import (
     CLOSING_TEMPLATES,
+    Effects,
     LABELING_DECISIONS,
+    apply_effects,
+    backfill_eligible,
     labels_before_triage,
     main,
     plan_effects,
@@ -377,6 +380,85 @@ class PlanEffectsTest(unittest.TestCase):
         self.assertEqual(result.comment, TEMPLATES["request_more_info"]["comment"])
         self.assertEqual(result.add_labels, ["bot-triaged"])
         self.assertIn("dropped unknown templates ['anything goes']", result.notes)
+
+
+class BackfillTest(unittest.TestCase):
+    def test_open_issue_without_exclusions_is_eligible(self):
+        self.assertTrue(backfill_eligible({"state": "open", "labels": [{"name": "bug"}]}))
+
+    def test_related_issue_recheck_skips_a_newly_triaged_source_before_writing(self):
+        source = {"state": "open", "labels": [{"name": "triaged"}]}
+        with (
+            patch("apply_plan.fetch_issue", return_value=(source, [])) as fetch,
+            patch("apply_plan.gh_api") as api,
+        ):
+            result = apply_effects(
+                "pytorch/pytorch",
+                123,
+                Effects(comment="would have commented"),
+                plan={"possible_duplicate": 456},
+                backfill=True,
+            )
+        fetch.assert_called_once_with("pytorch/pytorch", 123, all_comments=True)
+        self.assertTrue(result.backfill_skipped)
+        api.assert_not_called()
+
+    def test_umbrella_close_honors_opt_out_added_after_its_own_labels(self):
+        first = {"state": "open", "labels": []}
+        latest = {
+            "state": "open",
+            "labels": [{"name": "bot-triaged"}, {"name": "no automated triage"}],
+        }
+        with (
+            patch("apply_plan.fetch_issue", side_effect=[(first, []), (latest, [])]),
+            patch("apply_plan.fetch_umbrella_target", return_value=None),
+            patch(
+                "apply_plan.plan_effects",
+                return_value=Effects(
+                    add_labels=["bot-triaged"], close=True, umbrella_action="close"
+                ),
+            ),
+            patch("apply_plan.post_labels") as post,
+            patch("apply_plan.gh_api") as api,
+        ):
+            result = apply_effects(
+                "pytorch/pytorch", 123, Effects(), plan={"umbrella": {}}, backfill=True
+            )
+        post.assert_called_once_with("pytorch/pytorch", 123, ["bot-triaged"])
+        self.assertFalse(result.close)
+        api.assert_not_called()
+        latest["labels"].pop()
+        self.assertTrue(backfill_eligible(latest, added_labels=["bot-triaged"]))
+
+    def test_backfill_does_not_apply_to_an_issue_that_is_no_longer_eligible(self):
+        with tempfile.TemporaryDirectory() as temp:
+            plan = Path(temp) / "plan.json"
+            plan.write_text('{"decision": "close_question"}')
+            argv = [
+                "apply_plan.py", "pytorch/pytorch", "123", str(plan), "--apply", "--backfill"
+            ]
+            for state, labels in (
+                ("closed", []),
+                ("open", ["bot-triaged"]),
+                ("open", ["triaged"]),
+                ("open", ["triage review"]),
+                ("open", ["no automated triage"]),
+                ("open", ["oncall: a new queue"]),
+                ("open", ["NNC"]),
+            ):
+                issue = {"state": state, "labels": [{"name": label} for label in labels]}
+                with (
+                    self.subTest(state=state, labels=labels),
+                    patch("sys.argv", argv),
+                    patch("apply_plan.fetch_issue", return_value=(issue, [])),
+                    patch("apply_plan.apply_effects") as apply,
+                    patch("apply_plan.publish") as report,
+                ):
+                    self.assertEqual(main(), 0)
+                    apply.assert_not_called()
+                    report.assert_called_once_with(
+                        "Skipped backfill for #123: issue is no longer eligible."
+                    )
 
 
 class PlanSchemaTest(unittest.TestCase):
