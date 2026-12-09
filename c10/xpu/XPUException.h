@@ -12,6 +12,8 @@
 
 namespace c10::xpu {
 
+inline constexpr int kAsyncSummaryCode = -1;
+
 inline const char* syclErrorName(const std::error_code& code) {
   if (code.category() != sycl::sycl_category()) {
     return "unknown";
@@ -56,6 +58,13 @@ inline const char* syclErrorName(const std::error_code& code) {
     const std::error_code& code,
     const std::string& message,
     c10::SourceLocation location) {
+  if (code.category() == sycl::sycl_category() &&
+      code.value() == kAsyncSummaryCode) {
+    throw c10::AcceleratorError(
+        location,
+        static_cast<int32_t>(code.value()),
+        std::string("SYCL exception: ") + message);
+  }
   throw c10::AcceleratorError(
       location,
       static_cast<int32_t>(code.value()),
@@ -84,18 +93,12 @@ static inline sycl::async_handler asyncHandler =
       if (el.size() == 0) {
         return;
       }
-      std::error_code primary_code;
-      bool has_primary_code = false;
       std::size_t error_index = 0;
       for (const auto& error_ptr : el) {
         ++error_index;
         try {
           std::rethrow_exception(error_ptr);
         } catch (const sycl::exception& error) {
-          if (!has_primary_code) {
-            primary_code = error.code();
-            has_primary_code = true;
-          }
           TORCH_WARN(
               "Asynchronous SYCL error [",
               error_index,
@@ -112,11 +115,9 @@ static inline sycl::async_handler asyncHandler =
         }
       }
       throw sycl::exception(
-          primary_code,
+          std::error_code(kAsyncSummaryCode, sycl::sycl_category()),
           c10::str(
-              el.size(),
-              el.size() == 1 ? " asynchronous SYCL error was reported. "
-                     : " asynchronous SYCL errors were reported. ",
+              el.size(), " asynchronous SYCL errors were reported. ",
               "See preceding warnings for details."));
     };
 

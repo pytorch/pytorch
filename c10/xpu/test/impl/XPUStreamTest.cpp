@@ -80,22 +80,18 @@ TEST(XPUStreamTest, AsyncStreamErrorTranslation) {
   stream.queue().submit([original](sycl::handler& handler) {
     handler.host_task([original] { throw original; });
   });
+  const auto line = __LINE__ + 2;
   try {
-    stream.synchronize();
+    C10_XPU_CHECK(stream.synchronize());
     FAIL() << "Expected AcceleratorError";
   } catch (const c10::AcceleratorError& error) {
-    EXPECT_EQ(error.get_error_code(), code.value());
+    EXPECT_EQ(error.get_error_code(), c10::xpu::kAsyncSummaryCode);
     EXPECT_EQ(
         std::string(error.what_without_backtrace()),
-        c10::str(
-            "SYCL exception [",
-            code.category().name(),
-            ":runtime(",
-            code.value(),
-            ")]: 1 asynchronous SYCL error was reported. "
-            "See preceding warnings for details."));
+        "SYCL exception: 1 asynchronous SYCL errors were reported. "
+        "See preceding warnings for details.");
     EXPECT_NE(
-        std::string(error.what()).find("Exception raised from synchronize"),
+        std::string(error.what()).find(c10::str(__FILE__, ':', line)),
         std::string::npos);
   }
   EXPECT_NO_THROW(stream.synchronize());
