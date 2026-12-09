@@ -287,7 +287,7 @@ def no_graph(
                     f"`{_name(fn)}` must be called on the breakable_graph capture "
                     "stream."
                 )
-            leaves = torch.utils._pytree.tree_leaves((args, kwargs))
+            leaves, spec = torch.utils._pytree.tree_flatten((args, kwargs))
             # Replay aliases only preserve plain strided tensors.
             for leaf in leaves:
                 if (
@@ -309,16 +309,14 @@ def no_graph(
                     "breaks are not differentiable. Detach it or call under "
                     "torch.no_grad()."
                 )
+            # Record what was checked, before on_capture can change it.
+            leaves = [_ReplayTensor(x) if _is_cuda_tensor(x) else x for x in leaves]
 
             # Any error between segments fails the capture, even if caught.
             try:
                 ctx._end_segment()
-
                 if on_capture is not None:
                     _call_returning_none(on_capture, args, kwargs)
-
-                leaves, spec = torch.utils._pytree.tree_flatten((args, kwargs))
-                leaves = [_ReplayTensor(x) if _is_cuda_tensor(x) else x for x in leaves]
                 ctx._insert_eager(fn, leaves, spec)
                 if ctx._debug_log is not None:
                     ctx._debug_log.debug("graph break at %s", _name(fn))
@@ -456,9 +454,8 @@ class breakable_graph:
             :class:`torch.cuda.graph`, e.g. ``other.pool()``. Defaults to a new
             pool.
         stream (optional): Capture stream, as in :class:`torch.cuda.graph`.
-        capture_error_mode, enable_annotations, annotation_config,
-            check_input_liveness (optional): As in :class:`torch.cuda.graph`,
-            applied to each segment.
+        capture_error_mode, enable_annotations, annotation_config, check_input_liveness (optional):
+            As in :class:`torch.cuda.graph`, applied to each segment.
 
     Examples::
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
@@ -544,6 +541,8 @@ class breakable_graph:
             if graph_ctx is None or g is None:
                 raise AssertionError("expected an active CUDA graph segment")
             graph_ctx.__exit__(None, None, None)
+            if self._capture_pool is None:
+                self._capture_pool = g.pool()
         except torch.AcceleratorError as e:
             if getattr(e, "error_code", None) != _STREAM_CAPTURE_UNJOINED_ERROR:
                 raise
@@ -597,9 +596,8 @@ class breakable_graph:
                     device_index=capture_stream.device_index,
                     device_type=capture_stream.device_type,
                 )
-            self._capture_pool = (
-                self._pool if self._pool is not None else torch.cuda.graph_pool_handle()
-            )
+            # Without pool=, the first segment creates the pool.
+            self._capture_pool = self._pool
             self._capture_stream = capture_stream
             self._owner_thread = threading.get_ident()
             self._debug_log = _debug_logger()
