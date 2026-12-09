@@ -6223,7 +6223,7 @@ def normalize(
     input: Tensor,
     p: float = 2.0,
     dim: int = 1,
-    eps: float | None = None,
+    eps: float = 1e-12,
     out: Tensor | None = None,
 ) -> Tensor:
     r"""Perform :math:`L_p` normalization of inputs over specified dimension.
@@ -6240,10 +6240,7 @@ def normalize(
         input: input tensor of any shape
         p (float): the exponent value in the norm formulation. Default: 2
         dim (int or tuple of ints): the dimension to reduce. Default: 1
-        eps (float, optional): small value to avoid division by zero. If not specified,
-            uses the machine epsilon of the norm's dtype, ``torch.finfo(dtype).eps``.
-            The norm's dtype can differ from the input's, e.g. it is real for complex
-            inputs and float32 under CUDA or XPU autocast. Default: ``None``
+        eps (float): small value to avoid division by zero. Default: 1e-12
         out (Tensor, optional): the output tensor. If :attr:`out` is used, this
                                 operation won't be differentiable.
     """
@@ -6251,14 +6248,11 @@ def normalize(
         return handle_torch_function(
             normalize, (input, out), input, p=p, dim=dim, eps=eps, out=out
         )
-    norm = input.norm(p, dim, keepdim=True)
-    if eps is None:
-        eps = torch.finfo(norm.dtype).eps
     if out is None:
-        denom = norm.clamp_min(eps).expand_as(input)
+        denom = input.norm(p, dim, keepdim=True).clamp_min(eps).expand_as(input)
         return input / denom
     else:
-        denom = norm.clamp_min_(eps).expand_as(input)
+        denom = input.norm(p, dim, keepdim=True).clamp_min_(eps).expand_as(input)
         return torch.div(input, denom, out=out)
 
 
@@ -6578,8 +6572,8 @@ scaled_dot_product_attention = _add_docstr(
             - `Memory-Efficient Attention`_
             - A PyTorch implementation defined in C++ matching the above formulation
 
-        The function may call optimized kernels for improved performance when using the CUDA backend.
-        For all other backends, the PyTorch implementation will be used.
+        The function may call optimized kernels for improved performance when using the CUDA, XPU, CPU or MPS backends,
+        and falls back to the PyTorch implementation otherwise.
 
         All implementations are enabled by default. Scaled dot product attention attempts to automatically select the
         most optimal implementation based on the inputs. In order to provide more fine-grained control over what implementation
@@ -6590,6 +6584,11 @@ scaled_dot_product_attention = _add_docstr(
             - :func:`torch.backends.cuda.enable_flash_sdp`: Globally enables or disables FlashAttention.
             - :func:`torch.backends.cuda.enable_mem_efficient_sdp`: Globally enables or disables  Memory-Efficient Attention.
             - :func:`torch.backends.cuda.enable_math_sdp`: Globally enables or disables  the PyTorch C++ implementation.
+
+        Despite their ``torch.backends.cuda`` namespace, these global toggles also affect CPU, XPU and MPS.
+        CPU only implements FlashAttention and the C++ implementation, and MPS only Memory-Efficient Attention
+        (which also serves FlashAttention requests) and the C++ implementation, so the other toggles have no
+        effect there.
 
         Each of the fused kernels has specific input limitations. If the user requires the use of a specific fused implementation,
         disable the PyTorch C++ implementation using :func:`torch.nn.attention.sdpa_kernel`.
@@ -7654,7 +7653,8 @@ def scaled_addmm(
     matrix with shape ``(mat1.size(0), mat2.size(1))`` and dtype ``float16``, ``bfloat16``, or
     ``float32``. The result has the dtype of ``input``; there is no separate
     output dtype. CUDA recipes are supported when their selected implementation
-    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported.
+    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported. XPU is also
+    supported, with MX and NVFP4 scales in ``SwizzleType.NO_SWIZZLE`` layout.
 
     Args:
         input: Matrix accumulated into the scaled matrix product.
