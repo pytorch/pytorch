@@ -5078,27 +5078,24 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
-    def _version_only_buffers(kernels: list[Any]) -> list[OrderedSet[str]] | None:
+    def _can_allocate_in_branches(kernels: list[Any]) -> bool:
         """Versions of a kernel built with different size hints can make different
         persistent or cooperative reduction choices: one can keep an intermediate in
         registers while another writes it to memory and reads it back. Either way the
-        buffer is only used inside the kernel. Returns, for each version, the buffers
-        it writes that another version does not write. The graph does not allocate
-        them; each version allocates its own right before its launch and frees them
-        right after it (see ConditionalMultiKernel.call_kernel).
+        buffer is only used inside the kernel, so it is not allocated before the `if`:
+        each version that writes it allocates it in its branch (see
+        ConditionalMultiKernel.branch_buffers).
 
-        Returns None if the versions differ in which in-place buffers they remove:
-        the versions are then rebuilt to write the same buffers, see
-        _union_must_keep_buffers."""
+        That is not done for in-place buffers, whose reuse of an input's storage would
+        also have to be redone in the branch. Returns False if the versions differ in
+        which in-place buffers they remove: they are then rebuilt to write the same
+        buffers, see _union_must_keep_buffers."""
         first = kernels[0]
-        if any(
-            k.inplaced_to_remove != first.inplaced_to_remove
-            or k.inplace_update_buffers != first.inplace_update_buffers
+        return all(
+            k.inplaced_to_remove == first.inplaced_to_remove
+            and k.inplace_update_buffers == first.inplace_update_buffers
             for k in kernels[1:]
-        ):
-            return None
-        removed = OrderedSet[str]().union(*(k.removed_buffers for k in kernels))
-        return [removed - k.removed_buffers for k in kernels]
+        )
 
     @staticmethod
     @contextlib.contextmanager
@@ -5126,7 +5123,7 @@ class SIMDScheduling(BaseScheduling):
         """Versions of a kernel built under different hints can make different
         persistent or cooperative reduction choices, and so keep different stored
         buffers (must_keep_buffers) and remove the others. When
-        _version_only_buffers cannot handle that, every version must write the same
+        _can_allocate_in_branches is False, every version must write the same
         buffers. If they remove different ones, return every buffer some version
         keeps, to rebuild the versions that remove one of them; else None."""
         first = kernels[0]
@@ -5228,8 +5225,7 @@ class SIMDScheduling(BaseScheduling):
             )
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
-            version_buffers = self._version_only_buffers([int32_kernel, int64_kernel])
-            if version_buffers is None:
+            if not self._can_allocate_in_branches([int32_kernel, int64_kernel]):
                 keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
                 if keep is not None:
                     # Rebuild only the kernels that remove a buffer in keep; a
@@ -5252,8 +5248,7 @@ class SIMDScheduling(BaseScheduling):
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
                     (sympy.true, int64_kernel),
-                ],
-                version_buffers,
+                ]
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
@@ -5921,8 +5916,7 @@ class SIMDScheduling(BaseScheduling):
             return kernel
 
         kernels = [build(version) for version in versions]
-        version_buffers = self._version_only_buffers(kernels)
-        if version_buffers is None:
+        if not self._can_allocate_in_branches(kernels):
             if (keep := self._union_must_keep_buffers(kernels)) is not None:
                 # The versions removed different buffers. Rebuild each version that
                 # removed a buffer another version keeps, now keeping it, and take the
@@ -5955,8 +5949,7 @@ class SIMDScheduling(BaseScheduling):
             *(k.removed_buffers for k in kernels)
         )
         return src_codes, ConditionalMultiKernel(
-            [(sympy.And(*int32_conditions), kernels[0]), (sympy.true, kernels[1])],
-            version_buffers,
+            [(sympy.And(*int32_conditions), kernels[0]), (sympy.true, kernels[1])]
         )
 
     def _probe_subkernel_heuristic(self, node_info: NodeInfo) -> tuple[list[Any], Any]:
@@ -6419,20 +6412,10 @@ class SIMDScheduling(BaseScheduling):
                 )
 
             kernels = [build(version) for version in versions]
-            sub_kernel_buffers = [
-                self._version_only_buffers([k.sub_kernels[i] for k in kernels])
+            if not all(
+                self._can_allocate_in_branches([k.sub_kernels[i] for k in kernels])
                 for i in range(len(fusion_pns))
-            ]
-            version_buffers: list[OrderedSet[str]] | None = None
-            if all(buffers is not None for buffers in sub_kernel_buffers):
-                # The buffers that only one version writes, over all its sub-kernels.
-                version_buffers = [
-                    OrderedSet[str]().union(
-                        *(buffers[v] for buffers in sub_kernel_buffers if buffers)
-                    )
-                    for v in range(len(versions))
-                ]
-            else:
+            ):
                 keep = [
                     self._union_must_keep_buffers([k.sub_kernels[i] for k in kernels])
                     for i in range(len(fusion_pns))
@@ -6473,8 +6456,7 @@ class SIMDScheduling(BaseScheduling):
                     *(k.sub_kernels[i].removed_buffers for k in kernels)
                 )
             return src_codes, ConditionalMultiKernel(
-                [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])],
-                version_buffers,
+                [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
             )
 
         fused_node_lists = [node.get_nodes() for node in subkernel_nodes]
