@@ -2715,74 +2715,87 @@ def cat(inputs, dim=0):
         has_multi_consumers = any_input_has_multi_consumers()
 
         def has_slice_of_unrealized_pointwise(x) -> bool:
-            # The slice can sit under other views, e.g. split(q)[0].transpose(0, 1).
-            cur = x
+            # Keep fused when an input slices an unrealized Pointwise (e.g. q_norm -> split -> cat):
+            # separate kernels re-read the producer's inputs. Unwrap views to catch e.g. split(q)[0].T.
+            ir_node = x
             has_slice = False
-            while isinstance(cur, (TensorBox, ir.StorageBox, ir.BaseView)):
-                has_slice = has_slice or isinstance(cur, ir.SliceView)
-                cur = cur.data
-            return has_slice and isinstance(cur, ir.Pointwise)
+            while isinstance(ir_node, (TensorBox, ir.StorageBox, ir.BaseView)):
+                has_slice = has_slice or isinstance(ir_node, ir.SliceView)
+                ir_node = ir_node.data
+            return has_slice and isinstance(ir_node, ir.Pointwise)
 
         def has_reduction_consumer() -> bool:
-            # Reductions without torch.Tag.reduction. The online_softmax pass
-            # rewrites softmax and log_softmax into prepare_softmax_online.
+            # Keep fused when a downstream reduction can fuse with pointwise_cat.
+            # These reduction prims lack torch.Tag.reduction (online_softmax
+            # rewrites softmax/log_softmax into prepare_softmax_online).
             untagged_reduction_ops = (
-                prims.prepare_softmax_online.default,
+                inductor_prims.prepare_softmax_online,
                 prims.sum.default,
                 prims.prod.default,
                 prims.xor_sum.default,
             )
 
             # depth < 3 reaches cat -> view -> cast -> pow -> mean (a bf16 RMSNorm).
-            def _leads_to_reduction(node: torch.fx.Node, depth: int = 0) -> bool:
-                if node.op != "call_function" or not isinstance(
-                    node.target, torch._ops.OpOverload
-                ):
+            def leads_to_reduction(node: torch.fx.Node, depth: int = 0) -> bool:
+                if node.op != "call_function":
                     return False
+
+                if node.target is operator.getitem:
+                    return any(leads_to_reduction(user, depth) for user in node.users)
+
+                if not isinstance(node.target, torch._ops.OpOverload):
+                    return False
+
                 if (
                     torch.Tag.reduction in node.target.tags
                     or node.target in untagged_reduction_ops
                 ):
                     return True
-                if depth < 3 and (is_view(node.target) or is_pointwise_use(node)):
-                    return any(_leads_to_reduction(u, depth + 1) for u in node.users)
+
+                if depth < 3 and (
+                    is_view(node.target) or torch.Tag.pointwise in node.target.tags
+                ):
+                    return any(
+                        leads_to_reduction(user, depth + 1) for user in node.users
+                    )
+
                 return False
 
-            return any(_leads_to_reduction(u) for u in V.current_node.users)
+            return any(leads_to_reduction(user) for user in V.current_node.users)
 
         def is_heavy_horizontal_cat() -> bool:
-            # Horizontally fusing heavy Pointwise inputs into a masked pointwise_cat
-            # forces every element of the output to pay the complex branch's masked
-            # loads and register pressure (e.g. partial RoPE cat([nope, rotate(rope)])).
-            # Skip horizontal fusion on large outputs when no input slices an
-            # unrealized Pointwise producer (e.g. training q_norm -> split -> cat
-            # where rsqrt is saved for backward, so recombined is None and splitting
-            # causes both slices to re-read q_norm's inputs) and no consumer is a
-            # reduction (including through view/cast ops).
+            # A masked pointwise_cat makes every output element pay for a heavy
+            # branch (e.g. partial RoPE), so large outputs are faster via ConcatKernel.
+
+            # Fixed cutoff: simple branches have a few ops; heavy ones like RoPE have >= 16.
             MIN_HEAVY_INPUT_OP_COUNT = 16
-            min_split_numel = config.split_heavy_pointwise_cat_min_numel
-            total_numel = functools.reduce(
-                operator.add, (inp.get_numel() for inp in inputs)
-            )
+            min_concat_numel = config.concat_kernel_for_heavy_cat_min_numel
+
             # batch_invariant keeps one kernel structure for every batch size.
+            if min_concat_numel <= 0 or recombined or config.batch_invariant:
+                return False
+
+            total_numel = sum(inp.get_numel() for inp in inputs)
+            if (
+                V.graph.sizevars.optimization_hint(total_numel, fallback=0)
+                < min_concat_numel
+            ):
+                return False
+
             return (
-                min_split_numel > 0
-                and not recombined
-                and not config.batch_invariant
-                and V.graph.sizevars.optimization_hint(total_numel, fallback=0)
-                >= min_split_numel
-                and not has_reduction_consumer()
+                not has_reduction_consumer()
                 and not any(has_slice_of_unrealized_pointwise(inp) for inp in inputs)
                 and any(op_count(inp) >= MIN_HEAVY_INPUT_OP_COUNT for inp in inputs)
             )
 
         horizontal_fuse_cat = (
-            all(should_lower_cat_input(inp) for inp in inputs)
-            and not fusable_reduction
-            and (fuse_pointwise_use or not is_heavy_horizontal_cat())
+            all(should_lower_cat_input(inp) for inp in inputs) and not fusable_reduction
         )
 
-        if not has_multi_consumers and (fuse_pointwise_use or horizontal_fuse_cat):
+        if not has_multi_consumers and (
+            fuse_pointwise_use
+            or (horizontal_fuse_cat and not is_heavy_horizontal_cat())
+        ):
             return pointwise_cat(inputs, dim)
 
     return TensorBox(ir.ConcatKernel.create(inputs, dim))
