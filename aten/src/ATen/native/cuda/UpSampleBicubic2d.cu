@@ -249,10 +249,10 @@ __device__ __forceinline__ void compute_bicubic_output_range(
         : (lo_real + 0.5) / dscale - 0.5;
     if (lo <= static_cast<double>(pad)) {
       min_output = 0;
-    } else if (lo >= static_cast<double>(output_size)) {
+    } else if (lo >= static_cast<double>(output_size) + pad) {
       min_output = output_size;
     } else {
-      min_output = static_cast<int>(std::floor(lo)) - pad;
+      min_output = static_cast<int>(std::floor(lo) - pad);
     }
   }
   if (input_pos == input_size - 1) {
@@ -783,33 +783,43 @@ TORCH_IMPL_FUNC(upsample_bicubic2d_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
-#ifdef USE_ROCM
+#ifndef USE_ROCM
+  // Gather backward is deterministic (zero atomics) and parallelizes across
+  // N*C*H_in*W_in. Always use it in deterministic mode. In default mode, use
+  // it where it beats the atomic scatter:
+  // - fp16/bf16, up to 16x the input area: their atomics are slow.
+  // - fp32/fp64, up to 4x the area and 16x per axis, with >= 64 channels.
+  //   Each scatter thread loops over all N*C planes, so from 64 channels the
+  //   gather wins at every batch size. The gate reads channels only, so the
+  //   batch size never changes the kernel.
+  const double out_h = output_size[0];
+  const double out_w = output_size[1];
+  const double in_h = input_size[2];
+  const double in_w = input_size[3];
+  const double area_ratio = (out_h * out_w) / (in_h * in_w);
+  const bool is_low_prec = grad_output.scalar_type() == at::ScalarType::Half ||
+      grad_output.scalar_type() == at::ScalarType::BFloat16;
+  const bool gather_wins = is_low_prec
+      ? area_ratio <= 16.0
+      : (area_ratio <= 4.0 && out_h <= 16.0 * in_h && out_w <= 16.0 * in_w &&
+         input_size[1] >= 64);
+  if (globalContext().deterministicAlgorithms() || gather_wins) {
+    upsample_bicubic2d_backward_out_cuda_template_gather(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+    return;
+  }
+#endif
   // See Note [Writing Nondeterministic Operations]
   // Nondeterministic because of atomicAdd usage
   globalContext().alertNotDeterministic("upsample_bicubic2d_backward_out_cuda");
   upsample_bicubic2d_backward_out_cuda_template(
-      grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
-#else
-  // Gather backward is deterministic (zero atomics) and parallelizes across
-  // N*C*H_in*W_in. Always use it in deterministic mode; in default mode, use
-  // it when per-thread gather work is bounded and half/bf16 CAS atomics or
-  // multi-channel parallelism favor gather over scatter.
-  const double area_ratio =
-      (static_cast<double>(output_size[0]) * output_size[1]) /
-      std::max(1.0, static_cast<double>(input_size[2]) * input_size[3]);
-  const int64_t nc = input_size[0] * input_size[1];
-  const bool is_low_prec = grad_output.scalar_type() == at::ScalarType::Half ||
-      grad_output.scalar_type() == at::ScalarType::BFloat16;
-  const bool use_gather = globalContext().deterministicAlgorithms() ||
-      (is_low_prec ? area_ratio <= 16.0 : (area_ratio <= 4.0 && nc >= 8));
-  if (use_gather) {
-    upsample_bicubic2d_backward_out_cuda_template_gather(
-        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
-  } else {
-    upsample_bicubic2d_backward_out_cuda_template(
-        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
-  }
-#endif
+      grad_input,
+      grad_output,
+      output_size,
+      input_size,
+      align_corners,
+      scales_h,
+      scales_w);
 }
 
 } // namespace at::native

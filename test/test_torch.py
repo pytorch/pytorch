@@ -1895,6 +1895,50 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(gi_tiny.cpu(), ref_tiny, atol=1e-4, rtol=1e-4)
         self.assertEqual(gi_tiny[0, 0, 3, 3].item(), 30.0)
 
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @largeTensorTest("2GB", "cuda")
+    def test_interpolate_bicubic_backward_wide_row(self, device):
+        # 2^24 + 4 outputs: in float32 the last output's source position rounds past the
+        # last input, so all 4 of its taps clamp there (weight 1). The gather must still
+        # scan that output for the last input pixel.
+        out_w, in_w = 16777220, 83886112
+        grad_output = torch.ones(1, 1, 1, out_w, device=device)
+        args = (grad_output, (1, out_w), (1, 1, 1, in_w), True, None, None)
+        # fp32 with 1 channel runs the scatter in default mode.
+        scatter = torch.ops.aten.upsample_bicubic2d_backward(*args)
+        with DeterministicGuard(True):
+            gather = torch.ops.aten.upsample_bicubic2d_backward(*args)
+        self.assertEqual(gather[0, 0, 0, -1].item(), 1.0)
+        self.assertEqual(gather, scatter, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_deterministic_interpolate_bicubic_large_ratio(self, device):
+        # Up to 1024x the input area, deterministic CUDA runs the native backward.
+        # Past that, interpolate uses the decomposition.
+        from torch._decomp import decompositions
+
+        input = torch.randn(1, 2, 4, 4, device=device, requires_grad=True)
+        cases = [
+            ({"size": (128, 128)}, 0),
+            ({"size": (129, 128)}, 1),
+            ({"scale_factor": 32.0}, 0),
+            ({"scale_factor": (32.0, 33.0)}, 1),
+        ]
+        for kwargs, decomposition_calls in cases:
+            with DeterministicGuard(True), unittest.mock.patch.object(
+                decompositions,
+                "upsample_bicubic2d_vec",
+                wraps=decompositions.upsample_bicubic2d_vec,
+            ) as decomposition:
+                torch.nn.functional.interpolate(
+                    input, mode="bicubic", align_corners=False, **kwargs
+                ).sum().backward()
+            self.assertEqual(decomposition.call_count, decomposition_calls, msg=str(kwargs))
+
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_deterministic_interpolate_bicubic(self, device):
         input = torch.randn(1, 2, 4, 4, device=device, requires_grad=True)

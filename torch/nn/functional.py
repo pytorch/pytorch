@@ -5424,10 +5424,22 @@ def interpolate(  # noqa: F811
             # Select the decomposition during forward so autograd records its
             # deterministic backward. Native CPU, MPS, and non-HIP CUDA
             # backwards are deterministic.
-            if (
+            use_decomposition = (
                 input.device.type not in ("cpu", "mps")
-                and not (input.is_cuda and torch.version.hip is None)
-            ) and torch.are_deterministic_algorithms_enabled():
+                and torch.are_deterministic_algorithms_enabled()
+            )
+            if use_decomposition and input.is_cuda and torch.version.hip is None:
+                # Each CUDA backward thread loops over every output that reads
+                # its input pixel, so past 1024x the input area the
+                # decomposition is faster.
+                if output_size is not None:
+                    output_area = output_size[0] * output_size[1]
+                    input_area = input.size(-2) * input.size(-1)
+                    use_decomposition = output_area > 1024 * input_area
+                else:
+                    # pyrefly: ignore [unsupported-operation]
+                    use_decomposition = scale_factors[0] * scale_factors[1] > 1024
+            if use_decomposition:
                 # The decomposition accumulates through deterministic index_put.
                 # Import it lazily: a top-level import creates a cycle, while a
                 # nested import statement is unsupported by TorchScript.
