@@ -690,7 +690,7 @@ def _patch_nested_region_inductor_config(
     return config.patch(patches)
 
 
-def _propagate_invoke_subgraph_nested_region_config(gm: GraphModule) -> None:
+def _propagate_invoke_subgraph_metadata(gm: GraphModule) -> None:
     # Seed each invoke_subgraph subgraph module's meta from the node meta, which
     # (unlike a GraphModule's meta) survives FX transforms. Re-run at the start of
     # every pass phase because each is an independent entry point that may see a
@@ -700,7 +700,7 @@ def _propagate_invoke_subgraph_nested_region_config(gm: GraphModule) -> None:
         op="call_function", target=torch.ops.higher_order.invoke_subgraph
     ):
         nested_config = node.meta.get("custom", {}).get("nested_region_config")
-        if nested_config is None:
+        if nested_config is None and "captured_mempool" not in node.meta:
             continue
         subgraph_node = node.args[0]
         if (
@@ -711,7 +711,12 @@ def _propagate_invoke_subgraph_nested_region_config(gm: GraphModule) -> None:
             continue
         subgraph = getattr(gm, subgraph_node.target, None)
         if isinstance(subgraph, GraphModule):
-            subgraph.meta.setdefault("nested_region_config", nested_config)
+            if nested_config is not None:
+                subgraph.meta.setdefault("nested_region_config", nested_config)
+            if "captured_mempool" in node.meta:
+                subgraph.meta.setdefault(
+                    "captured_mempool", node.meta["captured_mempool"]
+                )
 
 
 def _recursive_pre_grad_passes(
@@ -723,7 +728,7 @@ def _recursive_pre_grad_passes(
         log_pt2_compile_event=True,
         dynamo_compile_column_us="pre_grad_pass_time_us",
     ):
-        _propagate_invoke_subgraph_nested_region_config(gm)
+        _propagate_invoke_subgraph_metadata(gm)
         with _patch_nested_region_inductor_config(gm):
             if not config.use_pre_grad_passes:
                 return gm
@@ -755,7 +760,7 @@ def _recursive_joint_graph_passes(
         log_pt2_compile_event=True,
         dynamo_compile_column_us="joint_graph_pass_time_us",
     ):
-        _propagate_invoke_subgraph_nested_region_config(gm)
+        _propagate_invoke_subgraph_metadata(gm)
         with _patch_nested_region_inductor_config(gm):
             if not config.use_joint_graph_passes:
                 return gm
@@ -792,7 +797,7 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
         log_pt2_compile_event=True,
         dynamo_compile_column_us="post_grad_pass_time_us",
     ):
-        _propagate_invoke_subgraph_nested_region_config(gm)
+        _propagate_invoke_subgraph_metadata(gm)
         with _patch_nested_region_inductor_config(gm):
             if not config.use_post_grad_passes:
                 # A user-kernel functional HOP (e.g. triton_kernel_wrapper_functional,
@@ -1191,7 +1196,7 @@ def _compile_fx_inner(
             f"inductor can only compile FX graphs which return a tuple/list, but got {gm.graph}"
         )
 
-    _propagate_invoke_subgraph_nested_region_config(gm)
+    _propagate_invoke_subgraph_metadata(gm)
 
     if graph_kwargs.get("cudagraphs") is None:
         graph_kwargs["cudagraphs"] = BoxedBool(config.triton.cudagraphs)
