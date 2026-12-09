@@ -8228,3 +8228,52 @@ def _new_window(
     """
     pg = group or _get_default_group()
     return pg.new_window(tensor)
+
+
+def _new_mem_pool(
+    groups: list[ProcessGroup],
+    *,
+    device: torch.device | str | int | None = None,
+    allocator: "torch._C._cuda_CUDAAllocator | None" = None,
+    symmetric: bool = False,
+) -> "torch.cuda.MemPool":
+    r"""
+    Create a ``torch.cuda.MemPool`` whose segments the backends of ``groups``
+    register for communication. The pool registers each segment with these
+    backends only, both for plain buffers and symmetric windows, outside the
+    caching allocator's mutex. This does not keep other allocations from
+    waiting: a backend's allocator hook can wait for a symmetric registration
+    while it holds that mutex, and then every allocation on the device waits
+    until all ranks have registered.
+
+    With ``symmetric=True``, each segment gets a symmetric window on each group
+    when it is allocated. That is collective: every rank of every group must
+    create the pools in the same order and allocate from each the same sizes
+    in the same order. Backends may require more. Freeing a segment removes
+    its windows, which is local to the rank. Do not use ``record_stream`` on
+    the pool's tensors: it delays block reuse by GPU timing, so ranks could
+    allocate new segments at different points.
+
+    ``groups`` is fixed for the life of the pool. After group membership
+    changes, joining ranks must create matching pools before any rank allocates
+    from them.
+
+    Args:
+        groups (list[ProcessGroup]): The groups whose backends use the pool.
+        device (torch.device, optional): The CUDA device of the pool. If
+            ``None``, the current device is used.
+        allocator (torch._C._cuda_CUDAAllocator, optional): The allocator of
+            the pool's segments, as for ``torch.cuda.MemPool``. If ``None``,
+            the memory allocator that the groups' backends share is used, for
+            example ``ncclMemAlloc`` for NCCL.
+        symmetric (bool, optional): Whether each segment gets a symmetric
+            window on each group. Default: ``False``.
+    """
+    index = torch.cuda._utils._get_device_index(device, optional=True)
+    cuda = torch.device("cuda", index)
+    backends = [get_backend_impl(group, cuda) for group in groups]
+    pool_allocator = torch._C._distributed_c10d._new_registration_allocator(
+        backends, index, allocator, symmetric
+    )
+    with torch.cuda.device(index):
+        return torch.cuda.MemPool(pool_allocator)
