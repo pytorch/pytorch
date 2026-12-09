@@ -1905,7 +1905,6 @@ class Reduction(Loops):
         split_large_outer = (
             preserve_large_outer_hint
             and should_split
-            and config.triton.enable_experimental_large_output_outer_reductions
             and not config.deterministic
             and not config.batch_invariant
             and not torch.are_deterministic_algorithms_enabled()
