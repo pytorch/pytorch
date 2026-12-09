@@ -5041,24 +5041,29 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
-    def _can_allocate_in_branches(kernels: list[Any]) -> bool:
-        """Whether the versions of a kernel may remove different buffers. Versions
-        built with different size hints can make different persistent or cooperative
-        reduction choices: one can keep an intermediate in registers while another
-        writes it to memory and reads it back. Either way, nothing outside the kernel
-        reads the intermediate, so a version that writes it can allocate it for its
-        own launch only. The int32 version's buffers are allocated before the `if`, as
-        with the flag off; an intermediate that only the int64 version writes is
-        allocated in its branch (see ConditionalMultiKernel.branch_buffers).
+    def _same_inplace_updates(kernels: list[Any]) -> bool:
+        """Whether the versions of a kernel make the same in-place updates
+        (inplace_update_buffers: an output written into the storage of an input that
+        is dead after the kernel).
 
-        That is not done for in-place buffers, whose reuse of an input's storage would
-        also have to be redone in the branch. Returns False if the versions differ in
-        which in-place buffers they remove: they are then rebuilt to write the same
-        buffers, see _union_must_keep_buffers."""
+        Versions built with different size hints can make different persistent or
+        cooperative reduction choices, and so store different buffers: one can keep
+        an intermediate in registers while another writes it to memory and reads it
+        back. Nothing outside the kernel reads such an intermediate, so each version
+        keeps its own choice: the wrapper plans the int32 version's memory as with the
+        flag off, and allocates what only the int64 version stores in the int64 branch
+        (see ConditionalMultiKernel.branch_buffers). An in-place output that one
+        version keeps in registers (inplaced_to_remove) needs nothing more: its
+        storage is the input's, which the wrapper allocates for either version.
+
+        The in-place updates themselves are decided per node, not from size hints, so
+        the versions make the same ones. If they did not, one in-place reuse line in
+        the wrapper (`buf1 = buf0; del buf0`) could not serve both: the versions are
+        then rebuilt to write the same buffers (see _union_must_keep_buffers), and
+        _check_same_graph_effects raises if they still differ."""
         first = kernels[0]
         return all(
-            k.inplaced_to_remove == first.inplaced_to_remove
-            and k.inplace_update_buffers == first.inplace_update_buffers
+            k.inplace_update_buffers == first.inplace_update_buffers
             for k in kernels[1:]
         )
 
@@ -5067,7 +5072,7 @@ class SIMDScheduling(BaseScheduling):
         """Versions of a kernel built under different hints can make different
         persistent or cooperative reduction choices, and so keep different stored
         buffers (must_keep_buffers) and remove the others. When
-        _can_allocate_in_branches is False, every version must write the same
+        _same_inplace_updates is False, every version must write the same
         buffers. If they remove different ones, return every buffer some version
         keeps, to rebuild the versions that remove one of them; else None."""
         first = kernels[0]
@@ -5170,7 +5175,7 @@ class SIMDScheduling(BaseScheduling):
             )
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
-            if not self._can_allocate_in_branches([int32_kernel, int64_kernel]):
+            if not self._same_inplace_updates([int32_kernel, int64_kernel]):
                 keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
                 if keep is not None:
                     # Rebuild only the kernels that remove a buffer in keep; a

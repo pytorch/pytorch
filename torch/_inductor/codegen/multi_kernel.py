@@ -659,9 +659,10 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
 
 
 def merge_launch_workspaces(kernel: Any) -> None:
-    """Make the leaf kernels of kernel that one launch can run share one workspace:
-    all of its leaves, except that each choice of a ConditionalMultiKernel keeps its
-    own, which its branch allocates."""
+    """Merge the workspaces of the leaf kernels that one launch of kernel may run,
+    so they share one allocation. In a ConditionalMultiKernel, merge only within
+    each choice: the first choice's workspaces are allocated before the `if`, and a
+    later choice's in its own branch."""
     if isinstance(kernel, ConditionalMultiKernel):
         for choice in kernel.kernels:
             merge_launch_workspaces(choice)
@@ -702,10 +703,10 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
-        # Before the `if`, the wrapper allocates every buffer the first choice stores,
-        # and not the ones it does not store (removed). A later choice that stores one
-        # of those allocates it in its branch, right before its launch, and frees it
-        # right after.
+        # Before the `if`, the wrapper allocates every buffer the first choice stores.
+        # It skips the first choice's removed_buffers, which that choice does not store
+        # to memory. A later choice that stores one of those allocates it in its
+        # branch, right before its launch, and frees it right after.
         removed = self.removed_buffers
         self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
 
@@ -714,6 +715,13 @@ class ConditionalMultiKernel(MultiKernelBase):
         # Buffers not allocated before the `if`: those that the first choice does not
         # store to memory.
         return self.kernels[0].removed_buffers
+
+    @property
+    def inplaced_to_remove(self):
+        # In-place outputs that the first choice does not store to memory. A later
+        # choice can still store one of them: its storage is the input's, which the
+        # wrapper allocates before the `if` either way.
+        return self.kernels[0].inplaced_to_remove
 
     @property
     def kernel_name(self) -> str:
@@ -734,11 +742,13 @@ class ConditionalMultiKernel(MultiKernelBase):
         lines it writes (numel arguments and the launch) for its branch instead of
         adding them to the wrapper. capture_lines() leaves out workspace allocations,
         so they are written here. The first choice's workspaces are allocated before
-        the `if` and freed after it, as for a single kernel, and so are the ones
-        allocated once per graph and kept zeroed (ZERO_PER_GRAPH, e.g. the semaphores
-        of cooperative reductions): in a branch they would be zeroed on every call. A
-        later choice allocates its other workspaces in its branch, right before its
-        launch, and frees them right after.
+        the `if` and freed after it, as for a single kernel. A later choice allocates
+        its other workspaces in its branch, right before its launch, and frees them
+        right after. A workspace allocated once per graph and kept zeroed
+        (ZERO_PER_GRAPH, e.g. the semaphores of cooperative reductions) is shared by
+        every kernel of the graph that uses it: a later choice uses the shared one if
+        the first choice or an earlier kernel allocates it, and else allocates and
+        zeroes it in its branch, so that the first choice does not pay for it.
         """
         from .wrapper import ConditionalKernelDispatchLine
 
@@ -746,6 +756,7 @@ class ConditionalMultiKernel(MultiKernelBase):
             raise AssertionError(f"expected {self.kernel_name}, got {kernel_name}")
         wrapper = V.graph.wrapper_code
         outside: list[WorkspaceArg] = []
+        shared = OrderedSet[str](wrapper.allocated_workspaces)
         branches = []
         for i, ((cond, kernel), buffers) in enumerate(
             zip(self.choices, self.branch_buffers, strict=True)
@@ -758,8 +769,11 @@ class ConditionalMultiKernel(MultiKernelBase):
                 )
             in_branch = []
             for ws in workspaces:
-                if i == 0 or ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH:
+                per_graph = ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH
+                if i == 0 or (per_graph and ws.get_name() in shared):
                     outside.append(ws)
+                    if per_graph:
+                        shared.add(ws.get_name())
                 else:
                     in_branch.append(ws)
             with wrapper.capture_lines() as lines:
@@ -770,7 +784,7 @@ class ConditionalMultiKernel(MultiKernelBase):
                     wrapper.writeline(wrapper.make_buffer_allocation(buffer))
                 for ws in in_branch:
                     wrapper.writeline(wrapper.make_buffer_allocation(ws))
-                    if ws.zero_mode == WorkspaceZeroMode.ZERO_ON_CALL:
+                    if ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED:
                         wrapper.writeline(wrapper.make_zero_buffer(ws.get_name()))
                 kernel.call_kernel(kernel.kernel_name)
                 if names := [*buffers, *(ws.get_name() for ws in in_branch)]:
