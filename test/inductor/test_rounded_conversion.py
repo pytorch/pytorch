@@ -168,12 +168,12 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
                 if torch.device(device).type == "cpu":
                     self.assertIn("c10::convert_with_rounding", code)
 
-    def test_cpu_inputs_taken_by_other_devices(self, device):
-        # CPU inputs that kernels on other devices can take in fall back (also
-        # in CPU-only graphs), as the conversion would need a plan for their
-        # device (float8_e8m0fnu to nearest has none on any GPU): 0-dim tensors
-        # and views of them, which they inline, and values computed from
-        # constants only, which DeviceCopy recomputes on their device.
+    def test_inputs_taken_by_other_devices(self, device):
+        # Inputs that kernels on other devices can take in fall back (on CPU,
+        # also in CPU-only graphs), as the conversion would need a plan for
+        # their device (float8_e8m0fnu to nearest has none on any GPU): 0-dim
+        # CPU tensors and views of them, which they inline, and values computed
+        # from constants only, which DeviceCopy recomputes on their device.
         x = torch.randn(64, device=device)
         s = torch.tensor(0.3, dtype=torch.float64)
         e8m0 = torch.float8_e8m0fnu
@@ -188,7 +188,11 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
             y = (torch.arange(2.0) + 1).to(e8m0, round="to_nearest_even")
             return x[:2] * y.float().to(x.device)
 
-        for fn in (scalar, scalar_view, constant):
+        def device_constant(x, s):
+            y = torch.arange(2.0, device=x.device) + 1
+            return x[:2] * y.to(torch.bfloat16, round="toward_zero")
+
+        for fn in (scalar, scalar_view, constant, device_constant):
             with self.subTest(fn=fn.__name__):
                 actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
                 self.assertIn(FALLBACK, "\n".join(code))

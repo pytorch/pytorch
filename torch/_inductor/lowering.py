@@ -10326,17 +10326,16 @@ def _to_dtype_rounded(
     graph = V.graph
     reads = x.get_read_names()
     # This op's code depends on the device it runs on, so values that kernels on
-    # other devices can take in fall back where those have no code for it:
-    # values computed from graph constants only, which DeviceCopy recomputes on
-    # their device (on the CPU, only the C++ backend has code for any
-    # conversion), and 0-dim CPU tensors and values that read only those (or
-    # constants), which their kernels inline (in CPU-only graphs too).
+    # other devices can take in fall back: values computed from graph constants
+    # only, which DeviceCopy recomputes on their device, and 0-dim CPU tensors
+    # and values that read only those (or constants), which their kernels
+    # inline (in CPU-only graphs too).
     constant = all(r in graph.constants for r in reads)
     if device is not None and is_triton(device):
         from .codegen.triton_utils import rounding_plan
 
         has_plan = rounding_plan(src_dtype, dtype, round, device) is not None
-        supported = has_plan and not (constant and config.cpu_backend != "cpp")
+        supported = has_plan and not constant
     else:
         scalar = len(x.get_size()) == 0 or all(
             graph.is_zero_dim_cpu_buffer(r) or r in graph.constants for r in reads
