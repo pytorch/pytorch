@@ -1274,7 +1274,9 @@ for to_dtype in (False, True):
 def scatter_upon_const_tensor_extra_check(m):
     if not config.optimize_scatter_upon_const_tensor:
         return False
-    full_shape = m.kwargs["shape"]
+    full_shape = [
+        s.meta["val"] if isinstance(s, torch.fx.Node) else s for s in m.kwargs["shape"]
+    ]
     selector = m.kwargs["selector"]
     dim = m.kwargs["dim"]
     if dim < 0:
@@ -1284,25 +1286,37 @@ def scatter_upon_const_tensor_extra_check(m):
     if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
         return False
 
+    # Actually we can support small size larger than 1. It would be a bit
+    # tedious. E.g., we load all the index values (not many) and compare
+    # them with the position in tensor to decide what value to return.
+    # Checked before the sizes below, so a selector this rejects adds no size guard.
+    if not statically_known_true(selector_ft.size(dim) == 1):
+        return False
+
+    # With no output element along dim, nothing would check the indices: eager raises
+    # out of bounds, the where would return an empty tensor.
+    if not statically_known_true(full_shape[dim] > 0):
+        return False
+
     for idx, select_sz, full_sz in zip(
         itertools.count(), selector_ft.shape, full_shape
     ):
         if idx == dim:
             continue
 
+        # Guarding a dynamic size against a static one pins it, which raises under
+        # mark_dynamic.
+        if isinstance(select_sz, int) != isinstance(full_sz, int):
+            return False
+
         # TODO: the pattern can be updated to support the case that index tensor
         # is shorter. But that will need a more complex condition expression
         # especially for multi-dimensional tensors.
         # Skip it for now.
-        if isinstance(full_sz, torch.fx.Node):
-            full_sz = full_sz.meta["val"]
         if not guard_or_false(select_sz >= full_sz):
             return False
 
-    # Actually we can support small size larger than 1. It would be a bit
-    # tedious. E.g., we load all the index values (not many) and compare
-    # them with the position in tensor to decide what value to return.
-    return selector_ft.size(dim) == 1
+    return True
 
 
 @register_graph_pattern(
@@ -1371,11 +1385,13 @@ def scatter_upon_const_tensor(
 
 def scatter_add_upon_zeros_extra_check(m):
     background_val = m.kwargs["background_val"]
-    # Reject bool (False == 0 in Python) and -0.0 (eager keeps -0.0 at untouched slots).
+    # Only a +0 fill. Reject bool (False == 0 in Python), a symbolic fill (an fx Node)
+    # and -0.0 (eager keeps -0.0 at untouched slots).
     if (
-        isinstance(background_val, bool)
+        not isinstance(background_val, (int, float))
+        or isinstance(background_val, bool)
         or background_val != 0
-        or math.copysign(1.0, float(background_val)) < 0
+        or math.copysign(1.0, background_val) < 0
     ):
         return False
 
@@ -1383,19 +1399,6 @@ def scatter_add_upon_zeros_extra_check(m):
     selector_ft = m.kwargs["selector"].meta["val"]
     if src_ft.dim() != selector_ft.dim() or not all(
         statically_known_true(a == b) for a, b in zip(src_ft.shape, selector_ft.shape)
-    ):
-        return False
-
-    # The shared check guards selector sizes against the zeros tensor's sizes.
-    # Guarding a dynamic size against a static one pins it, which raises under mark_dynamic.
-    full_shape = [
-        s.meta["val"] if isinstance(s, torch.fx.Node) else s for s in m.kwargs["shape"]
-    ]
-    dim = m.kwargs["dim"]
-    if full_shape and any(
-        isinstance(select_sz, int) != isinstance(full_sz, int)
-        for idx, (select_sz, full_sz) in enumerate(zip(selector_ft.shape, full_shape))
-        if idx != dim % len(full_shape)
     ):
         return False
 
@@ -1429,7 +1432,11 @@ def scatter_add_upon_zeros(
 
     Example (gather backward):
         scatter_add(zeros[T, V], -1, index[T, 1], grad[T, 1])
-        -> where(index == arange(V), grad, 0)
+        -> 0 + where(index == arange(V), grad, 0)
+
+    TODO: with no consumer to fuse into, the where is slower than zeros + scatter_add
+    (GB300, fp32 [4096, 151936] on dim -1: 0.92x; [151936, 4096] on dim 0: 0.67x).
+    Picking per graph needs to know whether the where fuses, i.e. the scheduler.
     """
     from torch._inductor import metrics
 
@@ -1446,8 +1453,14 @@ def scatter_add_upon_zeros(
         # Gathering selector from the arange returns the same values while keeping
         # scatter_add's out-of-bounds error check.
         selector = torch.gather(indices.expand(shape), dim, selector)
+
+        # Add onto +0.0 as scatter_add does: a -0.0 src gives +0.0, and a NaN src the
+        # device add's NaN.
+        total = torch.zeros((), dtype=src.dtype, device=src.device)
+        total = total + torch.where(selector == indices, src, 0)
+
         # torch.where(mask, bool_src, 0) promotes to int64; cast back to self's dtype.
-        return torch.where(selector == indices, src, 0).to(dtype)
+        return total.to(dtype)
 
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl_fn, [shape, selector, src])
