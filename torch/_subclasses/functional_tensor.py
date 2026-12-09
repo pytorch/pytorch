@@ -6,8 +6,7 @@ import warnings
 import weakref
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager
-from typing import Any, cast, TYPE_CHECKING
-from typing_extensions import Self
+from typing import Any, cast, Self, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -23,7 +22,7 @@ import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import _functionalization_reapply_views_tls as _reapply_views
 from torch._ops import _get_dispatch_mode_pre_dispatch, TorchBindOpOverload
-from torch._subclasses.meta_utils import is_sparse_any
+from torch._subclasses.meta_utils import is_sparse_any, is_sparse_compressed
 from torch.utils._python_dispatch import (
     _detect_infra_mode,
     _disable_infra_mode,
@@ -165,6 +164,7 @@ class FunctionalTensor(torch.Tensor):
             torch.ops.aten.sym_numel.default,
             torch.ops.aten.dim.default,
             torch.ops.prim.device.default,
+            torch.ops.prim.layout.default,
         }
     )
 
@@ -221,7 +221,7 @@ class FunctionalTensor(torch.Tensor):
             elem.requires_grad,  # requires_grad
             None,  # dispatch_sizes_strides_policy
             False,  # dispatch_device
-            False,  # dispatch_layout
+            is_sparse_compressed(elem),  # dispatch_layout
             extra_dispatch_keys,  # _extra_dispatch_keys
             storage_size,  # storage_size
         )
@@ -673,9 +673,7 @@ class FunctionalTensorMode(TorchDispatchMode):
         ):
             input_unwrapped = torch._from_functional_tensor(args[0].elem)
             if (
-                isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                    input_unwrapped, torch._subclasses.FakeTensor
-                )
+                torch._subclasses.fake_tensor.is_python_fake_tensor(input_unwrapped)
                 and input_unwrapped.dispatch_keys is not None
             ):
                 input_dispatch_keys = input_unwrapped.dispatch_keys
@@ -683,8 +681,8 @@ class FunctionalTensorMode(TorchDispatchMode):
                 def preserve_dispatch_keys(out: object) -> None:
                     if isinstance(out, FunctionalTensor):
                         unwrapped = torch._from_functional_tensor(out.elem)
-                        if isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                            unwrapped, torch._subclasses.FakeTensor
+                        if torch._subclasses.fake_tensor.is_python_fake_tensor(
+                            unwrapped
                         ):
                             unwrapped.dispatch_keys = input_dispatch_keys
 

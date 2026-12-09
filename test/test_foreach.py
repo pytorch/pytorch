@@ -13,13 +13,17 @@ from numbers import Number
 import torch
 from torch.testing import make_tensor
 from torch.testing._comparison import default_tolerances
-from torch.testing._internal.common_cuda import _get_torch_cuda_version, SM90OrLater
+from torch.testing._internal.common_cuda import (
+    _get_torch_cuda_version,
+    PLATFORM_SUPPORTS_GROUPED_GEMM,
+)
 from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
     dtypes,
+    dtypesIfCPU,
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
-    onlyCUDA,
     OpDTypes,
     ops,
     skipXPU,
@@ -39,14 +43,15 @@ from torch.testing._internal.common_methods_invocations import (
     foreach_unary_op_db,
 )
 from torch.testing._internal.common_utils import (
+    decorateIf,
     gradcheck,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
     serialTest,
     skipIfNoNvmath,
     skipIfTorchDynamo,
-    TEST_MULTIACCELERATOR,
     TEST_WITH_ROCM,
     TestCase,
 )
@@ -86,15 +91,18 @@ class ForeachFuncWrapper:
         # Some foreach functions don't have in-place implementations.
         self.is_inplace = False if func is None else func.__name__.endswith("_")
 
-    def __call__(self, inputs, is_cuda, expect_fastpath, **kwargs):
+    def __call__(self, inputs, device, expect_fastpath, **kwargs):
         actual = None
         zero_size = kwargs.pop("zero_size", False)
 
         # Skip profiler check for CUDA 12.6, 12.8 as the upgrade makes profiler results flaky
         # https://github.com/pytorch/pytorch/issues/148681. TODO: ADD IT BACK!!!
         skip_profiler_check = _get_torch_cuda_version() in [(12, 6), (12, 8)]
+        # Only CUDA/ROCm expose a reliable fastpath profiler key
+        # (multi_tensor_apply_kernel, or the _foreach_mta_launch marker on
+        # ROCm), so the check below is CUDA-only; other accelerators skip it.
         if (
-            is_cuda
+            "cuda" in device
             and not skip_profiler_check
             and torch.autograd.kineto_available()
             and torch.profiler.ProfilerActivity.CUDA
@@ -166,10 +174,8 @@ def get_transform_func(num_tensors, dtype, device, is_fastpath):
 # note(crcrpar): `zero_size` is `False` unless (dtype, device) == (torch.float32, "cuda")
 # as the pair would go through `multi_tensor_apply_kernel` if inputs are not zero size.
 @unittest.mock.patch.dict(os.environ, {"KINETO_LOG_LEVEL": "5"})
-class TestForeach(TestCase):
-    @property
-    def is_cuda(self):
-        return self.device_type == "cuda"
+class TestForeachDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def _get_funcs(self, op):
         return (
@@ -197,7 +203,8 @@ class TestForeach(TestCase):
             if op.method_variant is not None:
                 wrapped_op(
                     (sample.input, *sample.args),
-                    is_cuda=self.is_cuda,
+                    **sample.kwargs,
+                    device=device,
                     expect_fastpath=True,
                     zero_size=True,
                 )
@@ -206,7 +213,8 @@ class TestForeach(TestCase):
                 with InplaceForeachVersionBumpCheck(self, sample.input):
                     inplace_op(
                         (sample.input, *sample.args),
-                        is_cuda=self.is_cuda,
+                        **sample.kwargs,
+                        device=device,
                         expect_fastpath=True,
                         zero_size=True,
                     )
@@ -248,9 +256,9 @@ class TestForeach(TestCase):
                 with ctxmgr:
                     actual = func(
                         [foreach_input, *sample.args],
-                        self.is_cuda,
-                        expect_fastpath,
                         **sample.kwargs,
+                        device=device,
+                        expect_fastpath=expect_fastpath,
                     )
             except Exception as e:
                 with self.assertRaises(type(e)):
@@ -269,6 +277,7 @@ class TestForeach(TestCase):
         inputs,
         is_fastpath,
         is_inplace,
+        device,
         *,
         alpha,
         scalar_self_arg: bool,
@@ -284,7 +293,7 @@ class TestForeach(TestCase):
                 if op.is_inplace
                 else nullcontext()
             ):
-                actual = op(inputs, self.is_cuda, is_fastpath)
+                actual = op(inputs, device, is_fastpath)
         except RuntimeError as e:
             with self.assertRaisesRegex(type(e), re.escape(str(e).splitlines()[0])):
                 if not scalar_self_arg:
@@ -309,7 +318,7 @@ class TestForeach(TestCase):
                     if op.is_inplace
                     else nullcontext()
                 ):
-                    actual = op(inputs, self.is_cuda, is_fastpath, **op_kwargs)
+                    actual = op(inputs, device, is_fastpath, **op_kwargs)
             except RuntimeError as e:
                 with self.assertRaisesRegex(type(e), re.escape(str(e).splitlines()[0])):
                     ref(ref_inputs, **kwargs)
@@ -353,6 +362,7 @@ class TestForeach(TestCase):
                     [rhs_arg, sample.input],
                     is_fastpath,
                     False,
+                    device,
                     alpha=alpha,
                     scalar_self_arg=True,
                 )
@@ -367,7 +377,7 @@ class TestForeach(TestCase):
                     ref_tensors, ref_rhs_arg = clone(tensors), clone(rhs_arg)
                     sum(
                         wrapped_op(
-                            [rhs_arg, tensors], is_cuda=False, expect_fastpath=False
+                            [rhs_arg, tensors], device="cpu", expect_fastpath=False
                         )
                     ).mean().backward()
                     sum(ref.func(ref_rhs_arg, t) for t in ref_tensors).mean().backward()
@@ -420,6 +430,7 @@ class TestForeach(TestCase):
                         inputs,
                         is_fastpath and not disable_fastpath,
                         is_inplace,
+                        device=device,
                         scalars=tensor_values,
                         **kwargs,
                     )
@@ -429,19 +440,21 @@ class TestForeach(TestCase):
                         inputs,
                         is_fastpath and not disable_fastpath,
                         is_inplace,
+                        device=device,
                         scalars=tensor_values[0],
                         custom_values_err="Expected packed scalar Tensor to be of dimension 1. Got 0 instead.",
                         **kwargs,
                     )
-                    if self.is_cuda:
+                    if device.split(":")[0] not in ("cpu", "meta"):
                         self._pointwise_test(
                             op_,
                             ref_,
                             inputs,
                             is_fastpath and not disable_fastpath,
                             is_inplace,
-                            scalars=tensor_values.cuda(),
-                            custom_values_err="Expected scalars to be on CPU, got cuda:0 instead.",
+                            device=device,
+                            scalars=tensor_values.to(device),
+                            custom_values_err=f"Expected scalars to be on CPU, got {device} instead.",
                             **kwargs,
                         )
                     self._pointwise_test(
@@ -450,6 +463,7 @@ class TestForeach(TestCase):
                         inputs,
                         is_fastpath and not disable_fastpath,
                         is_inplace,
+                        device=device,
                         scalars=tensor_values[:2],
                         custom_values_err=f"Expected length of scalars to match input of length {len(scalars)} but got 2 instead.",
                         **kwargs,
@@ -460,6 +474,7 @@ class TestForeach(TestCase):
                         inputs,
                         is_fastpath and not disable_fastpath,
                         is_inplace,
+                        device=device,
                         scalars=torch.tensor([[0, 1], [2, 3]])[:, 1],
                         custom_values_err="Expected scalars to be contiguous.",
                         **kwargs,
@@ -502,6 +517,7 @@ class TestForeach(TestCase):
                 inputs,
                 is_fastpath and disable_fastpath,
                 is_inplace=False,
+                device=device,
                 scalars=scalars,
                 **kwargs,
             )
@@ -511,6 +527,7 @@ class TestForeach(TestCase):
                 inputs,
                 is_fastpath and disable_fastpath,
                 is_inplace=True,
+                device=device,
                 scalars=scalars,
                 **kwargs,
             )
@@ -522,6 +539,7 @@ class TestForeach(TestCase):
         inputs,
         is_fastpath,
         is_inplace,
+        device,
         *,
         scalars=None,
         custom_values_err=None,
@@ -538,7 +556,7 @@ class TestForeach(TestCase):
                 if is_inplace
                 else nullcontext()
             ):
-                actual = op(inputs, self.is_cuda, is_fastpath, **kwargs)
+                actual = op(inputs, device, is_fastpath, **kwargs)
         except RuntimeError as e:
             with self.assertRaisesRegex(type(e), re.escape(str(e).splitlines()[0])):
                 ref(ref_inputs, **kwargs)
@@ -549,7 +567,7 @@ class TestForeach(TestCase):
             kwargs = kwargs.copy()
             kwargs["value"] = scalars
             try:
-                actual = op(inputs, self.is_cuda, is_fastpath, **kwargs)
+                actual = op(inputs, device, is_fastpath, **kwargs)
             except RuntimeError as e:
                 # Match with error messages from regular non-foreach reference if no
                 # custom error message was provided.
@@ -594,7 +612,9 @@ class TestForeach(TestCase):
         compare_result = tensor + strided_tensor
         foreach_add_check_ = ForeachFuncWrapper(torch.foreach.add)
         out = foreach_add_check_(
-            (left_inputs, right_inputs), is_cuda=self.is_cuda, expect_fastpath=True
+            (left_inputs, right_inputs),
+            device=device,
+            expect_fastpath=True,
         )
         for res in out:
             self.assertEqual(res, compare_result)
@@ -705,9 +725,10 @@ class TestForeach(TestCase):
             foreach_op_(tensors1, tensors2)
 
         # different devices
-        if self.device_type != "cpu" and torch.accelerator.device_count() > 1:
-            tensor1 = torch.zeros(10, 10, device=f"{self.device_type}:0", dtype=dtype)
-            tensor2 = torch.ones(10, 10, device=f"{self.device_type}:1", dtype=dtype)
+        if device.split(":")[0] != "cpu" and torch.accelerator.device_count() > 1:
+            device_type = device.split(":")[0]
+            tensor1 = torch.zeros(10, 10, device=f"{device_type}:0", dtype=dtype)
+            tensor2 = torch.ones(10, 10, device=f"{device_type}:1", dtype=dtype)
             with self.assertRaisesRegex(
                 RuntimeError, "Expected all tensors to be on the same device"
             ):
@@ -724,7 +745,7 @@ class TestForeach(TestCase):
                 ):
                     foreach_op_([tensor1], [tensor2])
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "CUDA/XPU not found")
+    @onlyAccelerator
     @ops(
         filter(lambda op: op.supports_out, foreach_binary_op_db),
         dtypes=OpDTypes.supported,
@@ -742,6 +763,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=False,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -752,6 +774,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=True,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -767,6 +790,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=False,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -777,6 +801,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=True,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -798,6 +823,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=False,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -808,6 +834,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=True,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -825,6 +852,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=False,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -835,6 +863,7 @@ class TestForeach(TestCase):
             inputs,
             is_fastpath=False,
             is_inplace=True,
+            device=device,
             alpha=None,
             scalar_self_arg=False,
         )
@@ -860,7 +889,15 @@ class TestForeach(TestCase):
         )
         op, ref, inplace_op, inplace_ref = self._get_funcs(op)
         self._binary_test(
-            dtype, op, ref, inputs, True, False, alpha=None, scalar_self_arg=False
+            dtype,
+            op,
+            ref,
+            inputs,
+            True,
+            False,
+            device,
+            alpha=None,
+            scalar_self_arg=False,
         )
         self._binary_test(
             dtype,
@@ -869,9 +906,21 @@ class TestForeach(TestCase):
             inputs,
             True,
             True,
+            device,
             alpha=None,
             scalar_self_arg=False,
         )
+
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_foreach_clamp_signed_zero(self, device, dtype):
+        base = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device, dtype=dtype)
+        for bounds in ((0.0, 0.5), (0.0, None), (None, 0.0)):
+            expected = base.clamp(*bounds)
+            (actual,) = torch.foreach.clamp([base], min=bounds[0], max=bounds[1])
+            self.assertEqual(actual.signbit(), expected.signbit())
+            mut = [base.clone()]
+            torch.foreach.clamp_(mut, min=bounds[0], max=bounds[1])
+            self.assertEqual(mut[0].signbit(), expected.signbit())
 
     # note: Below three tests (postfixed with `_tensors_on_different_devices`)
     # checks whether foreach works with lists of tensors on different devices
@@ -894,7 +943,7 @@ class TestForeach(TestCase):
         tensors[1] = tensors[1].to("cpu")
 
         try:
-            actual = method((tensors,), False, False, zero_size=False)
+            actual = method((tensors,), "cpu", False, zero_size=False)
         except RuntimeError as e:
             with self.assertRaisesRegex(type(e), str(e).splitlines()[0]):
                 ref((tensors,))
@@ -908,7 +957,7 @@ class TestForeach(TestCase):
             self.assertIsNone(ref_inplace.func)
         else:
             try:
-                inplace_method((tensors,), False, False, zero_size=False)
+                inplace_method((tensors,), "cpu", False, zero_size=False)
             except RuntimeError as e:
                 with self.assertRaisesRegex(type(e), str(e).splitlines()[0]):
                     ref_inplace((tensors,))
@@ -1033,7 +1082,11 @@ class TestForeach(TestCase):
         self.assertTrue(scaler * scaler * N > max_value)
         fn, ref_fn, *_ = self._get_funcs(op)
         actual = fn(
-            inputs, is_cuda=self.is_cuda, expect_fastpath=True, ord=ord, zero_size=False
+            inputs,
+            device=device,
+            expect_fastpath=True,
+            ord=ord,
+            zero_size=False,
         )
         expect = ref_fn(inputs, ord=ord)
 
@@ -1069,10 +1122,11 @@ class TestForeach(TestCase):
 
     @onlyAccelerator
     @ops(foreach_reduce_op_db, allowed_dtypes=floating_types())
-    @parametrize("use_cuda_graph", (False, True))
+    @parametrize("use_accelerator_graph", (False, True))
     @parametrize("w_empty", (False, True))
-    def test_big_num_tensors(self, device, dtype, op, use_cuda_graph, w_empty):
+    def test_big_num_tensors(self, device, dtype, op, use_accelerator_graph, w_empty):
         # foreach_max cannot handle empty tensors as max requires an identity
+        device_type = torch.device(device).type
         intersperse_empty_tensors = w_empty and op.name != "_foreach_max"
 
         N = 4000
@@ -1101,31 +1155,32 @@ class TestForeach(TestCase):
 
         for ord in ords:
             kwargs = {"ord": ord} if ord else {}
-            if not use_cuda_graph:
+            if use_accelerator_graph:
+                # Verifies multi_tensor_apply's behavior when tensor metadata
+                # doesn't fit in the static kernel argument space.
+                if device_type == "xpu":
+                    g = torch.xpu.XPUGraph()
+                    ctx_mgr = torch.xpu.graph(g)
+                else:
+                    g = torch.cuda.CUDAGraph()
+                    ctx_mgr = torch.cuda.graph(g)
+
+                with ctx_mgr:
+                    actual = fn.func(tensorlist, **kwargs)
+                g.replay()
+            else:
                 actual = fn(
                     inputs=[tensorlist],
-                    is_cuda=self.is_cuda,
+                    device=device,
                     expect_fastpath=True,
                     zero_size=False,
                     **kwargs,
                 )
-            elif "cuda" not in device:
-                self.skipTest("only CUDA support CUDAGraph")
-            else:
-                # When using CUDA graphs and the tensor metadata doesn't fit in
-                # the static kernel argument space, multi_tensor_apply creates
-                # the launch arguments once, uses cudaUserObject_t to tie its
-                # lifetime to the graph, and reuses it throughout replays. This
-                # test verifies multi_tensor_apply's behavior in the scenario.
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
-                    actual = fn.func(tensorlist, **kwargs)
-                g.replay()
             expect = ref_fn(inputs=[tensorlist], **kwargs)
 
             self.assertEqual(expect, actual, equal_nan=True)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.complex128)
     def test_foreach_scalarlist_complex_double_many_tensors(self, device, dtype):
         # Prevent regressions for complex double MTA chunking, see #189827
@@ -1176,9 +1231,63 @@ class TestForeach(TestCase):
         self.assertEqual(
             ref(inputs, **kwargs),
             wrapped_op(
-                inputs, self.is_cuda, not disable_fastpath, zero_size=False, **kwargs
+                inputs,
+                device,
+                not disable_fastpath,
+                zero_size=False,
+                **kwargs,
             ),
         )
+
+    @onlyAccelerator
+    @dtypes(torch.float32, torch.float64)
+    def test_foreach_norm_ragged_chunks(self, device, dtype):
+        # Heavily ragged list stresses the compact per-tensor partial offsets:
+        # tensors span very different chunk counts (kChunkSize == 65536) and
+        # empty tensors are interspersed among the non-empty ones.
+        import math
+
+        chunk = 65536
+        sizes = [chunk * 3 + 7, 1, chunk + 1, 5, chunk * 2, 3, chunk - 1]
+        for out_dtype in (None, torch.float64):
+            for ord in (0, 1, 2, math.inf):
+                tensors = []
+                for i, n in enumerate(sizes):
+                    tensors.append(
+                        make_tensor((n,), dtype=dtype, device=device, low=-1, high=1)
+                    )
+                    if i in (1, 4):
+                        tensors.append(torch.empty(0, dtype=dtype, device=device))
+                if ord == math.inf:
+                    # inf norm has no identity for empty tensors
+                    tensors = [t for t in tensors if t.numel() != 0]
+                kwargs = {"ord": ord}
+                if out_dtype is not None:
+                    kwargs["dtype"] = out_dtype
+                actual = torch._foreach_norm(tensors, **kwargs)
+                expect = [
+                    torch.linalg.vector_norm(
+                        t if out_dtype is None else t.to(out_dtype), ord
+                    )
+                    if t.numel() != 0
+                    else torch.zeros((), dtype=out_dtype or dtype, device=device)
+                    for t in tensors
+                ]
+                self.assertEqual(expect, actual)
+
+    @onlyAccelerator
+    @dtypes(torch.float32, torch.float64, torch.half, torch.bfloat16)
+    def test_foreach_max_ragged_chunks(self, device, dtype):
+        # Heavily ragged list stresses the compact per-tensor partial offsets
+        # for _foreach_max (all tensors must be non-empty for max).
+        chunk = 65536
+        sizes = [chunk * 3 + 7, 1, chunk + 1, 5, chunk * 2, 3, chunk - 1]
+        tensors = [
+            make_tensor((n,), dtype=dtype, device=device, low=-1, high=1) for n in sizes
+        ]
+        actual = torch._foreach_max(tensors)
+        expect = [t.max() for t in tensors]
+        self.assertEqual(expect, actual)
 
     @ops(
         [o for o in foreach_reduce_op_db if o.name == "_foreach_norm"],
@@ -1238,6 +1347,11 @@ class TestForeach(TestCase):
         + foreach_other_op_db,
         dtypes=(torch.float,),
     )
+    @decorateIf(
+        unittest.skip("no in-place op available"),
+        lambda p: torch.device(p["device"]).type in ("cpu", "cuda")
+        and p["op"].inplace_variant is None,
+    )
     def test_inplace_foreach_leaf_check_and_grad_fn(self, device, dtype, op):
         inplace_op = op.inplace_variant
         if inplace_op is None:
@@ -1252,17 +1366,17 @@ class TestForeach(TestCase):
         )
         sample.input[0].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
         sample.input[1].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
 
         _tensors = [
             t.detach().clone().requires_grad_(i == 0)
             for i, t in enumerate(sample.input)
         ]
         tensors = [t.clone() for t in _tensors]
-        inplace_op(tensors, *sample.args)
+        inplace_op(tensors, *sample.args, **sample.kwargs)
         self.assertIsNotNone(tensors[0].grad_fn)
         self.assertIsNone(tensors[1].grad_fn)
 
@@ -1293,7 +1407,7 @@ class TestForeach(TestCase):
         self.assertTrue(all(t.requires_grad for t in sample.input))
         (out1, out2) = func(
             [sample.input, *sample.args],
-            is_cuda=False,
+            device="cpu",
             expect_fastpath=False,
             **sample.kwargs,
         )
@@ -1318,7 +1432,7 @@ class TestForeach(TestCase):
 
             out = func(
                 (sample.input, *sample.args),
-                is_cuda=False,
+                device="cpu",
                 expect_fastpath=False,
                 **sample.kwargs,
             )
@@ -1358,17 +1472,15 @@ class TestForeach(TestCase):
                     sample.args = new_args
             _test(func, sample)
 
-    @unittest.skipIf(not TEST_MULTIACCELERATOR, "multi-GPU not supported")
-    def test_tensors_grouping(self):
+    @onlyAccelerator
+    @deviceCountAtLeast(2)
+    def test_tensors_grouping(self, devices):
         num_tensors_per_list = 10
-        num_devices = torch.accelerator.device_count()
         dtypes = (torch.float16, torch.float32, torch.float64)
         list1 = [
             torch.tensor(
                 i,
-                device=torch.device(
-                    self.device_type, random.randint(0, num_devices - 1)
-                ),
+                device=devices[random.randint(0, len(devices) - 1)],
                 dtype=dtypes[random.randint(0, 2)],
             )
             for i in range(num_tensors_per_list)
@@ -1438,7 +1550,7 @@ class TestForeach(TestCase):
             foreach_addcmul = ForeachFuncWrapper(torch.foreach.addcmul)
             actual_addcmul = foreach_addcmul(
                 [inputs, t1_args, t2_args],
-                is_cuda=self.is_cuda,
+                device=device,
                 expect_fastpath=True,
                 value=alpha,
             )
@@ -1453,7 +1565,7 @@ class TestForeach(TestCase):
                 foreach_addcdiv = ForeachFuncWrapper(torch.foreach.addcdiv)
                 actual_addcdiv = foreach_addcdiv(
                     [inputs, t1_args, t2_args],
-                    is_cuda=self.is_cuda,
+                    device=device,
                     expect_fastpath=True,
                     value=alpha,
                 )
@@ -1468,7 +1580,7 @@ class TestForeach(TestCase):
             foreach_addcmul_inplace = ForeachFuncWrapper(torch.foreach.addcmul_)
             foreach_addcmul_inplace(
                 [inputs_copy, t1_args, t2_args],
-                is_cuda=self.is_cuda,
+                device=device,
                 expect_fastpath=True,
                 value=alpha,
             )
@@ -1479,7 +1591,7 @@ class TestForeach(TestCase):
                 foreach_addcdiv_inplace = ForeachFuncWrapper(torch.foreach.addcdiv_)
                 foreach_addcdiv_inplace(
                     [inputs_copy, t1_args, t2_args],
-                    is_cuda=self.is_cuda,
+                    device=device,
                     expect_fastpath=True,
                     value=alpha,
                 )
@@ -1603,13 +1715,14 @@ class TestForeach(TestCase):
             torch.foreach.add(tensors, torch.tensor([1.0, 1.0], device=device))
 
     @onlyAccelerator
+    @deviceCountAtLeast(2)
     @ops(filter(lambda op: op.name == "_foreach_copy", foreach_binary_op_db))
-    def test_foreach_copy_with_multi_device_inputs(self, device, dtype, op):
+    def test_foreach_copy_with_multi_device_inputs(self, devices, dtype, op):
         foreach_copy_ = op.inplace_variant
         copy_ = op.ref_inplace
         for non_blocking in (False, True):
             for sample in op.sample_inputs(
-                device, dtype, noncontiguous=False, allow_higher_dtype_scalars=True
+                devices[0], dtype, noncontiguous=False, allow_higher_dtype_scalars=True
             ):
                 with torch.no_grad():
                     ref_input = [t.detach().clone() for t in sample.input]
@@ -1617,13 +1730,11 @@ class TestForeach(TestCase):
                 for t, s in zip(ref_input, sample.args[0]):
                     copy_(t, s, non_blocking)
                 self.assertEqual(sample.input, ref_input)
-                if torch.accelerator.device_count() > 1:
-                    device = torch.device(self.device_type, 1)
-                    rhs_tensors = [t.to(device) for t in sample.args[0]]
-                    foreach_copy_(sample.input, rhs_tensors, non_blocking=non_blocking)
-                    for t, s in zip(ref_input, rhs_tensors):
-                        copy_(t, s, non_blocking)
-                    self.assertEqual(ref_input, sample.input)
+                rhs_tensors = [t.to(devices[1]) for t in sample.args[0]]
+                foreach_copy_(sample.input, rhs_tensors, non_blocking=non_blocking)
+                for t, s in zip(ref_input, rhs_tensors):
+                    copy_(t, s, non_blocking)
+                self.assertEqual(ref_input, sample.input)
 
     @onlyAccelerator
     @ops(filter(lambda op: op.name == "_foreach_copy", foreach_binary_op_db))
@@ -1641,7 +1752,7 @@ class TestForeach(TestCase):
                 src_tensors = [t.to(src_dtype) for t in self_tensors]
                 out = foreach_copy_(
                     (self_tensors, src_tensors),
-                    is_cuda=self.is_cuda,
+                    device=device,
                     expect_fastpath=True,
                 )
                 ref_out = [
@@ -1650,6 +1761,24 @@ class TestForeach(TestCase):
                 ]
                 for t, ref_t in zip(out, ref_out):
                     self.assertTrue(torch.equal(t, ref_t))
+
+    def test_foreach_copy_mismatched_list_lengths(self, device):
+        one = [torch.ones(2, device=device)]
+        three = [torch.zeros(2, device=device) for _ in range(3)]
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Tensor lists must have the same number of tensors, got 1 and 3",
+        ):
+            torch.ops.aten._foreach_copy(one, three, False)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Tensor lists must have the same number of tensors, got 3 and 1",
+        ):
+            torch.ops.aten._foreach_copy(three, one, False)
+        with self.assertRaisesRegex(
+            RuntimeError, "Tensor list must have at least one tensor."
+        ):
+            torch.ops.aten._foreach_copy([], [], False)
 
     @onlyAccelerator
     @ops(filter(lambda op: op.name == "_foreach_copy", foreach_binary_op_db))
@@ -1672,7 +1801,7 @@ class TestForeach(TestCase):
             uniform_dst = [torch.empty_like(t) for t in uniform_tensors]
             out = foreach_copy_(
                 (uniform_dst, mixed_tensors),
-                is_cuda=self.is_cuda,
+                device=device,
                 expect_fastpath=False,
             )
             out_ref = [
@@ -1685,7 +1814,7 @@ class TestForeach(TestCase):
             mixed_dst = [torch.empty_like(t) for t in mixed_tensors]
             out = foreach_copy_(
                 (mixed_dst, uniform_tensors),
-                is_cuda=self.is_cuda,
+                device=device,
                 expect_fastpath=False,
             )
             out_ref = [
@@ -1709,11 +1838,78 @@ class TestForeach(TestCase):
         ref_out = torch.empty_like(self_tensor).copy_(src_tensor)
         self.assertEqual(self_tensor, ref_out)
 
+    @onlyAccelerator
+    @dtypes(torch.uint16, torch.uint32, torch.uint64)
+    def test_foreach_copy_barebones_unsigned(self, device, dtype):
+        # The fused kernel doesn't instantiate these, so they take the slow path.
+        dtype_pairs = ((dtype, dtype), (dtype, torch.int64), (torch.float32, dtype))
+        for dst_dtype, src_dtype in dtype_pairs:
+            src = [torch.arange(n, device=device).to(src_dtype) for n in (3, 5)]
+            dst = [torch.zeros(n, device=device, dtype=dst_dtype) for n in (3, 5)]
+            ref = [torch.empty_like(d).copy_(s) for d, s in zip(dst, src)]
+            torch._foreach_copy_(dst, src)
+            self.assertEqual(dst, ref)
+
+    @onlyAccelerator
+    @ops(
+        filter(
+            lambda op: op.name in ("_foreach_add", "_foreach_sub"), foreach_binary_op_db
+        ),
+        dtypes=(torch.float32, torch.float16, torch.bfloat16),
+    )
+    @parametrize("inplace", [False, True])
+    def test_binary_op_list_with_multi_dtypes(self, device, dtype, op, inplace):
+        foreach_op = op.inplace_variant if inplace else op.method_variant
+        ref_op = op.ref_inplace if inplace else op.ref
+        # 17 and 645 elements are not multiples of kILP (scalar path), 192 is
+        # vectorized, and 70000 spans two chunks.
+        sizes = ((17,), (64, 3), (5, 129), (70000,))
+        # Stress CUDA FMA while retaining the existing alpha on other accelerators.
+        alpha = 1 + 2**-23 if torch.device(device).type == "cuda" else 0.5
+        for other_dtype in floating_types_and(torch.half, torch.bfloat16):
+            if other_dtype == dtype:
+                continue
+            dsts = [make_tensor(s, dtype=dtype, device=device) for s in sizes]
+            others = [make_tensor(s, dtype=other_dtype, device=device) for s in sizes]
+            # These FMA residuals remain distinct even after narrowing to fp16.
+            for dst, other in zip(dsts, others):
+                dst.view(-1)[0] = -9 if op.name == "_foreach_add" else 9
+                other.view(-1)[0] = 9
+            ref_inputs = [s.clone() for s in dsts]
+            ref = [ref_op(s, o, alpha=alpha) for s, o in zip(ref_inputs, others)]
+            actual = ForeachFuncWrapper(foreach_op)(
+                (dsts, others),
+                device=device,
+                expect_fastpath=(
+                    other_dtype != torch.float64
+                    and torch.float32 in (dtype, other_dtype)
+                ),
+                alpha=alpha,
+            )
+            self.assertEqual(actual, ref, atol=0, rtol=0)
+            if not inplace:
+                self.assertEqual(dsts, ref_inputs, atol=0, rtol=0)
+            with self.assertRaisesRegex(RuntimeError, "Boolean alpha"):
+                foreach_op(dsts, others, alpha=True)
+
     @requires_gpu_and_triton
     @ops(filter(lambda op: op.name == "_foreach_copy", foreach_binary_op_db))
+    @decorateIf(
+        unittest.skip("Complex dtype not supported"),
+        lambda p: torch.device(p["device"]).type in ("cpu", "cuda")
+        and p["dtype"] in (torch.complex128, torch.complex64),
+    )
     def test_foreach_copy_with_different_device_inputs(self, device, dtype, op):
         if dtype in (torch.complex128, torch.complex64):
             self.skipTest("Complex dtype not supported")
+
+        device_type = torch.device(device).type
+        if device_type == "xpu" and dtype in (
+            torch.float8_e4m3fnuz,
+            torch.float8_e5m2fnuz,
+        ):
+            self.skipTest("fp8e4b8/fp8e5fnuz not supported in XPU Triton backend")
+
         # check foreach_copy when self and src tensorList have different device
         foreach_copy = op.method_variant
         copy_ = op.ref_inplace
@@ -1751,6 +1947,27 @@ class TestForeach(TestCase):
     )
     @parametrize(
         "inplace", (False, True), name_fn=lambda x: "inplace" if x else "outplace"
+    )
+    @decorateIf(
+        unittest.skip("out-of-place not implemented"),
+        lambda p: torch.device(p["device"]).type in ("cpu", "cuda")
+        and not p["inplace"]
+        and not p["op"].supports_out,
+    )
+    @decorateIf(
+        unittest.skip("in-place not implemented"),
+        lambda p: torch.device(p["device"]).type in ("cpu", "cuda")
+        and p["inplace"]
+        and p["op"].has_no_in_place,
+    )
+    @decorateIf(
+        unittest.skip("neither reverse mode nor forward mode supported"),
+        lambda p: torch.device(p["device"]).type in ("cpu", "cuda")
+        and not (
+            p["op"].supports_autograd
+            or p["op"].supports_inplace_autograd
+            or p["op"].supports_forward_ad
+        ),
     )
     def test_autodiff(self, device, dtype, op, inplace):
         if (not inplace) and not op.supports_out:
@@ -1801,11 +2018,11 @@ class TestForeach(TestCase):
                 # Call `clone` to avoid inplace modifications likewise
                 # `torch.testing._internal.common_utils.TestGradients._get_safe_inplace`
                 def inplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     op.inplace_variant(
                         tuple(t.clone() for t in tensorlist), *sample.args, **kwargs
                     )
@@ -1815,11 +2032,11 @@ class TestForeach(TestCase):
             else:
 
                 def outplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     return op.method_variant(tensorlist, *sample.args, **kwargs)
 
                 func = outplace_func
@@ -1861,11 +2078,11 @@ class TestForeach(TestCase):
 
                 _inputs = [t.detach().clone().requires_grad_() for t in sample.input]
                 inputs = [t.clone() for t in _inputs]
-                kwargs = (
-                    {"alpha": sample.kwargs["alpha"]}
-                    if "alpha" in sample.kwargs
-                    else {}
-                )
+                kwargs = {
+                    k: v
+                    for k, v in sample.kwargs.items()
+                    if k in ("alpha", "min", "max")
+                }
                 op.inplace_variant(inputs, *sample.args, **kwargs)
 
                 self.assertEqual(len({t.grad_fn for t in inputs}), len(inputs))
@@ -1950,10 +2167,294 @@ def check_autodiff_sample(op, sample, dtype, is_inplace):
     return True, ""
 
 
-instantiate_device_type_tests(TestForeach, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestForeachDevice, globals(), allow_xpu=True)
+
+
+class TestForeachMixedDtypeCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @ops(
+        filter(lambda op: op.name == "_foreach_sub", foreach_binary_op_db),
+        dtypes=(torch.float32, torch.float16, torch.bfloat16),
+    )
+    @parametrize("inplace", [False, True])
+    @parametrize("alpha", [0, -(2**63), 2**64 - 1])
+    def test_binary_op_list_mixed_dtype_integer_alpha(
+        self, device, dtype, op, inplace, alpha
+    ):
+        foreach_op = op.inplace_variant if inplace else op.method_variant
+        ref_op = op.ref_inplace if inplace else op.ref
+        for other_dtype in (torch.float32, torch.float16, torch.bfloat16):
+            if other_dtype == dtype:
+                continue
+            xs = [torch.full((17,), -0.0, device=device, dtype=dtype) for _ in range(2)]
+            ys = [torch.ones_like(x, dtype=other_dtype) for x in xs]
+            ref = [ref_op(x.clone(), y, alpha=float(alpha)) for x, y in zip(xs, ys)]
+            tensor = [ref_op(x.clone(), y, alpha=alpha) for x, y in zip(xs, ys)]
+            actual = ForeachFuncWrapper(foreach_op)(
+                (xs, ys),
+                device=device,
+                expect_fastpath=torch.float32 in (dtype, other_dtype),
+                alpha=alpha,
+            )
+            int_dtype = torch.int32 if ref[0].dtype == torch.float32 else torch.int16
+            self.assertEqual(
+                [x.view(int_dtype) for x in actual],
+                [x.view(int_dtype) for x in ref],
+            )
+            self.assertEqual(
+                [x.view(int_dtype) for x in tensor],
+                [x.view(int_dtype) for x in ref],
+            )
+
+
+instantiate_device_type_tests(TestForeachMixedDtypeCUDA, globals(), only_for="cuda")
+
+
+# Whether multi_tensor_apply splits a list depends on the GPU's SM count and
+# occupancy, which these tests read to build lists on either side of the split.
+class TestForeachSplitCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_short_list_split_matches_unsplit(self, device):
+        # multi_tensor_apply splits the tensors of a list with few chunks into
+        # several launch entries. Padding the list with many tiny tensors keeps
+        # it unsplit, which gives the reference. The first tensor is unaligned
+        # and not a multiple of kILP.
+        def make(dtype, seed, pad):
+            torch.manual_seed(seed)
+            tensors = [make_tensor((70002,), dtype=dtype, device=device)[1:]]
+            tensors += [
+                make_tensor((n,), dtype=dtype, device=device) for n in (1, 12288)
+            ]
+            return tensors + [
+                torch.zeros(1, dtype=dtype, device=device) for _ in range(pad)
+            ]
+
+        def check(fn, *dtypes):
+            split = [make(dt, i, pad=0) for i, dt in enumerate(dtypes)]
+            unsplit = [make(dt, i, pad=1200) for i, dt in enumerate(dtypes)]
+            fn(*split)
+            fn(*unsplit)
+            for s, u in zip(split, unsplit):
+                self.assertEqual(s, u[: len(s)], atol=0, rtol=0)
+
+        def adamw(params, grads, exp_avgs, exp_avg_sqs):
+            torch._foreach_zero_(exp_avg_sqs)
+            steps = [torch.ones((), device=device) for _ in params]
+            torch._fused_adamw_(
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+                [],
+                steps,
+                lr=1e-2,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=1e-2,
+                eps=1e-8,
+                amsgrad=False,
+                maximize=False,
+            )
+
+        def addcmul_0d(xs, ys):
+            # 0-D tensors1 (or tensors2) are read whole, not per piece.
+            halves = [torch.full((), 0.5, device=device) for _ in xs]
+            torch._foreach_addcmul_(xs, halves, ys, value=2.0)
+            torch._foreach_addcmul_(xs, ys, halves, value=0.5)
+
+        f32 = torch.float32
+        check(torch._foreach_add_, f32, torch.bfloat16)
+        check(lambda xs: torch._foreach_mul_(xs, [2.0] * len(xs)), f32)
+        check(addcmul_0d, f32, f32)
+        check(adamw, f32, f32, f32, f32)
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.complex128)
+    def test_foreach_elementwise_ragged_chunks(self, device, dtype):
+        chunk = 65536
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        sizes = [4, 8, 0, 12, chunk * 3 + 4, chunk + 8, chunk * 2, chunk - 4]
+        sizes += [chunk // 8 + 4]
+        sizes += [chunk] * (sm_count // 2)
+        blocks_per_wave = sm_count * (
+            torch.cuda.get_device_properties(device).max_threads_per_multi_processor
+            // 512
+        )
+        sizes_filling_gpu = [*sizes, chunk * 3 + 7, chunk * blocks_per_wave]
+        inputs, tensors1, tensors2 = (
+            [make_tensor((n,), dtype=dtype, device=device) for n in sizes_filling_gpu]
+            for _ in range(3)
+        )
+        zero_dim_tensors = [
+            make_tensor((), dtype=dtype, device=device) for _ in sizes_filling_gpu
+        ]
+        doubles = [] if dtype.is_complex else [t.double() for t in tensors1]
+        scalars = [(i + 1) / 8 for i in range(len(sizes_filling_gpu))]
+        scalar_tensor = torch.tensor(0.75, dtype=dtype, device=device)
+        name_to_op = {
+            "exp": lambda n, x: torch._foreach_exp(x),
+            "exp_": lambda n, x: torch._foreach_exp_(x),
+            "zero_": lambda n, x: torch._foreach_zero_(x),
+            "add_list": lambda n, x: torch._foreach_add(x, tensors1[:n], alpha=0.5),
+            "add_list_": lambda n, x: torch._foreach_add_(x, tensors1[:n], alpha=0.5),
+            "copy_": lambda n, x: torch._foreach_copy_(x, tensors1[:n]),
+            "copy_cast_": lambda n, x: torch._foreach_copy_(x, doubles[:n]),
+            "mul_scalar": lambda n, x: torch._foreach_mul(x, 0.75),
+            "mul_scalar_": lambda n, x: torch._foreach_mul_(x, 0.75),
+            "mul_scalarlist": lambda n, x: torch._foreach_mul(x, scalars[:n]),
+            "mul_scalarlist_": lambda n, x: torch._foreach_mul_(x, scalars[:n]),
+            "mul_tensor": lambda n, x: torch._foreach_mul(x, scalar_tensor),
+            "mul_tensor_": lambda n, x: torch._foreach_mul_(x, scalar_tensor),
+            "addcmul": lambda n, x: torch._foreach_addcmul(
+                x, tensors1[:n], tensors2[:n], value=0.5
+            ),
+            "addcmul_": lambda n, x: torch._foreach_addcmul_(
+                x, tensors1[:n], tensors2[:n], value=0.5
+            ),
+            "addcmul_scalarlist": lambda n, x: torch._foreach_addcmul(
+                x, tensors1[:n], tensors2[:n], scalars[:n]
+            ),
+            "addcmul_scalarlist_": lambda n, x: torch._foreach_addcmul_(
+                x, tensors1[:n], tensors2[:n], scalars[:n]
+            ),
+            "addcmul_0d_": lambda n, x: torch._foreach_addcmul_(
+                x, zero_dim_tensors[:n], tensors2[:n]
+            ),
+            "lerp_list": lambda n, x: torch._foreach_lerp(
+                x, tensors1[:n], tensors2[:n]
+            ),
+            "lerp_list_": lambda n, x: torch._foreach_lerp_(
+                x, tensors1[:n], tensors2[:n]
+            ),
+            "lerp_scalar": lambda n, x: torch._foreach_lerp(x, tensors1[:n], 0.25),
+            "lerp_scalar_": lambda n, x: torch._foreach_lerp_(x, tensors1[:n], 0.25),
+            "lerp_scalarlist": lambda n, x: torch._foreach_lerp(
+                x, tensors1[:n], scalars[:n]
+            ),
+            "lerp_scalarlist_": lambda n, x: torch._foreach_lerp_(
+                x, tensors1[:n], scalars[:n]
+            ),
+            "amp_unscale_": lambda n,
+            x: torch._amp_foreach_non_finite_check_and_unscale_(
+                x,
+                torch.zeros(1, device=device),
+                torch.full((1,), 0.5, device=device),
+            ),
+        }
+        if dtype not in (torch.float32, torch.float16):
+            del name_to_op["amp_unscale_"]
+        if dtype.is_complex:
+            name_to_op = {
+                name: op
+                for name, op in name_to_op.items()
+                if not name.startswith(("lerp", "mul_tensor", "copy_cast"))
+            }
+
+        for name, op in name_to_op.items():
+            outputs = []
+            for count in [4, 8, len(sizes), len(sizes) + 1, len(sizes_filling_gpu)]:
+                values = [t.clone() for t in inputs[:count]]
+                result = op(count, values)
+                outputs.append(values if result is None else result)
+            for output in outputs[:-1]:
+                self.assertEqual(
+                    output, outputs[-1][: len(output)], atol=0, rtol=0, msg=name
+                )
+
+    def test_foreach_elementwise_split_near_misses(self, device):
+        chunk = 65536
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        blocks_per_wave = sm_count * (
+            torch.cuda.get_device_properties(device).max_threads_per_multi_processor
+            // 512
+        )
+
+        def make_list(sizes, dtype=torch.float32):
+            return [make_tensor((n,), dtype=dtype, device=device) for n in sizes]
+
+        def make_offset_list(sizes):
+            return [
+                make_tensor((n + 1,), dtype=torch.float32, device=device)[1:]
+                for n in sizes
+            ]
+
+        def clone_keeping_offset(tensor):
+            offset = tensor.storage_offset()
+            storage = torch.empty(
+                offset + tensor.numel(), dtype=tensor.dtype, device=device
+            )
+            return storage[offset:].copy_(tensor)
+
+        name_to_op_and_lists = {
+            "offset views": (
+                lambda x, y: torch._foreach_add_(x, y, alpha=0.5),
+                [make_offset_list([chunk * 2, chunk + 4]) for _ in range(2)],
+            ),
+            "self aliased": (
+                lambda x: torch._foreach_add_(x, x),
+                [make_list([chunk * 2, chunk + 4])],
+            ),
+            "CPU scalar tensor": (
+                lambda x: torch._foreach_mul_(x, torch.tensor(1.5)),
+                [make_list([chunk * 2, chunk + 4])],
+            ),
+            "one tensor fewer than SMs": (
+                lambda x, y: torch._foreach_add_(x, y),
+                [make_list([8192] * (sm_count - 1)) for _ in range(2)],
+            ),
+            "depth 4 at 36 tensors": (
+                torch._foreach_addcmul,
+                [make_list([8192] * 36) for _ in range(3)],
+            ),
+            "depth 4 at 37 tensors": (
+                torch._foreach_addcmul,
+                [make_list([8192] * 37) for _ in range(3)],
+            ),
+            "largest split tensor, complex128": (
+                lambda x: torch._foreach_mul_(x, 1.5 + 0.5j),
+                [make_list([chunk * (sm_count - 1)], torch.complex128)],
+            ),
+        }
+        for name, (op, lists) in name_to_op_and_lists.items():
+            split_lists = [
+                [clone_keeping_offset(t) for t in tensors] for tensors in lists
+            ]
+            whole_lists = [
+                [clone_keeping_offset(t) for t in tensors]
+                + [
+                    make_tensor(
+                        (chunk * blocks_per_wave,),
+                        dtype=tensors[0].dtype,
+                        device=device,
+                    )
+                ]
+                for tensors in lists
+            ]
+            split_result = op(*split_lists)
+            whole_result = op(*whole_lists)
+            split_output = split_lists[0] if split_result is None else split_result
+            whole_output = whole_lists[0] if whole_result is None else whole_result
+            self.assertEqual(
+                split_output,
+                whole_output[: len(split_output)],
+                atol=0,
+                rtol=0,
+                msg=name,
+            )
+
+    def test_foreach_mul_scalarlist_overflowing_scalar_of_empty_tensor(self, device):
+        tensors = [torch.empty(0, device=device), torch.ones(8192, device=device)]
+        torch._foreach_mul_(tensors, [1e300, 2.0])
+        self.assertEqual(tensors[1], torch.full((8192,), 2.0, device=device))
+
+
+instantiate_device_type_tests(TestForeachSplitCUDA, globals(), only_for="cuda")
 
 
 class TestForeachPublicAPI(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("op", foreach_op_db, name_fn=lambda op: op.name)
     @skipIfTorchDynamo("torch.compile does not work with foreach torch function")
     def test_private_compatibility(self, op):
@@ -2098,6 +2599,10 @@ class TestForeachPublicAPI(TestCase):
                 r"pow\(\) got some positional-only arguments passed as keyword arguments: 'input, exponent'",
             ):
                 torch.foreach.pow(input=inputs, exponent=2)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp(inputs, -0.5, 1.0)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp_(inputs, -0.5, 1.0)
 
         self.assertEqual(seen, [])
 
@@ -2157,37 +2662,9 @@ _FOREACH_MM_SHAPES = [
 
 
 class TestForeachMM(TestCase):
-    def _check(self, shapes, dtype, device):
-        A = [torch.randn(M, K, dtype=dtype, device=device) for M, _, K in shapes]
-        B = [torch.randn(K, N, dtype=dtype, device=device) for _, N, K in shapes]
-        ref = [torch.mm(a, b) for a, b in zip(A, B)]
-        out = torch.foreach.mm(A, B)
-        self.assertEqual(len(out), len(ref))
-        # Grouped GEMM backends may use different accumulation order than
-        # torch.mm, so fp32 needs relaxed tolerances.
-        kwargs = {"atol": 2e-4, "rtol": 2e-4} if dtype == torch.float32 else {}
-        for i, (r, o) in enumerate(zip(ref, out)):
-            self.assertEqual(
-                o, r, msg=lambda msg: f"{msg}\nmismatch at group {i}", **kwargs
-            )
+    """Generic `foreach.mm` tests."""
 
-    @parametrize(
-        "label,shapes",
-        _FOREACH_MM_SHAPES,
-        name_fn=lambda label, shapes: label,
-    )
-    def test_foreach_mm_cpu(self, label, shapes):
-        self._check(shapes, torch.float32, "cpu")
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    @parametrize(
-        "label,shapes",
-        _FOREACH_MM_SHAPES,
-        name_fn=lambda label, shapes: label,
-    )
-    @parametrize("dtype", [torch.bfloat16, torch.float32])
-    def test_foreach_mm_cuda(self, label, shapes, dtype):
-        self._check(shapes, dtype, "cuda")
+    hw_classification = HardwareClassification.GENERIC
 
     def test_foreach_mm_gradcheck(self):
         G = 4
@@ -2205,6 +2682,49 @@ class TestForeachMM(TestCase):
             return torch.foreach.mm(list(tensors[:G]), list(tensors[G:]))
 
         gradcheck(fn, (*A, *B))
+
+
+class _TestForeachMMHelper(TestCase):
+    """Helper class for `foreach.mm` tests."""
+
+    def _check(self, shapes, dtype, device):
+        A = [torch.randn(M, K, dtype=dtype, device=device) for M, _, K in shapes]
+        B = [torch.randn(K, N, dtype=dtype, device=device) for _, N, K in shapes]
+        ref = [torch.mm(a, b) for a, b in zip(A, B)]
+        out = torch.foreach.mm(A, B)
+        self.assertEqual(len(out), len(ref))
+        # Grouped GEMM backends may use different accumulation order than
+        # torch.mm, so fp32 needs relaxed tolerances.
+        kwargs = {"atol": 2e-4, "rtol": 2e-4} if dtype == torch.float32 else {}
+        for i, (r, o) in enumerate(zip(ref, out)):
+            self.assertEqual(
+                o, r, msg=lambda msg: f"{msg}\nmismatch at group {i}", **kwargs
+            )
+
+
+class TestForeachMMDevice(_TestForeachMMHelper, TestCase):
+    """`foreach.mm` tests for different devices."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize(
+        "label,shapes",
+        _FOREACH_MM_SHAPES,
+        name_fn=lambda label, shapes: label,
+    )
+    @dtypes(torch.bfloat16, torch.float32)
+    @dtypesIfCPU(torch.float32)
+    def test_foreach_mm(self, device, dtype, label, shapes):
+        self._check(shapes, dtype, device)
+
+
+instantiate_device_type_tests(TestForeachMMDevice, globals(), allow_xpu=True)
+
+
+class TestForeachMMCUDA(_TestForeachMMHelper, TestCase):
+    """CUDA-specific tests for `foreach.mm`."""
+
+    hw_classification = HardwareClassification.CUDA
 
     @parametrize(
         "label,a_dtype,b_dtype,K,expected",
@@ -2287,9 +2807,7 @@ class TestForeachMM(TestCase):
         ):
             self.assertEqual(impl._foreach_mm_route(A, B), expected)
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_GROUPED_GEMM, "requires CUDA SM90+")
     @parametrize(
         "label,a_shape,b_shape,a_dtype,b_dtype",
         [
@@ -2310,9 +2828,7 @@ class TestForeachMM(TestCase):
         B = [torch.randn(*b_shape, dtype=b_dtype, device="cuda") for _ in range(2)]
         self.assertFalse(_foreach_mm_cond(A, B))
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_GROUPED_GEMM, "requires CUDA SM90+")
     @parametrize(
         "label,shapes",
         [
@@ -2344,9 +2860,7 @@ class TestForeachMM(TestCase):
             self.assertEqual(o, r)
 
     @skipIfNoNvmath
-    @unittest.skipUnless(
-        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_GROUPED_GEMM, "requires CUDA SM90+")
     @parametrize(
         "label,shapes",
         [
@@ -2380,7 +2894,7 @@ class TestForeachMM(TestCase):
         self._check(shapes, torch.bfloat16, "cuda")
 
 
-instantiate_parametrized_tests(TestForeachMM)
+instantiate_parametrized_tests(TestForeachMMCUDA)
 
 
 if __name__ == "__main__":

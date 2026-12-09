@@ -42,9 +42,7 @@ Dtype promoteTypesVec(const ExprPtr& s, const std::vector<ExprType>& v) {
 
 template <class ExprType>
 Dtype promoteTypesVec(const std::vector<ExprType>& v) {
-  if (v.empty()) {
-    throw malformed_input("empty list of types");
-  }
+  TORCH_CHECK(!v.empty(), "MALFORMED INPUT: empty list of types");
 
   Dtype t = v[0]->dtype();
   for (const auto& e : v) {
@@ -372,6 +370,9 @@ class MinTerm : public ExprNode<MinTerm> {
 // Context-sensitive IR simplification
 using VarBoundInfo = std::unordered_map<VarPtr, analysis::Bound>;
 
+// Applies context-sensitive rewrites using enclosing loop bounds.
+// Runs arithmetic simplification on the subtrees, but does not apply
+// it on the outer node, unlike IRSimplifier.
 class TORCH_API SimplifierUnderContext : public IRMutator {
  public:
   ~SimplifierUnderContext() override = default;
@@ -518,6 +519,9 @@ class TORCH_API TermExpander : public PolynomialBase {
 
   // Expand RoundOff to its component: Mul(Div(lhs, rhs), rhs).
   ExprPtr mutate(const RoundOffPtr& v) override;
+
+  // Fold constant conditions or identical branches after expanding children.
+  ExprPtr mutate(const IfThenElsePtr& v) override;
 
   // Eliminate zero length allocations.
   StmtPtr mutate(const AllocatePtr& v) override;

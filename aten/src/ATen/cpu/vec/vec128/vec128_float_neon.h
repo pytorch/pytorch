@@ -5,9 +5,7 @@
 
 #include <ATen/cpu/vec/intrinsics.h>
 #include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/MathConstants.h>
 #include <c10/util/irange.h>
-#include <array>
 
 #if defined(__aarch64__) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
 #include <sleef.h>
@@ -78,8 +76,9 @@ static inline float32x4_t sve_to_neon(svfloat32_t v) {
 
 #endif
 
+namespace at::vec {
 // See Note [CPU_CAPABILITY namespace]
-namespace at::vec::inline CPU_CAPABILITY {
+inline namespace CPU_CAPABILITY {
 
 template <int index, bool mask_val>
 struct BlendRegs {
@@ -115,7 +114,7 @@ struct is_vec_specialized_for<float> : std::bool_constant<true> {};
 template <>
 class Vectorized<float> {
  private:
-  float32x4_t values{vmovq_n_f32(0)};
+  float32x4_t values;
 
  public:
   using value_type = float;
@@ -123,15 +122,14 @@ class Vectorized<float> {
   static constexpr size_type size() {
     return 4;
   }
-  Vectorized() = default;
-  Vectorized(float32x4_t v) : values{v} {}
+  Vectorized() {
+    values = vmovq_n_f32(0);
+  }
+  Vectorized(float32x4_t v) : values(v) {}
   Vectorized(float val) : values{vdupq_n_f32(val)} {}
   Vectorized(float val0, float val1, float val2, float val3)
       : values{val0, val1, val2, val3} {}
-  Vectorized(float (&arr)[4]) // NOLINT(*-avoid-c-arrays)
-      : Vectorized{arr[0], arr[1], arr[2], arr[3]} {}
-  Vectorized(const std::array<float, 4>& arr)
-      : Vectorized{arr[0], arr[1], arr[2], arr[3]} {}
+  Vectorized(float (&arr)[4]) : Vectorized(arr[0], arr[1], arr[2], arr[3]) {}
   operator float32x4_t() const {
     return values;
   }
@@ -204,34 +202,30 @@ class Vectorized<float> {
             vbslq_f32(vreinterpretq_u32_f32(vec.values), b.values, a.values);
         return vec;
       }
-      default:
-        return b;
     }
+    return b;
   }
   static Vectorized<float> loadu(const void* ptr, int64_t count = size()) {
     if (count == size()) {
       return vld1q_f32(reinterpret_cast<const float*>(ptr));
     } else {
       // Zero tail past `count`.
-      __at_align__ std::array<float, size()> tmp_values{};
+      __at_align__ float tmp_values[size()] = {};
       std::memcpy(
-          tmp_values.data(),
+          tmp_values,
           reinterpret_cast<const float*>(ptr),
           std::min<int64_t>(count, size()) * sizeof(float));
-      return vld1q_f32(reinterpret_cast<const float*>(tmp_values.data()));
+      return vld1q_f32(reinterpret_cast<const float*>(tmp_values));
     }
   }
   void store(void* ptr, int64_t count = size()) const {
     if (count == size()) {
       vst1q_f32(reinterpret_cast<float*>(ptr), values);
     } else {
-      // Zero tail past `count`.
-      __at_align__ std::array<float, size()> tmp_values{};
-      vst1q_f32(reinterpret_cast<float*>(tmp_values.data()), values);
+      float tmp_values[size()];
+      vst1q_f32(reinterpret_cast<float*>(tmp_values), values);
       std::memcpy(
-          ptr,
-          tmp_values.data(),
-          std::min<int64_t>(count, size()) * sizeof(float));
+          ptr, tmp_values, std::min<int64_t>(count, size()) * sizeof(float));
     }
   }
   // Very slow implementation of indexing.
@@ -239,13 +233,13 @@ class Vectorized<float> {
   // Once we specialize that implementation for ARM
   // this should be removed. TODO (kimishpatel)
   float operator[](int idx) const {
-    __at_align__ std::array<float, size()> tmp;
-    store(tmp.data());
+    __at_align__ float tmp[size()];
+    store(tmp);
     return tmp[idx];
   }
   float operator[](int idx) {
-    __at_align__ std::array<float, size()> tmp;
-    store(tmp.data());
+    __at_align__ float tmp[size()];
+    store(tmp);
     return tmp[idx];
   }
   int zero_mask() const {
@@ -255,14 +249,20 @@ class Vectorized<float> {
         vcreate_s32(0x2 | (int64_t(0x3) << 32)));
     uint32x4_t bits_vec =
         vshlq_u32(vandq_u32(is_zero_vec, vdupq_n_u32(1)), shift);
-    return vaddvq_u32(bits_vec); // NOLINT(*-narrowing-conversions)
+    return vaddvq_u32(bits_vec);
+  }
+  float reduce_add() const {
+    return vaddvq_f32(values);
+  }
+  float reduce_max() const {
+    return vmaxvq_f32(values);
   }
   Vectorized<float> isnan() const {
     return vreinterpretq_f32_u32(vmvnq_u32(vceqq_f32(values, values)));
   }
   bool has_inf_nan() const {
-    __at_align__ std::array<float, size()> tmp;
-    store(tmp.data());
+    __at_align__ float tmp[size()];
+    store(tmp);
     for (const auto i : c10::irange(size())) {
       if (_isnan(tmp[i]) || _isinf(tmp[i])) {
         return true;
@@ -271,24 +271,29 @@ class Vectorized<float> {
     return false;
   }
   Vectorized<float> map(float (*const f)(float)) const {
-    __at_align__ std::array<float, size()> tmp;
-    store(tmp.data());
+    __at_align__ float tmp[size()];
+    store(tmp);
     for (const auto i : c10::irange(size())) {
       tmp[i] = f(tmp[i]);
     }
-    return loadu(tmp.data());
+    return loadu(tmp);
   }
   Vectorized<float> map2(
       const Vectorized<float>& second,
       float (*const f)(float, float)) const {
-    __at_align__ std::array<float, size()> tmp;
-    __at_align__ std::array<float, size()> tmp_second;
-    store(tmp.data());
-    second.store(tmp_second.data());
+    __at_align__ float tmp[size()];
+    __at_align__ float tmp_second[size()];
+    store(tmp);
+    second.store(tmp_second);
     for (const auto i : c10::irange(size())) {
       tmp[i] = f(tmp[i], tmp_second[i]);
     }
-    return loadu(tmp.data());
+    return loadu(tmp);
+  }
+  // A NaN (all bits set) where mask is true, this otherwise.
+  Vectorized<float> or_nan_if(const Vectorized<float>& mask) const {
+    return Vectorized<float>(vreinterpretq_f32_u32(
+        vorrq_u32(vreinterpretq_u32_f32(values), vreinterpretq_u32_f32(mask))));
   }
   Vectorized<float> abs() const {
     return Vectorized<float>(vabsq_f32(values));
@@ -296,7 +301,7 @@ class Vectorized<float> {
   Vectorized<float> angle() const {
     auto zero = Vectorized<float>(0);
     auto pi = Vectorized<float>(c10::pi<float>);
-    auto tmp = blendv(zero, pi, *this < zero);
+    auto tmp = blendv(zero, pi, pi.copysign(*this) < zero);
     return blendv(tmp, *this, isnan());
   }
   Vectorized<float> real() const {
@@ -308,28 +313,43 @@ class Vectorized<float> {
   Vectorized<float> conj() const {
     return *this;
   }
+#ifdef AT_VEC_CUSTOM_MATH
+#define DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME( \
+    name, sleef_name)                                                   \
+  Vectorized<float> name() const;
+#else
 #define DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME(      \
     name, sleef_name)                                                        \
   Vectorized<float> name() const {                                           \
     return USE_SLEEF(Vectorized<float>(sleef_name(values)), map(std::name)); \
   }
+#endif
 
 #define DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(name)      \
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME( \
       name, Sleef_##name##f4_u10)
 
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(acos)
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> acosh() const;
+#else
   // Sleef acoshf/sinhf/coshf overflow for large float inputs where the scalar
   // C library returns finite results, because Sleef uses float-range
   // intermediates internally while the scalar C library uses double precision.
   Vectorized<float> acosh() const {
     return map(std::acosh);
   }
+#endif
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(asin)
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(asinh)
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(atan)
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(atanh)
 
+#ifdef AT_VEC_CUSTOM_MATH
+#define DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME( \
+    name, sleef_name)                                                    \
+  Vectorized<float> name(const Vectorized<float>& arg) const;
+#else
 #define DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME( \
     name, sleef_name)                                                    \
   Vectorized<float> name(const Vectorized<float>& arg) const {           \
@@ -337,6 +357,7 @@ class Vectorized<float> {
         Vectorized<float>(sleef_name(values, arg.values)),               \
         map2(arg, std::name));                                           \
   }
+#endif
 
 #define DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC(name)      \
   DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME( \
@@ -350,15 +371,23 @@ class Vectorized<float> {
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME(
       erfc,
       Sleef_erfcf4_u15)
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> erfinv() const;
+#else
   Vectorized<float> erfinv() const {
     return map(calc_erfinv);
   }
+#endif
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(exp)
 #if defined(CPU_CAPABILITY_SVE128) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> exp2() const;
+#else
   Vectorized<float> exp2() const {
     return Vectorized<float>(
         sve_to_neon(Sleef_exp2fx_u10sve(neon_to_sve(values))));
   }
+#endif
 #else
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(exp2)
 #endif
@@ -374,10 +403,7 @@ class Vectorized<float> {
       return exp();
     }
 
-    const float32x4_t inv_ln2 =
-        vdupq_n_f32(static_cast<float>(1 / c10::ln_2<double>));
-    // The difference from std::numbers::ln2_v<float> is intentional.
-    // NOLINTNEXTLINE(modernize-use-std-numbers)
+    const float32x4_t inv_ln2 = vdupq_n_f32(0x1.715476p+0f);
     constexpr float ln2_hi = 0x1.62e4p-1f;
     constexpr float ln2_lo = 0x1.7f7d1cp-20f;
     constexpr float c0 = 0x1.0e4020p-7f;
@@ -441,9 +467,8 @@ class Vectorized<float> {
 
     const float32x4_t lower_bound = vdupq_n_f32(-0x1.5ebb82p+6f);
     const float32x4_t upper_bound = vdupq_n_f32(0x1.61814ap+6f);
-    const float32x4_t inv_ln2 =
-        vdupq_n_f32(static_cast<float>(1 / c10::ln_2<double>));
-    constexpr auto ln2 = c10::ln_2<float>;
+    const float32x4_t inv_ln2 = vdupq_n_f32(0x1.715476p+0f);
+    constexpr float ln2 = 0x1.62e43p-1f;
     constexpr float c2 = 0x1.5592ecp-3f;
     const float32x4_t c3 = vdupq_n_f32(0x1.017d34p-1f);
     const uint32x4_t lt_lower = vcltq_f32(values, lower_bound);
@@ -479,6 +504,13 @@ class Vectorized<float> {
   DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME(
       hypot,
       Sleef_hypotf4_u05)
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> i0() const;
+  Vectorized<float> i0e() const;
+  Vectorized<float> digamma() const;
+  Vectorized<float> igamma(const Vectorized<float>& x) const;
+  Vectorized<float> igammac(const Vectorized<float>& x) const;
+#else
   Vectorized<float> i0() const {
     return map(calc_i0);
   }
@@ -494,6 +526,7 @@ class Vectorized<float> {
   Vectorized<float> igammac(const Vectorized<float>& x) const {
     return map2(x, calc_igammac);
   }
+#endif
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(log)
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(log10)
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(log1p)
@@ -502,14 +535,27 @@ class Vectorized<float> {
       nextafter,
       Sleef_nextafterf4)
   Vectorized<float> frac() const;
-  DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(sin)
+  DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME(
+      sin,
+      Sleef_sinf4_u35)
   // Sleef sinhf/coshf overflow for large float inputs where std::sinh/cosh
   // return finite results, because Sleef uses float-range intermediates
   // internally while the scalar C library uses double precision.
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> sinh() const;
+#else
   Vectorized<float> sinh() const {
     return map(std::sinh);
   }
-  DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(cos)
+#endif
+  DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC_WITH_SLEEF_NAME(
+      cos,
+      Sleef_cosf4_u35)
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> cosh() const;
+  Vectorized<float> ceil() const;
+  Vectorized<float> floor() const;
+#else
   Vectorized<float> cosh() const {
     return map(std::cosh);
   }
@@ -519,14 +565,19 @@ class Vectorized<float> {
   Vectorized<float> floor() const {
     return map(at::native::floor_impl);
   }
+#endif
   Vectorized<float> neg() const {
     return Vectorized<float>(vnegq_f32(values));
   }
+#ifdef AT_VEC_CUSTOM_MATH
+  Vectorized<float> round() const;
+#else
   Vectorized<float> round() const {
     // We do not use std::round because we would like to round midway numbers to
     // the nearest even integer.
     return map(at::native::round_impl);
   }
+#endif
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(tan)
   DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC(tanh)
   Vectorized<float> trunc() const {
@@ -783,6 +834,7 @@ Vectorized<float> inline fnmsub(
 
 #endif
 
+#ifndef AT_VEC_CUSTOM_MATH
 inline Vectorized<float> Vectorized<float>::erf() const {
   // constants
   const Vectorized<float> neg_zero_vec(-0.f);
@@ -814,11 +866,12 @@ inline Vectorized<float> Vectorized<float>::erf() const {
   auto tmp7 = fmadd(tmp6, r, one_vec);
   return tmp7 ^ sign_mask;
 }
+#endif
 #undef DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC
 #undef DEFINE_SLEEF_COMPATIBLE_UNARY_ELEMENTWISE_FUNC
-
-} // namespace at::vec::inline CPU_CAPABILITY
-
 #endif /* defined(aarch64) */
+
+} // namespace CPU_CAPABILITY
+} // namespace at::vec
 
 C10_DIAGNOSTIC_POP()

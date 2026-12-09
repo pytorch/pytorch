@@ -14,7 +14,6 @@ import itertools
 import pprint
 import typing
 import warnings
-import weakref
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -27,12 +26,16 @@ from torch import Tensor
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import config as dynamo_config
 from torch._dynamo.callback import callback_handler, CallbackTrigger
-from torch._dynamo.graph_bytecode_inputs import index_to_external_object_weakref
+from torch._dynamo.graph_bytecode_inputs import (
+    index_to_external_object_weakref,
+    set_external_object_by_index,
+)
 from torch._dynamo.utils import (
     CompileEventLogger,
     deferred_full_gc,
     dynamo_timed,
     get_metrics_context,
+    nothing,
 )
 from torch._guards import (
     compile_context,
@@ -64,17 +67,25 @@ from .descriptors import (
     AOTOutput,
     DummyAOTInput,
     MetadataMutationAOTOutput,
+    PlainAOTInput,
     SyntheticBaseAOTInput,
     ViewBaseAOTInput,
 )
 from .functional_utils import gen_alias_from_base
 from .graph_capture_wrappers import aot_dispatch_subclass
 from .input_output_analysis import (
+    _use_storage_overlap_partition_guard,
+    add_input_mutation_storage_overlap_partition_guard,
     compute_overlapping_inputs,
     create_synthetic_base_metadata,
     remove_dupe_metadata,
 )
-from .logging_utils import describe_input, format_guard_bug_msg, track_graph_compiling
+from .logging_utils import (
+    describe_input,
+    format_guard_bug_msg,
+    get_aot_graph_name,
+    track_graph_compiling,
+)
 from .schemas import (
     AOTConfig,
     CompilerWrapper,
@@ -102,6 +113,7 @@ from .utils import (
     call_and_expect_output_descs,
     call_func_at_runtime_with_args,
     make_boxed_func,
+    maybe_wrap_compiled_graph,
     partial_flatten_asdict,
     simple_wraps,
     strict_zip,
@@ -115,11 +127,13 @@ if typing.TYPE_CHECKING:
 
 def _snapshot_external_objects(ctx: Any) -> None:
     """Snapshot the external object registry onto ctx for backward restore."""
-    ctx._external_objects = {
-        k: ref()
-        for k, ref in index_to_external_object_weakref.items()
-        if ref() is not None
-    }
+    # Empty dict is common (for backward passes), short circuit.
+    if index_to_external_object_weakref:
+        ctx._external_objects = {
+            k: r
+            for k, ref in enumerate(index_to_external_object_weakref)
+            if (r := ref()) is not None
+        }
 
 
 def _unwrap_tensor_subclasses_no_symints(
@@ -250,6 +264,7 @@ class AliasOfInputHandler:
         self.base_idx = info.base_idx
         self.unwrap_out = _unwrap_tensoralias if trace_joint else _identity
         self.requires_grad = info.requires_grad
+        self.replay_under_no_grad = info.replay_under_no_grad
         self.view_meta_sequence = info.view_meta_sequence
         self.replay_views = config.view_replay_for_aliased_outputs
 
@@ -257,13 +272,14 @@ class AliasOfInputHandler:
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any], out: Any
     ) -> torch.Tensor:
         aliased_base_tensor = orig_inputs[self.base_idx]
-        return gen_alias_from_base(
-            aliased_base_tensor,
-            self.unwrap_out(out),
-            self.requires_grad,
-            self.view_meta_sequence,
-            replay_views=self.replay_views,
-        )
+        with torch.no_grad() if self.replay_under_no_grad else nullcontext():
+            return gen_alias_from_base(
+                aliased_base_tensor,
+                self.unwrap_out(out),
+                self.requires_grad,
+                self.view_meta_sequence,
+                replay_views=self.replay_views,
+            )
 
 
 class IsInputHandler:
@@ -307,6 +323,7 @@ class AliasOfIntermediateHandler:
 
         self.unwrap_out = _unwrap_tensoralias if trace_joint else _identity
         self.requires_grad = info.requires_grad
+        self.replay_under_no_grad = info.replay_under_no_grad
         self.view_meta_sequence = info.view_meta_sequence
         self.replay_views = config.view_replay_for_aliased_outputs
 
@@ -314,13 +331,14 @@ class AliasOfIntermediateHandler:
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any], out: Any
     ) -> torch.Tensor:
         aliased_base_tensor = fw_outs[self.base_idx]
-        return gen_alias_from_base(
-            self._unwrap_aliased_base_tensor(aliased_base_tensor),
-            self.unwrap_out(out),
-            self.requires_grad,
-            self.view_meta_sequence,
-            replay_views=self.replay_views,
-        )
+        with torch.no_grad() if self.replay_under_no_grad else nullcontext():
+            return gen_alias_from_base(
+                self._unwrap_aliased_base_tensor(aliased_base_tensor),
+                self.unwrap_out(out),
+                self.requires_grad,
+                self.view_meta_sequence,
+                replay_views=self.replay_views,
+            )
 
 
 _HANDLER_MAP: dict[
@@ -513,6 +531,10 @@ class _AnalyzeCustomOpInputOutputMode(TorchDispatchMode):
         return True
 
 
+# Construction cost for nullcontext is measurable on hot paths; construct only once.
+_NULL_CONTEXT = nullcontext()
+
+
 class _FirstInvocationContext:
     """
     Context manager that tracks first invocation and conditionally enables _AnalyzeCustomOpInputOutputMode.
@@ -538,7 +560,7 @@ class _FirstInvocationContext:
         ):
             self._is_first = False
             return _AnalyzeCustomOpInputOutputMode()
-        return nullcontext()
+        return _NULL_CONTEXT
 
 
 # Note [RuntimeWrapper codegen specification methods]
@@ -877,26 +899,29 @@ def _codegen_compiled_fn_invocation(
         buf.emit(
             "prev_view_replay_enabled = torch._C._is_view_replay_enabled()", indent=2
         )
+        buf.emit("prev_grad_enabled = torch.is_grad_enabled()", indent=2)
         buf.emit("try:", indent=2)
-        buf.emit("if not prev_view_replay_enabled:", indent=3)
-        buf.emit("torch._C._set_view_replay_enabled(True)", indent=4)
-        buf.emit("with torch.enable_grad():", indent=3)
-        buf.emit("_on_before_call_()", indent=4)
+        buf.emit(
+            "if not prev_view_replay_enabled: torch._C._set_view_replay_enabled(True)",
+            indent=3,
+        )
+        buf.emit("if not prev_grad_enabled: torch._C._set_grad_enabled(True)", indent=3)
+        buf.emit("_on_before_call_()", indent=3)
         if disable_amp:
             buf.add_global("_DisableAutocast_", torch._C._DisableAutocast)
-            buf.emit("with _DisableAutocast_():", indent=4)
-            buf.emit("all_outs = _compiled_fn_(args_)", indent=5)
-            _codegen_normalize_as_list(buf, "all_outs", indent_level=5)
-        else:
+            buf.emit("with _DisableAutocast_():", indent=3)
             buf.emit("all_outs = _compiled_fn_(args_)", indent=4)
             _codegen_normalize_as_list(buf, "all_outs", indent_level=4)
+        else:
+            buf.emit("all_outs = _compiled_fn_(args_)", indent=3)
+            _codegen_normalize_as_list(buf, "all_outs", indent_level=3)
         buf.emit("finally:", indent=2)
         buf.emit(
-            "if torch._C._is_view_replay_enabled() != prev_view_replay_enabled:",
+            "if not prev_view_replay_enabled: torch._C._set_view_replay_enabled(False)",
             indent=3,
         )
         buf.emit(
-            "torch._C._set_view_replay_enabled(prev_view_replay_enabled)", indent=4
+            "if not prev_grad_enabled: torch._C._set_grad_enabled(False)", indent=3
         )
     else:
         buf.emit("grad_enabled = torch.is_grad_enabled()", indent=2)
@@ -1019,40 +1044,33 @@ def _create_runtime_wrapper(
                     buf.writeline(f"ret_outs.append(fw_outs[{i}])")
                 elif isinstance(handler, IsInputHandler):
                     buf.writeline(f"ret_outs.append(orig_inputs[{handler.base_idx}])")
-                elif isinstance(handler, AliasOfInputHandler):
+                elif isinstance(
+                    handler, (AliasOfInputHandler, AliasOfIntermediateHandler)
+                ):
                     vms_name = buf.bind_value("_vms", handler.view_meta_sequence)
                     out_expr = (
                         f"_unwrap_tensoralias(fw_outs[{i}])"
                         if trace_joint
                         else f"fw_outs[{i}]"
                     )
-                    buf.writeline(
-                        f"ret_outs.append(gen_alias_from_base("
-                        f"orig_inputs[{handler.base_idx}], {out_expr}, "
-                        f"{handler.requires_grad!r}, {vms_name}, "
-                        f"replay_views={handler.replay_views!r}))"
-                    )
-                elif isinstance(handler, AliasOfIntermediateHandler):
-                    vms_name = buf.bind_value("_vms", handler.view_meta_sequence)
-                    out_expr = (
-                        f"_unwrap_tensoralias(fw_outs[{i}])"
-                        if trace_joint
-                        else f"fw_outs[{i}]"
-                    )
-                    base_unwrap = (
-                        handler._unwrap_aliased_base_tensor is _unwrap_tensoralias
-                    )
-                    base_expr = (
-                        f"_unwrap_tensoralias(fw_outs[{handler.base_idx}])"
-                        if base_unwrap
-                        else f"fw_outs[{handler.base_idx}]"
-                    )
-                    buf.writeline(
-                        f"ret_outs.append(gen_alias_from_base("
-                        f"{base_expr}, {out_expr}, "
-                        f"{handler.requires_grad!r}, {vms_name}, "
-                        f"replay_views={handler.replay_views!r}))"
-                    )
+                    if isinstance(handler, AliasOfInputHandler):
+                        base_expr = f"orig_inputs[{handler.base_idx}]"
+                    else:
+                        base_expr = f"fw_outs[{handler.base_idx}]"
+                        if handler._unwrap_aliased_base_tensor is _unwrap_tensoralias:
+                            base_expr = f"_unwrap_tensoralias({base_expr})"
+                    if handler.replay_under_no_grad:
+                        buf.bind(torch=torch)
+                        buf.writeline("with torch.no_grad():")
+                    with (
+                        buf.indent() if handler.replay_under_no_grad else nullcontext()
+                    ):
+                        buf.writeline(
+                            f"ret_outs.append(gen_alias_from_base("
+                            f"{base_expr}, {out_expr}, "
+                            f"{handler.requires_grad!r}, {vms_name}, "
+                            f"replay_views={handler.replay_views!r}))"
+                        )
                 else:
                     raise AssertionError(
                         f"unhandled output handler type: {type(handler).__name__}"
@@ -1189,6 +1207,12 @@ def _create_runtime_wrapper(
 
     @simple_wraps(_inner_compiled_fn)
     def runtime_wrapper(args: list[Any]) -> Any:
+        # Short-circuit eval when not profiling.
+        if not torch.autograd.profiler._is_profiler_enabled:
+            return _codegen_runtime_wrapper(
+                _inner_compiled_fn, _first_invocation_ctx, nothing, args
+            )
+
         cm = record_runtime_wrapper_prologue_enter()
         prologue_exited = False
 
@@ -1207,10 +1231,15 @@ def _create_runtime_wrapper(
             )
         finally:
             exit_prologue()
-        del args
         return result
 
-    if not (trace_joint and _should_disable_saved_tensors_hooks()):
+    # A wrapper rebuilt from a cache entry may run outside the hooks context the
+    # graph was compiled (and its hooks inlined) under, so the recorded decision
+    # wins over the ambient hooks.
+    disable_hooks = runtime_metadata.disable_saved_tensors_hooks
+    if disable_hooks is None:
+        disable_hooks = _should_disable_saved_tensors_hooks()
+    if not (trace_joint and disable_hooks):
         return runtime_wrapper
 
     @simple_wraps(runtime_wrapper)
@@ -1866,6 +1895,51 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         default_factory=lambda: collections.defaultdict(list)
     )
     other_arg_indices: list[int] = field(default_factory=list)
+    # Source indices (into aot_config.aot_autograd_arg_pos_to_source) of aliased
+    # inputs whose concrete int storage_offset is baked into synthetic-base views.
+    # Reused in post_compile so both cache misses and AOTAutogradCache hits
+    # install Dynamo STORAGE_OFFSET guards.
+    concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
+
+    def _install_synthetic_base_storage_offset_guards(
+        self,
+        aot_config: AOTConfig,
+    ) -> None:
+        # When aliased inputs are merged into a synthetic base, gen_alias_from_base
+        # bakes concrete int storage offsets into as_strided / as_strided_scatter.
+        # Dynamo's TENSOR_MATCH guard does not check storage_offset, so guard it
+        # explicitly to avoid reusing a cached graph across different overlap geometries.
+        sources = aot_config.aot_autograd_arg_pos_to_source
+        if (
+            not self.concrete_storage_offset_source_indices
+            or TracingContext.try_get() is None
+            or not sources
+        ):
+            return
+
+        from torch._dynamo.guards import GuardBuilder, install_guard
+        from torch._dynamo.source import (
+            is_constant_source,
+            TensorProperty,
+            TensorPropertySource,
+        )
+
+        for source_idx in self.concrete_storage_offset_source_indices:
+            if source_idx >= len(sources):
+                continue
+            source = sources[source_idx]
+            if (
+                source is None
+                or not source.subguards_allowed()
+                or is_constant_source(source)
+            ):
+                continue
+            install_guard(
+                TensorPropertySource(source, TensorProperty.STORAGE_OFFSET).make_guard(
+                    GuardBuilder.EQUALS_MATCH
+                ),
+                recompile_hint="storage_offset changed for aliased mutated input",
+            )
 
     def pre_compile(
         self,
@@ -1951,6 +2025,22 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
+
+        self.concrete_storage_offset_source_indices = []
+        for group in self.base_groups.values():
+            for orig_idx in group:
+                view_tensor = flat_args[orig_idx]
+                if not isinstance(view_tensor, Tensor) or not isinstance(
+                    view_tensor.storage_offset(), int
+                ):
+                    continue
+                desc = flat_args_descs[orig_idx]
+                source_idx = (
+                    desc.idx + aot_config.num_params_buffers
+                    if isinstance(desc, PlainAOTInput)
+                    else orig_idx
+                )
+                self.concrete_storage_offset_source_indices.append(source_idx)
 
         self.aliased_arg_idx_with_metadata_mutations = (
             aliased_arg_idx_with_metadata_mutations
@@ -2041,6 +2131,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     ) -> Callable[..., Any]:
         if not self.needs_post_compile:
             return compiled_fn
+
+        self._install_synthetic_base_storage_offset_guards(aot_config)
 
         from .codegen import PySourceBuilder
 
@@ -2234,6 +2326,8 @@ def merge_view_inputs(
     if not [info for info in mutated_input_info if info.mutates_data]:
         # Return early when there are no mutations.
         return fwd_inputs, fwd_inputs_descs, None
+    # Read once, so the two overlap guards below agree on it.
+    use_partition_guard = _use_storage_overlap_partition_guard()
 
     storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
     # pyrefly: ignore [implicit-any]
@@ -2278,7 +2372,10 @@ def merge_view_inputs(
         # I don't bother with that case for now: here, we only bail out earlier if we detect that **every** pair
         # of tensors in the current group that shares a storage is non-overlapping.
         aliased_input_indices_no_false_sharing = compute_overlapping_inputs(
-            aot_config, fwd_inputs, aliased_input_indices
+            aot_config,
+            fwd_inputs,
+            aliased_input_indices,
+            use_partition_guard=use_partition_guard,
         )
         if len(aliased_input_indices_no_false_sharing) <= 1:
             other_args.extend(
@@ -2395,6 +2492,10 @@ def merge_view_inputs(
             # We store just enough info here so that we can regenerate the view later.
             # Regeneration: curr_view._view_func(args[base_idx])
             inner_calling_convention_meta[curr_view_idx] = (base_idx, curr_view)
+    if use_partition_guard:
+        add_input_mutation_storage_overlap_partition_guard(
+            aot_config, fwd_inputs, mutated_input_info
+        )
     if len(base_args) == 0:
         if len(other_args) != len(fwd_inputs):
             raise AssertionError(
@@ -2630,6 +2731,8 @@ class AOTDispatchAutogradCompileSpec:
 class _AutogradSavedState:
     metadata: ViewAndMutationMeta
 
+    # Readable reference for _codegen_save_from_forward, which replaces it on the
+    # hot path. Keep the two in sync.
     def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
         tensors_saved_with_vc_check = fw_outs[
             self.metadata.tensors_saved_for_backwards_with_vc_check_slice
@@ -2890,7 +2993,7 @@ class _AutogradBackwardCompiler:
         saved_context = self.lazy_backward_info.saved_context
         saved_compile_context = self.lazy_backward_info.saved_compile_context
 
-        context = torch._C._DisableAutocast if self.disable_amp else nullcontext
+        context = torch._C._DisableAutocast() if self.disable_amp else _NULL_CONTEXT
         metrics_context = get_metrics_context()
         with (
             # Lazily compiling the backward builds as much graph as the forward
@@ -2899,7 +3002,7 @@ class _AutogradBackwardCompiler:
             deferred_full_gc(),
             tracing(saved_context),
             compile_context(saved_compile_context),
-            context(),
+            context,
             track_graph_compiling(self.aot_config, "backward"),
             metrics_context,
             dynamo_timed(
@@ -2919,9 +3022,12 @@ class _AutogradBackwardCompiler:
             # See Note: [Backward graph lazy lowering]
             if self.bw_compiler is None:
                 raise AssertionError("bw_compiler must not be None")
-            self.compiled_bw = self.bw_compiler(
-                copy.deepcopy(bw_module), placeholder_list
+            graph_name = get_aot_graph_name()
+            compiled_bw = self.bw_compiler(copy.deepcopy(bw_module), placeholder_list)
+            self.compiled_bw = maybe_wrap_compiled_graph(
+                compiled_bw, "backward", graph_name=graph_name
             )
+
             # Maybe save cache entry
             if self.try_save_cache_entry is not None:
                 self.try_save_cache_entry(
@@ -3277,6 +3383,82 @@ def _codegen_compiled_forward(
     return buf.build()
 
 
+def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[..., Any]:
+    """Codegen'd _AutogradSavedState.save_from_forward with the saved-output slices
+    and per-tensor detach decisions resolved at compile time."""
+    from .codegen import PySourceBuilder
+
+    def slice_src(s: slice) -> str:
+        start = "" if s.start is None else s.start
+        stop = "" if s.stop is None else s.stop
+        return f"{start}:{stop}"
+
+    vc_slice = fw_metadata.tensors_saved_for_backwards_with_vc_check_slice
+    no_vc_slice = fw_metadata.tensors_saved_for_backwards_no_vc_check_slice
+    symints_slice = fw_metadata.symints_saved_for_backwards_slice
+    opaque_slice = fw_metadata.opaque_objects_saved_for_backwards_slice
+    is_graph_input = fw_metadata.saved_tensor_is_graph_input
+    num_no_vc_check = fw_metadata.num_tensors_saved_with_no_vc_check
+    if num_no_vc_check is None:
+        raise AssertionError("num_tensors_saved_with_no_vc_check must not be None")
+    num_vc_check = len(is_graph_input) - num_no_vc_check
+
+    buf = PySourceBuilder(
+        "_save_from_forward",
+        args="ctx, fw_outs",
+        artifact_name="compiled_function_save_from_forward",
+    )
+    buf.bind(
+        torch=torch,
+        is_custom_class=is_custom_class,
+        CustomClassBase=CustomClassBase,
+        _mark_dynamic_=mark_dynamo_propagated_dynamic_indices,
+    )
+
+    with buf.indent():
+        buf.writeline(f"_vc = fw_outs[{slice_src(vc_slice)}]")
+        buf.writeline(f"_no_vc = fw_outs[{slice_src(no_vc_slice)}]")
+        buf.writeline(f"_symints = fw_outs[{slice_src(symints_slice)}]")
+        buf.writeline(f"_opaque = fw_outs[{slice_src(opaque_slice)}]")
+        if config.debug_assert:
+            checks = (
+                ("_vc", "isinstance(x, torch.Tensor)", "tensors_saved_with_vc_check to be Tensors"),
+                ("_no_vc", "isinstance(x, torch.Tensor)", "tensors_saved_no_vc_check to be Tensors"),
+                ("_symints", "isinstance(x, (int, float, torch.SymInt, torch.SymFloat))", "symint_outs to be int/float/SymInt/SymFloat"),
+                ("_opaque", "is_custom_class(type(x)) or isinstance(x, CustomClassBase)", "opaque_object_outs to be opaque types"),
+            )  # fmt: skip
+            for name, cond, expected in checks:
+                buf.writeline(f"if not all({cond} for x in {name}):")
+                with buf.indent():
+                    buf.writeline(
+                        f"raise AssertionError(f'expected all {expected}, "
+                        f"got types: {{[type(x) for x in {name}]}}')"
+                    )
+
+        # See Note [Detaching saved tensors in AOTAutograd]
+        names = []
+        for i, graph_input in enumerate(is_graph_input):
+            name = f"_t{i}"
+            names.append(name)
+            src = f"_vc[{i}]" if i < num_vc_check else f"_no_vc[{i - num_vc_check}]"
+            buf.writeline(f"{name} = {src}")
+            if not graph_input:
+                buf.writeline(f"if {name}._is_view():")
+                with buf.indent():
+                    buf.writeline(f"{name} = {name}.detach()")
+
+        for idx, dims in fw_metadata.dynamic_saved_tensors_idxs.items():
+            dims_name = buf.bind_value("_dyn_dims", dims)
+            buf.writeline(f"_mark_dynamic_({names[idx]}, {dims_name})")
+
+        buf.writeline(f"ctx.save_for_backward({', '.join(names[:num_vc_check])})")
+        buf.writeline(f"ctx._tensors_no_vc_check = [{', '.join(names[num_vc_check:])}]")
+        buf.writeline("ctx.symints = _symints")
+        buf.writeline("ctx.opaque_objects = _opaque")
+
+    return buf.build()
+
+
 def _codegen_compiled_backward(
     num_rng: int,
     num_tensors_no_vc_check: int | None,
@@ -3413,6 +3595,7 @@ class _AOTDispatchAutogradFunctionFactory:
             disable_amp,
             rng_state.num_rng,
         )
+        saved_state.save_from_forward = _codegen_save_from_forward(fw_metadata)  # type: ignore[method-assign]
 
         _codegen_bwd = _codegen_compiled_backward(
             rng_state.num_rng,
@@ -3480,13 +3663,15 @@ class _AOTDispatchAutogradFunctionFactory:
             buf.writeline("return non_diff")
 
         _codegen_transform_raw_returns: Callable[..., list[Any]] = buf.build()  # type: ignore[assignment]
+        # Config variable resolution is expensive; get it off the hot path.
+        do_debug_assert = config.debug_assert
+        num_forward_returns = fw_metadata.num_forward_returns
 
         # Monkey-patch forward_epilogue.finalize to use codegen'd transform
         def _codegen_finalize(ctx: Any, fw_outs: Any) -> tuple[Any, ...]:
-            num_forward_returns = fw_metadata.num_forward_returns
             raw_returns = list(fw_outs[:num_forward_returns])
             fw_outs_not_requiring_grad = _codegen_transform_raw_returns(raw_returns)
-            if config.debug_assert:
+            if do_debug_assert:
                 if num_mutated_runtime_inps > 0:
                     user_mutated_inputs_raw = raw_returns[0:num_mutated_runtime_inps]
                     mut_inp_infos = [
@@ -3507,7 +3692,8 @@ class _AOTDispatchAutogradFunctionFactory:
                         raise AssertionError(
                             "expected no TensorAlias in intermediates_raw"
                         )
-            ctx.mark_non_differentiable(*fw_outs_not_requiring_grad)
+            if fw_outs_not_requiring_grad:
+                ctx.mark_non_differentiable(*fw_outs_not_requiring_grad)
             ctx._materialize_non_diff_grads = False
             _snapshot_external_objects(ctx)
 
@@ -3626,7 +3812,7 @@ class _AOTDispatchAutogradFunctionFactory:
                     )
 
                 for idx, obj in getattr(ctx, "_external_objects", {}).items():
-                    index_to_external_object_weakref[idx] = weakref.ref(obj)
+                    set_external_object_by_index(idx, obj)
 
                 return call_func_at_runtime_with_args(
                     compiled_bw,
@@ -3644,12 +3830,12 @@ class AOTDispatchAutograd:
     @staticmethod
     def _raise_tangent_metadata_error(
         expected_type: type | None,
-        expected_meta: Any,
+        expected_meta: object,
         runtime_type: type,
-        runtime_meta: Any,
+        runtime_meta: object,
         orig_x: torch.Tensor,
         tangent_idx: int | None,
-        tangent_desc: Any | None,
+        tangent_desc: AOTInput | None,
         compile_id_str: str | None,
         tangent_stack_trace: str | None,
     ) -> RuntimeError:
@@ -3721,7 +3907,7 @@ Your tensor subclass must implement __coerce_same_metadata_as_tangent__."""
         x: Any,
         meta: PlainTensorMeta | SubclassCreationMeta,
         tangent_idx: int | None = None,
-        tangent_desc: Any | None = None,
+        tangent_desc: AOTInput | None = None,
         compile_id_str: str | None = None,
         tangent_stack_trace: str | None = None,
     ) -> tuple[Any, list[Any]]:
