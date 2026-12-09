@@ -5191,6 +5191,31 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
         self.assertEqual(opt_fn(x, y), fn(x, y))
 
+    def test_as_tensor_sequence_of_tensors(self):
+        # a sequence containing a tensor constructs exactly like torch.tensor
+        # and must trace through torch._refs.tensor instead of having the C++
+        # builtin fake-propagated; a bare tensor stays a passthrough
+        x = torch.tensor(3, dtype=torch.long)
+
+        def as_tensor_from_list(x):
+            return torch.as_tensor([x], dtype=torch.long)
+
+        def as_tensor_from_tuple_kwargs(x):
+            return torch.as_tensor(data=(x,), dtype=torch.long)
+
+        def tensor_from_list(x):
+            return torch.tensor([x], dtype=torch.long)
+
+        for fn in (as_tensor_from_list, as_tensor_from_tuple_kwargs, tensor_from_list):
+            opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
+            self.assertEqual(opt_fn(x), fn(x))
+
+        def as_tensor_passthrough(x):
+            return torch.as_tensor(x, dtype=torch.float32)
+
+        opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_passthrough)
+        self.assertEqual(opt_fn(x), as_tensor_passthrough(x))
+
     def test_partials_as_input_partials_lambda(self):
         def fn(f0, f1, x):
             return f0(x) * f1(x)
