@@ -98,6 +98,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._source_range_format import get_instruction_source_311
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_transformation import (
     create_binary_slice,
@@ -168,7 +169,6 @@ from .utils import (
     counters,
     dynamo_timed,
     get_chromium_event_logger,
-    get_instruction_source_311,
     get_locals_to_steal,
     get_static_address_type,
     get_unique_name_wrt,
@@ -789,11 +789,6 @@ class OutputGraph(OutputGraphCommon):
         self.compile_id: int = next(_compile_id_counter)
         # Set of globals installed via install_global* APIs
         self.installed_globals: set[str] = set()
-        # Names deleted in this trace, keyed by id() of the globals dict they
-        # were deleted from; the entry keeps the dict alive so the id cannot
-        # be reused. Later module-object or module-__dict__ accesses to those
-        # names graph-break (see check_deleted_global_access).
-        self.deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] = {}
 
         # TODO: maybe should just pass the entire f_code in here?  Not
         # sure...
@@ -1091,7 +1086,7 @@ class OutputGraph(OutputGraphCommon):
     def check_deleted_global_access(self, globals_dict: Any, name: str | None) -> None:
         """Graph-break if this trace deleted `name` from `globals_dict`; with
         name=None (a view of the whole dict), if it deleted any name."""
-        entry = self.deleted_globals_by_dict.get(id(globals_dict))
+        entry = self.side_effects.deleted_globals_by_dict.get(id(globals_dict))
         if entry is not None and (name is None or name in entry[1]):
             self.deleted_global_access_unsupported(f"name: {name}")
 
