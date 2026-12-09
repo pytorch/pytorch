@@ -3592,11 +3592,15 @@ def use_contiguous(m: _IntLike, n: _IntLike, k: _IntLike) -> bool:
 
 
 @functools.cache
-def get_ragged_k_splits(m: _IntLike, n: _IntLike, k: _IntLike) -> list[int]:
+def get_ragged_k_splits(
+    m: _IntLike, n: _IntLike, k: _IntLike, truncate: bool = True
+) -> list[int]:
     """Decompose-K splits for a static K that no split divides, such as a prime.
 
     Each split is K divided by a power-of-two chunk size of at least 256, rounded
     up; decomposeK and the Blackwell partial BMM handle the leftover K rows.
+    ``truncate=False`` returns every split rather than the first
+    ``num_decompose_k_splits``.
     """
     if isinstance(k, sympy.Expr) and not k.is_number:
         return []
@@ -3615,7 +3619,7 @@ def get_ragged_k_splits(m: _IntLike, n: _IntLike, k: _IntLike) -> list[int]:
             k_splits.append(k_split)
         k_part *= 2
     k_splits.sort()
-    if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+    if config.max_autotune_gemm_search_space == "EXHAUSTIVE" or not truncate:
         return k_splits
     return k_splits[: config.triton.num_decompose_k_splits]
 
