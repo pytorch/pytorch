@@ -599,7 +599,7 @@ class NodeInfo(NamedTuple):
 
 
 _NAN_PROPAGATING_FLOAT_OPS = frozenset(
-    {
+    [
         "add",
         "sub",
         "mul",
@@ -616,7 +616,7 @@ _NAN_PROPAGATING_FLOAT_OPS = frozenset(
         "sin",
         "cos",
         "erf",
-    }
+    ]
 )
 
 
@@ -642,8 +642,8 @@ def _node_may_hide_softmax_max_nan(
 
     indexing_exprs = user_node._body.indexing_exprs
     shared_index_expr: sympy.Expr | None = None
-    is_nan: set[torch.fx.Node] = set()
-    may_differ: set[torch.fx.Node] = set()
+    is_nan: OrderedSet[torch.fx.Node] = OrderedSet()
+    may_differ: OrderedSet[torch.fx.Node] = OrderedSet()
 
     for fx_node in user_node._body.root_block.graph.nodes:
         if fx_node.op != "call_method":
