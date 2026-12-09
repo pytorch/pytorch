@@ -553,7 +553,9 @@ class FSDPParamGroup:
         numels = [p._sharded_param_data.numel() * world_size for p in params]
         numel = sum(numels)
         # Allocated on the current stream, where the unsharded parameters are read
-        output = comm.allocate((numel,), dtype=dtype, device=self.device)
+        output = comm.allocate(
+            (numel,), dtype=dtype, device=self.device, parameter_major=True
+        )
         layout = (output.shape, output.stride(), output.dtype, output.device)
         if layout != ((numel,), (1,), dtype, self.device):
             raise ValueError(

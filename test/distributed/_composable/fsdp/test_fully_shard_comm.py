@@ -4283,7 +4283,7 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             self.num_parameter_major_calls = 0
             self.num_releases = 0
 
-        def allocate(self, size, *, dtype, device):
+        def allocate(self, size, *, dtype, device, parameter_major=False):
             return torch.empty(*size, dtype=dtype, device=device)
 
         def __call__(
@@ -4349,6 +4349,7 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         # forward and backward, gets a third. As in MORI's output pool, a group
         # leases its slot from its all-gather until release_output, and the next
         # all-gather into the slot waits for the previous holder's last use.
+        # Rank-major all-gathers get buffers of their own.
         tensors: list[torch.Tensor | None] = [None] * 3
         holders: list[object | None] = [None] * 3
         last_uses: list[torch.Event | None] = [None] * 3
@@ -4358,7 +4359,9 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
                 super().__init__()
                 self.i = i
 
-            def allocate(self, size, *, dtype, device):
+            def allocate(self, size, *, dtype, device, parameter_major=False):
+                if not parameter_major:
+                    return super().allocate(size, dtype=dtype, device=device)
                 if tensors[self.i] is None:
                     tensors[self.i] = torch.empty(*size, dtype=dtype, device=device)
                 return tensors[self.i]
@@ -4483,6 +4486,19 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             model(torch.randn(4, dim, device=device))
 
     @skip_if_lt_x_gpu(2)
+    def test_rank_major_group_on_slot_comm(self):
+        # Block 2 keeps the rank-major layout it chose before getting slot 0's
+        # comm, so its all-gather buffers must not alias the slot that block 0's
+        # unsharded parameters, saved for backward, view
+        ref_model, model, dim = self._models(shard_dim=0)
+        model[2].unshard()
+        model[2].reshard()
+        self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim, num_iters=2)
+        group = fully_shard.state(model[2])._fsdp_param_group
+        self.assertIsNone(group._parameter_major_output)
+
+    @skip_if_lt_x_gpu(2)
     def test_set_comm_after_lazy_init(self):
         # Groups keep the layout chosen at lazy init: a parameter-major comm set
         # later gets rank-major calls, also through an explicit unshard that
@@ -4511,7 +4527,7 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         _, model, dim = self._models(shard_dim=0)
 
         class StridedAllGather(self.GroupedAllGather):
-            def allocate(self, size, *, dtype, device):
+            def allocate(self, size, *, dtype, device, parameter_major=False):
                 return torch.empty((*size, 2), dtype=dtype, device=device)[..., 0]
 
         model.set_custom_all_gather(StridedAllGather())
