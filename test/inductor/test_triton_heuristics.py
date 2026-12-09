@@ -1922,7 +1922,8 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(num_warps(103, 10), [4, 8])
         self.assertEqual(num_warps(103, 10, rnumel=1536), [4, 8])
         self.assertEqual(num_warps(103, 10, num_load=8), [4, 8])
-        # Other rows, heavy or mix-order kernels and other GPUs keep the existing configs.
+        # Other rows, heavy or mix-order kernels, other GPUs and batch_invariant keep
+        # the existing configs.
         self.assertEqual(num_warps(103, 10, rnumel=1024), [1])
         self.assertEqual(num_warps(103, 10, rnumel=4096), [8])
         self.assertEqual(num_warps(103, 10, num_load=9), [8])
@@ -1930,6 +1931,7 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(num_warps(90, 9), [8])
         self.assertEqual(num_warps(100, 10), [8])
         self.assertEqual(num_warps(103, 10, device_type="hip"), [8])
+        self.assertEqual(num_warps(103, 10, batch_invariant=True), [8])
         # Deterministic mode keeps one config: the 4-warp one.
         (picked,) = filter_reduction_configs_for_determinism(
             {"deterministic": True}, configs(103, 10)

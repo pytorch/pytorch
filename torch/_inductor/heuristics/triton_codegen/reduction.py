@@ -649,9 +649,12 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     and 1024 < rnumel <= 2048
                     and loads_and_red < 10
                     and not inductor_meta.get("RSPLIT_SIZE")
+                    and not inductor_meta.get("batch_invariant")
                 ):
                     # 16 elements per thread, which sm_103 needs to reach HBM bandwidth
                     # (see sm103_config in get_configs). The default config runs 8 warps.
+                    # batch_invariant keeps one config: autotuning could pick another
+                    # warp count, so other bits, for another batch size.
                     configs.append(
                         triton_config_reduction(
                             size_hints,
