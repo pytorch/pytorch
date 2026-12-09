@@ -396,7 +396,7 @@ struct Vectorized<c10::qint32> : public Vectorizedqi {
     if (count != size()) {
       memcpy(ptr, &vals, std::min<int64_t>(count, size()) * sizeof(value_type));
     } else {
-      _mm512_storeu_si512((__m512i*)ptr, vals);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr), vals);
     }
   }
 
@@ -435,9 +435,13 @@ struct Vectorized<c10::qint32> : public Vectorizedqi {
       int32_t zero_point,
       float inverse_scale [[maybe_unused]]) {
     Vectorized<c10::qint32> retval = {};
-    auto rhs_data = (__m512)rhs[0];
+    auto rhs_data = static_cast<__m512>(rhs[0]);
     at::native::quantize_vec<c10::qint32, /*precision=*/32>(
-        scale, zero_point, (float*)&rhs_data, (c10::qint32*)&retval.vals, 16);
+        scale,
+        zero_point,
+        reinterpret_cast<float*>(&rhs_data),
+        reinterpret_cast<c10::qint32*>(&retval.vals),
+        16);
     return retval;
   }
 
@@ -598,7 +602,7 @@ struct Vectorized<c10::qint8> : public Vectorizedqi {
     if (count != size()) {
       memcpy(ptr, &vals, std::min<int64_t>(count, size()) * sizeof(value_type));
     } else {
-      _mm512_storeu_si512((__m512i*)ptr, vals);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr), vals);
     }
   }
 
@@ -686,7 +690,7 @@ struct Vectorized<c10::qint8> : public Vectorizedqi {
       float scale,
       int32_t zero_point,
       float inverse_scale) {
-    auto* rhs_data = (float*)rhs.data();
+    auto* rhs_data = reinterpret_cast<const float*>(rhs.data());
     std::array<int8_t, 64> quantized_values;
     QuantizeAvx512<value_type>(
         rhs_data, quantized_values.data(), 64, inverse_scale, zero_point);
@@ -813,7 +817,7 @@ struct Vectorized<c10::quint8> : public Vectorizedqi {
     if (count != size()) {
       memcpy(ptr, &vals, std::min<int64_t>(count, size()) * sizeof(value_type));
     } else {
-      _mm512_storeu_si512((__m512i*)ptr, vals);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr), vals);
     }
   }
 
@@ -903,7 +907,7 @@ struct Vectorized<c10::quint8> : public Vectorizedqi {
       float scale,
       int32_t zero_point,
       float inverse_scale) {
-    auto* rhs_data = (float*)rhs.data();
+    auto* rhs_data = reinterpret_cast<const float*>(rhs.data());
     std::array<uint8_t, 64> quantized_values;
     QuantizeAvx512<value_type>(
         rhs_data, quantized_values.data(), 64, inverse_scale, zero_point);
@@ -1124,8 +1128,8 @@ struct Vectorized<c10::qint32> : public VectorizedQuantizedConverter<
         scale,
         zero_point,
         float_vals.data(),
-        (c10::qint32*)qvals.data(),
-        16 * static_cast<size_t>(float_num_vecs()));
+        reinterpret_cast<c10::qint32*>(qvals.data()),
+        float_vals.size());
 
     return Vectorized<c10::qint32>::loadu(qvals.data());
   }
@@ -1254,7 +1258,7 @@ struct Vectorized<c10::qint8> : public VectorizedQuantizedConverter<
         zero_point,
         float_vals.data(),
         reinterpret_cast<c10::qint8*>(qvals.data()),
-        16 * static_cast<size_t>(float_num_vecs()));
+        float_vals.size());
 
     return Vectorized<c10::qint8>::loadu(qvals.data());
   }
@@ -1373,7 +1377,7 @@ struct Vectorized<c10::quint8> : public VectorizedQuantizedConverter<
         zero_point,
         float_vals.data(),
         reinterpret_cast<c10::quint8*>(qvals.data()),
-        16 * static_cast<size_t>(float_num_vecs()));
+        float_vals.size());
 
     return Vectorized<c10::quint8>::loadu(qvals.data());
   }
@@ -1435,8 +1439,8 @@ struct Vectorized<c10::quint8> : public VectorizedQuantizedConverter<
             static_cast<int32_t>(std::nearbyint(
                 static_cast<float>(inp[i].vals[j]) * multiplier)) +
             zero_point;
-        retval.vals[i * elem_per_int_vec + j] =
-            std::min<int32_t>(std::max<int32_t>(rounded, min_val), max_val);
+        retval.vals[i * elem_per_int_vec + j] = static_cast<value_type>(
+            std::min<int32_t>(std::max<int32_t>(rounded, min_val), max_val));
       }
     }
     return retval;
