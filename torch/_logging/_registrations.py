@@ -228,9 +228,15 @@ register_artifact(
     "Detailed Inductor overlap scheduling pass information",
     off_by_default=True,
 )
+# Deprecated in 2.17; see https://github.com/pytorch/pytorch/issues/204051.
 register_artifact(
     "partitioned_scatter",
-    "Inductor partitioned scatter pass decisions and memory accounting",
+    "Deprecated: partitioned scatter was removed; this logs nothing. Use scatter_preagg.",
+    off_by_default=True,
+)
+register_artifact(
+    "scatter_preagg",
+    "Inductor scatter pre-aggregation template decisions",
     off_by_default=True,
 )
 register_artifact(

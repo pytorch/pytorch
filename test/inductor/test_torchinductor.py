@@ -23677,6 +23677,7 @@ if RUN_GPU:
             self.assertEqual(a_ref.grad, a_test.grad)
             self.assertEqual(b_ref.grad, b_test.grad)
 
+        @config.patch(scatter_preagg_template=False)
         def test_optimize_indexing_assert(self):
             def has_indirect(code, tl_fn: str):
                 self.assertTrue(
