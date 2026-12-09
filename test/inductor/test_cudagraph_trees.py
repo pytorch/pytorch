@@ -58,6 +58,7 @@ from torch.testing._internal.common_device_type import (
     onlyCUDA,
 )
 from torch.testing._internal.common_utils import (
+    disable_gc,
     instantiate_parametrized_tests,
     IS_ARM64,
     IS_CI,
@@ -3155,6 +3156,39 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             del out_ref
             self.assertEqual(len(list(node.path_live_weakrefs())), 0)
+
+        @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
+        def test_dead_input_kept_alive_by_reference_cycle(self, device):
+            def foo(args):
+                x = args[0]
+                args.clear()
+                return (x + 1,)
+
+            def foo2(args):
+                x = args[0]
+                args.clear()
+                return (x * 2,)
+
+            inp = torch.rand([4], device=device)
+            foo_cg = self.cudagraphify_impl(foo, [inp], ())
+            foo2_cg = self.cudagraphify_impl(foo2, [torch.rand_like(inp)], ())
+
+            with disable_gc():
+                for i in range(5):
+                    (y,) = foo_cg([inp])
+                    args = [y]
+                    if i >= 3:
+                        # y died while foo2 was recorded; now only an
+                        # uncollected cycle keeps it alive during replay.
+                        cycle = [y]
+                        cycle.append(cycle)
+                        del cycle
+                    del y
+                    (z,) = foo2_cg(args)
+                    self.assertEqual(z, (inp + 1) * 2)
+                    del z
+            # foo2 was replayed, not re-recorded
+            self.assertEqual(self.get_root_children(), [1])
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
         def test_tensor_no_longer_in_pool(self, device):
