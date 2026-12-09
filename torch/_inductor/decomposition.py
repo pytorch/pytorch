@@ -495,9 +495,17 @@ def clamp_tensor(
 
 
 @register_decomposition(aten.clamp.default)
-def clamp(x, min=None, max=None):
+def clamp(x, min=None, max=None, *, preserve_literal_nan_bound=False):
     if not (is_strict_cuda_triton(x.device) and is_strict_float_dtype(x.dtype)):
         return _clamp_opmath(x, min, max)
+
+    bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.dtype.itemsize]
+    if preserve_literal_nan_bound:
+        bound = min if min is not None else max
+        if isinstance(bound, float) and math.isnan(bound):
+            # Convert on the host as eager does, then carry the bits as an integer.
+            bound_bits = torch.tensor(bound, dtype=x.dtype, device="cpu").view(bits).item()
+            return torch.full_like(x, bound_bits, dtype=bits).view(x.dtype)
 
     # Compare scalar bounds in opmath precision without narrowing between bounds.
     value = x.to(utils.get_computation_dtype(x.dtype))
@@ -510,7 +518,6 @@ def clamp(x, min=None, max=None):
         value = torch.where(value > upper, upper, value)
 
     # Preserve NaN bits from the input tensor across the opmath cast.
-    bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.dtype.itemsize]
     result = torch.where(
         torch.isnan(x), x.view(bits), value.to(x.dtype).view(bits)
     ).view(x.dtype)
@@ -527,18 +534,14 @@ def clamp(x, min=None, max=None):
 def clamp_min_scalar(x, min):
     if not (is_strict_cuda_triton(x.device) and is_strict_float_dtype(x.dtype)):
         return NotImplemented
-    if isinstance(min, float) and math.isnan(min):
-        return torch.full_like(x, min)
-    return clamp(x, min=min)
+    return clamp(x, min=min, preserve_literal_nan_bound=True)
 
 
 @register_decomposition(aten.clamp_max.default)
 def clamp_max_scalar(x, max):
     if not (is_strict_cuda_triton(x.device) and is_strict_float_dtype(x.dtype)):
         return NotImplemented
-    if isinstance(max, float) and math.isnan(max):
-        return torch.full_like(x, max)
-    return clamp(x, max=max)
+    return clamp(x, max=max, preserve_literal_nan_bound=True)
 
 
 @register_decomposition(aten.clamp_min.Tensor)

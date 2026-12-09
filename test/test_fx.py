@@ -16,6 +16,7 @@ import numbers
 import operator
 import os
 import pickle
+import struct
 import subprocess
 import sys
 import threading
@@ -3820,6 +3821,16 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
 
         fm = FooMod()
         self.checkGraphModule(fm, (torch.rand(3, 4),))
+
+    def test_nan_constant_codegen_preserves_bits(self):
+        negative_nan = -float("nan")
+        payload_nan = struct.unpack(">d", bytes.fromhex("7ff8123456789abc"))[0]
+        values = (negative_nan, payload_nan, float("nan"))
+        graph = torch.fx.Graph()
+        graph.output(values)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        self.assertEqual(struct.pack(">ddd", *gm()), struct.pack(">ddd", *values))
 
     def test_inf_nan_kwds(self):
         graph: torch.fx.Graph = torch.fx.Graph()
