@@ -5808,14 +5808,14 @@ class AlgorithmSelectorCache(PersistentCache):
                 current_size = base.untyped_storage().size() // base.element_size()
                 if needed_size > current_size:
                     # Create a new base tensor with sufficient storage
-                    if base.dtype == torch.float4_e2m1fn_x2:
+                    if base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                         new_base = torch.randint(
                             0,
                             256,
-                            (needed_size,),
+                            (needed_size * base.element_size(),),
                             dtype=torch.uint8,
                             device=base.device,
-                        ).view(torch.float4_e2m1fn_x2)
+                        ).view(base.dtype)
                     else:
                         new_base = torch.randn(
                             needed_size,
@@ -5850,14 +5850,14 @@ class AlgorithmSelectorCache(PersistentCache):
 
         if needed_out_size > current_out_size:
             # Create a new base tensor with sufficient storage
-            if out_base.dtype == torch.float4_e2m1fn_x2:
+            if out_base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                 new_out_base = torch.randint(
                     0,
                     256,
-                    (needed_out_size,),
+                    (needed_out_size * out_base.element_size(),),
                     dtype=torch.uint8,
                     device=out_base.device,
-                ).view(torch.float4_e2m1fn_x2)
+                ).view(out_base.dtype)
             else:
                 new_out_base = torch.randn(
                     needed_out_size,
