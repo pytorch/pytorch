@@ -720,6 +720,50 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         )
         self.assertEqual(out.shape, (global_bs * slen, dim))
 
+    def test_strided_shard_not_shard_order_redistribute(self):
+        # _StridedShard(0, sf=3) is not a shard order on a 2x2 mesh, so the greedy
+        # planner computes mesh dim 1's logical shape from it. That must neither
+        # specialize a dynamic size nor need a concrete mesh coordinate. chunk_fn
+        # runs no collective, so its compiled values are checked against eager.
+        dist.destroy_process_group()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        strided = _StridedShard(0, split_factor=3)
+
+        def make_fn(src, dst, local_to_global):
+            def fn(local):
+                shape = (local.shape[0] * local_to_global, local.shape[1])
+                dt = DTensor.from_local(
+                    local, mesh, src, shape=shape, stride=(shape[1], 1), run_check=False
+                )
+                return dt.redistribute(mesh, dst).to_local()
+
+            return fn
+
+        gather_fn = make_fn((strided, Shard(0)), (strided, Replicate()), 4)
+        chunk_fn = make_fn((strided, Replicate()), (strided, Shard(1)), 2)
+        for compile_on_one_rank in (False, True):
+            torch._dynamo.reset()
+            with torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank):
+                out = torch.compile(gather_fn, backend="aot_eager", fullgraph=True)(
+                    torch.randn(3, 4, device=self.device_type)
+                )
+                self.assertEqual(out.shape, (6, 4))
+                x = torch.randn(3, 4, device=self.device_type)
+                out = torch.compile(chunk_fn, backend="aot_eager", fullgraph=True)(x)
+                self.assertEqual(out, chunk_fn(x))
+
+        # chunk_fn never reads mesh dim 1's logical shape, so a recompile across
+        # sizes with different divisibility by 3 * 2 could only come from
+        # computing it.
+        torch._dynamo.reset()
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled_fn = torch.compile(chunk_fn, backend=cnt, fullgraph=True, dynamic=True)
+        for n in (3, 5, 6, 8):
+            x = torch.randn(n, 4, device=self.device_type)
+            self.assertEqual(compiled_fn(x), chunk_fn(x))
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_device_mesh_compile(self):
         def fn(x: DeviceMesh):
             # test size()
