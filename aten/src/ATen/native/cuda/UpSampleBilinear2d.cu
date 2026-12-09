@@ -31,6 +31,7 @@
 #include <ATen/ops/_upsample_bilinear2d_aa_backward_native.h>
 #include <ATen/ops/_upsample_bilinear2d_aa_native.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/upsample_bilinear2d_backward_native.h>
 #include <ATen/ops/upsample_bilinear2d_native.h>
 #include <ATen/ops/zeros.h>
@@ -91,6 +92,7 @@ __global__ void upsample_bilinear2d_out_frame(
 // upsample_bilinear2d_out_frame runs one thread per output pixel and loops
 // over all N*C planes. Below this many output pixels per SM/CU it leaves the
 // device idle, and the one-thread-per-element kernels below are faster.
+// 0 keeps the plane kernel on unmeasured ROCm architectures.
 int64_t plane_kernel_min_pixels_per_sm() {
 #ifdef USE_ROCM
   const auto& hooks = at::detail::getCUDAHooks();
@@ -105,6 +107,7 @@ int64_t plane_kernel_min_pixels_per_sm() {
   }
   return 0;
 #else
+  // 256 pixels/SM fills one 256-thread block per SM; tuned on SM90/SM100.
   return 256;
 #endif
 }
@@ -138,19 +141,20 @@ __global__ void upsample_bilinear2d_out_frame_per_element(
   const index_t height2 = odata.size(2);
   const index_t width2 = odata.size(3);
 
-  // Use int64_t loop stride instead of CUDA_KERNEL_LOOP_TYPE (which computes
-  // blockDim.x * gridDim.x in 32-bit unsigned) so 64-bit numel never overflows.
+  // Keep loop index and stride 64-bit so large numel never overflows.
+  // TODO: fix 32-bit stride overflow in CUDA_KERNEL_LOOP_TYPE (KernelUtils.h)
+  // and reuse it here.
   const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
   for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        index < static_cast<int64_t>(numel);
        index += stride) {
     const index_t idx = static_cast<index_t>(index);
-    const int w2 = idx % width2;
+    const index_t w2 = idx % width2;
     index_t index_temp = idx / width2;
-    const int h2 = index_temp % height2;
+    const index_t h2 = index_temp % height2;
     index_temp /= height2;
-    const int c = index_temp % channels;
-    const int n = index_temp / channels;
+    const index_t c = index_temp % channels;
+    const index_t n = index_temp / channels;
 
     const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
         rheight, h2, align_corners, /*cubic=*/false);
@@ -824,25 +828,32 @@ static void upsample_bilinear2d_out_cuda_template(
   int input_width = input.size(3);
 
   const auto memory_format = input.suggest_memory_format();
-  // Batch-1 permuted views (e.g. pos_embed.permute(2,0,1).unsqueeze(0)) have
-  // suggest_memory_format() == Contiguous because stride[0] < C*H*W, yet are
-  // channels_last contiguous in memory. Detect them so they take the coalesced
-  // NHWC kernel instead of stride-C reads in the plane kernel.
-  const bool input_cl_contiguous = !input.is_contiguous() &&
+  // Channels-last in memory (including batch-1 permuted views like
+  // pos_embed.permute(2, 0, 1).unsqueeze(0), where suggest_memory_format()
+  // is Contiguous because stride[0] < C*H*W), but not NCHW-contiguous.
+  const bool input_nhwc_only = !input.is_contiguous() &&
       input.is_contiguous(at::MemoryFormat::ChannelsLast);
-  const bool input_is_cl =
-      memory_format == at::MemoryFormat::ChannelsLast || input_cl_contiguous;
-  const bool output_is_cl =
+  const bool input_is_channels_last =
+      memory_format == at::MemoryFormat::ChannelsLast || input_nhwc_only;
+  const bool output_is_channels_last =
       output.is_contiguous(at::MemoryFormat::ChannelsLast);
+
+  const bool channels_last_direct =
+      input_is_channels_last && output_is_channels_last && channels >= 16;
+
   // A non-channels_last output needs a channels_last temp and a copy back.
-  // That pays off with many channels and up to 4x upsampling by area. Past
-  // that, the strided kernels read a small, cached input and skip the
-  // output-sized temp.
+  // Pays off with many channels and up to 4x upsampling by area; past that,
+  // the strided kernels read a small cached input and skip the temp buffer.
   const int64_t copy_min_channels = channels_last_copy_min_channels();
+  const bool within_copy_area =
+      static_cast<int64_t>(output_height) * output_width <=
+      int64_t{4} * input_height * input_width;
+  const bool channels_last_copy_out = input_nhwc_only &&
+      !output_is_channels_last && copy_min_channels > 0 &&
+      channels >= copy_min_channels && within_copy_area;
+
   const bool channels_last_path =
-      (input_is_cl && output_is_cl && channels >= 16) ||
-      (input_cl_contiguous && !output_is_cl && copy_min_channels > 0 &&
-       channels >= copy_min_channels && output.numel() <= 4 * input.numel());
+      channels_last_direct || channels_last_copy_out;
 
   if (input.sizes() == output.sizes()) {
     output.copy_(input);
@@ -893,11 +904,9 @@ static void upsample_bilinear2d_out_cuda_template(
           " is too large for the channels_last CUDA kernel launch");
 
       at::Tensor input_cl = input.contiguous(at::MemoryFormat::ChannelsLast);
-      at::Tensor output_cl = output_is_cl
+      at::Tensor output_cl = output_is_channels_last
           ? output
-          : at::empty(
-                output.sizes(),
-                output.options().memory_format(at::MemoryFormat::ChannelsLast));
+          : at::empty_like(output, at::MemoryFormat::ChannelsLast);
 
       const scalar_t* idata = input_cl.const_data_ptr<scalar_t>();
       scalar_t* odata = output_cl.mutable_data_ptr<scalar_t>();
@@ -923,7 +932,7 @@ static void upsample_bilinear2d_out_cuda_template(
             output_cl.numel());
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
-      if (!output_is_cl) {
+      if (!output_is_channels_last) {
         output.copy_(output_cl);
       }
     } else {

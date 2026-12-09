@@ -9731,6 +9731,67 @@ class TestNNDeviceType(NNTestCase):
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
 
+    @onlyCUDA
+    @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
+    @toleranceOverride({torch.double: tol(atol=1e-7, rtol=1e-7),
+                        torch.float: tol(atol=1e-4, rtol=1e-5),
+                        torch.half: tol(atol=1e-2, rtol=1e-2),
+                        torch.bfloat16: tol(atol=5e-2, rtol=5e-2)})
+    @parametrize_test("align_corners", [False, True])
+    @parametrize_test("channels", [32, 128])
+    @parametrize_test("out_size", [[12, 12], [24, 24], [13, 19], [40, 40]])
+    def test_upsamplingBilinear2d_channels_last_permuted_and_small_plane(
+        self, device, dtype, align_corners, channels, out_size
+    ):
+        # Batch-1 permuted NHWC views (pos.permute(2, 0, 1).unsqueeze(0)) have
+        # suggest_memory_format() == Contiguous yet are channels_last contiguous;
+        # C=32, NCHW, and >4x upsampling (40, 40) take the per-element/vec4 CUDA path.
+        pos = make_tensor((16, 16, channels), device=device, dtype=dtype, low=-1, high=1)
+        x_perm = pos.permute(2, 0, 1).unsqueeze(0)
+        x_nchw = x_perm.contiguous()
+        x_nhwc = pos.unsqueeze(0).permute(0, 3, 1, 2)
+
+        for x in (x_perm, x_nchw, x_nhwc):
+            ref = F.interpolate(
+                x.cpu().double(), size=out_size, mode="bilinear", align_corners=align_corners
+            )
+            out = F.interpolate(
+                x, size=out_size, mode="bilinear", align_corners=align_corners
+            )
+            self.assertEqual(out.stride(), ref.stride())
+            self.assertEqual(out.cpu(), ref.to(dtype))
+
+    @onlyCUDA
+    @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
+    @toleranceOverride({torch.double: tol(atol=1e-7, rtol=1e-7),
+                        torch.float: tol(atol=1e-4, rtol=1e-5),
+                        torch.half: tol(atol=1e-2, rtol=1e-2),
+                        torch.bfloat16: tol(atol=5e-2, rtol=5e-2)})
+    @parametrize_test("align_corners", [False, True])
+    def test_upsamplingBilinear2d_channels_last_copy_out(self, device, dtype, align_corners):
+        # Non-channels_last out= buffers (strided and NCHW) with channels_last-contiguous
+        # inputs (batch-1 permuted view, batch-2 channels_last) and NCHW input.
+        # NaN prefill catches unwritten elements on the copy-back path.
+        pos = make_tensor((16, 16, 128), device=device, dtype=dtype, low=-1, high=1)
+        x_perm = pos.permute(2, 0, 1).unsqueeze(0)
+        x_cl = make_tensor((2, 16, 16, 128), device=device, dtype=dtype, low=-1, high=1).permute(0, 3, 1, 2)
+
+        for x in (x_perm, x_perm.contiguous(), x_cl):
+            n = x.size(0)
+            ref = F.interpolate(
+                x.cpu().double(), size=[12, 12], mode="bilinear", align_corners=align_corners
+            ).to(dtype)
+
+            for out_buf in (
+                torch.empty(n, 128, 12, 24, device=device, dtype=dtype)[:, :, :, ::2],
+                torch.empty(n, 128, 12, 12, device=device, dtype=dtype),
+            ):
+                out_buf.fill_(float("nan"))
+                torch.ops.aten.upsample_bilinear2d.out(
+                    x, [12, 12], align_corners, None, None, out=out_buf
+                )
+                self.assertEqual(out_buf.cpu(), ref)
+
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("mode", ["nearest", "nearest-exact"])
