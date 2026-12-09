@@ -528,6 +528,14 @@ def template_output_size(template: ir.Buffer) -> list[sympy.Expr]:
     return [V.graph.sizevars.simplify(s) for s in template.get_size()]
 
 
+def batch_rows_static(template: ir.Buffer) -> bool:
+    """Whether each batch of a batched (B, M, N) template output has a static
+    M, as per-tile partials, which count row tiles per batch, need. An
+    unbatched output has no such constraint."""
+    size = template_output_size(template)
+    return len(size) != 3 or isinstance(size[1], sympy.Integer)
+
+
 def template_output_matrix(template: ir.Buffer) -> tuple[sympy.Expr, sympy.Expr]:
     """The row-major template output as an (M, N) matrix, with any batch dim
     folded into M."""
@@ -721,6 +729,10 @@ def template_reduction_axis(
             for dep in deps
         ):
             return 0
+    # The remaining reductions store partials. A batched output's partials
+    # count row tiles per batch, which needs a static M.
+    if not batch_rows_static(template):
+        return None
     unsplit = node.unsplit_reduction()
     if unsplit is not node:
         # The whole reduction replaces both stages of the split.
@@ -929,7 +941,8 @@ def tile_fits_reduction_epilogue(
         return False
     partials, after = finished_after_kernel(tile, template, epilogue_nodes)
     if any(node.is_reduction() for node in after) or not all(
-        finishes_from_partials(node, m, n) for node in partials
+        finishes_from_partials(node, m, n) and batch_rows_static(template)
+        for node in partials
     ):
         return False
     epilogue_nodes = [node for node in epilogue_nodes if node not in after]
