@@ -1778,7 +1778,6 @@ class TestMPS(TestCaseMPS):
         out_mps = a @ b
         out_cpu = a.cpu() @ b.cpu()
         self.assertEqual(out_cpu, out_mps.cpu(), **tol)
-        self.assertEqual(out_cpu, torch.bmm(a[None], b[None])[0].cpu(), **tol)  # batch-1 bmm shares the GEMV route
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("transpose", [False, True])
@@ -1860,8 +1859,6 @@ class TestMPS(TestCaseMPS):
             out_mps = torch.addmm(bias, a, b, alpha=alpha, beta=beta)
             out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=alpha, beta=beta)
             self.assertEqual(out_cpu, out_mps.cpu(), **self._gemv_tol(dtype, K))
-            for op, ref in [(torch.addbmm, out_cpu), (torch.baddbmm, out_cpu[None])]:  # 2-D input broadcasts
-                self.assertEqual(ref, op(bias, a[None], b[None], alpha=alpha, beta=beta).cpu(), **self._gemv_tol(dtype, K))
 
     def test_gemv_addmm_beta_zero_ignores_bias(self):
         # beta==0 must not read the bias (may hold NaN), matching addmm semantics.

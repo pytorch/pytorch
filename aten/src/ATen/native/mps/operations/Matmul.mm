@@ -257,7 +257,7 @@ void dispatch_gemv(const Tensor& A,
   });
 }
 
-// Rank-1 GEMV gate for mm/addmm and batch-1 bmm: dispatch when out is rank-1 (M==1 xor N==1)
+// Rank-1 GEMV gate for mm/addmm: dispatch when out is rank-1 (M==1 xor N==1)
 // and unit-stride along its length, otherwise return false to fall back to MPSGraph
 // A=(M,K), B=(K,N).
 bool try_mps_gemv(const Tensor& A,
@@ -849,15 +849,6 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
   }
   check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
 
-  // Batch-1 rank-1 (M==1 or N==1): route to the metal GEMV kernels.
-  if (batch1.size(0) == 1 && (batch1.size(1) == 1 || batch2.size(2) == 1)) {
-    const auto out_2d = opType == BADDBMM_OP_TYPE ? result[0] : result;
-    const auto bias_2d = opType == BADDBMM_OP_TYPE ? input.expand_as(result)[0] : input;
-    if (try_mps_gemv(batch1[0], batch2[0], out_2d, bias_2d, alpha, beta, GemmEpilogue::Bias)) {
-      return result;
-    }
-  }
-
   // Use Metal kernels for integer and complex types
   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
     return do_metal_addbmm_or_baddbmm(input, batch1, batch2, alpha, beta, result, opType == BADDBMM_OP_TYPE);
@@ -1202,12 +1193,6 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
-
-  // Batch-1 rank-1 (M==1 or N==1): route to the metal GEMV kernels.
-  const bool is_gemv_shape = batch1.size(0) == 1 && (batch1.size(1) == 1 || batch2.size(2) == 1);
-  if (is_gemv_shape && try_mps_gemv(batch1[0], batch2[0], result[0], std::nullopt, 1, 0, GemmEpilogue::None)) {
-    return result;
-  }
 
   if (c10::isIntegralType(batch1.scalar_type(), true)) {
     return do_metal_bmm(batch1, batch2, result);
