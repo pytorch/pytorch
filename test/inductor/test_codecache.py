@@ -59,6 +59,7 @@ from torch._inductor.codecache import (
     TensorMetadata,
     TensorMetadataAndValues,
 )
+from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 from torch._inductor.codegen.cuda.compile_utils import cuda_compile_command
 from torch._inductor.cpp_builder import normalize_path_separator
@@ -101,6 +102,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
+    IS_WINDOWS,
     parametrize,
     skipIfCppFakeTensor,
     skipIfWindowsXPU,
@@ -3102,7 +3104,9 @@ class TestStandaloneCompile(TestCase):
         eager_out = f(x)
 
         with (
-            tempfile.TemporaryDirectory() as temp_dir,
+            # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+            # in this cache dir stays loaded (CPython never unloads extension modules).
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir,
             config.patch(graph_partition=graph_partition),
         ):
             path = (
@@ -3269,7 +3273,9 @@ class TestStandaloneCompile(TestCase):
         x = torch.randn(2, 4)
         eager_out = mod(x).detach()
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel .pyd loaded from
+        # this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(mod)(x)
                 if kwargs:
@@ -3310,7 +3316,9 @@ class TestStandaloneCompile(TestCase):
 
         eager_out = f(x)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+        # in this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(f)(x)
                 if kwargs:
@@ -4343,6 +4351,49 @@ class TestFxGraphCacheHashing(TestCase):
         data = pickler.dumps(large)
         self.assertIsInstance(pickle.loads(data), TensorMetadata)
 
+    def test_backend_inline_constant_limit(self):
+        """
+        A backend's 1-D inline limit decides both the cache key and the lowering.
+        """
+        param = torch.nn.Parameter(torch.rand(4))
+        param._is_frozen_param = True
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        gm._has_frozen_params = True
+        gm._frozen_param0 = param
+
+        def fn(x):
+            return x * torch.tensor([0.5, 1.0, 1.5, 2.0])
+
+        x = torch.rand(3, 4)
+        add_tensor_constant = GraphLowering.add_tensor_constant
+        for limit, inlined in ((None, True), (0, False)):
+            override = (
+                mock.patch.object(
+                    CppScheduling, "max_inline_constant_numel", return_value=limit
+                )
+                if limit is not None
+                else nullcontext()
+            )
+            with (
+                self.subTest(limit=limit),
+                override,
+                mock.patch.object(
+                    GraphLowering,
+                    "add_tensor_constant",
+                    autospec=True,
+                    side_effect=add_tensor_constant,
+                ) as add,
+                fresh_cache(),
+            ):
+                self.assertEqual(GraphLowering.can_inline_constant(param), inlined)
+                key = pickle.loads(FxGraphCachePickler(gm).dumps(param))
+                self.assertIsInstance(
+                    key, TensorMetadataAndValues if inlined else TensorMetadata
+                )
+                torch._dynamo.reset()
+                self.assertEqual(torch.compile(fn)(x), fn(x))
+                self.assertEqual(add.called, not inlined)
+
     def test_hash_fake_tensors(self):
         """
         Test hashing (pickling) FakeTensors with various characteristics.
@@ -4496,6 +4547,75 @@ class TestFxGraphCacheHashing(TestCase):
             pickler.dumps(details1),
             pickler.dumps(details2),
         )
+
+    def test_hash_installs_tlx_before_reading_choices_class(self):
+        from torch._inductor.choices import InductorChoices
+        from torch._inductor.heuristics.template import tlx
+        from torch._inductor.virtualized import _choices, threadlocal, V
+
+        class ModelChoices(InductorChoices):
+            def uuid(self):
+                return "model"
+
+        class TLXChoices(InductorChoices):
+            def uuid(self):
+                return "tlx"
+
+        class OtherChoices(InductorChoices):
+            def uuid(self):
+                return "other"
+
+        def fake_install():
+            config.inductor_choices_class = TLXChoices
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output((graph.call_function(torch.ops.aten.sin.default, (x,)),))
+        gm = torch.fx.GraphModule({}, graph)
+        inputs = [torch.randn(2)]
+
+        def key(choices_class, tlx_mode):
+            with config.patch(
+                {"inductor_choices_class": choices_class, "triton.tlx_mode": tlx_mode}
+            ):
+                return compiled_fx_graph_hash(gm, inputs, {}, [])[0]
+
+        prior = getattr(threadlocal, _choices._key, None)
+        if prior is not None:
+            delattr(threadlocal, _choices._key)
+        try:
+            with mock.patch.object(tlx, "_install"):
+                no_install_key = key(ModelChoices, "allow")
+            with mock.patch.object(tlx, "_install", side_effect=fake_install):
+                # No choices handler yet, as when all earlier graphs hit the cache:
+                # the key must already name the class TLX installs.
+                tlx_key = key(ModelChoices, "allow")
+                self.assertEqual(tlx_key, key(TLXChoices, "allow"))
+                self.assertNotEqual(tlx_key, no_install_key)
+                # Hashing must not create the handler, or it would stay on the
+                # thread and ignore a later compile's inductor_choices_class.
+                self.assertFalse(hasattr(threadlocal, _choices._key))
+                with config.patch(
+                    {"inductor_choices_class": OtherChoices, "triton.tlx_mode": None}
+                ):
+                    self.assertIsInstance(V.choices, OtherChoices)
+            delattr(threadlocal, _choices._key)
+            # A handler created while TLX was off is left alone: the key must not
+            # install TLX, since the lowering keeps using that handler.
+            with config.patch(
+                {"inductor_choices_class": ModelChoices, "triton.tlx_mode": None}
+            ):
+                self.assertIsInstance(V.choices, ModelChoices)
+            with mock.patch.object(
+                tlx, "_install", side_effect=fake_install
+            ) as install:
+                self.assertEqual(key(ModelChoices, "allow"), no_install_key)
+                install.assert_not_called()
+        finally:
+            if hasattr(threadlocal, _choices._key):
+                delattr(threadlocal, _choices._key)
+            if prior is not None:
+                setattr(threadlocal, _choices._key, prior)
 
     def test_hash_config_changes(self):
         """
@@ -5261,6 +5381,7 @@ class TestCudaCompileCommand(TestCase):
                 ["/usr/lib/x86_64-linux-gnu"],
             )
 
+    @unittest.skipIf(IS_WINDOWS, "LD_LIBRARY_PATH and libcuda.so.1 are Linux-only")
     def test_cuda_driver_lib_dirs_from_ld_library_path(self):
         with tempfile.TemporaryDirectory() as cuda_dir:
             open(os.path.join(cuda_dir, "libcuda.so.1"), "w").close()
@@ -5317,6 +5438,10 @@ class TestCudaCompileCommand(TestCase):
         self.assertIn("-lcudart", flags)
 
     @requires_cuda_and_triton
+    @unittest.skipIf(
+        IS_WINDOWS,
+        "CUTLASS nvcc compile command (_cuda_lib_options) only supports Linux",
+    )
     def test_cuda_compile_command(self):
         cmd_no_extra_args: str = cuda_compile_command(
             ["abc.cu", "def.cu"], "output", "so"
@@ -5688,7 +5813,9 @@ class TestAutotuneCache(TestCase):
 
         # Check that the cache entries seem reasonable
         for k in global_stats.autotune_local.cache:
-            self.assertRegex(k, r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config")
+            self.assertRegex(
+                normalize_path_separator(k), r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config"
+            )
         for k in global_stats.bundled_autotune.cache:
             self.assertRegex(k, r"pt2:bundled-autotune-v1::[0-9a-z]{64}:c[0-9]+")
         for k in global_stats.triton.cache:

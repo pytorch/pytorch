@@ -29,19 +29,37 @@ struct GemvTuning {
   int min_k_per_simd; // fewest K elements worth one simdgroup
   int waves; // target simdgroups per core, sets the occupancy knees
   int small_outlen; // at or below this, use t2d
+  int t2d_kq; // t2d k-sublane count
+  int t2d_wide_kq; // same for wider outputs under one gemv_t block per core
+  int t2d_wide_max_k; // those take t2d only below this K, 0 to disable
   int scalar_cols_k; // K at or above this uses scalar columns, 0 to disable
-  int nt_nsimd_lo;
-  int nt_nsimd_hi;
+  int scalar_cols_cores; // from this many cores up, outputs filling every core
+                         // keep vec-wide loads
+  int nt_nsimd_lo; // gemv_nt nsimd below nt_wide_outlen
+  int nt_nsimd_hi; // gemv_nt nsimd at or above it
   int nt_vec;
+  int nt_wide_outlen;
+  int nt_sk_rows_per_core; // fewer output rows per core than this split K
+                           // (gemv_nt_sk)
+  int nt_sk_bytes_per_core; // so do matrices of at least this many bytes per
+                            // core, 0 to disable
 };
 
-GemvTuning gemv_tuning(c10::ScalarType dt);
+// The built-in mps_tuning.json with PYTORCH_MPS_TUNING_FILE merged over it,
+// read once: the newest listed generation the GPU supports. nt tells a gemv_nt
+// pick from a gemv_t one, and the first pick whose dtype has an overridden
+// field of its kind warns.
+const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt);
 
-// Shape-based launch heuristic: the device core count scales the occupancy
-// targets, and Apple10+ (M5) GPUs take the wide-load picks on large operands.
+// Run at MPS device init, since only a bad build breaks the built-in copy.
+void validate_builtin_tuning();
+
+// One shape-based launch heuristic shared by every GPU generation; only the
+// device core count scales the occupancy targets. Per-device peak is deferred
+// to an opt-in autotuner (follow-up).
 class GemvPolicy {
  public:
-  GemvPolicy(uint32_t cores, bool is_apple10_plus);
+  explicit GemvPolicy(uint32_t cores);
 
   static GemvPolicy current();
 
@@ -61,7 +79,6 @@ class GemvPolicy {
 
  private:
   uint32_t cores_; // scales the occupancy targets with device size
-  bool is_apple10_plus_;
 };
 
 } // namespace at::native::mps

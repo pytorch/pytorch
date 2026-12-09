@@ -114,7 +114,7 @@ GemvConfig normalize_gemv_config(GemvConfig config,
     if (!use_t && mat_ok16 && vec_xs == 1 && (vec_offset % vec16) == 0) {
       return config;
     }
-    const GemvTuning t = gemv_tuning(dt);
+    const GemvTuning t = gemv_tuning(dt, true);
     config = {t.nt_nsimd_lo, t.nt_vec};
   }
   return GemvPolicy::clamp_vec(config, align);
