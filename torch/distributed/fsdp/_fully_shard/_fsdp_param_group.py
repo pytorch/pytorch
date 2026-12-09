@@ -223,7 +223,7 @@ class AllReduceState(NamedTuple):
     # sharded gradient buffers, see Note [Reduce buffers on the current stream].
     all_reduce_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # all-reduce event
-    # The current stream when reduce_buffers_in_current_stream is set, else None
+    # The current stream when the state holds buffers allocated on it, else None
     allocation_stream: torch.Stream | None
 
 
@@ -843,6 +843,7 @@ class FSDPParamGroup:
                     all_reduce_input,
                     all_reduce_event,
                     self._partial_reduce_output,
+                    all_reduce_allocation_stream,
                 ) = foreach_reduce(
                     fsdp_params_with_grad,
                     unsharded_grads,
@@ -926,9 +927,7 @@ class FSDPParamGroup:
                     self._all_reduce_state = AllReduceState(
                         all_reduce_input,
                         all_reduce_event,
-                        self.device_handle.current_stream()
-                        if self.reduce_buffers_in_current_stream
-                        else None,
+                        all_reduce_allocation_stream,
                     )
 
     def finalize_backward(self):
