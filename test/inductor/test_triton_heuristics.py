@@ -2260,7 +2260,7 @@ class TestArgumentCloneAndRestore(TestCase):
             patch.object(autotuner, "maybe_clone_args", record_clone),
         ):
             run()
-        return [(config, copies) for config, copies in records if copies]
+        return [(cfg, copies) for cfg, copies in records if copies]
 
     @requires_gpu_with_enough_memory(1e9)
     def test_configs_timed_with_same_copies_of_mutated_args(self):
@@ -2316,8 +2316,8 @@ class TestArgumentCloneAndRestore(TestCase):
                 kernel_args = self._make_kernel_args()
 
                 def autotune(func, baseline_config, baseline_timing):
-                    for config in (baseline_config, neighbour):
-                        autotuner.coordesc_tuner.call_func(func, config)
+                    for cfg in (baseline_config, neighbour):
+                        autotuner.coordesc_tuner.call_func(func, cfg)
                     return baseline_config
 
                 def run():
@@ -2332,8 +2332,8 @@ class TestArgumentCloneAndRestore(TestCase):
                 self.assertEqual(records[0][1][0], ["in_ptr0"])
                 # The last bench of a config produced the timing coordinate descent used.
                 timed_copies = {
-                    triton_config_to_hashable(config): copies[-1]
-                    for config, copies in records
+                    triton_config_to_hashable(cfg): copies[-1]
+                    for cfg, copies in records
                 }
                 self.assertEqual(
                     timed_copies[triton_config_to_hashable(baseline)],

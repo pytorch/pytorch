@@ -1865,34 +1865,36 @@ class CachingAutotuner(KernelInterface):
         if with_profiler and not autograd_profiler._is_profiler_enabled:
             from torch._inductor.utils import do_bench_using_profiling
 
-            def benchmark():
-                return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
-
+            benchmark: Callable[[], float] = functools.partial(
+                do_bench_using_profiling, kernel_call, warmup=10, rep=40
+            )
         else:
             benchmark_kwargs = (
                 {}
                 if self.device_props.type == "cpu"
                 else {"rep": 40, "is_vetted_benchmarking": True}
             )
-
-            def benchmark():
-                return benchmarker.benchmark(
-                    fn=kernel_call,
-                    device=self.device_props.type,
-                    **benchmark_kwargs,  # type: ignore[arg-type]
-                )
+            benchmark = functools.partial(
+                benchmarker.benchmark,
+                fn=kernel_call,
+                device=self.device_props.type,
+                **benchmark_kwargs,  # type: ignore[arg-type]
+            )
 
         result = benchmark()
 
-        # The benchmark raises the peak memory (e.g. by an L2 flush buffer). If that made
-        # room to clone args restored from CPU above, time once more with those clones.
-        # The first time this autotuner gets here, fix the room at its current size:
-        # later benches then clone the same args, and the clones' own memory can't make
-        # room for more clones.
+        # The benchmark's flush buffer raises peak memory. If that made room to clone
+        # args restored from CPU, re-time once with clones and freeze `_clone_room_limit`
+        # so later configs clone the same args.
+        # TODO: copying mutated float args once outside the timed loop
+        # (pytorch/pytorch#207294) removes per-launch copies; this re-time then remains
+        # only for non-float mutated args.
         if result != float("inf") and cpu_copies:
             if self._clone_room_limit is None:
                 self._clone_room_limit = self._clone_room()
+
             next_without_room = self._mutated_args_without_clone_room(*args, **kwargs)
+
             # A strict subset: memory in use can grow between reads.
             if len(next_without_room) < len(cpu_copies) and all(
                 name in cpu_copies for name, _ in next_without_room
