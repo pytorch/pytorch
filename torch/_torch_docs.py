@@ -9990,7 +9990,9 @@ The return type of output is same as that of input's dtype.
 
     When the :attr:\`decimals\` argument is specified the
     algorithm used is similar to NumPy's `around`. The intermediate
-    scaling can overflow for sufficiently large magnitudes or decimal counts.
+    scaling uses floating-point arithmetic and can introduce rounding error.
+    Large magnitudes can overflow, and an overflowing scale factor can
+    produce NaN.
 
 .. seealso::
     :func:`torch.ceil`, which rounds up.

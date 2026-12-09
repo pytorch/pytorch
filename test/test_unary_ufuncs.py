@@ -20,10 +20,10 @@ from torch.testing._internal.common_device_type import (
     expectedFailureCUDA,
     expectedFailureMPS,
     expectedFailureMPSComplex,
+    expectedFailureXPU,
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
-    onlyOn,
     ops,
     precisionOverride,
 )
@@ -56,6 +56,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     slowTest,
     suppress_warnings,
+    subtest,
     TEST_SCIPY,
     TestCase,
     torch_to_numpy_dtype_dict,
@@ -94,30 +95,34 @@ reference_filtered_ops = list(filter(lambda op: op.ref is not None, unary_ufuncs
 # TODO: add test for inplace variants erroring on broadcasted inputs
 class TestUnaryUfuncs(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
-
     exact_dtype = True
 
-    @onlyOn(["cpu", "cuda"])
-    @dtypes(torch.float16, torch.bfloat16)
-    def test_round_decimals_low_precision(self, device, dtype):
-        cases = (
-            (
-                (5, [1.0, 0.125, -2.5], [1.0, 0.125, -2.5]),
-                (-5, [1.0, 0.125, -2.5], [0.0, 0.0, 0.0]),
-                (4, [7.0, -8.5], [7.0, -8.5]),
-            )
-            if dtype == torch.float16
-            else ((-4, [14976.0, -14976.0], [9984.0, -9984.0]),)
+    # The pinned torch-xpu-ops kernel still stores the scale in the input dtype.
+    @expectedFailureXPU
+    @dtypes(torch.float16)
+    @parametrize(
+        "decimals,values,expected",
+        [
+            subtest((5, [1.0, 0.125, -2.5], [1.0, 0.125, -2.5]), name="scale_overflow"),
+            subtest((-5, [1.0, 0.125, -2.5], [0.0, 0.0, 0.0]), name="negative_scale_overflow"),
+            subtest((4, [7.0, -8.5], [7.0, -8.5]), name="product_overflow"),
+        ],
+    )
+    def test_round_decimals_float16(self, device, dtype, decimals, values, expected):
+        x = torch.tensor(values, dtype=dtype, device=device)
+        self.assertEqual(
+            torch.round(x, decimals=decimals),
+            torch.tensor(expected, dtype=dtype, device=device),
+            atol=0,
+            rtol=0,
         )
-        for decimals, values, expected in cases:
-            with self.subTest(decimals=decimals):
-                x = torch.tensor(values, dtype=dtype, device=device)
-                self.assertEqual(
-                    torch.round(x, decimals=decimals),
-                    torch.tensor(expected, dtype=dtype, device=device),
-                    atol=0,
-                    rtol=0,
-                )
+
+    @expectedFailureXPU
+    @dtypes(torch.bfloat16)
+    def test_round_decimals_bfloat16(self, device, dtype):
+        x = torch.tensor([14976.0, -14976.0], dtype=dtype, device=device)
+        expected = torch.tensor([9984.0, -9984.0], dtype=dtype, device=device)
+        self.assertEqual(torch.round(x, decimals=-4), expected, atol=0, rtol=0)
 
     @ops(
         [_fn for _fn in unary_ufuncs if _fn.domain != (None, None)],
