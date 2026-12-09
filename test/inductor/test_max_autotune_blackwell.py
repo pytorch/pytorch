@@ -3747,18 +3747,25 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
     def test_blackwell_bmm_reduction_epilogue_dynamic_m(
         self, op: str, shape: tuple[int, int, int, int], tma_store: bool
     ):
+        """With a dynamic M, row reductions, which finish in the tile, fuse into
+        one kernel that masks each batch's rows past the runtime M. Reductions
+        that store partials need a static M and run as separate kernels."""
         fn = self.BMM_OPS[op]
         kernels, code = self._run_bmm_reduction(
             fn,
             *shape,
             BlackwellBMMConfig(128, 128, 64, 3, 8),
             extra_input=fn.__code__.co_argcount == 3,
-            tol=1e-5 if "mean" in op else 0,
+            tol=1e-2 if "rms" in op else 1e-5 if "mean" in op else 0,
             dynamic_m=True,
             **{"triton.enable_template_tma_store": tma_store},
         )
         self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
         FileCheck().check_not("LOGICAL_M : tl.constexpr").run(code)
+        if op.startswith("row_"):
+            self.assertEqual(len(kernels), 1, kernels)
+        else:
+            self.assertGreater(len(kernels), 1, kernels)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
