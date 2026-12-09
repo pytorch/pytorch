@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -261,8 +262,55 @@ class TORCH_API QueuePair {
   int state();
   QPInfo localInfo(uint8_t port, int gidIndex, uint32_t psn);
 
+  void toInit(uint8_t port, unsigned int access, uint16_t pkeyIndex);
+  // A max*RdAtomic of nullopt uses the device limit.
+  void toRtr(
+      const QPInfo& remote,
+      uint8_t sgidIndex,
+      std::optional<int> mtu,
+      uint8_t hopLimit,
+      uint8_t trafficClass,
+      std::optional<uint8_t> maxDestRdAtomic,
+      uint8_t minRnrTimer,
+      uint8_t sl);
+  void toRts(
+      uint32_t psn,
+      uint8_t timeout,
+      uint8_t retryCnt,
+      uint8_t rnrRetry,
+      std::optional<uint8_t> maxRdAtomic);
+
+  void postWrite(
+      uint64_t wrId,
+      uint64_t localAddr,
+      uint32_t length,
+      uint32_t lkey,
+      uint64_t remoteAddr,
+      uint32_t rkey,
+      std::optional<uint32_t> imm,
+      bool signaled);
+  void postRead(
+      uint64_t wrId,
+      uint64_t localAddr,
+      uint32_t length,
+      uint32_t lkey,
+      uint64_t remoteAddr,
+      uint32_t rkey,
+      bool signaled);
+  void postFetchAdd(
+      uint64_t wrId,
+      uint64_t localAddr,
+      uint32_t lkey,
+      uint64_t remoteAddr,
+      uint32_t rkey,
+      uint64_t add,
+      bool signaled);
+  void postRecv(uint64_t wrId, uint64_t addr, uint32_t length, uint32_t lkey);
+
  private:
   abi::ibv_qp* checked();
+  void modify(abi::ibv_qp_attr& attr, int mask, const char* step);
+  void postSend(abi::ibv_send_wr& wr);
   const std::string& deviceName() const;
 
   const std::shared_ptr<ProtectionDomain> pd_;
@@ -270,6 +318,7 @@ class TORCH_API QueuePair {
   const std::shared_ptr<CompletionQueue> recvCq_;
   std::mutex mutex_;
   abi::ibv_qp* qp_;
+  uint8_t port_{1};
 };
 
 } // namespace torch::distributed::rdma

@@ -184,6 +184,10 @@ std::string hint(const std::string& call, int err) {
              " memory can be registered.";
     }
   }
+  if (call == "ibv_modify_qp (RTR)" && (err == EINVAL || err == ENODATA)) {
+    return " Examine the GID index, the path MTU, and the remote queue pair"
+           " data.";
+  }
   return "";
 }
 
@@ -940,6 +944,208 @@ QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
   info.port = port;
   info.mtu = static_cast<uint8_t>(attr.activeMtu);
   return info;
+}
+
+void QueuePair::modify(abi::ibv_qp_attr& attr, int mask, const char* step) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  errno = 0;
+  int rc = verbs().modify_qp(checked(), &attr, mask);
+  if (rc != 0) {
+    fail(
+        deviceName(), std::string("ibv_modify_qp (") + step + ")", errnoOf(rc));
+  }
+}
+
+void QueuePair::toInit(uint8_t port, unsigned int access, uint16_t pkeyIndex) {
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  abi::ibv_qp_attr attr{};
+  attr.qp_state = abi::IBV_QPS_INIT;
+  attr.pkey_index = pkeyIndex;
+  attr.port_num = port;
+  attr.qp_access_flags = access;
+  std::lock_guard<std::mutex> lock(mutex_);
+  errno = 0;
+  int rc = verbs().modify_qp(
+      checked(),
+      &attr,
+      abi::IBV_QP_STATE | abi::IBV_QP_PKEY_INDEX | abi::IBV_QP_PORT |
+          abi::IBV_QP_ACCESS_FLAGS);
+  if (rc != 0) {
+    fail(deviceName(), "ibv_modify_qp (INIT)", errnoOf(rc));
+  }
+  port_ = port;
+}
+
+void QueuePair::toRtr(
+    const QPInfo& remote,
+    uint8_t sgidIndex,
+    std::optional<int> mtu,
+    uint8_t hopLimit,
+    uint8_t trafficClass,
+    std::optional<uint8_t> maxDestRdAtomic,
+    uint8_t minRnrTimer,
+    uint8_t sl) {
+  uint8_t port = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checked();
+    port = port_;
+  }
+  auto& context = pd_->context();
+  int pathMtu = mtu
+      ? *mtu
+      : std::min<int>(context->queryPort(port).activeMtu, remote.mtu);
+  TORCH_CHECK_VALUE(
+      pathMtu >= 1 && pathMtu <= 5,
+      "mtu must be an ibv_mtu value from 1 to 5, but it is ",
+      pathMtu);
+  abi::ibv_qp_attr attr{};
+  attr.qp_state = abi::IBV_QPS_RTR;
+  attr.path_mtu = pathMtu;
+  attr.dest_qp_num = remote.qpNum;
+  attr.rq_psn = remote.psn;
+  attr.max_dest_rd_atomic = maxDestRdAtomic
+      ? *maxDestRdAtomic
+      : static_cast<uint8_t>(
+            std::clamp(context->queryDevice().maxQpRdAtom, 0, 255));
+  attr.min_rnr_timer = minRnrTimer;
+  attr.ah_attr.is_global = 1;
+  std::memcpy(attr.ah_attr.grh.dgid.raw, remote.gid.data(), 16);
+  attr.ah_attr.grh.sgid_index = sgidIndex;
+  attr.ah_attr.grh.hop_limit = hopLimit;
+  attr.ah_attr.grh.traffic_class = trafficClass;
+  attr.ah_attr.dlid = remote.lid;
+  attr.ah_attr.sl = sl;
+  attr.ah_attr.port_num = port;
+  modify(
+      attr,
+      abi::IBV_QP_STATE | abi::IBV_QP_AV | abi::IBV_QP_PATH_MTU |
+          abi::IBV_QP_DEST_QPN | abi::IBV_QP_RQ_PSN |
+          abi::IBV_QP_MAX_DEST_RD_ATOMIC | abi::IBV_QP_MIN_RNR_TIMER,
+      "RTR");
+}
+
+void QueuePair::toRts(
+    uint32_t psn,
+    uint8_t timeout,
+    uint8_t retryCnt,
+    uint8_t rnrRetry,
+    std::optional<uint8_t> maxRdAtomic) {
+  TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  abi::ibv_qp_attr attr{};
+  attr.qp_state = abi::IBV_QPS_RTS;
+  attr.sq_psn = psn;
+  attr.timeout = timeout;
+  attr.retry_cnt = retryCnt;
+  attr.rnr_retry = rnrRetry;
+  attr.max_rd_atomic = maxRdAtomic
+      ? *maxRdAtomic
+      : static_cast<uint8_t>(
+            std::clamp(pd_->context()->queryDevice().maxQpInitRdAtom, 0, 255));
+  modify(
+      attr,
+      abi::IBV_QP_STATE | abi::IBV_QP_SQ_PSN | abi::IBV_QP_TIMEOUT |
+          abi::IBV_QP_RETRY_CNT | abi::IBV_QP_RNR_RETRY |
+          abi::IBV_QP_MAX_QP_RD_ATOMIC,
+      "RTS");
+}
+
+void QueuePair::postSend(abi::ibv_send_wr& wr) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  abi::ibv_qp* qp = checked();
+  abi::ibv_send_wr* bad = nullptr;
+  errno = 0;
+  int rc = qp->context->ops.post_send(qp, &wr, &bad);
+  if (rc != 0) {
+    fail(deviceName(), "ibv_post_send", errnoOf(rc));
+  }
+}
+
+void QueuePair::postWrite(
+    uint64_t wrId,
+    uint64_t localAddr,
+    uint32_t length,
+    uint32_t lkey,
+    uint64_t remoteAddr,
+    uint32_t rkey,
+    std::optional<uint32_t> imm,
+    bool signaled) {
+  abi::ibv_sge sge{localAddr, length, lkey};
+  abi::ibv_send_wr wr{};
+  wr.wr_id = wrId;
+  wr.sg_list = length > 0 ? &sge : nullptr;
+  wr.num_sge = length > 0 ? 1 : 0;
+  wr.opcode = imm ? abi::IBV_WR_RDMA_WRITE_WITH_IMM : abi::IBV_WR_RDMA_WRITE;
+  wr.send_flags = signaled ? abi::IBV_SEND_SIGNALED : 0;
+  wr.imm_data = imm ? htonl(*imm) : 0;
+  wr.wr.rdma.remote_addr = remoteAddr;
+  wr.wr.rdma.rkey = rkey;
+  postSend(wr);
+}
+
+void QueuePair::postRead(
+    uint64_t wrId,
+    uint64_t localAddr,
+    uint32_t length,
+    uint32_t lkey,
+    uint64_t remoteAddr,
+    uint32_t rkey,
+    bool signaled) {
+  TORCH_CHECK_VALUE(length > 0, "an RDMA read must have a positive length");
+  abi::ibv_sge sge{localAddr, length, lkey};
+  abi::ibv_send_wr wr{};
+  wr.wr_id = wrId;
+  wr.sg_list = &sge;
+  wr.num_sge = 1;
+  wr.opcode = abi::IBV_WR_RDMA_READ;
+  wr.send_flags = signaled ? abi::IBV_SEND_SIGNALED : 0;
+  wr.wr.rdma.remote_addr = remoteAddr;
+  wr.wr.rdma.rkey = rkey;
+  postSend(wr);
+}
+
+void QueuePair::postFetchAdd(
+    uint64_t wrId,
+    uint64_t localAddr,
+    uint32_t lkey,
+    uint64_t remoteAddr,
+    uint32_t rkey,
+    uint64_t add,
+    bool signaled) {
+  TORCH_CHECK_VALUE(
+      remoteAddr % 8 == 0,
+      "the remote address of an atomic must be 8-byte aligned");
+  abi::ibv_sge sge{localAddr, 8, lkey};
+  abi::ibv_send_wr wr{};
+  wr.wr_id = wrId;
+  wr.sg_list = &sge;
+  wr.num_sge = 1;
+  wr.opcode = abi::IBV_WR_ATOMIC_FETCH_AND_ADD;
+  wr.send_flags = signaled ? abi::IBV_SEND_SIGNALED : 0;
+  wr.wr.atomic.remote_addr = remoteAddr;
+  wr.wr.atomic.compare_add = add;
+  wr.wr.atomic.rkey = rkey;
+  postSend(wr);
+}
+
+void QueuePair::postRecv(
+    uint64_t wrId,
+    uint64_t addr,
+    uint32_t length,
+    uint32_t lkey) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  abi::ibv_qp* qp = checked();
+  abi::ibv_sge sge{addr, length, lkey};
+  abi::ibv_recv_wr wr{};
+  wr.wr_id = wrId;
+  wr.sg_list = length > 0 ? &sge : nullptr;
+  wr.num_sge = length > 0 ? 1 : 0;
+  abi::ibv_recv_wr* bad = nullptr;
+  errno = 0;
+  int rc = qp->context->ops.post_recv(qp, &wr, &bad);
+  if (rc != 0) {
+    fail(deviceName(), "ibv_post_recv", errnoOf(rc));
+  }
 }
 
 } // namespace torch::distributed::rdma
