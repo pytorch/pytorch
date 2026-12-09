@@ -410,6 +410,46 @@ class PyBackend : public Backend {
         std::shared_ptr<c10::Allocator>, Backend, getMemAllocator);
   }
 
+  // MemPool segment registration forwards to Python `_register_segment(ptr,
+  // size, symmetric)` and `_deregister_segment(ptr)`, with ptr as an int. Once
+  // Python is finalizing they raise, so the allocator keeps the storage.
+  void checkSegmentRegistration(c10::Device /*device*/, bool /*symmetric*/)
+      override {
+    pybind11::gil_scoped_acquire gil;
+    const auto* self = static_cast<const Backend*>(this);
+    TORCH_CHECK(
+        pybind11::get_override(self, "_register_segment") &&
+            pybind11::get_override(self, "_deregister_segment"),
+        "Backend ",
+        getBackendName(),
+        " does not support MemPool segment registration; define both "
+        "_register_segment and _deregister_segment");
+  }
+
+  void registerSegment(
+      void* ptr,
+      size_t size,
+      c10::Device /*device*/,
+      bool symmetric) override {
+    TORCH_CHECK(
+        Py_IsInitialized() && !Py_IsFinalizing(), "Python is finalizing");
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "_register_segment");
+    TORCH_INTERNAL_ASSERT(override, "_register_segment is missing");
+    override(reinterpret_cast<uintptr_t>(ptr), size, symmetric);
+  }
+
+  void deregisterSegment(void* ptr) override {
+    TORCH_CHECK(
+        Py_IsInitialized() && !Py_IsFinalizing(), "Python is finalizing");
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "_deregister_segment");
+    TORCH_INTERNAL_ASSERT(override, "_deregister_segment is missing");
+    override(reinterpret_cast<uintptr_t>(ptr));
+  }
+
   at::Tensor allocateTensor(long size, at::TensorOptions options = {})
       override {
     pybind11::gil_scoped_acquire gil;

@@ -1,10 +1,12 @@
 # Owner(s): ["oncall: distributed"]
 
 import copy
+import ctypes
 import gc
 import inspect
 import os
 import types
+import unittest
 import weakref
 from datetime import timedelta
 
@@ -31,6 +33,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    TEST_CUDA,
     TestCase,
 )
 
@@ -392,6 +395,30 @@ def create_process_group(backend):
     group._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
     group._set_group_name("pybackend-test")
     group._set_group_desc("python backend test")
+    return group
+
+
+class SegmentBackend(RecordingBackend):
+    def __init__(self):
+        super().__init__(0, 1)
+        self.segments = {}
+        self.segment_calls = []
+
+    def _register_segment(self, ptr, size, symmetric):
+        self.segment_calls.append(("register", ptr))
+        self.segments[ptr] = (size, symmetric)
+
+    def _deregister_segment(self, ptr):
+        self.segment_calls.append(("deregister", ptr))
+        self.segments.pop(ptr, None)
+
+
+def create_cuda_process_group(backend, name="pybackend-test"):
+    group = create_process_group(backend)
+    group._register_backend(
+        torch.device("cuda"), dist.ProcessGroup.BackendType.CUSTOM, backend
+    )
+    group._set_group_name(name)
     return group
 
 
@@ -850,6 +877,181 @@ class TestPyBackend(TestCase):
         group.shutdown()
         self.assertTrue(backend.aborted)
         self.assertTrue(backend.shut_down)
+
+    @unittest.skipUnless(TEST_CUDA and dist.is_nccl_available(), "needs CUDA and NCCL")
+    @parametrize("symmetric", [False, True])
+    @parametrize("wrapped", [False, True])
+    def test_new_mem_pool_segments(self, symmetric, wrapped) -> None:
+        backend = SegmentBackend()
+        if wrapped and not dist.is_gloo_available():
+            self.skipTest("requires Gloo for ProcessGroupWrapper")
+        pool_backend = _ProcessGroupWrapper(backend, backend) if wrapped else backend
+        group = create_cuda_process_group(pool_backend)
+        excluded = SegmentBackend()
+        other = create_cuda_process_group(excluded)
+        with self.assertRaisesRegex(RuntimeError, "does not support getMemAllocator"):
+            dist._new_mem_pool([group], symmetric=symmetric)
+        # The memory comes from an nccl2 backend that has no communicator.
+        opts = dist.ProcessGroupNCCL2.Options()
+        opts.lazy_init = True
+        memory = dist.ProcessGroupNCCL2(dist.HashStore(), 0, 1, opts).mem_allocator
+        pool = dist._new_mem_pool([group], allocator=memory, symmetric=symmetric)
+        with torch.cuda.use_mem_pool(pool):
+            tensor = torch.empty(1024, device="cuda")
+        self.assertEqual(len(backend.segments), 1)
+        ((ptr, (size, mode)),) = backend.segments.items()
+        segments = [(s["address"], s["total_size"]) for s in pool.snapshot()]
+        self.assertEqual(segments, [(ptr, size)])
+        self.assertLessEqual(ptr, tensor.data_ptr())
+        self.assertLessEqual(tensor.data_ptr() + tensor.nbytes, ptr + size)
+        self.assertEqual(mode, symmetric)
+        self.assertEqual(excluded.segments, {})
+        # The pool must still deregister through a wrapper after its group dies.
+        del group, pool_backend
+        gc.collect()
+        del tensor, pool
+        self.assertEqual(backend.segments, {})
+        other = create_cuda_process_group(RecordingBackend(0, 1))
+        with self.assertRaisesRegex(RuntimeError, "define both _register_segment"):
+            dist._new_mem_pool([other], allocator=memory)
+
+    @unittest.skipUnless(TEST_CUDA and dist.is_nccl_available(), "needs CUDA and NCCL")
+    @parametrize("symmetric", [False, True])
+    def test_new_mem_pool_registration_failure(self, symmetric) -> None:
+        class FailingBackend(SegmentBackend):
+            def _register_segment(self, ptr, size, symmetric):
+                raise RuntimeError("segment registration failed")
+
+        backend = SegmentBackend()
+        failing = FailingBackend()
+        # Backends register in group name order, not in the order given.
+        groups = [
+            create_cuda_process_group(failing, "b"),
+            create_cuda_process_group(backend, "a"),
+        ]
+        opts = dist.ProcessGroupNCCL2.Options()
+        opts.lazy_init = True
+        memory = dist.ProcessGroupNCCL2(dist.HashStore(), 0, 1, opts).mem_allocator
+        pool = dist._new_mem_pool(groups, allocator=memory, symmetric=symmetric)
+        with torch.cuda.use_mem_pool(pool):
+            with self.assertRaisesRegex(RuntimeError, "segment registration failed"):
+                torch.empty(1024, device="cuda")
+        calls = backend.segment_calls
+        self.assertEqual(len(calls), 2)
+        ptr = calls[0][1]
+        self.assertEqual(calls, [("register", ptr), ("deregister", ptr)])
+        self.assertEqual(failing.segment_calls, [("deregister", ptr)])
+
+    @unittest.skipUnless(TEST_CUDA, "needs CUDA")
+    @parametrize("symmetric", [False, True])
+    def test_new_mem_pool_allocation_failure(self, symmetric) -> None:
+        backend = SegmentBackend()
+        group = create_cuda_process_group(backend)
+        allocations = []
+        frees = []
+
+        def allocate(size, device, stream):
+            allocations.append(size)
+            return None
+
+        def free(ptr, size, device, stream):
+            frees.append(ptr)
+
+        inner = torch._C._cuda_createPythonAllocator(allocate, free)
+        pool = dist._new_mem_pool([group], allocator=inner, symmetric=symmetric)
+        with torch.cuda.use_mem_pool(pool):
+            with self.assertRaisesRegex(torch.OutOfMemoryError, "out of memory"):
+                torch.empty(1024, device="cuda")
+        self.assertGreater(len(allocations), 0)
+        self.assertEqual(backend.segments, {})
+        del pool, inner
+        self.assertEqual(frees, [])
+
+    @unittest.skipUnless(TEST_CUDA, "needs CUDA")
+    def test_new_mem_pool_requires_deregistration(self) -> None:
+        class MissingDeregistration(RecordingBackend):
+            def _register_segment(self, ptr, size, symmetric):
+                pass
+
+        backend = MissingDeregistration(0, 1)
+        group = create_cuda_process_group(backend)
+        inner = torch._C._cuda_createPythonAllocator(
+            lambda size, device, stream: None,
+            lambda ptr, size, device, stream: None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "define both _register_segment"):
+            dist._new_mem_pool([group], allocator=inner)
+
+    @unittest.skipUnless(TEST_CUDA and dist.is_nccl_available(), "needs CUDA and NCCL")
+    @parametrize("symmetric", [False, True])
+    @parametrize("rollback", [False, True])
+    def test_new_mem_pool_deregistration_failure(self, symmetric, rollback) -> None:
+        nccl = ctypes.CDLL(torch._C.__file__)
+        if not hasattr(nccl, "ncclMemAlloc") or not hasattr(nccl, "ncclMemFree"):
+            self.skipTest("requires exported NCCL allocation functions")
+        nccl.ncclMemAlloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        nccl.ncclMemAlloc.restype = ctypes.c_int
+        nccl.ncclMemFree.argtypes = [ctypes.c_void_p]
+        nccl.ncclMemFree.restype = ctypes.c_int
+
+        class FailingDeregistration(SegmentBackend):
+            def __init__(self):
+                super().__init__()
+                self.deregistrations = 0
+
+            def _deregister_segment(self, ptr):
+                self.deregistrations += 1
+                raise RuntimeError("segment deregistration failed")
+
+        class FailingRegistration(SegmentBackend):
+            def _register_segment(self, ptr, size, symmetric):
+                raise RuntimeError("segment registration failed")
+
+        class AllocatorState:
+            pass
+
+        state = AllocatorState()
+        retained_state = weakref.ref(state)
+        frees = []
+
+        def allocate(size, device, stream, state=state):
+            ptr = ctypes.c_void_p()
+            if nccl.ncclMemAlloc(ctypes.byref(ptr), size) != 0:
+                raise RuntimeError("NCCL backing allocation failed")
+            return ptr.value
+
+        def free(ptr, size, device, stream, state=state):
+            frees.append(ptr)
+            if nccl.ncclMemFree(ptr) != 0:
+                raise RuntimeError("NCCL backing free failed")
+
+        backend = FailingDeregistration()
+        other = FailingRegistration() if rollback else SegmentBackend()
+        groups = [
+            create_cuda_process_group(backend, "a"),
+            create_cuda_process_group(other, "b"),
+        ]
+        inner = torch._C._cuda_createPythonAllocator(allocate, free)
+        pool = dist._new_mem_pool(groups, allocator=inner, symmetric=symmetric)
+        with torch.cuda.use_mem_pool(pool):
+            if rollback:
+                with self.assertRaisesRegex(
+                    RuntimeError, "segment registration failed"
+                ):
+                    torch.empty(1024, device="cuda")
+            else:
+                tensor = torch.empty(1024, device="cuda")
+                del tensor
+        del pool, inner, allocate, free, state
+        gc.collect()
+        # Freed (or rolled back) once, and the failure kept the storage.
+        self.assertEqual(backend.deregistrations, 1)
+        self.assertEqual(len(backend.segments), 1)
+        # The failure does not stop the other backend from deregistering.
+        self.assertEqual(other.segment_calls[-1][0], "deregister")
+        self.assertEqual(other.segments, {})
+        self.assertEqual(frees, [])
+        self.assertIsNotNone(retained_state())
 
     @requires_gloo()
     def test_allocate_tensor_from_cpp(self) -> None:

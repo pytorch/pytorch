@@ -175,6 +175,13 @@ class TORCH_API ProcessGroupWrapper : public Backend {
   const std::string getBackendName() const override;
   c10::intrusive_ptr<Options> getBackendOptions() override;
   std::shared_ptr<c10::Allocator> getMemAllocator() override;
+  void checkSegmentRegistration(c10::Device device, bool symmetric) override;
+  void registerSegment(
+      void* ptr,
+      size_t size,
+      c10::Device device,
+      bool symmetric) override;
+  void deregisterSegment(void* ptr) override;
   at::Tensor allocateTensor(long size, at::TensorOptions options = {}) override;
   bool supportsTensorAlloc(c10::DeviceIndex deviceIdx) override;
   void abort() override;
