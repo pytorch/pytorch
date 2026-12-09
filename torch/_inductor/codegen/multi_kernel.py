@@ -704,17 +704,19 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
-        # removed: buffers that some choice does not store to memory, so they are not
-        # allocated before the `if`. A choice that does store one of them allocates it
-        # in its branch, right before its launch, and frees it right after.
+        # The first choice is the common path (the int32 version), so the wrapper
+        # plans its memory as for a single kernel, buffer reuse included: before the
+        # `if`, it allocates every buffer the first choice stores, and not the ones it
+        # does not store (removed). A later choice that stores one of those allocates
+        # it in its branch, right before its launch, and frees it right after.
         removed = self.removed_buffers
         self.branch_buffers = [removed - _removed_buffers_of(k) for k in self.kernels]
 
     @property
     def removed_buffers(self):
-        # Buffers not allocated before the `if`: those that some choice does not store
-        # to memory.
-        return OrderedSet[str]().union(*(_removed_buffers_of(k) for k in self.kernels))
+        # Buffers not allocated before the `if`: those that the first choice does not
+        # store to memory.
+        return _removed_buffers_of(self.kernels[0])
 
     @property
     def kernel_name(self) -> str:
@@ -734,21 +736,22 @@ class ConditionalMultiKernel(MultiKernelBase):
         Each sub-kernel's call_kernel runs under capture_lines(), which collects the
         lines it writes (numel arguments and the launch) for its branch instead of
         adding them to the wrapper. capture_lines() leaves out workspace allocations,
-        so they are written here: each branch allocates its sub-kernel's workspaces
-        right before its launch and frees them right after, except the ones allocated
-        once per graph and kept zeroed (ZERO_PER_GRAPH, e.g. the semaphores of
-        cooperative reductions), which are allocated before the `if`: in a branch they
-        would be zeroed on every call.
+        so they are written here. The first choice's workspaces are allocated before
+        the `if` and freed after it, as for a single kernel, and so are the ones
+        allocated once per graph and kept zeroed (ZERO_PER_GRAPH, e.g. the semaphores
+        of cooperative reductions): in a branch they would be zeroed on every call. A
+        later choice allocates its other workspaces in its branch, right before its
+        launch, and frees them right after.
         """
         from .wrapper import ConditionalKernelDispatchLine
 
         if kernel_name != self.kernel_name:
             raise AssertionError(f"expected {self.kernel_name}, got {kernel_name}")
         wrapper = V.graph.wrapper_code
-        per_graph: list[WorkspaceArg] = []
+        outside: list[WorkspaceArg] = []
         branches = []
-        for (cond, kernel), buffers in zip(
-            self.choices, self.branch_buffers, strict=True
+        for i, ((cond, kernel), buffers) in enumerate(
+            zip(self.choices, self.branch_buffers, strict=True)
         ):
             leaves = leaf_kernels(kernel)
             workspaces = leaves[0].args.workspace_args
@@ -756,32 +759,34 @@ class ConditionalMultiKernel(MultiKernelBase):
                 raise AssertionError(
                     "expected the leaves of a choice to share workspaces"
                 )
-            per_call = []
+            in_branch = []
             for ws in workspaces:
-                if ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH:
-                    per_graph.append(ws)
+                if i == 0 or ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH:
+                    outside.append(ws)
                 else:
-                    per_call.append(ws)
+                    in_branch.append(ws)
             with wrapper.capture_lines() as lines:
                 for name in buffers:
                     buffer = V.graph.get_buffer(name)
                     if not isinstance(buffer, Buffer):
                         raise AssertionError(f"expected a Buffer, got {buffer}")
                     wrapper.writeline(wrapper.make_buffer_allocation(buffer))
-                for ws in per_call:
+                for ws in in_branch:
                     wrapper.writeline(wrapper.make_buffer_allocation(ws))
                     if ws.zero_mode == WorkspaceZeroMode.ZERO_ON_CALL:
                         wrapper.writeline(wrapper.make_zero_buffer(ws.get_name()))
                 kernel.call_kernel(kernel.kernel_name)
-                if names := [*buffers, *(ws.get_name() for ws in per_call)]:
+                if names := [*buffers, *(ws.get_name() for ws in in_branch)]:
                     wrapper.writeline(wrapper.make_free_by_names(names))
             cond_str = (
                 None if cond is sympy.true else wrapper.codegen_python_sizevar(cond)
             )
             branches.append((cond_str, lines))
-        for ws in per_graph:
+        for ws in outside:
             wrapper.generate_workspace_allocation(ws)
         wrapper.writeline(ConditionalKernelDispatchLine(wrapper, branches))
+        for ws in reversed(outside):
+            wrapper.generate_workspace_deallocation(ws)
 
 
 class SizeHintMultiKernelCall(MultiKernelCall):
