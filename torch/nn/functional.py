@@ -6,7 +6,7 @@ import importlib
 import math
 import typing as _typing
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import (
     Any as _Any,
     cast as _cast,
@@ -2921,6 +2921,50 @@ def _verify_batch_size(size: list[int]) -> None:
         )
 
 
+@_jit_unused
+def _check_batch_norm_unbacked_1d_params(
+    input: Tensor,
+    running_mean: Tensor | None,
+    running_var: Tensor | None,
+    weight: Tensor | None,
+    bias: Tensor | None,
+) -> None:
+    if input.ndim < 2:
+        return
+    num_features = input.size(1)
+    for param in (running_mean, running_var, weight, bias):
+        if param is not None and param.ndim == 1:
+            p0 = param.size(0)
+            if isinstance(p0, torch.SymInt):
+                from torch.fx.experimental.symbolic_shapes import (
+                    has_free_unbacked_symbols,
+                )
+
+                if has_free_unbacked_symbols(p0):
+                    torch._check(
+                        p0 == num_features,
+                        lambda p0=p0: (
+                            f"Expected batch_norm 1D parameter size to match channel dim "
+                            f"{num_features}, got {p0}"
+                        ),
+                    )
+
+
+@_jit_unused
+def _sizes_differ_for_warning(
+    target_size: Sequence[int], input_size: Sequence[int]
+) -> bool:
+    if not any(isinstance(s, torch.SymInt) for s in target_size) and not any(
+        isinstance(s, torch.SymInt) for s in input_size
+    ):
+        return target_size != input_size
+    if len(target_size) != len(input_size):
+        return True
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    return any(guard_or_false(s_t != s_i) for s_t, s_i in zip(target_size, input_size))
+
+
 def batch_norm(
     input: Tensor,
     running_mean: Tensor | None,
@@ -2959,6 +3003,11 @@ def batch_norm(
         )
     elif eps < 0.0:
         raise ValueError(f"batch_norm eps must be non-negative, but got {eps}")
+
+    if not torch.jit.is_scripting():
+        _check_batch_norm_unbacked_1d_params(
+            input, running_mean, running_var, weight, bias
+        )
 
     return torch.batch_norm(
         input,
@@ -4166,7 +4215,11 @@ def smooth_l1_loss(
             reduction=reduction,
             beta=beta,
         )
-    if target.size() != input.size():
+    if (
+        _sizes_differ_for_warning(target.size(), input.size())
+        if not torch.jit.is_scripting()
+        else target.size() != input.size()
+    ):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4236,7 +4289,11 @@ def huber_loss(
             weight=weight,
         )
 
-    if target.size() != input.size():
+    if (
+        _sizes_differ_for_warning(target.size(), input.size())
+        if not torch.jit.is_scripting()
+        else target.size() != input.size()
+    ):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4322,7 +4379,11 @@ def l1_loss(
             reduction=reduction,
             weight=weight,
         )
-    if target.size() != input.size():
+    if (
+        _sizes_differ_for_warning(target.size(), input.size())
+        if not torch.jit.is_scripting()
+        else target.size() != input.size()
+    ):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4398,7 +4459,11 @@ def mse_loss(
             weight=weight,
         )
 
-    if target.size() != input.size():
+    if (
+        _sizes_differ_for_warning(target.size(), input.size())
+        if not torch.jit.is_scripting()
+        else target.size() != input.size()
+    ):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "

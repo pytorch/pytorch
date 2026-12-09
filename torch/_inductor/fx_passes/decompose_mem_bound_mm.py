@@ -6,6 +6,7 @@ from torch import Tensor
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters, is_node_meta_valid
 from torch.fx.experimental.symbolic_shapes import (
+    guard_or_false,
     statically_known_false,
     statically_known_true,
 )
@@ -88,14 +89,13 @@ def should_decompose_bmm(mat1, mat2) -> bool:
     ):
         return False
     if _supports_decompose_mm(mat1, mat2):
-        if mat1.shape[0] < min_first_dimension_decomposition:
+        if not guard_or_false(mat1.shape[0] >= min_first_dimension_decomposition):
             return False
         # 2 of m, n, k must be <= MAX_OTHER_DIMENSION_DECOMPOSITION
-        # use bool() to deal with BooleanAtom type
         if (
-            bool(mat1.shape[1] < max_other_dimension_decomposition)
-            + bool(mat1.shape[2] < max_other_dimension_decomposition)
-            + bool(mat2.shape[2] < max_other_dimension_decomposition)
+            guard_or_false(mat1.shape[1] < max_other_dimension_decomposition)
+            + guard_or_false(mat1.shape[2] < max_other_dimension_decomposition)
+            + guard_or_false(mat2.shape[2] < max_other_dimension_decomposition)
             < 2
         ):
             return False
@@ -115,10 +115,9 @@ def should_decompose_bmm(mat1, mat2) -> bool:
                     mat2.shape[2] <= cpu_max_other_dimension_decomposition
                 )
             )
-        if (
+        if guard_or_false(
             mat1.shape[0] <= cpu_max_first_dimension_decomposition
-            and mat2.shape[0] <= cpu_max_first_dimension_decomposition
-        ):
+        ) and guard_or_false(mat2.shape[0] <= cpu_max_first_dimension_decomposition):
             return True
     return False
 

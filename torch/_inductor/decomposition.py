@@ -836,7 +836,7 @@ def add(
         if tensor.ndim == 0:
             return False
         # Viewing complex tensors as their real dtype requires the last stride to be 1.
-        return tensor.stride()[-1] != 1
+        return not guard_or_false(tensor.stride()[-1] == 1)
 
     output_size_zero = False
     if x.ndim == 0 and y.ndim == 0:

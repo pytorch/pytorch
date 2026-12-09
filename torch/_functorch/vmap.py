@@ -69,10 +69,20 @@ def _validate_and_get_batch_size(
     ]
     if len(batch_sizes) == 0:
         raise ValueError("vmap: Expected at least one Tensor to vmap over")
-    if batch_sizes and any(size != batch_sizes[0] for size in batch_sizes):
-        raise ValueError(
-            f"vmap: Expected all tensors to have the same size in the mapped "
-            f"dimension, got sizes {batch_sizes} for the mapped dimension"
+    from torch.fx.experimental.symbolic_shapes import guard_or_true
+
+    for size in batch_sizes[1:]:
+        if not guard_or_true(size == batch_sizes[0]):
+            raise ValueError(
+                f"vmap: Expected all tensors to have the same size in the mapped "
+                f"dimension, got sizes {batch_sizes} for the mapped dimension"
+            )
+        torch._check_value(
+            size == batch_sizes[0],
+            lambda: (
+                "vmap: Expected all tensors to have the same size in the mapped "
+                "dimension"
+            ),
         )
     return batch_sizes[0]
 

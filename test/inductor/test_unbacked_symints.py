@@ -1584,6 +1584,182 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, r"u0 <= 1"):
             compiled(bad)
 
+    def test_unbacked_op_deferred_checks(self, device):
+        import torch._decomp.decompositions_for_jvp as djvp
+
+        # TorchScript compatibility for nll_loss_backward JVP table & functional ops.
+        _ = djvp.decomposition_table
+        for mod, inp in [
+            (
+                torch.nn.BatchNorm2d(8, device=device),
+                (torch.randn(2, 8, 4, 4, device=device),),
+            ),
+            (
+                torch.nn.L1Loss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                torch.nn.MSELoss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                torch.nn.SmoothL1Loss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                torch.nn.HuberLoss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+        ]:
+            scripted = torch.jit._script.script(mod)
+            _ = scripted(*inp)
+
+        for fn, args in [
+            (
+                lambda a, b: torch.nn.functional.l1_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.nn.functional.mse_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.nn.functional.smooth_l1_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.nn.functional.huber_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.ops.prims.div(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b, c: torch.baddbmm(a, b, c),
+                (
+                    torch.randn(4, 8, 8, device=device),
+                    torch.randn(4, 8, 6, device=device),
+                    torch.randn(4, 6, 8, device=device),
+                ),
+            ),
+            (
+                lambda a, b: torch.vmap(torch.dot)(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.searchsorted(a, b),
+                (
+                    torch.arange(16, dtype=torch.float32, device=device).view(4, 4),
+                    torch.randn(4, 3, device=device),
+                ),
+            ),
+            (
+                lambda a, b: a + b,
+                (
+                    torch.randn(4, 8, dtype=torch.complex64, device=device),
+                    torch.randn(4, 8, dtype=torch.complex64, device=device),
+                ),
+            ),
+        ]:
+            torch._dynamo.reset()
+            for t in args:
+                torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+            compiled = torch.compile(fn, fullgraph=True)
+            self.assertEqual(compiled(*args), fn(*args))
+
+        # nll_loss_backward 1D input (grad_output.numel() == 1)
+        torch._dynamo.reset()
+        a = torch.randn(1, device=device)
+        b = torch.randn(10, device=device)
+        c = torch.tensor(3, device=device)
+        torch._dynamo.decorators.mark_unbacked(a, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(b, 0, min=1)
+        out_nll = torch.compile(
+            lambda x, y, z: torch.ops.aten.nll_loss_backward(
+                x, y, z, None, 0, 10, torch.tensor(1.0, device=device)
+            ),
+            fullgraph=True,
+        )(a, b, c)
+        self.assertEqual(out_nll.shape, (10,))
+
+        # max_unpool2d and max_unpool3d cross-input shape checks
+        for pool, unpool, shape in [
+            (
+                torch.nn.MaxPool2d(2, stride=2, return_indices=True),
+                torch.nn.functional.max_unpool2d,
+                (2, 3, 4, 4),
+            ),
+            (
+                torch.nn.MaxPool3d(2, stride=2, return_indices=True),
+                torch.nn.functional.max_unpool3d,
+                (2, 3, 4, 4, 4),
+            ),
+        ]:
+            torch._dynamo.reset()
+            y_p, idx_p = pool(torch.randn(shape, device=device))
+            torch._dynamo.decorators.mark_unbacked(y_p, 0, min=1)
+            torch._dynamo.decorators.mark_unbacked(idx_p, 0, min=1)
+            out_u = torch.compile(
+                lambda x, i, u=unpool: u(x, i, 2, stride=2),
+                fullgraph=True,
+            )(y_p, idx_p)
+            self.assertEqual(out_u.shape, shape)
+
+        # batch_norm with unbacked 1D running_mean/running_var/weight/bias
+        torch._dynamo.reset()
+        xb = torch.randn(2, 16, 4, 4, device=device) + 1.0
+        rm = torch.zeros(16, device=device)
+        rv = torch.ones(16, device=device)
+        w = torch.ones(16, device=device)
+        bi = torch.zeros(16, device=device)
+        for t in (rm, rv, w, bi):
+            torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+        out_bn = torch.compile(
+            lambda x, m, v, wt, bs: torch.nn.functional.batch_norm(
+                x, m, v, wt, bs, training=True
+            ),
+            fullgraph=True,
+        )(xb, rm, rv, w, bi)
+        self.assertEqual(out_bn.shape, (2, 16, 4, 4))
+
+    def test_unbacked_flex_attention_distinct_v_batch(self, device):
+        from torch.nn.attention.flex_attention import flex_attention
+        from torch.utils._triton import has_triton
+
+        def fn(q, k, v):
+            return flex_attention(q, k, v)
+
+        # q and k share batch symbol u0 while v has a distinct unbacked batch u1.
+        backend = (
+            torch._dynamo.testing.CompileCounterWithBackend("inductor")
+            if device != "cpu" and has_triton()
+            else torch._dynamo.testing.CompileCounter()
+        )
+        q1 = torch.randn(4, 2, 16, 16, device=device)
+        v1 = torch.randn(4, 2, 16, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(q1, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(v1, 0, min=1)
+        compiled = torch.compile(
+            lambda x, y: fn(x, x, y), backend=backend, fullgraph=True
+        )
+        out1 = compiled(q1, v1)
+        self.assertEqual(out1, fn(q1, q1, v1))
+
+        q2 = q1[:2].clone()
+        v2 = v1[:2].clone()
+        torch._dynamo.decorators.mark_unbacked(q2, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(v2, 0, min=1)
+        out2 = compiled(q2, v2)
+        self.assertEqual(out2, fn(q2, q2, v2))
+        self.assertEqual(backend.frame_count, 1)
+
+        with self.assertRaises(ValueError):
+            torch.compile(lambda x, y: fn(x, x, y), backend="eager")(
+                torch.randn(4, 2, 16, 16, device=device),
+                torch.randn(2, 2, 16, 16, device=device),
+            )
+
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
         def fn(x):

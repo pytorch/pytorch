@@ -2549,20 +2549,57 @@ def flex_attention(
                 f"Expect number of query heads to be a multiple of kv heads for GQA "
                 f"but got Hq={Hq} and Hkv={Hkv}."
             )
-    if query.size(0) != key.size(0):
-        if block_mask is None:
-            raise ValueError(
-                f"Expect query and key/value to have the same batch size, "
-                f"or non-none block_mask, "
-                f"but got block_mask=None, Bq={query.size(0)}, and Bkv={key.size(0)}."
-            )
+    bq, bk, bv = query.size(0), key.size(0), value.size(0)
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        statically_known_true,
+    )
 
-        if block_mask.kv_num_blocks.size(0) != query.size(0):
-            raise ValueError(
-                f"Expect query and key/value to have the same batch size, "
-                f"or block_mask and query to have the same batch size, "
-                f"but got Bq={query.size(0)}, Bkv={key.size(0)}, B_block_mask={block_mask.kv_num_blocks.size(0)}."
+    def _bm_mismatch_msg() -> str:
+        return (
+            "Expect query and key/value to have the same batch size, "
+            "or block_mask and query to have the same batch size."
+        )
+
+    def _check_kv_batch(bkv: int | torch.SymInt, kv_name: str) -> None:
+        if guard_or_false(bq == bkv):
+            return
+        bm_b = block_mask.kv_num_blocks.size(0) if block_mask is not None else None
+        if guard_or_false(bq != bkv):
+            if block_mask is None:
+                raise ValueError(
+                    f"Expect query and key/value to have the same batch size, "
+                    f"or non-none block_mask, "
+                    f"but got block_mask=None, Bq={bq}, and Bkv={bkv}."
+                )
+            if guard_or_false(bm_b == bq):
+                return
+            if guard_or_false(bm_b != bq):
+                raise ValueError(
+                    f"Expect query and key/value to have the same batch size, "
+                    f"or block_mask and query to have the same batch size, "
+                    f"but got Bq={bq}, Bkv={bkv}, B_block_mask={bm_b}."
+                )
+            torch._check_value(bm_b == bq, _bm_mismatch_msg)
+            return
+
+        if block_mask is None or statically_known_true(bm_b == 1):
+            torch._check_value(
+                bq == bkv,
+                lambda: f"Expect query and {kv_name} to have the same batch size.",
             )
+        elif statically_known_true(bkv == 1):
+            torch._check_value(bm_b == bq, _bm_mismatch_msg)
+        else:
+            # Split (bq == bkv) | ((bkv == 1) & (bm_b == bq)) into CNF clauses so
+            # ShapeEnv records Eq(bq, bkv) | Eq(bkv, 1) directly for downstream
+            # Inductor flex_attention / flex_decoding lowering checks.
+            torch._check_value((bq == bkv) | (bkv == 1), _bm_mismatch_msg)
+            torch._check_value((bq == bkv) | (bm_b == bq), _bm_mismatch_msg)
+
+    _check_kv_batch(bk, "key")
+    if not statically_known_true(bk == bv):
+        _check_kv_batch(bv, "value")
 
     if score_mod is None:
         score_mod = _identity
