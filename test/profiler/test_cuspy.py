@@ -4607,12 +4607,6 @@ cuspy_core.enable_hes_early()
             )
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
-    @unittest.skipUnless(
-        SM100OrLater,
-        "cuda_driver (cuLaunchKernelEx) activity is only emitted by the cuBLAS "
-        "kernel-launch path on sm_100+; pre-sm_100 archs route launches through "
-        "the runtime API and never surface a DRIVER record",
-    )
     def test_cuspy_observed_kinds_present(self):
         # Every activity kind the ProfilerObserver subscribes to must surface in the
         # exported chrome trace. One workload exercises kernels, H2D/D2H memcpy, memset,
@@ -4624,19 +4618,35 @@ cuspy_core.enable_hes_early()
         script = textwrap.dedent(
             """
             import gzip, json, os, tempfile, collections
-            import torch, torch.nn as nn
+            import torch
+            from cuda.bindings import driver, runtime
+            from torch.cuda._utils import _check_cuda_bindings
             from torch.profiler import profile, ProfilerActivity, record_function
             from torch._C._profiler import _ExperimentalConfig
             from torch.profiler._trace_validator import validate_trace
 
-            mlp = nn.Sequential(nn.Linear(1024, 4096), nn.GELU(),
-                                nn.Linear(4096, 1024), nn.GELU(),
-                                nn.Linear(1024, 1024)).cuda().eval()
+            prop = driver.CUmemAllocationProp()
+            prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+            prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+            prop.location.id = torch.cuda.current_device()
+            granularity = _check_cuda_bindings(
+                driver.cuMemGetAllocationGranularity(
+                    prop, driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+                )
+            )
 
             def workload():
-                x = torch.randn(64, 1024).cuda()          # H2D memcpy
-                with record_function("region"):           # external correlation
-                    y = mlp(x)                            # kernels/runtime/driver/memset
+                # Generate a registered Driver API activity and a device memset.
+                handle = _check_cuda_bindings(driver.cuMemCreate(granularity, prop, 0))
+                _check_cuda_bindings(driver.cuMemRelease(handle))
+                x = torch.randn(64, 1024).cuda()            # H2D memcpy
+                _check_cuda_bindings(
+                    runtime.cudaMemsetAsync(
+                        x.data_ptr(), 0, x.nbytes, torch.cuda.current_stream().cuda_stream
+                    )
+                )
+                with record_function("region"):            # external correlation
+                    y = x.sin()                            # kernel
                 y.cpu()                                    # D2H memcpy
                 e = torch.cuda.Event(); e.record(); e.synchronize()
                 torch.cuda.current_stream().wait_event(e)
