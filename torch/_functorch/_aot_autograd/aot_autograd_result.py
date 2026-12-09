@@ -34,9 +34,10 @@ from torch._inductor.output_code import (
     CompiledFxGraphConstants,
     OutputCode,
 )
-from torch._inductor.utils import should_use_remote_fx_graph_cache
+from torch._inductor.utils import BoxedBool, should_use_remote_fx_graph_cache
 from torch._logging import getArtifactLogger
 
+from .codegen import aggregate_runtime_wrapper_sources
 from .runtime_wrappers import (
     AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
@@ -74,7 +75,9 @@ class InductorOutput(ABC, Generic[TOut]):
     def pre_save(self) -> None: ...
 
     @abstractmethod
-    def load(self, example_inputs: Sequence[Any]) -> TOut: ...
+    def load(
+        self, example_inputs: Sequence[Any], fx_config: _CompileFxKwargs | None = None
+    ) -> TOut: ...
 
     @abstractmethod
     def post_compile(self, result: TOut, fx_config: _CompileFxKwargs) -> TOut: ...
@@ -100,7 +103,9 @@ class BundledOutputCodeLoadable(InductorOutput[TOutputCode], Generic[TOutputCode
         self.result = disk_result
         return
 
-    def load(self, example_inputs: Sequence[Any]) -> TOutputCode:
+    def load(
+        self, example_inputs: Sequence[Any], fx_config: _CompileFxKwargs | None = None
+    ) -> TOutputCode:
         self.example_inputs = example_inputs
         return self.result
 
@@ -112,7 +117,7 @@ class BundledOutputCodeLoadable(InductorOutput[TOutputCode], Generic[TOutputCode
         # Special handling for CompiledFxGraph - needs FxGraphCache.cache_hit_post_compile
         if isinstance(result, CompiledFxGraph):
             graph, cache_info = FxGraphCache.cache_hit_post_compile(
-                result, {}, constants
+                result, {}, constants, fx_config
             )
             if graph is None:
                 raise RuntimeError("Failed to reload cache entry from disk")
@@ -161,7 +166,9 @@ class FxGraphCacheLoadable(InductorOutput[CompiledFxGraph]):
     def _is_backward(self) -> bool:
         return False
 
-    def load(self, example_inputs: Sequence[Any]) -> CompiledFxGraph:
+    def load(
+        self, example_inputs: Sequence[Any], fx_config: _CompileFxKwargs | None = None
+    ) -> CompiledFxGraph:
         from .autograd_cache import FXGraphCacheMiss
 
         # [Note: AOTAutogradCache and FXGraphCache Guard interactions]
@@ -198,6 +205,7 @@ class FxGraphCacheLoadable(InductorOutput[CompiledFxGraph]):
             remote_cache=remote_cache,
             is_backward=self._is_backward(),
             constants=constants,
+            fx_kwargs=fx_config,
             evaluate_guards=check_exact_guard_match,
         )
         if result is None:
@@ -467,9 +475,17 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
     ) -> tuple[Callable[..., Any], Callable[..., Any] | None, bool]:
         from torch._dynamo.utils import CompileEventLogger
 
-        compiled_fw_func = self.compiled_fw.load(args)
+        fw_fx_config: _CompileFxKwargs = {
+            **fx_config,
+            "is_backward": False,
+        }
+        compiled_fw_func = self.compiled_fw.load(args, fw_fx_config)
         if self.compiled_bw is not None:
-            compiled_bw_func = self.compiled_bw.load(args)
+            bw_fx_config: _CompileFxKwargs = {
+                **fx_config,
+                "is_backward": True,
+            }
+            compiled_bw_func = self.compiled_bw.load(args, bw_fx_config)
             needs_autograd = True
             CompileEventLogger.try_add_pt2_compile(
                 "backend_compile", dispatch_mode="autograd"
@@ -477,14 +493,11 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
             # Now that we've loaded forward and backward, call post compile on both
             # This avoids setting things like BoxedBools in fx_config until
             # after both forward and backward cache hit
-            fw_fx_config: _CompileFxKwargs = {
-                **fx_config,
-                "is_backward": False,
-            }
-            bw_fx_config: _CompileFxKwargs = {
-                **fx_config,
-                "is_backward": True,
-            }
+            # As in the backward compile, an override_cudagraphs that keeps only
+            # the backward out gives it a box of its own.
+            bwd_override = fx_config.get("cudagraphs_bwd_override")
+            if bwd_override is not None:
+                bw_fx_config["cudagraphs"] = BoxedBool(bwd_override)
             compiled_fw_func = self.compiled_fw.post_compile(
                 compiled_fw_func, fw_fx_config
             )
@@ -633,12 +646,13 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 self._load_and_post_compile(args, fx_config)
             )
 
-        compiled_function = self._apply_runtime_wrappers(
-            compiled_fw_func,
-            compiled_bw_func,
-            needs_autograd,
-            runtime_aot_config,
-        )
+        with aggregate_runtime_wrapper_sources():
+            compiled_function = self._apply_runtime_wrappers(
+                compiled_fw_func,
+                compiled_bw_func,
+                needs_autograd,
+                runtime_aot_config,
+            )
         # Now that we're pretty sure it's a successful load, add guards
         # to the existing shape environment from the cache.
         self._check_guards(args)
@@ -700,21 +714,21 @@ def deserialize_bundled_cache_entry(
     from copy import deepcopy
 
     from torch._inductor.cudagraph_utils import BoxedDeviceIndex
-    from torch._inductor.utils import BoxedBool
 
     # In the precompile use case, guards are already serialized
     # by dynamo, so we don't need to add them to the environment
     entry.guards_expr = None
     # TODO: this isn't exactly right, because cudagraphs needs to be a shared config
     # which is set by compile_fx. But in precompile, we never actually call compile_fx
-    # so we don't have a place to track cudagraphs here.
+    # so we don't have a place to track cudagraphs here. torch.compiler.precompile's
+    # drivers patch the artifact's recorded config (CUDAGRAPH_CONFIG) around this call.
     cudagraphs = BoxedBool(torch._inductor.config.triton.cudagraphs)
     boxed_forward_device_index = BoxedDeviceIndex(None)
     # We need to make a clean copy of the cache entry
     # in case it needs to be serialized again
     serializable_copy = deepcopy(entry)
 
-    from torch._subclasses import FakeTensorMode
+    from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     context = torch._guards.TracingContext.try_get()

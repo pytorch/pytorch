@@ -25,6 +25,7 @@ import functools
 import getpass
 import inspect
 import itertools
+import json
 import logging
 import os
 import re
@@ -42,10 +43,15 @@ import torch._subclasses.meta_utils
 from torch import Tensor
 from torch._dynamo.testing import rand_strided
 from torch._inductor.cpp_builder import normalize_path_separator
+from torch._logging import warning_once
 from torch._prims_common import is_float_dtype
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._config_module import ConfigModule
-from torch.utils._content_store import ContentStoreReader, ContentStoreWriter
+from torch.utils._content_store import (
+    _check_storage_nbytes,
+    ContentStoreReader,
+    ContentStoreWriter,
+)
 
 from . import config
 from .utils import clone_inputs, get_debug_dir, warn_once
@@ -494,6 +500,98 @@ def _cuda_system_info_comment() -> str:
     return model_str
 
 
+def _probe_default_device() -> str:
+    """Default ``device`` for repros: the current accelerator.
+
+    The backend is whichever one ``torch.accelerator.current_accelerator()``
+    resolves (see that API for the resolution rules); it is called without
+    ``check_available``, so there is no runtime availability check: an
+    unavailable accelerator is still the one chosen. A CUDA build with no
+    visible GPU therefore resolves to ``cuda`` and fails loudly at input
+    creation rather than silently building CPU tensors. A build with no
+    accelerator at all resolves to ``cpu``.
+    """
+    acc = torch.accelerator.current_accelerator()
+    return acc.type if acc is not None else "cpu"
+
+
+@functools.cache  # display path runs per compiled graph; see _cuda_system_info_comment
+def _device_system_info_comment(device_type: str) -> str:
+    """Best-effort ``# <DEVICE> Info`` block for one device type.
+
+    Relies only on the de-facto backend-module API
+    (``is_available``/``device_count``/``get_device_name``/``torch.version.<dt>``)
+    so built-in and out-of-tree modules alike work. Every query failure
+    degrades to a comment line instead of raising: repro generation must not
+    break on a debug-info path.
+    """
+    if device_type == "cuda":
+        return _cuda_system_info_comment()
+
+    module = getattr(torch, device_type, None)
+    if module is None:
+        return f"# torch.{device_type} module not found, no device info collected\n"
+
+    is_available = getattr(module, "is_available", None)
+    try:
+        available = is_available is not None and bool(is_available())
+    except Exception:
+        # An availability check that raises is treated as unavailable.
+        available = False
+    if not available:
+        return (
+            f"# torch.{device_type}.is_available()==False, no device info collected\n"
+        )
+
+    model_str = f"# {device_type.upper()} Info: \n"
+    version = getattr(torch.version, device_type, None)
+    if version is not None:
+        model_str += f"# {device_type} version: {version} \n"
+    model_str += "\n"
+
+    if hasattr(module, "get_device_name"):
+        try:
+            device_names = Counter(
+                module.get_device_name(i) for i in range(module.device_count())
+            )
+        except Exception:
+            return model_str + f"# Failed to collect {device_type} hardware info\n"
+        model_str += f"# {device_type.upper()} Hardware Info: \n"
+        for name, count in device_names.items():
+            model_str += f"# {name} : {count} \n"
+        model_str += "\n"
+    return model_str
+
+
+def device_system_info_comment(args: Sequence[Any] = ()) -> str:
+    """Device-agnostic counterpart of _cuda_system_info_comment().
+
+    Target device: the most common tensor device among ``args`` after
+    filtering out ``cpu`` and ``meta`` (real tensors only, matching the repro
+    call sites), else the accelerator resolved by
+    ``torch.accelerator.current_accelerator()`` without ``check_available``
+    (so an unavailable accelerator is still the one chosen). ``cuda`` keeps
+    delegating to the cached legacy collector (byte-identical CUDA repros).
+    Probe failures degrade to a comment line.
+    """
+    device_types: Counter[str] = Counter(
+        arg.device.type
+        for arg in args
+        if isinstance(arg, Tensor) and arg.device.type not in ("cpu", "meta")
+    )
+    if device_types:
+        return _device_system_info_comment(device_types.most_common(1)[0][0])
+
+    try:
+        accelerator = torch.accelerator.current_accelerator()
+    except Exception:
+        warning_once(log, "failed to detect the default accelerator", exc_info=True)
+        return "# Accelerator probe failed, no device info collected\n"
+    if accelerator is None:
+        return "# No accelerator device detected, no device info collected\n"
+    return _device_system_info_comment(accelerator.type)
+
+
 def generate_env_vars_string(*, stable_output: bool = False) -> str:
     """
     Generate a string configuration for environment variables related to Dynamo, Inductor, and Triton.
@@ -502,7 +600,13 @@ def generate_env_vars_string(*, stable_output: bool = False) -> str:
         return "# env var omitted due to stable_output=True"
 
     allow_list = ["TORCH", "DYNAMO", "INDUCTOR", "TRITON"]
-    skip_list = ["TRITON_LIBDEVICE_PATH", "TRITON_PTXAS_PATH", "TRITON_LIBCUDA_PATH"]
+    skip_list = [
+        "TRITON_LIBDEVICE_PATH",
+        "TRITON_PTXAS_PATH",
+        "TRITON_LIBCUDA_PATH",
+        # Secret.
+        "TORCH_NCCL_ENCRYPTION_PSK",
+    ]
     repro_env_vars = ["TORCHDYNAMO_REPRO_AFTER", "TORCHDYNAMO_REPRO_LEVEL"]
 
     def filter(key: str) -> bool:
@@ -687,6 +791,12 @@ def same_two_models(
 
 
 def cast_dtype_args_to_fp64(model: torch.fx.GraphModule) -> torch.fx.GraphModule:
+    half_to_float_ops = (
+        torch.ops.aten._softmax.default,
+        torch.ops.aten._softmax.out,
+        torch.ops.aten._log_softmax.default,
+        torch.ops.aten._log_softmax.out,
+    )
     for node in model.graph.nodes:
         if (
             node.op == "call_function"
@@ -704,6 +814,14 @@ def cast_dtype_args_to_fp64(model: torch.fx.GraphModule) -> torch.fx.GraphModule
                 new_kwargs = dict(node.kwargs)
                 new_kwargs["dtype"] = torch.float64
                 node.kwargs = new_kwargs
+        if node.op == "call_function" and node.target in half_to_float_ops:
+            # FP64 inputs are incompatible with half_to_float=True.
+            if bool(node.kwargs.get("half_to_float", False)):
+                new_kwargs = dict(node.kwargs)
+                new_kwargs["half_to_float"] = False
+                node.kwargs = new_kwargs
+            elif len(node.args) >= 3 and bool(node.args[2]):
+                node.args = (*node.args[:2], False, *node.args[3:])
 
     model.graph.lint()
     model.recompile()
@@ -829,6 +947,20 @@ class NopInputReader:
         self.total += 1
 
 
+_STORAGE_MANIFEST_SCHEMA_VERSION = 1
+
+
+def _validate_capture_store_path(save_dir: str, store_root: str) -> None:
+    capture_root = os.path.dirname(os.path.abspath(save_dir))
+    store_root = os.path.abspath(store_root)
+    try:
+        inside_capture = os.path.commonpath((capture_root, store_root)) == capture_root
+    except ValueError:
+        inside_capture = False
+    if not inside_capture:
+        raise ValueError(f"content store path escapes the capture root: {store_root}")
+
+
 # TODO: Support bundling the entire repro into a zip file for ease of
 # transferring around
 class InputReader:
@@ -841,7 +973,73 @@ class InputReader:
         # reproduces even on random data.
         if save_dir is None:
             log.warning("no save_dir specified, will generate random data")
-        self.store = ContentStoreReader(save_dir) if save_dir is not None else None
+        self.store = None
+        self.strict_storage = False
+        if save_dir is not None:
+            storage_manifest_path = os.path.join(save_dir, "storage_manifest.json")
+            capture_metadata_path = os.path.join(save_dir, "capture_metadata.json")
+            storage_manifest_required = False
+            if os.path.exists(capture_metadata_path):
+                with open(capture_metadata_path) as f:
+                    capture_metadata = json.load(f)
+                if not isinstance(capture_metadata, dict):
+                    raise ValueError("capture metadata must be a JSON object")
+                storage_manifest_required = (
+                    capture_metadata.get("storage_manifest_required") is True
+                )
+            if os.path.exists(storage_manifest_path):
+                with open(storage_manifest_path) as f:
+                    storage_manifest = json.load(f)
+                if not isinstance(storage_manifest, dict):
+                    raise ValueError("storage manifest must be a JSON object")
+                if (
+                    storage_manifest.get("schema_version")
+                    != _STORAGE_MANIFEST_SCHEMA_VERSION
+                ):
+                    raise ValueError(
+                        "unsupported storage manifest schema: "
+                        f"{storage_manifest.get('schema_version')}"
+                    )
+                store = storage_manifest.get("store")
+                if not isinstance(store, str) or not store:
+                    raise ValueError(
+                        "storage manifest 'store' must be a non-empty string"
+                    )
+                storages = storage_manifest.get("storages")
+                if not isinstance(storages, dict):
+                    raise ValueError("storage manifest 'storages' must be an object")
+                for metadata in storages.values():
+                    if not isinstance(metadata, dict):
+                        raise ValueError("storage manifest entries must be objects")
+                    path = metadata.get("path")
+                    if not isinstance(path, str) or not path:
+                        raise ValueError(
+                            "storage manifest entry 'path' must be a non-empty string"
+                        )
+                    codec = metadata.get("codec")
+                    if codec not in ("none", "zstd"):
+                        raise ValueError(f"unknown content-store codec: {codec}")
+                    for field in ("logical_nbytes", "stored_nbytes"):
+                        value = metadata.get(field)
+                        if type(value) is not int or value < 0:
+                            raise ValueError(
+                                f"storage manifest entry '{field}' must be "
+                                "a non-negative integer"
+                            )
+                store_root = os.path.abspath(os.path.join(save_dir, store))
+                _validate_capture_store_path(save_dir, store_root)
+                self.store = ContentStoreReader(
+                    store_root,
+                    cache=False,
+                    storage_metadata=storages,
+                )
+                self.strict_storage = True
+            elif storage_manifest_required:
+                raise FileNotFoundError(
+                    f"required storage manifest is missing: {storage_manifest_path}"
+                )
+            else:
+                self.store = ContentStoreReader(save_dir, cache=False)
         self.args: list[Any] = []
         self.pbar = pbar
 
@@ -859,10 +1057,22 @@ class InputReader:
         dtype_hint = _dtype_or_default(dtype_hint)
         if self.store is not None and storage_hash is not None:
             try:
-                storage = self.store.read_storage(storage_hash)
+                storage = self.store.read_storage(storage_hash, device=device)
             except FileNotFoundError:
-                pass
+                if self.strict_storage:
+                    raise
             else:
+                # The pre-manifest fast hash zero-padded storages to 4 bytes and
+                # omitted the length, so a legacy blob can differ from the request
+                # within that padding, and a collision's missing tail is zero.
+                actual = storage.nbytes()
+                if self.strict_storage or (actual + 3) // 4 != (nbytes + 3) // 4:
+                    _check_storage_nbytes(storage_hash, nbytes, actual)
+                elif actual < nbytes:
+                    blob = torch.empty(0, dtype=torch.uint8, device=storage.device)
+                    blob.set_(storage)
+                    tail = blob.new_zeros(nbytes - actual)
+                    storage = torch.cat([blob, tail]).untyped_storage()
                 if device != storage.device:
                     log.warning("device mismatch: %s != %s", device, storage.device)
                     # TODO: transfer it to the right device?  But failing this
@@ -966,27 +1176,67 @@ def _serialize_sym_tuple(vals: Sequence[int | torch.SymInt]) -> str:
 
 
 class InputWriter:
-    def __init__(self, save_dir: str | None, *, stable_hash: bool = False) -> None:
+    """Serialize inputs, optionally using a store shared by sibling bundles.
+
+    For a concrete save_dir, a shared store must stay within its parent capture
+    directory. Call write_storage_manifest after writing the bundle's inputs.
+    With save_dir=None, the caller owns storage lookup and bundle metadata.
+    """
+
+    def __init__(
+        self,
+        save_dir: str | None,
+        *,
+        stable_hash: bool | None = None,
+        content_store: ContentStoreWriter | None = None,
+    ) -> None:
         self._lines: list[str] = []
         # TODO: consider ensuring tensor and storage counters line up?
         self.storage_counter = itertools.count()
         self.save_dir = save_dir
-        self.store = (
-            ContentStoreWriter(save_dir, stable_hash=stable_hash)
-            if save_dir is not None
-            else None
-        )
+        self.store = content_store
+        if content_store is not None:
+            if stable_hash is not None and stable_hash != content_store.stable_hash:
+                raise ValueError("stable_hash must match the supplied content store")
+            if not content_store.stable_hash:
+                raise ValueError("a shared content store requires stable_hash=True")
+        if self.store is None and save_dir is not None:
+            self.store = ContentStoreWriter(save_dir, stable_hash=bool(stable_hash))
         self.seen_storages: dict[StorageWeakRef, str] = {}
+        self.storage_hashes: set[str] = set()
 
     def lines(self) -> list[str]:
         r = [
             "def load_args(reader):",
         ]
-        r.extend(f"    {l}" for l in self._lines)
+        r.extend(f"    {l}" for l in self._lines or ["pass"])
         # In case we need to change the internal format of load_args
         # in an FC-breaking way
         r.append("load_args._version = 0")
         return r
+
+    def write_storage_manifest(self) -> None:
+        """Record which content-store storages this bundle's load_args reads.
+
+        InputReader uses the manifest to locate and decode those storages,
+        including from a store shared with sibling bundles. Schema 1 records the
+        relative store path and each storage's path, codec, and byte sizes in
+        storage_manifest.json. capture_metadata.json marks shared-store bundles
+        with storage_manifest_required=True so a missing manifest is an error.
+        """
+        if self.save_dir is None or self.store is None:
+            raise RuntimeError("a storage manifest needs a save_dir and a store")
+        _validate_capture_store_path(self.save_dir, self.store.loc)
+        manifest = {
+            "schema_version": _STORAGE_MANIFEST_SCHEMA_VERSION,
+            "store": os.path.relpath(self.store.loc, self.save_dir),
+            "storages": {
+                h: self.store.storage_metadata[h] for h in sorted(self.storage_hashes)
+            },
+        }
+        os.makedirs(self.save_dir, exist_ok=True)
+        with open(os.path.join(self.save_dir, "storage_manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=2)
 
     # Storages are untyped, but we need to initialize them with data if
     # we don't have the real data, so we give a hint saying what kind
@@ -1009,7 +1259,7 @@ class InputWriter:
         if _dtype_or_default(None) != _dtype_or_default(dtype_hint):
             maybe_dtype_hint = f", dtype_hint={dtype_hint!r}"
         # TODO: being optional on device is kind of pointless as the default
-        # is CPU but most repros we care about are CUDA
+        # is CPU but most repros we care about run on an accelerator
         maybe_device = ""
         device = untyped_storage.device
         if device.type == "meta":
@@ -1017,14 +1267,39 @@ class InputWriter:
                 raise AssertionError(
                     "device_hint must be provided when storage device is 'meta'"
                 )
-            device = device_hint  # type: ignore[assignment]
+            device = torch.device(device_hint)
+        # compile-on-one-rank: drop the index when it is the current accelerator's.
+        # Every rank's inputs sit there by invariant, so an index-less device replays
+        # the same compile while making the repro identical across ranks -- and
+        # runnable on a box with fewer GPUs than the rank that produced it.
+        from torch.fx.experimental.proxy_tensor import _coor_device_index_is_current
+
+        if _coor_device_index_is_current(device):
+            device = torch.device(device.type)
         if _device_or_default(None) != device:
             maybe_device = f", device={device!r}"
         nbytes = untyped_storage.nbytes()
         nbytes_source = _serialize_sym_expr(nbytes)
         storage_hash = None
         if self.store is not None and untyped_storage.device.type != "meta":
+            if self.save_dir is not None and os.path.abspath(
+                self.store.loc
+            ) != os.path.abspath(self.save_dir):
+                _validate_capture_store_path(self.save_dir, self.store.loc)
+                if not self.storage_hashes:
+                    metadata_path = os.path.join(self.save_dir, "capture_metadata.json")
+                    metadata: dict[str, Any] = {}
+                    if os.path.exists(metadata_path):
+                        with open(metadata_path) as f:
+                            metadata = json.load(f)
+                        if not isinstance(metadata, dict):
+                            raise ValueError("capture metadata must be a JSON object")
+                    metadata["storage_manifest_required"] = True
+                    os.makedirs(self.save_dir, exist_ok=True)
+                    with open(metadata_path, "w") as f:
+                        json.dump(metadata, f, indent=2)
             storage_hash = self.store.write_storage(untyped_storage)
+            self.storage_hashes.add(storage_hash)
         self._lines.append(
             f"{v} = reader.storage({storage_hash!r}, {nbytes_source}{maybe_device}{maybe_dtype_hint})"
         )
@@ -1109,7 +1384,7 @@ class InputWriter:
 
 def aot_graph_input_parser(
     func: Callable[[list[Tensor]], list[Tensor]],
-    device: str = "cuda",
+    device: str | None = None,
     sym_shapes: dict[str, int] | None = None,
     default_sym_shape: int | None = None,
 ) -> dict[str, Any]:
@@ -1126,7 +1401,14 @@ def aot_graph_input_parser(
 
     kwargs = aot_graph_input_parser(forward)
     forward(**kwargs)
+
+    ``device`` defaults to the accelerator resolved by
+    ``torch.accelerator.current_accelerator()``, with no runtime availability
+    check, or ``cpu`` when torch has no accelerator; passing ``device``
+    explicitly is only needed to force a particular backend.
     """
+    if device is None:
+        device = _probe_default_device()
 
     from torch.utils._dtype_abbrs import dtype_abbrs
 

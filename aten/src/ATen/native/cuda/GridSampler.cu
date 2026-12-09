@@ -12,6 +12,7 @@
 #include <ATen/Dispatch.h>
 #include <c10/macros/Macros.h>
 #include <cmath>
+#include <type_traits>
 
 namespace at::native {
 
@@ -301,14 +302,225 @@ namespace {
     }
   }
 
+  // Bicubic has a kernel of its own: a kernel is allocated for its worst branch, and the 64
+  // taps need twice the registers of a trilinear sample.
+  template <typename scalar_t, typename index_t>
+  C10_LAUNCH_BOUNDS_1(512)
+  __global__ void grid_sampler_3d_bicubic_kernel(
+      const index_t nthreads,
+      TensorInfo<const scalar_t, index_t> input,
+      TensorInfo<const scalar_t, index_t> grid,
+      TensorInfo<scalar_t, index_t> output,
+      const GridSamplerPadding padding_mode,
+      bool align_corners) {
+
+    using opmath_t = at::opmath_type<scalar_t>;
+    index_t C = input.sizes[1];
+    index_t inp_D = input.sizes[2];
+    index_t inp_H = input.sizes[3];
+    index_t inp_W = input.sizes[4];
+    index_t out_D = grid.sizes[1];
+    index_t out_H = grid.sizes[2];
+    index_t out_W = grid.sizes[3];
+    index_t inp_sN = input.strides[0];
+    index_t inp_sC = input.strides[1];
+    index_t inp_sD = input.strides[2];
+    index_t inp_sH = input.strides[3];
+    index_t inp_sW = input.strides[4];
+    index_t grid_sN = grid.strides[0];
+    index_t grid_sD = grid.strides[1];
+    index_t grid_sH = grid.strides[2];
+    index_t grid_sW = grid.strides[3];
+    index_t grid_sCoor = grid.strides[4];
+    index_t out_sN = output.strides[0];
+    index_t out_sC = output.strides[1];
+    index_t out_sD = output.strides[2];
+    index_t out_sH = output.strides[3];
+    index_t out_sW = output.strides[4];
+
+    CUDA_KERNEL_LOOP_TYPE(index, nthreads, index_t) {
+      const index_t w = index % out_W;
+      const index_t h = (index / out_W) % out_H;
+      const index_t d = (index / (out_H * out_W)) % out_D;
+      const index_t n = index / (out_D * out_H * out_W);
+      const index_t grid_offset = n * grid_sN + d * grid_sD + h * grid_sH + w * grid_sW;
+
+      opmath_t x = grid.data[grid_offset];
+      opmath_t y = grid.data[grid_offset + grid_sCoor];
+      opmath_t z = grid.data[grid_offset + 2 * grid_sCoor];
+
+      // The taps sit around the unclipped index, at the raw x, y, z.
+      opmath_t x_coeffs[4], y_coeffs[4], z_coeffs[4];
+      index_t x_taps[4], y_taps[4], z_taps[4];
+      resolve_cubic_taps(grid_sampler_unnormalize_sized(x, inp_W, align_corners), inp_W, padding_mode,
+                         align_corners, x_coeffs, static_cast<opmath_t*>(nullptr), x_taps);
+      resolve_cubic_taps(grid_sampler_unnormalize_sized(y, inp_H, align_corners), inp_H, padding_mode,
+                         align_corners, y_coeffs, static_cast<opmath_t*>(nullptr), y_taps);
+      resolve_cubic_taps(grid_sampler_unnormalize_sized(z, inp_D, align_corners), inp_D, padding_mode,
+                         align_corners, z_coeffs, static_cast<opmath_t*>(nullptr), z_taps);
+
+      auto inp_ptr_NC = input.data + n * inp_sN;
+      auto out_ptr_NCDHW = output.data + n * out_sN + d * out_sD + h * out_sH + w * out_sW;
+      for (index_t c = 0; c < C; ++c, inp_ptr_NC += inp_sC, out_ptr_NCDHW += out_sC) {
+        opmath_t value = static_cast<opmath_t>(0);
+        #pragma unroll 4
+        for (index_t k = 0; k < 4; ++k) {
+          #pragma unroll 4
+          for (index_t j = 0; j < 4; ++j) {
+            const bool plane_reads = z_taps[k] >= 0 && y_taps[j] >= 0;
+            auto row = plane_reads ? inp_ptr_NC + z_taps[k] * inp_sD + y_taps[j] * inp_sH
+                                   : inp_ptr_NC;
+            const opmath_t weight_zy = z_coeffs[k] * y_coeffs[j];
+            #pragma unroll 4
+            for (index_t i = 0; i < 4; ++i) {
+              const opmath_t sample = plane_reads && x_taps[i] >= 0
+                  ? static_cast<opmath_t>(row[x_taps[i] * inp_sW])
+                  : static_cast<opmath_t>(0);
+              value += sample * weight_zy * x_coeffs[i];
+            }
+          }
+        }
+        *out_ptr_NCDHW = static_cast<scalar_t>(value);
+      }
+    }
+  }
+
 // Note [Passing pointer and offset to fastAtomicAdd]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // For its internal bounds checking, fastAtomicAdd needs to know where the destination address
 // lies relative to the entire tensor, so we pass the base grad_input.data and full offset information,
 // including batch * channel offset (NC_offset).
 
+  // Bicubic's own backward kernel, for the reason given on its forward kernel.
   template <typename scalar_t, typename index_t>
   C10_LAUNCH_BOUNDS_1(256)
+  __global__ void grid_sampler_3d_bicubic_backward_kernel(
+      const index_t nthreads,
+      TensorInfo<const scalar_t, index_t> grad_output,
+      TensorInfo<const scalar_t, index_t> input,
+      TensorInfo<const scalar_t, index_t> grid,
+      TensorInfo<scalar_t, index_t> grad_input,  // initialized to zeros (or unused if input_requires_grad is false)
+      TensorInfo<scalar_t, index_t> grad_grid,   // initialized to empty
+      const GridSamplerPadding padding_mode,
+      bool align_corners,
+      const index_t grad_input_memory_span,
+      const bool input_requires_grad) {
+
+    index_t C = input.sizes[1];
+    index_t inp_D = input.sizes[2];
+    index_t inp_H = input.sizes[3];
+    index_t inp_W = input.sizes[4];
+    index_t out_D = grid.sizes[1];
+    index_t out_H = grid.sizes[2];
+    index_t out_W = grid.sizes[3];
+    index_t inp_sN = input.strides[0];
+    index_t inp_sC = input.strides[1];
+    index_t inp_sD = input.strides[2];
+    index_t inp_sH = input.strides[3];
+    index_t inp_sW = input.strides[4];
+    index_t grid_sN = grid.strides[0];
+    index_t grid_sD = grid.strides[1];
+    index_t grid_sH = grid.strides[2];
+    index_t grid_sW = grid.strides[3];
+    index_t grid_sCoor = grid.strides[4];
+    index_t gOut_sN = grad_output.strides[0];
+    index_t gOut_sC = grad_output.strides[1];
+    index_t gOut_sD = grad_output.strides[2];
+    index_t gOut_sH = grad_output.strides[3];
+    index_t gOut_sW = grad_output.strides[4];
+    // gInp_* (and NC_offset below) are not really needed if input_requires_grad is false.
+    int64_t gInp_sN = 0;
+    int64_t gInp_sC = 0;
+    int64_t gInp_sD = 0;
+    int64_t gInp_sH = 0;
+    int64_t gInp_sW = 0;
+    if (input_requires_grad) {
+      gInp_sN = grad_input.strides[0];
+      gInp_sC = grad_input.strides[1];
+      gInp_sD = grad_input.strides[2];
+      gInp_sH = grad_input.strides[3];
+      gInp_sW = grad_input.strides[4];
+    }
+    index_t gGrid_sW = grad_grid.strides[3];
+
+    CUDA_KERNEL_LOOP_TYPE(index, nthreads, index_t) {
+      const index_t w = index % out_W;
+      const index_t h = (index / out_W) % out_H;
+      const index_t d = (index / (out_H * out_W)) % out_D;
+      const index_t n = index / (out_D * out_H * out_W);
+      const auto grid_offset = n * grid_sN + d * grid_sD + h * grid_sH + w * grid_sW;
+
+      scalar_t x = grid.data[grid_offset];
+      scalar_t y = grid.data[grid_offset + grid_sCoor];
+      scalar_t z = grid.data[grid_offset + 2 * grid_sCoor];
+
+      using opmath_t = at::opmath_type<scalar_t>;
+      // The taps sit around the unclipped index; the grid multipliers are the unnormalize ones.
+      opmath_t x_coeffs[4], y_coeffs[4], z_coeffs[4];
+      opmath_t x_coeffs_grad[4], y_coeffs_grad[4], z_coeffs_grad[4];
+      index_t x_taps[4], y_taps[4], z_taps[4];
+      opmath_t x_mult, y_mult, z_mult;
+      resolve_cubic_taps(grid_sampler_unnormalize_set_grad_sized(static_cast<opmath_t>(x), inp_W, align_corners, &x_mult),
+                         inp_W, padding_mode, align_corners, x_coeffs, x_coeffs_grad, x_taps);
+      resolve_cubic_taps(grid_sampler_unnormalize_set_grad_sized(static_cast<opmath_t>(y), inp_H, align_corners, &y_mult),
+                         inp_H, padding_mode, align_corners, y_coeffs, y_coeffs_grad, y_taps);
+      resolve_cubic_taps(grid_sampler_unnormalize_set_grad_sized(static_cast<opmath_t>(z), inp_D, align_corners, &z_mult),
+                         inp_D, padding_mode, align_corners, z_coeffs, z_coeffs_grad, z_taps);
+
+      opmath_t gix = static_cast<opmath_t>(0);
+      opmath_t giy = static_cast<opmath_t>(0);
+      opmath_t giz = static_cast<opmath_t>(0);
+
+      const scalar_t *gOut_ptr_NCDHW = grad_output.data + n * gOut_sN + d * gOut_sD + h * gOut_sH + w * gOut_sW;
+      index_t NC_offset = n * gInp_sN;
+      auto inp_ptr_NC = input.data + n * inp_sN;
+      for (index_t c = 0; c < C; ++c, gOut_ptr_NCDHW += gOut_sC, NC_offset += gInp_sC, inp_ptr_NC += inp_sC) {
+        const opmath_t gOut = *gOut_ptr_NCDHW;
+        #pragma unroll 4
+        for (index_t k = 0; k < 4; ++k) {
+          #pragma unroll 4
+          for (index_t j = 0; j < 4; ++j) {
+            const bool plane_reads = z_taps[k] >= 0 && y_taps[j] >= 0;
+            auto row = plane_reads ? inp_ptr_NC + z_taps[k] * inp_sD + y_taps[j] * inp_sH
+                                   : inp_ptr_NC;
+            // the grad_input strides are int64_t; fastAtomicAdd takes the offset in index_t
+            const index_t grad_row = plane_reads
+                ? NC_offset + static_cast<index_t>(z_taps[k] * gInp_sD + y_taps[j] * gInp_sH)
+                : NC_offset;
+            #pragma unroll 4
+            for (index_t i = 0; i < 4; ++i) {
+              const bool reads = plane_reads && x_taps[i] >= 0;
+              if (input_requires_grad && reads) {
+                // See Note [Passing pointer and offset to fastAtomicAdd].
+                fastAtomicAdd(grad_input.data, grad_row + static_cast<index_t>(x_taps[i] * gInp_sW),
+                              grad_input_memory_span,
+                              static_cast<scalar_t>(gOut * x_coeffs[i] * y_coeffs[j] * z_coeffs[k]), true);
+              }
+              const opmath_t value = reads
+                  ? static_cast<opmath_t>(row[x_taps[i] * inp_sW])
+                  : static_cast<opmath_t>(0);
+              gix -= value * x_coeffs_grad[i] * y_coeffs[j] * z_coeffs[k] * gOut;
+              giy -= value * x_coeffs[i] * y_coeffs_grad[j] * z_coeffs[k] * gOut;
+              giz -= value * x_coeffs[i] * y_coeffs[j] * z_coeffs_grad[k] * gOut;
+            }
+          }
+        }
+      }
+      scalar_t *gGrid_ptr_NDHW = grad_grid.data + index * gGrid_sW;
+      gGrid_ptr_NDHW[0] = static_cast<scalar_t>(x_mult * gix);
+      gGrid_ptr_NDHW[1] = static_cast<scalar_t>(y_mult * giy);
+      gGrid_ptr_NDHW[2] = static_cast<scalar_t>(z_mult * giz);
+    }
+  }
+
+  template <typename scalar_t, typename index_t>
+#ifdef USE_ROCM
+  C10_LAUNCH_BOUNDS_1(256)
+#else
+  // Half/BFloat16 accumulate grad_grid in float; 5 blocks/SM (48 registers) keeps their occupancy.
+  // A minimum of 0 means no minimum, so float/double compile as with C10_LAUNCH_BOUNDS_1(256).
+  C10_LAUNCH_BOUNDS_2(256, sizeof(scalar_t) == 2 ? 5 : 0)
+#endif
   __global__ void grid_sampler_2d_backward_kernel(
       const index_t nthreads,
       TensorInfo<const scalar_t, index_t> grad_output,
@@ -321,6 +533,15 @@ namespace {
       bool align_corners,
       const index_t grad_input_memory_span,
       const bool input_requires_grad) {
+
+    using acc_t = at::opmath_type<scalar_t>;
+#ifdef USE_ROCM
+    constexpr bool kRocmLowPrecision = !std::is_same_v<acc_t, scalar_t>;
+#else
+    constexpr bool kRocmLowPrecision = false;
+#endif
+    // Exclude FP32 and FP64 to preserve their instruction sequences and FMA contraction.
+    constexpr bool kOverlapBilinearLoads = kRocmLowPrecision;
 
     index_t C = input.sizes[1];
     index_t inp_H = input.sizes[2];
@@ -339,7 +560,6 @@ namespace {
     index_t gOut_sC = grad_output.strides[1];
     index_t gOut_sH = grad_output.strides[2];
     index_t gOut_sW = grad_output.strides[3];
-    // gInp_* (and NC_offset below) are not really needed if input_requires_grad is false.
     index_t gInp_sN;
     index_t gInp_sC;
     index_t gInp_sH;
@@ -349,6 +569,11 @@ namespace {
       gInp_sC = grad_input.strides[1];
       gInp_sH = grad_input.strides[2];
       gInp_sW = grad_input.strides[3];
+    } else if constexpr (kRocmLowPrecision) {
+      // Grid-only loops still advance NC_offset. Initializing these strides
+      // for every backend changes CUDA code generation.
+      gInp_sN = 0;
+      gInp_sC = 0;
     }
     index_t gGrid_sW = grad_grid.strides[2];
 
@@ -384,12 +609,17 @@ namespace {
         scalar_t sw = (ix_ne - ix)    * (iy    - iy_ne);
         scalar_t se = (ix    - ix_nw) * (iy    - iy_nw);
 
-        scalar_t gix = static_cast<scalar_t>(0), giy = static_cast<scalar_t>(0);
+        // distances to the neighbors, for grad_grid
+        const acc_t dy_s = iy_se - iy, dy_n = iy - iy_nw;
+        const acc_t dx_e = ix_se - ix, dx_w = ix - ix_nw;
+
+        acc_t gix = static_cast<acc_t>(0), giy = static_cast<acc_t>(0);
         const scalar_t *gOut_ptr_NCHW = grad_output.data + n * gOut_sN + h * gOut_sH + w * gOut_sW;
         index_t NC_offset = n * gInp_sN;
         const scalar_t *inp_ptr_NC = input.data + n * inp_sN;
         for (index_t c = 0; c < C; ++c, inp_ptr_NC += inp_sC, NC_offset += gInp_sC, gOut_ptr_NCHW += gOut_sC) {
           const scalar_t gOut = *gOut_ptr_NCHW;
+          const acc_t gOut_acc = gOut;
 
           if (input_requires_grad) {
             // calculate and set grad_input. See Note [Passing pointer and offset to fastAtomicAdd].
@@ -399,26 +629,47 @@ namespace {
             safe_add_2d(grad_input.data, iy_se, ix_se, gInp_sH, gInp_sW, inp_H, inp_W, se * gOut, NC_offset, grad_input_memory_span);
           }
 
-          // calculate grad_grid
-          if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
-            scalar_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
-            gix -= nw_val * (iy_se - iy) * gOut;
-            giy -= nw_val * (ix_se - ix) * gOut;
-          }
-          if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
-            scalar_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
-            gix += ne_val * (iy_sw - iy) * gOut;
-            giy -= ne_val * (ix - ix_sw) * gOut;
-          }
-          if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
-            scalar_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
-            gix -= sw_val * (iy - iy_ne) * gOut;
-            giy += sw_val * (ix_ne - ix) * gOut;
-          }
-          if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
-            scalar_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
-            gix += se_val * (iy - iy_nw) * gOut;
-            giy += se_val * (ix - ix_nw) * gOut;
+          if (kOverlapBilinearLoads && !input_requires_grad) {
+            // Issue all four loads together. Offset zero is valid for each input
+            // plane. Mask after multiplication so non-finite operands at invalid
+            // taps cannot enter the gradient.
+            const bool in_nw = within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W);
+            const bool in_ne = within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W);
+            const bool in_sw = within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W);
+            const bool in_se = within_bounds_2d(iy_se, ix_se, inp_H, inp_W);
+            const acc_t nw_val = inp_ptr_NC[in_nw ? iy_nw * inp_sH + ix_nw * inp_sW : 0];
+            const acc_t ne_val = inp_ptr_NC[in_ne ? iy_ne * inp_sH + ix_ne * inp_sW : 0];
+            const acc_t sw_val = inp_ptr_NC[in_sw ? iy_sw * inp_sH + ix_sw * inp_sW : 0];
+            const acc_t se_val = inp_ptr_NC[in_se ? iy_se * inp_sH + ix_se * inp_sW : 0];
+            gix -= in_nw ? nw_val * dy_s * gOut_acc : acc_t(0);
+            giy -= in_nw ? nw_val * dx_e * gOut_acc : acc_t(0);
+            gix += in_ne ? ne_val * dy_s * gOut_acc : acc_t(0);
+            giy -= in_ne ? ne_val * dx_w * gOut_acc : acc_t(0);
+            gix -= in_sw ? sw_val * dy_n * gOut_acc : acc_t(0);
+            giy += in_sw ? sw_val * dx_e * gOut_acc : acc_t(0);
+            gix += in_se ? se_val * dy_n * gOut_acc : acc_t(0);
+            giy += in_se ? se_val * dx_w * gOut_acc : acc_t(0);
+          } else {
+            if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
+              acc_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
+              gix -= nw_val * dy_s * gOut_acc;
+              giy -= nw_val * dx_e * gOut_acc;
+            }
+            if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
+              acc_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
+              gix += ne_val * dy_s * gOut_acc;
+              giy -= ne_val * dx_w * gOut_acc;
+            }
+            if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
+              acc_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
+              gix -= sw_val * dy_n * gOut_acc;
+              giy += sw_val * dx_e * gOut_acc;
+            }
+            if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
+              acc_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
+              gix += se_val * dy_n * gOut_acc;
+              giy += se_val * dx_w * gOut_acc;
+            }
           }
         }
 
@@ -427,8 +678,8 @@ namespace {
         //   1. use index with gGrid_sW to directly compute gGrid_ptr_NHW
         //   2. directly assign to gGrid_ptr_NHW[0], gGrid_ptr_NHW[1]
         scalar_t *gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;
-        gGrid_ptr_NHW[0] = gix_mult * gix;
-        gGrid_ptr_NHW[1] = giy_mult * giy;
+        gGrid_ptr_NHW[0] = static_cast<scalar_t>(static_cast<acc_t>(gix_mult) * gix);
+        gGrid_ptr_NHW[1] = static_cast<scalar_t>(static_cast<acc_t>(giy_mult) * giy);
       } else if (interpolation_mode == GridSamplerInterpolation::Nearest) {
         if (input_requires_grad) {
           index_t ix_nearest = static_cast<index_t>(std::nearbyint(ix));
@@ -471,8 +722,8 @@ namespace {
         get_cubic_coefficients_grad<scalar_t>(x_coeffs_grad, tx);
         get_cubic_coefficients_grad<scalar_t>(y_coeffs_grad, ty);
 
-        scalar_t gix = static_cast<scalar_t>(0);
-        scalar_t giy = static_cast<scalar_t>(0);
+        acc_t gix = static_cast<acc_t>(0);
+        acc_t giy = static_cast<acc_t>(0);
 
         const scalar_t *gOut_ptr_NCHW = grad_output.data + n * gOut_sN + h * gOut_sH + w * gOut_sW;
         index_t NC_offset = n * gInp_sN;
@@ -480,6 +731,7 @@ namespace {
 
         for (index_t c = 0; c < C; ++c, gOut_ptr_NCHW += gOut_sC, NC_offset += gInp_sC, inp_ptr_NC+= inp_sC) {
           const scalar_t gOut = *gOut_ptr_NCHW;
+          const acc_t gOut_acc = gOut;
 
           #pragma unroll 4
           for (index_t i = 0; i < 4; ++i) {
@@ -497,18 +749,18 @@ namespace {
               }
 
               // set grid gradient
-              scalar_t val = get_value_bounded<scalar_t>(inp_ptr_NC, ix_nw - 1 + i, iy_nw - 1 + j,
+              acc_t val = get_value_bounded<scalar_t>(inp_ptr_NC, ix_nw - 1 + i, iy_nw - 1 + j,
                 inp_W, inp_H, inp_sW, inp_sH, padding_mode, align_corners);
 
-              gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut;
-              giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut;
+              gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut_acc;
+              giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut_acc;
             }
           }
         }
 
         scalar_t *gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;
-        gGrid_ptr_NHW[0] = gix_mult * gix;
-        gGrid_ptr_NHW[1] = giy_mult * giy;
+        gGrid_ptr_NHW[0] = static_cast<scalar_t>(static_cast<acc_t>(gix_mult) * gix);
+        gGrid_ptr_NHW[1] = static_cast<scalar_t>(static_cast<acc_t>(giy_mult) * giy);
       }
     }
   }
@@ -797,7 +1049,7 @@ void launch_grid_sampler_3d_forward_kernel(
   // See NOTE [ grid_sampler Native Functions ].
   // Add checks here in case this is called instead of grid_sampler.
   check_grid_sampler_common(input, grid);
-  check_grid_sampler_3d(input, grid, interpolation_mode);
+  check_grid_sampler_3d(input, grid);
 
   auto N = input.size(0);
   auto D = grid.size(1);
@@ -805,31 +1057,55 @@ void launch_grid_sampler_3d_forward_kernel(
   auto W = grid.size(3);
   int64_t count = N * D * H * W;
   if (count > 0) {
+    const bool bicubic = static_cast<GridSamplerInterpolation>(interpolation_mode) ==
+        GridSamplerInterpolation::Bicubic;
     AT_DISPATCH_FLOATING_TYPES_AND2(
       ScalarType::Half, ScalarType::BFloat16,
       input.scalar_type(), "grid_sampler_3d_cuda", [&] {
       if (canUse32BitIndexMath(input) && canUse32BitIndexMath(grid) &&
           canUse32BitIndexMath(output)) {
-        grid_sampler_3d_kernel<scalar_t>
-          <<<GET_BLOCKS(count, 512), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
-            static_cast<int>(count),
-            getTensorInfo<const scalar_t, int>(input),
-            getTensorInfo<const scalar_t, int>(grid),
-            getTensorInfo<scalar_t, int>(output),
-            static_cast<GridSamplerInterpolation>(interpolation_mode),
-            static_cast<GridSamplerPadding>(padding_mode),
-            align_corners);
+        if (bicubic) {
+          grid_sampler_3d_bicubic_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 512), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+              static_cast<int>(count),
+              getTensorInfo<const scalar_t, int>(input),
+              getTensorInfo<const scalar_t, int>(grid),
+              getTensorInfo<scalar_t, int>(output),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners);
+        } else {
+          grid_sampler_3d_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 512), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+              static_cast<int>(count),
+              getTensorInfo<const scalar_t, int>(input),
+              getTensorInfo<const scalar_t, int>(grid),
+              getTensorInfo<scalar_t, int>(output),
+              static_cast<GridSamplerInterpolation>(interpolation_mode),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       } else {
-        grid_sampler_3d_kernel<scalar_t>
-          <<<GET_BLOCKS(count, 512), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
-            count,
-            getTensorInfo<const scalar_t, int64_t>(input),
-            getTensorInfo<const scalar_t, int64_t>(grid),
-            getTensorInfo<scalar_t, int64_t>(output),
-            static_cast<GridSamplerInterpolation>(interpolation_mode),
-            static_cast<GridSamplerPadding>(padding_mode),
-            align_corners);
+        if (bicubic) {
+          grid_sampler_3d_bicubic_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 512), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+              count,
+              getTensorInfo<const scalar_t, int64_t>(input),
+              getTensorInfo<const scalar_t, int64_t>(grid),
+              getTensorInfo<scalar_t, int64_t>(output),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners);
+        } else {
+          grid_sampler_3d_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 512), 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+              count,
+              getTensorInfo<const scalar_t, int64_t>(input),
+              getTensorInfo<const scalar_t, int64_t>(grid),
+              getTensorInfo<scalar_t, int64_t>(output),
+              static_cast<GridSamplerInterpolation>(interpolation_mode),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
     });
@@ -905,7 +1181,7 @@ void launch_grid_sampler_3d_backward_kernel(
     bool align_corners, std::array<bool,2> output_mask) {
   // See NOTE [ grid_sampler Native Functions ].
   // Add checks here in case this is called instead of grid_sampler.
-  check_grid_sampler_3d_backward(input, grid, grad_output, interpolation_mode);
+  check_grid_sampler_3d_backward(input, grid, grad_output);
 
   // See Note [Writing Nondeterministic Operations]
   // Nondeterministic because of atomicAdd usage
@@ -916,40 +1192,72 @@ void launch_grid_sampler_3d_backward_kernel(
   auto W = grid.size(3);
   int64_t count = N * D * H * W;
   auto input_requires_grad = output_mask[0];
+  const bool bicubic = static_cast<GridSamplerInterpolation>(interpolation_mode) ==
+      GridSamplerInterpolation::Bicubic;
   if (count > 0) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
       ScalarType::Half, ScalarType::BFloat16,
       input.scalar_type(), "grid_sampler_3d_backward_cuda", [&] {
       if (canUse32BitIndexMath(input) && canUse32BitIndexMath(grid) &&
           canUse32BitIndexMath(grad_output)) {
-        grid_sampler_3d_backward_kernel<scalar_t>
-          <<<GET_BLOCKS(count, 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-            static_cast<int>(count),
-            getTensorInfo<const scalar_t, int>(grad_output),
-            getTensorInfo<const scalar_t, int>(input),
-            getTensorInfo<const scalar_t, int>(grid),
-            input_requires_grad ? getTensorInfo<scalar_t, int>(grad_input) : TensorInfo<scalar_t, int>(),
-            getTensorInfo<scalar_t, int>(grad_grid),
-            static_cast<GridSamplerInterpolation>(interpolation_mode),
-            static_cast<GridSamplerPadding>(padding_mode),
-            align_corners,
-            /*grad_input_memory_span =*/input_requires_grad ? static_cast<int>(grad_input.numel()) : 0,
-            input_requires_grad);
+        if (bicubic) {
+          grid_sampler_3d_bicubic_backward_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+              static_cast<int>(count),
+              getTensorInfo<const scalar_t, int>(grad_output),
+              getTensorInfo<const scalar_t, int>(input),
+              getTensorInfo<const scalar_t, int>(grid),
+              input_requires_grad ? getTensorInfo<scalar_t, int>(grad_input) : TensorInfo<scalar_t, int>(),
+              getTensorInfo<scalar_t, int>(grad_grid),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners,
+              /*grad_input_memory_span =*/input_requires_grad ? static_cast<int>(grad_input.numel()) : 0,
+              input_requires_grad);
+        } else {
+          grid_sampler_3d_backward_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+              static_cast<int>(count),
+              getTensorInfo<const scalar_t, int>(grad_output),
+              getTensorInfo<const scalar_t, int>(input),
+              getTensorInfo<const scalar_t, int>(grid),
+              input_requires_grad ? getTensorInfo<scalar_t, int>(grad_input) : TensorInfo<scalar_t, int>(),
+              getTensorInfo<scalar_t, int>(grad_grid),
+              static_cast<GridSamplerInterpolation>(interpolation_mode),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners,
+              /*grad_input_memory_span =*/input_requires_grad ? static_cast<int>(grad_input.numel()) : 0,
+              input_requires_grad);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       } else {
-        grid_sampler_3d_backward_kernel<scalar_t>
-          <<<GET_BLOCKS(count, 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-            count,
-            getTensorInfo<const scalar_t, int64_t>(grad_output),
-            getTensorInfo<const scalar_t, int64_t>(input),
-            getTensorInfo<const scalar_t, int64_t>(grid),
-            input_requires_grad ? getTensorInfo<scalar_t, int64_t>(grad_input) : TensorInfo<scalar_t, int64_t>(),
-            getTensorInfo<scalar_t, int64_t>(grad_grid),
-            static_cast<GridSamplerInterpolation>(interpolation_mode),
-            static_cast<GridSamplerPadding>(padding_mode),
-            align_corners,
-            /*grad_input_memory_span =*/input_requires_grad ? grad_input.numel() : 0,
-            input_requires_grad);
+        if (bicubic) {
+          grid_sampler_3d_bicubic_backward_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+              count,
+              getTensorInfo<const scalar_t, int64_t>(grad_output),
+              getTensorInfo<const scalar_t, int64_t>(input),
+              getTensorInfo<const scalar_t, int64_t>(grid),
+              input_requires_grad ? getTensorInfo<scalar_t, int64_t>(grad_input) : TensorInfo<scalar_t, int64_t>(),
+              getTensorInfo<scalar_t, int64_t>(grad_grid),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners,
+              /*grad_input_memory_span =*/input_requires_grad ? grad_input.numel() : 0,
+              input_requires_grad);
+        } else {
+          grid_sampler_3d_backward_kernel<scalar_t>
+            <<<GET_BLOCKS(count, 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+              count,
+              getTensorInfo<const scalar_t, int64_t>(grad_output),
+              getTensorInfo<const scalar_t, int64_t>(input),
+              getTensorInfo<const scalar_t, int64_t>(grid),
+              input_requires_grad ? getTensorInfo<scalar_t, int64_t>(grad_input) : TensorInfo<scalar_t, int64_t>(),
+              getTensorInfo<scalar_t, int64_t>(grad_grid),
+              static_cast<GridSamplerInterpolation>(interpolation_mode),
+              static_cast<GridSamplerPadding>(padding_mode),
+              align_corners,
+              /*grad_input_memory_span =*/input_requires_grad ? grad_input.numel() : 0,
+              input_requires_grad);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
     });
