@@ -240,7 +240,7 @@ bool use_ragged_in_dense(
     const Tensor& o,
     bool has_bias,
     double dropout_probability,
-    bool return_softmaxstats) {
+    bool is_backward) {
   static bool flag =
       c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
   if (!flag) {
@@ -264,8 +264,8 @@ bool use_ragged_in_dense(
   }
   static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
   const auto major = at::cuda::getCurrentDeviceProperties()->major;
-  // SM8x and SM12x backward cannot consume packed LSE. Keep training dense.
-  if ((return_softmaxstats && (major == 8 || major == 12)) ||
+  // SM8x and SM12x backward cannot consume packed LSE.
+  if ((is_backward && (major == 8 || major == 12)) ||
       (major == 8 && version < 91801) ||
       (version < 90600 && (q.size(1) != k.size(1) || q.size(1) != v.size(1)))) {
     return false;
@@ -532,13 +532,7 @@ void setMHAParams(
       softmaxstats, params.softmaxstats_dim, params.softmaxstats_stride);
   const bool use_ragged = !is_nested &&
       use_ragged_in_dense(
-          q,
-          k,
-          v,
-          o,
-          params.has_attn_bias,
-          dropout_probability,
-          return_softmaxstats);
+          q, k, v, o, params.has_attn_bias, dropout_probability, dO.defined());
   params.use_ragged = use_ragged;
   if (use_ragged) {
     // ignore B - stride in BSHD (THD) avoid-recompile
@@ -810,7 +804,7 @@ std::unique_ptr<fe::graph::Graph> build_graph(
       o,
       attn_bias.has_value(),
       dropout_probability,
-      return_softmaxstats);
+      /*is_backward=*/false);
   auto dtype = fe::DataType_t::HALF;
   if (q.scalar_type() == kBFloat16) {
     dtype = fe::DataType_t::BFLOAT16;
@@ -1251,7 +1245,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
       o,
       attn_bias.has_value(),
       dropout_probability,
-      /*return_softmaxstats=*/true);
+      /*is_backward=*/true);
   auto dtype = fe::DataType_t::HALF;
   if (q.scalar_type() == kBFloat16) {
     dtype = fe::DataType_t::BFLOAT16;
@@ -1715,12 +1709,11 @@ void run_cudnn_SDP_fprop(
       o,
       attn_bias.has_value(),
       dropout_probability,
-      return_softmaxstats);
+      /*is_backward=*/false);
   if (return_softmaxstats && !softmaxstats.defined()) {
-    // Dense softmaxstats stay BHSD: before cuDNN 9.26, the backward pass read
-    // non-BHSD dense stats incorrectly, and BHSD also matches the (B, H, S)
-    // logsumexp that callers get back. The ragged path uses BSH because its
-    // ragged offsets advance per token.
+    // Dense stats use BHS for the public logsumexp and cuDNN < 9.26 backward.
+    // Ragged execution uses internal BSH for per-token offsets, converted to
+    // public BHS after forward and restored before backward.
     if (!use_ragged) {
       softmaxstats = at::empty({b, h, s_q, 1}, q.options().dtype(kFloat));
     } else {
@@ -1839,6 +1832,10 @@ void run_cudnn_SDP_fprop(
       c10::cuda::CUDACachingAllocator::get()->allocate(workspace_size);
   auto err = mha_graph.execute(handle, variant_pack, workspace_ptr.get());
   check_cudnn_sdpa_execution(std::move(err));
+  if (return_softmaxstats && use_ragged) {
+    // Match the public BHS logsumexp layout expected by meta kernels.
+    softmaxstats = softmaxstats.contiguous().view({b, h, s_q, 1});
+  }
 }
 
 void run_cudnn_SDP_fprop_nestedtensor(
@@ -2075,9 +2072,10 @@ void run_cudnn_SDP_bprop(
     Tensor& dV,
     const Tensor& dropoutseed,
     const Tensor& dropoutoffset) {
+  Tensor softmaxstats_ = softmaxstats;
   // do nothing if we got 0-element tensors
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
-      !softmaxstats.numel()) {
+      !softmaxstats_.numel()) {
     return;
   }
   check_cudnn_sdpa_decode(s_q);
@@ -2093,7 +2091,7 @@ void run_cudnn_SDP_bprop(
       o,
       attn_bias.has_value(),
       dropout_probability,
-      /*return_softmaxstats=*/true);
+      /*is_backward=*/true);
   Tensor seqlen_q, seqlen_kv;
   Tensor rag_off_q, rag_off_k, rag_off_v, rag_off_o, rag_off_lse;
 
@@ -2133,6 +2131,8 @@ void run_cudnn_SDP_bprop(
     dO_.copy_(dO);
   }
   if (use_ragged) {
+    // Restore the internal BSH statistics consumed by ragged backward.
+    softmaxstats_ = softmaxstats.transpose(1, 2).contiguous().transpose(1, 2);
     seqlen_q = at::full({b, 1, 1, 1}, s_q, q.options().dtype(kInt));
     seqlen_kv = at::full({b, 1, 1, 1}, s_kv, q.options().dtype(kInt));
     auto cum_seqlen_q = at::full({b + 1, 1, 1, 1}, s_q, q.options().dtype(kInt))
@@ -2146,7 +2146,8 @@ void run_cudnn_SDP_bprop(
     rag_off_k = cum_seqlen_kv.mul(k.size(1) * k.size(3));
     rag_off_v = cum_seqlen_kv.mul(v.size(1) * v.size(3));
     rag_off_o = cum_seqlen_q.mul(o.size(1) * o.size(3));
-    rag_off_lse = cum_seqlen_q.mul(softmaxstats.size(1) * softmaxstats.size(3));
+    rag_off_lse =
+        cum_seqlen_q.mul(softmaxstats_.size(1) * softmaxstats_.size(3));
   }
 
   cudnnHandle_t handle = getCudnnHandle();
@@ -2163,7 +2164,7 @@ void run_cudnn_SDP_bprop(
       attn_bias,
       o,
       dO_,
-      softmaxstats,
+      softmaxstats_,
       dropout_probability,
       is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
       true,
@@ -2186,7 +2187,7 @@ void run_cudnn_SDP_bprop(
         attn_bias,
         o,
         dO_,
-        softmaxstats,
+        softmaxstats_,
         dQ,
         dK,
         dV,
@@ -2203,7 +2204,7 @@ void run_cudnn_SDP_bprop(
       {V, v.mutable_data_ptr()},
       {O, o.mutable_data_ptr()},
       {DO, dO_.mutable_data_ptr()},
-      {LSE, softmaxstats.mutable_data_ptr()},
+      {LSE, softmaxstats_.mutable_data_ptr()},
       // outputs
       {DQ, dQ.mutable_data_ptr()},
       {DK, dK.mutable_data_ptr()},
