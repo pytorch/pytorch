@@ -57,7 +57,7 @@ jobs:
             updated:>=2019-04-02
             sort:updated-desc
         run: |
-          cutoff=$(date -u --date="24 hours ago" "+%Y-%m-%dT%H:%M:%SZ")
+          cutoff=$(date -u --date="1 hour ago" "+%Y-%m-%dT%H:%M:%SZ")
           results=$(gh issue list --repo "$GITHUB_REPOSITORY" \
             --search "$SEARCH_QUERY created:<$cutoff" --limit 1000 --json number,labels)
           issues=$(jq -r '[.[] | select(all(.labels[]; .name | ascii_downcase | startswith("oncall:") | not))][:20][].number' <<< "$results")
