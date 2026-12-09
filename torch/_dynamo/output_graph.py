@@ -68,6 +68,7 @@ from torch._guards import (
     CompileContext,
     CompileId,
     GlobalContextCheckpointState,
+    ReconstructionStatus,
     Source,
     tracing,
     TracingContext,
@@ -98,6 +99,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._source_range_format import get_instruction_source_311
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_analysis import livevars_analysis
 from .bytecode_transformation import (
@@ -155,6 +157,7 @@ from .source import (
     ParamBufferSource,
     ShapeEnvSource,
     SyntheticLocalSource,
+    TempLocalSource,
     TensorProperty,
     TensorPropertySource,
 )
@@ -169,7 +172,6 @@ from .utils import (
     counters,
     dynamo_timed,
     get_chromium_event_logger,
-    get_instruction_source_311,
     get_locals_to_steal,
     get_static_address_type,
     get_unique_name_wrt,
@@ -793,11 +795,6 @@ class OutputGraph(OutputGraphCommon):
         self.compile_id: int = next(_compile_id_counter)
         # Set of globals installed via install_global* APIs
         self.installed_globals: set[str] = set()
-        # Names deleted in this trace, keyed by id() of the globals dict they
-        # were deleted from; the entry keeps the dict alive so the id cannot
-        # be reused. Later module-object or module-__dict__ accesses to those
-        # names graph-break (see check_deleted_global_access).
-        self.deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] = {}
 
         # TODO: maybe should just pass the entire f_code in here?  Not
         # sure...
@@ -1098,7 +1095,7 @@ class OutputGraph(OutputGraphCommon):
     def check_deleted_global_access(self, globals_dict: Any, name: str | None) -> None:
         """Graph-break if this trace deleted `name` from `globals_dict`; with
         name=None (a view of the whole dict), if it deleted any name."""
-        entry = self.deleted_globals_by_dict.get(id(globals_dict))
+        entry = self.side_effects.deleted_globals_by_dict.get(id(globals_dict))
         if entry is not None and (name is None or name in entry[1]):
             self.deleted_global_access_unsupported(f"name: {name}")
 
@@ -2910,21 +2907,22 @@ class OutputGraph(OutputGraphCommon):
         self._failed_reconstruction = weakref.ref(error)
         if not tx.speculation_log.reconstruction_recovery:
             tx.speculation_log.reconstruction_recovery = True
+            error.remove_from_stats()
             raise exc.SpeculationRestartAnalysis(
                 restart_reason="collecting reconstructible graph-break checkpoints"
             )
 
     def can_reconstruct_continuation(
         self, tx: "InstructionTranslatorBase"
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         """Inspect the current continuation without pruning or realizing its values."""
         if self.local_generators:
-            return None
+            return ReconstructionStatus.UNKNOWN
         # Continuation codegen supplies graph outputs before restoring these values.
         cg = PyCodegen(self.root_tx, reconstruction_graph_outputs=True)
         values: list[VariableTracker] = []
         cells: set[VariableTracker] = set()
-        result: bool | None = True
+        result = ReconstructionStatus.PROVEN
         current = tx
         while current is not None:
             if (
@@ -2934,7 +2932,7 @@ class OutputGraph(OutputGraphCommon):
                 or current.exn_vt_stack
                 or current.export
             ):
-                return None
+                return ReconstructionStatus.UNKNOWN
             reads = livevars_analysis(current.instructions, current.current_instruction)
             reads = {
                 r.replace(".", "implicit") if r.startswith(".") else r for r in reads
@@ -2956,7 +2954,7 @@ class OutputGraph(OutputGraphCommon):
                 if not type.__instancecheck__(variables.CellVariable, cell):
                     cell = current.symbolic_cellvars.get(name)
                 if cell is None:
-                    result = None
+                    result = ReconstructionStatus.UNKNOWN
                     continue
                 cells.add(cell)
                 if current is not self.root_tx:
@@ -2968,38 +2966,48 @@ class OutputGraph(OutputGraphCommon):
             or self.side_effects.tensor_hooks
             or self.side_effects.save_for_backward
         ):
-            result = None
+            result = ReconstructionStatus.UNKNOWN
         for value in values:
             status = cg.can_reconstruct(value)
-            if status is False:
-                return False
-            if status is None:
-                result = None
+            if status is ReconstructionStatus.IMPOSSIBLE:
+                return ReconstructionStatus.IMPOSSIBLE
+            if status is ReconstructionStatus.UNKNOWN:
+                result = ReconstructionStatus.UNKNOWN
         for var in self.side_effects._get_modified_vars():
             if isinstance(var.mutation_type, AttributeMutationNew):
                 if (
                     type(var) is variables.TensorVariable
                     and var.class_type is torch.Tensor
                     and not self.side_effects.store_attr_mutations.get(var)
-                    and cg.can_reconstruct(var, allow_cache=False) is True
+                    and cg.can_reconstruct(var, allow_cache=False)
+                    is ReconstructionStatus.PROVEN
                 ):
                     continue
                 # Codegen can prune new objects or assign their reconstruction sources.
-                result = None
+                result = ReconstructionStatus.UNKNOWN
+                continue
+            # New objects are handled above because codegen_save_tempvars can
+            # assign them a TempLocalSource before mutation replay.
+            if not config.replay_side_effects and not isinstance(
+                var.source, TempLocalSource
+            ):
                 continue
             if type(var) in (variables.ListVariable, variables.ConstDictVariable):
                 status = cg.can_reconstruct(var, allow_cache=False)
-                if status is False:
-                    return False
-                if status is None or var.source is None:
-                    result = None
-                elif cg.can_reconstruct(var.source) is not True:
-                    result = None
+                if status is ReconstructionStatus.IMPOSSIBLE:
+                    return ReconstructionStatus.IMPOSSIBLE
+                if status is ReconstructionStatus.UNKNOWN or var.source is None:
+                    result = ReconstructionStatus.UNKNOWN
+                elif cg.can_reconstruct(var.source) is not ReconstructionStatus.PROVEN:
+                    result = ReconstructionStatus.UNKNOWN
             elif type(var) is variables.CellVariable and (
                 var.source is not None or var in cells
             ):
-                if var.source is None or cg.can_reconstruct(var.source) is not True:
-                    result = None
+                if (
+                    var.source is None
+                    or cg.can_reconstruct(var.source) is not ReconstructionStatus.PROVEN
+                ):
+                    result = ReconstructionStatus.UNKNOWN
                 contents = self.side_effects.store_attr_mutations.get(var, {}).get(
                     "cell_contents"
                 )
@@ -3008,12 +3016,12 @@ class OutputGraph(OutputGraphCommon):
                     and type(contents) is not variables.DeletedVariable
                 ):
                     status = cg.can_reconstruct(contents)
-                    if status is False:
-                        return False
-                    if status is None:
-                        result = None
+                    if status is ReconstructionStatus.IMPOSSIBLE:
+                        return ReconstructionStatus.IMPOSSIBLE
+                    if status is ReconstructionStatus.UNKNOWN:
+                        result = ReconstructionStatus.UNKNOWN
             else:
-                result = None
+                result = ReconstructionStatus.UNKNOWN
         return result
 
     def should_reject_reconstruction_checkpoint(
@@ -3035,7 +3043,9 @@ class OutputGraph(OutputGraphCommon):
             return False
         checkpoint = tx.reconstruction_checkpoints.get(id(entry))
         return (
-            checkpoint is not None and checkpoint[0] is entry and checkpoint[1] is False
+            checkpoint is not None
+            and checkpoint[0] is entry
+            and checkpoint[1] is ReconstructionStatus.IMPOSSIBLE
         )
 
     def cleanup_graph(self) -> None:
