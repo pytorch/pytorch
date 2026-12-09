@@ -2331,8 +2331,9 @@ static bool can_use_deterministic_slice_scatter(
     return false;
   }
 
-  // Per-op K caps independent of slice count so path selection is batch-invariant
-  // for every layout. Half/BFloat16 adds sum duplicates in fp32 (O(K^2)): K <= 16.
+  // Per-op K caps independent of slice count so path selection is
+  // batch-invariant for every layout. Half/BFloat16 adds sum duplicates in fp32
+  // (O(K^2)): K <= 16.
   const int64_t k = index.size(dim);
   int64_t max_k = 256;
   if (accumulate) {
