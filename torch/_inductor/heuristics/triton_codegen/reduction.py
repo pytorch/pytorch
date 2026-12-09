@@ -385,6 +385,26 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             )
             configs.append(c)
 
+        # The structural plan's first stage is deliberately represented by one
+        # extra configuration. Its split heuristic is derived from this
+        # X128/R8/one-warp geometry, so do not independently grow either search
+        # dimension here.
+        large_output_outer_configs = (
+            [make_config(128, 8, num_warps=1, min_num_warps=1)]
+            if inductor_meta.get("enable_experimental_large_output_outer_reductions")
+            and not inductor_meta.get("deterministic")
+            and not inductor_meta.get("are_deterministic_algorithms_enabled")
+            and reduction_hint == ReductionHint.OUTER
+            and triton_meta["device"].type == "cuda"
+            and torch.version.hip is None
+            and device_major is not None
+            and device_major >= 10
+            and "y" not in size_hints
+            and size_hints["x"] >= 8192
+            and rnumel >= 128
+            else []
+        )
+
         # For 3d tiling, default to more autotuning initially
         if "y" in size_hints:
             pass
@@ -400,7 +420,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 inner_configs.append(sm103_config)
             return configs + inner_configs
         elif reduction_hint == ReductionHint.OUTER:
-            return configs + [outer_config]
+            return configs + [outer_config] + large_output_outer_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
             return configs + [tiny_config]
 
@@ -432,25 +452,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         ):
             result_configs.append(make_config(64, 128, num_warps=16))
 
-        # The opt-in structural plan's first stage is deliberately represented
-        # by one extra configuration. Its split heuristic is derived from this
-        # X128/R8/one-warp geometry, so do not independently grow either search
-        # dimension here.
-        if (
-            inductor_meta.get("max_autotune")
-            and inductor_meta.get("enable_experimental_large_output_outer_reductions")
-            and not inductor_meta.get("deterministic")
-            and not inductor_meta.get("are_deterministic_algorithms_enabled")
-            and reduction_hint == ReductionHint.OUTER
-            and triton_meta["device"].type == "cuda"
-            and torch.version.hip is None
-            and device_major is not None
-            and device_major >= 10
-            and "y" not in size_hints
-            and size_hints["x"] >= 8192
-            and rnumel >= 128
-        ):
-            result_configs.append(make_config(128, 8, num_warps=1, min_num_warps=1))
+        result_configs += large_output_outer_configs
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta

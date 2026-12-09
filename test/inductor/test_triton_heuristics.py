@@ -941,6 +941,14 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(split(1023, 8192, 148), 1)
         self.assertEqual(split(5247, 12288, 74), 16)
         self.assertEqual(split(5247, 1 << 30, 148), 1)
+        # Static depths where R/64 is a legal split keep at least 128 rows.
+        self.assertEqual(split(2048, 16384, 148), 16)
+        self.assertEqual(split(1536, 16384, 148), 8)
+        self.assertEqual(split(1024, 16384, 148), 8)
+        self.assertEqual(split(2048, 34816, 148), 16)
+        self.assertEqual(split(4096, 9472, 148), 32)
+        self.assertEqual(split(4096, 9472, 148, reduction_numel_is_static=False), 56)
+        self.assertEqual(split(1088, 16384, 148), 16)
 
         should_use = Reduction._should_use_experimental_large_output_outer_plan
         self.assertTrue(should_use(5247, 9472, 56))
@@ -959,6 +967,15 @@ class TestTritonHeuristics(TestCase):
         self.assertFalse(should_use(5247, 9473, 56))
         self.assertTrue(should_use(5247, 32896, 16))
         self.assertTrue(should_use(5246, 12288, 40))
+        # Few outputs (under two 128-wide one-pass CTAs per SM): split at any
+        # depth of at least 1024, aligned or not.
+        self.assertTrue(should_use(2048, 16384, 16, num_sm=148))
+        self.assertTrue(should_use(13184, 13312, 16, num_sm=148))
+        self.assertTrue(should_use(1024, 16384, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 16384, 16))
+        self.assertFalse(should_use(1023, 16384, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 37888, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
 
         producer_profitable = (
             Reduction._is_experimental_large_output_outer_producer_profitable
@@ -998,7 +1015,9 @@ class TestTritonHeuristics(TestCase):
         ):
             self.assertNotIn(candidate, config_set(enabled=False))
         self.assertNotIn(candidate, config_set(deterministic=True))
-        self.assertNotIn(candidate, config_set(max_autotune=False))
+        # The plan is chosen without max-autotune too, so its first stage keeps
+        # this configuration.
+        self.assertIn(candidate, config_set(max_autotune=False))
         self.assertNotIn(candidate, config_set(major=9))
         self.assertNotIn(candidate, config_set(r=64))
 

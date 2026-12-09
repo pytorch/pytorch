@@ -2398,8 +2398,8 @@ class triton:
     Config specific to codegen/triton.py
     """
 
-    # With max-autotune, select a bounded two-stage OUTER plan directly for
-    # eligible Blackwell leading-dimension reductions. On by default.
+    # Select a bounded two-stage OUTER plan directly for eligible Blackwell
+    # leading-dimension reductions, with or without max-autotune. On by default.
     enable_experimental_large_output_outer_reductions = (
         os.environ.get(
             "TORCHINDUCTOR_ENABLE_EXPERIMENTAL_LARGE_OUTPUT_OUTER_REDUCTIONS", "1"
@@ -2407,9 +2407,9 @@ class triton:
         == "1"
     )
 
-    # With max-autotune, benchmark one-pass against one structural OUTER plan at
-    # first use. This takes precedence over direct selection if both experimental
-    # flags are set; unsupported AOT/C++ wrappers then keep the ordinary one-pass
+    # Benchmark one-pass against one structural OUTER plan at first use. This
+    # takes precedence over direct selection if both experimental flags are
+    # set; unsupported AOT/C++ wrappers then keep the ordinary one-pass
     # reduction.
     autotune_experimental_large_output_outer_reductions = (
         os.environ.get(

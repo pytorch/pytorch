@@ -8348,8 +8348,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
 
         if (
-            config.max_autotune
-            and (
+            (
                 config.triton.enable_experimental_large_output_outer_reductions
                 or config.triton.autotune_experimental_large_output_outer_reductions
             )
