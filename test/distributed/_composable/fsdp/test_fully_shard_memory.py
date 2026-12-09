@@ -383,7 +383,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             {
                 "reduce_dtype": [torch.float32, torch.bfloat16],
                 "mesh_name": list(meshes),
-                "padded": [False, True],
+                "all_padded_group": [False, True],
                 "all_reduce_hook": [False, True],
                 "partial_reduce": [False, True],
                 "reduce_buffers_in_current_stream": [False, True],
@@ -396,17 +396,17 @@ class TestFullyShardMemory(FSDPTestContinuous):
         meshes,
         reduce_dtype: torch.dtype,
         mesh_name: str,
-        padded: bool,
+        all_padded_group: bool,
         all_reduce_hook: bool,
         partial_reduce: bool,
         reduce_buffers_in_current_stream: bool,
     ):
         if partial_reduce and mesh_name == "fsdp":
             return
-        if padded:
-            # With 2 shards, Shard(1) pads the 15-column weights on rank 1: its
-            # first group mixes padded and unpadded gradients, and its last pads
-            # all of them
+        # With 2 shards, Shard(1) pads the 15-column weights on rank 1, so both
+        # models have a group that mixes padded and unpadded gradients. With
+        # all_padded_group, the last group pads all of its gradients.
+        if all_padded_group:
             model = nn.Sequential(
                 nn.Linear(15, 16), nn.Linear(16, 15), nn.Linear(15, 8, bias=False)
             )
@@ -485,12 +485,51 @@ class TestFullyShardMemory(FSDPTestContinuous):
         if (
             mesh_name == "fsdp"
             and not all_reduce_hook
-            and not (padded and reduce_dtype == torch.bfloat16)
+            and not (all_padded_group and reduce_dtype == torch.bfloat16)
         ):
             rs_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
             self.assertFalse(
                 any(s["stream"] == rs_stream.cuda_stream for s in segments)
             )
+        # Another backward adds into the gradients on the post-reduce stream. A
+        # post-accumulate-grad hook of a later group may free them meanwhile, so
+        # a state must hold them until the current stream waits. Manual
+        # finalization keeps the states alive after backward, but defers the
+        # reduction of the first layer, whose input needs no gradient.
+        groups = [
+            group
+            for module in (*model, model)
+            for group in module._get_fsdp_state()._fsdp_param_groups
+        ]
+        grad_ptrs = {
+            fsdp_param: fsdp_param.sharded_param.grad.to_local()
+            .untyped_storage()
+            .data_ptr()
+            for group in groups
+            for fsdp_param in group.fsdp_params
+        }
+        model.set_manual_backward_finalization(True)
+        model(torch.randn(4, 15, device=device_type)).sum().backward()
+        if mesh_name == "fsdp" and not all_reduce_hook:
+            comm_ctx = model._get_fsdp_state()._comm_ctx
+            states = [
+                (state.param_group, state.buffers)
+                for state in comm_ctx.reduce_scatter_states
+            ]
+        else:
+            states = [
+                (group, group._all_reduce_state.all_reduce_input)
+                for group in groups
+                if group._all_reduce_state is not None
+            ]
+        self.assertTrue(states)
+        for group, buffers in states:
+            if isinstance(buffers, torch.Tensor):
+                buffers = [buffers]
+            held_ptrs = {buffer.untyped_storage().data_ptr() for buffer in buffers}
+            for fsdp_param in group.fsdp_params:
+                self.assertIn(grad_ptrs[fsdp_param], held_ptrs)
+        model.finalize_backward()
 
     def _get_peak_active_memory_mb(self) -> int:
         mem_stats = torch.get_device_module(device_type).memory_stats()

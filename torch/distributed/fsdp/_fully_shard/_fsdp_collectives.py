@@ -728,20 +728,19 @@ def foreach_reduce(
         getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", None)
         for fsdp_param in fsdp_params
     )
-    # A hook can free a sharded gradient on the current stream while the comm
-    # stream still adds into it, so the returned state holds those gradients,
-    # whatever the option's current value. See Note [Reduce buffers on the
-    # current stream].
+    # A hook of this or a later group can free a sharded gradient on the
+    # current stream while the post-reduce stream still adds into it, so a
+    # returned state holds those gradients, whatever the option's current
+    # value. See Note [Reduce buffers on the current stream].
     held_grads = (
-        [
+        []
+        if any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
+        else [
             cast(DTensor, fsdp_param.sharded_param.grad)._local_tensor
             for fsdp_param in fsdp_params
             if fsdp_param.sharded_param.grad is not None
             and fsdp_param.sharded_grad_on_current_stream
         ]
-        if has_grad_hooks
-        and not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
-        else []
     )
     if (
         world_size == 1
@@ -811,9 +810,12 @@ def foreach_reduce(
     #   holds the copies when they become the gradients (all grads None, no
     #   post-accumulate-grad hooks), since holding a temporary until the
     #   group's next post_backward costs memory.
-    # - With post-accumulate-grad hooks, the ReduceScatterState holds the
-    #   existing sharded gradients that an earlier backward allocated on the
-    #   current stream until the hooks finish.
+    # - A post-accumulate-grad hook of this or a later group can free an
+    #   existing sharded gradient that an earlier backward allocated on the
+    #   current stream while the post-reduce stream still adds into it. The
+    #   state that holds the reduce output above also holds these gradients.
+    #   Otherwise the ReduceScatterState holds them and its event becomes the
+    #   post-reduce event.
     # CPU offload keeps all of them on the comm streams.
     on_current_stream = reduce_buffers_in_current_stream and not any(
         fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
@@ -961,7 +963,12 @@ def foreach_reduce(
         )
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
-        reduce_output_data_ptr = reduce_output.untyped_storage().data_ptr()
+        # Fake tensors, e.g. under FSDPMemTracker, have no data_ptr
+        reduce_output_data_ptr = (
+            reduce_output.untyped_storage().data_ptr()
+            if type(reduce_output) is torch.Tensor
+            else None
+        )
         for fsdp_param, new_sharded_grad in zip(fsdp_params, sharded_grads):
             to_accumulate_grad = fsdp_param.sharded_param.grad is not None
             if fsdp_param.offload_to_cpu:
@@ -1002,7 +1009,8 @@ def foreach_reduce(
                 # A gradient that does not view the reduce output is a cast or
                 # padding copy, allocated on allocation_stream
                 views_reduce_output = (
-                    new_sharded_grad.untyped_storage().data_ptr()
+                    reduce_output_data_ptr is not None
+                    and new_sharded_grad.untyped_storage().data_ptr()
                     == reduce_output_data_ptr
                 )
                 fsdp_param.sharded_grad_on_current_stream = (
@@ -1024,15 +1032,22 @@ def foreach_reduce(
     # See Note [Reduce buffers on the current stream].
     held_buffers: torch.Tensor | list[torch.Tensor] = reduce_scatter_input
     if held_by_reduce_scatter_state:
-        held_buffers = [reduce_scatter_input, reduce_output, *sharded_grads]
+        held_buffers = [
+            reduce_scatter_input,
+            reduce_output,
+            *sharded_grads,
+            *held_grads,
+        ]
         reduce_scatter_event = post_reduce_event
-    elif held_grads:
+    elif held_grads and not held_by_all_reduce_state:
         held_buffers = [reduce_scatter_input, *held_grads]
         reduce_scatter_event = post_reduce_event
     elif reduce_output is reduce_scatter_input and all_reduce_input is None:
         reduce_scatter_event = post_reduce_event
     if held_by_all_reduce_state and copies_on_current_stream:
         all_reduce_input = [reduce_output, *sharded_grads]
+    elif held_by_all_reduce_state and held_grads:
+        all_reduce_input = [reduce_output, *held_grads]
     return (
         held_buffers,
         reduce_scatter_event,

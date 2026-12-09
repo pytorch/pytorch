@@ -1029,10 +1029,11 @@ class FSDPModule:
         stream. The entry is then released after the post-reduce ops
         (division, casts, accumulation) finish, not only the reduce-scatter.
 
-        With post-accumulate-grad hooks and existing sharded gradients on the
-        current stream, each entry also holds those gradients until the
-        post-reduce ops and the hooks finish. This applies with or without
-        :meth:`set_reduce_buffers_in_current_stream`.
+        Each entry also holds the existing sharded gradients on the current
+        stream that the post-reduce ops add into, until those ops and any
+        post-accumulate-grad hooks finish. With
+        :meth:`set_reduce_buffers_in_current_stream` and an all-reduce or
+        all-reduce hook, FSDP holds them with the all-reduce buffer instead.
 
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
