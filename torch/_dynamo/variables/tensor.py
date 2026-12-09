@@ -2000,15 +2000,23 @@ class TensorVariable(VariableTracker):
             "torch.Size() takes an iterable of 'int' "
             f"(item {item_index} is '{self.python_type_name()}')"
         )
+        example_value = self.proxy.node.meta.get("example_value")
+        numel = example_value.numel()
         if (
             self.dtype is None
             or self.dtype.is_floating_point
             or self.dtype.is_complex
-            or not self.valid_size()
-            or not guard_or_false(product(self.size) == 1)
+            or guard_or_false(numel != 1)
         ):
             raise_type_error(tx, msg)
-        constant = maybe_get_fake_constant(self.proxy.node.meta.get("example_value"))
+        if not guard_or_false(numel == 1):
+            unimplemented(
+                gb_type="Data-dependent element count of torch.Size tensor element",
+                context=f"numel: {numel}",
+                explanation="Dynamo cannot decide whether this tensor has exactly one element.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        constant = maybe_get_fake_constant(example_value)
         if isinstance(constant, torch.Tensor):
             value = int(constant.item())
             if not -(2**63) <= value < 2**63:

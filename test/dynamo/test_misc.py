@@ -7478,7 +7478,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         [
             subtest(torch.tensor([4.0, 64.0]), name="float"),
             subtest(torch.tensor([[4, 64]]), name="rows"),
-            subtest(torch.tensor([True]), name="bool"),
             subtest([torch.nn.Parameter(torch.tensor(1.0))], name="parameter"),
         ],
     )
@@ -7492,6 +7491,28 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
 
         self.assertEqual(opt_fn(shape), fn(shape))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_torch_size_from_bool_tensor(self):
+        def fn(x, flag):
+            (n,) = torch.Size([flag])
+            return x.new_ones(n)
+
+        x = torch.randn(3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        self.assertEqual(opt_fn(x, torch.tensor(True)), fn(x, torch.tensor(True)))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_torch_size_from_tensor_negative_index(self):
+        def fn(x, shape):
+            return x.reshape(torch.Size([shape[0], shape[-1]]))
+
+        x = torch.randn(256)
+        shape = torch.tensor([4, 8, 64])
+        opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
+
+        self.assertEqual(opt_fn(x, shape), fn(x, shape))
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_infer_size_int_of_float_tensor_overflow(self):
