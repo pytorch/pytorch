@@ -537,11 +537,8 @@
 
 - name: IDEEP
   patterns:
-  - third_party/ideep
-  - caffe2/ideep/**
-  - caffe2/python/ideep/**
+  - third_party/oneDNN
   - cmake/Modules/FindMKLDNN.cmake
-  - third_party/mkl-dnn.BUILD
   approved_by:
   - XiaobingSuper
   - jgong5
@@ -742,6 +739,7 @@
 
 - name: Dynamo
   patterns:
+  - benchmarks/dynamo/**
   - torch/_dynamo/**
   - torch/csrc/dynamo/**
   - torch/_C/_dynamo/**
@@ -919,6 +917,7 @@
   - digantdesai
   - dolpm
   - drisspg
+  - dshi7
   - egienvalue
   - fegin
   - georgehong
@@ -935,7 +934,6 @@
   - jeanschmidt
   - jerryzh168
   - jhou-jpg
-  - jijunyan
   - joshuuuasu
   - kapilsh
   - karthickai
