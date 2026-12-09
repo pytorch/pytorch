@@ -99,11 +99,14 @@ def _sanitize_kernel_options_for_triton(
 
 
 def _check_out_dtype_supported(
-    backend: _Backend, out_dtype: torch.dtype, input_dtype: torch.dtype
+    backend: _Backend,
+    out_dtype: torch.dtype,
+    input_dtype: torch.dtype,
+    name: str = "out_dtype",
 ) -> None:
     if backend in ("FLASH", "FLYDSL") and out_dtype != input_dtype:
         raise NotImplementedError(
-            f"flex_attention out_dtype={out_dtype} is not supported with BACKEND='{backend}'."
+            f"flex_attention {name}={out_dtype} is not supported with BACKEND='{backend}'."
         )
 
 
@@ -975,28 +978,34 @@ def process_joint_outputs(
 @register_lowering(
     torch.ops.higher_order.flex_attention_backward, type_promotion_kind=None
 )
-def flex_attention_backward(*args, **kwargs):
+def flex_attention_backward(
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    grad_out,
+    grad_logsumexp,
+    fw_graph,
+    joint_graph,
+    block_mask,
+    scale,
+    kernel_options,
+    score_mod_other_buffers,
+    mask_mod_other_buffers,
+    *,
+    grad_dtype: torch.dtype | None = None,
+):
     """Lowering for the flex_attention_backward op in triton"""
-    (
-        query,
-        key,
-        value,
-        out,
-        logsumexp,
-        grad_out,
-        grad_logsumexp,
-        fw_graph,
-        joint_graph,
-        block_mask,
-        scale,
-        kernel_options,
-        score_mod_other_buffers,
-        mask_mod_other_buffers,
-    ) = args
     if query.get_device().type == "mps":
         raise NotImplementedError(
             "flex_attention backward is not yet supported on MPS. "
             "Use torch.no_grad() for inference."
+        )
+    grad_dtype = _resolve_out_dtype(query.get_dtype(), grad_dtype, "grad_dtype")
+    if grad_dtype != query.get_dtype() and query.get_device().type == "cpu":
+        raise NotImplementedError(
+            f"flex_attention_backward grad_dtype={grad_dtype} is not supported on cpu."
         )
     (
         _,  # q_length
@@ -1076,6 +1085,7 @@ def flex_attention_backward(*args, **kwargs):
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
     _check_out_dtype_supported(backend, out.get_dtype(), dtype)
+    _check_out_dtype_supported(backend, grad_dtype, dtype, "grad_dtype")
     if backend == "FLASH":
         _check_flash_supported_scalar_captures(
             score_mod_other_buffers, mask_mod_other_buffers, backward=True
@@ -1241,7 +1251,7 @@ def flex_attention_backward(*args, **kwargs):
 
     layout_broadcasted_k = FixedLayout(
         key.get_device(),
-        key.get_dtype(),
+        grad_dtype,
         key_size,
         stride=[sympy.sympify(s) for s in key_strides],
     )
@@ -1266,7 +1276,7 @@ def flex_attention_backward(*args, **kwargs):
     grad_query = empty_strided(
         query_size,
         stride=[sympy.sympify(s) for s in grad_query_strides],
-        dtype=query.get_dtype(),
+        dtype=grad_dtype,
         device=query.get_device(),
     )
 
@@ -1277,7 +1287,7 @@ def flex_attention_backward(*args, **kwargs):
     broadcasted_grad_value = empty_strided(
         value_size,
         stride=[sympy.sympify(s) for s in value_strides],
-        dtype=value.get_dtype(),
+        dtype=grad_dtype,
         device=value.get_device(),
     )
 
