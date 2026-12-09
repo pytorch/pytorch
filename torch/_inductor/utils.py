@@ -3510,7 +3510,11 @@ _IntLike: TypeAlias = int | sympy.Expr
 
 # Not cached: for a dynamic K this installs a guard on the current graph.
 def use_decompose_k_choice(
-    m: _IntLike, n: _IntLike, k: _IntLike, threshold_multiple: int = 1
+    m: _IntLike,
+    n: _IntLike,
+    k: _IntLike,
+    threshold_multiple: int = 1,
+    allow_ragged: bool = False,
 ) -> bool:
     from torch._inductor.virtualized import V
 
@@ -3525,7 +3529,9 @@ def use_decompose_k_choice(
         or V.graph.cpp_wrapper
         or config.triton.num_decompose_k_splits <= 0
         # Callers rely on False to retain the regular MM fallback.
-        or not get_k_splits(m, n, k)
+        or not (
+            get_k_splits(m, n, k) or (allow_ragged and get_ragged_k_splits(m, n, k))
+        )
     ):
         return False
     if not isinstance(k, sympy.Expr) or k.is_number:
@@ -3583,6 +3589,39 @@ def use_contiguous(m: _IntLike, n: _IntLike, k: _IntLike) -> bool:
         and not V.graph.aot_mode
         and not V.graph.cpp_wrapper
     )
+
+
+@functools.cache
+def get_ragged_k_splits(
+    m: _IntLike, n: _IntLike, k: _IntLike, truncate: bool = True
+) -> list[int]:
+    """Decompose-K splits for a static K that no split divides, such as a prime.
+
+    Each split is K divided by a power-of-two chunk size of at least 256, rounded
+    up; decomposeK and the Blackwell partial BMM handle the leftover K rows.
+    ``truncate=False`` returns every split rather than the first
+    ``num_decompose_k_splits``.
+    """
+    if isinstance(k, sympy.Expr) and not k.is_number:
+        return []
+    k = int(k)
+    # get_k_splits' bound, capped at 256 splits (its cap for a symbolic M or N)
+    # to bound the FP32 partial workspace.
+    max_k_split = 256
+    if not any(isinstance(x, sympy.Expr) and not x.is_number for x in (m, n)):
+        max_k_split = min(k // int(m), k // int(n), max_k_split)
+    max_k_per_split = config.triton.decompose_k_max_k_per_split
+    k_splits = []
+    k_part = 256
+    while k_part < k and (max_k_per_split <= 0 or k_part <= max_k_per_split):
+        k_split = ceildiv(k, k_part)
+        if 2 <= k_split <= max_k_split:
+            k_splits.append(k_split)
+        k_part *= 2
+    k_splits.sort()
+    if config.max_autotune_gemm_search_space == "EXHAUSTIVE" or not truncate:
+        return k_splits
+    return k_splits[: config.triton.num_decompose_k_splits]
 
 
 @functools.cache
