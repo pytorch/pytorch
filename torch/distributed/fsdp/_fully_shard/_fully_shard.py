@@ -1210,7 +1210,7 @@ class FSDPModule:
                     fsdp_param_group.unshard_async_op = unshard_in_current_stream
 
     def set_reduce_buffers_in_current_stream(
-        self, enabled: bool, *, recurse: bool = True
+        self, reduce_buffers_in_current_stream: bool, *, recurse: bool = True
     ) -> None:
         """
         Sets whether FSDP allocates its gradient reduction buffers on the
@@ -1224,7 +1224,11 @@ class FSDPModule:
         the dtype cast and padding copies, and the sharded gradients that FSDP
         creates can reuse memory that the current stream freed, e.g.
         activations. FSDP holds these buffers until the current stream waits
-        for the reduction to finish. CPU offload keeps them on FSDP's streams.
+        for the reduction to finish. Some buffers stay on FSDP's streams:
+        all of them with CPU offload, or with post-accumulate-grad hooks (e.g.
+        optimizer in backward) and no all-reduce; the reduce-scatter output of
+        an HSDP backward that skips the all-reduce; and with an all-reduce, the
+        copies unless they become new gradients without such hooks.
         The sharded gradients then belong to the current stream: if you free
         them on another stream, make the current stream wait on that stream
         first.
@@ -1238,8 +1242,8 @@ class FSDPModule:
         cannot reuse the rest of those blocks.
 
         Args:
-            enabled (bool): Whether to allocate the gradient reduction buffers
-                on the current stream.
+            reduce_buffers_in_current_stream (bool): Whether to allocate the
+                gradient reduction buffers on the current stream.
             recurse (bool): Whether to set for all FSDP submodules or just the
                 passed-in module.
         """
@@ -1249,7 +1253,9 @@ class FSDPModule:
             if isinstance(module, FSDPModule):
                 state = module._get_fsdp_state()
                 for fsdp_param_group in state._fsdp_param_groups:
-                    fsdp_param_group.reduce_buffers_in_current_stream = enabled
+                    fsdp_param_group.reduce_buffers_in_current_stream = (
+                        reduce_buffers_in_current_stream
+                    )
 
     def get_all_gather_copy_in_stream(self) -> torch.Stream:
         """

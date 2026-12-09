@@ -385,6 +385,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 "mesh_name": list(meshes),
                 "padded": [False, True],
                 "all_reduce_hook": [False, True],
+                "partial_reduce": [False, True],
                 "reduce_buffers_in_current_stream": [False, True],
             },
             functools.partial(self._test_sharded_grads_on_current_stream, meshes),
@@ -397,9 +398,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
         mesh_name: str,
         padded: bool,
         all_reduce_hook: bool,
+        partial_reduce: bool,
         reduce_buffers_in_current_stream: bool,
     ):
-        if all_reduce_hook and mesh_name == "fsdp":
+        if partial_reduce and mesh_name == "fsdp":
             return
         if padded:
             # Shard(1) pads the 15-column weights: the first group mixes padded
@@ -430,10 +432,11 @@ class TestFullyShardMemory(FSDPTestContinuous):
         # Free segments of earlier subtests, whose streams may be reused
         gc.collect()
         torch.cuda.empty_cache()
-        # The second backward accumulates, so its reduce outputs and casts are
-        # temporaries. With an all-reduce hook, the first backward skips the
-        # all-reduce and keeps the partial reduce output instead.
-        for requires_all_reduce in (not all_reduce_hook, True):
+        # The second backward accumulates into the gradients of the first, so
+        # its reduce outputs and casts are temporaries. With partial_reduce, the
+        # first backward skips the all-reduce and keeps the partial reduce
+        # output instead, so the second backward creates the gradients.
+        for requires_all_reduce in (not partial_reduce, True):
             model.set_requires_all_reduce(requires_all_reduce)
             model(torch.randn(4, 15, device=device_type)).sum().backward()
             if not requires_all_reduce:
@@ -554,6 +557,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 return super().__call__(*args, **kwargs)
 
         def run(with_hooks: bool) -> dict[str, torch.Tensor]:
+            # Free the blocks of the previous run, which could take the
+            # overwrite allocations
+            gc.collect()
+            torch.cuda.empty_cache()
             torch.manual_seed(0)
             layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
             model = nn.Sequential(
