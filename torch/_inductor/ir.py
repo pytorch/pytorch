@@ -1220,17 +1220,11 @@ class Loops(IRNode):
     @cache_on_self
     def inner_fn_opcount(self) -> OpCountResult:
         # Under batch_invariant + emulate_precision_casts, fp16/bf16 rounding casts cost 0 ops:
-        # they only round a value in registers. Counted, they can make the no_grad graph realize
-        # a buffer that the grad graph fuses, and the two graphs would give different bits.
+        # counted, they can make the no_grad graph realize a buffer that the grad graph fuses.
         #
-        # TODO: also for emulate_precision_casts alone, where the counted casts cost fusion too.
-        # There, 0-op casts drop nested-reduction lane plans that
-        # test_persistent_reduction_lanes.py and test_nested_reduction_lanes.py pin, so it needs
-        # a rule that weighs both first.
-        # TODO: a sum over a realized buffer can still give different bits than a fused sum
-        # (reproducible via test_batch_invariant_emulate_casts_keep_fusion with hidden size 1024
-        # and every input requiring grad). Fixing it makes batch_invariant bits independent of
-        # fusion; not root-caused.
+        # TODO: also skip counting under emulate_precision_casts alone, where counted casts
+        # cost fusion too; deferred because 0-op casts drop nested-reduction lane plans pinned
+        # by test_persistent_reduction_lanes.py and test_nested_reduction_lanes.py.
         opcounter = OpCounterCSE(
             V.MockHandler(),
             count_lowp_rounding=not (

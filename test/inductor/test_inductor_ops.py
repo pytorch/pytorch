@@ -73,17 +73,28 @@ class TestInductorOps(TestCase):
             "unrounded_upcast": ([(bf16, None, True)], 1),
             "fp32_cast": ([(fp32, None, True)], 1),
         }
+
         for name, (casts, free_rounding_ops) in cases.items():
             for count_lowp_rounding in (True, False):
-                counter = OpCounterCSE(
-                    MockHandler(), count_lowp_rounding=count_lowp_rounding
-                )
-                value = counter.load("buf0", sympy.S.Zero)
-                for dtype, src_dtype, use_compute_types in casts:
-                    value = counter.to_dtype(value, dtype, src_dtype, use_compute_types)
-                expected = len(casts) if count_lowp_rounding else free_rounding_ops
-                # num_ops - 1: the load is one op.
-                self.assertEqual(counter.getvalue().num_ops - 1, expected, msg=name)
+                with self.subTest(case=name, count_lowp_rounding=count_lowp_rounding):
+                    counter = OpCounterCSE(
+                        MockHandler(), count_lowp_rounding=count_lowp_rounding
+                    )
+                    value = counter.load("buf0", sympy.S.Zero)
+                    for dtype, src_dtype, use_compute_types in casts:
+                        value = counter.to_dtype(
+                            value, dtype, src_dtype, use_compute_types
+                        )
+                    expected = len(casts) if count_lowp_rounding else free_rounding_ops
+                    # num_ops - 1: the load is one op.
+                    self.assertEqual(counter.getvalue().num_ops - 1, expected)
+
+        # Default mode preserves exact arg/kwarg spelling for MockHandler CSE keys.
+        default_counter = OpCounterCSE(MockHandler(), count_lowp_rounding=True)
+        loaded = default_counter.load("buf0", sympy.S.Zero)
+        default_counter.to_dtype(loaded, bf16)
+        default_counter.to_dtype(loaded, bf16, use_compute_types=True)
+        self.assertEqual(default_counter.getvalue().num_ops - 1, 2)
 
 
 _SCALAR_ROUNDING_CASES = (
