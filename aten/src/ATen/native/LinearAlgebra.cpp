@@ -1527,6 +1527,9 @@ static void addmm_impl_cpu_(
 #endif
 
   // fp16/bf16 inputs with an fp32 result (the out_dtype overloads): the gemm accumulates and writes fp32.
+  // TODO: with no BLAS gemm for the input dtype (e.g. OpenBLAS without shgemm), cpublas::gemm runs a reference
+  // loop: fp16 [1024, 2048] @ [2048, 512] takes 853 ms vs 4.6 ms for x.float() @ w.float() (aarch64 OpenBLAS).
+  // Upcasting inside cpublas::gemm fixes it, but also changes CPU flash attention, which needs its own timing.
   if (!dispatched && a.scalar_type() != c.scalar_type()) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(a.scalar_type(), "addmm_impl_cpu_out_dtype", [&] {
       at::native::cpublas::gemm(
