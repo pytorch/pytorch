@@ -2809,9 +2809,11 @@ class triton:
     # Should TMA store be enable from templates. TODO: Remove once we
     # can autotune over the result.
     enable_template_tma_store = os.environ.get("ENABLE_TEMPLATE_TMA_STORE", "0") == "1"
-    # Controls TMA load enablement in template epilogues
-    enable_tma_load_for_template_epilogue = (
-        os.environ.get("ENABLE_TMA_LOAD_FOR_TEMPLATE_EPILOGUE", "0") == "1"
+    # Controls TMA load enablement in template epilogues. None (the default)
+    # turns it on only when Meta Triton autoWS is enabled; see
+    # autows_utils.use_tma_load_for_template_epilogue.
+    enable_tma_load_for_template_epilogue: bool | None = {"1": True, "0": False}.get(
+        os.environ.get("ENABLE_TMA_LOAD_FOR_TEMPLATE_EPILOGUE", "")
     )
     # Host-side TMA: build TensorDescriptors on the host and pass them as kernel
     # args instead of creating them device-side inside the kernel. Selects the
