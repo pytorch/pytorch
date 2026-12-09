@@ -223,14 +223,6 @@ class AllReduceState(NamedTuple):
     event: torch.Event | None  # all-reduce event
 
 
-def _wait_for_freeing_stream(
-    allocation_streams: tuple[torch.Stream, ...], device: torch.device
-) -> None:
-    freeing_stream = _get_device_handle(device.type).current_stream(device)
-    for stream in allocation_streams:
-        stream.wait_stream(freeing_stream)
-
-
 class FSDPParamGroup:
     """This class represents a parameter group to communicate together."""
 
@@ -1121,10 +1113,17 @@ class FSDPParamGroup:
         allocation_streams = tuple(
             dict.fromkeys((self.comm_ctx.reduce_scatter_stream, post_reduce_stream))
         )
+        device_handle, device = self.device_handle, self.device
+
+        # The finalizers keep this alive until the storages die, so it must not
+        # capture self or a storage
+        def wait_for_freeing_stream() -> None:
+            freeing_stream = device_handle.current_stream(device)
+            for stream in allocation_streams:
+                stream.wait_stream(freeing_stream)
+
         for storage in storages.values():
-            weakref.finalize(
-                storage, _wait_for_freeing_stream, allocation_streams, self.device
-            ).atexit = False
+            weakref.finalize(storage, wait_for_freeing_stream).atexit = False
 
     def _release_all_reduce_state(self) -> None:
         # The all-reduce input is allocated on the reduce-scatter stream (or, for
