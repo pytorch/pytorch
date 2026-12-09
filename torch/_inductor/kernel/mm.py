@@ -38,6 +38,7 @@ from ..ir import (
     is_triton,
     is_unaligned,
     Layout,
+    TensorBox,
 )
 from ..kernel_inputs import MMKernelInputs
 from ..lowering import (
@@ -61,6 +62,7 @@ from ..utils import (
     _use_autotune_backend,
     _use_cutlass_for_op,
     ceildiv,
+    flydsl_xcc_count,
     FOLDED_SCALED_MM_OUTPUT_SCALE,
     GPU_ALIGN_BYTES,
     is_bf16x9_matmul,
@@ -77,6 +79,7 @@ from ..utils import (
     use_triton_tdm_template,
     use_triton_template,
     use_triton_tma_template,
+    use_triton_xpu_template,
 )
 from .decompose_k import decompose_k_subgraph_template
 from .mm_common import (
@@ -143,6 +146,20 @@ persistent_mm_template = TritonTemplate(
     name="mm_persistent",
     grid=persistent_mm_grid,
     source=load_kernel_template("triton_persistent_mm"),
+)
+
+# Intel XPU: the persistent descriptor template above with Xe2-tuned configs from
+# its own heuristics; mm_xpu_non_persistent runs it with one tile per work-group.
+xpu_persistent_mm_template = TritonTemplate(
+    name="mm_xpu_persistent",
+    grid=persistent_mm_grid,
+    source=load_kernel_template("triton_persistent_tma_mm"),
+)
+
+xpu_non_persistent_mm_template = TritonTemplate(
+    name="mm_xpu_non_persistent",
+    grid=persistent_mm_grid,
+    source=load_kernel_template("triton_persistent_tma_mm"),
 )
 
 
@@ -454,6 +471,7 @@ def get_flydsl_mm_template_kwargs(
         extra["OUT_DTYPE_ID"] = out_dtype_id
         validity["out_dtype_id"] = out_dtype_id
         validity["has_bias"] = has_bias
+    num_xccs = flydsl_xcc_count(layout.device)
     # Filter shape-incompatible configs before autotuning.
     return [
         {
@@ -465,6 +483,7 @@ def get_flydsl_mm_template_kwargs(
             "GEMM_K": k_static,
             "A_IS_TRANSPOSED": a_is_transposed,
             "B_IS_TRANSPOSED": b_is_transposed,
+            "NUM_XCCS": num_xccs,
         }
         for gemm_config in get_gemm_configs(m_static, n_static, k_static, mxfp_format)
         if is_gemm_config_valid_for_shape(
@@ -688,6 +707,10 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
         )
         if keep_triton_mm:
             templates_to_use.append(mm_template)
+
+            if use_triton_xpu_template(mat1, mat2, layout=layout):
+                templates_to_use.append(xpu_persistent_mm_template)
+                templates_to_use.append(xpu_non_persistent_mm_template)
 
             if use_triton_blackwell_tma_template(
                 mat1, mat2, output_layout=layout, add_guards=True
@@ -987,20 +1010,24 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
             inp = lowerings[aten.mul](beta, inp)
         return lowerings[aten.add](inp, product)
 
+    use_zero_inp = template_inp is not inp
+    inp = realize_inputs(inp)
+    template_inp = realize_inputs(template_inp) if use_zero_inp else inp
+    # expand needs a TensorBox; the ATen choices must not get a boxed ReinterpretView,
+    # which gets past the view check in should_use_layout_constraints.
+    boxed_inp = (
+        template_inp if isinstance(template_inp, TensorBox) else TensorBox(template_inp)
+    )
     # TODO(coconutruben): integrate into MMKernelInputs when all callsites use that
     m, n, k, layout, mat1, mat2, inp_expanded = mm_args(
-        mat1, mat2, template_inp, layout=layout
+        mat1, mat2, boxed_inp, layout=layout
     )
-    inp = realize_inputs(inp)
     static_shape, is_nonzero = _is_static_problem(layout)
     name = "addmm"
 
     # Create MMKernelInputs for AddMM at the top
     kernel_inputs = MMKernelInputs(
         [inp_expanded, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
-    )
-    kernel_inputs_aten = MMKernelInputs(
-        [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
     )
 
     choices: list[ChoiceCaller] = []
@@ -1023,7 +1050,7 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
     ):
         choices.extend(
             V.choices.get_template_configs(
-                kernel_inputs_aten,
+                MMKernelInputs([inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)),
                 [aten_addmm],
                 name,
             )
@@ -1033,19 +1060,23 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
         )
         return node
 
+    # A MultiTemplateBuffer depends only on inp_expanded, so its ATen choices must read
+    # the realized buffer inp_expanded is derived from.
+    kernel_inputs_aten = MMKernelInputs(
+        [template_inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
+    )
     templates_to_use: list[ExternKernelChoice | KernelTemplate] = []
 
     if use_aten_gemm_kernels():
         aten_templates: list[ExternKernelChoice | KernelTemplate] = [aten_addmm]
         if (
-            len(inp.get_size()) == 2
-            and inp.get_stride()[0] == 0
+            len(template_inp.get_size()) == 2
+            and template_inp.get_stride()[0] == 0
             and inductor_config.triton.autotune_cublasLt
             and not V.graph.cpp_wrapper  # bias_addmm only has a Python implementation
         ):
             aten_templates.append(aten_bias_addmm)
 
-        # On ROCm, ATen choices use original bias input; non-ROCm keeps unified inputs.
         choices.extend(
             V.choices.get_template_configs(kernel_inputs_aten, aten_templates, name)
         )
