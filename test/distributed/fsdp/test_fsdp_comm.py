@@ -14,24 +14,22 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import ShardingStrategy
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import requires_world_size
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
     FSDPTestContinuous,
-    get_devtype,
     MLP,
     NestedWrappedModule,
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
 )
 
-
-device_type = torch.device(get_devtype())
 
 if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
@@ -53,15 +51,17 @@ class PassType(Enum):
 class TestCommunication(FSDPTestContinuous):
     """Tests ``FullyShardedDataParallel``'s collective communication usage."""
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _init_model(
         self,
-        device,
         nested_model: bool,
         sharding_strategy: ShardingStrategy,
+        device_type: str,
     ):
         fsdp_kwargs = {
             "sharding_strategy": sharding_strategy,
-            "device_id": device_type.type,
+            "device_id": device_type,
         }
         if nested_model:
             model = NestedWrappedModule.init(
@@ -74,14 +74,14 @@ class TestCommunication(FSDPTestContinuous):
                 model,
                 self.process_group,
                 **fsdp_kwargs,
-            )
+            ).to(device_type)
         else:
             fsdp_model: FSDP = TransformerWithSharedParams.init(
                 self.process_group,
                 FSDPInitMode.RECURSIVE,
                 DEVICEInitMode.DEVICE_BEFORE,
                 fsdp_kwargs,
-            )
+            ).to(device_type)
         return fsdp_model
 
     def _run_iter(self, fsdp_model, batch, use_no_sync: bool):
@@ -201,7 +201,7 @@ class TestCommunication(FSDPTestContinuous):
             f"Number of all-gathers: {num_all_gathers}"
         )
 
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("nested_model", [False, True])
     @parametrize("use_no_sync", [False, True])
     @parametrize("sharding_strategy", [ShardingStrategy.SHARD_GRAD_OP, None])
@@ -226,10 +226,11 @@ class TestCommunication(FSDPTestContinuous):
             sharding_strategy (Optional[ShardingStrategy]): Configures the
                 FSDP algorithm.
         """
+        device_type = torch.device(device).type
         # Enable execution order checking
         dist.set_debug_level(dist.DebugLevel.DETAIL)
         # Initialize the model and inputs
-        fsdp_model = self._init_model(device_type, nested_model, sharding_strategy)
+        fsdp_model = self._init_model(nested_model, sharding_strategy, device_type)
         batch = fsdp_model.module.get_input(device_type)
         # Count the number of FSDP instances that manage parameters since the
         # number of collectives are a function of this number
@@ -290,13 +291,17 @@ class TestCommunication(FSDPTestContinuous):
 
 
 class TestExplicitUnshard(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return min(_get_device_module(self.device_type).device_count(), 2)
 
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("use_orig_params", [False, True])
     def test_unshard_async(self, device, use_orig_params: bool):
+        device_type = torch.device(device).type
+
         class ReduceModule(nn.Module):
             def __init__(self, dim: int, group: dist.ProcessGroup):
                 super().__init__()
@@ -358,7 +363,7 @@ class TestExplicitUnshard(FSDPTestContinuous):
             model.mlps,
             sharding_strategy=ShardingStrategy.SHARD_GRAD_OP,
             auto_wrap_policy=ModuleWrapPolicy((MLP,)),
-            device_id=device_type.type,
+            device_id=device_type,
             use_orig_params=use_orig_params,
         )
         model.mlps.check_is_root()
@@ -379,7 +384,7 @@ class TestExplicitUnshard(FSDPTestContinuous):
             self.assertEqual(losses[0], losses[1])
             model.module.mlps._wait_unshard_streams_on_current_stream()
 
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("use_orig_params", [False, True])
     @parametrize("async_op", [False, True])
     def test_unshard_after_backward(
@@ -390,17 +395,18 @@ class TestExplicitUnshard(FSDPTestContinuous):
         This is a regression test for issue #168947 where a Stream was
         incorrectly passed instead of an Event to UnshardHandle.
         """
+        device_type = torch.device(device).type
         model = nn.Sequential(
             MLP(dim=8),
-            nn.Linear(8, 4, device=device_type.type),
+            nn.Linear(8, 4, device=device_type),
         )
         model[0] = FSDP(
             model[0],
-            device_id=device_type.type,
+            device_id=device_type,
             use_orig_params=use_orig_params,
         )
 
-        inp = torch.randn(2, 8, device=device_type.type)
+        inp = torch.randn(2, 8, device=device_type)
         output = model(inp)
         loss = output.sum()
         loss.backward()
@@ -419,12 +425,11 @@ class TestExplicitUnshard(FSDPTestContinuous):
             self.assertTrue(param.numel() > 0)
 
 
-devices = ("cuda", "hpu", "xpu")
 instantiate_device_type_tests(
-    TestCommunication, globals(), only_for=devices, allow_xpu=True
+    TestCommunication, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestExplicitUnshard, globals(), only_for=devices, allow_xpu=True
+    TestExplicitUnshard, globals(), except_for=["cpu"], allow_xpu=True
 )
 if __name__ == "__main__":
     run_tests()
