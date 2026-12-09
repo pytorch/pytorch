@@ -23776,7 +23776,9 @@ if RUN_GPU:
             self.assertEqual(fn_opt(*inps), fn(*inps))
 
         @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
-        @parametrize("case", ["output", "mm", "stack", "chain", "transposed_shared"])
+        @parametrize(
+            "case", ["output", "mm", "addmm", "stack", "chain", "transposed_shared"]
+        )
         @config.patch(fx_graph_cache=False)
         def test_shared_read_cat_fuses_stores(self, case):
             """Cat inputs that share reads get one kernel that loads them once and
@@ -23796,6 +23798,11 @@ if RUN_GPU:
                 d_gate_up = torch.cat(swiglu_grads(gate, up, dy), 1)
                 return d_gate_up @ w13, d_gate_up.t() @ gate
 
+            def addmm(gate, up, dy, w13):
+                # F.linear with a bias lowers to addmm, which realizes its matrices.
+                d_gate_up = torch.cat(swiglu_grads(gate, up, dy), 1)
+                return torch.addmm(w13[0], d_gate_up, w13)
+
             def stack(gate, up, dy, w13):
                 return torch.stack([gate.sin(), gate.cos()], -1)
 
@@ -23810,6 +23817,7 @@ if RUN_GPU:
             fn, num_stores = {
                 "output": (output, 2),
                 "mm": (mm, 2),
+                "addmm": (addmm, 2),
                 "stack": (stack, 2),
                 "chain": (chain, 3),
                 "transposed_shared": (transposed_shared, 2),
@@ -23825,8 +23833,8 @@ if RUN_GPU:
             with config.patch(force_pointwise_cat=True):
                 torch._dynamo.reset()
                 expected = torch.compile(fn)(*args)
-            # The cat is exact; the mm case also compares two GEMMs.
-            tolerance = {} if case == "mm" else {"atol": 0, "rtol": 0}
+            # The cat is exact; the mm and addmm cases also compare GEMMs.
+            tolerance = {} if case in ("mm", "addmm") else {"atol": 0, "rtol": 0}
             self.assertEqual(actual, expected, **tolerance)
 
         @parametrize(
@@ -23848,6 +23856,8 @@ if RUN_GPU:
                 "max_fusion_size",
                 "sliced_mm_private",
                 "channels_last_input",
+                "addmm_input",
+                "disjoint_zero_threshold",
             ],
         )
         @config.patch(fx_graph_cache=False)
@@ -23917,6 +23927,13 @@ if RUN_GPU:
                     [x.to(memory_format=torch.channels_last) + 1, x * 2], 1
                 )
 
+            def addmm_input(x, y, scale, bias, idx, out):
+                # The cat is addmm's input, which can fuse into a template epilogue.
+                return torch.addmm(torch.cat([x.sin(), x.cos()], 1), x, out)
+
+            def disjoint(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), y.cos()], 1)
+
             fn, num_kernels, patches = {
                 "chunk": (chunk, 1, {}),
                 "partial": (partial, 1, {}),
@@ -23942,6 +23959,13 @@ if RUN_GPU:
                 "max_fusion_size": (sin_cos, 1, {"max_fusion_size": 1}),
                 "sliced_mm_private": (sliced_mm, 1, {}),
                 "channels_last_input": (channels_last_input, 1, {}),
+                "addmm_input": (addmm_input, 1, {}),
+                # The scheduler does not fuse stores that share no reads.
+                "disjoint_zero_threshold": (
+                    disjoint,
+                    1,
+                    {"score_fusion_memory_threshold": 0},
+                ),
             }[case]
             x, y = (torch.randn(256, 256, device=GPU_TYPE) for _ in range(2))
             scale = torch.tensor(3.0, device=GPU_TYPE)

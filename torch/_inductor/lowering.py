@@ -2723,8 +2723,33 @@ def cat(inputs, dim=0):
             if not node.users:
                 return False
 
+            # Matmuls outside needs_realized_inputs realize only their matrices.
+            # addmm's and baddbmm's argument 0 can fuse into a template epilogue.
+            matrix_arg_indices = {
+                aten.addmm.default: (1, 2),
+                aten.baddbmm.default: (1, 2),
+                aten._scaled_mm.default: (0, 1),
+                aten._scaled_mm_v2.default: (0, 1),
+                aten._scaled_grouped_mm.default: (0, 1),
+                aten._scaled_grouped_mm_v2.default: (0, 1),
+            }
+
             for user in node.users:
                 if user.op == "output" or user.target in needs_realized_inputs:
+                    continue
+
+                if user.target in matrix_arg_indices:
+                    # addmm(bias, cat, w) realizes the cat; addmm(cat, x, w) may not.
+                    other_args = [
+                        arg
+                        for index, arg in enumerate(user.args)
+                        if index not in matrix_arg_indices[user.target]
+                    ]
+                    if any(
+                        leaf is node
+                        for leaf in pytree.tree_leaves((other_args, user.kwargs))
+                    ):
+                        return False
                     continue
 
                 if not isinstance(user.target, torch._ops.OpOverload):
@@ -2867,13 +2892,15 @@ def cat(inputs, dim=0):
 
             # Grow one fused group as the scheduler does: an input joins once it
             # shares enough identical reads with the inputs already in the group.
+            # InductorChoices.can_fuse refuses 0 shared bytes without aggressive_fusion.
+            min_shared_bytes = max(1, config.score_fusion_memory_threshold)
             group_reads, *pending_reads = full_reads_per_input
             while pending_reads:
                 shared_bytes = [
                     sum(V.graph.get_dep_size_hint(dep) for dep in group_reads & reads)
                     for reads in pending_reads
                 ]
-                if max(shared_bytes) < config.score_fusion_memory_threshold:
+                if max(shared_bytes) < min_shared_bytes:
                     return False
                 joining = shared_bytes.index(max(shared_bytes))
                 group_reads = group_reads | pending_reads.pop(joining)
