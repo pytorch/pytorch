@@ -1456,9 +1456,12 @@ class TestTorchDeviceType(TestCase):
             (torch.float64, 1e-10, 1e-10),
         ):
             # Covers tx=16 & tx=32, nc % 4 != 0 tail (2*5=10), GAP, non-divisible
-            # downsampling, upsampling (>64x), NHWC, and 3D inputs.
+            # downsampling, upsampling (>64x), NHWC, and 3D inputs. The two large-nc
+            # shapes put several plane groups in one block (blockDim.z > 1).
             for shape, out_size, channels_last in (
                 ((2, 8, 7, 7), (1, 1), False),
+                ((3, 2731, 4, 4), (2, 3), False),
+                ((8, 1025, 1, 100), (1, 7), False),
                 ((2, 5, 24, 24), (7, 7), False),
                 ((2, 8, 17, 13), (5, 4), False),
                 ((2, 4, 4, 5), (11, 9), False),

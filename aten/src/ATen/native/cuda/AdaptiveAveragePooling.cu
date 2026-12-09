@@ -9,6 +9,7 @@
 #include <ATen/Utils.h>
 #include <c10/util/Exception.h>
 #include <c10/util/IntegerDivider.h>
+#include <c10/util/llvmMathExtras.h>
 #include <ATen/native/cuda/LaunchUtils.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -29,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #define START_IND(a,b,c) ((int64_t)((a / b) * c + ((a % b) * c) / b))
 #define END_IND(a,b,c) (1 + ((int64_t)(a + 1) * c - 1) / b)
@@ -114,9 +116,10 @@ namespace {
    *    (ih, iw) coordinate across up to kPlanes consecutive planes, sharing
    *    window-bound arithmetic (using c10::IntDivider<uint32_t>, guarded on
    *    dividends <= INT32_MAX) across planes while keeping stores coalesced
-   *    along iw.
+   *    along iw. With kPlanesOnThreadZ, each z thread of a block takes its own
+   *    group of planes (small planes would leave most of a 2D tile idle).
    */
-  template <typename T, int kPlanes = 4>
+  template <typename T, int kPlanes = 4, bool kPlanesOnThreadZ = false>
   C10_LAUNCH_BOUNDS_1(256)
   __global__ void adaptive_average_gradinput_fast(
       T* __restrict__ gradInput,
@@ -146,9 +149,15 @@ namespace {
     const int64_t out_plane = static_cast<int64_t>(osizeH) * osizeW;
     const int64_t in_offset = static_cast<int64_t>(ih) * isizeW + iw;
 
-    for (int64_t p0 = static_cast<int64_t>(blockIdx.z) * kPlanes;
-         p0 < nc;
-         p0 += static_cast<int64_t>(gridDim.z) * kPlanes) {
+    // Without z threads, p0 is block-uniform, which keeps the plane address
+    // math in uniform registers (faster on large planes).
+    const int64_t z_index = kPlanesOnThreadZ
+        ? static_cast<int64_t>(blockIdx.z) * blockDim.z + threadIdx.z
+        : static_cast<int64_t>(blockIdx.z);
+    const int64_t z_stride = kPlanesOnThreadZ
+        ? static_cast<int64_t>(gridDim.z) * blockDim.z
+        : static_cast<int64_t>(gridDim.z);
+    for (int64_t p0 = z_index * kPlanes; p0 < nc; p0 += z_stride * kPlanes) {
       const int n_p =
           (nc - p0 < kPlanes) ? static_cast<int>(nc - p0) : kPlanes;
       opmath_t acc[kPlanes];
@@ -826,6 +835,17 @@ namespace {
 
         const int64_t numel = nc * isizeH * isizeW;
         const auto* props = at::cuda::getCurrentDeviceProperties();
+        // Most blocks a launch may use in x with `threads_x` threads per block.
+        const auto max_blocks_x = [props](int64_t threads_x) -> int64_t {
+#ifdef USE_ROCM
+          // HIP limits the x-dimension global work size to UINT32_MAX.
+          constexpr int64_t kHipMaxGlobalWorkSize = 4294967295LL; // UINT32_MAX
+          return std::min<int64_t>(
+              props->maxGridSize[0], kHipMaxGlobalWorkSize / threads_x);
+#else
+          return props->maxGridSize[0];
+#endif
+        };
         const bool is_deterministic =
             globalContext().deterministicAlgorithms();
         const bool is_low_prec =
@@ -834,7 +854,7 @@ namespace {
         // fp32/fp64 mode keeps the scatter atomic kernel so a single input
         // pixel does not loop serially over many output pixels.
         const bool use_atomic_extreme_up = !is_deterministic && !is_low_prec &&
-            nc <= props->maxGridSize[0] &&
+            nc <= max_blocks_x(/*threads_x=*/32) &&
             static_cast<double>(osizeH) * osizeW >
                 64.0 * static_cast<double>(isizeH) * isizeW;
 
@@ -863,10 +883,27 @@ namespace {
               });
         } else {
           constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
-          const int64_t tx = isizeW <= 16 ? 16 : 32;
-          const int64_t ty = 256 / tx;
+          constexpr int kPlanes = 4;
+          // Up to 256 threads tile (iw, ih); leftover threads take more plane
+          // groups along z (at most 64, maxThreadsDim[2] on CUDA). tz shrinks
+          // so the grid keeps at least 4 blocks per SM.
+          // Example: input (16, 512, 1, 1024) gets block (32, 1, 8): one row of
+          // 32 columns, 8 plane groups.
+          const int64_t tx =
+              std::min<int64_t>(32, c10::llvm::PowerOf2Ceil(isizeW));
+          const int64_t ty =
+              std::min<int64_t>(256 / tx, c10::llvm::PowerOf2Ceil(isizeH));
           const int64_t gx = (isizeW + tx - 1) / tx;
           const int64_t gy = (isizeH + ty - 1) / ty;
+          const int64_t plane_groups = (nc + kPlanes - 1) / kPlanes;
+          const int64_t min_blocks = 4 * props->multiProcessorCount;
+          const int64_t tz = std::max<int64_t>(
+              1,
+              std::min<int64_t>(
+                  {64,
+                   256 / (tx * ty),
+                   static_cast<int64_t>(c10::llvm::PowerOf2Floor(
+                       plane_groups * gx * gy / min_blocks))}));
           // c10::IntDivider<uint32_t> requires both divisor and dividend <= INT32_MAX.
           const bool use_fast_2d =
               isizeH <= kInt32Max && isizeW <= kInt32Max &&
@@ -883,30 +920,47 @@ namespace {
                 scalar_t *gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
 
                 if (use_fast_2d) {
-                  constexpr int kPlanes = 4;
                   const uint32_t gz = static_cast<uint32_t>(std::min<int64_t>(
-                      (nc + kPlanes - 1) / kPlanes, props->maxGridSize[2]));
+                      (plane_groups + tz - 1) / tz, props->maxGridSize[2]));
                   dim3 grid(
                       static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), gz);
                   dim3 block(
-                      static_cast<uint32_t>(tx), static_cast<uint32_t>(ty), 1);
-                  adaptive_average_gradinput_fast<scalar_t, kPlanes>
-                      <<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
-                          gradInput_data,
-                          gradOutput_data,
-                          nc,
-                          static_cast<uint32_t>(isizeH),
-                          static_cast<uint32_t>(isizeW),
-                          static_cast<uint32_t>(osizeH),
-                          static_cast<uint32_t>(osizeW),
-                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(isizeH)),
-                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(isizeW)),
-                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(osizeH)),
-                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(osizeW)));
+                      static_cast<uint32_t>(tx),
+                      static_cast<uint32_t>(ty),
+                      static_cast<uint32_t>(tz));
+                  auto launch_fast = [&](auto planes_on_thread_z) {
+                    adaptive_average_gradinput_fast<
+                        scalar_t,
+                        kPlanes,
+                        decltype(planes_on_thread_z)::value>
+                        <<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
+                            gradInput_data,
+                            gradOutput_data,
+                            nc,
+                            static_cast<uint32_t>(isizeH),
+                            static_cast<uint32_t>(isizeW),
+                            static_cast<uint32_t>(osizeH),
+                            static_cast<uint32_t>(osizeW),
+                            c10::IntDivider<uint32_t>(
+                                static_cast<uint32_t>(isizeH)),
+                            c10::IntDivider<uint32_t>(
+                                static_cast<uint32_t>(isizeW)),
+                            c10::IntDivider<uint32_t>(
+                                static_cast<uint32_t>(osizeH)),
+                            c10::IntDivider<uint32_t>(
+                                static_cast<uint32_t>(osizeW)));
+                  };
+                  if (tz == 1) {
+                    launch_fast(std::false_type{});
+                  } else {
+                    launch_fast(std::true_type{});
+                  }
                 } else {
                   const int64_t threads = 256;
-                  const uint32_t blocks = static_cast<uint32_t>(std::min<int64_t>(
-                      (numel + threads - 1) / threads, props->maxGridSize[0]));
+                  const uint32_t blocks =
+                      static_cast<uint32_t>(std::min<int64_t>(
+                          (numel + threads - 1) / threads,
+                          max_blocks_x(threads)));
                   adaptive_average_gradinput_64bit<scalar_t>
                       <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
                           gradInput_data,
