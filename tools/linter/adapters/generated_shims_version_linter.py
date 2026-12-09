@@ -71,6 +71,7 @@ def _ingest_op_dict(dict_node: ast.Dict) -> ParsedOps:
             if var_key_node is None:
                 continue
             var_key = _const_str(var_key_node)
+
             if var_key == "since_by_device" and isinstance(var_val_node, ast.Dict):
                 for device_node, since_node in zip(
                     var_val_node.keys, var_val_node.values
@@ -157,6 +158,7 @@ def _check_one_dict(
             for version_key in prev_variants
             if isinstance(version_key, str) and version_key not in variants
         }
+
         for version_key, (since, lineno) in {**variants, **removed_devices}.items():
             if isinstance(version_key, str):
                 label = f"'{op_name}' on {version_key}"

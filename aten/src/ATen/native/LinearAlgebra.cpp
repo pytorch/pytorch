@@ -1428,6 +1428,31 @@ static void addmm_impl_cpu_(
     return;
   }
 
+#if AT_BUILD_WITH_BLAS() && ( \
+    (!defined(BLAS_HAS_SHGEMM) && !defined(MKL_HAS_SHGEMM)) || \
+    (!defined(BLAS_HAS_SBGEMM) && !defined(MKL_HAS_SBGEMM) && !AT_MKLDNN_ACL_ENABLED()))
+  // Without a native fp16/bf16 -> fp32 BLAS gemm, cpublas::gemm runs a scalar loop.
+  // Upcast the inputs here so the standard fp32 BLAS path runs instead.
+  if (m1.scalar_type() != result.scalar_type()) {
+    const bool needs_upcast =
+#if !defined(BLAS_HAS_SHGEMM) && !defined(MKL_HAS_SHGEMM)
+        (m1.scalar_type() == at::kHalf) ||
+#endif
+#if !defined(BLAS_HAS_SBGEMM) && !defined(MKL_HAS_SBGEMM) && !AT_MKLDNN_ACL_ENABLED()
+        (m1.scalar_type() == at::kBFloat16) ||
+#endif
+        false;
+    if (needs_upcast) {
+      m1 = m1.to(result.scalar_type());
+      m2 = m2.to(result.scalar_type());
+      m1_sizes = m1.sizes();
+      m1_strides = m1.strides();
+      m2_sizes = m2.sizes();
+      m2_strides = m2.strides();
+    }
+  }
+#endif
+
   if (beta.toComplexDouble() != 0.0 && !self.is_same(result)) {
     result.copy_(self);
   }
@@ -1527,9 +1552,6 @@ static void addmm_impl_cpu_(
 #endif
 
   // fp16/bf16 inputs with an fp32 result (the out_dtype overloads): the gemm accumulates and writes fp32.
-  // TODO: with no BLAS gemm for the input dtype (e.g. OpenBLAS without shgemm), cpublas::gemm runs a reference
-  // loop: fp16 [1024, 2048] @ [2048, 512] takes 853 ms vs 4.6 ms for x.float() @ w.float() (aarch64 OpenBLAS).
-  // Upcasting inside cpublas::gemm fixes it, but also changes CPU flash attention, which needs its own timing.
   if (!dispatched && a.scalar_type() != c.scalar_type()) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(a.scalar_type(), "addmm_impl_cpu_out_dtype", [&] {
       at::native::cpublas::gemm(
@@ -1948,10 +1970,12 @@ TORCH_IMPL_FUNC(bmm_out_cpu)
 static void check_out_dtype_cpu(const Tensor& mat1, const Tensor& mat2, const ScalarType out_dtype, const Tensor& out) {
   TORCH_CHECK(mat1.scalar_type() == mat2.scalar_type(),
       "input dtypes must be the same, but got ", mat1.scalar_type(), " and ", mat2.scalar_type());
+
   TORCH_CHECK(out_dtype == mat1.scalar_type() ||
       (out_dtype == kFloat && (mat1.scalar_type() == kHalf || mat1.scalar_type() == kBFloat16)),
       "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs, but got input dtype ",
       mat1.scalar_type(), " and out_dtype ", out_dtype);
+
   TORCH_CHECK(out_dtype == out.scalar_type(),
       "out_dtype must be the same as the dtype of the provided out tensor, but got out_dtype ",
       out_dtype, " and out dtype ", out.scalar_type());
@@ -1968,11 +1992,13 @@ static void baddbmm_out_dtype_cpu_(
     const Scalar& beta, const Scalar& alpha) {
   TORCH_CHECK(batch1.dim() == 3, "batch1 must be a 3D tensor");
   TORCH_CHECK(batch2.dim() == 3, "batch2 must be a 3D tensor");
-  const int64_t bs = batch1.size(0);
-  TORCH_CHECK(batch2.size(0) == bs && batch2.size(1) == batch1.size(2),
-      "Expected size for first two dimensions of batch2 tensor to be: [", bs, ", ", batch1.size(2),
+
+  const int64_t batch_size = batch1.size(0);
+  TORCH_CHECK(batch2.size(0) == batch_size && batch2.size(1) == batch1.size(2),
+      "Expected size for first two dimensions of batch2 tensor to be: [", batch_size, ", ", batch1.size(2),
       "] but got: [", batch2.size(0), ", ", batch2.size(1), "].");
-  const std::vector<int64_t> output_size{bs, batch1.size(1), batch2.size(2)};
+
+  const std::vector<int64_t> output_size{batch_size, batch1.size(1), batch2.size(2)};
   const bool use_self = self.has_value() && beta.toComplexDouble() != 0.0;
 
   // Expand self before resizing out: this checks self's shape, and out may be self.
@@ -2000,7 +2026,7 @@ static void baddbmm_out_dtype_cpu_(
   }
 
   // fp16/bf16 batches into an fp32 out: bmm's fast paths need one dtype, so this runs one gemm per batch.
-  for (const auto b : c10::irange(bs)) {
+  for (const auto b : c10::irange(batch_size)) {
     auto out_b = select_batch_dim0(out, b);
     addmm_impl_cpu_(out_b, out_b, select_batch_dim0(batch1, b), select_batch_dim0(batch2, b), beta, alpha);
   }
@@ -2009,6 +2035,7 @@ static void baddbmm_out_dtype_cpu_(
 Tensor& _mm_dtype_out_cpu(const Tensor& self, const Tensor& mat2, const ScalarType out_dtype, Tensor& out) {
   check_mm_shapes(self, mat2, "_mm_dtype");
   check_out_dtype_cpu(self, mat2, out_dtype, out);
+
   at::native::resize_output(out, {self.size(0), mat2.size(1)});
   addmm_impl_cpu_(out, out, self, mat2, 0, 1);
   return out;
@@ -2026,11 +2053,13 @@ Tensor& _addmm_dtype_out_cpu(
   check_out_dtype_cpu(mat1, mat2, out_dtype, out);
   TORCH_CHECK(self.scalar_type() == out_dtype || self.scalar_type() == mat1.scalar_type(),
       "self dtype must match either out_dtype or mat1 dtype, but got ", self.scalar_type());
+
   const std::vector<int64_t> output_size{mat1.size(0), mat2.size(1)};
   auto expanded_self = expand_size(self, output_size, "addmm_out");
   if (beta.toComplexDouble() != 0.0 && copy_into_out_overwrites_self(self, out, output_size)) {
     expanded_self = c10::MaybeOwned<Tensor>::owned(self.clone().expand(output_size));
   }
+
   addmm_impl_cpu_(out, *expanded_self, mat1, mat2, beta, alpha);
   return out;
 }
@@ -2044,9 +2073,11 @@ Tensor _addmm_dtype_cpu(
 
 Tensor& _bmm_out_dtype_cpu(const Tensor& batch1, const Tensor& batch2, const ScalarType out_dtype, Tensor& out) {
   check_out_dtype_cpu(batch1, batch2, out_dtype, out);
+
   if (out_dtype == batch1.scalar_type()) {
     return at::cpu::bmm_out(out, batch1, batch2);
   }
+
   baddbmm_out_dtype_cpu_(out, std::nullopt, batch1, batch2, 0, 1);
   return out;
 }
@@ -2062,6 +2093,7 @@ Tensor& _baddbmm_out_dtype_cpu(
   check_out_dtype_cpu(batch1, batch2, out_dtype, out);
   TORCH_CHECK(self.scalar_type() == out_dtype || self.scalar_type() == batch1.scalar_type(),
       "self dtype must match either out_dtype or batch1 dtype, but got ", self.scalar_type());
+
   baddbmm_out_dtype_cpu_(out, self, batch1, batch2, beta, alpha);
   return out;
 }

@@ -12,6 +12,7 @@ from tools.linter.adapters.generated_shims_version_linter import (
     check_file,
     parse_fallback_ops,
 )
+
 from torchgen.gen_aoti_c_shim import gen_declaration_and_definition
 from torchgen.model import FunctionSchema
 

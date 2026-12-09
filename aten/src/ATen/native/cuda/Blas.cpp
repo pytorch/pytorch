@@ -1229,8 +1229,10 @@ Tensor _baddbmm_dtype_cuda(const Tensor& self, const Tensor& batch1, const Tenso
 Tensor& _baddbmm_out_dtype_cuda(const Tensor& self, const Tensor& batch1, const Tensor& batch2, const at::ScalarType out_dtype, const Scalar& beta, const Scalar& alpha, Tensor &out) {
   baddbmm_bmm_out_dtype_checks(batch1, batch2, beta, alpha, out_dtype, out);
   TORCH_CHECK(out_dtype == out.scalar_type(), "out_dtype must be the same as the dtype of the provided out tensor");
-  TORCH_CHECK(self.scalar_type() == out_dtype || self.scalar_type() == batch1.dtype(),
-  "self dtype must match either out_dtype or batch1 dtype");
+  TORCH_CHECK(
+      self.scalar_type() == out_dtype || self.scalar_type() == batch1.dtype(),
+      "self dtype must match either out_dtype or batch1 dtype");
+
   // Check self's shape for every beta. With beta == 0 the gemm ignores out's values, so self (even NaN) is not copied.
   auto expanded_self = expand_size(self, out.sizes(), "baddbmm");
   if (beta.toComplexDouble() != 0.0 && !out.is_same(self)) {
@@ -1242,6 +1244,7 @@ Tensor& _baddbmm_out_dtype_cuda(const Tensor& self, const Tensor& batch1, const 
     }
     out.copy_(*expanded_self);
   }
+
   {
     baddbmm_out_cuda_impl(out, out, batch1, batch2, beta, alpha);
   }

@@ -408,8 +408,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         )
     )
 
-    # With out_dtype, ATen and bmm_template are tested (test_triton_bmm_out_dtype).
-    # The templates below are not, so they skip out_dtype, as in tuned_mm.
+    # TODO: enable the templates below for out_dtype once each has out_dtype coverage;
+    # tuned_mm skips them the same way.
 
     # The shared-A specialisation carries an extra BLOCK_Q dimension that the
     # shared mm config heuristics do not know about, so its choices are added

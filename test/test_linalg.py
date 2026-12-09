@@ -47,7 +47,7 @@ from torch.testing._internal.common_dtype import (
     all_types, all_types_and_complex_and, floating_and_complex_types, integral_types,
     floating_and_complex_types_and, floating_types_and, complex_types,
 )
-from torch.testing._internal.common_cuda import BF16X9_SUPPORTED, CDNA2OrLater, RDNA3OrLater, IS_SM90, PLATFORM_SUPPORTS_BF16, SM90OrLater, tf32_enabled, tf32_on_and_off, \
+from torch.testing._internal.common_cuda import BF16X9_SUPPORTED, CDNA2OrLater, RDNA3OrLater, IS_SM90, PLATFORM_SUPPORTS_BF16, SM80OrLater, SM90OrLater, tf32_enabled, tf32_on_and_off, \
     _get_magma_version, _get_torch_cuda_version, TEST_MULTIGPU, PLATFORM_SUPPORTS_FP8, PLATFORM_SUPPORTS_MX_GEMM, blas_library_context, ROCM_VERSION, \
     PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, gcn_arch_matches
 from torch.testing._internal.common_quantization import _group_quantize_tensor, _dynamically_quantize_per_channel, \
@@ -7439,6 +7439,15 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         self._call_matmul(name, *inputs, out_dtype=out_dtype, out=out)
         self.assertEqual(out, result)
 
+        # Strided mat1 and transposed out= exercise layout handling and CPU upcasting.
+        strided_inputs = list(inputs)
+        strided_mat1 = torch.empty((*inputs[-2].shape[:-1], inputs[-2].shape[-1] * 2), dtype=dtype, device=device)
+        strided_mat1[..., ::2] = inputs[-2]
+        strided_inputs[-2] = strided_mat1[..., ::2]
+        transposed_out = torch.empty(result.mT.shape, dtype=out_dtype, device=device).mT
+        self._call_matmul(name, *strided_inputs, out_dtype=out_dtype, out=transposed_out)
+        self.assertEqual(transposed_out, expected)
+
         # Forward AD: the tangent has out_dtype, like the result. The second case makes only mat2 dual,
         # so the other inputs have zero tangents.
         tangents = [make_tensor(t.shape, dtype=dtype, device=device, low=-2, high=2) for t in inputs]
@@ -7619,11 +7628,19 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             self.assertEqual(bias.grad, 0.3 * grad_out)
 
     @onlyNativeDeviceTypes
+    @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "requires dynamo")
     @skipIfTorchDynamo("calls torch.compile")
     @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
     # TODO: add baddbmm once Inductor lowers aten.baddbmm.dtype (pytorch/pytorch#202009).
     @parametrize("name", ["mm", "addmm", "bmm"])
     def test_out_dtype_matmul_compile(self, device, name):
+        from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON
+
+        if self.device_type == "cuda" and not HAS_TRITON:
+            self.skipTest("Inductor CUDA requires Triton")
+        if self.device_type == "cpu" and not HAS_CPU:
+            self.skipTest("Inductor CPU requires a working C++ compiler")
+
         # K = 1 and the 1 x K x 1 shapes hit Inductor's mm/bmm pointwise rewrites.
         for m, k, n in [(4, 1, 3), (1, 8, 1), (5, 7, 3)]:
             shapes = {"mm": [(m, k), (k, n)], "addmm": [(n,), (m, k), (k, n)], "bmm": [(2, m, k), (2, k, n)]}[name]
