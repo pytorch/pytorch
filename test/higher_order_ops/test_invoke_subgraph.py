@@ -3831,6 +3831,19 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
         res.sum().backward()
 
 
+class _LinearBlock(torch.nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.lin = torch.nn.Linear(dim, dim)
+
+
+class _UntrackedLinearBlock(_LinearBlock):
+    # Dynamo does not track a module with a custom __getattribute__, so it builds
+    # one VariableTracker per source.
+    def __getattribute__(self, name):
+        return super().__getattribute__(name)
+
+
 @skipIfTorchDynamo("Not a torch._dynamo test")
 class TestInvokeSubgraphReuse(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -5533,9 +5546,11 @@ class GraphModule(torch.nn.Module):
             return gn_opt(x) + gn_opt(y, Opaque())
 
         cpu, cuda = torch.DispatchKey.CPU, torch.DispatchKey.CUDA
+
         # Equal to cpu, but a second object: `cpu_copy is cpu` is False.
         cpu_copy = torch.DispatchKey(cpu.value)
         x, y = torch.zeros(4), torch.zeros(4)
+
         for fn_to_compile, args, expected_traces in (
             (fn, (x, [cpu, cuda], False), 2),
             (fn, (x, [cuda, cpu], False), 2),
@@ -5556,29 +5571,23 @@ class GraphModule(torch.nn.Module):
     def test_subgraph_reuse_repeated_args(self):
         """A region traced with one input in two arg slots is not reused for two different inputs, and vice versa."""
 
-        class Block(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.lin = torch.nn.Linear(8, 8)
-
         @nested_compile_region
         def gn_modules(a, b, x):
             return a.lin(x) + b.lin(x)
-
-        class UntrackedBlock(Block):
-            # Dynamo does not track a module with a custom __getattribute__, so it
-            # builds one VariableTracker per source: pair[0] and pair[1] below.
-            def __getattribute__(self, name):
-                return super().__getattribute__(name)
 
         @nested_compile_region
         def gn_tensors(a, b):
             return a * 2 + b
 
-        b0, b1, b2 = Block(), Block(), Block()
-        u0, u1, u2 = UntrackedBlock(), UntrackedBlock(), UntrackedBlock()
+        b0, b1, b2 = _LinearBlock(8), _LinearBlock(8), _LinearBlock(8)
+        u0, u1, u2 = (
+            _UntrackedLinearBlock(8),
+            _UntrackedLinearBlock(8),
+            _UntrackedLinearBlock(8),
+        )
         pair = [u0, u0]
         x, y = torch.randn(4, 8), torch.randn(4, 8)
+
         for name, fn in (
             ("modules", lambda x, y: gn_modules(b0, b0, x) + gn_modules(b1, b2, x)),
             (
@@ -6689,11 +6698,6 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         class Box:
             pass
 
-        class Block(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.lin = torch.nn.Linear(4, 4)
-
         @nested_compile_region(reuse_hash_fn=lambda obj, block, x: 0)
         def gn_object(obj, block, x):
             return block.lin(x)
@@ -6712,30 +6716,25 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
             x = gn_pair(blocks[0], blocks[0], x)
             return gn_pair(blocks[1], blocks[2], x)
 
-        class UntrackedBlock(Block):
-            # Dynamo does not track a module with a custom __getattribute__, so it
-            # builds one VariableTracker per source: pair[0] and pair[1] below.
-            def __getattribute__(self, name):
-                return super().__getattribute__(name)
-
-        untracked = [UntrackedBlock(), UntrackedBlock(), UntrackedBlock()]
+        untracked = [_UntrackedLinearBlock(4) for _ in range(3)]
         pair = [untracked[0], untracked[0]]
 
         def fn_repeated_untracked_module(x, box, blocks):
             x = gn_pair(pair[0], pair[1], x)
             return gn_pair(untracked[1], untracked[2], x)
 
-        blocks = [Block(), Block(), Block()]
+        blocks = [_LinearBlock(4) for _ in range(3)]
         x = torch.randn(4)
-        for fn in (
-            fn_in_frame_object,
-            fn_repeated_module,
-            fn_repeated_untracked_module,
+
+        for fn, expected_reason in (
+            (fn_in_frame_object, "cannot reuse subgraph.*unsupported input"),
+            (fn_repeated_module, "cannot reuse subgraph.*repeat differently"),
+            (fn_repeated_untracked_module, "cannot reuse subgraph.*repeat differently"),
         ):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
                 compiled = torch.compile(fn, backend="eager", fullgraph=True)
-                with self.assertRaisesRegex(RuntimeError, "cannot reuse subgraph"):
+                with self.assertRaisesRegex(RuntimeError, expected_reason):
                     compiled(x, Box(), blocks)
 
     def test_reuse_hash_fn_side_effect_allowed(self):

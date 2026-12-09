@@ -1482,15 +1482,15 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 # a different set of repeated inputs would bind the wrong ones.
                 alias_pattern = get_arg_alias_pattern(fingerprint.flat_vts)
                 if fingerprint.has_unknown or alias_pattern != cached.arg_alias_pattern:
+                    reason = (
+                        "an unsupported input (e.g. an object created in the compiled function)"
+                        if fingerprint.has_unknown
+                        else f"inputs that repeat differently: {alias_pattern}, traced with {cached.arg_alias_pattern}"
+                    )
                     raise RuntimeError(
                         f"reuse_hash_fn returned key {hash_key}, but this call cannot "
-                        f"reuse subgraph '{cached.body_name}' traced for that key. "
-                        f"Has an unsupported input (e.g. an object created in the "
-                        f"compiled function): {fingerprint.has_unknown}. Repeated "
-                        f"inputs (per input, the index of the first input that is the "
-                        f"same tensor or object): {alias_pattern}, traced with "
-                        f"{cached.arg_alias_pattern}. Return a different key for "
-                        f"these inputs."
+                        f"reuse subgraph '{cached.body_name}' traced for that key: it "
+                        f"has {reason}. Return a different key for these inputs."
                     )
 
                 with dynamo_timed("invoke_subgraph_reuse_stamp_out"):
