@@ -1056,8 +1056,8 @@ class TestTritonHeuristics(TestCase):
         """Register-intensive inner reductions on sm_103 add a (2048, nw=4) 16-elm/thread candidate."""
         cuda_dev = self._fake_cuda_device_properties()
 
-        def config_values(cc, size_hints, **meta_overrides):
-            device = cuda_dev._replace(major=cc // 10, cc=cc)
+        def config_values(cc, size_hints, device_type="cuda", **meta_overrides):
+            device = cuda_dev._replace(type=device_type, major=cc // 10, cc=cc)
             meta = {
                 "reduction_hint": ReductionHint.INNER,
                 "num_load": 9,
@@ -1109,15 +1109,38 @@ class TestTritonHeuristics(TestCase):
             ("sm90", 90, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
             ("sm100", 100, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
             (
-                "deterministic",
+                "hip",
                 103,
                 {"x": 16384, "r0_": 65536},
-                {"deterministic": True},
+                {"device_type": "hip"},
                 [(1, 1024, 8)],
+            ),
+            *(
+                (key, 103, {"x": 16384, "r0_": 65536}, {key: True}, [(1, 1024, 8)])
+                for key in (
+                    "deterministic",
+                    "are_deterministic_algorithms_enabled",
+                    "force_filter_reduction_configs",
+                )
             ),
         ):
             with self.subTest(case=name):
                 self.assertEqual(config_values(cc, hints, **extra), expected)
+
+        # max_autotune offers every default candidate, outside deterministic mode.
+        hints = {"x": 16384, "r0_": 65536}
+        for num_load, sm103_config in ((9, (1, 2048, 4)), (2, (1, 4096, 8))):
+            for key in ("max_autotune", "max_autotune_reduction"):
+                with self.subTest(num_load=num_load, key=key):
+                    default = config_values(103, hints, num_load=num_load)
+                    autotuned = config_values(
+                        103, hints, num_load=num_load, **{key: True}
+                    )
+                    deterministic = config_values(
+                        103, hints, num_load=num_load, deterministic=True, **{key: True}
+                    )
+                    self.assertLessEqual(set(default), set(autotuned))
+                    self.assertNotIn(sm103_config, deterministic)
 
     def test_inner_reduction_no_split_threshold_is_nvidia_only(self):
         from torch._inductor.choices import InductorChoices

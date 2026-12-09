@@ -319,15 +319,24 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive=register_intensive,
         )
 
+        # filter_reduction_configs_for_determinism keeps one config under these keys,
+        # so an extra candidate can change its pick.
+        filters_for_determinism = (
+            inductor_meta.get("deterministic")
+            or inductor_meta.get("are_deterministic_algorithms_enabled")
+            or inductor_meta.get("force_filter_reduction_configs")
+        )
         sm103_inner = (
-            triton_meta["device"].cc == 103  # B300/GB300
+            triton_meta["device"].type == "cuda"
+            and triton_meta["device"].cc == 103  # B300/GB300
             and reduction_hint == ReductionHint.INNER
+            and "y" not in size_hints
             and rnumel >= 2048
             and (
                 not register_intensive
-                # Keep deterministic config lists unchanged and skip short rows
-                # where (1, 2048, nw=4) loses to base on register-intensive kernels.
-                or (rnumel >= 32768 and not inductor_meta.get("deterministic"))
+                # Skip short rows, where (1, 2048, nw=4) loses to base on
+                # register-intensive kernels.
+                or (rnumel >= 32768 and not filters_for_determinism)
             )
         )
         sm103_config = None
@@ -458,6 +467,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             ]
             + scalar_acc_configs
         )
+        # max_autotune also gets the sm_103 candidate, outside deterministic modes.
+        if sm103_config is not None and not filters_for_determinism:
+            result_configs.append(sm103_config)
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta
