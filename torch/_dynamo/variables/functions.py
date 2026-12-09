@@ -3736,6 +3736,55 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
         return self.fn.get_real_python_backed_value()
 
 
+class MethodTypeVariable(VariableTracker):  # noqa: RVT001
+    """A method created by an explicit types.MethodType(fn, obj) call, where
+    fn can be any callable VT."""
+
+    _cpython_type = types.MethodType
+
+    def __init__(
+        self, fn: VariableTracker, obj: VariableTracker, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.fn = fn
+        self.obj = obj
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self.fn}, {self.obj})"
+
+    def python_type(self) -> type:
+        return types.MethodType
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return self.fn.call_function(tx, [self.obj, *args], kwargs)
+
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        # Same as UserMethodVariable: method_getattro forwards to __func__.
+        from .object_protocol import generic_getattr
+
+        if any(name in t.__dict__ for t in types.MethodType.__mro__):
+            return super().tp_getattro_impl(tx, name)
+        return generic_getattr(tx, self.fn, name)
+
+    tp_members = {
+        "__self__": Member(lambda s, _: s.obj, readonly_setter),
+        "__func__": Member(lambda s, _: s.fn, readonly_setter),
+    }
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
+        codegen(self.fn)
+        codegen(self.obj)
+        codegen.extend_output(create_call_function(2, False))
+
+
 def _traceable_collective_remaps() -> dict[Any, Any]:
     # We can't rely on importing from distributed, since it's not always built
     if torch.distributed.is_available():
@@ -4154,6 +4203,19 @@ class FunctoolsPartialVariable(VariableTracker):
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
+
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # partial_descr_get (3.14+): binds like a function, but a None instance
+        # also returns the partial itself.
+        # https://github.com/python/cpython/blob/v3.14.0/Modules/_functoolsmodule.c
+        if obj is None or obj.is_constant_none():
+            return self
+        return variables.MethodTypeVariable(self, obj)
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str

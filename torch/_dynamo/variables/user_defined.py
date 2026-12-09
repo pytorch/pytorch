@@ -1637,12 +1637,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         from .builder import (
             SourcelessBuilder,
             SourcelessUserDefinedObjectBuilder,
-            VariableBuilder,
             wrap_fx_proxy,
         )
         from .ctx_manager import (
             CurrentDeviceContextVariable,
-            GenericContextWrappingVariable,
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
@@ -1797,23 +1795,17 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 index=index,
                 mutation_type=ValueMutationNew(),
             )
-        elif (
-            # https://github.com/python/cpython/blob/33efd7178e269cbd04233856261fd0aabbf35447/Lib/contextlib.py#L475-L477
-            self.value is types.MethodType
-            and len(args) == 2
-            and isinstance(args[0], variables.UserFunctionVariable)
-            and isinstance(args[1], GenericContextWrappingVariable)
-            and args[0].get_name() in ("__enter__", "__exit__")
-        ):
-            cm_obj = args[1].cm_obj
-            fn = getattr(cm_obj, args[0].get_name()).__func__
-            return variables.UserMethodVariable(
-                VariableBuilder.create_internal_user_function(
-                    fn, source=self.source and AttrSource(self.source, "__func__")
-                ),
-                args[1],
-                source=self.source,
-            )
+        elif self.value is types.MethodType and len(args) == 2 and not kwargs:
+            if args[1].is_constant_none():
+                raise_observed_exception(
+                    TypeError, tx, args=["instance must not be None"]
+                )
+            return variables.MethodTypeVariable(*args)
+        elif self.value is types.CellType and len(args) <= 1 and not kwargs:
+            cell = tx.output.side_effects.track_cell_new()
+            if args:
+                tx.output.side_effects.store_cell(cell, args[0])
+            return cell
         elif self.value is weakref.ref:
             if len(args) > 1:
                 callback = args[1]
@@ -4391,7 +4383,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # A.m.__defaults__ is seen by a.m, before or after a.m is read.
             se = tx.output.side_effects
             if fn_source and type_attr in se:
-                fn_vt = VariableTracker.build(tx, type_attr, fn_source)
+                fn_vt = VariableTracker.build(tx, type_attr, fn_source).realize()
             else:
                 from .. import trace_rules
 
