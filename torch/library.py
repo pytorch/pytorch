@@ -43,6 +43,16 @@ __all__ = [
     "infer_schema",
 ]
 
+
+# fusible_store is imported lazily, as triton_store imports Triton.
+def __getattr__(name: str) -> Any:
+    if name == "fusible_store":
+        from torch._library.triton_store import fusible_store
+
+        return fusible_store
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
 

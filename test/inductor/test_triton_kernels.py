@@ -125,6 +125,8 @@ if HAS_GPU:
     import triton.language as alias_tl
     from triton import language as tl
 
+    from torch.library import fusible_store
+
     if HAS_CUDA_AND_TRITON:
         try:
             from triton.language.extra import libdevice as alias_libdevice
@@ -9384,17 +9386,6 @@ else:
 
 
 class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls._stack = contextlib.ExitStack()
-        torch._inductor.config.epilogue_fusion_user_defined_triton_kernel = True
-
-    @classmethod
-    def tearDownClass(cls):
-        torch._inductor.config.epilogue_fusion_user_defined_triton_kernel = False
-        super().tearDownClass()
-
     def check_code(self, code_str, num_kernels, num_allocs, num_deallocs):
         from torch._inductor import config
 
@@ -9426,7 +9417,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9453,7 +9446,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + x, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + x
+            )
 
         def fn(a):
             out = torch.empty_like(a)
@@ -9484,7 +9479,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             idx = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = idx < n
             x = tl.load(X + idx, mask=mask)
-            tl.store(Y + idx, x * 2, mask=mask)
+            fusible_store(
+                Y, [n], [1], [BLOCK_SIZE], [tl.program_id(0) * BLOCK_SIZE], x * 2
+            )
 
         def fn(a):
             out = torch.empty_like(a)
@@ -9507,7 +9504,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def add(a, b):
             out = torch.empty_like(a)
@@ -9535,7 +9534,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def add(a, b):
             out = torch.empty_like(a)
@@ -9565,16 +9566,19 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
-            # forcing newlines before `tl.store`
+            # forcing newlines before `fusible_store`
 
-            tl.store(
-                out_ptr + offs,
+            fusible_store(
+                out_ptr,
+                (n_elements,),
+                (1,),
+                (BLOCK_SIZE,),
+                (pid * BLOCK_SIZE,),
                 # forcing the `value` arg to be written in multiple lines
                 (
                     # forcing the `value` arg to be written in multiple lines
                     x + x
                 ),
-                mask=mask,
             )
 
         def fn(a):
@@ -9604,7 +9608,14 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
             original_out = tl.load(out_ptr + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y + original_out, mask=mask)
+            fusible_store(
+                out_ptr,
+                [n_elements],
+                [1],
+                [BLOCK_SIZE],
+                [pid * BLOCK_SIZE],
+                x + y + original_out,
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9640,7 +9651,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y)
             custom_store(out_ptr + offs, x + y, mask=mask)
         """
 
@@ -9671,7 +9682,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs // 2, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out = torch.ones_like(a)
@@ -9700,7 +9713,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out_first_half = torch.empty(
@@ -9727,7 +9742,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=3, num_allocs=2, num_deallocs=3)
 
     @requires_gpu_and_triton
-    def test_no_fusion_for_multiple_reads_on_mutated_tensor(self):
+    def test_fusion_multiple_epilogue_outputs(self):
         @triton.jit
         def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
             pid = tl.program_id(0)
@@ -9735,7 +9750,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9752,8 +9769,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
 
         out, code = run_and_get_code(torch.compile(fn), a, b)
         self.assertEqual(out, fn(a, b), atol=0.05, rtol=0.05)
-        # two kernels: user defined `add_kernel`, and the generated one for both sigmoid and relu
-        self.check_code(code[0], num_kernels=2, num_allocs=3, num_deallocs=3)
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=2)
 
     @requires_gpu_and_triton
     def test_no_fusion_for_atomic_store(self):
@@ -9788,7 +9804,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=3)
 
     @requires_gpu_and_triton
-    def test_no_fusion_indexing_var_usage(self):
+    def test_fusion_indexing_var_usage(self):
         @triton.jit
         def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
             pid = tl.program_id(0)
@@ -9796,13 +9812,14 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
             grid = (triton.cdiv(a.numel(), 1024),)
             add_kernel[grid](a, b, out, a.numel(), BLOCK_SIZE=1024)
-            # this arange causes the final kernel to require indexing expressions not available in the user kernel
             return out.relu() + torch.arange(out.shape[0], device=GPU_TYPE)
 
         a = torch.tensor([-0.3] * 8, dtype=torch.float32, device=GPU_TYPE)
@@ -9814,10 +9831,10 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
 
         out, code = run_and_get_code(torch.compile(fn), a, b)
         self.assertEqual(out, fn(a, b), atol=0.05, rtol=0.05)
-        self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=3)
+        self.check_code(code[0], num_kernels=1, num_allocs=None, num_deallocs=None)
 
     @requires_gpu_and_triton
-    def test_no_fusion_non_unary_epilogue(self):
+    def test_fusion_non_unary_epilogue(self):
         @triton.jit
         def add_kernel(a_ptr, b_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr):
             pid = tl.program_id(0)
@@ -9826,7 +9843,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             a = tl.load(a_ptr + offs, mask=mask)
             b = tl.load(b_ptr + offs, mask=mask)
             out = a + b
-            tl.store(out_ptr + offs, out, mask=mask)
+            fusible_store(out_ptr, [numel], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], out)
 
         def fn(a, b, c):
             out = torch.empty_like(a)
@@ -9840,7 +9857,45 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
 
         out, code = run_and_get_code(torch.compile(fn), a, b, c)
         self.assertEqual(out, fn(a, b, c))
-        self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=4)
+        self.check_code(code[0], num_kernels=1, num_allocs=None, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    def test_fusion_3d_tile(self):
+        @triton.jit
+        def double_kernel(
+            x_ptr,
+            out_ptr,
+            B,
+            M,
+            N,
+            BB: tl.constexpr,
+            BM: tl.constexpr,
+            BN: tl.constexpr,
+        ):
+            ob = tl.program_id(0) * BB
+            om = tl.program_id(1) * BM
+            on = tl.program_id(2) * BN
+            b = ob + tl.arange(0, BB)[:, None, None]
+            m = om + tl.arange(0, BM)[None, :, None]
+            n = on + tl.arange(0, BN)[None, None, :]
+            mask = (b < B) & (m < M) & (n < N)
+            x = tl.load(x_ptr + b * M * N + m * N + n, mask=mask)
+            fusible_store(
+                out_ptr, [B, M, N], [M * N, N, 1], [BB, BM, BN], [ob, om, on], x * 2
+            )
+
+        def fn(x):
+            out = torch.empty_like(x)
+            B, M, N = x.shape
+            grid = (triton.cdiv(B, 2), triton.cdiv(M, 16), triton.cdiv(N, 32))
+            double_kernel[grid](x, out, B, M, N, BB=2, BM=16, BN=32)
+            return out.relu()
+
+        x = torch.randn(4, 32, 64, dtype=torch.float32, device=GPU_TYPE)
+
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=1, num_allocs=None, num_deallocs=None)
 
     @requires_gpu_and_triton
     def test_fusion_cast_epilogue(self):
@@ -9851,7 +9906,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9875,7 +9932,9 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
             mask = offs < n_elements
             x = tl.load(in_ptr0 + offs, mask=mask)
             y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
 
         def fn(a, b):
             out = torch.empty_like(a)
@@ -9888,6 +9947,202 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         out, code = run_and_get_code(torch.compile(fn), a, b)
         self.assertEqual(out, fn(a, b))
         self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=3)
+
+    @requires_gpu_and_triton
+    def test_no_fusion_for_tl_store(self):
+        # only kernels that store through fusible_store opt in to fusion
+        @triton.jit
+        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+            x = tl.load(in_ptr0 + offs, mask=mask)
+            y = tl.load(in_ptr1 + offs, mask=mask)
+            tl.store(out_ptr + offs, x + y, mask=mask)
+
+        def fn(a, b):
+            out = torch.empty_like(a)
+            grid = (triton.cdiv(a.numel(), 1024),)
+            add_kernel[grid](a, b, out, a.numel(), BLOCK_SIZE=1024)
+            return out.relu()
+
+        a = torch.randn(8, device=GPU_TYPE)
+        b = torch.randn(8, device=GPU_TYPE)
+        out, code = run_and_get_code(torch.compile(fn), a, b)
+        self.assertEqual(out, fn(a, b))
+        self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=3)
+
+    @requires_gpu_and_triton
+    @inductor_config.patch(user_defined_triton_kernel_fusible_store=False)
+    def test_no_fusion_when_disabled(self):
+        @triton.jit
+        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+            x = tl.load(in_ptr0 + offs, mask=mask)
+            y = tl.load(in_ptr1 + offs, mask=mask)
+            fusible_store(
+                out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+            )
+
+        def fn(a, b):
+            out = torch.empty_like(a)
+            grid = (triton.cdiv(a.numel(), 1024),)
+            add_kernel[grid](a, b, out, a.numel(), BLOCK_SIZE=1024)
+            return out.relu()
+
+        a = torch.randn(8, device=GPU_TYPE)
+        b = torch.randn(8, device=GPU_TYPE)
+        out, code = run_and_get_code(torch.compile(fn), a, b)
+        self.assertEqual(out, fn(a, b))
+        self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=3)
+
+    @requires_gpu_and_triton
+    @parametrize("block_shape", [(256,), (16, 128)])
+    def test_fusion_row_reduction_epilogue(self, block_shape):
+        def fn(x):
+            out = double(x, block_shape)
+            return out / out.sum(-1, keepdim=True)
+
+        x = torch.rand(64, 64, device=GPU_TYPE) + 1
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    def test_fusion_gemm_qk_norm_epilogue(self):
+        # RMSNorm over each head of the GEMM output. Each block row holds two heads, so
+        # the tile is reshaped into reduction ranges of one head.
+        T, H, D = 64, 4, 32
+
+        def fn(a, b, w):
+            c = torch.empty(T, H * D, device=a.device)
+            matmul_kernel[(T // 16, H * D // 64)](
+                a, b, c, T, H * D, a.shape[1], BLOCK_M=16, BLOCK_N=64, BLOCK_K=32
+            )
+            heads = c.view(T, H, D)
+            rms = torch.rsqrt(heads.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return (heads * rms * w).view(T, H * D)
+
+        a = torch.randn(T, 64, dtype=torch.float16, device=GPU_TYPE)
+        b = torch.randn(64, H * D, dtype=torch.float16, device=GPU_TYPE)
+        w = torch.rand(D, device=GPU_TYPE) + 0.5
+        out, code = run_and_get_code(torch.compile(fn), a, b, w)
+        self.assertEqual(out, fn(a, b, w), atol=1e-4, rtol=1e-4)
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    def test_fusion_rms_norm_dynamic_quant_epilogue(self):
+        # Per-row int8 quantisation of the RMSNorm output, returning a second output.
+        M, N = 32, 96
+
+        def fn(x, w):
+            y = torch.empty_like(x)
+            rms_norm_kernel[(M,)](x, w, y, M, N, BLOCK_N=128)
+            scale = y.abs().amax(-1, keepdim=True) / 127
+            q = (y / scale).round().clamp(-128, 127).to(torch.int8)
+            return q, scale
+
+        x = torch.randn(M, N, device=GPU_TYPE)
+        w = torch.rand(N, device=GPU_TYPE) + 0.5
+        (q, scale), code = run_and_get_code(torch.compile(fn), x, w)
+        q_ref, scale_ref = fn(x, w)
+        self.assertEqual(scale, scale_ref)
+        self.assertEqual(q, q_ref, atol=1, rtol=0)
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    @parametrize("block_shape", [(256,), (16, 128)])
+    def test_no_fusion_for_column_reduction_epilogue(self, block_shape):
+        # Loads of the kernel output are replaced by the stored tile, which a column
+        # reduction does not read in memory order.
+        def fn(x):
+            out = double(x, block_shape)
+            return out / out.sum(0, keepdim=True)
+
+        x = torch.rand(64, 64, device=GPU_TYPE) + 1
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=2, num_allocs=None, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    @parametrize("block_shape", [(32,), (16, 32)])
+    def test_no_fusion_for_reduction_split_across_blocks(self, block_shape):
+        def fn(x):
+            out = double(x, block_shape)
+            return out / out.sum(-1, keepdim=True)
+
+        x = torch.rand(64, 64, device=GPU_TYPE) + 1
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=2, num_allocs=None, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    @parametrize("block_shape", [(256,), (16, 64)])
+    def test_no_fusion_for_reduction_across_rows(self, block_shape):
+        # Groups of 64 elements over rows of 96, so some groups span two rows.
+        def fn(x):
+            groups = double(x, block_shape).view(-1, 64)
+            return (groups / groups.sum(-1, keepdim=True)).view(64, 96)
+
+        x = torch.rand(64, 96, device=GPU_TYPE) + 1
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=2, num_allocs=None, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    @parametrize("block_shape", [(256,), (16, 32)])
+    def test_no_fusion_for_dynamic_shapes(self, block_shape):
+        def fn(x, b):
+            return torch.sigmoid(double(x, block_shape) + b)
+
+        x = torch.randn(37, 50, device=GPU_TYPE)
+        b = torch.randn(50, device=GPU_TYPE)
+        out, code = run_and_get_code(torch.compile(fn, dynamic=True), x, b)
+        self.assertEqual(out, fn(x, b))
+        self.check_code(code[0], num_kernels=2, num_allocs=None, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    @parametrize("block_shape", [(256,), (16, 32)])
+    def test_fusion_multiple_consumers(self, block_shape):
+        # The kernel output is also returned, so its store is kept and the epilogue's
+        # result is stored as an additional output.
+        def fn(x, b):
+            out = double(x, block_shape)
+            return out, torch.sigmoid(out + b)
+
+        x = torch.randn(64, 64, device=GPU_TYPE)
+        b = torch.randn(64, device=GPU_TYPE)
+        (out, y), code = run_and_get_code(torch.compile(fn), x, b)
+        out_ref, y_ref = fn(x, b)
+        self.assertEqual(out, out_ref)
+        self.assertEqual(y, y_ref)
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=None)
+
+    @requires_gpu_and_triton
+    def test_fusion_saved_for_backward(self):
+        # The GEMM output is saved for the backward of the epilogue, so its store is kept.
+        def fn(a, b, bias):
+            c = torch.empty(64, 128, device=a.device)
+            matmul_kernel[(64 // 16, 128 // 64)](
+                a, b, c, 64, 128, 64, BLOCK_M=16, BLOCK_N=64, BLOCK_K=32
+            )
+            return torch.nn.functional.gelu(c + bias)
+
+        a = torch.randn(64, 64, dtype=torch.float16, device=GPU_TYPE)
+        b = torch.randn(64, 128, dtype=torch.float16, device=GPU_TYPE)
+        bias = torch.randn(128, device=GPU_TYPE, requires_grad=True)
+        out, code = run_and_get_code(torch.compile(fn), a, b, bias)
+        out_ref = fn(a, b, bias)
+        self.assertEqual(out, out_ref, atol=1e-4, rtol=1e-4)
+        self.assertEqual(
+            torch.autograd.grad(out.sum(), bias),
+            torch.autograd.grad(out_ref.sum(), bias),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=None)
 
 
 if HAS_GPU_AND_TRITON:
@@ -9905,8 +10160,83 @@ if HAS_GPU_AND_TRITON:
         mask = offs < n_elements
         x = tl.load(in_ptr0 + offs, mask=mask)
         y = tl.load(in_ptr1 + offs, mask=mask)
-        tl.store(out_ptr + offs, x + y, mask=mask)
+        fusible_store(
+            out_ptr, [n_elements], [1], [BLOCK_SIZE], [pid * BLOCK_SIZE], x + y
+        )
         custom_store(out_ptr + offs, x + y, mask=mask)
+
+    @triton.jit
+    def double_kernel_1d(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+        offset = tl.program_id(0) * BLOCK_SIZE
+        offs = offset + tl.arange(0, BLOCK_SIZE)
+        x = tl.load(x_ptr + offs, mask=offs < n_elements)
+        fusible_store(out_ptr, [n_elements], [1], [BLOCK_SIZE], [offset], x * 2)
+
+    @triton.jit
+    def double_kernel_2d(
+        x_ptr, out_ptr, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+    ):
+        om = tl.program_id(0) * BLOCK_M
+        on = tl.program_id(1) * BLOCK_N
+        m = om + tl.arange(0, BLOCK_M)[:, None]
+        n = on + tl.arange(0, BLOCK_N)[None, :]
+        x = tl.load(x_ptr + m * N + n, mask=(m < M) & (n < N))
+        fusible_store(out_ptr, [M, N], [N, 1], [BLOCK_M, BLOCK_N], [om, on], x * 2)
+
+    def double(x, block_shape):
+        out = torch.empty_like(x)
+        if len(block_shape) == 1:
+            (block,) = block_shape
+            grid = (triton.cdiv(x.numel(), block),)
+            double_kernel_1d[grid](x, out, x.numel(), BLOCK_SIZE=block)
+        else:
+            M, N = x.shape
+            block_m, block_n = block_shape
+            grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+            double_kernel_2d[grid](x, out, M, N, BLOCK_M=block_m, BLOCK_N=block_n)
+        return out
+
+    @triton.jit
+    def matmul_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        om = tl.program_id(0) * BLOCK_M
+        on = tl.program_id(1) * BLOCK_N
+        m = om + tl.arange(0, BLOCK_M)
+        n = on + tl.arange(0, BLOCK_N)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            k = k0 + tl.arange(0, BLOCK_K)
+            a = tl.load(
+                a_ptr + m[:, None] * K + k[None, :],
+                mask=(m[:, None] < M) & (k[None, :] < K),
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptr + k[:, None] * N + n[None, :],
+                mask=(k[:, None] < K) & (n[None, :] < N),
+                other=0.0,
+            )
+            acc += tl.dot(a, b)
+        fusible_store(c_ptr, [M, N], [N, 1], [BLOCK_M, BLOCK_N], [om, on], acc)
+
+    @triton.jit
+    def rms_norm_kernel(x_ptr, w_ptr, out_ptr, M, N, BLOCK_N: tl.constexpr):
+        row = tl.program_id(0)
+        n = tl.arange(0, BLOCK_N)
+        mask = n < N
+        x = tl.load(x_ptr + row * N + n, mask=mask, other=0.0)
+        w = tl.load(w_ptr + n, mask=mask, other=0.0)
+        y = x * tl.math.rsqrt(tl.sum(x * x, axis=0) / N + 1e-6) * w
+        fusible_store(out_ptr, [M, N], [N, 1], [1, BLOCK_N], [row, 0], y[None, :])
 
 
 common_utils.instantiate_parametrized_tests(KernelTests)

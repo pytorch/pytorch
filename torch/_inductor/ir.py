@@ -150,7 +150,7 @@ if TYPE_CHECKING:
     from torch.types import IntLikeType
 
     from .codegen.cutlass.template import CUTLASSTemplate
-    from .codegen.wrapper import PythonWrapperCodegen
+    from .codegen.wrapper import PythonWrapperCodegen, UserDefinedTritonKernelEpilogue
     from .graph import GraphLowering
     from .kernel.gemm_epilogue import GemmEpiloguePlan, GemmReductionPlan
     from .scheduler import BaseSchedulerNode
@@ -9601,41 +9601,42 @@ class UserDefinedTritonKernel(ExternKernel):
 
         return kernel, configs, restore_value_args, reset_to_zero_args
 
+    def fusible_store_block_shapes(self) -> list[list[int]] | None:
+        """The stored output block's extents, one list per autotune config, or None if unknown.
+
+        Used for fusion legality. Every legality condition, e.g. persistent reductions, must
+        hold for every config.
+        """
+        fusible_args = self.kernel_stores.stores[0].fusible_args
+        if fusible_args is None:
+            raise AssertionError("expected a fusible_store")
+        _, configs, _, _ = self.get_kernel_and_metadata()
+        shapes = []
+
+        for config_kwargs in [c.kwargs for c in configs] or [{}]:
+            shape = fusible_args.block_shape_values({**self.kwargs, **config_kwargs})
+            if shape is None:
+                return None
+            shapes.append(shape)
+        return shapes
+
     def can_fuse_epilogue(self) -> bool:
-        """
-        For kernels like
-
-        @triton.jit
-        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-            pid = tl.program_id(0)
-            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-            mask = offs < n_elements
-            x = tl.load(in_ptr0 + offs, mask=mask)
-            y = tl.load(in_ptr1 + offs, mask=mask)
-            tl.store(out_ptr + offs, x + y, mask=mask)
-
-        @torch.compile
-        def fn(a, b):
-            out = torch.empty_like(a)
-            grid = (triton.cdiv(a.numel(), 1024),)
-            add_kernel[grid](a, b, out, a.numel(), BLOCK_SIZE=1024)
-            return out.relu()
-
-        We can potentially fuse the relu epilogue into the add_kernel.
-        We do this by pruning the `out` tensor allocation and directly writing the relu-output.
-        """
-
-        if not config.epilogue_fusion_user_defined_triton_kernel:
+        if not config.user_defined_triton_kernel_fusible_store:
             return False
 
         if not self.arg_accesses.can_fuse_epilogue:
             return False
 
-        # We achieve fusion by parsing the original src into a python AST,
-        # then identify the expr containing the original value written via tl.store().
-        # We generate an expr for the value after the epilogue and replace that into the tl.store.
-        # So far we only support the simple case where there is a single tl.store in the kernel.
-        if len(self.kernel_stores.stores) != 1:
+        # We achieve fusion through torch.library.fusible_store (see torch/_library/triton_store.py),
+        # which the user kernel calls in place of tl.store to write its output tile. Its shape,
+        # strides, offsets and block_shape tell codegen which elements of the output the stored
+        # value holds, so the epilogue is generated over that tile and replaces the fusible_store
+        # statement (see FusedUserDefinedTritonKernel). So far we only support a single store,
+        # made through fusible_store with list or tuple literal arguments.
+        if (
+            len(self.kernel_stores.stores) != 1
+            or self.kernel_stores.stores[0].fusible_args is None
+        ):
             return False
 
         # Only fuse if the mutated arg is originally an "empty" tensor.
@@ -9663,17 +9664,16 @@ class UserDefinedTritonKernel(ExternKernel):
         return self._codegen(wrapper, epilogue_fusion=None)
 
     def codegen_with_epilogue_fusion(
-        self, wrapper: PythonWrapperCodegen, epilogue_fusion: tuple[ComputedBuffer, str]
+        self,
+        wrapper: PythonWrapperCodegen,
+        epilogue_fusion: UserDefinedTritonKernelEpilogue,
     ) -> None:
-        """
-        epilogue_fusion: (fused epilogue node, modified kerel src code)
-        """
         return self._codegen(wrapper, epilogue_fusion)
 
     def _codegen(
         self,
         wrapper: PythonWrapperCodegen,
-        epilogue_fusion: tuple[ComputedBuffer, str] | None,
+        epilogue_fusion: UserDefinedTritonKernelEpilogue | None,
     ) -> None:
         """Overrides the parent member.
         See https://github.com/pytorch/pytorch/issues/151692"""
@@ -9691,15 +9691,25 @@ class UserDefinedTritonKernel(ExternKernel):
         # epilogue's output so that the compiled signature uses the correct dtype.
         kernel_kwargs = self.kwargs
         epilogue_out_override: dict[str, Any] = {}
+        # Buffers the epilogue reads and stores, passed as new trailing kernel parameters.
+        epilogue_args: dict[str, Any] = {}
         if epilogue_fusion:
             if len(self.arg_accesses.read_writes.writes) != 1:
                 raise AssertionError(
                     f"expected one write, got {len(self.arg_accesses.read_writes.writes)}"
                 )
             mutable_arg_name = next(iter(self.arg_accesses.read_writes.writes)).name
-            epilogue_computed_buffer, _ = epilogue_fusion
-            kernel_kwargs = {**self.kwargs, mutable_arg_name: epilogue_computed_buffer}
-            epilogue_out_override = {mutable_arg_name: epilogue_computed_buffer}
+            epilogue_args = {
+                param: V.graph.get_buffer(buf)
+                for param, buf in {
+                    **epilogue_fusion.inputs,
+                    **epilogue_fusion.outputs,
+                }.items()
+            }
+            if epilogue_fusion.replacement_buf_name is not None:
+                output = V.graph.get_buffer(epilogue_fusion.replacement_buf_name)
+                kernel_kwargs = {**self.kwargs, mutable_arg_name: output}
+                epilogue_out_override = {mutable_arg_name: output}
 
         (
             new_name,
@@ -9720,6 +9730,7 @@ class UserDefinedTritonKernel(ExternKernel):
             k: self.get_kwargs_value(k) for k in self.ordered_kwargs_for_cpp_kernel
         }
         named_args.update(epilogue_out_override)
+        named_args.update(epilogue_args)
 
         arg_names = [p.name for p in kernel.params]  # type: ignore[attr-defined]
         constexprs = [p.num for p in kernel.params if p.is_constexpr]  # type: ignore[attr-defined]
