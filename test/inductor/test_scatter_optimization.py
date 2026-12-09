@@ -257,9 +257,12 @@ class TestScatterOpt(TestCase):
         T, V = 64, 1000
 
         def f(x, label):
-            return x.gather(-1, label.unsqueeze(-1)).sum()
+            return x.gather(-1, label.unsqueeze(-1))
 
-        for dtype in (torch.float32, torch.bfloat16):
+        for dtype, bits_dtype in (
+            (torch.float32, torch.int32),
+            (torch.bfloat16, torch.int16),
+        ):
             for dynamic in (False, True):
                 with self.subTest(dtype=dtype, dynamic=dynamic), fresh_cache():
                     torch._dynamo.reset()
@@ -267,12 +270,16 @@ class TestScatterOpt(TestCase):
                     x = torch.randn(T, V, dtype=dtype, requires_grad=True)
                     label = torch.randint(0, V, (T,))
                     x_ref = x.detach().clone().requires_grad_()
+                    # scatter_add adds each grad onto +0.0, so a -0.0 grad gives +0.0.
+                    grad_out = torch.randn(T, 1, dtype=dtype)
+                    grad_out[:5] = -0.0
 
-                    torch.compile(f, dynamic=dynamic)(x, label).backward()
-                    f(x_ref, label).backward()
+                    torch.compile(f, dynamic=dynamic)(x, label).backward(grad_out)
+                    f(x_ref, label).backward(grad_out)
 
-                    self.assertEqual(x.grad, x_ref.grad)
-                    self.assertEqual(x.grad.dtype, dtype)
+                    self.assertEqual(
+                        x.grad.view(bits_dtype), x_ref.grad.view(bits_dtype)
+                    )
                     self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
 
     def test_gather_backward_wide_index_not_matched(self):
@@ -291,6 +298,15 @@ class TestScatterOpt(TestCase):
 
         self.assertEqual(x.grad, x_ref.grad)
         self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+        # The check rejects the index count before comparing row counts, so it adds no
+        # guard: 6 index rows, then T, reuse one graph.
+        torch._dynamo.reset()
+        counters.clear()
+        compiled = torch.compile(f, dynamic=True)
+        for rows in (6, T):
+            compiled(x, label[:rows]).backward()
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
     def test_scatter_add_nonzero_background_not_matched(self):
         def f(idx, src):
@@ -404,6 +420,44 @@ class TestScatterOpt(TestCase):
             with self.assertRaisesRegex(RuntimeError, "out of bounds"):
                 torch.compile(f_oob)(bad_idx, src)
             self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+
+    def test_scatter_shape_check_edge_cases(self):
+        # A zero-length dim has no output element to check the indices, so it must not
+        # match: ATen raises. CPU only: on a GPU the error is a device-side assert,
+        # which breaks the process.
+        for op in ("scatter", "scatter_add"):
+            with self.subTest(case="zero_length_dim", op=op), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def f_empty(idx):
+                    zeros = torch.zeros(4, 0, device=idx.device)
+                    if op == "scatter":
+                        return zeros.scatter(1, idx, 1.0)
+                    src = torch.ones(idx.shape, device=idx.device)
+                    return zeros.scatter_add(1, idx, src)
+
+                idx = torch.zeros(4, 1, dtype=torch.int64, device="cpu")
+                with self.assertRaises(RuntimeError):
+                    torch.compile(f_empty)(idx)
+                self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
+                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+        # Rows dynamic on one side only: matching would pin them, which raises under
+        # mark_dynamic.
+        for mark_side in ("output", "index"):
+            with self.subTest(case=f"mark_dynamic_{mark_side}_rows"), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def one_hot(x, label):
+                    return torch.zeros_like(x).scatter(1, label.unsqueeze(-1), 1.0)
+
+                x = torch.randn(4, 8)
+                label = torch.randint(0, 8, (4,))
+                torch._dynamo.mark_dynamic(x if mark_side == "output" else label, 0)
+                self.assertEqual(torch.compile(one_hot)(x, label), one_hot(x, label))
+                self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
 
     def test_scatter_add_unbacked_rows_not_matched(self):
         def f_add(x, mask):
