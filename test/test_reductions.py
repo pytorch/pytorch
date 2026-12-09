@@ -28,7 +28,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.common_device_type import (
     OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
-    precisionOverride, skipXPUIf)
+    onlyOn, precisionOverride, skipXPUIf)
 from torch.testing._internal.common_methods_invocations import (
     ReductionOpInfo, ReductionPythonRefInfo, reduction_ops, reference_masked_ops)
 
@@ -101,10 +101,8 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
     return result
 
 class TestReductionsDevice(TestCase):
+    @onlyOn(["cpu", "cuda", "xpu"])
     def test_hash_tensor_sparse_coo(self, device):
-        if self.device_type not in ("cpu", "cuda", "xpu"):
-            self.skipTest("Sparse COO hash is supported on CPU, CUDA, and XPU")
-
         indices = torch.tensor([[3, 1, 3]], device=device)
         values = torch.tensor([[2.0, 3.0], [4.0, 7.0], [1.0, -1.0]], device=device)
         sparse = torch.sparse_coo_tensor(indices, values, (5, 2))
@@ -124,10 +122,8 @@ class TestReductionsDevice(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Expected out dtype to be uint64"):
             torch.hash_tensor(sparse, out=out.to(torch.int64))
 
+    @onlyOn(["cpu", "cuda", "xpu"])
     def test_hash_tensor_sparse_coo_large_shape(self, device):
-        if self.device_type not in ("cpu", "cuda", "xpu"):
-            self.skipTest("Sparse COO hash is supported on CPU, CUDA, and XPU")
-
         indices = torch.tensor([[0, (1 << 40) - 1]], device=device)
         values = torch.tensor([1.5, -2.0], device=device)
         sparse = torch.sparse_coo_tensor(indices, values, (1 << 40,))
@@ -139,16 +135,34 @@ class TestReductionsDevice(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unknown hash_tensor mode"):
             torch.hash_tensor(empty, mode=1)
 
-    def test_hash_tensor_sparse_embedding_grad(self, device):
-        if self.device_type not in ("cpu", "cuda"):
-            self.skipTest("Sparse embedding gradient coverage requires CPU or CUDA")
+    @onlyOn(["cpu", "cuda", "xpu"])
+    def test_hash_tensor_sparse_coo_scalar(self, device):
+        dense = torch.tensor(3.0, device=device)
+        sparse = dense.to_sparse()
+        for dim in (0, -1):
+            for keepdim in (False, True):
+                self.assertEqual(
+                    torch.hash_tensor(sparse, dim=dim, keepdim=keepdim),
+                    torch.hash_tensor(dense, dim=dim, keepdim=keepdim),
+                )
 
-        weights = torch.nn.Embedding(8, 4, sparse=True, device=device)
+    @onlyOn("cpu")
+    def test_hash_tensor_sparse_coo_negative_zero(self, device):
+        values = torch.tensor([-0.0], dtype=torch.float64, device=device)
+        sparse = torch.sparse_coo_tensor([[0]], values, (2,), is_coalesced=True)
+        self.assertEqual(torch.hash_tensor(sparse).item(), 1 << 63)
+        self.assertEqual(torch.hash_tensor(sparse.to_dense()).item(), 0)
+
+    @onlyOn(["cpu", "cuda"])
+    def test_hash_tensor_sparse_embedding_grad(self, device):
+        weights = torch.nn.Embedding(8, 3, sparse=True, device=device)
         indices = torch.tensor([2, 0, 2, 5], device=device)
         weights(indices).sum().backward()
         grad = weights.weight.grad
         self.assertEqual(grad.layout, torch.sparse_coo)
-        self.assertEqual(torch.hash_tensor(grad), torch.hash_tensor(grad.to_dense()))
+        expected = torch.hash_tensor(grad.to_dense())
+        self.assertNotEqual(expected.item(), 0)
+        self.assertEqual(torch.hash_tensor(grad), expected)
 
     hw_classification = HardwareClassification.ACCELERATOR
     ###########################################################################

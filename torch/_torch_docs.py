@@ -5361,7 +5361,8 @@ reduction via xor.
 For sparse COO tensors on CPU, CUDA, and XPU, the operation reduces all
 dimensions by hashing the coalesced stored values without densifying. Duplicate
 coordinates are summed before hashing. Implicit zeros and coordinate positions
-do not contribute to the XOR digest. Dimension-wise sparse reductions are
+do not contribute to the XOR digest. Densifying can change the hash if a
+stored negative zero becomes positive zero. Dimension-wise sparse reductions are
 unsupported.
 
 Args:

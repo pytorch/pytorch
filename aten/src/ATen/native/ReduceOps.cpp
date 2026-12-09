@@ -2246,7 +2246,7 @@ Tensor hash_tensor_sparse_coo(
   TORCH_CHECK(
       dim.empty() ||
           dim_list_to_bitset(dim, self.dim()).count() ==
-              static_cast<size_t>(self.dim()),
+              static_cast<size_t>(std::max<int64_t>(self.dim(), 1)),
       "hash_tensor for sparse COO tensors requires reducing all dimensions");
   // XOR ignores implicit zeros. Coalesce first so duplicate coordinates are
   // summed before their bit patterns participate in the reduction.
