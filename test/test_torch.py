@@ -1578,8 +1578,8 @@ class TestTorchDeviceType(TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
-    # Calls the aten op directly, because on HIP F.interpolate takes a
-    # decomposition when deterministic algorithms are enabled.
+    # Calls the aten op directly, so the native backward is checked for both
+    # memory formats without going through F.interpolate.
     @onlyCUDA
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("memory_format", [torch.contiguous_format, torch.channels_last],
@@ -1685,7 +1685,6 @@ class TestTorchDeviceType(TestCase):
     # including the scalar channels-last fallback. Keep dtype-specific vector
     # paths and scale-factor recomputation here.
     @onlyCUDA
-    @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
         {"name": "nhwc_vec_fp16", "shape": (1, 8, 4, 5),
