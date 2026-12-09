@@ -707,8 +707,19 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         ``(buffer_name, expr)``. The split-size benchmark times these same
         expressions, so the two can't drift.
         """
-        finishes = []
         stride = f"({nsplit}) * ({rnumel})"
+        return [
+            (
+                buffer_name,
+                f"{ws_name}[{idx} * {stride} : ({idx} + 1) * {stride}]"
+                f".view({nsplit}, {rnumel}).{reduction_type}(dim=0)",
+            )
+            for idx, buffer_name, reduction_type in self.mix_order_partials(rename)
+        ]
+
+    def mix_order_partials(self, rename: dict[str, str]) -> list[tuple[int, str, str]]:
+        """``(workspace index, buffer_name, reduction_type)`` of each live partial."""
+        partials = []
         for idx, partial_accum in enumerate(self.saved_partial_accumulate):
             buffer_name = rename.get(
                 partial_accum.buffer_name, partial_accum.buffer_name
@@ -718,14 +729,49 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 or buffer_name in self.removed_buffers
             ):
                 continue
-            finishes.append(
-                (
-                    buffer_name,
-                    f"{ws_name}[{idx} * {stride} : ({idx} + 1) * {stride}]"
-                    f".view({nsplit}, {rnumel}).{partial_accum.reduction_type}(dim=0)",
+            partials.append((idx, buffer_name, partial_accum.reduction_type))
+        return partials
+
+    def mix_order_finish_calls(
+        self,
+        ws_name: str,
+        nsplit: str,
+        rnumel: str,
+        rename: dict[str, str],
+        out_expr: Callable[[str], str],
+    ) -> list[str] | None:
+        """
+        One ``mix_order_finish`` launch per reduction type, reducing the partials
+        on device into the outputs named by ``out_expr(buffer_name)``. None if an
+        output can't be written as a contiguous tensor, so the caller keeps the
+        per-output ATen finish.
+        """
+        if (
+            not config.triton.mix_order_reduction_triton_finish
+            or V.graph.cpp_wrapper
+            or config.fx_wrapper
+            or V.graph.get_current_device_or_throw().type != "cuda"
+        ):
+            return None
+        by_type: dict[str, list[str]] = {}
+        for idx, buffer_name, reduction_type in self.mix_order_partials(rename):
+            buffer = V.graph.get_buffer(buffer_name)
+            layout = buffer.get_layout() if buffer is not None else None
+            if (
+                not isinstance(
+                    layout, (ir.FixedLayout, ir.FlexibleLayout, ir.NonOwningLayout)
                 )
+                or not layout.is_contiguous()
+            ):
+                return None
+            by_type.setdefault(reduction_type, []).append(
+                f"({idx}, {out_expr(buffer_name)})"
             )
-        return finishes
+        return [
+            f"mix_order_finish({ws_name}, [{', '.join(outs)}], {nsplit}, {rnumel}, "
+            f"{reduction_type!r})"
+            for reduction_type, outs in by_type.items()
+        ]
 
     def get_unfused_epilogues(self) -> list[Any]:
         """Return epilogue nodes that were not fused into the kernel.
@@ -3964,9 +4010,23 @@ class SIMDScheduling(BaseScheduling):
         nsplit = V.graph.wrapper_code.codegen_python_sizevar(
             (numel + kernel.rsplit_size - 1) // kernel.rsplit_size
         )
-        for buffer_name, reduced in kernel.mix_order_partial_finishes(
-            ws_name, nsplit, str(rnumel), rename
-        ):
+        rnumel_str = V.graph.wrapper_code.codegen_python_sizevar(rnumel)
+        finish_calls = kernel.mix_order_finish_calls(
+            ws_name, nsplit, rnumel_str, rename, out_expr=lambda name: name
+        )
+        if finish_calls is not None:
+            for _, buffer_name, _ in kernel.mix_order_partials(rename):
+                V.graph.wrapper_code.codegen_allocation(V.graph.get_buffer(buffer_name))
+            V.graph.wrapper_code.add_import_once(
+                "from torch._inductor.runtime.mix_order_finish import mix_order_finish"
+            )
+            V.graph.wrapper_code.writelines(finish_calls)
+            finishes = []
+        else:
+            finishes = kernel.mix_order_partial_finishes(
+                ws_name, nsplit, rnumel_str, rename
+            )
+        for buffer_name, reduced in finishes:
             buffer = V.graph.get_buffer(buffer_name)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(type(buffer))

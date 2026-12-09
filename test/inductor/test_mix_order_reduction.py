@@ -503,13 +503,10 @@ class MixOrderReductionTest(TestBase):
         self.assertTrue(sources)
         for src in sources:
             call = src.split("def call(args):")[1].split("def benchmark_all_configs")[0]
-            # One finish per column partial, the second offset past the first.
-            check = FileCheck().check(".run(")
-            for i in range(2):
-                check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
-                if dtype != torch.float:
-                    check.check(f".to({dtype})")
-            check.run(call)
+            # One finish launch reduces both column partials.
+            FileCheck().check(".run(").check("mix_order_finish(").check("(0, ").check(
+                "(1, "
+            ).check("'sum')").run(call)
             # The finish must run, not just appear in the source.
             mod = PyCodeCache.load(src)
             mod.call(mod.get_args())
@@ -1109,7 +1106,7 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         # the slice grads alias the shared cat buffer: the final reduction
         # must be written through the view, never bound to a fresh tensor
-        FileCheck().check(".copy_(workspace_").run(wrapper)
+        FileCheck().check("mix_order_finish(workspace_").run(wrapper)
         self.assertNotIn("= workspace_", wrapper)
         torch.testing.assert_close(ref_grad, act_grad, atol=1e-4, rtol=1e-4)
 
@@ -1965,6 +1962,40 @@ class MixOrderReductionNumericTest(TestBase):
         self.assertNotIn("'uses_tma': True", wrapper)
         self.assertNotIn("'tma_min_block_sizes':", wrapper)
         self.assertNotIn("host_tma_descriptor_args", wrapper)
+
+    @parametrize("reduction_type", ("sum", "prod"))
+    @parametrize("nsplit,rnumel", ((3, 40), (824, 2048), (3000, 2048), (5000, 128)))
+    def test_mix_order_finish(self, device, reduction_type, nsplit, rnumel):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the Triton mix-order finish is CUDA only")
+        from torch._inductor.runtime.mix_order_finish import mix_order_finish
+
+        # Five outputs take two launches; 3000 x 2048 loops over row blocks in one
+        # launch; 5000 x 128 takes the row-chunked path.
+        num_outputs = 5
+        ws = torch.rand(num_outputs, nsplit, rnumel, device=device)
+        if reduction_type == "prod":
+            # Spread enough that dropping a chunk of rows changes the product.
+            ws = 1 + (ws - 0.5) * 0.1
+        dtypes = (torch.float32, torch.bfloat16)
+        outs = [
+            torch.empty(rnumel, device=device, dtype=dtypes[i % 2])
+            for i in range(num_outputs)
+        ]
+        mix_order_finish(
+            ws.flatten(), list(enumerate(outs)), nsplit, rnumel, reduction_type
+        )
+        ref = ws.double().sum(1) if reduction_type == "sum" else ws.double().prod(1)
+        for out, expected in zip(outs, ref):
+            if reduction_type == "sum":
+                rtol = 1e-5 if out.dtype == torch.float32 else 1e-2
+                atol = rtol * nsplit
+            else:
+                rtol = 1e-3 if out.dtype == torch.float32 else 2e-2
+                atol = 1e-6
+            torch.testing.assert_close(
+                out, expected.to(out.dtype), atol=atol, rtol=rtol
+            )
 
 
 instantiate_device_type_tests(

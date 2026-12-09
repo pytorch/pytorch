@@ -8044,6 +8044,25 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
 
         nsplit = hint((self.numels["x"] + self.rsplit_size - 1) // self.rsplit_size)
+
+        def bench_output(buffer_name: str) -> str:
+            numel = hint(V.graph.get_buffer(buffer_name).get_numel())
+            dtype = V.graph.get_dtype(buffer_name)
+            return f"torch.empty({numel}, dtype={dtype}, device=args[{idx}].device)"
+
+        finish_calls = self.mix_order_finish_calls(
+            f"args[{idx}]",
+            nsplit,
+            hint(self.numels["r0_"]),
+            self.mix_order_benchmark_rename,
+            out_expr=bench_output,
+        )
+        if finish_calls is not None:
+            result.writeline(
+                "from torch._inductor.runtime.mix_order_finish import mix_order_finish"
+            )
+            result.writelines(finish_calls)
+            return
         for buffer_name, reduced in self.mix_order_partial_finishes(
             f"args[{idx}]",
             nsplit,
