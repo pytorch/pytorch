@@ -959,7 +959,14 @@ class ComboKernel(Kernel):
             TritonMeta,
             {
                 "signature": signature_to_meta(
-                    signature, size_dtype=size_dtype, argdefs=argdefs
+                    signature,
+                    size_dtype=size_dtype,
+                    argdefs=argdefs,
+                    # Sub-kernels share ks* args: each must prove int32 safe.
+                    ks_fit_int32=all(
+                        sub_kernel._can_use_32bit_ks_args(signature)
+                        for sub_kernel in self.sub_kernels
+                    ),
                 ),
                 "device": triton_meta_device_props(
                     V.graph.get_current_device_or_throw()
