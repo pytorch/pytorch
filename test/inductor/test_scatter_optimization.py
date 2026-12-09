@@ -253,6 +253,7 @@ class TestScatterOpt(TestCase):
             peak_mem = torch.accelerator.max_memory_allocated() / 10**9
             print(f"{ms=:.3f}, {peak_mem=:.3f} GB")
 
+    @unittest.skipUnless(HAS_GPU, "scatter_add_upon_zeros runs on GPU only")
     def test_gather_backward(self):
         T, V = 64, 1000
 
@@ -345,6 +346,7 @@ class TestScatterOpt(TestCase):
                 self.assertEqual(torch.compile(g)(idx), g(idx))
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
 
+    @unittest.skipUnless(HAS_GPU, "scatter_add_upon_zeros runs on GPU only")
     def test_scatter_add_edge_cases(self):
         with self.subTest(case="bool_dtype"), fresh_cache():
             torch._dynamo.reset()
@@ -408,18 +410,32 @@ class TestScatterOpt(TestCase):
                 self.assertEqual(x.grad, x_ref.grad)
                 self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
 
-        with self.subTest(case="out_of_bounds_raises"), fresh_cache():
+        with self.subTest(case="out_of_bounds_check_in_triton"), fresh_cache():
             torch._dynamo.reset()
             metrics.reset()
 
             def f_oob(idx, src):
+                return torch.zeros(4, 8).scatter_add(1, idx, src)
+
+            idx = torch.randint(0, 8, (4, 1))
+            src = torch.ones(4, 1)
+            out, code = run_and_get_code(torch.compile(f_oob), idx, src)
+            self.assertEqual(out, f_oob(idx, src))
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+            self.assertIn("tl.device_assert", code[0])
+            self.assertIn("index out of bounds", code[0])
+
+        with self.subTest(case="cpu_not_matched"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_cpu(idx, src):
                 return torch.zeros(4, 8, device="cpu").scatter_add(1, idx, src)
 
-            bad_idx = torch.full((4, 1), 99, dtype=torch.int64, device="cpu")
-            src = torch.ones(4, 1, device="cpu")
-            with self.assertRaisesRegex(RuntimeError, "out of bounds"):
-                torch.compile(f_oob)(bad_idx, src)
-            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+            idx = torch.randint(0, 8, (4, 1), device="cpu")
+            src = torch.randn(4, 1, device="cpu")
+            self.assertEqual(torch.compile(f_cpu)(idx, src), f_cpu(idx, src))
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
 
     def test_scatter_shape_check_edge_cases(self):
         # A zero-length dim has no output element to check the indices, so it must not
@@ -438,7 +454,7 @@ class TestScatterOpt(TestCase):
                     return zeros.scatter_add(1, idx, src)
 
                 idx = torch.zeros(4, 1, dtype=torch.int64, device="cpu")
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "out of bounds"):
                     torch.compile(f_empty)(idx)
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
                 self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
@@ -458,6 +474,25 @@ class TestScatterOpt(TestCase):
                 torch._dynamo.mark_dynamic(x if mark_side == "output" else label, 0)
                 self.assertEqual(torch.compile(one_hot)(x, label), one_hot(x, label))
                 self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
+
+        # An empty index may be wider than the output (eager skips its shape check).
+        # The where would take the index's width.
+        for op in ("scatter", "scatter_add"):
+            with self.subTest(case="empty_index_wider", op=op), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def f_wide(idx, src):
+                    zeros = torch.zeros(0, 4, 5)
+                    if op == "scatter":
+                        return zeros.scatter(1, idx, 1.0)
+                    return zeros.scatter_add(1, idx, src)
+
+                idx = torch.zeros(0, 1, 10, dtype=torch.int64)
+                src = torch.zeros(0, 1, 10)
+                self.assertEqual(torch.compile(f_wide)(idx, src), f_wide(idx, src))
+                self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
+                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
 
     def test_scatter_add_unbacked_rows_not_matched(self):
         def f_add(x, mask):
