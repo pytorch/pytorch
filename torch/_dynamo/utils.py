@@ -765,6 +765,7 @@ def dynamo_timed(
     is_backward: bool | None = None,
     log_waitcounter: bool = False,
     waitcounter_name_override: str | None = None,
+    dynamo_compile_subcolumn_us: str | None = None,
 ) -> Generator[Any, None, None]:
     """
     dynamo_timed is a context manager
@@ -806,7 +807,24 @@ def dynamo_timed(
       CompileContext, e.g., during runtime autotuning.
       that support it.
     - log_waitcounter: If set, we'll log a waitcounter of the form "pytorch.dynamo_timed.{key}"
+    - dynamo_compile_subcolumn_us: Optional category breakdown column (must end
+      with "_us" and be paired with dynamo_compile_column_us). Only the
+      outermost span for a given dynamo_compile_column_us increments both the
+      parent column and its subcolumn, ensuring non-overlapping attribution.
     """
+    if dynamo_compile_column_us and not dynamo_compile_column_us.endswith("_us"):
+        raise AssertionError(
+            f"dynamo_compile_column_us must end with '_us', got {dynamo_compile_column_us!r}"
+        )
+    if dynamo_compile_subcolumn_us is not None:
+        if not dynamo_compile_column_us:
+            raise AssertionError(
+                "dynamo_compile_subcolumn_us requires dynamo_compile_column_us to be set"
+            )
+        if not dynamo_compile_subcolumn_us.endswith("_us"):
+            raise AssertionError(
+                f"dynamo_compile_subcolumn_us must end with '_us', got {dynamo_compile_subcolumn_us!r}"
+            )
     if phase_name:
         event_name = phase_name
         fn_name = key
@@ -839,13 +857,8 @@ def dynamo_timed(
 
     is_compile_time = False
     column_key: tuple[bool, str] | None = None
+    effective_subcolumn: str | None = None
     if dynamo_compile_column_us:
-        # We're standardizing on microseconds for dynamo_compile timings.
-        if not dynamo_compile_column_us.endswith("_us"):
-            raise AssertionError(
-                f"dynamo_compile_column_us must end with '_us', got {dynamo_compile_column_us!r}"
-            )
-
         metrics_context = get_metrics_context()
         is_compile_time = metrics_context.in_progress() or (
             torch._guards.CompileContext.current_compile_id() is not None
@@ -876,7 +889,18 @@ def dynamo_timed(
             if column_depths is None:
                 column_depths = {}
                 _dynamo_timed_tls.column_depths = column_depths
-            column_depths[column_key] = column_depths.get(column_key, 0) + 1
+            prev_column_depth = column_depths.get(column_key, 0)
+            column_depths[column_key] = prev_column_depth + 1
+
+            column_subcolumns: dict[tuple[bool, str], str | None] | None = getattr(
+                _dynamo_timed_tls, "column_subcolumns", None
+            )
+            if column_subcolumns is None:
+                column_subcolumns = {}
+                _dynamo_timed_tls.column_subcolumns = column_subcolumns
+            if prev_column_depth == 0:
+                column_subcolumns[column_key] = dynamo_compile_subcolumn_us
+            effective_subcolumn = column_subcolumns.get(column_key)
 
         # The corresponding WaitCounters that we bump for all overheads
         if _dynamo_timed_tls.depth == 1:
@@ -886,6 +910,10 @@ def dynamo_timed(
                 cx_mgrs.append(_WaitCounter(runtime_wc).guard())
 
     try:
+        if effective_subcolumn is not None:
+            chromium_log.add_event_data(
+                event_name, dynamo_compile_subcolumn_us=effective_subcolumn
+            )
         with contextlib.ExitStack() as stack:
             for cx in cx_mgrs:
                 stack.enter_context(cx)
@@ -916,11 +944,15 @@ def dynamo_timed(
             is_outer_event = _dynamo_timed_tls.depth == 0
 
             is_outer_column_event = False
+            outer_subcolumn: str | None = None
             if column_key is not None:
                 column_depths = _dynamo_timed_tls.column_depths
                 remaining_column_depth = column_depths[column_key] - 1
                 if remaining_column_depth == 0:
                     del column_depths[column_key]
+                    outer_subcolumn = _dynamo_timed_tls.column_subcolumns.pop(
+                        column_key, None
+                    )
                     is_outer_column_event = True
                 else:
                     column_depths[column_key] = remaining_column_depth
@@ -931,12 +963,16 @@ def dynamo_timed(
                 if metrics_context.in_progress():
                     if is_outer_column_event:
                         metrics_context.increment(dynamo_compile_column_us, duration_us)
+                        if outer_subcolumn is not None:
+                            metrics_context.increment(outer_subcolumn, duration_us)
                     if is_outer_event:
                         metrics_context.increment("duration_us", duration_us)
             else:
                 runtime_context = get_runtime_metrics_context()
                 if is_outer_column_event:
                     runtime_context.increment(dynamo_compile_column_us, duration_us)
+                    if outer_subcolumn is not None:
+                        runtime_context.increment(outer_subcolumn, duration_us)
                 if is_outer_event:
                     extra: dict[str, object] = {
                         "compile_id": compile_id,
@@ -1795,6 +1831,10 @@ class CompilationMetrics:
     triton_version: str | None = None
     feature_usage: dict[str, bool] | None = None
     compile_time_autotune_time_us: int | None = None
+    compile_time_autotune_template_time_us: int | None = None
+    compile_time_autotune_combo_time_us: int | None = None
+    compile_time_autotune_fusion_time_us: int | None = None
+    compile_time_autotune_triton_time_us: int | None = None
     is_runtime: bool | None = False
     gc_time_us: int | None = None
     tensorify_float_attempt: bool | None = None

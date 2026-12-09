@@ -8056,6 +8056,7 @@ class Scheduler:
             "benchmark_fused_nodes",
             log_pt2_compile_event=True,
             dynamo_compile_column_us="compile_time_autotune_time_us",
+            dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
         ):
             return backend.benchmark_fused_nodes(nodes)
 
@@ -8091,6 +8092,7 @@ class Scheduler:
             "benchmark_codegened_module",
             log_pt2_compile_event=True,
             dynamo_compile_column_us="compile_time_autotune_time_us",
+            dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
         ):
             return backend.benchmark_codegened_module(module)
 
@@ -8304,6 +8306,7 @@ class Scheduler:
         with dynamo_timed(
             "compile_benchmark_kernel",
             dynamo_compile_column_us="compile_time_autotune_time_us",
+            dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
         ):
             src_code = self.generate_kernel_code_from_nodes(
                 nodes, benchmark_kernel=True, hint_override=hint_override
@@ -8348,6 +8351,7 @@ class Scheduler:
                     "benchmark_kernel_precompiling",
                     log_pt2_compile_event=True,
                     dynamo_compile_column_us="compile_time_autotune_time_us",
+                    dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
                 ):
                     if future is not None:
                         future.result()
@@ -8729,6 +8733,7 @@ class Scheduler:
                                     "benchmark_kernel_precompiling",
                                     log_pt2_compile_event=True,
                                     dynamo_compile_column_us="compile_time_autotune_time_us",
+                                    dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
                                 ):
                                     future.result()
                         except Exception as e:
@@ -8945,6 +8950,7 @@ class Scheduler:
                                 "benchmark_kernel_precompiling",
                                 log_pt2_compile_event=True,
                                 dynamo_compile_column_us="compile_time_autotune_time_us",
+                                dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
                             ):
                                 res = future.result()
                         elif not benchmark_template_fusion:
@@ -8954,6 +8960,7 @@ class Scheduler:
                                     "benchmark_kernel_precompiling",
                                     log_pt2_compile_event=True,
                                     dynamo_compile_column_us="compile_time_autotune_time_us",
+                                    dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
                                 ):
                                     res.precompile()
                             else:
@@ -9093,6 +9100,7 @@ class Scheduler:
                             "benchmark_kernel_precompiling",
                             log_pt2_compile_event=True,
                             dynamo_compile_column_us="compile_time_autotune_time_us",
+                            dynamo_compile_subcolumn_us="compile_time_autotune_fusion_time_us",
                         ):
                             for fut in futs:
                                 fut.result()
@@ -14275,6 +14283,7 @@ class Scheduler:
             "benchmark_combo_kernel",
             log_pt2_compile_event=True,
             dynamo_compile_column_us="compile_time_autotune_time_us",
+            dynamo_compile_subcolumn_us="compile_time_autotune_combo_time_us",
         ):
             return backend.benchmark_combo_kernel(node_list, node_benchmark_results)
 
@@ -14297,50 +14306,71 @@ class Scheduler:
         if device is None:
             raise AssertionError("expected device to be set")
 
-        ms1, path1_list = 0.0, []
-        node_benchmark_results = {}
-        # Submit cache misses to the compile pool before benchmarking any subkernel.
-        # Triton's frontend holds the GIL, so compiles only overlap across processes.
-        compiled = [
-            self.compile_kernel(snode.get_nodes(), skip_if_perf_cached=True)
-            for snode in subkernel_nodes
-        ]
+        with dynamo_timed(
+            "speedup_by_combo_kernel",
+            log_pt2_compile_event=True,
+            dynamo_compile_column_us="compile_time_autotune_time_us",
+            dynamo_compile_subcolumn_us="compile_time_autotune_combo_time_us",
+        ):
+            ms1, path1_list = 0.0, []
+            node_benchmark_results = {}
+            # Submit cache misses to the compile pool before benchmarking any subkernel.
+            # Triton's frontend holds the GIL, so compiles only overlap across processes.
+            compiled = [
+                self.compile_kernel(snode.get_nodes(), skip_if_perf_cached=True)
+                for snode in subkernel_nodes
+            ]
 
-        for i, (snode, (future, mod)) in enumerate(zip(subkernel_nodes, compiled)):
-            node_list = snode.get_nodes()
-            # We can not accurately benchmark kernel using atomic_add
-            # due to how we generate random integer inputs.
-            if self._any_atomic_add(node_list):
-                fusion_log.debug(
-                    "ComboKernel: benchmarking may not accurate due to atomic_add"
-                )
-
-            if future is not None:
-                try:
-                    with dynamo_timed(
-                        "benchmark_kernel_precompiling",
-                        log_pt2_compile_event=True,
-                        dynamo_compile_column_us="compile_time_autotune_time_us",
-                    ):
-                        future.result()
-                except Exception:
-                    # The benchmark below recompiles in-process and scores a failure as
-                    # inf; deciding here would make the verdict depend on the pool.
+            for i, (snode, (future, mod)) in enumerate(zip(subkernel_nodes, compiled)):
+                node_list = snode.get_nodes()
+                # We can not accurately benchmark kernel using atomic_add
+                # due to how we generate random integer inputs.
+                if self._any_atomic_add(node_list):
                     fusion_log.debug(
-                        "ComboKernel benchmark: %d-th subkernel failed in the pool",
-                        i,
-                        exc_info=True,
+                        "ComboKernel: benchmarking may not accurate due to atomic_add"
                     )
+
+                if future is not None:
+                    try:
+                        with dynamo_timed(
+                            "benchmark_kernel_precompiling",
+                            log_pt2_compile_event=True,
+                            dynamo_compile_column_us="compile_time_autotune_time_us",
+                            dynamo_compile_subcolumn_us="compile_time_autotune_combo_time_us",
+                        ):
+                            future.result()
+                    except Exception:
+                        # The benchmark below recompiles in-process and scores a failure as
+                        # inf; deciding here would make the verdict depend on the pool.
+                        fusion_log.debug(
+                            "ComboKernel benchmark: %d-th subkernel failed in the pool",
+                            i,
+                            exc_info=True,
+                        )
+
+                try:
+                    ms, path = self.benchmark_codegened_module(mod, device)
+                    node_benchmark_results[snode] = (ms, path)
+                    if math.isinf(ms):
+                        fusion_log.debug(
+                            "ComboKernel benchmark: register spilling of %d-th subkernel",
+                            i,
+                        )
+                        return False
+                except Exception as e:
+                    if not _is_loop_carried_compile_error(e):
+                        raise
+                    fusion_log.debug(
+                        "ComboKernel benchmark: return True because of loop-carried variable"
+                    )
+                    return True  # allow fusion
+                ms1 += ms
+                path1_list.append(path)
 
             try:
-                ms, path = self.benchmark_codegened_module(mod, device)
-                node_benchmark_results[snode] = (ms, path)
-                if math.isinf(ms):
-                    fusion_log.debug(
-                        "ComboKernel benchmark: register spilling of %d-th subkernel",
-                        i,
-                    )
-                    return False
+                ms2, ms2_clone, _path2_list = self.benchmark_combo_kernel(
+                    subkernel_nodes, node_benchmark_results
+                )
             except Exception as e:
                 if not _is_loop_carried_compile_error(e):
                     raise
@@ -14348,36 +14378,22 @@ class Scheduler:
                     "ComboKernel benchmark: return True because of loop-carried variable"
                 )
                 return True  # allow fusion
-            ms1 += ms
-            path1_list.append(path)
 
-        try:
-            ms2, ms2_clone, _path2_list = self.benchmark_combo_kernel(
-                subkernel_nodes, node_benchmark_results
-            )
-        except Exception as e:
-            if not _is_loop_carried_compile_error(e):
-                raise
-            fusion_log.debug(
-                "ComboKernel benchmark: return True because of loop-carried variable"
-            )
-            return True  # allow fusion
-
-        # small kernels are very likely to have speedup but hard to benchmark. So we skip benchmarking.
-        small_kernel = ms2 - ms2_clone < 0.3 or ms1 < 0.3
-        if fusion_log.isEnabledFor(logging.DEBUG):
-            if ms1 > ms2 or small_kernel:
-                fusion_log.debug(
-                    "can fuse (benchmark): fusing causes %sx speedup",
-                    green_text(f"{ms1 / ms2:.3f}"),
-                )
-            else:
-                fusion_log.debug(
-                    "cannot fuse (benchmark): fusing causes %sx slowdown",
-                    red_text(f"{ms1 / ms2:.3f}"),
-                )
-        # ms1 returned by benchmark_codegened_module discounted clone time
-        return ms2 - ms2_clone < ms1 or small_kernel
+            # small kernels are very likely to have speedup but hard to benchmark. So we skip benchmarking.
+            small_kernel = ms2 - ms2_clone < 0.3 or ms1 < 0.3
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                if ms1 > ms2 or small_kernel:
+                    fusion_log.debug(
+                        "can fuse (benchmark): fusing causes %sx speedup",
+                        green_text(f"{ms1 / ms2:.3f}"),
+                    )
+                else:
+                    fusion_log.debug(
+                        "cannot fuse (benchmark): fusing causes %sx slowdown",
+                        red_text(f"{ms1 / ms2:.3f}"),
+                    )
+            # ms1 returned by benchmark_codegened_module discounted clone time
+            return ms2 - ms2_clone < ms1 or small_kernel
 
     def get_buffer_layout(self, buf_name: str) -> ir.Layout:
         buf = self.name_to_buf[buf_name]
