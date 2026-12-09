@@ -88,6 +88,7 @@ inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = 
     "aten._scaled_grouped_mm.default": {"since": "TORCH_VERSION_2_10_0"},
     "aten._scaled_mm.out": {},
     "aten._segment_reduce_backward.default": {},
+    "aten._sparse_semi_structured_mm.default": {"since": "TORCH_VERSION_2_17_0"},
     "aten._thnn_fused_lstm_cell.default": {},
     "aten._to_sparse.default": {},
     "aten._trilinear.default": {},
