@@ -76,9 +76,9 @@ def gather(tensor, dst=0, group=group.WORLD):
     if torch.compiler.is_compiling():
         _not_supported_under_compile(
             "gather",
-            suggestion="torch.distributed.functional_collectives.all_gather_single",
+            suggestion="torch.distributed.functional_collectives.gather",
         )
-    _deprecated("gather", "torch.distributed.functional_collectives.all_gather_single")
+    _deprecated("gather", "torch.distributed.functional_collectives.gather")
     return _Gather.apply(dst, group, tensor)
 
 
@@ -102,9 +102,9 @@ def scatter(tensors, src=0, group=group.WORLD):
     if torch.compiler.is_compiling():
         _not_supported_under_compile(
             "scatter",
-            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+            suggestion="torch.distributed.functional_collectives.scatter",
         )
-    _deprecated("scatter", "torch.distributed.functional_collectives.all_to_all_single")
+    _deprecated("scatter", "torch.distributed.functional_collectives.scatter")
     return _Scatter.apply(src, group, *tensors)
 
 
@@ -133,9 +133,9 @@ def reduce(tensor, dst, op=ReduceOp.SUM, group=group.WORLD):
     """
     if torch.compiler.is_compiling():
         _not_supported_under_compile(
-            "reduce", suggestion="torch.distributed.functional_collectives.all_reduce"
+            "reduce", suggestion="torch.distributed.functional_collectives.reduce"
         )
-    _deprecated("reduce", "torch.distributed.functional_collectives.all_reduce")
+    _deprecated("reduce", "torch.distributed.functional_collectives.reduce")
     return _Reduce.apply(dst, op, group, tensor)
 
 

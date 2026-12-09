@@ -3043,7 +3043,7 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "reduce",
-            suggestion="torch.distributed.functional_collectives.all_reduce",
+            suggestion="torch.distributed.functional_collectives.reduce",
         )
 
     def test_nn_functional_gather_unsupported(self):
@@ -3057,7 +3057,7 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "gather",
-            suggestion="torch.distributed.functional_collectives.all_gather_single",
+            suggestion="torch.distributed.functional_collectives.gather",
         )
 
     def test_nn_functional_scatter_unsupported(self):
@@ -3071,7 +3071,7 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "scatter",
-            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+            suggestion="torch.distributed.functional_collectives.scatter",
         )
 
     def test_nn_functional_all_to_all_unsupported(self):

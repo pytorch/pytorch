@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import inspect
 import pickle
 import subprocess
 import sys
@@ -359,11 +360,49 @@ class TestPublicAPI(TestCase):
     def test_public_module(self):
         import torch.distributed.functional_collectives as funcol
 
+        for name in ("reduce", "gather", "scatter"):
+            self.assertIn(name, funcol.__all__)
+
         for name in funcol.__all__:
             obj = getattr(funcol, name)
             self.assertIs(obj, getattr(ft_c, name))
             self.assertEqual(obj.__module__, funcol.__name__)
             self.assertIs(pickle.loads(pickle.dumps(obj)), obj)
+
+    def test_no_unexported_public_collectives(self):
+        import torch.distributed.functional_collectives as funcol
+
+        # Deprecated aliases and internal helpers that intentionally stay private
+        # on torch.distributed._functional_collectives.
+        known_private_or_deprecated = {
+            "all_gather_into_tensor_coalesced",
+            "all_gather_single_autograd",
+            "all_gather_tensor",
+            "all_gather_tensor_autograd",
+            "all_to_all_single_autograd",
+            "allow_inflight_collective_as_graph_input_ctx",
+            "reduce_scatter_single_autograd",
+            "reduce_scatter_tensor",
+            "reduce_scatter_tensor_autograd",
+            "reduce_scatter_tensor_coalesced",
+        }
+        internal_suffixes = ("_backward", "_setup_context", "_inplace")
+        defined = {
+            name
+            for name, obj in inspect.getmembers(ft_c)
+            if not name.startswith("_")
+            and (inspect.isfunction(obj) or inspect.isclass(obj))
+            and getattr(obj, "__module__", None) in (ft_c.__name__, funcol.__name__)
+            and not name.endswith(internal_suffixes)
+        }
+        unexported = sorted(defined - set(funcol.__all__) - known_private_or_deprecated)
+        self.assertEqual(
+            unexported,
+            [],
+            "New non-underscored APIs in torch.distributed._functional_collectives "
+            "must be exported in torch.distributed.functional_collectives.__all__ "
+            "(or prefixed with '_' if internal).",
+        )
 
     def test_private_import_loads_public_module(self):
         # FX codegen resolves functions by their __module__ path.
