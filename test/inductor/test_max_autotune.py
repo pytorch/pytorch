@@ -35,6 +35,7 @@ from torch._inductor.autotune_process import (
     _TestBenchmarkRequest,
     _TestCodeCacheBenchmarkRequest,
     _TestEnvBenchmarkRequest,
+    _visible_devices_env_vars,
     AsyncAutotuner,
     AutotuneProcessPool,
     ExternKernelBenchmarkRequest,
@@ -43,6 +44,7 @@ from torch._inductor.autotune_process import (
     TritonBenchmarkRequest,
     TuningProcess,
     TuningProcessPool,
+    TuningThreadPool,
     use_pipelined_autotuning,
 )
 from torch._inductor.codegen.common import WorkspaceArg
@@ -5761,7 +5763,7 @@ class _TestTritonTemplateCaller(TritonTemplateCaller):
 
 
 class TestTuningProcess(TestCase):
-    def check_healthy(self, p: TuningProcess, device: int | None = None):
+    def check_healthy(self, p: TuningProcess, device: int | str | None = None):
         result = random.random()
         bmreq = _TestBenchmarkRequest(result, device=device)
         p.put(bmreq.benchmark)
@@ -5815,6 +5817,133 @@ class TestTuningProcess(TestCase):
             p = TuningProcess(device)
             self.check_healthy(p, device=device)
             p.shutdown()
+
+    def test_rocm_subprocess_sees_its_device_through_hip_visible_devices(self):
+        # HIP reads CUDA_VISIBLE_DEVICES only when HIP_VISIBLE_DEVICES is unset.
+        parent_env = {
+            "HIP_VISIBLE_DEVICES": "4,5,6,7",
+            "CUDA_VISIBLE_DEVICES": "4,5,6,7",
+        }
+        with (
+            mock.patch.object(torch.version, "hip", "7.0"),
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.dict(os.environ, parent_env),
+        ):
+            p = TuningProcess(5)
+        try:
+            for env_var in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+                p.put(_TestEnvBenchmarkRequest(env_var).benchmark)
+                self.assertEqual(p.get(), "5")
+        finally:
+            p.shutdown()
+
+    def test_cuda_subprocess_leaves_hip_visible_devices_alone(self):
+        with (
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.dict(os.environ, {"HIP_VISIBLE_DEVICES": "4,5"}),
+        ):
+            p = TuningProcess(1)
+        try:
+            p.put(_TestEnvBenchmarkRequest("HIP_VISIBLE_DEVICES").benchmark)
+            self.assertEqual(p.get(), "4,5")
+            p.put(_TestEnvBenchmarkRequest("CUDA_VISIBLE_DEVICES").benchmark)
+            self.assertEqual(p.get(), "1")
+        finally:
+            p.shutdown()
+
+    def test_rocm_subprocess_inherits_rocr_visible_devices(self):
+        # HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES index the devices it leaves.
+        with (
+            mock.patch.object(torch.version, "hip", "7.0"),
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "2,3"}),
+        ):
+            os.environ.pop("HIP_VISIBLE_DEVICES", None)
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            p = TuningProcess(1)
+        try:
+            for env_var, expected in (
+                ("ROCR_VISIBLE_DEVICES", "2,3"),
+                ("HIP_VISIBLE_DEVICES", "1"),
+                ("CUDA_VISIBLE_DEVICES", "1"),
+            ):
+                with self.subTest(env_var=env_var):
+                    p.put(_TestEnvBenchmarkRequest(env_var).benchmark)
+                    self.assertEqual(p.get(), expected)
+        finally:
+            p.shutdown()
+
+    @config.patch({"autotune_multi_device": True})
+    def test_subprocess_with_uuid_visible_devices_gets_one_uuid(self):
+        uuids = ["GPU-1a2b", "GPU-3c4d"]
+        for hip, env_var in (
+            (None, "CUDA_VISIBLE_DEVICES"),
+            ("7.0", "HIP_VISIBLE_DEVICES"),
+        ):
+            with self.subTest(env_var=env_var):
+                with (
+                    mock.patch(
+                        "torch._inductor.autotune_process.get_interface_for_device"
+                    ) as get_interface_mock,
+                    mock.patch(
+                        "torch._inductor.autotune_process.get_gpu_type",
+                        return_value="cuda",
+                    ),
+                    mock.patch.object(torch.version, "hip", hip),
+                    mock.patch.dict(os.environ, {env_var: ",".join(uuids)}),
+                ):
+                    os.environ.pop("ROCR_VISIBLE_DEVICES", None)
+                    if hip is None:
+                        os.environ.pop("HIP_VISIBLE_DEVICES", None)
+                    get_interface_mock.return_value.device_count.return_value = 2
+                    devices = TuningProcessPool.get_device_list()
+                    procs = [TuningProcess(device) for device in devices]
+                try:
+                    for p, expected_uuid in zip(procs, uuids):
+                        p.put(_TestEnvBenchmarkRequest(env_var).benchmark)
+                        self.assertEqual(p.get(), expected_uuid)
+                    self.assertEqual(devices, uuids)
+                finally:
+                    for p in procs:
+                        p.shutdown()
+
+    @unittest.skipIf(GPU_TYPE != "cuda", "CUDA/ROCm UUID test")
+    @config.patch({"autotune_multi_device": True})
+    def test_subprocess_with_host_gpu_uuids_sees_one_device(self):
+        raw_uuids = (
+            torch.cuda._raw_device_uuid_amdsmi()
+            if torch.version.hip
+            else torch.cuda._raw_device_uuid_nvml()
+        )
+        if not raw_uuids:
+            self.skipTest("NVML/amdsmi UUID discovery unavailable")
+        count = torch.cuda.device_count()
+        if count == 0 or len(raw_uuids) != count:
+            self.skipTest("Visible devices already restricted by parent environment")
+        uuids = [f"GPU-{u}" for u in raw_uuids] if torch.version.hip else raw_uuids
+        env_var = "HIP_VISIBLE_DEVICES" if torch.version.hip else "CUDA_VISIBLE_DEVICES"
+        with mock.patch.dict(os.environ, {env_var: ",".join(uuids)}):
+            if not torch.version.hip:
+                os.environ.pop("HIP_VISIBLE_DEVICES", None)
+            devices = TuningProcessPool.get_device_list()
+            procs = [TuningProcess(device) for device in devices]
+        try:
+            for p in procs:
+                # Ask the CUDA/HIP runtime: torch.cuda.device_count() in a child that
+                # has not initialized CUDA only re-parses the env var through NVML/amdsmi.
+                p.put(torch._C._cuda_getDeviceCount)
+                self.assertEqual(p.get(), 1)
+            self.assertEqual(devices, uuids)
+        finally:
+            for p in procs:
+                p.shutdown()
 
 
 class TestTuningProcessPool(TestCase):
@@ -5984,8 +6113,12 @@ class TestTuningProcessPool(TestCase):
         # visible devices env var
         # is already set in the environment); use a subset of the available devices
         # to ensure only the subset are visible to the sub-processes.
-        visible_devices_env_var = get_visible_devices_env_var(GPU_TYPE)
-        if visible_devices_env_var in os.environ:
+        # Narrow the variable get_device_list reads first (HIP_VISIBLE_DEVICES on ROCm).
+        env_vars = _visible_devices_env_vars(GPU_TYPE)
+        visible_devices_env_var = next(
+            (v for v in env_vars if os.environ.get(v)), env_vars[0]
+        )
+        if os.environ.get(visible_devices_env_var):
             visible_devices = os.environ[visible_devices_env_var].split(",")
         else:
             device_interface = get_interface_for_device(GPU_TYPE)
@@ -6021,8 +6154,164 @@ class TestTuningProcessPool(TestCase):
             ) as get_interface_mock,
             unittest.mock.patch.dict(os.environ, {env_var: env_value}, clear=False),
         ):
+            os.environ.pop("HIP_VISIBLE_DEVICES", None)
             get_interface_mock.return_value.device_count.return_value = 4
             self.assertEqual(TuningProcessPool.get_device_list(), [1, 3])
+
+    @config.patch({"autotune_multi_device": True})
+    def test_get_device_list_prefers_hip_visible_devices_on_rocm(self):
+        env = {"HIP_VISIBLE_DEVICES": "2,3", "CUDA_VISIBLE_DEVICES": "0,1,2,3"}
+        with (
+            mock.patch(
+                "torch._inductor.autotune_process.get_interface_for_device"
+            ) as get_interface_mock,
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.object(torch.version, "hip", "7.0"),
+            unittest.mock.patch.dict(os.environ, env, clear=False),
+        ):
+            get_interface_mock.return_value.device_count.return_value = 2
+            self.assertEqual(TuningProcessPool.get_device_list(), [2, 3])
+
+    @config.patch({"autotune_multi_device": True})
+    def test_get_device_list_skips_empty_hip_visible_devices_on_rocm(self):
+        env = {"HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": "0,1"}
+        with (
+            mock.patch(
+                "torch._inductor.autotune_process.get_interface_for_device"
+            ) as get_interface_mock,
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.object(torch.version, "hip", "7.0"),
+            unittest.mock.patch.dict(os.environ, env, clear=False),
+        ):
+            get_interface_mock.return_value.device_count.return_value = 2
+            self.assertEqual(TuningProcessPool.get_device_list(), [0, 1])
+
+    @config.patch({"autotune_multi_device": True})
+    def test_get_device_list_with_only_rocr_visible_devices(self):
+        with (
+            mock.patch(
+                "torch._inductor.autotune_process.get_interface_for_device"
+            ) as get_interface_mock,
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.object(torch.version, "hip", "7.0"),
+            unittest.mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "2,3"}),
+        ):
+            os.environ.pop("HIP_VISIBLE_DEVICES", None)
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            get_interface_mock.return_value.device_count.return_value = 2
+            self.assertEqual(TuningProcessPool.get_device_list(), [0, 1])
+
+    @config.patch({"autotune_multi_device": True})
+    def test_get_device_list_with_device_uuids(self):
+        for hip, env_var, uuids in (
+            ("7.0", "HIP_VISIBLE_DEVICES", ["GPU-1a2b", "GPU-3c4d"]),
+            (None, "CUDA_VISIBLE_DEVICES", ["GPU-1a2b", "GPU-3c4d"]),
+            # CUDA enumerates one MIG device per process.
+            (None, "CUDA_VISIBLE_DEVICES", ["MIG-1a2b"]),
+        ):
+            with (
+                self.subTest(env_var=env_var, uuids=uuids),
+                mock.patch(
+                    "torch._inductor.autotune_process.get_interface_for_device"
+                ) as get_interface_mock,
+                mock.patch(
+                    "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+                ),
+                mock.patch.object(torch.version, "hip", hip),
+                unittest.mock.patch.dict(
+                    os.environ, {env_var: ",".join(uuids)}, clear=False
+                ),
+            ):
+                if hip is None:
+                    os.environ.pop("HIP_VISIBLE_DEVICES", None)
+                get_interface_mock.return_value.device_count.return_value = len(uuids)
+                self.assertEqual(TuningProcessPool.get_device_list(), uuids)
+                pool = TuningThreadPool()
+                try:
+                    self.assertEqual(pool.devices, list(range(len(uuids))))
+                finally:
+                    pool.shutdown()
+
+    @config.patch({"autotune_multi_device": True})
+    def test_get_device_list_rejects_invalid_visible_devices(self):
+        for gpu_type, hip, env_var, value in (
+            ("cuda", "7.0", "HIP_VISIBLE_DEVICES", "foo,bar"),
+            ("cuda", "7.0", "HIP_VISIBLE_DEVICES", "GPU-1a2b,0"),
+            ("cuda", "7.0", "HIP_VISIBLE_DEVICES", "MIG-1a2b"),
+            ("cuda", None, "CUDA_VISIBLE_DEVICES", "GPU-"),
+            # The driver stops at the first entry without the prefix.
+            ("cuda", None, "CUDA_VISIBLE_DEVICES", "GPU-1a2b, GPU-3c4d"),
+            ("xpu", None, "ZE_AFFINITY_MASK", "0.0,0.1"),
+        ):
+            with (
+                self.subTest(env_var=env_var, value=value),
+                mock.patch(
+                    "torch._inductor.autotune_process.get_interface_for_device"
+                ) as get_interface_mock,
+                mock.patch(
+                    "torch._inductor.autotune_process.get_gpu_type",
+                    return_value=gpu_type,
+                ),
+                mock.patch.object(torch.version, "hip", hip),
+                unittest.mock.patch.dict(os.environ, {env_var: value}, clear=False),
+            ):
+                get_interface_mock.return_value.device_count.return_value = 2
+                with self.assertRaisesRegex(
+                    ValueError, "does not list device indices or GPU UUIDs"
+                ):
+                    TuningProcessPool.get_device_list()
+
+    @config.patch({"autotune_multi_device": True})
+    def test_thread_pool_devices_are_ordinals_in_this_process(self):
+        env = {"HIP_VISIBLE_DEVICES": "4,5"}
+        with (
+            mock.patch(
+                "torch._inductor.autotune_process.get_interface_for_device"
+            ) as get_interface_mock,
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type", return_value="cuda"
+            ),
+            mock.patch.object(torch.version, "hip", "7.0"),
+            unittest.mock.patch.dict(os.environ, env, clear=False),
+        ):
+            get_interface_mock.return_value.device_count.return_value = 2
+            self.assertEqual(TuningProcessPool.get_device_list(), [4, 5])
+            pool = TuningThreadPool()
+            try:
+                self.assertEqual(pool.devices, [0, 1])
+            finally:
+                pool.shutdown()
+
+    @config.patch({"autotune_multi_device": True})
+    def test_thread_pool_ignores_visible_devices_values(self):
+        for gpu_type, hip, env in (
+            ("xpu", None, {"ZE_AFFINITY_MASK": "0.0,0.1"}),
+            ("cuda", "7.0", {"HIP_VISIBLE_DEVICES": "GPU-1a2b,GPU-3c4d"}),
+        ):
+            with (
+                self.subTest(env=env),
+                mock.patch(
+                    "torch._inductor.autotune_process.get_interface_for_device"
+                ) as get_interface_mock,
+                mock.patch(
+                    "torch._inductor.autotune_process.get_gpu_type",
+                    return_value=gpu_type,
+                ),
+                mock.patch.object(torch.version, "hip", hip),
+                unittest.mock.patch.dict(os.environ, env, clear=False),
+            ):
+                get_interface_mock.return_value.device_count.return_value = 2
+                pool = TuningThreadPool()
+                try:
+                    self.assertEqual(pool.devices, [0, 1])
+                finally:
+                    pool.shutdown()
 
     def test_add_feedback_saver(self):
         """Test that add_feedback_saver correctly adds feedback functions."""

@@ -133,7 +133,8 @@ def _freeze(
     aot_example_inputs = [example_inputs[ind] for ind in preserved_arg_indices]
     freezing_passes(aot_autograd_gm, aot_example_inputs)
 
-    constant_fold(aot_autograd_gm)
+    keep_cheap_widenings = not config.aot_inductor.use_runtime_constant_folding
+    constant_fold(aot_autograd_gm, keep_cheap_widenings=keep_cheap_widenings)
     # invalidate nn Modules
     if config.freezing_discard_parameters:
         invalidate_eager_modules()
