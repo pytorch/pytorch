@@ -1,0 +1,77 @@
+# Owner(s): ["module: ci"]
+name: Issue Triage Backfill
+
+on:
+  schedule:
+    - cron: "37 14 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only print the issues that would be triaged"
+        type: boolean
+        default: true
+
+concurrency:
+  group: issue-triage-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    if: github.repository == 'pytorch/pytorch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      issues: read
+
+    steps:
+      - name: Dispatch triage for missed issues
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          GH_TOKEN: ${{ github.token }}
+          SEARCH_QUERY: >-
+            is:issue is:open
+            -label:fx
+            -label:"oncall: distributed checkpointing"
+            -label:"oncall: export"
+            -label:"oncall: cpu inductor"
+            -label:"oncall: fx"
+            -label:"ci: sev"
+            -label:"oncall: jit"
+            -label:caffe2
+            -label:"oncall: quantization"
+            -label:"oncall: java"
+            -label:"oncall: distributed"
+            -label:"oncall: visualization"
+            -label:"oncall: mobile"
+            -label:"triage review"
+            -label:triaged
+            -label:bot-triaged
+            -label:"no automated triage"
+            -label:NNC
+            -label:"oncall: package/deploy"
+            -label:"oncall: profiler"
+            -label:"oncall: pt2"
+            -label:"oncall: releng"
+            updated:>=2019-04-02
+            sort:updated-desc
+        run: |
+          cutoff=$(date -u --date="1 hour ago" "+%Y-%m-%dT%H:%M:%SZ")
+          results=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+            --search "$SEARCH_QUERY created:<$cutoff" --limit 1000 --json number,labels)
+          issues=$(jq -r '[.[] | select(all(.labels[]; .name | ascii_downcase | startswith("oncall:") | not))][:20][].number' <<< "$results")
+          if [[ $(jq 'length' <<< "$results") == 1000 ]]; then
+            echo "::notice::Reached GitHub's search limit; some older matches may not have been scanned."
+          fi
+
+          rc=0
+          for issue in $issues; do
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "Would dispatch triage for #$issue"
+            else
+              gh workflow run issue-triage-pi.yml --repo "$GITHUB_REPOSITORY" --ref main \
+                -f issues="$issue" -f mode=apply || rc=1
+            fi
+          done
+          exit "$rc"
