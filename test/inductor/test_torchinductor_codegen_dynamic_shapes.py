@@ -124,6 +124,10 @@ test_failures = {
     #
     "test_pdl_mutation_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
     "test_pdl_template_and_delay_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
+    # dynamic shapes do not fold the final reduction into a mix order reduction
+    "test_pdl_kernel_after_folded_reduction_waits_dynamic_shapes": TestFailure(
+        ("cuda",)
+    ),
     #
     # A symbolic rnumel defeats should_use_persistent_reduction for BOTH halves
     # of the model, so the parent stops emitting triton_per_ and the
@@ -169,6 +173,10 @@ test_failures = {
         ("cpu",), is_skip=True
     ),
     "test_view_as_complex_non_contiguous_dynamic_shapes": TestFailure(("cpu",)),
+    # all dims are size 1, so there is no symbolic loop bound
+    "test_index_put_duplicate_indices_single_element_dynamic_shapes": TestFailure(
+        ("cpu",)
+    ),
     # XPU always convert conv1d to conv2d and can not match the expected codegen result.
     "test_conv1d_depthwise_dynamic_shapes": TestFailure(("xpu",), is_skip=True),
     "test_arange1_dynamic_shapes": TestFailure(("cpu",)),
@@ -215,6 +223,7 @@ test_failures = {
     "test_flip_cat_dynamic_shapes": TestFailure(("cpu",)),
     "test_flip_zero_dim_dynamic_shapes": TestFailure(("cpu",)),
     "test_flip_zero_dim_backward_dynamic_shapes": TestFailure(("cpu",)),
+    "test_scatter_empty_index_scalar_dynamic_shapes": TestFailure(("cpu",)),
     "test_pad_single_dynamic_shapes": TestFailure(("cpu",)),
     "test_slice_scatter_dtype_consistency_dynamic_shapes": TestFailure(
         (
@@ -249,17 +258,12 @@ test_failures = {
         ("cpu", "cuda", "xpu")
     ),
     "test_adaptive_max_pool2d2_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
-    # XPU falls back max_pool2d_with_indices_backward to ATen eager (see
-    # torch/_decomp/decompositions.py), so no Triton kernel is generated.
-    "test_max_pool2d_with_indices_backward_dynamic_shapes": TestFailure(("xpu",)),
+    # Unsupported XPU configurations still fall back to ATen eager, so no
+    # Triton kernel is generated.
     "test_max_pool2d_with_indices_backward2_dynamic_shapes": TestFailure(("xpu",)),
-    "test_max_pool2d_with_indices_backward3_dynamic_shapes": TestFailure(("xpu",)),
     "test_max_pool2d_with_indices_backward4_dynamic_shapes": TestFailure(("xpu",)),
     "test_max_pool2d_with_indices_backward5_dynamic_shapes": TestFailure(("xpu",)),
     "test_max_pool2d_with_indices_backward6_dynamic_shapes": TestFailure(("xpu",)),
-    "test_max_pool2d_with_indices_backward_fallback_dynamic_shapes": TestFailure(
-        ("xpu",)
-    ),
     "test_argmax_to_float_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_avg_pool2d7_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_avg_pool2d_backward4_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
@@ -270,7 +274,7 @@ test_failures = {
     "test_compar_dynamic_shapes": TestFailure(("cpu",)),
     "test_complex_from_real_imag_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_const_int32_to_float_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
-    "test_conv_backward_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
+    "test_conv_backward_dynamic_shapes": TestFailure(("cuda", "xpu")),
     "test_conv_functional_bn_fuse_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
     "test_convolution2_dynamic_shapes": TestFailure(("cpu",)),
     "test_cumprod_zero_dim_dynamic_shapes": TestFailure(("cpu",)),

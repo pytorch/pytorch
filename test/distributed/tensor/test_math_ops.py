@@ -2,12 +2,14 @@
 # Owner(s): ["oncall: distributed"]
 
 import copy
+import functools
 import itertools
 from pprint import pformat
 from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
+from torch._decomp import decomposition_table, register_decomposition
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -19,6 +21,7 @@ from torch.distributed.tensor import (
     Shard,
 )
 from torch.distributed.tensor._ops.utils import is_tensor_partial, normalize_dim
+from torch.distributed.tensor._utils import ExplicitRedistributionContext
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
@@ -26,8 +29,23 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
     SequenceParallel,
 )
+from torch.distributed.tensor.placement_types import _StridedShard
+from torch.overrides import TorchFunctionMode
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    ops,
+    skipGPUIf,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_methods_invocations import op_db
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    subtest,
+    TestCase,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -37,9 +55,551 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     skip_unless_torch_gpu,
     with_comms,
 )
+from torch.utils._debug_mode import DebugMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 
 funcol = torch.ops.c10d_functional
+
+
+F = torch.nn.functional
+
+# name -> (spatial_rank, fn); fn returns a tuple whose first element is pooled values.
+POOL_BACKWARD_FNS = {
+    "avg_pool2d": (2, lambda t: (F.avg_pool2d(t, 2),)),
+    "max_pool2d": (2, lambda t: F.max_pool2d(t, 2, return_indices=True)),
+    "adaptive_avg_pool2d": (2, lambda t: (F.adaptive_avg_pool2d(t, (4, 4)),)),
+    "adaptive_max_pool2d": (
+        2,
+        lambda t: F.adaptive_max_pool2d(t, (4, 4), return_indices=True),
+    ),
+    "avg_pool3d": (3, lambda t: (F.avg_pool3d(t, 2),)),
+    "max_pool3d": (3, lambda t: F.max_pool3d(t, 2, return_indices=True)),
+    "adaptive_avg_pool3d": (3, lambda t: (F.adaptive_avg_pool3d(t, (4, 4, 4)),)),
+    "adaptive_max_pool3d": (
+        3,
+        lambda t: F.adaptive_max_pool3d(t, (4, 4, 4), return_indices=True),
+    ),
+}
+
+
+aten = torch.ops.aten
+
+
+def _max_pool_idx(t):
+    pool = F.max_pool2d if t.ndim == 4 else F.max_pool3d
+    return pool(t, 3, 2, return_indices=True)[1]
+
+
+def _adaptive_max_pool_idx(t):
+    if t.ndim == 4:
+        return F.adaptive_max_pool2d(t, (5, 5), return_indices=True)[1]
+    return F.adaptive_max_pool3d(t, (3, 3, 3), return_indices=True)[1]
+
+
+def _fractional_max_pool_idx(t):
+    n = t.ndim - 2
+    samples = torch.rand(*t.shape[:2], n, device=t.device)
+    pool = getattr(F, f"fractional_max_pool{n}d")
+    out_size = t.shape[-1] // 2
+    return pool(t, 3, out_size, _random_samples=samples, return_indices=True)[1]
+
+
+# name -> (spatial_rank, indices fn, backward fn, linear in grad_output).
+# Kernel 3 / stride 2 and the adaptive output sizes make the windows overlap,
+# so the indices contain duplicates.
+POOL_BACKWARD_PARTIAL_FNS = {
+    "avg_pool2d_backward": (
+        2,
+        _max_pool_idx,
+        lambda g, x, i: aten.avg_pool2d_backward(
+            g, x, [3, 3], [2, 2], [0, 0], False, True, None
+        ),
+        True,
+    ),
+    "avg_pool3d_backward": (
+        3,
+        _max_pool_idx,
+        lambda g, x, i: aten.avg_pool3d_backward(
+            g, x, [3, 3, 3], [2, 2, 2], [0, 0, 0], False, True, None
+        ),
+        True,
+    ),
+    "_adaptive_avg_pool2d_backward": (
+        2,
+        _adaptive_max_pool_idx,
+        lambda g, x, i: aten._adaptive_avg_pool2d_backward(g, x),
+        True,
+    ),
+    "_adaptive_avg_pool3d_backward": (
+        3,
+        _adaptive_max_pool_idx,
+        lambda g, x, i: aten._adaptive_avg_pool3d_backward(g, x),
+        True,
+    ),
+    "max_pool2d_with_indices_backward": (
+        2,
+        _max_pool_idx,
+        lambda g, x, i: aten.max_pool2d_with_indices_backward(
+            g, x, [3, 3], [2, 2], [0, 0], [1, 1], False, i
+        ),
+        True,
+    ),
+    "max_pool3d_with_indices_backward": (
+        3,
+        _max_pool_idx,
+        lambda g, x, i: aten.max_pool3d_with_indices_backward(
+            g, x, [3, 3, 3], [2, 2, 2], [0, 0, 0], [1, 1, 1], False, i
+        ),
+        True,
+    ),
+    "adaptive_max_pool2d_backward": (
+        2,
+        _adaptive_max_pool_idx,
+        lambda g, x, i: aten.adaptive_max_pool2d_backward(g, x, i),
+        True,
+    ),
+    "adaptive_max_pool3d_backward": (
+        3,
+        _adaptive_max_pool_idx,
+        lambda g, x, i: aten.adaptive_max_pool3d_backward(g, x, i),
+        True,
+    ),
+    "fractional_max_pool2d_backward": (
+        2,
+        _fractional_max_pool_idx,
+        lambda g, x, i: aten.fractional_max_pool2d_backward(g, x, [3, 3], [8, 8], i),
+        True,
+    ),
+    "fractional_max_pool3d_backward": (
+        3,
+        _fractional_max_pool_idx,
+        lambda g, x, i: aten.fractional_max_pool3d_backward(
+            g, x, [3, 3, 3], [4, 4, 4], i
+        ),
+        True,
+    ),
+    # max_unpool keeps one of the duplicates instead of adding them, so it is
+    # not linear and a Partial input must be reduced first.
+    "max_unpool2d": (
+        2,
+        _max_pool_idx,
+        lambda g, x, i: aten.max_unpool2d(g, i, x.shape[2:]),
+        False,
+    ),
+    "max_unpool3d": (
+        3,
+        _max_pool_idx,
+        lambda g, x, i: aten.max_unpool3d(g, i, x.shape[2:], [2, 2, 2], [0, 0, 0]),
+        False,
+    ),
+}
+
+
+# name -> (input shape with the channel dim set by the test, fn of the input).
+CHANNEL_SHARDED_FNS = {
+    "avg_pool1d": ((2, 0, 8), lambda t: F.avg_pool1d(t, 2)),
+    "max_pool1d": ((2, 0, 8), lambda t: F.max_pool1d(t, 2, return_indices=True)),
+    "adaptive_max_pool1d": ((2, 0, 8), lambda t: F.adaptive_max_pool1d(t, 3)),
+    "fractional_max_pool2d": (
+        (2, 0, 8, 8),
+        lambda t: F.fractional_max_pool2d(
+            t, 2, output_size=4, _random_samples=torch.full_like(t[:, :, 0, :2], 0.5)
+        ),
+    ),
+    "interpolate_nearest": ((2, 0, 4, 4), lambda t: F.interpolate(t, scale_factor=2)),
+    "interpolate_linear": (
+        (2, 0, 4),
+        lambda t: F.interpolate(t, scale_factor=2, mode="linear"),
+    ),
+    "interpolate_bilinear": (
+        (2, 0, 4, 4),
+        lambda t: F.interpolate(t, scale_factor=2, mode="bilinear"),
+    ),
+    "interpolate_trilinear": (
+        (2, 0, 3, 3, 3),
+        lambda t: F.interpolate(t, scale_factor=2, mode="trilinear"),
+    ),
+    "upsample_nearest2d_backward": (
+        (2, 0, 8, 8),
+        lambda g: aten.upsample_nearest2d_backward(g, [8, 8], [2, g.shape[1], 4, 4]),
+    ),
+    "upsample_linear1d_backward": (
+        (2, 0, 8),
+        lambda g: aten.upsample_linear1d_backward(g, [8], [2, g.shape[1], 4], False),
+    ),
+}
+
+
+def _channels_for(layout: str, world_size: int) -> int:
+    """A channel count that torch.chunk splits with an empty or an uneven last shard.
+
+    "empty" leaves the last rank no channels (6 on 4 ranks are split 2, 2, 2,
+    0; on 2 ranks only a single channel does), "uneven" gives it one channel.
+    """
+    if layout == "empty":
+        return 2 * world_size - 2 if world_size > 2 else 1
+    return 2 * world_size - 1
+
+
+BOOL_REDUCTION_OPINFOS = [op for op in op_db if op.name in ("any", "all")]
+
+
+class _AllReduceInputShapeMode(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.shapes: list[torch.Size] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if any(t is DTensor for t in types):
+            return NotImplemented
+        if func == torch.ops._c10d_functional.all_reduce.default:
+            self.shapes.append(args[0].shape)
+        return func(*args, **(kwargs or {}))
+
+
+class _CountTensorAnyMode(TorchFunctionMode):
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func in (torch.Tensor.any, torch.any):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+class _DTensorBoolReductionTestBase(DTensorContinuousTestBase):
+    mesh_shape: tuple[int, ...] | None = None
+    _mesh: DeviceMesh | None = None
+
+    def _get_mesh(self, device):
+        cls = type(self)
+        if cls._mesh is None:
+            shape = self.mesh_shape or (self.world_size,)
+            cls._mesh = init_device_mesh(torch.device(device).type, shape)
+        return cls._mesh
+
+    @classmethod
+    def _cleanup_worker(cls):
+        cls._mesh = None
+
+    def _assert_full_tensor(self, result, expected, expected_comms):
+        self.assertEqual(result.shape, expected.shape)
+        self.assertEqual(result.dtype, expected.dtype)
+        self.assertEqual(result.to_local().dtype, expected.dtype)
+        with CommDebugMode() as comm:
+            actual = result.full_tensor()
+        self.assertEqual(comm.get_comm_counts(), expected_comms)
+        self.assertEqual(actual, expected)
+
+
+class DTensorBoolReductionTest(_DTensorBoolReductionTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+    world_size = 2
+
+    @ops(
+        BOOL_REDUCTION_OPINFOS,
+        allowed_dtypes=(torch.bool, torch.uint8, torch.float32),
+    )
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    @parametrize(
+        "shape,dim,keepdim,shard_dim,out_dim",
+        [
+            subtest(((4, 3, 2), None, False, 0, None), name="full"),
+            subtest(((4, 3, 2), None, True, 0, None), name="full_keepdim"),
+            subtest(((4, 3, 2), 0, False, 0, None), name="dim"),
+            subtest(((4, 3, 2), 0, True, 0, None), name="keepdim"),
+            subtest(((4, 3, 2), -3, False, 0, None), name="negative_dim"),
+            subtest(((4, 3, 2), (0, 2), True, 0, None), name="dims_keepdim"),
+            subtest(((4, 3, 2), (2, 0), False, 0, None), name="dims"),
+            subtest(((4, 3, 2), 1, False, 2, 1), name="nonreduced_remap"),
+            subtest(((4, 3, 2), 1, True, 2, 2), name="nonreduced_keepdim"),
+            subtest(((1, 3, 2), (1,), False, 0, 0), name="empty_shard_nonreduced_dims"),
+            subtest(((4, 3, 2), (), False, 0, 0), name="empty_dims"),
+            subtest(((5, 3, 2), 0, False, 0, None), name="uneven"),
+            subtest(((1, 3, 2), 0, False, 0, None), name="empty_shard"),
+            subtest(((0, 3, 2), 0, False, 0, None), name="empty"),
+        ],
+    )
+    def test_sharded_bool_reduction(
+        self, device, dtype, op, shape, dim, keepdim, shard_dim, out_dim
+    ):
+        mesh = self._get_mesh(device)
+        tensor = torch.full(shape, op.identity, dtype=dtype, device=mesh.device_type)
+        if tensor.numel():
+            tensor.reshape(-1)[-1] = (
+                0 if op.identity else (255 if dtype == torch.uint8 else -1)
+            )
+        kwargs = {} if dim is None and not keepdim else {"dim": dim, "keepdim": keepdim}
+        expected = op(tensor, **kwargs)
+        dtensor = distribute_tensor(tensor, mesh, [Shard(shard_dim)])
+
+        with CommDebugMode() as compute:
+            result = op(dtensor, **kwargs)
+
+        if out_dim is None:
+            # The shard is reduced locally; only the reduced output is all-reduced.
+            self.assertEqual(compute.get_comm_counts(), {funcol.all_reduce: 1})
+            self.assertEqual(result.placements, (Replicate(),))
+            self._assert_full_tensor(result, expected, {})
+        else:
+            self.assertEqual(compute.get_comm_counts(), {})
+            self.assertEqual(result.placements, (Shard(out_dim),))
+            self._assert_full_tensor(
+                result, expected, {funcol.all_gather_into_tensor: 1}
+            )
+
+    @ops(BOOL_REDUCTION_OPINFOS, allowed_dtypes=(torch.bool,))
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    def test_bool_reduction_result_is_global(self, device, dtype, op):
+        mesh = self._get_mesh(device)
+        tensor = torch.full((4, 3), op.identity, dtype=dtype, device=mesh.device_type)
+        tensor[-1, -1] = not op.identity
+        expected = bool(op(tensor))
+        result = op(distribute_tensor(tensor, mesh, [Shard(0)]))
+        self.assertEqual(result.placements, (Replicate(),))
+        self.assertEqual(result.item(), expected)
+        self.assertEqual(bool(result), expected)
+
+    @ops(
+        BOOL_REDUCTION_OPINFOS,
+        allowed_dtypes=(torch.bool, torch.int64, torch.float32),
+    )
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    def test_bool_reduction_partial_input(self, device, dtype, op):
+        mesh = self._get_mesh(device)
+        if dtype == torch.bool:
+            local = torch.tensor([self.rank == 0, self.rank == 1])
+            cases = [("min", local), ("max", local)]
+        else:
+            # Every local value is nonzero but the global value is [0, 0], so
+            # reducing each rank's values to bool before combining them gives
+            # the wrong answer; numeric partials must be resolved first.
+            cases = [("sum", torch.full((2,), 1 - 2 * self.rank, dtype=dtype))]
+        matching_op = "min" if op.name == "all" else "max"
+        for reduce_op, local in cases:
+            dtensor = DTensor.from_local(
+                local.to(mesh.device_type), mesh, [Partial(reduce_op)]
+            )
+            expected = op(dtensor.full_tensor())
+            with CommDebugMode() as compute, _AllReduceInputShapeMode() as shapes:
+                result = op(dtensor)
+            self.assertEqual(compute.get_comm_counts(), {funcol.all_reduce: 1})
+            # A matching bool partial is reduced locally first, so only the
+            # reduced output is all-reduced; other partials are resolved on the
+            # input, before the reduction.
+            reduced_first = dtype == torch.bool and reduce_op == matching_op
+            self.assertEqual(
+                shapes.shapes, [expected.shape if reduced_first else local.shape]
+            )
+            self.assertEqual(result.placements, (Replicate(),))
+            self._assert_full_tensor(result, expected, {})
+
+    @ops(BOOL_REDUCTION_OPINFOS, allowed_dtypes=(torch.bool,))
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    def test_bool_reduction_explicit_redistribution_context(self, device, dtype, op):
+        mesh = self._get_mesh(device)
+        dtensor = distribute_tensor(
+            torch.ones(4, 3, dtype=dtype, device=mesh.device_type), mesh, [Shard(0)]
+        )
+        with ExplicitRedistributionContext():
+            self.assertEqual(op(dtensor, dim=1).placements, (Shard(0),))
+            with self.assertRaisesRegex(RuntimeError, "Implicit redistribution"):
+                op(dtensor)
+
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    def test_bool_reduction_in_decompositions(self, device):
+        # isin, and the custom op below, get their strategies by tracing their
+        # decompositions, which call any/all. Those strategies must not see a
+        # Partial from any/all: isin would return a rank-local bool tensor and the
+        # custom op would average uneven shards.
+        mesh = self._get_mesh(device)
+        elements = torch.arange(6, device=mesh.device_type)
+        test_elements = torch.tensor([5, 7, 9, 11], device=mesh.device_type)
+        result = torch.isin(
+            distribute_tensor(elements, mesh, [Replicate()]),
+            distribute_tensor(test_elements, mesh, [Shard(0)]),
+        )
+        self.assertFalse(any(p.is_partial() for p in result.placements))
+        self.assertEqual(result.full_tensor(), torch.isin(elements, test_elements))
+
+        # Checks its input with all() before averaging, as the decomposition of
+        # binary_cross_entropy does. That op has its own sharding strategy, so this
+        # custom op stands in for it.
+        with torch.library._scoped_library("dtensor_bool_decomp", "FRAGMENT") as lib:
+            lib.define("checked_mean(Tensor x) -> Tensor")
+
+            def checked_mean(x):
+                aten._assert_async.msg(torch.all(x >= 0), "x must be non-negative")
+                return x.mean()
+
+            lib.impl("checked_mean", checked_mean, "CompositeExplicitAutograd")
+            op = torch.ops.dtensor_bool_decomp.checked_mean.default
+            register_decomposition(op)(checked_mean)
+            try:
+                torch.manual_seed(0)
+                x = torch.rand(5, 2, device=mesh.device_type)
+                result = op(distribute_tensor(x, mesh, [Shard(0)]))
+                self.assertEqual(result.full_tensor(), x.mean())
+            finally:
+                decomposition_table.pop(op, None)
+
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    def test_trunc_normal_rejection_loop_stays_in_sync(self, device):
+        mesh = self._get_mesh(device)
+        std = 0.02
+        for seed in range(16):
+            # DTensor's RNG tracker needs the same seed on every rank; without it
+            # (CPU meshes) per-rank seeds make the shards differ.
+            torch.manual_seed(seed if mesh.device_type != "cpu" else seed + self.rank)
+            weight = DTensor.from_local(
+                torch.empty(16, 8, device=mesh.device_type), mesh, [Shard(0)]
+            )
+            with CommDebugMode() as comm, _CountTensorAnyMode() as any_calls:
+                torch.nn.init.trunc_normal_(weight, std=std, a=-2 * std, b=2 * std)
+            self.assertNotIn(funcol.all_gather_into_tensor, comm.get_comm_counts())
+            self.assertTrue(bool(weight.to_local().abs().le(2 * std).all()))
+            self.assertGreater(any_calls.count, 0)
+            # Every rank must leave the rejection loop at the same iteration;
+            # otherwise ranks run different numbers of random ops and DTensor's
+            # RNG offsets diverge.
+            counts = [None] * self.world_size
+            dist.all_gather_object(counts, any_calls.count)
+            self.assertEqual(counts, [any_calls.count] * self.world_size)
+
+
+class DTensorBoolReduction2DMeshTest(_DTensorBoolReductionTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+    world_size = 4
+    mesh_shape = (2, 2)
+
+    @ops(BOOL_REDUCTION_OPINFOS, allowed_dtypes=(torch.bool, torch.float32))
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
+    @parametrize(
+        "placements,kwargs,out_placements,all_reduces",
+        [
+            subtest(
+                ((Shard(0), Replicate()), {"dim": 0}, (Replicate(), Shard(0)), 1),
+                name="move_shard",
+            ),
+            subtest(
+                ((Shard(1), Replicate()), {"dim": 1}, (Replicate(), Shard(0)), 1),
+                name="move_shard_dim1",
+            ),
+            subtest(
+                ((Replicate(), Shard(0)), {"dim": 0}, (Replicate(), Replicate()), 1),
+                name="replicate",
+            ),
+            subtest(
+                ((Shard(1), Shard(0)), {"dim": 0}, (Shard(0), Replicate()), 1),
+                name="keep_shard",
+            ),
+            subtest(
+                ((Shard(0), Shard(1)), {}, (Replicate(), Replicate()), 2), name="full"
+            ),
+            subtest(
+                ((Shard(0), Shard(0)), {}, (Replicate(), Replicate()), 2),
+                name="full_same_dim",
+            ),
+            subtest(
+                (
+                    (Shard(0), Replicate()),
+                    {"dim": 1, "keepdim": True},
+                    (Shard(0), Replicate()),
+                    0,
+                ),
+                name="nonreduced",
+            ),
+        ],
+    )
+    def test_mixed_placements_reduce_locally(
+        self, device, dtype, op, placements, kwargs, out_placements, all_reduces
+    ):
+        # The output placements are what the any/all strategy chooses when it
+        # redistributes the input; only the collective changes, from gathering
+        # the input to reducing the reduced output.
+        mesh = self._get_mesh(device)
+        tensor = torch.full((8, 4), op.identity, dtype=dtype, device=mesh.device_type)
+        tensor[-1, -1] = not op.identity
+        dtensor = distribute_tensor(tensor, mesh, placements)
+        with CommDebugMode() as compute:
+            result = op(dtensor, **kwargs)
+        self.assertEqual(
+            compute.get_comm_counts(),
+            {funcol.all_reduce: all_reduces} if all_reduces else {},
+        )
+        self.assertEqual(result.placements, out_placements)
+        self.assertEqual(result.full_tensor(), op(tensor, **kwargs))
+
+    @ops(BOOL_REDUCTION_OPINFOS, allowed_dtypes=(torch.bool, torch.float32))
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
+    def test_partial_and_shard_input(self, device, dtype, op):
+        # A matching bool partial is reduced locally like a shard of a reduced
+        # dim; a numeric partial is resolved on the input first.
+        mesh = self._get_mesh(device)
+        reduce_op = "min" if op.name == "all" else "max"
+        tensor = torch.full((8, 4), op.identity, dtype=dtype, device=mesh.device_type)
+        local = distribute_tensor(tensor, mesh, (Replicate(), Shard(0))).to_local()
+        if dtype == torch.bool:
+            if self.rank == 3:
+                local[-1, -1] = not op.identity
+        elif self.rank in (1, 3):
+            # Ranks 1 and 3 hold partial values of the same element. Combined,
+            # it is zero for any (max(-1, 0)) and nonzero for all (min(0, -1)),
+            # so reducing each rank's values before combining would be wrong.
+            local[-1, -1] = -1.0 if (self.rank == 3) == (op.name == "any") else 0.0
+        dtensor = DTensor.from_local(
+            local,
+            mesh,
+            (Partial(reduce_op), Shard(0)),
+            shape=tensor.shape,
+            stride=tensor.stride(),
+        )
+        expected = op(dtensor.full_tensor())
+        with CommDebugMode() as compute, _AllReduceInputShapeMode() as shapes:
+            result = op(dtensor)
+        self.assertEqual(compute.get_comm_counts(), {funcol.all_reduce: 2})
+        reduced_first = dtype == torch.bool
+        self.assertEqual(
+            shapes.shapes[0], expected.shape if reduced_first else local.shape
+        )
+        self.assertEqual(result.placements, (Replicate(), Replicate()))
+        self.assertEqual(result.full_tensor(), expected)
+
+
+class DTensorLogsumexpTest(DTensorContinuousTestBase):
+    world_size = 2
+
+    @with_comms
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    @parametrize(
+        "shape,dim,shard_dim,out_dim",
+        [
+            subtest(((3, 4), 0, 1, 0), name="even"),
+            subtest(((3, 5), 0, 1, 0), name="uneven"),
+            subtest(((3, 1), 0, 1, 0), name="empty_shard"),
+            subtest(((3, 5), -2, 1, 0), name="negative_dim"),
+            subtest(((2, 3, 5), (0, 1), 2, 0), name="multiple_dims"),
+            subtest(((2, 3, 5), 1, 2, 1), name="middle_dim"),
+        ],
+    )
+    @parametrize("keepdim", [False, True])
+    @parametrize("positional", [False, True])
+    def test_keepdim(self, device, shape, dim, shard_dim, out_dim, keepdim, positional):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        inp = torch.randn(shape, device=mesh.device_type, requires_grad=True)
+        dt = distribute_tensor(inp, mesh, [Shard(shard_dim)])
+        expected = torch.logsumexp(inp, dim, keepdim)
+        if positional:
+            result = torch.logsumexp(dt, dim, keepdim)
+        else:
+            result = torch.logsumexp(dt, dim=dim, keepdim=keepdim)
+        self.assertEqual(result.placements, (Shard(shard_dim if keepdim else out_dim),))
+        self.assertEqual(result.full_tensor(), expected)
+        expected.sum().backward()
+        result.sum().backward()
+        self.assertEqual(dt.grad.full_tensor(), inp.grad)
 
 
 class DistMathOpsTest(DTensorContinuousTestBase):
@@ -134,6 +694,149 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dt_dim1.full_tensor(), tensor.nansum(dim=1))
         self.assertEqual(dt_dim1.placements, (Shard(0),))
 
+        # Pending Partial(sum) input is reduced first: nansum would drop a NaN
+        # held by one rank, but the reduced input is NaN there.
+        rows = torch.zeros(self.world_size, 2, device=self.device_type)
+        rows[0] = torch.tensor([float("nan"), 1.0])
+        rows[1] = torch.tensor([2.0, 3.0])
+        # Local value on rank r is rows[r]
+        partial = distribute_tensor(rows, device_mesh, [Shard(0)]).sum(0)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        self.assertEqual(partial.nansum().full_tensor(), partial.full_tensor().nansum())
+
+    @with_comms
+    def test_integer_partial_sum_promotion(self):
+        # Integer pieces wrap in their dtype, so promoting ops must reduce first.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        rows = torch.zeros(ws, 2, dtype=torch.int8, device=self.device_type)
+        rows[0] = torch.tensor([100, 1])
+        rows[1] = torch.tensor([100, 2])
+        sharded = distribute_tensor(rows, device_mesh, [Shard(0)])
+        partial = torch.sum(sharded, 0, dtype=torch.int8)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        full = partial.full_tensor()
+
+        # Same dtype wraps alike, so these keep the Partial.
+        out = torch.sum(partial, dtype=torch.int8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), torch.sum(full, dtype=torch.int8))
+        out = partial.to(torch.uint8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), full.to(torch.uint8))
+
+        for fn in (
+            torch.sum,
+            lambda t: t.cumsum(0),
+            lambda t: t.to(torch.int32),
+            lambda t: t.to(torch.float32),
+        ):
+            self.assertEqual(fn(partial).full_tensor(), fn(full))
+
+        # Narrowing wraps alike too.
+        rows32 = torch.full((ws, 2), 300, dtype=torch.int32, device=self.device_type)
+        sharded32 = distribute_tensor(rows32, device_mesh, [Shard(0)])
+        partial32 = torch.sum(sharded32, 0, dtype=torch.int32)
+        out = partial32.to(torch.int8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), partial32.full_tensor().to(torch.int8))
+
+    @with_comms
+    @parametrize(
+        "op_str",
+        [
+            "sum",
+            "mean",
+            "amax",
+            "amin",
+            "nansum",
+            "std",
+            "var",
+            "logsumexp",
+            "norm",
+            "norm_inf",
+        ],
+    )
+    @parametrize("shard_dim", [0, 1])
+    def test_reduction_empty_dim(self, op_str, shard_dim):
+        device_mesh = self.build_device_mesh()
+        # 3 * world_size - 1 columns: uneven shards, none of them empty.
+        tensor = torch.randn(
+            2 * self.world_size, 3 * self.world_size - 1, device=self.device_type
+        )
+        dtensor = distribute_tensor(tensor, device_mesh, [Shard(shard_dim)])
+        if op_str.startswith("norm"):
+            norm_ord = float("inf") if op_str == "norm_inf" else 2
+            fn = functools.partial(torch.linalg.vector_norm, ord=norm_ord)
+        else:
+            fn = getattr(torch, op_str)
+
+        for keepdim in (True, False):
+            # Eager logsumexp(dim=[], keepdim=False) raises: amax reads the empty
+            # list as all dims but squeeze reads it as none, so the shapes mismatch.
+            # https://github.com/pytorch/pytorch/issues/206379
+            if op_str == "logsumexp" and not keepdim:
+                continue
+            out = fn(dtensor, dim=[], keepdim=keepdim)
+            self.assertFalse(any(p.is_shard() for p in out.placements))
+            self.assertEqual(out.full_tensor(), fn(tensor, dim=[], keepdim=keepdim))
+
+            # Eager var/std(dim=[]) backward is itself wrong (var_backward counts an
+            # empty dim list as one element), so there is no reference gradient:
+            # https://github.com/pytorch/pytorch/issues/206384
+            if op_str in ("std", "var"):
+                continue
+            ref = tensor.clone().requires_grad_()
+            fn(ref, dim=[], keepdim=keepdim).sum().backward()
+            grad_dt = dtensor.detach().requires_grad_()
+            fn(grad_dt, dim=[], keepdim=keepdim).sum().backward()
+            self.assertEqual(grad_dt.grad.full_tensor(), ref.grad)
+
+    @with_comms
+    def test_bool_reduction_empty_dim(self):
+        device_mesh = self.build_device_mesh()
+        tensor = torch.randn(2 * self.world_size, 3, device=self.device_type) > 0
+        dtensor = distribute_tensor(tensor, device_mesh, [Shard(0)])
+        # any/all read dim=[] as no reduction.
+        for op_str in ("any", "all"):
+            out = getattr(dtensor, op_str)(dim=[])
+            self.assertEqual(out.placements, (Shard(0),))
+            self.assertEqual(out.full_tensor(), getattr(tensor, op_str)(dim=[]))
+
+    @with_comms
+    @parametrize(
+        "op,dtype",
+        [(op, torch.float32) for op in ("amax", "amin", "sum", "prod", "var")]
+        + [
+            (op, dtype)
+            for op in ("amax", "amin", "prod")
+            for dtype in (torch.int32, torch.bool)
+        ]
+        + [("var", torch.complex64)],
+    )
+    def test_prims_empty_dims_matches_eager(self, op, dtype):
+        mesh = self.build_device_mesh()
+        tensor = torch.arange(40, device=self.device_type).reshape(8, 5).to(dtype)
+        dtensor = distribute_tensor(tensor, mesh, [Shard(0)])
+        prim = getattr(torch.ops.prims, op).default
+        expected = prim(tensor, [])
+        with CommDebugMode() as comm:
+            result = prim(dtensor, [])
+        self.assertEqual(comm.get_total_counts(), 1 if op == "var" else 0)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(result.shape, expected.shape)
+        self.assertEqual(result.dtype, expected.dtype)
+        if op == "prod":
+            self.assertEqual(result.placements, (Shard(0),))
+            self.assertEqual(result.to_local().shape, dtensor.to_local().shape)
+        elif op == "var":
+            self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.to_local().shape, ())
+        else:
+            reduce_op = {"amax": "max", "amin": "min", "sum": "sum"}[op]
+            self.assertEqual(result.placements, (Partial(reduce_op),))
+            self.assertEqual(result.to_local().shape, ())
+
     @with_comms
     def test_prims_amax_amin(self):
         device_mesh = self.build_device_mesh()
@@ -161,6 +864,23 @@ class DistMathOpsTest(DTensorContinuousTestBase):
     @skip_unless_torch_gpu
     def test_mean(self):
         self.linear_op_reductions("mean")
+
+    @with_comms
+    def test_mean_dtype_out_uneven_shards(self):
+        if self.world_size < 2:
+            self.skipTest("Uneven sharding requires at least two ranks")
+        device_mesh = self.build_device_mesh()
+        size = 2 * self.world_size - 1
+        x = torch.randn(size, size, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        zeros = torch.zeros((), device=self.device_type)
+
+        # Partial("avg") of the uneven shards would weight every rank's mean equally.
+        out = DTensor.from_local(zeros, device_mesh, [Partial("avg")])
+        with self.assertRaisesRegex(
+            RuntimeError, r"redistribute from S\(0\) to P\(avg\) not supported yet"
+        ):
+            torch.mean(dx, dtype=torch.float32, out=out)
 
     # TODO: forward test can be removed once test_softmax_with_bwd passes on CPU
     @with_comms
@@ -234,6 +954,215 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             else:
                 self.assertTrue(dist_x.grad.placements[0].is_shard(dim=shard_dim))
             self.assertEqual(dist_x.grad.full_tensor(), x.grad)
+
+    @with_comms
+    @parametrize(
+        "loss_name",
+        [
+            "binary_cross_entropy",
+            "binary_cross_entropy_with_logits",
+            "huber_loss",
+            "mse_loss",
+            "smooth_l1_loss",
+            "soft_margin_loss",
+        ],
+    )
+    def test_pointwise_loss_on_sharded_input(self, loss_name):
+        device_mesh = self.build_device_mesh()
+        loss_fn = getattr(torch.nn.functional, loss_name)
+        for rows in (2 * self.world_size, 3 * self.world_size - 1):
+            x = torch.randn(rows, 3, device=self.device_type, dtype=torch.float64)
+            target = torch.rand(rows, 3, device=self.device_type, dtype=torch.float64)
+            if loss_name == "binary_cross_entropy":
+                x = x.sigmoid()
+            elif loss_name == "soft_margin_loss":
+                target = target.round() * 2 - 1
+            weight_cases = [({}, {})]
+            if loss_name.startswith("binary_cross_entropy"):
+                # A weight that broadcasts against the input stays replicated; one
+                # shaped like the input is sharded with it, and its "mean" backward
+                # was wrong when these losses went through their decompositions.
+                weight_cases = []
+                for shape, placement in (((3,), Replicate()), ((rows, 3), Shard(0))):
+                    w = torch.rand(shape, device=self.device_type, dtype=torch.float64)
+                    dist_w = distribute_tensor(w, device_mesh, [placement])
+                    weight_cases.append(({"weight": w}, {"weight": dist_w}))
+            reductions = ("mean", "sum", "none")
+            for (kwargs, dist_kwargs), reduction in itertools.product(
+                weight_cases, reductions
+            ):
+                ref_x = x.clone().requires_grad_()
+                ref = loss_fn(ref_x, target, reduction=reduction, **kwargs)
+                ref.sum().backward()
+
+                dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+                dist_x.requires_grad_()
+                dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
+                out = loss_fn(dist_x, dist_target, reduction=reduction, **dist_kwargs)
+                loss = out.sum()
+                comm_mode = CommDebugMode()
+                with comm_mode:
+                    loss.backward()
+                weight = [w.placements for w in dist_kwargs.values()]
+                msg = f"rows={rows} reduction={reduction} weight={weight}"
+                self.assertEqual(out.full_tensor(), ref, msg=msg)
+                self.assertEqual(dist_x.grad.full_tensor(), ref_x.grad, msg=msg)
+
+                even = rows % self.world_size == 0
+                expected_out = {
+                    "none": Shard(0),
+                    "sum": Partial("sum"),
+                    "mean": Partial("avg") if even else Replicate(),
+                }[reduction]
+                self.assertEqual(out.placements, (expected_out,), msg=msg)
+                # The backward stays sharded, also for "mean": the *_backward kernels
+                # run as "sum" with a scaled grad_output, and autograd's formula for
+                # binary_cross_entropy_with_logits divides by the global numel.
+                self.assertEqual(dist_x.grad.placements, (Shard(0),), msg=msg)
+                self.assertEqual(comm_mode.get_total_counts(), 0, msg=msg)
+
+    @with_comms
+    def test_pointwise_loss_uneven_2d_mesh(self):
+        # The Partial("avg") filter must count the shards of all mesh dims.
+        if self.world_size != 4:
+            self.skipTest("needs a 2x2 mesh")
+        device_mesh = init_device_mesh(self.device_type, (2, 2))
+        cases = [
+            ((6, 3), [Shard(0), Shard(0)]),
+            ((4, 7), [Shard(0), Shard(1)]),
+        ]
+        for shape, placements in cases:
+            x = torch.randn(shape, device=self.device_type, dtype=torch.float64)
+            target = torch.randn(shape, device=self.device_type, dtype=torch.float64)
+            ref_x = x.clone().requires_grad_()
+            ref = torch.nn.functional.mse_loss(ref_x, target)
+            ref.backward()
+
+            dist_x = distribute_tensor(x, device_mesh, placements).requires_grad_()
+            dist_target = distribute_tensor(target, device_mesh, placements)
+            out = torch.nn.functional.mse_loss(dist_x, dist_target)
+            out.backward()
+            self.assertEqual(out.full_tensor(), ref, msg=str(placements))
+            self.assertEqual(dist_x.grad.full_tensor(), ref_x.grad, msg=str(placements))
+
+        # This 16-row _StridedShard layout keeps Partial("avg") on both mesh dims; 12
+        # rows, though even, still all-gather (_is_spec_evenly_sharded_on_dim
+        # over-counts split_factor).
+        x = torch.randn(16, 3, device=self.device_type, dtype=torch.float64)
+        target = torch.randn(16, 3, device=self.device_type, dtype=torch.float64)
+        placements = [_StridedShard(0, split_factor=2), Shard(0)]
+        dist_x = distribute_tensor(x, device_mesh, placements)
+        dist_target = distribute_tensor(target, device_mesh, placements)
+        out = torch.nn.functional.mse_loss(dist_x, dist_target)
+        self.assertEqual(out.placements, (Partial("avg"), Partial("avg")))
+        self.assertEqual(out.full_tensor(), torch.nn.functional.mse_loss(x, target))
+
+    @with_comms
+    def test_pointwise_loss_out_variants(self):
+        device_mesh = self.build_device_mesh()
+        x = torch.randn(2 * self.world_size, 3, device=self.device_type)
+        target = torch.randn(2 * self.world_size, 3, device=self.device_type)
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
+
+        def dtensor_like(t, placement):
+            if placement.is_partial():
+                return DTensor.from_local(torch.empty_like(t), device_mesh, [placement])
+            return distribute_tensor(torch.empty_like(t), device_mesh, [placement])
+
+        # reduction -> sharded placements of the loss out buffer and of grad_input
+        cases = {
+            0: (Shard(0), Shard(0)),
+            1: (Partial("avg"), Shard(0)),
+            2: (Partial("sum"), Shard(0)),
+        }
+        for reduction, sharded in cases.items():
+            ref = aten.mse_loss(x, target, reduction)
+            grad = torch.ones_like(ref)
+            ref_grad = aten.mse_loss_backward(grad, x, target, reduction)
+            grad_placement = Shard(0) if reduction == 0 else Replicate()
+            dist_grad = distribute_tensor(grad, device_mesh, [grad_placement])
+            # A Replicate out after a sharded one: the out placement is part of
+            # the sharding cache key, so the second call must not reuse the first.
+            for out_placement, grad_input_placement in (sharded, [Replicate()] * 2):
+                msg = f"reduction={reduction} out={out_placement}"
+                out = dtensor_like(ref, out_placement)
+                grad_input = dtensor_like(ref_grad, grad_input_placement)
+                comm_mode = CommDebugMode()
+                with comm_mode:
+                    aten.mse_loss.out(dist_x, dist_target, reduction, out=out)
+                if out_placement != Replicate():
+                    self.assertEqual(comm_mode.get_total_counts(), 0, msg=msg)
+                with comm_mode:
+                    result = aten.mse_loss_backward.grad_input(
+                        dist_grad, dist_x, dist_target, reduction, grad_input=grad_input
+                    )
+                self.assertIs(result, grad_input, msg=msg)
+                if grad_input_placement != Replicate():
+                    self.assertEqual(comm_mode.get_total_counts(), 0, msg=msg)
+                self.assertEqual(out.placements, (out_placement,), msg=msg)
+                self.assertEqual(
+                    grad_input.placements, (grad_input_placement,), msg=msg
+                )
+                self.assertEqual(out.full_tensor(), ref, msg=msg)
+                self.assertEqual(grad_input.full_tensor(), ref_grad, msg=msg)
+
+        # Uneven rows: Partial("avg") is not a valid output placement, so a
+        # Replicate out buffer is honored and a Partial("avg") one is rejected
+        # instead of being filled with a biased value.
+        rows = 2 * self.world_size + 1
+        x = torch.randn(rows, 3, device=self.device_type)
+        target = torch.randn(rows, 3, device=self.device_type)
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
+        ref = aten.mse_loss(x, target, 1)
+        out = dtensor_like(ref, Replicate())
+        aten.mse_loss.out(dist_x, dist_target, 1, out=out)
+        self.assertEqual(out.full_tensor(), ref)
+        with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+            aten.mse_loss.out(
+                dist_x, dist_target, 1, out=dtensor_like(ref, Partial("avg"))
+            )
+
+    @with_comms
+    def test_binary_cross_entropy_squeezed_shapes(self):
+        # The BCE kernels squeeze their inputs instead of broadcasting them, so an
+        # input and target that differ only in size-1 dims are valid and have to
+        # run replicated rather than through the elementwise rule.
+        device_mesh = self.build_device_mesh()
+        x = torch.rand(2 * self.world_size, 1, device=self.device_type)
+        target = torch.rand(2 * self.world_size, device=self.device_type)
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
+        for reduction in range(3):
+            ref = aten.binary_cross_entropy(x, target, None, reduction)
+            out = aten.binary_cross_entropy(dist_x, dist_target, None, reduction)
+            self.assertEqual(out.full_tensor(), ref, msg=f"reduction={reduction}")
+            grad = torch.ones_like(ref)
+            ref_grad = aten.binary_cross_entropy_backward(
+                grad, x, target, None, reduction
+            )
+            dist_grad = distribute_tensor(grad, device_mesh, [Replicate()])
+            grad_input = aten.binary_cross_entropy_backward(
+                dist_grad, dist_x, dist_target, None, reduction
+            )
+            self.assertEqual(grad_input.full_tensor(), ref_grad)
+
+    @with_comms
+    def test_binary_cross_entropy_domain_check(self):
+        if self.device_type != "cpu":
+            self.skipTest("only the CPU kernel raises a catchable range error")
+        device_mesh = self.build_device_mesh()
+        x = torch.rand(2 * self.world_size, 3, device=self.device_type)
+        target = torch.rand(2 * self.world_size, 3, device=self.device_type)
+        # The kernel checks the range on each rank's own shard, so put an
+        # out-of-range value in every shard: a rank that did not raise would
+        # otherwise block in the next collective.
+        x[:, 0] = 1.5
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
+        with self.assertRaisesRegex(RuntimeError, "between 0 and 1"):
+            torch.nn.functional.binary_cross_entropy(dist_x, dist_target)
 
     @with_comms
     @skip_unless_torch_gpu
@@ -843,6 +1772,47 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(partial_out.full_tensor(), out)
 
     @with_comms
+    def test_vector_norm_low_precision(self):
+        # A shard norm of 256 squares past the fp16 max of 65504, so the
+        # partial norm must be reduced in fp32 and cast back.
+        device_mesh = self.build_device_mesh()
+        n = 2 * self.world_size
+        inputs = {
+            "one 256": lambda dtype: torch.tensor(
+                [256.0] + [0.0] * (n - 1), dtype=dtype
+            ),
+            "all 200": lambda dtype: torch.full((n,), 200.0, dtype=dtype),
+        }
+        for dtype in (torch.float16, torch.bfloat16):
+            for name, make in inputs.items():
+                with self.subTest(dtype=dtype, input=name):
+                    grad = make(dtype)
+                    out = torch.linalg.vector_norm(grad)
+                    dgrad = distribute_tensor(grad, device_mesh, [Shard(0)])
+                    with DebugMode(record_torchfunction=False) as debug_mode:
+                        sharded_out = torch.linalg.vector_norm(dgrad)
+                        full_out = sharded_out.full_tensor()
+                    self.assertIn(
+                        "_c10d_functional::all_reduce(t: f32[]",
+                        debug_mode.debug_string(),
+                    )
+                    self.assertEqual(sharded_out.dtype, dtype)
+                    self.assertEqual(full_out, out)
+
+                    # clip_grad_norm_ must clip like one device, not zero the grad.
+                    ref = torch.nn.Parameter(torch.zeros_like(grad))
+                    ref.grad = grad.clone()
+                    torch.nn.utils.clip_grad_norm_([ref], max_norm=1.0)
+                    param = torch.nn.Parameter(
+                        distribute_tensor(
+                            torch.zeros_like(grad), device_mesh, [Shard(0)]
+                        )
+                    )
+                    param.grad = distribute_tensor(grad, device_mesh, [Shard(0)])
+                    torch.nn.utils.clip_grad_norm_([param], max_norm=1.0)
+                    self.assertEqual(param.grad.full_tensor(), ref.grad)
+
+    @with_comms
     def test_foreach_norm(self):
         device_mesh = self.build_device_mesh()
 
@@ -975,6 +1945,42 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out_0.placements[0].reduce_op, "sum")
 
     @with_comms
+    def test_inf_norm_of_pending_partial(self):
+        # inf/-inf norms reduce a pending Partial("max"/"min") input first: abs
+        # is not monotone, so norms of the local values can disagree with the
+        # norm of the reduced input. E.g. Partial("max") with local values
+        # [-9, 1] on rank 0 and [1, 2] on the other ranks: the input is [1, 2]
+        # and its inf-norm is 2, but max(norm([-9, 1]), norm([1, 2])) = 9.
+        device_mesh = self.build_device_mesh()
+        inf = float("inf")
+        rows = torch.tensor([[1.0, 2.0]], device=self.device_type).repeat(
+            self.world_size, 1
+        )
+        rows[0] = torch.tensor([-9.0, 1.0])
+        # Local value on rank r is rows[r]
+        partial_max = distribute_tensor(rows, device_mesh, [Shard(0)]).amax(0)
+        self.assertEqual(partial_max.placements, (Partial("max"),))
+        full_max = partial_max.full_tensor()
+        self.assertEqual(
+            torch.linalg.vector_norm(partial_max, inf).full_tensor(),
+            torch.linalg.vector_norm(full_max, inf),
+        )
+        self.assertEqual(
+            torch._foreach_norm([partial_max], inf)[0].full_tensor(),
+            torch._foreach_norm([full_max], inf)[0],
+        )
+
+        # Partial("min") of [-9, 4] and [1, 2]: the input is [-9, 2] and its
+        # -inf-norm is 2, but min(norm([-9, 4]), norm([1, 2])) = 1.
+        rows[0] = torch.tensor([-9.0, 4.0])
+        partial_min = distribute_tensor(rows, device_mesh, [Shard(0)]).amin(0)
+        self.assertEqual(partial_min.placements, (Partial("min"),))
+        self.assertEqual(
+            torch.linalg.vector_norm(partial_min, -inf).full_tensor(),
+            torch.linalg.vector_norm(partial_min.full_tensor(), -inf),
+        )
+
+    @with_comms
     def test_foreach_powsum_sharded(self):
         """Test that _foreach_powsum produces correct values and placements for sharded input."""
         device_mesh = self.build_device_mesh()
@@ -1014,6 +2020,26 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(so.placements, (Partial("sum"),))
             self.assertEqual(so.dtype, o.dtype)
             self.assertEqual(so.full_tensor(), o)
+
+    @with_comms
+    @parametrize("p", [1, 2, 3])
+    def test_powsum_of_pending_partial(self, p):
+        # |x|^p is not additive, pending Partial("sum") must be reduced first.
+        device_mesh = self.build_device_mesh()
+        rows = torch.zeros(self.world_size, 4, device=self.device_type)
+        rows[0] = torch.tensor([1.0, -2.0, 3.0, 0.5])
+        rows[1] = torch.tensor([-1.0, 4.0, -3.0, 2.0])
+        # Local value on rank r is rows[r]
+        partial = distribute_tensor(rows, device_mesh, [Shard(0)]).sum(0)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        full = partial.full_tensor()
+
+        got = torch.ops.aten.linalg__powsum(partial, p)
+        want = torch.ops.aten.linalg__powsum(full, p)
+        self.assertEqual(got.full_tensor(), want)
+        got = torch.ops.aten._foreach_powsum([partial], p)[0]
+        want = torch.ops.aten._foreach_powsum([full], p)[0]
+        self.assertEqual(got.full_tensor(), want)
 
     @with_comms
     def test_foreach_norm_different_mesh(self):
@@ -1569,7 +2595,10 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         )
 
     @with_comms
-    def test_matching_partial_reduction_ops(self):
+    def test_max_of_partial_max_reduces_input(self):
+        # max does not pass a pending Partial("max") through: NCCL's all_reduce
+        # MAX ignores NaN, so a NaN in one rank's local values would hide that
+        # rank's other values. The input is reduced first.
         mesh = self.build_device_mesh()
         rank = dist.get_rank()
 
@@ -1578,16 +2607,53 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         dt = DTensor.from_local(
             local_tensor, device_mesh=mesh, placements=[Partial("max")]
         )
-        out_without_redistribute = torch.max(dt)
+        out = torch.max(dt)
 
-        dt = dt.redistribute(dt.device_mesh, placements=[Replicate()])
-        out_with_redistribute = torch.max(dt)
+        self.assertTrue(out.placements[0].is_replicate())
+        self.assertEqual(out.full_tensor(), torch.max(dt.full_tensor()))
 
-        self.assertTrue(out_without_redistribute.placements[0].is_partial())
-        self.assertTrue(out_with_redistribute.placements[0].is_replicate())
-        self.assertEqual(
-            out_without_redistribute.full_tensor(), out_with_redistribute.full_tensor()
-        )
+    @with_comms
+    @parametrize("rows", ["empty", "single", "uneven"])
+    def test_reduction_without_identity_empty_shard(self, rows):
+        # torch.chunk leaves trailing ranks empty: 2 * world_size - 2 rows give
+        # the last rank none (6 rows on 4 ranks are split 2, 2, 2, 0), and one
+        # row leaves all but the first rank empty. max and min have no identity,
+        # so such shards are gathered instead of reduced locally, while uneven
+        # non-empty shards, or any shard when only dim 1 is reduced, are not.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        num_rows = {
+            "empty": 2 * ws - 2 if ws > 2 else 1,
+            "single": 1,
+            "uneven": 2 * ws - 1,
+        }
+        x = torch.randn(num_rows[rows], 5, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        partial_reductions = [
+            (torch.max, "max"),
+            (torch.min, "min"),
+            (torch.amax, "max"),
+            (lambda t: torch.amin(t, 0), "min"),
+            (lambda t: torch.ops.prims.amax(t, [0]), "max"),
+            (lambda t: torch._foreach_max([t]), "max"),
+        ]
+        for fn, reduce_op in partial_reductions:
+            with CommDebugMode() as comm_mode:
+                out = fn(dx)
+            expected = fn(x)
+            if isinstance(expected, torch.Tensor):
+                out, expected = [out], [expected]
+            placement = Partial(reduce_op) if rows == "uneven" else Replicate()
+            for o, e in zip(out, expected, strict=True):
+                self.assertEqual(o.placements, (placement,))
+                self.assertEqual(o.full_tensor(), e)
+            comms = {} if rows == "uneven" else {funcol.all_gather_into_tensor: 1}
+            self.assertEqual(comm_mode.get_comm_counts(), comms)
+        with CommDebugMode() as comm_mode:
+            out = torch.amax(dx, 1)
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(out.full_tensor(), torch.amax(x, 1))
 
     @skip_if_lt_x_gpu(4)
     @with_comms
@@ -1736,6 +2802,258 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(result.placements[0].is_shard(0))
 
     @with_comms
+    @parametrize("name", list(POOL_BACKWARD_FNS))
+    @parametrize("batched", [True, False])
+    @parametrize("shard_dim", [0, 1])
+    def test_pooling_backward(self, name, batched, shard_dim):
+        spatial_rank, fn = POOL_BACKWARD_FNS[name]
+        device_mesh = self.build_device_mesh()
+        # Spatial size 9 keeps pooling windows misaligned with shard boundaries,
+        # so wrongly sharding a spatial dim gives wrong results or errors.
+        shape = (12,) * (2 if batched else 1) + (9,) * spatial_rank
+        x = torch.randn(*shape, device=self.device_type, requires_grad=True)
+        dt_x = distribute_tensor(x.detach(), device_mesh, [Shard(shard_dim)])
+        dt_x.requires_grad_()
+
+        out = fn(x)
+        out[0].sum().backward()
+        with CommDebugMode() as comm_mode:
+            dt_out = fn(dt_x)
+            dt_out[0].sum().backward()
+
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        self.assertEqual(dt_x.grad.full_tensor(), x.grad)
+        # Unbatched dim 1 is spatial, so it must be redistributed.
+        if batched or shard_dim == 0:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertTrue(dt_out[0].placements[0].is_shard(shard_dim))
+            self.assertTrue(dt_x.grad.placements[0].is_shard(shard_dim))
+
+    @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("batched", [True, False])
+    @parametrize("shard_dim", [0, 1])
+    def test_fractional_max_pool(self, spatial_rank, batched, shard_dim):
+        device_mesh = self.build_device_mesh()
+        pool = getattr(F, f"fractional_max_pool{spatial_rank}d")
+        shape = (12,) * (2 if batched else 1) + (9,) * spatial_rank
+        x = torch.randn(*shape, device=self.device_type, requires_grad=True)
+        # _random_samples is (N, C, spatial_rank), or (1, C, spatial_rank) when
+        # unbatched, so the channels are dim 1 of the samples either way.
+        samples_shape = shape[:2] if batched else (1, shape[0])
+        samples = torch.rand(*samples_shape, spatial_rank, device=self.device_type)
+        samples_dim = shard_dim if batched else {0: 1}.get(shard_dim)
+        samples_placement = Replicate() if samples_dim is None else Shard(samples_dim)
+        dt_x = distribute_tensor(x.detach(), device_mesh, [Shard(shard_dim)])
+        dt_x.requires_grad_()
+        dt_samples = distribute_tensor(samples, device_mesh, [samples_placement])
+
+        out = pool(x, 2, 4, _random_samples=samples, return_indices=True)
+        out[0].sum().backward()
+        with CommDebugMode() as comm_mode:
+            dt_out = pool(dt_x, 2, 4, _random_samples=dt_samples, return_indices=True)
+            dt_out[0].sum().backward()
+
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        self.assertEqual(dt_x.grad.full_tensor(), x.grad)
+        # Unbatched dim 1 is spatial, so it must be redistributed.
+        if batched or shard_dim == 0:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertTrue(dt_out[0].placements[0].is_shard(shard_dim))
+            self.assertTrue(dt_x.grad.placements[0].is_shard(shard_dim))
+
+    @with_comms
+    @parametrize("op_name", list(POOL_BACKWARD_PARTIAL_FNS))
+    @parametrize("reduce_op", ["sum", "avg"])
+    def test_pooling_backward_partial(self, op_name, reduce_op):
+        spatial_rank, index_fn, fn, linear = POOL_BACKWARD_PARTIAL_FNS[op_name]
+        device_mesh = self.build_device_mesh()
+        size = 16 if spatial_rank == 2 else 8
+        x = torch.randn(12, 12, *(size,) * spatial_rank, device=self.device_type)
+        idx = index_fn(x)
+        # Positions that share an index get the same value, so the reference
+        # does not depend on which duplicate max_unpool happens to keep.
+        values = torch.randn(12, 12, size**spatial_rank, device=self.device_type)
+        g = values.gather(2, idx.flatten(2)).view_as(idx)
+        # Every rank holds a different share; the shares reduce back to g.
+        shares = torch.randn(self.world_size, *g.shape, device=self.device_type)
+        total = g if reduce_op == "sum" else g * self.world_size
+        shares[-1] = total - shares[:-1].sum(0)
+        local_g = map_local_for_rank(self.rank, lambda rank: shares[rank])
+        dt_g = DTensor.from_local(
+            local_g, device_mesh, [Partial(reduce_op)], run_check=False
+        )
+        dt_x = distribute_tensor(x, device_mesh, [Replicate()])
+        dt_idx = distribute_tensor(idx, device_mesh, [Replicate()])
+
+        with CommDebugMode() as comm_mode:
+            dt_out = fn(dt_g, dt_x, dt_idx)
+        if linear:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out.placements, (Partial(reduce_op),))
+        else:
+            self.assertEqual(comm_mode.get_total_counts(), 1)
+            self.assertFalse(dt_out.placements[0].is_partial())
+        self.assertEqual(dt_out.full_tensor(), fn(g, x, idx))
+
+    @with_comms
+    @parametrize("name", list(POOL_BACKWARD_FNS))
+    @parametrize("batched", [True, False])
+    @parametrize("channels", ["empty", "uneven"])
+    def test_pooling_empty_channel_shard(self, name, batched, channels):
+        # Most pooling kernels reject an empty dim other than the batch dim, and
+        # torch.chunk can leave the last rank no channels, so every pooling op
+        # gathers such shards, also where the kernel would accept them
+        # (adaptive_avg_pool's forward, adaptive pooling of unbatched inputs),
+        # while uneven non-empty shards stay sharded without communication.
+        spatial_rank, fn = POOL_BACKWARD_FNS[name]
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        shape = (2,) * batched + (num_channels,) + (9,) * spatial_rank
+        channel_dim = 1 if batched else 0
+        x = torch.randn(*shape, device=self.device_type, requires_grad=True)
+        dt_x = distribute_tensor(x.detach(), device_mesh, [Shard(channel_dim)])
+        dt_x.requires_grad_()
+
+        out = fn(x)
+        out[0].sum().backward()
+        with CommDebugMode() as forward_comm_mode:
+            dt_out = fn(dt_x)
+        with CommDebugMode() as backward_comm_mode:
+            dt_out[0].sum().backward()
+
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        self.assertEqual(dt_x.grad.full_tensor(), x.grad)
+        if channels == "uneven":
+            self.assertEqual(forward_comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out[0].placements, (Shard(channel_dim),))
+            self.assertEqual(backward_comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_x.grad.placements, (Shard(channel_dim),))
+        else:
+            one_gather = {funcol.all_gather_into_tensor: 1}
+            self.assertEqual(forward_comm_mode.get_comm_counts(), one_gather)
+            self.assertEqual(dt_out[0].placements, (Replicate(),))
+            self.assertEqual(dt_x.grad.placements, (Replicate(),))
+
+        if batched and channels == "empty":
+            # Every pooling kernel accepts an empty batch dim, so a batch shard
+            # that leaves the last rank no rows is kept and the forward runs
+            # locally, unlike an empty channel shard.
+            xb = torch.randn(num_channels, 2, *shape[2:], device=self.device_type)
+            dt_xb = distribute_tensor(xb, device_mesh, [Shard(0)])
+            with CommDebugMode() as batch_comm_mode:
+                dt_outb = fn(dt_xb)
+            self.assertEqual(dt_outb[0].full_tensor(), fn(xb)[0])
+            self.assertEqual(dt_outb[0].placements, (Shard(0),))
+            self.assertEqual(batch_comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("batched", [False, True])
+    def test_pooling_out_empty_first_dim_shard(self, spatial_rank, batched):
+        if self.world_size < 2:
+            self.skipTest("Requires an empty shard on at least one rank")
+        mesh = self.build_device_mesh()
+        shape = (self.world_size - 1, *((2,) if batched else ()), *(4,) * spatial_rank)
+        x = torch.randn(shape, device=self.device_type)
+        pool = getattr(aten, f"avg_pool{spatial_rank}d")
+        expected = pool.default(x, [2] * spatial_rank)
+        dx = distribute_tensor(x, mesh, [Shard(0)])
+        out = distribute_tensor(torch.zeros_like(expected), mesh, [Shard(0)])
+        if not batched:
+            with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+                pool.out(dx, [2] * spatial_rank, out=out)
+            return
+        with CommDebugMode() as comm_mode:
+            result = pool.out(dx, [2] * spatial_rank, out=out)
+        self.assertIs(result, out)
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(out.full_tensor(), expected)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    @parametrize("name", list(CHANNEL_SHARDED_FNS))
+    @parametrize("channels", ["empty", "uneven"])
+    def test_spatial_ops_empty_channel_shard(self, name, channels):
+        # Like 2d and 3d pooling, 1d and fractional max pooling and upsampling
+        # gather channel shards that leave the last rank empty, also the
+        # upsampling backward ops, whose kernels would accept them, while
+        # uneven non-empty shards stay sharded without communication.
+        shape, fn = CHANNEL_SHARDED_FNS[name]
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        shape = (shape[0], num_channels, *shape[2:])
+        x = torch.randn(*shape, device=self.device_type)
+        dt_x = distribute_tensor(x, device_mesh, [Shard(1)])
+
+        with CommDebugMode() as comm_mode:
+            dt_out = fn(dt_x)
+        out = fn(x)
+        if isinstance(out, torch.Tensor):
+            out, dt_out = [out], [dt_out]
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        if channels == "uneven":
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out[0].placements, (Shard(1),))
+        else:
+            collectives = set(comm_mode.get_comm_counts())
+            self.assertEqual(collectives, {funcol.all_gather_into_tensor})
+            self.assertEqual(dt_out[0].placements, (Replicate(),))
+
+    @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    def test_fractional_max_pool_keeps_empty_batch_shard(self, spatial_rank):
+        # Pooling kernels accept an empty batch dim, so a batch shard that leaves
+        # the last rank no rows runs locally. Whether the call is batched comes
+        # from the input: _random_samples (N, C, spatial_rank) is batched too.
+        device_mesh = self.build_device_mesh()
+        batch = _channels_for("empty", self.world_size)
+        x = torch.randn(batch, 3, *(8,) * spatial_rank, device=self.device_type)
+        samples = torch.rand(batch, 3, spatial_rank, device=self.device_type)
+        pool = getattr(F, f"fractional_max_pool{spatial_rank}d")
+        dt_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dt_samples = distribute_tensor(samples, device_mesh, [Shard(0)])
+
+        with CommDebugMode() as comm_mode:
+            dt_out = pool(dt_x, 2, output_size=4, _random_samples=dt_samples)
+        expected = pool(x, 2, output_size=4, _random_samples=samples)
+        self.assertEqual(dt_out.full_tensor(), expected)
+        self.assertEqual(dt_out.placements, (Shard(0),))
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("channels", ["empty", "uneven"])
+    def test_max_unpool_empty_channel_shard(self, spatial_rank, channels):
+        # max_unpool rejects an empty channel dim like pooling does. The pooled
+        # values and indices are computed densely and sharded on the channel dim
+        # here, so that max_unpool itself, not max_pool, sees an empty shard.
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        shape = (2, num_channels) + (4,) * spatial_rank
+        x = torch.randn(*shape, device=self.device_type)
+        pool = getattr(F, f"max_pool{spatial_rank}d")
+        unpool = getattr(F, f"max_unpool{spatial_rank}d")
+        values, indices = pool(x, 2, return_indices=True)
+        dt_values = distribute_tensor(values, device_mesh, [Shard(1)])
+        dt_indices = distribute_tensor(indices, device_mesh, [Shard(1)])
+
+        with CommDebugMode() as comm_mode:
+            dt_out = unpool(dt_values, dt_indices, 2)
+        self.assertEqual(dt_out.full_tensor(), unpool(values, indices, 2))
+        if channels == "uneven":
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out.placements, (Shard(1),))
+        else:
+            two_gathers = {funcol.all_gather_into_tensor: 2}
+            self.assertEqual(comm_mode.get_comm_counts(), two_gathers)
+            self.assertEqual(dt_out.placements, (Replicate(),))
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_nll_loss_backward_comm_counts(self):
         """Test backward comm counts for nll_loss/cross_entropy with Shard(0) inputs.
@@ -1860,6 +3178,34 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(result1.placements[0].is_shard(1))
 
     @with_comms
+    def test_linalg_cross_broadcast(self):
+        # A size-1 dim is broadcast, so it must stay whole instead of being sharded.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        a = torch.randn(ws, 1, 3, device=dev)
+        b = torch.randn(1, ws, 3, device=dev)
+        expected = torch.linalg.cross(a, b)
+        placements = [Replicate(), Shard(0), Shard(1), Shard(2)]
+        for pa, pb in itertools.product(placements, repeat=2):
+            dt_a = distribute_tensor(a, device_mesh, [pa])
+            dt_b = distribute_tensor(b, device_mesh, [pb])
+            self.assertEqual(torch.linalg.cross(dt_a, dt_b).full_tensor(), expected)
+
+    @with_comms
+    def test_linalg_cross_dim_kwarg(self):
+        # dim is part of the sharding cache key: same inputs, different cross dim.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        a = torch.randn(3, 3, device=self.device_type)
+        b = torch.randn(3, 3, device=self.device_type)
+        dt_a = distribute_tensor(a, device_mesh, [Shard(1)])
+        dt_b = distribute_tensor(b, device_mesh, [Shard(1)])
+        for dim in (0, 1):
+            result = torch.linalg.cross(dt_a, dt_b, dim=dim)
+            self.assertEqual(result.full_tensor(), torch.linalg.cross(a, b, dim=dim))
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_linalg_solve_partial(self):
         device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
@@ -1872,6 +3218,278 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         expected = torch.linalg.solve(A, B)
         result = torch.linalg.solve(dt_A, dt_B)
         self.assertEqual(result.full_tensor(), expected)
+
+    @with_comms
+    @skip_unless_torch_gpu
+    @parametrize(
+        "op_name",
+        [
+            "solve_triangular",
+            "cholesky_solve",
+            "triangular_solve",
+            "ldl_solve",
+            "lu_solve",
+            "solve",
+        ],
+    )
+    @parametrize(
+        "batch_case", ["same", "rhs_unbatched", "factor_unbatched", "size_one"]
+    )
+    def test_linalg_solve_broadcast_batch_dims(self, op_name, batch_case):
+        # Batch dims broadcast, so Shard(0) on all inputs hits matrix dims and size-1 dims.
+        if op_name == "ldl_solve" and batch_case == "size_one":
+            self.skipTest("eager ldl_solve mishandles 2-D batch broadcasting")
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, n, k = self.world_size, 3, 2
+        batch_a, batch_b = {
+            "same": ((ws,), (ws,)),
+            "rhs_unbatched": ((ws,), ()),
+            "factor_unbatched": ((), (ws,)),
+            "size_one": ((ws, 1), (1, ws)),
+        }[batch_case]
+        eye = torch.eye(n, device=self.device_type)
+        a = torch.randn(*batch_a, n, n, device=self.device_type)
+        rhs = torch.randn(*batch_b, n, k, device=self.device_type)
+        if op_name == "solve_triangular":
+            fn = functools.partial(torch.linalg.solve_triangular, upper=True)
+            inputs = (a.triu() + 4 * eye, rhs)
+        elif op_name == "cholesky_solve":
+            spd = a @ a.mT + n * eye
+            fn, inputs = torch.cholesky_solve, (rhs, torch.linalg.cholesky(spd))
+        elif op_name == "triangular_solve":
+            fn, inputs = torch.triangular_solve, (rhs, a.triu() + 4 * eye)
+        elif op_name == "ldl_solve":
+            LD, pivots, _ = torch.linalg.ldl_factor_ex(a + a.mT + 2 * n * eye)
+            fn, inputs = torch.linalg.ldl_solve, (LD, pivots, rhs)
+        elif op_name == "solve":
+            # (result, LU, pivots, info): LU, pivots and info only carry A's batch dims
+            fn, inputs = torch.ops.aten._linalg_solve_ex, (a + 4 * eye, rhs)
+        else:
+            LU, pivots = torch.linalg.lu_factor(a + a.mT + 2 * n * eye)
+            fn, inputs = torch.linalg.lu_solve, (LU, pivots, rhs)
+
+        results = fn(*(distribute_tensor(t, device_mesh, [Shard(0)]) for t in inputs))
+        expected = fn(*inputs)
+        if isinstance(expected, torch.Tensor):
+            results, expected = (results,), (expected,)
+        for result, expect in zip(results, expected):
+            self.assertEqual(result.full_tensor(), expect)
+        if batch_case != "size_one":
+            self.assertEqual(results[0].placements, (Shard(0),))
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_solve_triangular_replicated_batched_a(self):
+        # Each rank solves its B shard against the matching slice of A, not all of A.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        A = torch.randn(ws, 3, 3, device=dev).triu() + 4 * torch.eye(3, device=dev)
+        B = torch.randn(ws, 3, 2, device=dev)
+        dt_A = distribute_tensor(A, device_mesh, [Replicate()])
+        dt_B = distribute_tensor(B, device_mesh, [Shard(0)])
+        result = torch.linalg.solve_triangular(dt_A, dt_B, upper=True)
+        expected = torch.linalg.solve_triangular(A, B, upper=True)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(result.placements, (Shard(0),))
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_linalg_solve_vector_rhs(self):
+        # B is a batch of vectors if it is 1-D or has A's shape without the last dim.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        A = torch.randn(ws, 3, 3, device=dev) + 4 * torch.eye(3, device=dev)
+        dt_A = distribute_tensor(A, device_mesh, [Shard(0)])
+        for b in (torch.randn(ws, 3, device=dev), torch.randn(3, device=dev)):
+            result = torch.linalg.solve(
+                dt_A, distribute_tensor(b, device_mesh, [Shard(0)])
+            )
+            self.assertEqual(result.full_tensor(), torch.linalg.solve(A, b))
+            self.assertEqual(result.placements, (Shard(0),))
+
+    @with_comms
+    def test_integer_avg_pool_and_upsample_partial(self):
+        # Integer avg_pool truncates and uint8 interpolation rounds, so
+        # pooling/resizing each rank's piece and then summing is wrong.
+        mesh = self.build_device_mesh()
+        local = torch.tensor([0, 1], device=self.device_type).reshape(1, 1, 1, 2)
+        local = local.repeat(1, 3, 1, 1)
+        is_cpu = self.device_type == "cpu"
+        # (name, input, fn, keeps_partial, cpu_only). Integer avg_pool and its
+        # backward, and uint8 antialias / inter-area upsample, only have CPU
+        # kernels; TestIntegerPartialStrategyGates covers their strategy gates
+        # on every device.
+        cases = [
+            ("avg_pool2d_int64", local, lambda t: F.avg_pool2d(t, (1, 2)), False, True),
+            (
+                "avg_pool2d_float",
+                local.float(),
+                lambda t: F.avg_pool2d(t, (1, 2)),
+                True,
+                False,
+            ),
+            (
+                "bilinear_aa_uint8",
+                local.to(torch.uint8),
+                lambda t: F.interpolate(
+                    t, size=(1, 1), mode="bilinear", antialias=True
+                ),
+                False,
+                True,
+            ),
+            (
+                "nearest_uint8",
+                local.to(torch.uint8),
+                lambda t: F.interpolate(t, size=(2, 4), mode="nearest"),
+                True,
+                False,
+            ),
+            (
+                "inter_area_uint8",
+                local.to(torch.uint8),
+                lambda t: F.interpolate(t, size=(1, 1), mode="inter-area"),
+                False,
+                True,
+            ),
+            (
+                # Called directly: autograd never produces integer grads.
+                "avg_pool2d_backward_int64",
+                local,
+                lambda g: aten.avg_pool2d_backward(
+                    g, g, [1, 1], [1, 1], [0, 0], False, True, 2
+                ),
+                False,
+                True,
+            ),
+        ]
+        for name, x, fn, keeps_partial, cpu_only in cases:
+            if cpu_only and not is_cpu:
+                continue
+            with self.subTest(name):
+                partial = DTensor.from_local(x, mesh, [Partial("sum")])
+                result = fn(partial)
+                self.assertEqual(result.placements[0].is_partial(), keeps_partial)
+                self.assertEqual(result.full_tensor(), fn(partial.full_tensor()))
+
+    @with_comms
+    @parametrize("spatial_rank", [1, 2, 3])
+    @parametrize("mode", ["nearest", "nearest-exact"])
+    def test_interpolation_nearest_empty_batch(self, spatial_rank, mode):
+        device_mesh = self.build_device_mesh()
+        x = torch.empty(0, 4, *(8,) * spatial_rank, device=self.device_type)
+        kwargs = dict(size=(4,) * spatial_rank, mode=mode)
+        dt_out = F.interpolate(distribute_tensor(x, device_mesh, [Shard(0)]), **kwargs)
+        self.assertEqual(dt_out.full_tensor(), F.interpolate(x, **kwargs))
+
+    @with_comms
+    def test_pixel_shuffle_unshuffle(self):
+        # The local kernel needs pixel_shuffle's local C to be a multiple of
+        # r^2 and pixel_unshuffle's local H/W to be multiples of r, and the
+        # rescaled output chunks must match torch.chunk's layout.
+        mesh = self.build_device_mesh()
+        ws = self.world_size
+        r = 2
+        unshuffle = lambda t: F.pixel_unshuffle(t, r)  # noqa: E731
+        shuffle = lambda t: F.pixel_shuffle(t, r)  # noqa: E731
+        # (fn, shape, shard dim, stays sharded)
+        cases = [
+            (unshuffle, (2 * ws - 1, 2, 4, 4), 0, True),  # uneven batch is fine
+            (unshuffle, (1, ws, 4, 4), 1, True),
+            (unshuffle, (1, 2, r * ws, 4), 2, True),
+            (unshuffle, (1, 2, 4, r * ws), 3, True),
+            (unshuffle, (1, ws + 1, 4, 4), 1, False),  # output chunks misalign
+            (
+                unshuffle,
+                (1, 2, r * (ws + 1), 4),
+                2,
+                False,
+            ),  # local H not a multiple of r
+            (shuffle, (1, r * r * ws, 2, 2), 1, True),
+            (
+                shuffle,
+                (1, r * r * (ws + 1), 2, 2),
+                1,
+                False,
+            ),  # local C not a multiple of r^2
+            (shuffle, (1, 4, ws, 2), 2, True),
+            (shuffle, (1, 4, ws + 1, 2), 2, False),  # output chunks misalign
+        ]
+        for fn, shape, dim, stays_sharded in cases:
+            x = (
+                torch.arange(torch.Size(shape).numel(), device=self.device_type)
+                .view(shape)
+                .float()
+            )
+            dx = distribute_tensor(x, mesh, [Shard(dim)])
+            with CommDebugMode() as comm_mode:
+                out = fn(dx)
+            self.assertEqual(out.full_tensor(), fn(x))
+            self.assertEqual(out.placements == (Shard(dim),), stays_sharded)
+            if stays_sharded:
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+
+        partial = DTensor.from_local(
+            torch.randn(1, 4, 2, 2, device=self.device_type), mesh, [Partial("max")]
+        )
+        out = shuffle(partial)
+        self.assertEqual(out.placements, (Partial("max"),))
+        self.assertEqual(out.full_tensor(), shuffle(partial.full_tensor()))
+
+    @with_comms
+    @parametrize("op_name", ["pixel_shuffle", "pixel_unshuffle"])
+    @parametrize("shard_dim", [1, 2, 3])
+    @parametrize("factor", [2, 3])
+    def test_pixel_shuffle_out(self, op_name, shard_dim, factor):
+        if self.world_size < 2:
+            self.skipTest("Requires at least two ranks")
+        mesh = self.build_device_mesh()
+        if op_name == "pixel_shuffle":
+            shape = [1, factor * factor, 2, 2]
+            shape[shard_dim] = self.world_size * (
+                factor * factor if shard_dim == 1 else 1
+            )
+        else:
+            shape = [1, 1, factor * 2, factor * 2]
+            shape[shard_dim] = self.world_size * (1 if shard_dim == 1 else factor)
+        x = (
+            torch.arange(torch.Size(shape).numel(), device=self.device_type)
+            .reshape(shape)
+            .float()
+        )
+        op = getattr(aten, op_name)
+        expected = op.default(x, factor)
+        dx = distribute_tensor(x, mesh, [Shard(shard_dim)])
+        out = distribute_tensor(torch.zeros_like(expected), mesh, [Shard(shard_dim)])
+        for _ in range(2):
+            out.fill_(-1)
+            with CommDebugMode() as comm_mode:
+                result = op.out(dx, factor, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(out.placements, (Shard(shard_dim),))
+            self.assertEqual(out.full_tensor(), expected)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    @parametrize("op_name", ["pixel_shuffle", "pixel_unshuffle"])
+    def test_pixel_shuffle_out_rejects_invalid_blocks(self, op_name):
+        if self.world_size < 2:
+            self.skipTest("Requires at least two ranks")
+        mesh = self.build_device_mesh()
+        factor = 2
+        if op_name == "pixel_shuffle":
+            shape, dim = (1, factor * factor * (2 * self.world_size - 1), 2, 2), 1
+        else:
+            shape, dim = (1, 1, factor * (self.world_size + 1), 4), 2
+        x = torch.randn(shape, device=self.device_type)
+        op = getattr(aten, op_name)
+        expected = op.default(x, factor)
+        dx = distribute_tensor(x, mesh, [Shard(dim)])
+        out = distribute_tensor(torch.zeros_like(expected), mesh, [Shard(dim)])
+        with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+            op.out(dx, factor, out=out)
 
     @with_comms
     def test_interpolation_upsample_ops(self):
@@ -2108,6 +3726,145 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     self.assertEqual(dt_bias_bwd.grad.full_tensor(), ref_bias.grad)
 
 
+class TestIntegerPartialStrategyGates(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @staticmethod
+    def _partials(rules):
+        return [r[0].reduce_op for r in rules if isinstance(r[0], Partial)]
+
+    def test_integer_partial_gates(self):
+        # Integer avg_pool (and its backward) truncates and integer
+        # interpolation rounds, so Partial must not pass through them. Nearest
+        # backward sums grads, and an integer average truncates per rank, so
+        # integer grads keep only Partial("sum") (complex grads keep both).
+        from torch.distributed.tensor._dtensor_spec import TensorMeta
+        from torch.distributed.tensor._ops._math_ops import (
+            interp_pool_1out_2in_strategy,
+            interp_upsample_1out_1in_strategy,
+            pooling_single_dim_strategy,
+        )
+
+        def meta(dtype):
+            return TensorMeta(torch.Size([1, 3, 2, 2]), (12, 4, 2, 1), dtype)
+
+        for dtype, expected in ((torch.int64, []), (torch.float32, ["sum", "avg"])):
+            pool_args = (meta(dtype), [1, 2], [1, 2], [0, 0], False, True, None)
+            rules = pooling_single_dim_strategy(aten.avg_pool2d.default, pool_args, {})
+            self.assertEqual(self._partials(rules), expected, msg=str(dtype))
+            bwd_args = (meta(dtype), meta(dtype), [1, 2], [1, 2], [0, 0])
+            bwd_args += (False, True, None)
+            rules = interp_pool_1out_2in_strategy(
+                aten.avg_pool2d_backward.default, bwd_args, {}
+            )
+            self.assertEqual(self._partials(rules), expected, msg=str(dtype))
+
+        for op, dtype, expected in (
+            (aten.upsample_nearest2d_backward.default, torch.uint8, ["sum"]),
+            (aten.upsample_nearest2d_backward.default, torch.float32, ["sum", "avg"]),
+            # complex grads do not truncate, so Partial("avg") is kept
+            (aten.upsample_nearest2d_backward.default, torch.complex64, ["sum", "avg"]),
+            (aten.upsample_nearest2d.default, torch.complex64, ["sum", "avg"]),
+            (aten.upsample_nearest2d.default, torch.uint8, ["sum", "avg"]),
+            (aten.upsample_bilinear2d.default, torch.uint8, []),
+            (aten.upsample_bilinear2d.default, torch.float32, ["sum", "avg"]),
+        ):
+            rules = interp_upsample_1out_1in_strategy(op, (meta(dtype), [4, 4]), {})
+            self.assertEqual(self._partials(rules), expected, msg=f"{op} {dtype}")
+
+
+class TestPointwiseLossRegistration(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_mean_backward_has_no_sharded_strategy(self):
+        # The custom op handler rewrites "mean" backwards, so only direct sharding
+        # propagation reaches this rule. It must keep them replicated: the kernel
+        # divides by its input's numel, and on a shard that is the local numel.
+        from torch.distributed.tensor._dtensor_spec import TensorMeta
+        from torch.distributed.tensor._ops._math_ops import (
+            pointwise_loss_single_dim_strategy as strategy,
+        )
+
+        def meta(*shape):
+            return TensorMeta(torch.Size(shape), (1,) * len(shape), torch.float32)
+
+        op = aten.mse_loss_backward.default
+        args = (meta(), meta(8, 3), meta(8, 3))
+        self.assertEqual(strategy(op, (*args, 1), {}), [])
+        self.assertNotEqual(strategy(op, (*args, 2), {}), [])
+
+    def test_squeeze_check_with_symbolic_shapes(self):
+        # torch.compile(dynamic=True) passes symbolic shapes, which must not be
+        # hashed, and unbacked ones must not be guarded on: equal shapes get the
+        # same strategies as static ones, and ones that may differ replicate.
+        from torch._dynamo.source import ConstantSource
+        from torch.distributed.tensor._dtensor_spec import TensorMeta
+        from torch.distributed.tensor._ops._math_ops import (
+            pointwise_loss_single_dim_strategy as strategy,
+        )
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        n = shape_env.create_symintnode(
+            shape_env.create_symbol(8, ConstantSource("n")), hint=8
+        )
+
+        def meta(*shape):
+            return TensorMeta(torch.Size(shape), (1,) * len(shape), torch.float32)
+
+        op = aten.binary_cross_entropy.default
+        expected = repr(strategy(op, (meta(8, 3), meta(8, 3), None, 1), {}))
+        self.assertIn("Partial(avg)", expected)
+        symbolic = strategy(op, (meta(n, 3), meta(n, 3), None, 1), {})
+        self.assertEqual(repr(symbolic), expected)
+        self.assertEqual(strategy(op, (meta(n, 1), meta(n), None, 1), {}), [])
+        u0, u1 = shape_env.create_unbacked_symint(), shape_env.create_unbacked_symint()
+        self.assertEqual(strategy(op, (meta(u0, 3), meta(u1, 3), None, 1), {}), [])
+        self.assertEqual(shape_env.guards, [])
+
+    def test_overloads_registered(self):
+        # Every overload has the full-mesh filter; only backward overloads get
+        # the "mean" custom op handler.
+        from torch.distributed.tensor._ops._math_ops import (
+            _pointwise_loss_backward_handler,
+            _pointwise_loss_full_mesh_strategy_filter,
+        )
+
+        strategies = (
+            DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        )
+        handlers = DTensor._op_dispatcher._custom_op_handlers
+        packets = {
+            aten.binary_cross_entropy: False,
+            aten.binary_cross_entropy_with_logits: False,
+            aten.huber_loss: False,
+            aten.mse_loss: False,
+            aten.smooth_l1_loss: False,
+            aten.soft_margin_loss: False,
+            aten.binary_cross_entropy_backward: True,
+            aten.huber_loss_backward: True,
+            aten.mse_loss_backward: True,
+            aten.smooth_l1_loss_backward: True,
+            aten.soft_margin_loss_backward: True,
+        }
+        for packet, is_backward in packets.items():
+            for op in packet.op_overloads():
+                self.assertIs(
+                    strategies[op].full_mesh_strategy_filter,
+                    _pointwise_loss_full_mesh_strategy_filter,
+                    msg=str(op),
+                )
+                self.assertEqual(
+                    handlers.get(op) is _pointwise_loss_backward_handler,
+                    is_backward,
+                    msg=str(op),
+                )
+
+
+instantiate_device_type_tests(DTensorBoolReductionTest, globals())
+instantiate_device_type_tests(DTensorBoolReduction2DMeshTest, globals())
+instantiate_device_type_tests(DTensorLogsumexpTest, globals())
+instantiate_parametrized_tests(DistMathOpsTest)
 DistMathOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMathOpsTest, base_class=LocalDTensorContinuousTestBase
 )
