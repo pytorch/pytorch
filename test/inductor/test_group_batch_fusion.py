@@ -17,8 +17,10 @@ from torch._inductor.fx_passes.group_batch_fusion import (
     _option_matches_graph_devices,
     apply_group_batch_fusion,
     BatchLinearLHSFusion,
+    BatchLinearRHSFusion,
     BatchSubPostGradFusion,
     default_graph_search_options,
+    MMAddKCatFusion,
 )
 from torch._inductor.fx_passes.pad_mm import _pad_pass_measured
 from torch._inductor.test_case import run_tests, TestCase
@@ -28,12 +30,14 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import BF16X9_SUPPORTED
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     instantiate_parametrized_tests,
     parametrize,
     recover_orig_fp32_precision,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
+    HAS_GPU,
     HAS_XPU_AND_TRITON,
     requires_gpu,
 )
@@ -3834,6 +3838,375 @@ class TestCatLinearFusion(TestCase):
             for gr, gs in zip(in_ref, in_res):
                 self.assertEqual(gr, gs)
             counters.clear()
+
+
+@instantiate_parametrized_tests
+class TestSiblingLinearBwdFusion(TestCase):
+    @parametrize("device", ["cpu", GPU_TYPE] if HAS_GPU else ["cpu"])
+    def test_sibling_linear_bwd_rhs_and_k_cat_fusion(self, device):
+        """batch_linear_rhs (dW) + mm_add_k_cat (dX) fuse sibling linear backward
+        without state-dict changes, respecting determinism and byte caps."""
+        dtype = torch.bfloat16 if device != "cpu" else torch.float32
+        T, D, N1, N2 = 128, 256, 64, 4
+
+        x = torch.randn(T, D, device=device, dtype=dtype) * 0.1
+        w1 = torch.randn(N1, D, device=device, dtype=dtype) * 0.1
+        w2 = torch.randn(N2, D, device=device, dtype=dtype) * 0.1
+        dy1 = torch.randn(T, N1, device=device, dtype=dtype) * 0.1
+        dy2 = torch.randn(T, N2, device=device, dtype=dtype) * 0.1
+
+        def mod(inp, p1, p2):
+            return torch.nn.functional.linear(inp, p1), torch.nn.functional.linear(
+                inp, p2
+            )
+
+        def run(fn):
+            xp = x.detach().clone().requires_grad_(True)
+            p1 = w1.detach().clone().requires_grad_(True)
+            p2 = w2.detach().clone().requires_grad_(True)
+            y1, y2 = fn(xp, p1, p2)
+            torch.autograd.backward((y1, y2), (dy1, dy2))
+            return y1.detach(), y2.detach(), xp.grad, p1.grad, p2.grad
+
+        ref = run(mod)
+        opts = {
+            "batch_linear_lhs": {"min_fuse_set_size": 2, "devices": (device,)},
+            "batch_linear_rhs": {"min_fuse_set_size": 2, "devices": (device,)},
+            "mm_add_k_cat": {"devices": (device,)},
+        }
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(
+            post_grad_fusion_options=opts, freezing=False
+        ):
+            out = run(torch.compile(mod, fullgraph=True))
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 1)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 1)
+        # Returned sibling weight grads must not alias each other.
+        self.assertNotEqual(
+            out[3].untyped_storage().data_ptr(), out[4].untyped_storage().data_ptr()
+        )
+        tol = {"atol": 2e-2, "rtol": 2e-2} if dtype == torch.bfloat16 else {}
+        for expected, actual in zip(ref, out):
+            self.assertEqual(actual, expected, **tol)
+
+        # Both passes are deterministic graph rewrites, so both stay on under
+        # DeterministicGuard(True) and reproduce bitwise across runs.
+        torch._dynamo.reset()
+        counters.clear()
+        with (
+            DeterministicGuard(True),
+            torch._inductor.config.patch(post_grad_fusion_options=opts, freezing=False),
+        ):
+            compiled = torch.compile(mod, fullgraph=True)
+            det_out1 = run(compiled)
+            det_out2 = run(compiled)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 1)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 1)
+        for first, second in zip(det_out1, det_out2):
+            self.assertEqual(first, second, atol=0, rtol=0)
+
+        # batch_invariant=True disables both passes.
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(
+            post_grad_fusion_options=opts, freezing=False, batch_invariant=True
+        ):
+            run(torch.compile(mod, fullgraph=True))
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 0)
+
+        # Fuse-level byte cap declines oversized subsets cleanly.
+        single_lhs_bytes = T * N1 * x.element_size()
+        capped_opts = {
+            "batch_linear_rhs": {
+                "min_fuse_set_size": 2,
+                "devices": (device,),
+                "max_fuse_tensor_bytes_batch_linear_rhs": single_lhs_bytes + 1,
+            },
+            "mm_add_k_cat": {
+                "devices": (device,),
+                "max_fuse_tensor_bytes_mm_add_k_cat": single_lhs_bytes,
+            },
+        }
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(
+            post_grad_fusion_options=capped_opts, freezing=False
+        ):
+            run(torch.compile(mod, fullgraph=True))
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 0)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs_declined"], 1)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat_declined"], 1)
+
+    def test_batch_linear_rhs_shared_x_add_handoff(self):
+        """batch_linear_rhs fuses mm(A1, X) + mm(A2, X) unless mm_add_k_cat is on."""
+        a1 = torch.randn(16, 8)
+        a2 = torch.randn(16, 8)
+        x = torch.randn(8, 32)
+
+        def fn(u1, u2, w):
+            return u1 @ w + u2 @ w
+
+        expected = fn(a1, a2, x)
+
+        rhs_only_opts = {
+            "batch_linear_rhs": {"min_fuse_set_size": 2, "devices": ("cpu",)},
+        }
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(post_grad_fusion_options=rhs_only_opts):
+            actual = torch.compile(fn, fullgraph=True)(a1, a2, x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 1)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+
+        both_opts = {
+            "batch_linear_rhs": {"min_fuse_set_size": 2, "devices": ("cpu",)},
+            "mm_add_k_cat": {"devices": ("cpu",)},
+        }
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(post_grad_fusion_options=both_opts):
+            actual_both = torch.compile(fn, fullgraph=True)(a1, a2, x)
+        self.assertEqual(actual_both, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_rhs"], 0)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 1)
+
+    def test_mm_add_k_cat_3term_cleanup_and_guards(self):
+        """3-term chains leave zero dead mm nodes; duplicate terms, non-unit
+        alpha/beta, and symbolic K are rejected; constructor does not mutate defaults."""
+        orig_min = default_graph_search_options["min_fuse_set_size"]
+        _ = MMAddKCatFusion()
+        self.assertEqual(default_graph_search_options["min_fuse_set_size"], orig_min)
+
+        # Direct FX 3-term addmm chain: exactly 1 aten.mm node must remain.
+        g = torch.fx.Graph()
+        a1, b1 = g.placeholder("a1"), g.placeholder("b1")
+        a2, b2 = g.placeholder("a2"), g.placeholder("b2")
+        a3, b3 = g.placeholder("a3"), g.placeholder("b3")
+        for node, shp in (
+            (a1, (16, 4)),
+            (b1, (4, 32)),
+            (a2, (16, 8)),
+            (b2, (8, 32)),
+            (a3, (16, 12)),
+            (b3, (12, 32)),
+        ):
+            node.meta["val"] = torch.empty(shp)
+        m1 = g.call_function(torch.ops.aten.mm.default, (a1, b1))
+        m1.meta["val"] = torch.empty((16, 32))
+        m2 = g.call_function(torch.ops.aten.addmm.default, (m1, a2, b2))
+        m2.meta["val"] = torch.empty((16, 32))
+        m3 = g.call_function(torch.ops.aten.addmm.default, (m2, a3, b3))
+        m3.meta["val"] = torch.empty((16, 32))
+        g.output(m3)
+        gm = torch.fx.GraphModule({}, g)
+        counters.clear()
+        rule = MMAddKCatFusion(
+            graph_search_options={
+                **default_graph_search_options,
+                "devices": ("cpu",),
+            }
+        )
+        apply_group_batch_fusion(gm.graph, rule)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 1)
+        mm_nodes = [
+            node
+            for node in gm.graph.nodes
+            if node.target in (torch.ops.aten.mm.default, torch.ops.aten.addmm.default)
+        ]
+        self.assertEqual(len(mm_nodes), 1)
+
+        # Quantized weight conversion (int8 -> float32) must be rejected.
+        gq = torch.fx.Graph()
+        qa1, qb1_q = gq.placeholder("a1"), gq.placeholder("b1_q")
+        qa2, qb2 = gq.placeholder("a2"), gq.placeholder("b2")
+        qa1.meta["val"] = torch.empty((16, 4))
+        qb1_q.meta["val"] = torch.empty((4, 32), dtype=torch.int8)
+        qa2.meta["val"] = torch.empty((16, 8))
+        qb2.meta["val"] = torch.empty((8, 32))
+        qb1 = gq.call_function(
+            torch.ops.prims.convert_element_type.default, (qb1_q, torch.float32)
+        )
+        qb1.meta["val"] = torch.empty((4, 32))
+        qm1 = gq.call_function(torch.ops.aten.mm.default, (qa1, qb1))
+        qm1.meta["val"] = torch.empty((16, 32))
+        qm2 = gq.call_function(torch.ops.aten.addmm.default, (qm1, qa2, qb2))
+        qm2.meta["val"] = torch.empty((16, 32))
+        gq.output(qm2)
+        gmq = torch.fx.GraphModule({}, gq)
+        counters.clear()
+        apply_group_batch_fusion(gmq.graph, rule)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+
+        # Duplicate term add(m, m) and self-operand addmm(m, m, c) must be rejected.
+        def dup_add(a, b):
+            m = a @ b
+            return m + m
+
+        def self_addmm(a, b, c):
+            m = a @ b
+            return torch.addmm(m, m, c)
+
+        def non_unit_addmm(a, b, c, d):
+            return torch.addmm(a @ b, c, d, beta=2.0)
+
+        a = torch.randn(16, 16)
+        b = torch.randn(16, 16)
+        c = torch.randn(16, 16)
+        d = torch.randn(16, 16)
+        opts = {"mm_add_k_cat": {"devices": ("cpu",)}}
+        for fn, args in (
+            (dup_add, (a, b)),
+            (self_addmm, (a, b, c)),
+            (non_unit_addmm, (a, b, c, d)),
+        ):
+            torch._dynamo.reset()
+            counters.clear()
+            with torch._inductor.config.patch(post_grad_fusion_options=opts):
+                out = torch.compile(fn, fullgraph=True)(*args)
+            self.assertEqual(out, fn(*args))
+            self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+
+        # Dynamic M fires; symbolic K safely bails.
+        am = torch.randn(16, 8)
+        bm = torch.randn(8, 32)
+        cm = torch.randn(16, 4)
+        dm = torch.randn(4, 32)
+        torch._dynamo.mark_dynamic(am, 0)
+        torch._dynamo.mark_dynamic(cm, 0)
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(post_grad_fusion_options=opts):
+            out_m = torch.compile(lambda x1, y1, x2, y2: x1 @ y1 + x2 @ y2)(
+                am, bm, cm, dm
+            )
+        self.assertEqual(out_m, am @ bm + cm @ dm)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 1)
+
+        ak = torch.randn(16, 8)
+        bk = torch.randn(8, 32)
+        ck = torch.randn(16, 8)
+        dk = torch.randn(8, 32)
+        torch._dynamo.mark_dynamic(ak, 1)
+        torch._dynamo.mark_dynamic(bk, 0)
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._inductor.config.patch(post_grad_fusion_options=opts):
+            out_k = torch.compile(lambda x1, y1, x2, y2: x1 @ y1 + x2 @ y2)(
+                ak, bk, ck, dk
+            )
+        self.assertEqual(out_k, ak @ bk + ck @ dk)
+        self.assertEqual(counters["inductor"]["mm_add_k_cat"], 0)
+
+    def test_sibling_linear_fusions_keep_order_and_mutations(self):
+        """Fused graphs stay topologically sorted, and no fusion moves a read of a
+        tensor past an in-place write to it."""
+
+        def rhs_user_between(a1, a2, x):
+            m1 = torch.mm(a1, x)
+            scaled = m1 * 2
+            m2 = torch.mm(a2, x)
+            return scaled, m2
+
+        def lhs_user_between(x, w1, w2):
+            m1 = torch.mm(x, w1)
+            scaled = m1 * 2
+            m2 = torch.mm(x, w2)
+            return scaled, m2
+
+        def rhs_write_between(a1, a2, x):
+            m1 = torch.mm(a1, x)
+            a1.zero_()
+            m2 = torch.mm(a2, x)
+            return m1 * 1, m2 * 1
+
+        def lhs_write_between(x, w1, w2):
+            m1 = torch.mm(x, w1)
+            w1.zero_()
+            m2 = torch.mm(x, w2)
+            return m1 * 1, m2 * 1
+
+        def k_cat_write_between(a1, b1, a2, b2):
+            m1 = torch.mm(a1, b1)
+            a1.zero_()
+            m2 = torch.mm(a2, b2)
+            return m1 + m2
+
+        def rhs_inputs():
+            return [torch.full((2, 4), 2.0), torch.ones(3, 4), torch.ones(4, 8)]
+
+        def lhs_inputs():
+            return [torch.ones(2, 4), torch.full((4, 3), 2.0), torch.ones(4, 5)]
+
+        def k_cat_inputs():
+            return [
+                torch.full((1, 2), 2.0),
+                torch.ones(2, 1),
+                torch.full((1, 2), 4.0),
+                torch.ones(2, 1),
+            ]
+
+        # (graph, rule, counter, expected fusions, inputs)
+        cases = [
+            (
+                rhs_user_between,
+                BatchLinearRHSFusion,
+                "batch_linear_rhs",
+                1,
+                rhs_inputs,
+            ),
+            (
+                lhs_user_between,
+                BatchLinearLHSFusion,
+                "batch_linear_lhs",
+                1,
+                lhs_inputs,
+            ),
+            (
+                rhs_write_between,
+                BatchLinearRHSFusion,
+                "batch_linear_rhs",
+                0,
+                rhs_inputs,
+            ),
+            (
+                lhs_write_between,
+                BatchLinearLHSFusion,
+                "batch_linear_lhs",
+                0,
+                lhs_inputs,
+            ),
+            (
+                k_cat_write_between,
+                MMAddKCatFusion,
+                "mm_add_k_cat",
+                0,
+                k_cat_inputs,
+            ),
+        ]
+        for fn, rule_cls, counter, expected_count, make_inputs in cases:
+            with self.subTest(fn=fn.__name__):
+                # make_fx keeps in-place ops, like a post-grad graph with a
+                # mutation between the sibling matmuls.
+                with FakeTensorMode():
+                    gm = make_fx(fn)(*make_inputs())
+                expected = gm(*make_inputs())
+
+                counters.clear()
+                rule = rule_cls(
+                    graph_search_options={
+                        **default_graph_search_options,
+                        "min_fuse_set_size": 2,
+                    }
+                )
+                apply_group_batch_fusion(gm.graph, rule)
+                gm.graph.lint()
+                self.assertEqual(counters["inductor"][counter], expected_count)
+                self.assertEqual(gm(*make_inputs()), expected)
 
 
 if __name__ == "__main__":

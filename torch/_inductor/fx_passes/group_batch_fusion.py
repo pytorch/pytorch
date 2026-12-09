@@ -4,7 +4,7 @@ import logging
 import operator
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Set as AbstractSet
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch._dynamo.utils import counters, is_node_meta_valid
@@ -27,7 +27,9 @@ from ..pattern_matcher import (
     _merge_custom_context,
     CallFunctionVarArgs,
     CallMethodVarArgs,
+    compute_mutation_region_ids,
     get_arg_value,
+    get_mutation_region_id,
     MatchResult,
     stable_topological_sort,
 )
@@ -559,47 +561,70 @@ class BatchPointwiseMathOpsPostGradFusion(BatchPointwiseOpsFusionFactory):
         ] += 1
 
 
-@register_fusion("batch_linear_lhs", pre_grad=False)
-class BatchLinearLHSFusion(BatchFusion):
-    """
-    Post-grad batch linear left-hand side fusion. Fuses mm/addmm calls that
-    share an input into one wide GEMM, then splits the result. Split widths
-    are static only when the static_widths_only option is set. Enabled by
-    default on XPU with a byte cap on the fused weights plus the copies added
-    for returned outputs.
-    """
+def _validate_max_bytes_option(options: dict[str, Any], key: str) -> int | None:
+    max_bytes = options.get(key)
+    if max_bytes is not None and (
+        isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0
+    ):
+        raise ValueError(f"{key} must be a positive int in bytes, got {max_bytes!r}")
+    return max_bytes
 
-    def __init__(self, **kwargs) -> None:
+
+def _alignment_pad(total: int, align: int) -> int:
+    """Return elements needed to pad `total` to a multiple of `align` (or 0)."""
+    if align <= 1 or not config.shape_padding or total < align:
+        return 0
+    return (-total) % align
+
+
+def _is_quantized_weight_conversion(node: torch.fx.Node) -> bool:
+    # Keep int8 weight-only quantization patterns for the WOQ matcher.
+    pending = [node]
+    seen = OrderedSet()
+    while pending:
+        cur = pending.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        target = cur.target
+        if target in (
+            torch.ops.prims.convert_element_type.default,
+            aten._to_copy.default,
+            aten.to.dtype,
+            aten.type_as.default,
+        ):
+            src = cur.args[0]
+            if isinstance(src, torch.fx.Node):
+                value = src.meta.get("val")
+                if isinstance(value, torch.Tensor) and not (
+                    value.dtype.is_floating_point or value.dtype.is_complex
+                ):
+                    return True
+        if _is_view_op(target):
+            src = cur.args[0]
+            if isinstance(src, torch.fx.Node):
+                pending.append(src)
+    return False
+
+
+class _BatchLinearFusionBase(BatchFusion):
+    """Shared symbol-binding, visibility, and aliasing helpers for linear fusions."""
+
+    def __init__(
+        self, *, option_name: str, max_bytes_option: str, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         self._bound_symbols_graph: torch.fx.Graph | None = None
         self._bound_symbols: OrderedSet = OrderedSet()
         self._visible_output_graph: torch.fx.Graph | None = None
         self._visible_output_nodes: OrderedSet = OrderedSet()
         self._devices = _normalize_devices(
-            self.graph_search_options.get("devices"), "batch_linear_lhs"
+            self.graph_search_options.get("devices"), option_name
         )
-        max_bytes = self.graph_search_options.get(
-            "max_fuse_tensor_bytes_batch_linear_lhs"
-        )
-        if max_bytes is not None and (
-            isinstance(max_bytes, bool)
-            or not isinstance(max_bytes, int)
-            or max_bytes <= 0
-        ):
-            raise ValueError(
-                "max_fuse_tensor_bytes_batch_linear_lhs must be a positive int in "
-                f"bytes, got {max_bytes!r}"
-            )
+        _validate_max_bytes_option(self.graph_search_options, max_bytes_option)
 
-    def _addmm_node_can_be_fused(self, node: torch.fx.Node) -> bool:
-        # pyre-fixme[7]: Incompatible return type
-        return (
-            # pyrefly: ignore [bad-return]
-            node.kwargs.get("beta", DEFAULT_BETA) == DEFAULT_BETA
-            and node.kwargs.get("alpha", DEFAULT_ALPHA) == DEFAULT_ALPHA  # type: ignore[return-value]
-        )
-
-    def _is_input_2d(self, node: torch.fx.Node) -> bool:
+    @staticmethod
+    def _is_input_2d(node: torch.fx.Node) -> bool:
         value = node.meta.get("val", node.meta.get("example_value"))
         return value is not None and len(value.shape) == 2
 
@@ -627,36 +652,6 @@ class BatchLinearLHSFusion(BatchFusion):
         return symbols <= bound
 
     @staticmethod
-    def _is_quantized_weight_conversion(node: torch.fx.Node) -> bool:
-        # Keep int8 weight-only quantization patterns for the WOQ matcher.
-        pending = [node]
-        seen = OrderedSet()
-        while pending:
-            cur = pending.pop()
-            if cur in seen:
-                continue
-            seen.add(cur)
-            target = cur.target
-            if target in (
-                torch.ops.prims.convert_element_type.default,
-                aten._to_copy.default,
-                aten.to.dtype,
-                aten.type_as.default,
-            ):
-                src = cur.args[0]
-                if isinstance(src, torch.fx.Node):
-                    value = src.meta.get("val")
-                    if isinstance(value, torch.Tensor) and not (
-                        value.dtype.is_floating_point or value.dtype.is_complex
-                    ):
-                        return True
-            if _is_view_op(target):
-                src = cur.args[0]
-                if isinstance(src, torch.fx.Node):
-                    pending.append(src)
-        return False
-
-    @staticmethod
     def _user_visible_outputs(graph: torch.fx.Graph) -> OrderedSet[torch.fx.Node]:
         output_node = graph.output_node()
         args = output_node.args[0]
@@ -678,7 +673,7 @@ class BatchLinearLHSFusion(BatchFusion):
         visible: OrderedSet[torch.fx.Node] | None = None,
     ) -> bool:
         if visible is None:
-            visible = BatchLinearLHSFusion._user_visible_outputs(graph)
+            visible = _BatchLinearFusionBase._user_visible_outputs(graph)
         pending = [node]
         seen = OrderedSet([node])
         while pending:
@@ -775,6 +770,32 @@ class BatchLinearLHSFusion(BatchFusion):
                     return True
         return False
 
+
+@register_fusion("batch_linear_lhs", pre_grad=False)
+class BatchLinearLHSFusion(_BatchLinearFusionBase):
+    """
+    Post-grad batch linear left-hand side fusion. Fuses mm/addmm calls that
+    share an input into one wide GEMM, then splits the result. Split widths
+    are static only when the static_widths_only option is set. Enabled by
+    default on XPU with a byte cap on the fused weights plus the copies added
+    for returned outputs.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(
+            option_name="batch_linear_lhs",
+            max_bytes_option="max_fuse_tensor_bytes_batch_linear_lhs",
+            **kwargs,
+        )
+
+    def _addmm_node_can_be_fused(self, node: torch.fx.Node) -> bool:
+        # pyre-fixme[7]: Incompatible return type
+        return (
+            # pyrefly: ignore [bad-return]
+            node.kwargs.get("beta", DEFAULT_BETA) == DEFAULT_BETA
+            and node.kwargs.get("alpha", DEFAULT_ALPHA) == DEFAULT_ALPHA  # type: ignore[return-value]
+        )
+
     def match(self, node: torch.fx.Node):
         """
         Return a group key for fusable mm/addmm nodes, or None to skip.
@@ -844,7 +865,7 @@ class BatchLinearLHSFusion(BatchFusion):
         ):
             return None
         # Leave int8 weight-only quantization patterns for the WOQ matcher.
-        if self._is_quantized_weight_conversion(weight_m):  # type: ignore[arg-type]
+        if _is_quantized_weight_conversion(weight_m):  # type: ignore[arg-type]
             return None
         # Replacing a mutated mm output with a split view can break autograd.
         if any(_is_mutable_node(user.target) for user in node.users):
@@ -880,6 +901,9 @@ class BatchLinearLHSFusion(BatchFusion):
             custom.get("stream", 0),
             custom.get("mempool"),
             custom.get("mempool_device"),
+            # The wide GEMM reads all operands at the group's last node, so no
+            # in-place write may sit between the grouped nodes.
+            get_mutation_region_id(node.graph, node),
         )
         return group_key
 
@@ -967,11 +991,7 @@ class BatchLinearLHSFusion(BatchFusion):
             batch_biases = [batch_biases[i] for i in order]
             split_sections = [split_sections[i] for i in order]
 
-        pad = 0
-        if align > 1 and config.shape_padding:
-            # Avoid bloating tiny unaligned sums (e.g. 1 + 1 -> 8).
-            total_n = sum(split_sections)
-            pad = (-total_n) % align if total_n >= align else 0
+        pad = _alignment_pad(sum(split_sections), align) if align > 1 else 0
 
         visible_outputs = self._cached_user_visible_outputs(graph)
         visible_flags = [
@@ -1124,6 +1144,561 @@ class BatchLinearLHSFusion(BatchFusion):
             node.replace_all_uses_with(new_node)
             graph.erase_node(node)  # type: ignore[operator]
         counters["inductor"]["batch_linear_lhs"] += 1
+
+
+# TODO: add a cost gate shared by batch_linear_lhs, batch_linear_rhs and
+# mm_add_k_cat. With all three on, a 1024-wide plus a 1-wide sibling linear
+# (4096 tokens, 2048 features) runs 0.82x vs unfused on H100, and the byte caps
+# cannot catch it. A gate needs timings on more shapes than measured so far.
+@register_fusion("batch_linear_rhs", pre_grad=False)
+class BatchLinearRHSFusion(_BatchLinearFusionBase):
+    """Fuse sibling `mm(A_i, X)` calls sharing `X` into one GEMM and split dim 0.
+
+    Example (backward weight grads `dW_i = dY_i^T @ X`):
+
+        mm(A1, X), mm(A2, X)  ->  split_with_sizes(mm(cat([A1, A2], 0), X), [M1, M2], 0)
+
+    Off under `config.batch_invariant`: when `M` is a batch dim (two inputs
+    through one weight), fused `M` and byte-cap decisions vary with batch size.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(
+            option_name="batch_linear_rhs",
+            max_bytes_option="max_fuse_tensor_bytes_batch_linear_rhs",
+            **kwargs,
+        )
+
+    def match(self, node: torch.fx.Node):
+        if config.batch_invariant or node.meta.get("from_batch_linear_rhs"):
+            return None
+
+        devices = self._devices
+        if devices is not None:
+            value = node.meta.get("val")
+            if not (isinstance(value, torch.Tensor) and value.device.type in devices):
+                return None
+
+        if not CallFunctionVarArgs(aten.mm.default).match(node):
+            return None
+
+        lhs_m, rhs_m = node.args
+        # Leave mm chains feeding add/addmm for MMAddKCatFusion when enabled.
+        if "mm_add_k_cat" in config.post_grad_fusion_options and any(
+            user.target is aten.add.Tensor
+            or (
+                user.target is aten.addmm.default
+                and user.args
+                and user.args[0] is node
+            )
+            for user in node.users
+        ):
+            return None
+
+        if not (
+            isinstance(lhs_m, torch.fx.Node)
+            and isinstance(rhs_m, torch.fx.Node)
+            and self._is_input_2d(lhs_m)
+            and self._is_input_2d(rhs_m)
+        ):
+            return None
+
+        lhs_val = lhs_m.meta["val"]
+        if not statically_known_true(lhs_val.shape[0] > 0):
+            return None
+
+        if self.graph_search_options.get(
+            "static_widths_only", False
+        ) and not isinstance(lhs_val.shape[0], int):
+            return None
+
+        if not self._section_symbols_are_bound(node.graph, lhs_val.shape[0]):
+            return None
+
+        max_bytes = self.graph_search_options.get(
+            "max_fuse_tensor_bytes_batch_linear_rhs"
+        )
+        if max_bytes is not None and not statically_known_true(
+            lhs_val.numel() * lhs_val.element_size() <= max_bytes
+        ):
+            return None
+
+        if self.graph_search_options.get(
+            "skip_user_visible", False
+        ) and self._reaches_user_visible_output(
+            node,
+            node.graph,
+            self._cached_user_visible_outputs(node.graph),
+        ):
+            return None
+
+        if _is_quantized_weight_conversion(lhs_m) or _is_quantized_weight_conversion(
+            rhs_m
+        ):
+            return None
+
+        if any(_is_mutable_node(user.target) for user in node.users):
+            return None
+
+        if self._reaches_raw_storage_op(node):
+            return None
+
+        if self._consumes_multiple_aliases(node):
+            return None
+
+        rhs_val = rhs_m.meta["val"]
+        custom = node.meta.get("custom", {})
+        return (
+            "batch_linear_rhs",
+            rhs_m,
+            str(lhs_val.dtype),
+            str(rhs_val.dtype),
+            str(rhs_val.device),
+            custom.get("stream", 0),
+            custom.get("mempool"),
+            custom.get("mempool_device"),
+            # The fused GEMM reads all operands at the group's last node, so no
+            # in-place write may sit between the grouped nodes.
+            get_mutation_region_id(node.graph, node),
+        )
+
+    def fuse(self, graph: torch.fx.Graph, subset: list[torch.fx.Node]):
+        """Fuse sibling `mm(A_i, X)` nodes into `mm(cat(A_i, 0), X)` + dim-0 split."""
+        shared_rhs = cast(torch.fx.Node, subset[0].args[1])
+        batch_nodes = list(subset)
+        batch_lhs = [cast(torch.fx.Node, node.args[0]) for node in batch_nodes]
+        split_sections = [lhs.meta["val"].shape[0] for lhs in batch_lhs]
+
+        first_lhs_val = batch_lhs[0].meta["val"]
+        align = (
+            get_alignment_size_dtype(first_lhs_val.dtype)
+            if _pad_pass_measured(first_lhs_val.device)
+            and all(isinstance(section, int) for section in split_sections)
+            else 0
+        )
+        pad_rows = _alignment_pad(sum(split_sections), align) if align > 1 else 0
+
+        visible_outputs = self._cached_user_visible_outputs(graph)
+        visible_flags = [
+            self._reaches_user_visible_output(node, graph, visible_outputs)
+            for node in batch_nodes
+        ]
+
+        max_bytes = self.graph_search_options.get(
+            "max_fuse_tensor_bytes_batch_linear_rhs"
+        )
+        if max_bytes is not None:
+            total_bytes = 0
+            rhs_val = shared_rhs.meta["val"]
+            for lhs, visible in zip(batch_lhs, visible_flags):
+                lhs_val = lhs.meta["val"]
+                total_bytes += lhs_val.numel() * lhs_val.element_size()
+                if visible:
+                    out_dtype = torch.promote_types(lhs_val.dtype, rhs_val.dtype)
+                    total_bytes += (
+                        lhs_val.shape[0] * rhs_val.shape[1] * get_dtype_size(out_dtype)
+                    )
+
+            if not statically_known_true(total_bytes <= max_bytes):
+                counters["inductor"]["batch_linear_rhs_declined"] += 1
+                return False
+
+            if pad_rows > 0:
+                pad_bytes = (
+                    pad_rows * first_lhs_val.shape[1] * first_lhs_val.element_size()
+                )
+                if not statically_known_true(total_bytes + pad_bytes <= max_bytes):
+                    pad_rows = 0
+
+        custom_context = _common_custom_context(batch_nodes)
+
+        def _copy_custom(new_node: torch.fx.Node) -> None:
+            _merge_custom_context(new_node.meta, custom_context)
+
+        with graph.inserting_before(max(subset)):
+            if pad_rows > 0:
+                last_lhs = graph.call_function(
+                    aten.constant_pad_nd.default,
+                    args=(batch_lhs[-1], [0, 0, 0, pad_rows]),
+                )
+                _copy_custom(last_lhs)
+                last_lhs.meta["val"] = aten.constant_pad_nd(
+                    batch_lhs[-1].meta["val"],
+                    [0, 0, 0, pad_rows],
+                )
+                cat_lhs_inputs = batch_lhs[:-1] + [last_lhs]
+            else:
+                cat_lhs_inputs = batch_lhs
+
+            cat_lhs = graph.call_function(
+                aten.cat.default, args=(cat_lhs_inputs,), kwargs={"dim": 0}
+            )
+            _copy_custom(cat_lhs)
+            cat_lhs.meta["val"] = aten.cat(
+                [lhs.meta["val"] for lhs in cat_lhs_inputs], dim=0
+            )
+
+            fused_rhs = graph.call_function(
+                aten.mm.default,
+                args=(cat_lhs, shared_rhs),
+            )
+            _copy_custom(fused_rhs)
+            fused_rhs.meta["val"] = aten.mm(
+                cat_lhs.meta["val"],
+                shared_rhs.meta["val"],
+            )
+            fused_rhs.meta["from_batch_linear_rhs"] = True
+
+            split_sizes = (
+                list(split_sections) + [pad_rows]
+                if pad_rows > 0
+                else list(split_sections)
+            )
+            fused_rhs_list = graph.call_function(
+                aten.split_with_sizes.default,
+                args=(fused_rhs, split_sizes, 0),
+            )
+            _copy_custom(fused_rhs_list)
+            split_values = aten.split_with_sizes(fused_rhs.meta["val"], split_sizes, 0)
+            fused_rhs_list.meta["val"] = split_values
+
+        # Insert getitems directly after fused_rhs_list (LIFO) in ascending size
+        # order, so the largest slice lands first in graph order and
+        # remove_noop_ops folds its output clone first.
+        emit_order = sorted(
+            range(len(batch_nodes)),
+            key=lambda idx: (
+                int(split_sections[idx]) if isinstance(split_sections[idx], int) else 0
+            ),
+        )
+        for i in emit_order:
+            node = batch_nodes[i]
+            with graph.inserting_after(fused_rhs_list):
+                getitem = graph.call_function(
+                    operator.getitem, args=(fused_rhs_list, i)
+                )
+            getitem.meta.update(node.meta)
+            getitem.meta["val"] = split_values[i]
+            if "example_value" in getitem.meta:
+                getitem.meta["example_value"] = split_values[i]
+
+            new_node = getitem
+            if visible_flags[i]:
+                # Give each returned dim-0 slice its own storage so siblings never alias.
+                with graph.inserting_after(getitem):
+                    new_node = graph.call_function(
+                        aten.clone.default,
+                        args=(getitem,),
+                        kwargs={"memory_format": torch.contiguous_format},
+                    )
+                new_node.meta.update(node.meta)
+
+            node.replace_all_uses_with(new_node)
+            graph.erase_node(node)
+
+        counters["inductor"]["batch_linear_rhs"] += 1
+
+
+@register_fusion("mm_add_k_cat", pre_grad=False)
+class MMAddKCatFusion(BatchFusion):
+    """Fuse sums of matmuls into one K-concatenated matmul.
+
+    Example (backward input grad `dX = dY1 @ W1 + dY2 @ W2`):
+
+        add(mm(A1, B1), mm(A2, B2))   ->  mm(cat([A1, A2], 1), cat([B1, B2], 0))
+        addmm(mm(A1, B1), A2, B2)     ->  mm(cat([A1, A2], 1), cat([B1, B2], 0))
+
+    Guard memory traffic with `max_fuse_tensor_bytes_mm_add_k_cat`.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.graph_search_options = {
+            **self.graph_search_options,
+            "min_fuse_set_size": 1,
+        }
+        self._devices = _normalize_devices(
+            self.graph_search_options.get("devices"), "mm_add_k_cat"
+        )
+        _validate_max_bytes_option(
+            self.graph_search_options, "max_fuse_tensor_bytes_mm_add_k_cat"
+        )
+
+    @staticmethod
+    def _is_concrete_unit(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and val == 1
+
+    @classmethod
+    def _is_unit_addmm(cls, node: torch.fx.Node) -> bool:
+        return (
+            node.target is aten.addmm.default
+            and len(node.args) == 3
+            and cls._is_concrete_unit(node.kwargs.get("beta", DEFAULT_BETA))
+            and cls._is_concrete_unit(node.kwargs.get("alpha", DEFAULT_ALPHA))
+        )
+
+    @classmethod
+    def _is_unit_add(cls, node: torch.fx.Node) -> bool:
+        return (
+            node.target is aten.add.Tensor
+            and len(node.args) == 2
+            and cls._is_concrete_unit(node.kwargs.get("alpha", DEFAULT_ALPHA))
+        )
+
+    def _collect_mm_chain(
+        self, root: torch.fx.Node
+    ) -> tuple[list[tuple[torch.fx.Node, torch.fx.Node]], list[torch.fx.Node]] | None:
+        """Collect >= 2 distinct `(A_i, B_i)` matmul terms summed into `root`."""
+        terms: list[tuple[torch.fx.Node, torch.fx.Node]] = []
+        dead_nodes: list[torch.fx.Node] = []
+        visited: OrderedSet[torch.fx.Node] = OrderedSet()
+
+        def visit(cur: torch.fx.Node, is_root: bool) -> bool:
+            if cur in visited:
+                return False
+            visited.add(cur)
+
+            if not is_root and len(cur.users) != 1:
+                return False
+
+            if cur.target is aten.mm.default and len(cur.args) == 2:
+                a_node, b_node = cur.args
+                if isinstance(a_node, torch.fx.Node) and isinstance(
+                    b_node, torch.fx.Node
+                ):
+                    terms.append((a_node, b_node))
+                    if not is_root:
+                        dead_nodes.append(cur)
+                    return True
+                return False
+
+            if self._is_unit_addmm(cur):
+                bias, a_node, b_node = cur.args
+                if not (
+                    isinstance(bias, torch.fx.Node)
+                    and isinstance(a_node, torch.fx.Node)
+                    and isinstance(b_node, torch.fx.Node)
+                ):
+                    return False
+                if bias is a_node or bias is b_node:
+                    return False
+                if not visit(bias, False):
+                    return False
+                terms.append((a_node, b_node))
+                if not is_root:
+                    dead_nodes.append(cur)
+                return True
+
+            if self._is_unit_add(cur):
+                lhs, rhs = cur.args
+                if not (
+                    isinstance(lhs, torch.fx.Node) and isinstance(rhs, torch.fx.Node)
+                ):
+                    return False
+                if lhs is rhs:
+                    return False
+                if not (visit(lhs, False) and visit(rhs, False)):
+                    return False
+                if not is_root:
+                    dead_nodes.append(cur)
+                return True
+
+            return False
+
+        if not visit(root, True) or len(terms) < 2:
+            return None
+
+        dead_set = OrderedSet(dead_nodes)
+        if any(a_node in dead_set or b_node in dead_set for a_node, b_node in terms):
+            return None
+
+        return terms, dead_nodes
+
+    def match(self, node: torch.fx.Node):
+        # Off under batch_invariant: operand byte caps depend on batch size, and
+        # concatenating K changes reduction order.
+        if config.batch_invariant:
+            return None
+
+        if not (self._is_unit_addmm(node) or self._is_unit_add(node)):
+            return None
+
+        # Only match the outermost root of a single-use addmm/add chain.
+        if len(node.users) == 1:
+            only_user = next(iter(node.users))
+            if (
+                self._is_unit_addmm(only_user) and only_user.args[0] is node
+            ) or self._is_unit_add(only_user):
+                if self._collect_mm_chain(only_user) is not None:
+                    return None
+
+        out_val = node.meta.get("val")
+        if not (
+            isinstance(out_val, torch.Tensor)
+            and out_val.ndim == 2
+            and out_val.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return None
+
+        if self._devices is not None and out_val.device.type not in self._devices:
+            return None
+
+        if self._collect_mm_chain(node) is None:
+            return None
+
+        return ("mm_add_k_cat", node)
+
+    def fuse(self, graph: torch.fx.Graph, subset: list[torch.fx.Node]):
+        """Fuse add/addmm chains of `mm(A_i, B_i)` into one K-concatenated `mm`."""
+        node = subset[0]
+        out_val = cast(torch.Tensor, node.meta["val"])
+        collected = self._collect_mm_chain(node)
+        if collected is None:
+            return False
+        terms, dead_nodes = collected
+
+        def _custom_context_key(target_node: torch.fx.Node):
+            custom = target_node.meta.get("custom", {})
+            return (
+                custom.get("stream", 0),
+                custom.get("mempool"),
+                custom.get("mempool_device"),
+            )
+
+        root_ctx_key = _custom_context_key(node)
+        if any(
+            _custom_context_key(dead_node) != root_ctx_key for dead_node in dead_nodes
+        ):
+            return False
+
+        # The fused mm reads every term's operands at the root, so no in-place
+        # write may sit between a term and the root.
+        root_region = get_mutation_region_id(graph, node)
+        if any(
+            get_mutation_region_id(graph, dead_node) != root_region
+            for dead_node in dead_nodes
+        ):
+            return False
+
+        k_sizes: list[int] = []
+        a_list: list[torch.fx.Node] = []
+        b_list: list[torch.fx.Node] = []
+        total_bytes = 0
+        for a_node, b_node in terms:
+            if _is_quantized_weight_conversion(
+                a_node
+            ) or _is_quantized_weight_conversion(b_node):
+                return False
+
+            a_val = a_node.meta.get("val")
+            b_val = b_node.meta.get("val")
+            if not (
+                isinstance(a_val, torch.Tensor)
+                and isinstance(b_val, torch.Tensor)
+                and a_val.ndim == 2
+                and b_val.ndim == 2
+                and a_val.dtype == out_val.dtype
+                and b_val.dtype == out_val.dtype
+                and a_val.device == out_val.device
+                and b_val.device == out_val.device
+                and type(a_val.shape[1]) is int
+                and type(b_val.shape[0]) is int
+                and a_val.shape[1] == b_val.shape[0]
+                and a_val.shape[1] > 0
+                and statically_known_true(a_val.shape[0] == out_val.shape[0])
+                and statically_known_true(b_val.shape[1] == out_val.shape[1])
+            ):
+                return False
+
+            k_sizes.append(a_val.shape[1])
+            a_list.append(a_node)
+            b_list.append(b_node)
+            total_bytes += (
+                a_val.numel() * a_val.element_size()
+                + b_val.numel() * b_val.element_size()
+            )
+
+        max_bytes = self.graph_search_options.get("max_fuse_tensor_bytes_mm_add_k_cat")
+        if max_bytes is not None and not statically_known_true(
+            total_bytes <= max_bytes
+        ):
+            counters["inductor"]["mm_add_k_cat_declined"] += 1
+            return False
+
+        align = (
+            get_alignment_size_dtype(out_val.dtype)
+            if _pad_pass_measured(out_val.device)
+            else 0
+        )
+        pad_k = _alignment_pad(sum(k_sizes), align)
+        if pad_k > 0 and max_bytes is not None:
+            last_a_val = a_list[-1].meta["val"]
+            last_b_val = b_list[-1].meta["val"]
+            pad_bytes = (
+                last_a_val.shape[0] * pad_k * last_a_val.element_size()
+                + pad_k * last_b_val.shape[1] * last_b_val.element_size()
+            )
+            if not statically_known_true(total_bytes + pad_bytes <= max_bytes):
+                pad_k = 0
+
+        custom_context = _common_custom_context([node, *dead_nodes])
+
+        def _copy_custom(new_node: torch.fx.Node) -> None:
+            _merge_custom_context(new_node.meta, custom_context)
+
+        with graph.inserting_before(node):
+            if pad_k > 0:
+                last_a = graph.call_function(
+                    aten.constant_pad_nd.default, args=(a_list[-1], [0, pad_k])
+                )
+                _copy_custom(last_a)
+                last_a.meta["val"] = aten.constant_pad_nd(
+                    a_list[-1].meta["val"],
+                    [0, pad_k],
+                )
+
+                last_b = graph.call_function(
+                    aten.constant_pad_nd.default, args=(b_list[-1], [0, 0, 0, pad_k])
+                )
+                _copy_custom(last_b)
+                last_b.meta["val"] = aten.constant_pad_nd(
+                    b_list[-1].meta["val"],
+                    [0, 0, 0, pad_k],
+                )
+                cat_a_in = a_list[:-1] + [last_a]
+                cat_b_in = b_list[:-1] + [last_b]
+            else:
+                cat_a_in = a_list
+                cat_b_in = b_list
+
+            cat_a = graph.call_function(
+                aten.cat.default, args=(cat_a_in,), kwargs={"dim": 1}
+            )
+            _copy_custom(cat_a)
+            cat_a.meta["val"] = aten.cat(
+                [tensor_node.meta["val"] for tensor_node in cat_a_in], dim=1
+            )
+
+            cat_b = graph.call_function(
+                aten.cat.default, args=(cat_b_in,), kwargs={"dim": 0}
+            )
+            _copy_custom(cat_b)
+            cat_b.meta["val"] = aten.cat(
+                [tensor_node.meta["val"] for tensor_node in cat_b_in], dim=0
+            )
+
+            fused_mm = graph.call_function(aten.mm.default, args=(cat_a, cat_b))
+            fused_mm.meta.update(node.meta)
+            fused_mm.meta["val"] = aten.mm(cat_a.meta["val"], cat_b.meta["val"])
+
+        node.replace_all_uses_with(fused_mm)
+        graph.erase_node(node)
+        # Erase parents before children so 3+ term chains leave no dead mm nodes.
+        for dead_node in reversed(dead_nodes):
+            if not dead_node.users:
+                graph.erase_node(dead_node)
+
+        counters["inductor"]["mm_add_k_cat"] += 1
 
 
 # Poor person's check for if a node in the graph mutates its input.
@@ -2168,6 +2743,8 @@ def get_fusion_candidates(
 
 def apply_group_batch_fusion(graph: torch.fx.GraphModule, rule: GroupBatchFusionBase):
     stable_topological_sort(graph)  # type: ignore[arg-type]
+    # Rules group nodes by mutation region; the ids must follow the sorted order.
+    compute_mutation_region_ids(graph)  # type: ignore[arg-type]
     fused_set = OrderedSet[torch.fx.Node]()
     declined = OrderedSet()
     log_to_scuba = False
@@ -2201,6 +2778,10 @@ def apply_group_batch_fusion(graph: torch.fx.GraphModule, rule: GroupBatchFusion
                 )
                 log_to_scuba = True
     if log_to_scuba:
+        # A fused node is inserted at its group's last member, which can follow
+        # users of the earlier members. Move those users after it.
+        stable_topological_sort(graph)  # type: ignore[arg-type]
+
         from torch.fx._lazy_graph_module import _LazyGraphModule
 
         # Force graph to re-compile otherwise the output python code may be broken

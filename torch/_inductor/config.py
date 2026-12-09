@@ -436,8 +436,8 @@ pre_grad_fusion_options: dict[str, dict[str, Any]] = {}
 # A group whose fused bytes are not statically known is declined under a cap.
 # The devices key is consumed by the graph-level group/batch fusion filter;
 # other post-grad pattern passes that read post_grad_fusion_options directly do
-# not consume it. Only batch_linear_lhs additionally checks it per node. Device
-# indices are ignored at graph level.
+# not consume it. batch_linear_lhs, batch_linear_rhs, and mm_add_k_cat
+# additionally check it per node. Device indices are ignored at graph level.
 post_grad_fusion_options: dict[str, dict[str, Any]] = {
     "batch_linear_lhs": {
         "devices": ("xpu",),
