@@ -726,8 +726,8 @@ class ConditionalMultiKernel(MultiKernelBase):
         # allocating and freeing these buffers outside the launch. It plans as if the
         # first choice were the only kernel, so these are the buffers the first choice
         # does not store to memory. A later choice that stores one of them allocates
-        # it in its branch (branch_buffers), so they are the first choice's, not those
-        # every choice removes as in MultiKernelBase.
+        # and frees it in its own branch (branch_buffers), so the planning does not
+        # need to see it.
         return _removed_buffers_of(self.kernels[0])
 
     @property
