@@ -37,11 +37,12 @@ from torch._C._dynamo import (
 )
 
 from .. import graph_break_hints, variables
+from .._source_range_format import format_source_range
 from ..current_scope_id import current_scope_id
 from ..exc import raise_attribute_error, raise_type_error, unimplemented
 from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, Source
-from ..utils import check_num_args, check_positional, format_source_range, istype
+from ..utils import check_num_args, check_positional, istype
 
 
 # Stands in for the %p address object_repr/slot_tp_repr print: the real address
@@ -499,6 +500,17 @@ def unmodeled_setter(
         "writable in eager.",
         hints=[*graph_break_hints.SUPPORTABLE],
     )
+
+
+def _object_format(
+    self: VariableTracker,
+    tx: InstructionTranslatorBase,
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+) -> VariableTracker:
+    from .object_protocol import object_format
+
+    return object_format(tx, self, args[0])
 
 
 def type_qualified_name(type_: type) -> str:
@@ -1830,7 +1842,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
     # Lookup walks the class MRO (see `_lookup_tp_table`), so a subclass table
     # adds to (rather than replaces) the entries it inherits, with the
     # most-derived class winning on name collisions.
-    tp_methods: dict[str, Method] = {}
+    tp_methods: dict[str, Method] = {"__format__": Method(_object_format)}
     # Declarative attribute tables, split to match CPython: tp_getset holds the
     # PyGetSetDef attributes, tp_members the PyMemberDef ones.
     tp_getset: dict[str, GetSet] = {
