@@ -20,6 +20,7 @@ from torch._inductor.utils import (
 )
 from torch._native.triton import ptx_cvt
 from torch.testing._internal.common_device_type import (
+    dtypes,
     instantiate_device_type_tests,
     skipCPUIf,
 )
@@ -202,33 +203,52 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
         if torch.device(device).type == "cpu" and pick_vec_isa():
             self.assertIn("at::vec::convert", "\n".join(code))
 
-    @parametrize(
-        "dtype",
-        [torch.float16, torch.bfloat16],
-        name_fn=lambda dtype: str(dtype).removeprefix("torch."),
-    )
+    @dtypes(torch.float16, torch.bfloat16)
     def test_float64_scalar_operands(self, device, dtype):
-        # Eager converts a float64 CPU scalar to the op math type (float32), a
-        # float64 0-dim tensor on the device to dtype first.
+        # Eager's arithmetic ops convert a float64 CPU scalar (for division, a
+        # divisor) to the op math type (float32), a float64 0-dim tensor on the
+        # device to dtype first.
         x = torch.randn(4096, device=device, dtype=dtype)
-        for scalar_device in ("cpu", device):
-            with self.subTest(scalar_device=scalar_device):
-                t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
-                actual = torch.compile(torch.mul, fullgraph=True)(x, t)
-                self.assertSameValues(actual, x * t)
 
-    def test_cpu_scalar_input(self, device):
-        # A 0-dim CPU input falls back: kernels on other devices inline it, where
-        # the conversion would need a plan for their device.
+        def foreach_mul(x, t):
+            return torch._foreach_mul([x], t)[0]
+
+        def foreach_div(x, t):
+            return torch._foreach_div([x], t)[0]
+
+        for scalar_device in dict.fromkeys(("cpu", device)):
+            t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
+            for fn in (torch.mul, torch.div, foreach_mul, foreach_div):
+                with self.subTest(scalar_device=scalar_device, fn=fn.__name__):
+                    torch._dynamo.reset()
+                    actual = torch.compile(fn, fullgraph=True)(x, t)
+                    self.assertSameValues(actual, fn(x, t))
+
+    def test_cpu_inputs_taken_by_other_devices(self, device):
+        # CPU inputs that kernels on other devices can take in fall back (also
+        # in CPU-only graphs), as the conversion would need a plan for their
+        # device (float8_e8m0fnu to nearest has none on any GPU): 0-dim tensors
+        # and views of them, which they inline, and values computed from
+        # constants only, which DeviceCopy recomputes on their device.
         x = torch.randn(64, device=device)
         s = torch.tensor(0.3, dtype=torch.float64)
+        e8m0 = torch.float8_e8m0fnu
 
-        def fn(x, s):
+        def scalar(x, s):
             return x * s.to(torch.bfloat16, round="toward_zero")
 
-        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
-        self.assertIn(FALLBACK, "\n".join(code))
-        self.assertSameValues(actual, fn(x, s))
+        def scalar_view(x, s):
+            return x * s.view(1).to(e8m0, round="to_nearest_even")[0].float()
+
+        def constant(x, s):
+            y = (torch.arange(2.0) + 1).to(e8m0, round="to_nearest_even")
+            return x[:2] * y.float().to(x.device)
+
+        for fn in (scalar, scalar_view, constant):
+            with self.subTest(fn=fn.__name__):
+                actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
+                self.assertIn(FALLBACK, "\n".join(code))
+                self.assertSameValues(actual, fn(x, s))
 
     @parametrize(
         "dst",
@@ -358,9 +378,13 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
         ).to(device)
         out = torch.empty_like(x, dtype=torch.float32)
         kernel[(triton.cdiv(x.numel(), 1024),)](x, out, x.numel(), BLOCK=1024)
-        # Truncate, and set the last bit if inexact.
-        rz = x.cpu().to(torch.float32, round="toward_zero")
-        inexact = (rz.double() != x.cpu()).to(torch.int32)
+        # Truncate (stepping back toward zero where rounding to nearest went
+        # past x), and set the last bit if inexact.
+        x = x.cpu()
+        rn = x.to(torch.float32)
+        zero = torch.zeros_like(rn)
+        rz = torch.where(rn.double().abs() > x.abs(), rn.nextafter(zero), rn)
+        inexact = (rz.double() != x).to(torch.int32)
         expected = (rz.view(torch.int32) | inexact).view(torch.float32)
         self.assertSameValues(out, expected)
 
@@ -640,7 +664,8 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
 
 
 # Inductor falls back to eager for MPS and XPU, which have no _to_dtype_rounded
-# kernel.
+# kernel (and Triton on XPU still rounds float64 to float16 and bfloat16 through
+# float32).
 instantiate_device_type_tests(
     TestRoundedConversionInductor, globals(), except_for=("mps", "xpu")
 )

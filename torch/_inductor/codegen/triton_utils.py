@@ -499,12 +499,12 @@ def rounding_plan(
     are recompiled for. None (so that Inductor falls back to the eager kernel)
     when ptx_cvt.plan returns None, on devices other than CUDA (ROCm included),
     or with Triton older than 3.8 (see ptx_cvt.triton_version_is_sufficient)."""
-    from .cuda.compile_utils import _aoti_recompile_cc
-
     if device.type != "cuda" or torch.version.hip is not None:
         return None
     if not ptx_cvt.triton_version_is_sufficient():
         return None
+    from .cuda.compile_utils import _aoti_recompile_cc
+
     if src_dtype in (torch.float16, torch.bfloat16):
         # From float32, even where PTX has instructions from float16 or
         # bfloat16, to keep the extra precision of fused producers (see

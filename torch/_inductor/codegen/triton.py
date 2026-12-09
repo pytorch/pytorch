@@ -1567,7 +1567,9 @@ class TritonOverrides(OpOverrides):
         cse = V.kernel.cse
         out = x
         for step in steps:
-            # Variables, as packed instructions take the shape of their input.
+            # Variables, as packed instructions take the shape of their input,
+            # in V.kernel.compute: the op is not tagged pointwise, so it cannot
+            # be in a scan's combine function (associative_scan rejects it).
             expr = TritonOverrides._rounded_step(out, step)
             out = cse.generate(V.kernel.compute, expr, dtype=step.dtype, shape=shape)
         if correction := ptx_cvt.overflow(steps[-1]):

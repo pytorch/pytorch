@@ -122,10 +122,10 @@ PTX_ROUNDINGS = {
 
 
 def triton_version_is_sufficient() -> bool:
-    """Whether Triton compiles code following plans: 3.6 and 3.7 cannot take a
-    plan as nested constexpr tuples (holding strings), as the eager kernel
-    does, and 3.6 also miscompiles round_toward to float8 dtypes and has no
-    float8_e5m2 constants (for round_overflow)."""
+    """Whether Triton is recent enough for plans: 3.6 miscompiles round_toward
+    to float8 dtypes and has no float8_e5m2 constants (for round_overflow), and
+    3.7 cannot compile an eager Triton kernel that takes a plan as nested
+    constexpr tuples (holding strings)."""
     from torch._native import triton_utils
 
     version = triton_utils.runtime_version()
