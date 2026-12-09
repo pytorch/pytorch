@@ -211,15 +211,23 @@ def _clear_fake_mode_weakrefs(
     describer.lookup_storage.clear()
 
 
+def _should_clear_compile_context_weakrefs(compiler_fn: CompilerFn) -> bool:
+    """Whether to clear weak refs after a compile with `compiler_fn`.
+
+    See `config.invalidate_compile_context_weakrefs`.
+    """
+    should_clear = config.invalidate_compile_context_weakrefs
+    if should_clear is None:
+        should_clear = _is_registered_backend(innermost_backend(compiler_fn))
+    return should_clear
+
+
 def clear_compile_context_weakrefs(
     tracer_output: DynamoTracerOutput | None,
     compiler_fn: CompilerFn,
 ) -> None:
     """Clear compile-context references that can retain tensors after compile."""
-    should_clear = config.invalidate_compile_context_weakrefs
-    if should_clear is None:
-        should_clear = _is_registered_backend(innermost_backend(compiler_fn))
-    if not should_clear or not tracer_output:
+    if not _should_clear_compile_context_weakrefs(compiler_fn) or not tracer_output:
         return
     # Use output_graph_for_cleanup which is set even on error paths
     # (output_graph is None when the compilation errored).

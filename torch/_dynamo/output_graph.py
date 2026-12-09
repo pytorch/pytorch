@@ -90,6 +90,8 @@ from torch.fx.experimental.symbolic_shapes import (
     is_symbolic,
     ShapeEnv,
     Specialization,
+    StatefulSymbolicContext,
+    SubclassSymbolicContext,
     SYMPY_INTERP,
     uninteresting_files,
 )
@@ -729,6 +731,28 @@ class OutputGraphCommon(OutputGraphGuardsState):
         # when building guards, so technically necessary to include here.
         # It is unclear whether we should include packaging altogether.
         raise NotImplementedError
+
+
+def _without_view_base_context(
+    context: StatefulSymbolicContext,
+) -> StatefulSymbolicContext:
+    """Copy `context` without view base contexts, so a view's `_base` gets new symbols.
+
+    Dynamo does not guard `_base`, so a later call can pass a different base:
+
+        traced:     x = torch.randn(4, 6)[:, :3]    x._base context: static (4, 6)
+        later call: x = torch.randn(32, 6)[:, :3]   x._base (32, 6) fails that context
+    """
+    if isinstance(context, SubclassSymbolicContext):
+        return dataclasses.replace(
+            context,
+            view_base_context=None,
+            inner_contexts={
+                attr: _without_view_base_context(inner)  # type: ignore[arg-type]
+                for attr, inner in context.inner_contexts.items()
+            },
+        )
+    return dataclasses.replace(context, view_base_context=None)
 
 
 def is_noop_graph(gm: torch.fx.GraphModule) -> bool:
@@ -3458,6 +3482,14 @@ class OutputGraph(OutputGraphCommon):
                     else None
                     for a in self.graphargs
                 ]
+                # Size inputs keep their traced symbols too. A new symbol would not
+                # equal the tensor dims it was read from: `y[x.shape[0]:]` would lose
+                # x's size.
+                traced_size_inputs = [
+                    (i, a.example, a.source)
+                    for i, a in enumerate(self.graphargs)
+                    if isinstance(a.example, torch.SymInt)
+                ]
 
                 for specialization in specializations:
                     marked_symbol = shape_env.source_to_var.get(
@@ -3540,12 +3572,21 @@ class OutputGraph(OutputGraphCommon):
                                 ):
                                     # Modify gm so AOTAutogradCache key changes per specialization
                                     gm.meta["specialization"] = specialization
-                                    example_inputs: list[Tensor] = list(args)
+                                    example_inputs: list[Any] = list(args)
+                                    for i, traced_size, source in traced_size_inputs:
+                                        # Hint with this call's value, like the tensor dims.
+                                        example_inputs[i] = (
+                                            self.shape_env.create_symintnode(
+                                                traced_size.node.expr,
+                                                hint=args[i],
+                                                source=source,
+                                            )
+                                        )
                                     for arg, context in zip(args, symbolic_contexts):
                                         if context is not None:
                                             self.tracing_context.tensor_to_context[
                                                 arg
-                                            ] = context
+                                            ] = _without_view_base_context(context)
                                     try:
                                         with tracing(self.tracing_context):
                                             specialization_cache[specialization] = (
@@ -3554,9 +3595,9 @@ class OutputGraph(OutputGraphCommon):
                                                 )
                                             )
                                     finally:
-                                        # Unmap this call's tensors, as the end of a Dynamo
-                                        # compile does: a weak ref left in this map makes
-                                        # torch.utils.swap_tensors raise on them.
+                                        # Drop this call's weak refs, as the end of a Dynamo
+                                        # compile does: they make torch.utils.swap_tensors
+                                        # raise on this call's tensors and parameters.
                                         for arg, context in zip(
                                             args, symbolic_contexts
                                         ):
@@ -3564,6 +3605,20 @@ class OutputGraph(OutputGraphCommon):
                                                 self.tracing_context.tensor_to_context.pop(
                                                     arg, None
                                                 )
+                                        from .convert_frame import (
+                                            _clear_fake_mode_weakrefs,
+                                            _should_clear_compile_context_weakrefs,
+                                        )
+
+                                        if (
+                                            self.compiler_fn is not None
+                                            and _should_clear_compile_context_weakrefs(
+                                                self.compiler_fn
+                                            )
+                                        ):
+                                            _clear_fake_mode_weakrefs(
+                                                self.tracing_context.fake_mode
+                                            )
 
                                 return specialization_cache[specialization](
                                     *args, **kwargs

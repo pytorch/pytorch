@@ -13429,6 +13429,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def make_input(rows):
             x = torch.randn(rows, 3)
             torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            torch._dynamo.mark_static(x, 1)
             return x
 
         opt_fn(make_input(4))
@@ -13438,6 +13439,73 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(len(compiled_shapes), 2)
         # Dim 1 is static in the traced graph, so it stays an int.
         self.assertIs(type(compiled_shapes[1][0][1]), int)
+
+    def test_specialize_on_later_call_view_and_size_inputs(self):
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._functorch.aot_autograd import make_boxed_func
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        def mark(x):
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            return x
+
+        # View inputs whose `_base` grows between calls: Dynamo does not guard `_base`.
+        def gated(gate, up, w):
+            return torch.nn.functional.silu(gate) * up @ w
+
+        def make_views(rows, make_w):
+            gate, up = torch.randn(rows, 6).chunk(2, dim=-1)
+            torch._dynamo.mark_dynamic(up, 0)
+            return mark(gate), up, make_w(rows + 3)
+
+        make_ws = [
+            lambda base_rows: torch.randn(base_rows, 3)[:3],
+            lambda base_rows: TwoTensor(
+                torch.randn(base_rows, 3)[:3], torch.randn(base_rows, 3)[:3]
+            ),
+        ]
+        for make_w in make_ws:
+            torch._dynamo.reset()
+            counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            opt_gated = torch.compile(gated, backend=counter)
+            for rows in (4, 32, 64):
+                inputs = make_views(rows, make_w)
+                self.assertEqual(opt_gated(*inputs), gated(*inputs))
+            # The generic graph and the `s > 16` graph.
+            self.assertEqual(counter.frame_count, 2)
+
+        # A size input keeps the symbol of the tensor dim it is read from.
+        size_and_dim_symbols = []
+
+        def fw_compiler(gm, example_inputs):
+            sizes = {x.node.expr for x in example_inputs if isinstance(x, torch.SymInt)}
+            x = next(t for t in example_inputs if isinstance(t, torch.Tensor))
+            size_and_dim_symbols.append((sizes, x.shape[0].node.expr))
+            return make_boxed_func(gm.forward)
+
+        def tail(x, y):
+            return y[x.shape[0] :].cos() + x.sum()
+
+        torch._dynamo.reset()
+        opt_tail = torch.compile(tail, backend=aot_autograd(fw_compiler=fw_compiler))
+        for rows in (4, 32):
+            x, y = mark(torch.randn(rows, 3)), torch.randn(2 * rows + 1, 3)
+            torch._dynamo.mark_dynamic(y, 0)
+            self.assertEqual(opt_tail(x, y), tail(x, y))
+        self.assertEqual(len(size_and_dim_symbols), 2)
+        size_symbols, dim_symbol = size_and_dim_symbols[1]
+        self.assertIn(dim_symbol, size_symbols)
+
+        # The specialized compile leaves no weak refs that block swap_tensors.
+        torch._dynamo.reset()
+        linear = torch.nn.Linear(3, 3)
+        opt_linear = torch.compile(linear, backend="aot_eager")
+        for rows in (4, 32):
+            x = mark(torch.randn(rows, 3))
+            opt_linear(x)
+        torch.utils.swap_tensors(x, torch.randn_like(x))
+        new_weight = torch.nn.Parameter(torch.randn_like(linear.weight))
+        torch.utils.swap_tensors(linear.weight, new_weight)
 
     def test_specialize_on_size_shared_with_another_input(self):
         def fn(gate, x):
