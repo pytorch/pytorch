@@ -1028,9 +1028,11 @@ class FSDPModule:
         the cast and padding copies, which FSDP allocates on the compute
         stream. The entry is then released after the post-reduce ops
         (division, casts, accumulation) finish, not only the reduce-scatter.
+
         With post-accumulate-grad hooks and existing sharded gradients on the
         current stream, each entry also holds those gradients until the
-        post-reduce ops and the hooks finish.
+        post-reduce ops and the hooks finish. This applies with or without
+        :meth:`set_reduce_buffers_in_current_stream`.
 
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
@@ -1228,9 +1230,10 @@ class FSDPModule:
         the dtype cast and padding copies, and the sharded gradients that FSDP
         creates can reuse memory that the current stream freed, e.g.
         activations. FSDP holds these buffers until the current stream waits
-        for the reduction to finish. After a non-last microbatch backward,
-        the current stream waits for the last reductions before the next
-        forward, which can reduce overlap with a separate reduce-scatter group.
+        for the reduction to finish. After a non-last microbatch backward
+        without manual backward finalization, the current stream waits for the
+        last reductions before the next forward, which can reduce overlap with
+        a separate reduce-scatter group.
         Some buffers stay on FSDP's streams: all of them with CPU offload, or
         with post-accumulate-grad hooks (e.g. optimizer in backward) and no
         all-reduce or all-reduce hook; the reduce-scatter output of an HSDP

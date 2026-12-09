@@ -461,13 +461,20 @@ class TestFullyShardMemory(FSDPTestContinuous):
         # stay on FSDP's streams.
         segments = torch.cuda.memory_snapshot()
         current_stream = torch.cuda.current_stream().cuda_stream
-        for param in model.parameters():
-            ptr = param.grad.to_local().data_ptr()
+        for fsdp_param in (
+            fsdp_param
+            for module in (*model, model)
+            for param_group in module._get_fsdp_state()._fsdp_param_groups
+            for fsdp_param in param_group.fsdp_params
+        ):
+            ptr = fsdp_param.sharded_param.grad.to_local().data_ptr()
             (segment,) = (
                 s for s in segments if 0 <= ptr - s["address"] < s["total_size"]
             )
+            on_current_stream = segment["stream"] == current_stream
+            self.assertEqual(on_current_stream, reduce_buffers_in_current_stream)
             self.assertEqual(
-                segment["stream"] == current_stream, reduce_buffers_in_current_stream
+                fsdp_param.sharded_grad_on_current_stream, on_current_stream
             )
         if not reduce_buffers_in_current_stream:
             return
