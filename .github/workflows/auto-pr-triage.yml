@@ -78,10 +78,23 @@ jobs:
       - name: Install PyYAML
         run: python3 -m pip install pyyaml==6.0.2
 
+      # A dedicated app keeps analysis reads off the shared GITHUB_TOKEN rate limit.
+      - name: Mint read-only triage app token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.TRIAGE_APP_ID }}
+          private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: read
+          permission-pull-requests: read
+
       - name: Analyze PR ownership
         id: auto-pr-triage
         uses: ./.github/actions/auto-pr-triage
         with:
+          github-token: ${{ steps.app-token.outputs.token }}
           output-dir: ${{ steps.paths.outputs.output-dir }}
           pr-number: ${{ github.event.pull_request.number }}
           repository: ${{ github.repository }}
