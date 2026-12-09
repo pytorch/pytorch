@@ -121,7 +121,12 @@ aten = torch.ops.aten
 from torch._inductor.codegen.cuda.cuda_env import is_datacenter_blackwell_arch
 from torch._inductor.mock_cache import global_stats, PatchCaches, Stats
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fresh_cache, get_k_splits, run_and_get_code
+from torch._inductor.utils import (
+    fresh_cache,
+    get_k_splits,
+    get_ragged_k_splits,
+    run_and_get_code,
+)
 from torch._inductor.virtualized import V
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing import FileCheck
@@ -4690,6 +4695,64 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(
             all(n.startswith("decompose_k_mm_2_split") for n in names), names
         )
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @fresh_cache()
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="ATEN,TRITON",
+        autotune_fallback_to_aten=False,
+    )
+    def test_decompose_k_prime_k(self):
+        # No split divides a prime K; decompose-K still applies, and the ATen
+        # path runs the leftover K rows as one extra MM.
+        M, N, K = 64, 64, 65521
+        get_k_splits.cache_clear()
+        get_ragged_k_splits.cache_clear()
+        with config.patch(
+            {
+                "triton.num_decompose_k_splits": 10,
+                "triton.decompose_k_max_k_per_split": 16384,
+            }
+        ):
+            self.assertEqual(get_k_splits(M, N, K), [])
+            self.assertEqual(get_ragged_k_splits(M, N, K), [4, 8, 16, 32, 64, 128, 256])
+        torch.manual_seed(0)
+        a = torch.randn(M, K, device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randn(K, N, device=GPU_TYPE).to(torch.bfloat16)
+        ref = a.float() @ b.float()
+        names: list[str] = []
+
+        def keep_decompose_k(choices):
+            # Also runs for the partials inside the subgraph; leave those alone.
+            kept = [c for c in choices if c.name.startswith("decompose_k_mm")]
+            names.extend(c.name for c in kept)
+            return kept or choices
+
+        torch._dynamo.reset()
+        get_k_splits.cache_clear()
+        get_ragged_k_splits.cache_clear()
+        add_preprocessing_fn(keep_decompose_k)
+        try:
+            with config.patch({"triton.num_decompose_k_splits": 1}):
+                out, code = run_and_get_code(torch.compile(lambda x, y: x @ y), a, b)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+            get_k_splits.cache_clear()
+            get_ragged_k_splits.cache_clear()
+
+        self.assertTrue(names, names)
+        self.assertTrue(all(n.startswith("decompose_k_mm_4_split") for n in names))
+        FileCheck().check("extern_kernels.bmm_dtype").run(code[0])
+        FileCheck().check("extern_kernels.mm_dtype").run(code[0])
+        err = (out.float() - ref).abs()
+        self.assertTrue(bool((err <= 1e-2 + 1e-1 * ref.abs()).all()))
 
     @config.patch(
         {"test_configs.max_mm_configs": 4, "max_autotune_gemm_backends": "TRITON"}
