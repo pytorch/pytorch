@@ -322,13 +322,15 @@ class TestScatterOpt(TestCase):
             "topk_4": lambda x: (x.softmax(-1).topk(4).values * torch.arange(4)).sum(),
             "sort": lambda x: (x.sort(-1).values * torch.arange(x.shape[-1])).sum(),
         }
-        # Only a static row length allows more than one index per row.
+        # A dynamic row length is read through its hint for the compare cap, so more
+        # than one index per row still matches, with no guard.
         # case, function, dims marked dynamic (None: dynamic=True), shapes of the two
         # calls, deterministic, matches
         cases = [
             ("dynamic_true", "topk_1", None, ((8, 16), (16, 24)), False, 1),
+            ("dynamic_true_k4", "topk_4", None, ((8, 16), (16, 24)), True, 1),
             ("dynamic_rows", "topk_4", (0,), ((8, 16), (16, 16)), True, 1),
-            ("dynamic_row_length", "topk_4", (1,), ((8, 16), (8, 24)), True, 0),
+            ("dynamic_row_length", "topk_4", (1,), ((8, 16), (8, 24)), True, 1),
             # Dynamic indices per row must not match, nor pin the size.
             ("dynamic_indices", "sort", (1,), ((8, 16), (8, 24)), True, 0),
         ]

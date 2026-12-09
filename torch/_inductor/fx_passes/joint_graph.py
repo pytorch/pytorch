@@ -1447,22 +1447,26 @@ def scatter_src_upon_const_tensor_extra_check(match: Match) -> bool:
         return False
 
     # Each output compares itself with every index of its row, so with several indices
-    # Inductor's scatter (fill + indirect store) is often faster. But its stores race on
-    # a repeated index, and ATen's deterministic scatter sorts the indices (~30 kernels).
-    # Past _MAX_SCATTER_SRC_COMPARES (e.g. 8 indices on 32k-long rows), the sort wins.
+    # Inductor's scatter (fill + indirect store) is often faster, but its stores race on
+    # a repeated index. A scatter these checks reject lowers as use_scatter_fallback
+    # picks: under deterministic algorithms, ATen's deterministic scatter, which sorts
+    # the indices (~30 kernels) and wins past _MAX_SCATTER_SRC_COMPARES (e.g. 8 indices
+    # on 32k-long rows); otherwise Inductor's scatter.
+    # TODO: under config.deterministic or config.batch_invariant alone, that scatter
+    # still races on a repeated index: use_scatter_fallback checks only
+    # torch.are_deterministic_algorithms_enabled().
     deterministic = config.deterministic_mode_enabled() or config.batch_invariant
     max_indices = _MAX_SCATTER_SRC_INDICES if deterministic else 1
     if not scatter_upon_const_tensor_extra_check(match, max_indices=max_indices):
         return False
 
-    # The shared check makes num_indices an int.
+    # The shared check makes the index count an int.
     dim = match.kwargs["dim"]
-    num_indices = selector_ft.size(dim)
     length = match.kwargs["shape"][dim]
     if isinstance(length, torch.fx.Node):
         length = length.meta["val"]
-    return num_indices == 1 or statically_known_true(
-        num_indices * length <= _MAX_SCATTER_SRC_COMPARES
+    return _fits_max_compares(
+        selector_ft.size(dim), length, max_compares=_MAX_SCATTER_SRC_COMPARES
     )
 
 
