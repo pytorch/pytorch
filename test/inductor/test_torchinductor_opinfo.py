@@ -20,7 +20,7 @@ from torch._subclasses.fake_tensor import (
     DynamicOutputShapeException,
     FakeTensorMode,
 )
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_device_type import (
     dtypes as device_dtypes,
     instantiate_device_type_tests,
@@ -257,7 +257,7 @@ inductor_skips["cuda"] = {
     "multinomial": {f16, f32, f64},  # stochastic op, output comparison not meaningful
 }
 
-if not SM80OrLater:
+if not PLATFORM_SUPPORTS_BF16:
     inductor_skips["cuda"]["bfloat16"] = {b8, f16, f32, f64, i32, i64}
 
 inductor_skips["xpu"] = {
@@ -510,6 +510,9 @@ inductor_override_kwargs["cuda"] = {
     "cumprod": {"reference_in_float": True, "atol": 7e-5, "rtol": 0.002},
     "logcumsumexp": {"grad_atol": 8e-4, "grad_rtol": 0.001},
     ("logcumsumexp", f16): {"grad_atol": 3e-3, "grad_rtol": 0.01},
+    # MXFP8 outputs require zero tolerance.
+    ("nn.functional.quantize_tensor.cutedsl", f32): {"atol": 0.0, "rtol": 0.0},
+    ("nn.functional.quantize_tensor_dual.cutedsl", f32): {"atol": 0.0, "rtol": 0.0},
     ("nn.functional.rms_norm.cutedsl", f16): {"reference_in_float": True},
     "exponential": {"reference_in_float": True},
     "geometric": {"reference_in_float": True},

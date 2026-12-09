@@ -1,24 +1,35 @@
 # Owner(s): ["oncall: distributed"]
 
 import asyncio
+import itertools
 import json
 import threading
+from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.distributed._transport import (
+    _api,
     _registry,
     available_transports,
+    Memory,
     MemoryView,
     MutableMemoryView,
     new_transport,
     register_transport,
+    RemoteBuffer,
+    Storage,
+    StorageView,
     Transport,
     wait_all,
 )
+from torch.distributed._transport._api import _StreamTransfer
 from torch.distributed._transport._serialization import _WireDescriptor
+from torch.distributed._transport._work import _FutureWork
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -329,6 +340,102 @@ class TestTransportWork(TestCase):
             with self.assertRaisesRegex(NotImplementedError, "async close"):
                 asyncio.run(transport.close_async())
 
+    def test_storage_protocols_are_distinct(self):
+        class _Memory:
+            def to_view(self, offset=None, length=None): ...
+
+            def to_mutable_view(self, offset=None, length=None): ...
+
+            def to_remote_buffer(self, *, timeout=None): ...
+
+        class _MemoryView:
+            def size(self):
+                return 8
+
+            def slice(self, offset=None, length=None):
+                return self
+
+            def __getitem__(self, key):
+                return self
+
+        class _RemoteBuffer:
+            peer_id = "peer"
+            memory_type = "DRAM"
+            length = 8
+
+            def serialize(self):
+                return b""
+
+            @classmethod
+            def deserialize(cls, data):
+                return cls()
+
+            def slice(self, offset=None, length=None):
+                return self
+
+            def __getitem__(self, key):
+                return self
+
+        class _Storage:
+            memory_type = "FILE"
+            length = 8
+
+            def to_view(self, offset=None, length=None): ...
+
+        class _StorageView:
+            memory_type = "FILE"
+            offset = 0
+            length = 8
+
+            def slice(self, offset=None, length=None):
+                return self
+
+            def __getitem__(self, key):
+                return self
+
+        mem, mem_view, remote, storage, storage_view = (
+            _Memory(),
+            _MemoryView(),
+            _RemoteBuffer(),
+            _Storage(),
+            _StorageView(),
+        )
+        self.assertIsInstance(mem, Memory)
+        self.assertNotIsInstance(mem, Storage)
+        self.assertIsInstance(storage, Storage)
+        self.assertNotIsInstance(storage, Memory)
+        self.assertNotIsInstance(storage, StorageView)
+        self.assertIsInstance(storage_view, StorageView)
+        self.assertNotIsInstance(storage_view, MemoryView)
+        self.assertNotIsInstance(storage_view, RemoteBuffer)
+        self.assertNotIsInstance(storage_view, Storage)
+        self.assertNotIsInstance(mem_view, StorageView)
+        self.assertNotIsInstance(remote, StorageView)
+
+    def test_stream_transfers_retain_buffers(self):
+        transport = _TestTransport()
+        ordering = MagicMock()
+        with patch.object(transport, "_cuda_stream", return_value=ordering):
+            transport.write_stream("view", "remote", stream=MagicMock(), timeout=1.0)
+            transport.read_stream("view", "remote", stream=MagicMock())
+        write, read = (call.args[0] for call in ordering.enqueue.call_args_list)
+        self.assertEqual(
+            write, _StreamTransfer(transport.write_async, "view", "remote", 1.0)
+        )
+        self.assertEqual(
+            read, _StreamTransfer(transport.read_async, "view", "remote", None)
+        )
+        ordering.retained_transfers.return_value = [write]
+        transport._cuda_streams[0, 0] = ordering
+        self.assertEqual(transport._cuda_stream_transfers(), [write])
+
+    def test_storage_requires_backend_support(self):
+        with _TestTransport() as transport:
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.register_storage("FILE", "/tmp/x", 1)
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.unregister_storage(None)
+
     def test_future_only_work_does_not_poll(self):
         future = torch.futures.Future()
 
@@ -398,6 +505,193 @@ class TestTransportWork(TestCase):
 
     def test_empty_batch(self):
         asyncio.run(wait_all([]))
+
+
+class _View:
+    def size(self) -> int:
+        return 8
+
+
+_PAIR = (_View(), None)
+
+
+class _ChainedWork(_FutureWork):
+    """A transfer whose future comes from ``then()``, so its error is held in C++."""
+
+    def __init__(self, transfer: Future[None]) -> None:
+        super().__init__(transfer, None)
+
+    def get_future(self):
+        return super().get_future().then(lambda future: future.wait())
+
+    def wait(self, timeout=timedelta(0)):
+        # There is no default timeout, so this wait would hang the test.
+        if not timeout and not self._future.done():
+            raise AssertionError("unbounded wait on a pending transfer")
+        return super().wait(timeout)
+
+
+class _PolledWork(torch.distributed.Work):
+    """A transfer whose one future settles only while the calling loop polls it."""
+
+    def __init__(self, transfer: Future[None]) -> None:
+        super().__init__()
+        self._transfer = transfer
+        self._future = torch.futures.Future()
+        self._poller: asyncio.Task[None] | None = None
+
+    def is_completed(self) -> bool:
+        if self._transfer.done() and not self._future.done():
+            self._future.set_result([])
+        return self._future.done()
+
+    async def _poll(self) -> None:
+        while not self.is_completed():
+            await asyncio.sleep(0.001)
+
+    def get_future(self):
+        if self.is_completed():
+            return self._future
+        loop = asyncio.get_running_loop()
+        if self._poller is None or self._poller.done():
+            self._poller = loop.create_task(self._poll())
+        return self._future
+
+
+class _ScriptedTransport(_TestTransport):
+    """A transport without a native batch path whose transfers the test settles."""
+
+    def __init__(self, work=_ChainedWork, fail_dispatch_at=None) -> None:
+        super().__init__()
+        self.work = work
+        self.fail_dispatch_at = fail_dispatch_at
+        self.transfers: list[Future[None]] = []
+        self.timeouts: list[float | None] = []
+
+    def write(self, local_buffer, remote_buffer, *, async_op=False, timeout=None):
+        if len(self.transfers) == self.fail_dispatch_at:
+            raise RuntimeError("dispatch failed")
+        self.timeouts.append(timeout)
+        self.transfers.append(Future())
+        return self.work(self.transfers[-1])
+
+
+class TestTransportBatch(TestCase):
+    def test_failure_waits_for_every_transfer(self):
+        transport = _ScriptedTransport()
+        work = transport.write_batch([_PAIR] * 2, async_op=True)
+        future = work.get_future()
+        failed, pending = transport.transfers
+        failed.set_exception(RuntimeError("first failed"))
+        self.assertFalse(work.is_completed())
+        self.assertIsNone(work.exception())
+        self.assertFalse(future.done())
+        with self.assertRaises(TimeoutError):
+            work.wait(timedelta(milliseconds=10))
+
+        pending.set_result(None)
+        self.assertTrue(work.is_completed())
+        for wait in (work.wait, future.wait):
+            with self.assertRaisesRegex(RuntimeError, "first failed"):
+                wait()
+
+    def test_dispatch_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+            _ScriptedTransport(fail_dispatch_at=0).write_batch([_PAIR], async_op=True)
+
+        transport = _ScriptedTransport(fail_dispatch_at=1)
+        work = transport.write_batch([_PAIR] * 3, async_op=True)
+        self.assertEqual(len(transport.transfers), 1)
+        self.assertFalse(work.is_completed())
+        with self.assertRaises(TimeoutError):
+            work.wait(timedelta(milliseconds=10))
+        transport.transfers[0].set_exception(RuntimeError("transfer failed"))
+        self.assertRegex(str(work.exception()), "dispatch failed")
+        for wait in (work.wait, work.get_future().wait):
+            with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+                wait()
+
+    def test_timeout_bounds_the_whole_batch(self):
+        transport = _ScriptedTransport()
+        ticks = itertools.count()
+        clock = SimpleNamespace(monotonic=lambda: float(next(ticks)))
+        with patch.object(_api, "time", clock):
+            transport.write_batch([_PAIR] * 2, async_op=True, timeout=10)
+        # Each dispatch gets what is left of the batch's deadline.
+        self.assertEqual(transport.timeouts, [9.0, 8.0])
+
+        transport = _ScriptedTransport()
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            transport.write_batch([_PAIR] * 2, timeout=0)
+        self.assertEqual(transport.transfers, [])
+        batch = transport.write_batch_async([_PAIR], timeout=0)
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            asyncio.run(asyncio.wait_for(batch, 5))
+        self.assertEqual(transport.transfers, [])
+
+    def test_no_dispatch_after_deadline(self):
+        transport = _ScriptedTransport()
+        # Pairs are dispatched at 1 and 2; the deadline is 2.
+        ticks = itertools.count()
+        clock = SimpleNamespace(monotonic=lambda: float(next(ticks)))
+        with patch.object(_api, "time", clock):
+            work = transport.write_batch([_PAIR] * 2, async_op=True, timeout=2)
+        self.assertEqual(transport.timeouts, [1.0])
+        transport.transfers[0].set_result(None)
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            work.wait()
+
+    def test_async_timeout_includes_executor_queueing(self):
+        transport = _ScriptedTransport()
+        # The deadline is set at 0; the executor thread starts the dispatch at 1.
+        ticks = itertools.count()
+        clock = SimpleNamespace(monotonic=lambda: float(next(ticks)))
+        with patch.object(_api, "time", clock):
+            batch = transport.write_batch_async([_PAIR], timeout=0.5)
+            with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+                asyncio.run(asyncio.wait_for(batch, 5))
+        self.assertEqual(transport.transfers, [])
+
+        ticks = itertools.count()
+        with patch.object(_api, "time", clock):
+            batch = transport.write_batch_async([_PAIR], timeout=4)
+            with self.assertRaisesRegex(TimeoutError, "remain pending"):
+                asyncio.run(asyncio.wait_for(batch, 5))
+        # Dispatch at 1 passes on the 3 left, which write_batch re-anchors at 2,
+        # so the transfer gets 2; the final wait at 5 is past the deadline.
+        self.assertEqual(transport.timeouts, [2.0])
+
+    def test_future_outlives_its_event_loop(self):
+        transport = _ScriptedTransport(work=_PolledWork)
+        work = transport.write_batch([_PAIR], async_op=True)
+        with self.assertRaisesRegex(RuntimeError, "no running event loop"):
+            work.get_future()
+        with self.assertRaises(TimeoutError):
+            asyncio.run(wait_all([work], timeout=0))
+        transport.transfers[0].set_result(None)
+        asyncio.run(wait_all([work], timeout=5))
+
+    def test_async_dispatch_leaves_the_event_loop_running(self):
+        transport = _ScriptedTransport()
+        released = threading.Event()
+        write = transport.write
+
+        def blocking_write(*args, **kwargs):
+            # The event loop releases this, so it must keep running meanwhile.
+            if not released.wait(5):
+                raise RuntimeError("dispatch blocked the event loop")
+            work = write(*args, **kwargs)
+            transport.transfers[-1].set_result(None)
+            return work
+
+        async def run():
+            batch = asyncio.create_task(transport.write_batch_async([_PAIR]))
+            await asyncio.sleep(0)
+            released.set()
+            await asyncio.wait_for(batch, 5)
+
+        with patch.object(transport, "write", blocking_write):
+            asyncio.run(run())
 
 
 if __name__ == "__main__":
