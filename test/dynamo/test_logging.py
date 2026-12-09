@@ -1721,6 +1721,8 @@ exclusions = {
     "partitioned_scatter",
     # Only emits for torch._native DSL ops, not for a plain torch.compile.
     "native_dsl_compile",
+    # Only emits during torch.cuda.breakable_graph capture.
+    "breakable_cuda_graphs",
 }
 for name in torch._logging._internal.log_registry.artifact_names:
     if name not in exclusions:

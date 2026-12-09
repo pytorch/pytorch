@@ -323,6 +323,7 @@ ownership:
       - /aten/src/ATen/native/cuda/: [eqy, syed-ahmed, Aidyn-A]
       - /test/test_cow.py
       - /test/test_cuda.py
+      - /test/test_cuda_breakable_graphs.py
       - /test/test_cuda_compatibility.py
       - /test/test_cuda_expandable_segments.py
       - /test/test_cuda_graph_debug.py
