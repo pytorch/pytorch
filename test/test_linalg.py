@@ -7496,6 +7496,18 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                 self.assertEqual(bias_out, expected_bias_out)
 
     @onlyNativeDeviceTypes
+    def test_baddbmm_out_dtype_bias_aliases_out(self, device):
+        # The bias is a view of out= that copying it into out= would overwrite while reading it.
+        batch1 = make_tensor((2, 4, 3), dtype=torch.half, device=device, low=-2, high=2)
+        batch2 = make_tensor((2, 3, 4), dtype=torch.half, device=device, low=-2, high=2)
+        for make_bias in (lambda out: out.transpose(1, 2), lambda out: out[0].t()):
+            out = make_tensor((2, 4, 4), dtype=torch.float32, device=device, low=-2, high=2)
+            bias = make_bias(out)
+            expected = self._call_matmul("baddbmm", bias.clone(), batch1.float(), batch2.float())
+            self._call_matmul("baddbmm", bias, batch1, batch2, out_dtype=torch.float32, out=out)
+            self.assertEqual(out, expected)
+
+    @onlyNativeDeviceTypes
     @parametrize("name", list(_OUT_DTYPE_SHAPES))
     def test_out_dtype_matmul_errors(self, device, name):
         fp32_inputs = [make_tensor(shape, dtype=torch.float32, device=device) for shape in self._OUT_DTYPE_SHAPES[name]]

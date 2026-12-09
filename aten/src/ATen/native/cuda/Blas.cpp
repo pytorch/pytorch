@@ -1234,6 +1234,12 @@ Tensor& _baddbmm_out_dtype_cuda(const Tensor& self, const Tensor& batch1, const 
   // Check self's shape for every beta. With beta == 0 the gemm ignores out's values, so self (even NaN) is not copied.
   auto expanded_self = expand_size(self, out.sizes(), "baddbmm");
   if (beta.toComplexDouble() != 0.0 && !out.is_same(self)) {
+    // Clone a self that shares out's memory (e.g. out[0].t()): the copy
+    // would overwrite it while reading it.
+    if (out.is_alias_of(self)) {
+      expanded_self =
+          c10::MaybeOwned<Tensor>::owned(self.clone().expand(out.sizes()));
+    }
     out.copy_(*expanded_self);
   }
   {
