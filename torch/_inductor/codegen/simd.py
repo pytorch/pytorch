@@ -606,6 +606,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     sexpr: Callable[[sympy.Expr], str] = pexpr
     kexpr: Callable[[sympy.Expr], str]
     allow_block_ptr: bool = False
+    # Whether codegen can define the new range tree vars that split_range_vars creates.
+    supports_split_range_vars: bool = False
     # Dropped from its MultiKernel instead of failing the compile if it repeats a choice or its Triton compile fails.
     optional: bool = False
     # pyrefly: ignore [bad-override]
@@ -700,11 +702,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 index = self.combine_contiguous_dims(index, tree)
 
             # A var still read as var // d may merge with its neighbors once split.
-            split_index = self.split_range_vars(index)
-            if split_index != index:
-                index = split_index
-                for tree in self.range_trees:
-                    index = self.combine_contiguous_dims(index, tree)
+            if self.supports_split_range_vars:
+                split_index = self.split_range_vars(index)
+                if split_index != index:
+                    index = split_index
+                    for tree in self.range_trees:
+                        index = self.combine_contiguous_dims(index, tree)
 
             return self.combine_modular_indexing_pairs(index)
 
