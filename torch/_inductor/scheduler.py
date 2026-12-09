@@ -5233,24 +5233,248 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
         self,
         scheduler: Scheduler,
         kernel_node: ExternKernelSchedulerNode,
-        fused_epilogue: SchedulerNode,
+        epilogue_nodes: list[SchedulerNode],
     ) -> None:
         if not isinstance(kernel_node.node, ir.UserDefinedTritonKernel):
             raise AssertionError(
                 "expected kernel_node.node to be an ir.UserDefinedTritonKernel"
             )
-        snodes = typing.cast(list[BaseSchedulerNode], [kernel_node, fused_epilogue])
+        snodes = typing.cast(list[BaseSchedulerNode], [kernel_node, *epilogue_nodes])
         super().__init__(scheduler, snodes)
         self.kernel_node = kernel_node
-        self.fused_epilogue = fused_epilogue
+        self.epilogue_nodes = epilogue_nodes
+        # The epilogue node whose buffer the kernel's fusible_store writes.
+        (self.stored_node,) = self._stored_nodes(epilogue_nodes)
         self.min_order = self.kernel_node.min_order
-        self.outputs = fused_epilogue.outputs
+        self.outputs = [buf for node in epilogue_nodes for buf in node.outputs]
+
+    @staticmethod
+    def _stored_nodes(
+        epilogue_nodes: Sequence[BaseSchedulerNode],
+    ) -> list[BaseSchedulerNode]:
+        """The epilogue nodes whose buffers are used outside the fused kernel."""
+        return [
+            node
+            for node in epilogue_nodes
+            if any(
+                user.node not in epilogue_nodes
+                for buf in node.get_outputs()
+                for user in buf.users
+            )
+        ]
+
+    @staticmethod
+    def tiling(
+        kernel: ir.UserDefinedTritonKernel,
+        epilogue_nodes: Sequence[BaseSchedulerNode],
+    ) -> dict[str, sympy.Expr] | None:
+        """The epilogue's tiling over the kernel's fusible_store, or None if it has none."""
+        fusible_args = kernel.kernel_stores.stores[0].fusible_args
+        if fusible_args is None:
+            raise AssertionError("expected a fusible_store")
+        size = kernel.mutable_args[0].get_size()
+        numel = sympy_product(size)
+        rank = len(fusible_args.offsets)
+        # A 1D store covers the flattened output. Otherwise the stored dims must be the output's dims.
+        if rank > 1 and rank != len(size):
+            return None
+        widths = OrderedSet(node.group[1][1] for node in epilogue_nodes if node.is_reduction())
+        if widths:
+            # A persistent reduction over the stored tile, with r0_ over each
+            # reduction range of width g, and x over the reduction ranges. A 2D
+            # tile with g < n also has y over the rows, and x over the
+            # reduction ranges within a row. A kernel has one r0_, so every
+            # reduction must have the same width.
+            if len(widths) != 1:
+                return None
+            (g,) = widths
+            if rank == 2 and g != size[-1]:
+                m, n = size
+                return {"y": m, "x": n // g, "r0_": g}
+            return {"x": numel // g, "r0_": g}
+        # Tile like the kernel's fusible_store, with one range tree per stored dim.
+        sizes = [numel] if rank == 1 else list(size)
+        return {**dict(zip("zyx"[-rank:], sizes)), "r0_": sympy.S.One}
+
+    @staticmethod
+    def can_fuse_epilogue(
+        node1: ExternKernelSchedulerNode,
+        node2: BaseSchedulerNode,
+        why: WhyNoFuse,
+    ) -> bool:
+        if not isinstance(node1.node, ir.UserDefinedTritonKernel):
+            why("node1 is extern but not a triton kernel")
+            return False
+
+        kernel = node1.node
+        if not kernel.can_fuse_epilogue():
+            why("node1's triton kernel doesn't support epilogue fusion")
+            return False
+
+        # node2 is a SchedulerNode, or a FusedSchedulerNode
+        epilogue_nodes = node2.get_nodes()
+        # Every epilogue node must be pointwise or a reduction.
+        if not all(
+            isinstance(node, SchedulerNode)
+            and isinstance(node.node, ComputedBuffer)
+            and type(node.node.data) in (Pointwise, ir.Reduction)
+            for node in epilogue_nodes
+        ):
+            why("epilogue nodes must be pointwise or reductions")
+            return False
+
+        if len(kernel.mutation_outputs) != 1:
+            raise AssertionError(
+                f"expected one mutation output, got {len(kernel.mutation_outputs)}"
+            )
+        written_buffer_name = kernel.mutation_outputs[0].name
+        # should be true now because we checked `can_fuse_epilogue`
+        if len(kernel.mutable_args) != 1:
+            raise AssertionError(
+                f"expected one mutable arg, got {len(kernel.mutable_args)}"
+            )
+        output = kernel.mutable_args[0]
+        fused_buffer_names = OrderedSet([written_buffer_name]) | node2.get_buffer_names()
+
+        # Exactly one epilogue buffer must be used outside the fused kernel. It is
+        # stored through fusible_store, and the others stay in registers.
+        stored = FusedExternTritonKernelSchedulerNode._stored_nodes(epilogue_nodes)
+        if len(stored) != 1:
+            why("epilogue must have exactly one output")
+            return False
+
+        # A pointwise node must read a full size fused buffer at its own write index.
+        output_numel = output.get_numel()
+        for node in epilogue_nodes:
+            if node.is_reduction():
+                continue
+            writes = list(node.read_writes.writes)
+            if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+                why("pointwise epilogue node must write one buffer")
+                return False
+            write_dep = writes[0]
+            if any(
+                isinstance(dep, MemoryDep)
+                and dep.name in fused_buffer_names
+                and dep.get_numel() == output_numel
+                and (dep.index != write_dep.index or dep.size != write_dep.size)
+                for dep in node.read_writes.reads
+            ):
+                why("epilogue's read and write indices differ")
+                return False
+
+        # Every epilogue node's ranges must split onto the tiling codegen uses.
+        from .codegen.simd import SIMDScheduling
+
+        tiling = FusedExternTritonKernelSchedulerNode.tiling(kernel, epilogue_nodes)
+        if tiling is None or not SIMDScheduling.tiling_is_compatible(
+            list(epilogue_nodes), output_numel, tiling["r0_"], tiling
+        ):
+            why("epilogue's ranges are not compatible with the fusible_store tiling")
+            return False
+
+        # Every reduction must be generated as a persistent reduction.
+        if any(node.is_reduction() for node in epilogue_nodes):
+            if not FusedExternTritonKernelSchedulerNode._supports_persistent_reduction(
+                kernel, epilogue_nodes, fused_buffer_names, tiling["r0_"], why
+            ):
+                return False
+
+        # The epilogue's result is written through the kernel's store. So the stored buffer
+        # must have the kernel output's layout, modulo dtype. Any contiguous layout of the same numel
+        # also works, e.g. (M, N // g, g) for an (M, N) output.
+        layout1 = output.layout
+        layout2 = stored[0].node.layout
+        if not (isinstance(layout1, ir.Layout) and isinstance(layout2, ir.Layout)):
+            raise AssertionError("expected layout1 and layout2 to be ir.Layout")
+        if layout1.device != layout2.device or (
+            (layout1.size, layout1.stride) != (layout2.size, layout2.stride)
+            and not (layout1.is_contiguous() and layout2.is_contiguous() and output_numel == stored[0].node.get_numel())
+        ):
+            why("node1 and node2 uses different buf layouts")
+            return False
+
+        # The kernel output must only be read by the epilogue.
+        if any(
+            other is not node1
+            and other is not node2
+            and other not in epilogue_nodes
+            and written_buffer_name in other.used_buffer_names()
+            for other in node1.scheduler.nodes
+        ):
+            why("output buffer has other users")
+            return False
+
+        return True
+
+    @staticmethod
+    def _supports_persistent_reduction(
+        kernel: ir.UserDefinedTritonKernel,
+        epilogue_nodes: Sequence[BaseSchedulerNode],
+        fused_buffer_names: OrderedSet[str],
+        g: sympy.Expr,
+        why: WhyNoFuse,
+    ) -> bool:
+        """Whether the epilogue's reductions can be persistent reductions over the stored tile, for every config."""
+        # The output must be static and contiguous, with n the length of its
+        # last dim.
+        output = kernel.mutable_args[0]
+        size = output.get_size()
+        if not all(isinstance(s, sympy.Integer) for s in size):
+            why("reduction epilogue needs a static output")
+            return False
+        if not output.layout.is_contiguous():
+            why("reduction epilogue needs a contiguous output")
+            return False
+        n = size[-1]
+        # g is the width of a reduction range. Every reduction must read the
+        # fused buffers contiguously and reduce ranges of the same width g
+        # along a row, so g must divide n. A row reduction thus has g == n.
+        reductions = [node for node in epilogue_nodes if node.is_reduction()]
+        numel = output.get_numel()
+
+        def reads_contiguously(node: BaseSchedulerNode) -> bool:
+            deps = [dep for dep in node.read_writes.reads if dep.name in fused_buffer_names]
+            return bool(deps) and all(
+                isinstance(dep, MemoryDep)
+                and dep.normalize().is_contiguous()
+                and dep.get_numel() == numel
+                for dep in deps
+            )
+
+        if (
+            n % g != 0
+            or any(node.group[1] != (numel // g, g) or not reads_contiguously(node) for node in reductions)
+        ):
+            why("reduction epilogue must reduce contiguous reduction ranges of the last dim")
+            return False
+
+        block_shapes = kernel.fusible_store_block_shapes()
+        if block_shapes is None:
+            why("fusible_store block_shape is not known for every config")
+            return False
+        for block in block_shapes:
+            # Each reduction range must lie within one stored block. For a 2D
+            # block with g == n, the block's last dim must be at least n.
+            # Otherwise the block's last dim, or a 1D block, must be a multiple
+            # of g, so the tile can be reshaped into reduction ranges. g must
+            # then be a power of 2 for tl.arange.
+            if len(block) == 2 and g == n and block[1] >= n:
+                persistent = True
+            elif len(block) in (1, 2):
+                persistent = is_power_of_2(int(g)) and block[-1] % g == 0
+            else:
+                persistent = False
+            if not persistent:
+                why("fusible_store block %s is too small for a persistent reduction", block)
+                return False
+        return True
 
     @classmethod
     def epilogue_fuse(
         cls,
         node1: ExternKernelSchedulerNode,
-        node2: SchedulerNode,
+        node2: BaseSchedulerNode,
     ) -> FusedSchedulerNode:
         if not isinstance(node1.node, ir.UserDefinedTritonKernel):
             raise AssertionError(
@@ -5269,36 +5493,54 @@ class FusedExternTritonKernelSchedulerNode(FusedSchedulerNode):
         # for `Scheduler.dead_node_elimination` to remove.
         real_name = scheduler.mutation_real_name.get(mutated_name, mutated_name)
         scheduler.name_to_buf[real_name].users.remove(NodeUser(node1))
-        return cls(scheduler, node1, node2)
+        epilogue_nodes = typing.cast(list[SchedulerNode], list(node2.get_nodes()))
+        return cls(scheduler, node1, epilogue_nodes)
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
-        if not isinstance(self.fused_epilogue.node, ir.ComputedBuffer):
-            raise AssertionError(
-                "expected fused_epilogue.node to be an ir.ComputedBuffer"
-            )
+        if not isinstance(self.stored_node.node, ir.ComputedBuffer):
+            raise AssertionError("expected stored_node.node to be an ir.ComputedBuffer")
         if not isinstance(self.kernel_node.node, ir.UserDefinedTritonKernel):
             raise AssertionError(
                 "expected kernel_node.node to be an ir.UserDefinedTritonKernel"
             )
         if not self.kernel_node.node.can_fuse_epilogue():
             raise AssertionError("expected kernel_node.node to allow epilogue fusion")
-        numel = math.prod(self.kernel_node.node.mutable_args[0].shape)
-        from torch._inductor.codegen.simd import SIMDScheduling
-
-        tiling, _ = SIMDScheduling.get_tiling_and_scores([self.fused_epilogue], numel)
 
         from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 
-        kernel_features = SIMDKernelFeatures([self.fused_epilogue], numel)
+        tiling = self.tiling(self.kernel_node.node, self.epilogue_nodes)
+        if tiling is None:
+            raise AssertionError("expected a tiling")
+        *pointwise_numels, reduction_numel = tiling.values()
+        kernel_features = SIMDKernelFeatures(
+            self.epilogue_nodes, sympy_product(pointwise_numels), reduction_numel
+        )
 
         from torch._inductor.codegen.triton import FusedUserDefinedTritonKernel
+        from torch._inductor.codegen.wrapper import UserDefinedTritonKernelEpilogue
 
-        fused_user_kernel = FusedUserDefinedTritonKernel(tiling, kernel_features, self)
-        new_kernel_src = fused_user_kernel.codegen()
-
-        return self.kernel_node.node.codegen_with_epilogue_fusion(
-            wrapper, (self.fused_epilogue.node, new_kernel_src)
+        # Every buffer the epilogue reads, other than the kernel output and
+        # intermediate buffers, becomes a new kernel parameter.
+        fused_buffer_names = (
+            OrderedSet([self.kernel_node.node.mutation_outputs[0].name])
+            | self.get_buffer_names()
         )
+        input_names = OrderedSet(
+            self.scheduler.mutation_real_name.get(dep.name, dep.name)
+            for node in self.epilogue_nodes
+            for dep in node.read_writes.reads
+            if dep.name not in fused_buffer_names
+        )
+        epilogue = UserDefinedTritonKernelEpilogue(
+            node=self.stored_node.node,
+            inputs={f"_fused_in_ptr{i}": name for i, name in enumerate(input_names)},
+        )
+        fused_user_kernel = FusedUserDefinedTritonKernel(
+            tiling, kernel_features, self, epilogue.inputs
+        )
+        epilogue.src = fused_user_kernel.codegen()
+
+        return self.kernel_node.node.codegen_with_epilogue_fusion(wrapper, epilogue)
 
     def is_extern(self) -> bool:
         return True
@@ -11418,94 +11660,12 @@ class Scheduler:
             why("node1 is nop")
             return False
 
-        if isinstance(node1, ExternKernelSchedulerNode):
-            if not isinstance(node1.node, ir.UserDefinedTritonKernel):
-                why("node1 is extern but not a triton kernel")
-                return False
-
-            if not node1.node.can_fuse_epilogue():
-                why("node1's triton kernel doesn't support epilogue fusion")
-                return False
-
-            if not isinstance(node2, SchedulerNode):
-                why("node1 is extern but node2 is not SchedulerNode")
-                return False
-            if not isinstance(node2.node, ComputedBuffer):
-                why("node1 is extern but node2.node is not SchedulerNode")
-                return False
-            if not isinstance(node2.node.data, Pointwise):
-                why("node1 is extern but node2.node.data is not Pointwise")
-                return False
-
-            if len(node1.node.mutation_outputs) != 1:
-                raise AssertionError(
-                    f"expected one mutation output, got {len(node1.node.mutation_outputs)}"
-                )
-            written_buffer_name = node1.node.mutation_outputs[0].name
-
-            # The epilogue must be an in-place, unary pointwise operation.
-            # Any other tensor/s would require additional load expressions.
-            epilogue_reads = list(node2.read_writes.reads)
-            epilogue_writes = list(node2.read_writes.writes)
-            if (
-                len(epilogue_reads) != 1
-                or len(epilogue_writes) != 1
-                or epilogue_reads[0].name != written_buffer_name
-            ):
-                why("epilogue is not a unary read of the output buffer")
-                return False
-
-            write_dep = epilogue_writes[0]
-            read_dep = epilogue_reads[0]
-            if not isinstance(read_dep, MemoryDep):
-                raise AssertionError(f"expected MemoryDep, got {type(read_dep)}")
-            if not isinstance(write_dep, MemoryDep):
-                raise AssertionError(f"expected MemoryDep, got {type(write_dep)}")
-            if read_dep.index != write_dep.index or read_dep.size != write_dep.size:
-                why("epilogue's read and write indices differ")
-                return False
-
-            # the epilogue depends on expressions which may not available in the user triton kernel
-            # (e.g. indexing exprs used not in a load)
-            node2_inner_fn_free_symbols = node2.node.data.inner_fn_free_symbols()
-            for symbol in node2_inner_fn_free_symbols:
-                usages = node2.node.data.collect_inner_fn_symbol_usage(symbol)
-                if any(usage != "load" for usage in usages):
-                    return False
-
-            # should be true now because we checked `can_fuse_epilogue`
-            if len(node1.node.mutable_args) != 1:
-                raise AssertionError(
-                    f"expected one mutable arg, got {len(node1.node.mutable_args)}"
-                )
-
-            # Compare layouts, modulo dtype. We allow casting during codegen.
-            layout1 = node1.node.mutable_args[0].layout
-            layout2 = node2.node.layout
-            if not (isinstance(layout1, ir.Layout) and isinstance(layout2, ir.Layout)):
-                raise AssertionError("expected layout1 and layout2 to be ir.Layout")
-            if (
-                layout1.size != layout2.size
-                or layout1.stride != layout2.stride
-                or layout1.device != layout2.device
-            ):
-                why("node1 and node2 uses different buf layouts")
-                return False
-
-            def _is_other_node_that_references_mutation_buffer(
-                other_node: BaseSchedulerNode,
-            ):
-                return (
-                    (other_node is not node1)
-                    and (other_node is not node2)
-                    and written_buffer_name in other_node.used_buffer_names()
-                )
-
-            if any(
-                _is_other_node_that_references_mutation_buffer(node)
-                for node in self.nodes
-            ):
-                return False
+        if isinstance(
+            node1, ExternKernelSchedulerNode
+        ) and not FusedExternTritonKernelSchedulerNode.can_fuse_epilogue(
+            node1, node2, why
+        ):
+            return False
 
         if (
             isinstance(node2, (ExternKernelSchedulerNode, NopKernelSchedulerNode))
@@ -14204,7 +14364,7 @@ class BaseScheduling:  # noqa: docstring_linter
         elif isinstance(node1, FusedNestedReductions):
             return node1.fuse_with(node2)
         elif isinstance(node1, ExternKernelSchedulerNode) and isinstance(
-            node2, SchedulerNode
+            node2, (SchedulerNode, FusedSchedulerNode)
         ):
             if not isinstance(node1.node, ir.UserDefinedTritonKernel):
                 raise AssertionError(

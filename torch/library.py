@@ -43,6 +43,15 @@ __all__ = [
     "infer_schema",
 ]
 
+
+def __getattr__(name: str) -> Any:
+    if name == "fusible_store":
+        from torch._library.triton_store import fusible_store
+
+        return fusible_store
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
 

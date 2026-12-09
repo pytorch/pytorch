@@ -692,14 +692,25 @@ class TritonKernelSource:
     symbol_map: dict[str, str]
 
 
+@dataclasses.dataclass
+class UserDefinedTritonKernelEpilogue:
+    """An epilogue fused into a user-defined Triton kernel."""
+
+    # The epilogue's output buffer
+    node: ir.ComputedBuffer
+    # New kernel parameter -> buffer pairings the kernel reads.
+    inputs: dict[str, str]
+    # The fused kernel source, set after codegen.
+    src: str = ""
+
+
 def user_defined_triton_kernel_transitive_closure(
-    kernel, epilogue_fusion: tuple[ir.ComputedBuffer, str] | None = None
+    kernel,
+    epilogue_fusion: UserDefinedTritonKernelEpilogue | None = None,
 ) -> list[TritonKernelSource]:
     """
     Given a triton kernel function pointer collect the transitive closure of
     its dependencies.
-
-    epilogue_fusion: Optional[(fused epilogue node, modified kernel src code)]
     """
     # Also include any possible kernel being called indirectly
     from triton import JITFunction  # type: ignore[name-defined, attr-defined]
@@ -747,7 +758,7 @@ def user_defined_triton_kernel_transitive_closure(
 
     kernel_src = kernel.src
     if epilogue_fusion:
-        kernel_src = epilogue_fusion[1]
+        kernel_src = epilogue_fusion.src
     source = IndentedBuffer()
     source.splice(kernel_src, strip=True)
     add_source_module(None, source)
@@ -886,7 +897,8 @@ def render_user_defined_triton_kernel_transitive_closure(
 
 
 def user_defined_triton_kernel_transitive_closure_source_code(
-    kernel, epilogue_fusion: tuple[ir.ComputedBuffer, str] | None = None
+    kernel,
+    epilogue_fusion: UserDefinedTritonKernelEpilogue | None = None,
 ) -> str:
     """Collect and render a Triton kernel's transitive closure."""
 
@@ -4982,7 +4994,7 @@ class PythonWrapperCodegen(CodeGen):
         restore_value_args,
         reset_to_zero_args,
         grids: list[list[int | sympy.Expr]],
-        epilogue_fusion: tuple[ir.ComputedBuffer, str] | None,
+        epilogue_fusion: UserDefinedTritonKernelEpilogue | None,
         launch_kwargs: tuple[str, ...],
     ):
         """Codegen a user-defined Triton kernel and return its cache entry.
@@ -5129,11 +5141,19 @@ class PythonWrapperCodegen(CodeGen):
                     )
                     add_arg(idx, SizeArg(key, arg), equals_1=equals_1)
 
+        # A fused epilogue's inputs are appended after the kernel's parameters.
+        epilogue_params = list(epilogue_fusion.inputs) if epilogue_fusion else []
+        for idx, param in enumerate(epilogue_params, start=len(arg_names)):
+            buf = epilogue_fusion.inputs[param]
+            add_to_signature(
+                idx, TensorArg(name=param, buffer=buf, dtype=V.graph.get_dtype(buf))
+            )
+
         triton_signature = signature_to_meta(
             signature,
             size_dtype=None,  # try to infer based on symints
             indices=arg_indices,
-            argdefs=[ArgName(x) for x in kernel.arg_names],
+            argdefs=[ArgName(x) for x in [*kernel.arg_names, *epilogue_params]],
             use_fp64_for_python_float=False,
             equal_to_1_exclusions=do_not_specialize,
         )
@@ -5261,7 +5281,7 @@ class PythonWrapperCodegen(CodeGen):
         cache_key.extend(str(inductor_meta))
 
         if epilogue_fusion is not None:
-            cache_key.append((epilogue_fusion[0].get_name(), epilogue_fusion[1]))
+            cache_key.append((epilogue_fusion.node.get_name(), epilogue_fusion.src))
 
         cache_key = tuple(cache_key)
         if cache_key in self.user_defined_kernel_cache:
