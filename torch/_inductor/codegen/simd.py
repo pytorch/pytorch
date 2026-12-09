@@ -5058,43 +5058,15 @@ class SIMDScheduling(BaseScheduling):
 
         The in-place updates themselves are decided per node, not from size hints, so
         the versions make the same ones. If they did not, one in-place reuse line in
-        the wrapper (`buf1 = buf0; del buf0`) could not serve both: the versions are
-        then rebuilt to write the same buffers (see _union_must_keep_buffers), and
-        _check_same_graph_effects raises if they still differ."""
+        the wrapper (`buf1 = buf0; del buf0`) could not serve both: the int64 version
+        is then rebuilt from the example's hints, like the int32 version, so that the
+        two make the same choices, and _check_same_graph_effects checks that they
+        do. The int32 version is never rebuilt."""
         first = kernels[0]
         return all(
             k.inplace_update_buffers == first.inplace_update_buffers
             for k in kernels[1:]
         )
-
-    @staticmethod
-    def _union_must_keep_buffers(kernels: list[Any]) -> OrderedSet[str] | None:
-        """Versions of a kernel built under different hints can make different
-        persistent or cooperative reduction choices, and so keep different stored
-        buffers (must_keep_buffers) and remove the others. When
-        _same_inplace_updates is False, every version must write the same
-        buffers. If they remove different ones, return every buffer some version
-        keeps, to rebuild the versions that remove one of them; else None."""
-        first = kernels[0]
-        if all(
-            k.removed_buffers == first.removed_buffers
-            and k.inplaced_to_remove == first.inplaced_to_remove
-            for k in kernels[1:]
-        ):
-            return None
-        return OrderedSet(
-            name
-            for kernel in kernels
-            for leaf in leaf_kernels(kernel)
-            for name in leaf.must_keep_buffers
-        )
-
-    @staticmethod
-    def _keeps_all(kernel: Any, buffers: OrderedSet[str]) -> bool:
-        kept = OrderedSet(
-            name for leaf in leaf_kernels(kernel) for name in leaf.must_keep_buffers
-        )
-        return all(name in kept for name in buffers)
 
     @staticmethod
     def _check_same_graph_effects(kernels: list[Any]) -> None:
@@ -5176,23 +5148,10 @@ class SIMDScheduling(BaseScheduling):
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
             if not self._same_inplace_updates([int32_kernel, int64_kernel]):
-                keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
-                if keep is not None:
-                    # Rebuild only the kernels that remove a buffer in keep; a
-                    # discarded build is not a generated kernel.
-                    discarded = 0
-                    if not self._keeps_all(int32_kernel, keep):
-                        discarded += len(leaf_kernels(int32_kernel))
-                        int32_kernel = build(torch.int32, must_keep_buffers=keep)
-                    if not self._keeps_all(int64_kernel, keep):
-                        discarded += len(leaf_kernels(int64_kernel))
-                        int64_kernel = build(
-                            torch.int64,
-                            optimization_hint_overrides=int64_hints,
-                            must_keep_buffers=keep,
-                        )
-                    # pyrefly: ignore [bad-assignment]
-                    metrics.generated_kernel_count -= discarded
+                # A discarded build is not a generated kernel.
+                # pyrefly: ignore [bad-assignment]
+                metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
+                int64_kernel = build(torch.int64)
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
             # The int64 version is valid for every size, so it is the last choice, the
             # fallback; the int32 version goes first. That is also the common path,
@@ -5263,7 +5222,6 @@ class SIMDScheduling(BaseScheduling):
         index_dtype: torch.dtype | None = None,
         *,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
-        must_keep_buffers: OrderedSet[str] | None = None,
     ) -> SIMDKernel | BenchmarkedMultiKernel:
         """Build step of codegen_node_schedule: pick the tiling, create the kernel
         objects (one kernel, or a multi-kernel over several leaf kernels) and generate
@@ -5278,8 +5236,7 @@ class SIMDScheduling(BaseScheduling):
         from the sizes. optimization_hint_overrides replaces the hints that the
         heuristics read, here and when _define_node_schedule_kernels renders the
         kernels: tiling scores included, but not the memory-coalescing analysis, which
-        is computed before codegen. must_keep_buffers are buffers the kernels must
-        write even if they could remove them (_union_must_keep_buffers).
+        is computed before codegen.
         """
         with V.graph.sizevars.optimization_hint_overrides(optimization_hint_overrides):
             tiling, tiling_score = self.get_tiling_and_scores(
@@ -5312,8 +5269,6 @@ class SIMDScheduling(BaseScheduling):
                     kernel_features, [tiling], kernel_kwargs
                 )
             for kernel in kernels:
-                if must_keep_buffers is not None:
-                    kernel.must_keep_buffers.update(must_keep_buffers)
                 self.codegen_node_schedule_with_kernel(
                     kernel_features.node_schedule, kernel
                 )
