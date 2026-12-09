@@ -145,6 +145,8 @@ SM89OrLater = LazyVal(lambda: _sm_or_later(8, 9))
 SM90OrLater = LazyVal(lambda: _sm_or_later(9, 0))
 SM100OrLater = LazyVal(lambda: _sm_or_later(10, 0))
 SM120OrLater = LazyVal(lambda: _sm_or_later(12, 0))
+# On ROCm the device capability is the gfx version, e.g. (9, 4) for gfx942.
+GFX12OrLater = LazyVal(lambda: TEST_WITH_ROCM and torch.cuda.is_available() and torch.cuda.get_device_capability() >= (12, 0))
 BF16X9_API_SUPPORTED = LazyVal(
     lambda: TEST_CUDA
     and not TEST_WITH_ROCM
