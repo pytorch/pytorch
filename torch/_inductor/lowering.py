@@ -431,16 +431,21 @@ _EXPENSIVE_FP64_SCALAR_OPS: frozenset[str] = frozenset(
 
 
 class _ExpensiveFp64OpDetector(DefaultHandler):
-    """Ops handler that detects expensive fp64 ops in a 0-D CPU scalar Pointwise."""
+    """Ops handler that detects expensive fp64 ops in a 0-D CPU scalar Pointwise.
+
+    Same dtype-only walk as `RecordLowPrecisionOps` (no codegen).
+    """
 
     def __init__(self) -> None:
         self._dtype_prop = DtypePropagationOpsHandler()
         self.found = False
 
     def masked(self, mask: Any, body: Callable[[], Any], other: Any) -> Any:
+        # The masked body's ops still run (e.g. F.pad lowers to ops.masked).
         return body().value
 
     def indirect_indexing(self, *args: Any, **kwargs: Any) -> sympy.Expr:
+        # Concrete index values do not affect which ops run.
         return sympy.S.Zero
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -460,6 +465,7 @@ def _has_expensive_fp64_scalar_compute(pw: ir.Pointwise, device: torch.device) -
     detector = _ExpensiveFp64OpDetector()
     with (
         patch.object(ir.FlexibleLayout, "allow_indexing", True),
+        # Dtype propagation for casts (e.g. to fp16) reads the graph's current device.
         V.graph.set_current_device(device),
         V.set_ops_handler(detector),
     ):
@@ -467,16 +473,41 @@ def _has_expensive_fp64_scalar_compute(pw: ir.Pointwise, device: torch.device) -
     return detector.found
 
 
+@functools.lru_cache(maxsize=8)
+def _probe_cpp_compiler(
+    get_compiler: Callable[[], str],
+    cxx_key: tuple[str | None, ...] | str | None,
+    cross_target: str | None,
+    package_cpp_only: bool | None,
+    env_cxx: str | None,
+) -> bool:
+    from .exc import InvalidCxxCompiler
+
+    # `get_cpp_compiler` also raises RuntimeError for unsupported Windows MSVC or
+    # MinGW setups. Caching the boolean avoids re-spawning compiler subprocesses on
+    # every scalar when no compiler is available.
+    try:
+        get_compiler()
+    except (InvalidCxxCompiler, RuntimeError):
+        return False
+    return True
+
+
 def _has_cpp_compiler() -> bool:
     """Return True if Inductor finds a C++ compiler for CPU kernels."""
     from .cpp_builder import get_cpp_compiler
-    from .exc import InvalidCxxCompiler
 
-    try:
-        get_cpp_compiler()
-    except InvalidCxxCompiler:
-        return False
-    return True
+    cxx = config.cpp.cxx
+    cxx_key: tuple[str | None, ...] | str | None = (
+        tuple(cxx) if isinstance(cxx, (list, tuple)) else cxx
+    )
+    return _probe_cpp_compiler(
+        get_cpp_compiler,
+        cxx_key,
+        config.aot_inductor.cross_target_platform,
+        config.aot_inductor.package_cpp_only,
+        os.environ.get("CXX"),
+    )
 
 
 def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
@@ -487,17 +518,18 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
 
-    A 0-D CPU expression read by a GPU kernel:
+    A 0-D CPU expression read by a GPU Triton kernel:
 
         reads non-scalar CPU storage (v[0] * 2.0)  -> realized on CPU
         runs an expensive fp64 op (s ** -0.5)      -> realized on CPU, computed once
         only cheap ops (1.0 - lr * wd)             -> inlined into the GPU kernel
 
     The expensive-op case also needs:
-    (a) `config.hoist_fp64_cpu_scalar_compute` on,
+    (a) `config.hoist_fp64_cpu_scalar_compute` on and a GPU Triton backend,
     (b) the C++ CPU backend and a C++ compiler,
-    (c) CUDA graphs off, and
-    (d) no FX wrapper, which runs only Triton kernels.
+    (c) CUDA graphs off,
+    (d) no FX wrapper, which runs only Triton kernels, and
+    (e) a value that changes between calls: reads a 0-D CPU buffer or uses a symbol.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -530,18 +562,25 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
             # `register_buffer` raises.
             from .graph import GraphLowering
 
-            if (
+            can_hoist_to_cpu = (
                 config.hoist_fp64_cpu_scalar_compute
+                # Unwrapping 0-D CPU buffers (`should_unwrap_unspec_arg`) is
+                # Triton-only; non-Triton GPU backends would pass a CPU pointer.
                 and is_gpu(device.type)
+                and is_triton(device)
                 and not config.disable_cpp_codegen
                 and config.cpu_backend == "cpp"
-                # The FX wrapper (WrapperFxCodegen) launches only Triton kernels.
-                and not config.fx_wrapper
                 and isinstance(V.graph, GraphLowering)
+                # The FX wrapper (WrapperFxCodegen) launches only Triton kernels.
+                and not (config.fx_wrapper or V.graph.fx_wrapper)
                 # A hoisted CPU kernel passes a CPU buffer into the CUDA graph,
                 # which fails to capture or replays a stale scalar.
                 and not config.triton.cudagraphs
                 and not (V.graph.aot_mode and config.aot_inductor.cudagraphs)
+            )
+
+            if (
+                can_hoist_to_cpu
                 and isinstance(x.data, ir.StorageBox)
                 and isinstance(x.data.data, ir.Pointwise)
                 # Hoist only values that change between calls: the expression
