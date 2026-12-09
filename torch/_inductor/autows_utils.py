@@ -44,6 +44,8 @@ def has_smem_operand_ring_first() -> bool:
     except ImportError:
         return False
     loop = getattr(tl, "range", None)
+    if loop is None:
+        return False
     if dataclasses.is_dataclass(loop):
         return any(
             f.name == "smem_operand_ring_first" for f in dataclasses.fields(loop)
