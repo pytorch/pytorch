@@ -4917,7 +4917,7 @@ class TestConvolutionNNCUDA(NNTestCase):
 
         configs = [
             (1, 64, 1, 2049, 4, 3, True, 0),
-            (1, 64, 1, 513, 4, 0, False, 3),  # padW=0 (TorchTitan GDN after F.pad)
+            (1, 64, 1, 513, 4, 0, False, 3),  # padW=0 (causal conv after F.pad)
             (1, 64, 1, 257, 3, 1, False, 3),
             (2, 64, 2, 260, 5, 2, True, 1),
             (1, 64, 1, 513, 7, 3, False, 5),
@@ -4925,6 +4925,7 @@ class TestConvolutionNNCUDA(NNTestCase):
             (1, 64, 1, 257, 2, 1, True, 1),
             (2, 64, 1, 1023, 6, 5, False, 3),
             (1, 64, 1, 513, 8, 7, True, 1),
+            (3, 1024, 1, 2049, 4, 3, False, 1),  # grad_weight's 1D kernel at batch > 2
             (1, 1, 1, 7, 4, 3, True, 0),  # short W fallback
         ]
         for B, C, dm, W, kW, padW, use_bias, offset in configs:
@@ -4978,18 +4979,42 @@ class TestConvolutionNNCUDA(NNTestCase):
                     atol=atol * max(1.0, (B * W) ** 0.5),
                 )
 
-        # Boundary Inf guard: out-of-bounds grad_output lanes must not produce
-        # Inf * 0 -> NaN in grad_weight when input[0] is Inf (padW=0).
-        x_inf = torch.ones(1, 64, 513, device=device, dtype=dtype)
-        x_inf[0, :, 0] = float("inf")
-        x_inf.requires_grad_(True)
-        w_inf = torch.ones(64, 1, 4, device=device, dtype=dtype, requires_grad=True)
+        # Taps in the zero padding are skipped, as in the 2D kernels: an inf next to the
+        # padding gives inf, never 0 * inf = NaN. Inputs are >= 0.5, so no product is 0 * inf.
+        def positive(*size):
+            return torch.rand(*size, device=device, dtype=dtype) + 0.5
+
+        x = positive(1, 64, 1029).requires_grad_(True)
+        w = positive(64, 1, 4).requires_grad_(True)
+        w_inf = w.detach().clone()
+        w_inf[..., 0] = float("inf")
+        x_inf = x.detach().clone()
+        x_inf[..., 0] = float("inf")
         with torch.backends.cudnn.flags(enabled=False):
-            y_inf = F.conv1d(x_inf, w_inf, padding=0, groups=64)
-            go_buf = torch.ones(y_inf.numel() + 5, device=device, dtype=dtype)
-            go_inf = go_buf[3 : 3 + y_inf.numel()].view_as(y_inf)
-            (gw_inf,) = torch.autograd.grad(y_inf, (w_inf,), go_inf)
-        self.assertTrue(torch.isfinite(gw_inf[:, :, 1:]).all())
+            # Outputs 0..2 meet the inf weight tap only in the left padding.
+            y = F.conv1d(x, w_inf, padding=3, groups=64)
+            self.assertFalse(y.isnan().any())
+            self.assertTrue(y[..., :3].isfinite().all())
+
+            # The last 3 inputs meet the inf weight tap only past the end of grad_output.
+            y = F.conv1d(x, w_inf, groups=64)
+            (gi,) = torch.autograd.grad(y, (x,), positive(*y.shape))
+            self.assertFalse(gi.isnan().any())
+            self.assertTrue(gi[..., -3:].isfinite().all())
+
+            # Weight taps 1..2 meet the inf ends of grad_output only in the padding.
+            y = F.conv1d(x, w, padding=3, groups=64)
+            go = positive(*y.shape)
+            go[..., 0] = go[..., -1] = float("inf")
+            (gw,) = torch.autograd.grad(y, (w,), go)
+            self.assertFalse(gw.isnan().any())
+            self.assertTrue(gw[..., 1:3].isfinite().all())
+
+            # Weight taps 1..3 would pair the inf x[0] with grad_output positions below 0.
+            y = F.conv1d(x_inf, w, groups=64)
+            (gw,) = torch.autograd.grad(y, (w,), positive(*y.shape))
+            self.assertFalse(gw.isnan().any())
+            self.assertTrue(gw[..., 1:].isfinite().all())
 
 
 instantiate_device_type_tests(
