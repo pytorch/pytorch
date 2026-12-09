@@ -2136,6 +2136,43 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("split", (False, True))
+    @parametrize("case", ("transposed", "cat"))
+    def test_blackwell_mm_col_reduction_epilogue_output_layout(
+        self, case: str, split: bool
+    ):
+        """The template stores column partials at the index of the reduction's
+        output, and the wrapper finishes them in row-major order. A reduction
+        whose output is transposed in memory, or is a region of a cat, must not
+        fuse: its partials would land out of order or past their slots. A split
+        reduction stores with its second stage's layout."""
+        fn = {
+            "transposed": lambda a, b: (
+                (a @ b).float().view(-1, 20, 10).transpose(1, 2).sum(0) + 1
+            ),
+            "cat": lambda a, b: torch.cat(
+                [(a @ b).float().view(-1, 10, 20).sum(0), b[:10, :20].float()], dim=1
+            ),
+        }[case]
+        self._run_reduction(
+            fn,
+            1000,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.template_reduction_epilogue": True,
+                "split_reductions": split,
+                # Otherwise the reduction's loops may be reordered to its
+                # output's memory order, which hides the layout.
+                "loop_ordering_after_fusion": False,
+            },
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize("case", ("disabled", "argmax", "fp64", "dynamic", "data_partition"))
     def test_blackwell_mm_col_reduction_epilogue_not_fused(self, case: str):
         """The column reduction stays unfused when the flag is off, it is an
@@ -2220,6 +2257,28 @@ class TestBlackwellTMALoadFusion(TestCase):
         self.assertEqual(
             [k.split("_fused")[0] for k in kernels],
             ["triton_tem", "triton_poi"] if after else ["triton_tem"],
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_row_reduction_epilogue_wide_n_output_layout(self):
+        """Row partials of an output wider than the tile are stored at the index
+        of the reduction's output and finished in row-major order, so a
+        reduction whose output is transposed in memory must not fuse."""
+        self._run_reduction(
+            lambda a, b: (a @ b).float().view(2, 500, 200).transpose(0, 1).sum(-1) + 1,
+            1000,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.template_reduction_epilogue": True,
+                # Otherwise the reduction's loops may be reordered to its
+                # output's memory order, which hides the layout.
+                "loop_ordering_after_fusion": False,
+            },
         )
 
     @unittest.skipIf(
@@ -4542,6 +4601,9 @@ class TestBlackwellBMMTemplate(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @parametrize("op", ("bmm", "baddbmm"))
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
     def test_tuned_bmm_offers_blackwell_bmm_template(self, op: str):
         # M and N tails exercise the masked bias loads and the rank-3 store.
         bsz, m, k, n = 6, 200, 264, 136
@@ -4587,6 +4649,9 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
     def test_tuned_baddbmm_blackwell_bmm_beta_zero_ignores_nonfinite_bias(self):
         alpha = 2
         bsz, m, k, n = 4, 256, 256, 128
@@ -4618,6 +4683,9 @@ class TestBlackwellBMMTemplate(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @parametrize("sliced", (True, False))
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
     def test_tuned_baddbmm_blackwell_bmm_bias_aliases_operand(self, sliced: bool):
         # One kernel arg cannot carry both A's host descriptor and the bias pointer.
         # Unsliced, the bias is the same node as A, which needs N == K.
@@ -4651,6 +4719,9 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
     def test_tuned_bmm_blackwell_bmm_template_rejects_symbolic_stride(self):
         a = torch.randn(4, 256, 384, device=GPU_TYPE, dtype=torch.bfloat16)
         b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
@@ -4677,6 +4748,84 @@ class TestBlackwellBMMTemplate(TestCase):
         self.assertTrue(offered)
         self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
         torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+
+    def test_bmm_output_feeds_reduction(self):
+        """The lookahead with which tuned_bmm and tuned_baddbmm offer the
+        Blackwell WS BMM template only for a bmm whose output, through views
+        and pointwise ops, reaches a reduction it could fuse."""
+        from torch._inductor.kernel.bmm import _output_feeds_reduction
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        a, b = torch.randn(2, 8, 16), torch.randn(2, 16, 8)
+
+        def rms_norm(a, b):
+            c = torch.bmm(a, b).float()
+            return c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+        cases = {
+            "plain": (lambda a, b: torch.bmm(a, b), False),
+            "pointwise": (lambda a, b: torch.bmm(a, b) * 2 + 1, False),
+            "next_bmm": (lambda a, b: torch.bmm(torch.bmm(a, b), a), False),
+            "row_sum": (lambda a, b: torch.bmm(a, b).float().sum(-1), True),
+            "rms_norm": (rms_norm, True),
+            "softmax": (lambda a, b: torch.softmax(torch.bmm(a, b), -1), True),
+            # Attention: matmul decomposes to _unsafe_view(bmm(...)), then softmax.
+            "attention": (
+                lambda a, b: torch.softmax(
+                    torch.matmul(a.view(2, 1, 8, 16), b.view(2, 1, 16, 8)), -1
+                ),
+                True,
+            ),
+        }
+        for name, (fn, expected) in cases.items():
+            gm = make_fx(fn)(a, b)
+            node = next(
+                n for n in gm.graph.nodes if n.target is torch.ops.aten.bmm.default
+            )
+            with config.patch({"triton.template_reduction_epilogue": True}):
+                self.assertEqual(_output_feeds_reduction(node), expected, name)
+            # Without reduction epilogues the template has nothing to fuse.
+            with config.patch({"triton.template_reduction_epilogue": False}):
+                self.assertFalse(_output_feeds_reduction(node), name)
+        # Outside an FX lowering the template is offered.
+        self.assertTrue(_output_feeds_reduction(None))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("reduce", (False, True))
+    def test_tuned_bmm_offers_blackwell_bmm_template_before_reduction(
+        self, reduce: bool
+    ):
+        """The Blackwell WS BMM template is autotuned only for a bmm whose
+        output feeds a reduction: on its own it doesn't beat the other choices
+        and costs compile time."""
+        # Small integers keep the bmm and the sum exact.
+        a = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
+
+        def fn(a, b):
+            c = torch.bmm(a, b)
+            return c.float().sum(-1) if reduce else c
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(a, b)
+
+        self.assertTrue(offered)
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), reduce)
+        self.assertEqual(actual, fn(a, b), atol=0, rtol=0)
 
 
 if __name__ == "__main__":
