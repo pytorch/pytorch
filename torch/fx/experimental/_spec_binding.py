@@ -179,29 +179,47 @@ def _bind_spec_to_call(
     set[str],
     set[str],
 ]:
-    r"""Match the parameter portion of a ``ShapesSpec`` to an actual call.
+    r"""Find the spec for each argument of one call, without flattening.
 
-    ``params_spec`` is the original ``ParamsSpec``, keyed by the callable's
-    parameter names, indexes within ``*args``, or keys within ``**kwargs``.
-    ``sig`` is the callable's signature; ``args`` and ``kwargs`` are the
-    arguments the caller actually supplied.
+    Args:
+        sig: signature of the callable being called (``forward`` for a module).
+        args: positional arguments the caller supplied.
+        kwargs: keyword arguments the caller supplied.
+        params_spec: the ``ParamsSpec`` the user wrote for the callable,
+          keyed by parameter name, by index within ``*args``, and by key
+          within ``**kwargs``.
+        respect_keyword_parameter_kinds: if ``True``, a keyword whose name
+          matches a positional-only parameter uses the ``**kwargs`` spec
+          instead of the named spec. Dynamo's wrapper remap needs this;
+          export keeps the default ``False`` to preserve its behavior.
 
-    For ``f(x, *rest, mask=None, **kw)`` called as ``f(a, b, mask=m, other=o)``,
-    the results are::
+    Returns:
+        A tuple of four values:
+
+        - ``positional``: one ``(label, spec)`` pair per entry of ``args``, in
+          order. ``label`` is the parameter name for arguments bound to named
+          parameters, or the index within ``*args`` for extra arguments.
+        - ``keyword``: a dict from each key in ``kwargs`` to its spec.
+        - ``matched_named``: names in ``params_spec`` that matched an argument.
+        - ``matched_varkw``: ``**kwargs`` keys in ``params_spec`` that matched
+          an argument.
+
+        A spec is ``None`` when the user gave none, meaning the argument is
+        static. Nested specs such as ``SeqSpec`` are returned as written;
+        the caller decides whether to walk them. Export uses the two matched
+        sets to report spec entries that match no argument.
+
+    Example: for ``f(x, *rest, mask=None, **kw)`` called as
+    ``f(a, b, mask=m, other=o)``, the first two results are::
 
         positional = [
             ("x", named spec for x),  # for a, bound to parameter x
             (0, first *args spec),    # for b, the first element of *rest
         ]
         keyword = {
-            "mask": named spec for mask,   # for m
+            "mask": named spec for mask,     # for m
             "other": **kwargs spec "other",  # for o, collected into **kw
         }
-
-    Each positional label is either a parameter name or an index within
-    ``*args``. Missing specs become ``None``; nested specs are returned
-    unchanged. The last two results are the matched named and ``**kwargs``
-    keys, which export uses to report unused spec entries.
     """
     named = params_spec._named_args
     varargs = params_spec._varargs or []
