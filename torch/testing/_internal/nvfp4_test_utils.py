@@ -312,8 +312,8 @@ def make_nvfp4_outer_scale_cases(
             # One infinity makes the shared outer scale infinite, affecting the finite block too.
             # Block scales become NaN and zero respectively; both blocks quantize to FP4 +6.
             inputs[idx, 0, 0] = float("inf")
-            # Inf * reciprocal(Inf) produces a negative NaN in the reference.
-            expected_scales[idx, 0] = torch.tensor([0xFF, 0x00], dtype=torch.uint8)
+            # The CUDA reference produces a positive NaN from Inf * reciprocal(Inf).
+            expected_scales[idx, 0] = torch.tensor([0x7F, 0x00], dtype=torch.uint8)
         elif name == "nan":
             # One NaN makes the outer scale and both block scales NaN; every FP4 value becomes +6.
             inputs[idx, 0, 0] = float("nan")
