@@ -7070,13 +7070,13 @@ def reference_inputs_elementwise_ternary(op, device, dtype, requires_grad, *, sa
     yield from sample_inputs_func(op, device, dtype, requires_grad, **kwargs)
 
     def make_sample(input, arg0, arg1):
-        args = (input, arg0, arg1)
-        shapes = [tuple(arg.shape) for arg in args if isinstance(arg, torch.Tensor)]
-        output_shape = torch.broadcast_shapes(*shapes)
+        # Set broadcasts_input when the first input would need to expand.
+        arg_shapes = [arg.shape for arg in (arg0, arg1) if isinstance(arg, torch.Tensor)]
+        output_shape = torch.broadcast_shapes(input.shape, *arg_shapes)
         return SampleInput(
             input,
             args=(arg0, arg1),
-            broadcasts_input=tuple(input.shape) != output_shape,
+            broadcasts_input=input.shape != output_shape,
         )
 
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
