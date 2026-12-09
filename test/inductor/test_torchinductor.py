@@ -23788,69 +23788,118 @@ if RUN_GPU:
             code = run_and_get_triton_code(torch.compile(f), x, y)
             self.assertIn("ReductionHint.INNER", code)
 
-        def _has_reduction_kernel(self, fn, *args):
+        def _compile_check_and_has_reduction(self, fn, *args):
             torch._dynamo.reset()
             out, (code,) = run_and_get_code(torch.compile(fn), *args)
             self.assertEqual(out, fn(*args), atol=1e-4, rtol=1e-4)
             return "triton_per" in code or "triton_red" in code
 
         @parametrize("K", (8, 32))
-        def test_unroll_small_outer_reduction(self, K):
+        def test_unroll_small_outer_reduction_unrolls(self, K):
             T, D = 64, 256
-            x = torch.randn(T, K, D, device=GPU_TYPE, dtype=torch.bfloat16)
-            s = torch.rand(T, K, device=GPU_TYPE)
+            x_bf16 = torch.randn(T, K, D, device=GPU_TYPE, dtype=torch.bfloat16)
+            scale = torch.rand(T, K, device=GPU_TYPE)
             rows = torch.randn(T * K, D, device=GPU_TYPE, dtype=torch.bfloat16)
             rows_fp32 = torch.randn(T * K, D, device=GPU_TYPE, dtype=torch.float32)
-            idx = torch.randperm(T * K, device=GPU_TYPE).view(T, K)
-            a = torch.randn(T * K, 64, device=GPU_TYPE, dtype=torch.bfloat16)
-            b = torch.randn(64, D, device=GPU_TYPE, dtype=torch.bfloat16)
+            indices = torch.randperm(T * K, device=GPU_TYPE).view(T, K)
+            lhs = torch.randn(T * K, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+            rhs = torch.randn(64, D, device=GPU_TYPE, dtype=torch.bfloat16)
+            x_4d = x_bf16.view(T, K, D // 4, 4)
+            w_kd = torch.randn(K, D, device=GPU_TYPE, dtype=torch.float32)
 
-            def gather(rows, idx):
-                return rows[idx.flatten()].unflatten(0, (T, K)).float()
+            def gather(table, gather_idx):
+                return table[gather_idx.flatten()].unflatten(0, (T, K)).float()
 
             for name, fn, args in (
-                ("sum", lambda x: x.float().sum(1), (x,)),
+                ("sum", lambda inp: inp.float().sum(1), (x_bf16,)),
                 (
                     "weighted_sum",
-                    lambda x, s: (x.float() * s[..., None]).sum(1),
-                    (x, s),
+                    lambda inp, weights: (inp.float() * weights[..., None]).sum(1),
+                    (x_bf16, scale),
                 ),
-                ("gather_sum", lambda r, i: gather(r, i).sum(1), (rows, idx)),
+                (
+                    "gather_sum",
+                    lambda table, gather_idx: gather(table, gather_idx).sum(1),
+                    (rows, indices),
+                ),
                 (
                     "gather_fp32_sum",
-                    lambda r, i: gather(r, i).sum(1),
-                    (rows_fp32, idx),
+                    lambda table, gather_idx: gather(table, gather_idx).sum(1),
+                    (rows_fp32, indices),
                 ),
                 (
                     "gather_weighted_sum",
-                    lambda r, i, s: (gather(r, i) * s[..., None]).sum(1),
-                    (rows, idx, s),
+                    lambda table, gather_idx, weights: (
+                        gather(table, gather_idx) * weights[..., None]
+                    ).sum(1),
+                    (rows, indices, scale),
                 ),
-                ("amax", lambda x: x.float().amax(1), (x,)),
-                ("argmax", lambda x: x.float().argmax(1), (x,)),
-                ("trailing_size1", lambda x: x.float().unsqueeze(-1).sum(1), (x,)),
+                ("amax", lambda inp: inp.float().amax(1), (x_bf16,)),
+                ("argmax", lambda inp: inp.float().argmax(1), (x_bf16,)),
+                (
+                    "trailing_size1",
+                    lambda inp: inp.float().unsqueeze(-1).sum(1),
+                    (x_bf16,),
+                ),
                 (
                     "extern_output",
-                    lambda a, b: (a @ b).view(T, K, D).float().sum(1),
-                    (a, b),
+                    lambda mat_a, mat_b: (mat_a @ mat_b).view(T, K, D).float().sum(1),
+                    (lhs, rhs),
+                ),
+                ("contiguous_4d_tail", lambda inp: inp.float().sum(1), (x_4d,)),
+                (
+                    "bf16_with_fp32_kd_weight",
+                    lambda inp, weight: (inp.float() * weight).sum(1),
+                    (x_bf16, w_kd),
+                ),
+                (
+                    "broadcast_kd_with_tk_scale",
+                    lambda weight, weights: (weight + weights[..., None]).sum(1),
+                    (w_kd, scale),
                 ),
             ):
                 with self.subTest(case=name):
-                    self.assertFalse(self._has_reduction_kernel(fn, *args))
+                    self.assertFalse(self._compile_check_and_has_reduction(fn, *args))
 
-            # Contiguous along K, strided along D, tiny D (< 8), or sin/cos/pow in the
-            # summed expression: stays a reduction.
-            y = torch.randn(T * D, K, device=GPU_TYPE, dtype=torch.bfloat16)
+        @parametrize("K", (8, 32))
+        def test_unroll_small_outer_reduction_declines(self, K):
+            T, D = 64, 256
+            x_bf16 = torch.randn(T, K, D, device=GPU_TYPE, dtype=torch.bfloat16)
+            x_dkt = torch.randn(D, K, T, device=GPU_TYPE, dtype=torch.bfloat16)
+            x_contig_k = torch.randn(T * D, K, device=GPU_TYPE, dtype=torch.bfloat16)
             tiny_d = torch.randn(T, K, 3, device=GPU_TYPE, dtype=torch.bfloat16)
+            w_kd = torch.randn(K, D, device=GPU_TYPE, dtype=torch.float32)
+            table_bf16 = torch.randn(512, D, device=GPU_TYPE, dtype=torch.bfloat16)
+            tok = torch.randint(0, 512, (T,), device=GPU_TYPE)
+            int_mask = torch.randint(
+                0, 2, (T, K, 1), device=GPU_TYPE, dtype=torch.int64
+            )
+
             for name, fn, args in (
-                ("contiguous_K", lambda y: y.float().sum(-1), (y,)),
-                ("strided_D", lambda x: x.float().transpose(0, 2).sum(1), (x,)),
-                ("tiny_D", lambda t: t.float().sum(1), (tiny_d,)),
-                ("sin", lambda x: x.float().sin().sum(1), (x,)),
-                ("pow", lambda x: x.float().abs().pow(2.5).sum(1), (x,)),
+                ("contiguous_K", lambda inp: inp.float().sum(-1), (x_contig_k,)),
+                (
+                    "strided_D",
+                    lambda inp: inp.float().transpose(0, 2).sum(1),
+                    (x_bf16,),
+                ),
+                (
+                    "strided_D_with_broadcast_weight",
+                    lambda inp, weight: (inp.float().transpose(0, 2) * weight).sum(1),
+                    (x_dkt, w_kd),
+                ),
+                ("tiny_D", lambda inp: inp.float().sum(1), (tiny_d,)),
+                ("sin", lambda inp: inp.float().sin().sum(1), (x_bf16,)),
+                ("pow", lambda inp: inp.float().abs().pow(2.5).sum(1), (x_bf16,)),
+                (
+                    "k_independent_gather_with_unrelated_k_int",
+                    lambda tbl, idx, mask: (
+                        tbl[idx].unsqueeze(1).float() + mask.float()
+                    ).sum(1),
+                    (table_bf16, tok, int_mask),
+                ),
             ):
                 with self.subTest(decline=name):
-                    self.assertTrue(self._has_reduction_kernel(fn, *args))
+                    self.assertTrue(self._compile_check_and_has_reduction(fn, *args))
 
             # Triton reductions accumulate bf16 in fp32; an unrolled sum without
             # codegen_upcast_to_fp32 would add in bf16.
@@ -23859,76 +23908,77 @@ if RUN_GPU:
                 config.patch({"triton.codegen_upcast_to_fp32": False}),
             ):
                 torch._dynamo.reset()
-                _, (code,) = run_and_get_code(torch.compile(lambda x: x.sum(1)), x)
+                _, (code,) = run_and_get_code(
+                    torch.compile(lambda inp: inp.sum(1)), x_bf16
+                )
                 self.assertTrue("triton_per" in code or "triton_red" in code)
 
-            # Direct reads stop at 64 bytes per output (fp32 at K=16, int64 at K=8);
-            # a contiguous multi-dim tail (e.g. [T, K, 64, 4]) still unrolls.
+            # Direct reads stop at 64 bytes per output (fp32 at K=16, int64 at K=8).
             x_fp32 = torch.randn(T, K, D, device=GPU_TYPE, dtype=torch.float32)
             x_i64 = torch.randint(-10, 10, (T, K, D), device=GPU_TYPE)
-            x_4d = x.view(T, K, D // 4, 4)
-            w_kd = torch.randn(K, D, device=GPU_TYPE, dtype=torch.float32)
             with self.subTest(case="direct_fp32"):
                 self.assertEqual(
-                    self._has_reduction_kernel(lambda x: x.sum(1), x_fp32),
+                    self._compile_check_and_has_reduction(
+                        lambda inp: inp.sum(1), x_fp32
+                    ),
                     K > 16,
                 )
             with self.subTest(case="direct_int64"):
                 self.assertEqual(
-                    self._has_reduction_kernel(lambda x: x.sum(1), x_i64),
+                    self._compile_check_and_has_reduction(
+                        lambda inp: inp.sum(1), x_i64
+                    ),
                     K > 8,
                 )
+
             # table[tok] reads the same row for every k, so it is not a gather along K
             # and x_fp64 alone sets the byte budget (fp64 at K=8).
-            table = torch.randn(512, D, device=GPU_TYPE, dtype=torch.float64)
-            tok = torch.randint(0, 512, (T,), device=GPU_TYPE)
+            table_fp64 = torch.randn(512, D, device=GPU_TYPE, dtype=torch.float64)
             x_fp64 = torch.randn(T, K, D, device=GPU_TYPE, dtype=torch.float64)
             with self.subTest(case="k_independent_gather"):
                 self.assertEqual(
-                    self._has_reduction_kernel(
-                        lambda t, i, x: (t[i].unsqueeze(1) + x).sum(1),
-                        table,
+                    self._compile_check_and_has_reduction(
+                        lambda tbl, idx, inp: (tbl[idx].unsqueeze(1) + inp).sum(1),
+                        table_fp64,
                         tok,
                         x_fp64,
                     ),
                     K > 8,
                 )
-            with self.subTest(case="contiguous_4d_tail"):
-                self.assertFalse(
-                    self._has_reduction_kernel(lambda x: x.float().sum(1), x_4d)
-                )
-            with self.subTest(case="bf16_with_fp32_kd_weight"):
-                self.assertFalse(
-                    self._has_reduction_kernel(
-                        lambda x, w: (x.float() * w).sum(1), x, w_kd
-                    )
-                )
 
             # Producers realized in this graph: one that is also an output, and one
             # whose layout will follow its K-contiguous inputs.
-            def realized(x):
-                y = x.float() * 2
-                return y, y.sum(1)
+            def realized(inp):
+                scaled = inp.float() * 2
+                return scaled, scaled.sum(1)
 
             def permuted(*inputs):
-                y = sum(t.permute(0, 2, 1).exp() for t in inputs)
-                return y.sum(1), y.amax(1)
+                combined = sum(inp.permute(0, 2, 1).exp() for inp in inputs)
+                return combined.sum(1), combined.amax(1)
 
-            self.assertTrue(self._has_reduction_kernel(realized, x))
-            inputs = [torch.randn(T, D, K, device=GPU_TYPE) for _ in range(5)]
-            self.assertTrue(self._has_reduction_kernel(permuted, *inputs))
+            with self.subTest(decline="realized_output"):
+                self.assertTrue(self._compile_check_and_has_reduction(realized, x_bf16))
+            with self.subTest(decline="realized_permuted"):
+                inputs = [torch.randn(T, D, K, device=GPU_TYPE) for _ in range(5)]
+                self.assertTrue(
+                    self._compile_check_and_has_reduction(permuted, *inputs)
+                )
 
         def test_unroll_small_outer_reduction_dynamic_tokens(self):
             x = torch.randn(64, 16, 256, device=GPU_TYPE)
             torch._dynamo.mark_dynamic(x, 0)
-            self.assertFalse(self._has_reduction_kernel(lambda x: x.sum(1), x))
+            self.assertFalse(
+                self._compile_check_and_has_reduction(lambda inp: inp.sum(1), x)
+            )
 
             # Unbacked row count (e.g. nonzero-selected rows) also unrolls.
             mask = torch.ones(64, dtype=torch.bool, device=GPU_TYPE)
             with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
                 self.assertFalse(
-                    self._has_reduction_kernel(
-                        lambda t, m: t[m.nonzero().squeeze(1)].sum(1), x, mask
+                    self._compile_check_and_has_reduction(
+                        lambda inp, row_mask: inp[row_mask.nonzero().squeeze(1)].sum(1),
+                        x,
+                        mask,
                     )
                 )
 
@@ -23939,9 +23989,13 @@ if RUN_GPU:
                 {"unroll_outer_reductions_max_numel": 0},
             ):
                 with config.patch(patch):
-                    self.assertTrue(self._has_reduction_kernel(lambda x: x.sum(1), x))
+                    self.assertTrue(
+                        self._compile_check_and_has_reduction(lambda inp: inp.sum(1), x)
+                    )
             x = torch.randn(64, 33, 256, device=GPU_TYPE, dtype=torch.bfloat16)
-            self.assertTrue(self._has_reduction_kernel(lambda x: x.float().sum(1), x))
+            self.assertTrue(
+                self._compile_check_and_has_reduction(lambda inp: inp.float().sum(1), x)
+            )
 
         def test_numpy_on_gpu(self):
             x = np.arange(10, dtype=np.float32)

@@ -61,7 +61,6 @@ from torch._prims_common import (
     is_boolean_dtype,
     is_contiguous_for_memory_format_or_false,
     is_float_dtype,
-    is_integer_dtype,
     make_channels_last_strides_for,
     StrideType,
 )
@@ -1957,8 +1956,17 @@ class Reduction(Loops):
             value_fn = inner_fn
             return fn
 
-    @staticmethod
+    _STRIDED_UNROLL_MIN_CONTIGUOUS_RUN = 8
+    _STRIDED_UNROLL_MAX_DIRECT_BYTES = 64
+    # Ops whose unrolled PTX/libdevice expansions increase register pressure
+    # enough to spill vs a reduction kernel.
+    # TODO: replace this name list with a cost/register-pressure gate; some
+    # libdevice ops such as lgamma (K>=16) and tan (K=32) can also spill.
+    _STRIDED_UNROLL_BLOCKED_OPS = ("sin", "cos", "pow")
+
+    @classmethod
     def _should_unroll_strided_reduction(
+        cls,
         device: torch.device,
         dst_dtype: torch.dtype,
         src_dtype: torch.dtype,
@@ -1968,12 +1976,7 @@ class Reduction(Loops):
         reduction_type: ReductionType,
         reduction_numel: int,
     ) -> bool:
-        """Whether a small reduction is faster unrolled into a pointwise kernel.
-
-        True when bulk reads are strided or gathered along the reduced dim K and
-        read a contiguous run of >= 8 output elements. Direct (non-gathered) reads
-        stop at 64 bytes per output element (K * itemsize <= 64); gathers have no
-        byte cap.
+        """Whether a small strided or gathered reduction should unroll into a pointwise kernel.
 
         Example:
             x[T, K, D].sum(1) (bf16, K<=32, D>=8)  True   K strided by D
@@ -1986,10 +1989,11 @@ class Reduction(Loops):
             rows_fp32[idx[T, K]].sum(1) (K=32)     True   gathers have no byte cap
             (t[idx[T], None] + x_fp64).sum(1)      False  t ignores K; 32 * 8 > 64
             (x * s[T, K, None]).sum(1)             True   s ignores D: no vote
-            x[T, K, D].sin().sum(1)                False  sin, cos, pow: slower
+            x[T, K, D].sin().sum(1)                False  sin, cos, pow: heavy ops
             x_bf16.sum(1), no fp32 upcast          False  adds in bf16
             y[N, K].sum(-1)                        False  K contiguous
             x.transpose(0, 2).sum(1)               False  D strided
+            (x.transpose(0, 2) * w[K, D]).sum(1)   False  bulk x is D-strided
             y = x * 2; return y, y.sum(1)          False  y is computed in graph
         """
         # Triton reductions accumulate bf16/fp16 in fp32. Without
@@ -2012,44 +2016,93 @@ class Reduction(Loops):
             reduction_hint=ReductionHint.DEFAULT,
         )
 
-        # Unrolled at K=32, these ran slower than the reduction kernel (sin * cos up
-        # to 7x on bf16); exp, log, tanh, erf and sigmoid ran faster.
         used_ops = reduction.inner_fn_opcount().used_ops
-        if any(op in used_ops for op in ("sin", "cos", "pow")):
+        if any(op in used_ops for op in cls._STRIDED_UNROLL_BLOCKED_OPS):
             return False
 
-        buffer = ComputedBuffer(
-            name=None,
-            layout=FlexibleLayout(
-                device=device, dtype=dst_dtype, size=reduction.get_size()
-            ),
-            data=reduction,
-        )
-
-        # Read at the producers' current strides. No decide_layout() here: this
-        # check must not freeze a producer's layout.
-        reads = buffer.get_read_writes().reads
-        (range_vars, reduction_vars), var_ranges = dependencies.index_vars_squeeze(
-            reduction.get_size(), reduction.get_reduction_size()
+        (raw_range_vars, raw_reduction_vars), var_ranges = (
+            dependencies.index_vars_squeeze(
+                reduction.get_size(), reduction.get_reduction_size()
+            )
         )
 
         # Size-1 dims come back as the constant 0.
-        range_vars = [var for var in range_vars if not isinstance(var, sympy.Number)]
+        range_vars = [
+            var for var in raw_range_vars if not isinstance(var, sympy.Number)
+        ]
         reduction_vars = [
-            var for var in reduction_vars if not isinstance(var, sympy.Number)
+            var for var in raw_reduction_vars if not isinstance(var, sympy.Number)
         ]
         if not range_vars or not reduction_vars:
             return False
 
-        # A gather also moves along K when its index tensor does: rows[idx[T, K]]
-        # does, table[idx[T]] reads the same row for every k.
-        index_moves_along_k = any(
-            isinstance(dep, dependencies.MemoryDep)
-            and not dep.is_indirect()
-            and any(var in dep.index.free_symbols for var in reduction_vars)
-            and is_integer_dtype(V.graph.get_dtype(dep.name))
-            for dep in reads
-        )
+        # Track which indirect_indexing symbols depend on reduction_vars so a
+        # gather counts as moving along K only when its own index expression does.
+        class _KDepRecordLoadStore(dependencies.RecordLoadStore):
+            def __init__(self) -> None:
+                super().__init__(var_ranges, normalize=False)
+                self.k_symbols: set[sympy.Symbol] = set(reduction_vars)
+                self.k_vars: set[str] = set()
+
+            def _depends_on_k(self, obj: Any) -> bool:
+                if isinstance(obj, str):
+                    return obj in self.k_vars
+                if isinstance(obj, sympy.Expr):
+                    return any(sym in self.k_symbols for sym in obj.free_symbols)
+                return False
+
+            def load(self, name: str, index: sympy.Expr) -> Any:
+                result = super()._default("load", (name, index), {})
+                if self._depends_on_k(index) and isinstance(result, str):
+                    self.k_vars.add(result)
+                return result
+
+            def masked(self, mask: Any, body: Callable[[], Any], other: Any) -> Any:
+                body_uses_k = False
+
+                def tracked_body() -> Any:
+                    nonlocal body_uses_k
+                    val = body()
+                    body_uses_k = any(
+                        self._depends_on_k(v) for v in pytree.tree_leaves(val)
+                    )
+                    return val
+
+                result = super()._default("masked", (mask, tracked_body, other), {})
+                if body_uses_k or self._depends_on_k(mask) or self._depends_on_k(other):
+                    for var in pytree.tree_leaves(result):
+                        if isinstance(var, str):
+                            self.k_vars.add(var)
+                return result
+
+            def indirect_indexing(self, *args: Any, **kwargs: Any) -> sympy.Symbol:
+                sym = super().indirect_indexing(*args, **kwargs)
+                index_var = args[0] if args else kwargs.get("index_var")
+                if self._depends_on_k(index_var):
+                    self.k_symbols.add(sym)
+                return sym
+
+            def _default(
+                self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+            ) -> Any:
+                result = super()._default(name, args, kwargs)
+                if any(
+                    self._depends_on_k(v) for v in pytree.tree_leaves((args, kwargs))
+                ):
+                    for var in pytree.tree_leaves(result):
+                        if isinstance(var, str):
+                            self.k_vars.add(var)
+                return result
+
+        # Read at the producers' current strides. No decide_layout() here: this
+        # check must not freeze a producer's layout.
+        rw = _KDepRecordLoadStore()
+        with (
+            V.set_ops_handler(rw),
+            patch.object(FlexibleLayout, "allow_indexing", True),
+        ):
+            reduction.inner_fn(raw_range_vars, raw_reduction_vars)
+        reads = rw.parent_handler._reads  # type: ignore[attr-defined]
 
         innermost = range_vars[-1]
         coalesced = False
@@ -2062,24 +2115,21 @@ class Reduction(Loops):
             if innermost not in index.free_symbols:
                 continue
 
-            # A gathered read varies along K only through an indirect load (stride 0).
+            # A read contiguous along K (stride 1) stays a reduction. A gather's
+            # K stride is 0, so it passes.
             strides = V.graph.sizevars.stride_hints(
                 index, reduction_vars, list(var_ranges)
             )
             if any(abs(stride) == 1 for stride in strides):
                 return False
 
-            moves_along_k = any(var in index.free_symbols for var in reduction_vars)
-            if dep.is_indirect():
-                # A gather that ignores K is a broadcast operand: no vote.
-                if not (moves_along_k or index_moves_along_k):
-                    continue
-            else:
-                # Only bulk reads that move along K determine data layout;
-                # broadcast operands such as w[D] don't vote.
-                if not moves_along_k:
-                    continue
+            # Broadcast operands (direct w[D] or a gather whose index ignores K)
+            # do not vote on unrolling.
+            if not any(sym in rw.k_symbols for sym in index.free_symbols):
+                continue
 
+            is_full_bulk = False
+            if not dep.is_indirect():
                 # A direct producer realized in this graph would fuse into the
                 # reduction kernel but stays separate next to an unrolled sum.
                 # Indirectly gathered ComputedBuffers stay separate either way.
@@ -2089,9 +2139,8 @@ class Reduction(Loops):
 
                 # Only full-size bulk reads count toward the per-output byte budget;
                 # small broadcast weights (e.g. w_fp32[K, D]) do not cap bf16 data.
-                if buf is not None and all(
-                    var in index.free_symbols for var in range_vars
-                ):
+                is_full_bulk = all(var in index.free_symbols for var in range_vars)
+                if buf is not None and is_full_bulk:
                     max_direct_itemsize = max(
                         max_direct_itemsize, buf.get_dtype().itemsize
                     )
@@ -2105,15 +2154,21 @@ class Reduction(Loops):
                 ]:
                     break
                 run *= V.graph.sizevars.optimization_hint(var_ranges[var], fallback=0)
-            coalesced |= run >= 8
+
+            if run >= cls._STRIDED_UNROLL_MIN_CONTIGUOUS_RUN:
+                coalesced = True
+            elif is_full_bulk:
+                # A D-strided full-size read stays a reduction even alongside a
+                # contiguous broadcast weight (e.g. w[K, D]).
+                return False
 
         if not coalesced:
             return False
 
-        # Direct reads above 64 bytes per output (bf16 K>32, fp32 K>16, int64 K>8)
-        # regressed vs persistent reductions, so the cap holds even when the reduction
-        # also gathers; gathers themselves stay unrolled up to the config cap.
-        if reduction_numel * max_direct_itemsize > 64:
+        # Cap direct reads per output to avoid register spills vs persistent
+        # reductions (even when the reduction also gathers). Gathers themselves
+        # stay unrolled up to the config cap.
+        if reduction_numel * max_direct_itemsize > cls._STRIDED_UNROLL_MAX_DIRECT_BYTES:
             return False
 
         return True
