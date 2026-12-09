@@ -222,6 +222,9 @@ struct GroupedGemmScaleOptions {
   CublasGroupedScaleLayout B_layout = CublasGroupedScaleLayout::Scalar;
 };
 
+inline constexpr float kGroupedGemmAlpha = 1.0f;
+inline constexpr float kGroupedGemmBeta = 0.0f;
+
 void grouped_gemm(
       char transa,
       char transb,

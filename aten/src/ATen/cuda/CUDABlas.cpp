@@ -2678,9 +2678,11 @@ void grouped_gemm(
 
   const auto computeType = CUBLAS_COMPUTE_32F;
   const auto scaleType = CUDA_R_32F;
-  const auto pointer_mode = CUBLASLT_POINTER_MODE_DEVICE;
-  const int64_t alphaBatchStride = sm90 ? 0 : 1;
-  const int64_t betaBatchStride = sm90 ? 0 : 1;
+  // cuBLASLt 13.8 fixes incorrect results with host pointers on Hopper (6681084).
+  static const bool use_host_pointers = cublasLtGetVersion() >= 130800;
+  const auto pointer_mode = use_host_pointers ? CUBLASLT_POINTER_MODE_HOST : CUBLASLT_POINTER_MODE_DEVICE;
+  const bool use_device_pointer_arrays = !use_host_pointers && !sm90;
+  const int64_t scalar_batch_stride = use_device_pointer_arrays ? 1 : 0;
 
   cublasOperation_t opa = detail::cublasOpFromChar(transa);
   cublasOperation_t opb = detail::cublasOpFromChar(transb);
@@ -2689,8 +2691,8 @@ void grouped_gemm(
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_TRANSA, opa);
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_TRANSB, opb);
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_POINTER_MODE, pointer_mode);
-  computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_ALPHA_BATCH_STRIDE, alphaBatchStride);
-  computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_BETA_BATCH_STRIDE, betaBatchStride);
+  computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_ALPHA_BATCH_STRIDE, scalar_batch_stride);
+  computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_BETA_BATCH_STRIDE, scalar_batch_stride);
   if (scaled) {
 #if CUDA_VERSION >= 13040
     const int a_scale_mode = grouped_scale_mode(scales->A_layout, scales->use_fast_accum);
@@ -2765,10 +2767,13 @@ void grouped_gemm(
     TORCH_CUDABLAS_CHECK(CUBLAS_STATUS_NOT_SUPPORTED);
   }
 
-  // When alphaBatchStride=0 (SM 9.0), alpha/beta are single device scalars.
-  // When alphaBatchStride=1 (SM 10.0+), alpha/beta are per-group pointer arrays.
-  const void* alpha = alphaBatchStride ? static_cast<const void*>(alphaArrayDev) : static_cast<const void*>(alphaScalar);
-  const void* beta = betaBatchStride ? static_cast<const void*>(betaArrayDev) : static_cast<const void*>(betaScalar);
+  const void* alpha = &kGroupedGemmAlpha;
+  const void* beta = &kGroupedGemmBeta;
+  if (!use_host_pointers) {
+    // Hopper uses single device scalars. Newer architectures use per-group pointer arrays.
+    alpha = use_device_pointer_arrays ? static_cast<const void*>(alphaArrayDev) : static_cast<const void*>(alphaScalar);
+    beta = use_device_pointer_arrays ? static_cast<const void*>(betaArrayDev) : static_cast<const void*>(betaScalar);
+  }
 
   cublasStatus_t cublasStatus = cublasLtMatmul(
     ltHandle,

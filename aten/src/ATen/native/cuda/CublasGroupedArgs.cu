@@ -1,4 +1,5 @@
 #include <ATen/native/cuda/CublasGroupedArgs.h>
+#include <ATen/cuda/CUDABlas.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/Exception.h>
@@ -43,8 +44,8 @@ __global__ void populate_cublas_grouped_args_kernel(
   int i = threadIdx.x;
 
   if (i == 0) {
-    *alpha_ptr = 1.0f;
-    *beta_ptr = 0.0f;
+    *alpha_ptr = at::cuda::blas::kGroupedGemmAlpha;
+    *beta_ptr = at::cuda::blas::kGroupedGemmBeta;
   }
 
   int32_t delta = 0;
