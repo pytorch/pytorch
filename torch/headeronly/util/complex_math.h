@@ -9,7 +9,7 @@
 // complex_math_fallback.h. Undefined at the end of this file.
 #if defined(_LIBCPP_VERSION) || \
     (defined(__GLIBCXX__) && !defined(_GLIBCXX11_USE_C99_COMPLEX))
-#define C10_COMPLEX_MATH_FALLBACK
+#define C10_INTERNAL_COMPLEX_MATH_FALLBACK
 #include <torch/headeronly/util/complex_math_fallback.h>
 #endif
 
@@ -64,7 +64,7 @@ C10_HOST_DEVICE inline c10::complex<T> sqrt(const c10::complex<T>& x) {
 #if defined(__CUDACC__) || defined(__HIPCC__)
   return static_cast<c10::complex<T>>(
       thrust::sqrt(static_cast<thrust::complex<T>>(x)));
-#elif !defined(C10_COMPLEX_MATH_FALLBACK)
+#elif !defined(C10_INTERNAL_COMPLEX_MATH_FALLBACK)
   return static_cast<c10::complex<T>>(
       std::sqrt(static_cast<std::complex<T>>(x)));
 #else
@@ -439,4 +439,4 @@ using c10_complex_math::tanh;
 
 } // namespace std
 
-#undef C10_COMPLEX_MATH_FALLBACK
+#undef C10_INTERNAL_COMPLEX_MATH_FALLBACK
