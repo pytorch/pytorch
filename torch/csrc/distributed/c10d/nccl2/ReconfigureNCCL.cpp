@@ -367,6 +367,17 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   TORCH_CHECK(
       registrationState != RegistrationState::ABORT_FAILED,
       "Cannot reuse a process group after NCCL registration abort failed");
+  {
+    std::lock_guard lock(memory_registration_mutex_);
+    // Window registration is collective and a joining rank has no segments,
+    // so the windows cannot be re-created on the new communicator.
+    TORCH_CHECK(
+        std::ranges::none_of(allocatorSegments_, &AllocatorSegment::symmetric),
+        "Cannot reconfigure process group ",
+        name_,
+        " while a symmetric MemPool from dist._new_mem_pool has live segments; "
+        "free the pool's tensors and the pool on every rank first");
+  }
   auto handles = getOrderedReconfigureHandles(opts);
   auto localHandle = get_reconfigure_handle();
   auto localIt = std::ranges::find(handles, localHandle);
@@ -595,7 +606,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   // The old comm is aborted, so its kernels no longer use the queued inputs.
   finalizeOnError.release();
   workq_.finalize();
-  initNcclResources();
+  initNcclResources(config.blocking);
   init_state_ = InitializationState::INITIALIZED;
   TORCH_CHECK(
       rank_ == newRank && comm_size_ == newSize,
