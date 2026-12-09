@@ -3247,6 +3247,32 @@ class MixOrderReductionHeuristicTest(TestBase):
                 self.assertEqual(configs[: len(base)], base)
                 self.assertEqual(configs[len(base) :], [(s, 1, 2) for s in steps])
 
+    def test_large_rnumel_caps_xblock(self):
+        # XBLOCK grows with RSPLIT_SIZE, but wide rows cap the tile at 16384
+        # elements unless a TMA block needs more.
+        device = DeviceProperties(type="cpu", index=0, multi_processor_count=1, cc=0)
+        cases = (
+            # rnumel, RSPLIT_SIZE, TMA min XBLOCK, XBLOCK
+            (4096, 128, None, 4),
+            (8192, 64, None, 2),
+            (8192, 128, None, 2),
+            (16384, 64, None, 1),
+            (16384, 128, None, 1),
+            (16384, 128, 4, 4),
+        )
+        for rnumel, rsplit_size, tma_x_block, x_block in cases:
+            with self.subTest(rnumel=rnumel, rsplit_size=rsplit_size, tma=tma_x_block):
+                meta = {"RSPLIT_SIZE": rsplit_size}
+                if tma_x_block is not None:
+                    meta["tma_min_block_sizes"] = {"XBLOCK": tma_x_block}
+                configs = persistent_reduction(
+                    {"x": 4096, "r0_": rnumel},
+                    triton_meta={"device": device},
+                    inductor_meta=meta,
+                    return_configs=True,
+                )
+                self.assertEqual({c.kwargs["XBLOCK"] for c in configs}, {x_block})
+
 
 @inductor_config.patch(
     "triton.mix_order_reduction", not inductor_config.triton.mix_order_reduction
