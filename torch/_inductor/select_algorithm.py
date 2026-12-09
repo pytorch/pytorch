@@ -5133,6 +5133,7 @@ class AlgorithmSelectorCache(PersistentCache):
             f"{name}_template_autotuning",
             log_pt2_compile_event=True,
             dynamo_compile_column_us="compile_time_autotune_time_us",
+            dynamo_compile_subcolumn_us="compile_time_autotune_template_time_us",
             metadata=_autotune_metadata(input_nodes),
         ):
             benchmark_results = self.benchmark(
@@ -5224,6 +5225,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 f"{name}_template_precompiling",
                 log_pt2_compile_event=True,
                 dynamo_compile_column_us="compile_time_autotune_time_us",
+                dynamo_compile_subcolumn_us="compile_time_autotune_template_time_us",
             ):
                 precompile_times = precompile_fn()
         else:
