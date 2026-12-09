@@ -44,6 +44,10 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
+from torch._inductor.heuristics.triton_codegen.pointwise import (
+    ROCmPointwiseHeuristic,
+    XPUPointwiseHeuristic,
+)
 from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
@@ -53,6 +57,7 @@ from torch._inductor.runtime.hints import (
     AutotuneHint,
     DeviceProperties,
     HeuristicType,
+    InductorMeta,
     native_matmul_block_numel,
     native_matmul_persistent_rblock,
     ReductionHint,
@@ -81,6 +86,7 @@ from torch._inductor.runtime.triton_heuristics import (
     check_config,
     config_to_dict,
     DEFER,
+    generate_lookup_hash_from_source_code,
     Grid3D,
     GridExpr,
     GridND,
@@ -93,7 +99,7 @@ from torch._inductor.runtime.triton_heuristics import (
     triton_config_tiled_reduction,
 )
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fresh_cache, get_code
+from torch._inductor.utils import fresh_cache, get_code, run_and_get_code
 
 
 class _FindNamesProbe:
@@ -536,6 +542,169 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(len(configs), 1)
         self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
         self.assertEqual(configs[0].num_warps, 2)
+
+    def _cuda_pointwise_configs(self, size_hints, inductor_meta: InductorMeta):
+        device = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+        return pointwise(
+            size_hints,
+            triton_meta={"device": device},
+            inductor_meta=inductor_meta,
+            return_configs=True,
+        )
+
+    @parametrize("autotune_pointwise", [False, True])
+    def test_dynamic_xnumel_pointwise_configs_ignore_size_hint(
+        self, autotune_pointwise
+    ):
+        def configs(xnumel_hint, autotune, dynamic_xnumel):
+            return [
+                triton_config_to_hashable(cfg)
+                for cfg in self._cuda_pointwise_configs(
+                    {"x": xnumel_hint},
+                    {
+                        "autotune_pointwise": autotune,
+                        "dynamic_xnumel": dynamic_xnumel,
+                    },
+                )
+            ]
+
+        # Every hint gets the one config of a large static xnumel: XBLOCK=1024, 4 warps.
+        expected = configs(1 << 25, autotune=False, dynamic_xnumel=False)
+        for xnumel_hint in (64, 16384, 1 << 25):
+            self.assertEqual(
+                configs(xnumel_hint, autotune_pointwise, dynamic_xnumel=True),
+                expected,
+            )
+
+    def test_dynamic_xnumel_hinted_max_autotune_and_2d_pointwise_configs(self):
+        def configs(size_hints, inductor_meta: InductorMeta):
+            return [
+                (cfg.kwargs, cfg.num_warps)
+                for cfg in self._cuda_pointwise_configs(size_hints, inductor_meta)
+            ]
+
+        # A bucketize kernel keeps its one-element-per-thread config: 256 elements, 8 warps.
+        self.assertEqual(
+            configs(
+                {"x": 64},
+                {
+                    "autotune_hints": (AutotuneHint.ONE_ELEMENT_PER_THREAD,),
+                    "dynamic_xnumel": True,
+                },
+            ),
+            [({"XBLOCK": 256}, 8)],
+        )
+
+        # max_autotune_pointwise still tunes a dynamic 1D kernel, over large-xnumel blocks.
+        self.assertEqual(
+            configs(
+                {"x": 64}, {"max_autotune_pointwise": True, "dynamic_xnumel": True}
+            ),
+            [({"XBLOCK": 1024}, 4), ({"XBLOCK": 512}, 8)],
+        )
+
+        # A 2D kernel keeps the configs of its hint.
+        self.assertEqual(
+            configs({"x": 64, "y": 64}, {"dynamic_xnumel": True}),
+            configs({"x": 64, "y": 64}, {}),
+        )
+
+    def test_dynamic_xnumel_atomic_and_bounded_pointwise_configs(self):
+        def configs(inductor_meta: InductorMeta):
+            return [
+                (cfg.kwargs["XBLOCK"], cfg.num_warps)
+                for cfg in self._cuda_pointwise_configs({"x": 8}, inductor_meta)
+            ]
+
+        # An atomic-add kernel keeps autotuning, over large-xnumel blocks.
+        atomic: InductorMeta = {"dynamic_xnumel": True, "atomic_add_found": True}
+        self.assertEqual(configs(atomic), [(1024, 4), (512, 8)])
+
+        # An xnumel proven <= 48 gets blocks of at most 64.
+        bounded: InductorMeta = {"dynamic_xnumel": True, "xnumel_upper_bound": 48}
+        self.assertEqual(configs(bounded), [(64, 1)])
+
+        # max_autotune keeps every default-mode config.
+        for meta in ({"dynamic_xnumel": True}, atomic, bounded):
+            self.assertLessEqual(
+                set(configs(meta)), set(configs({**meta, "max_autotune": True}))
+            )
+
+    @parametrize("heuristic_cls", [ROCmPointwiseHeuristic, XPUPointwiseHeuristic])
+    def test_dynamic_xnumel_backend_keeps_device_configs(self, heuristic_cls):
+        def configs(inductor_meta):
+            return [
+                triton_config_to_hashable(cfg)
+                for cfg in heuristic_cls().get_configs(
+                    {"x": TRITON_MAX_BLOCK["X"]},
+                    1024,
+                    triton_config,
+                    [],
+                    inductor_meta=inductor_meta,
+                )
+            ]
+
+        # The backend autotunes a dynamic 1D kernel over its full list: the 2 base
+        # configs and its device configs.
+        dynamic_configs = configs({"dynamic_xnumel": True})
+        self.assertGreater(len(dynamic_configs), 2)
+        self.assertEqual(
+            dynamic_configs, configs({"dynamic_xnumel": True, "max_autotune": True})
+        )
+
+    def test_dynamic_xnumel_autotuner_uses_source_size_hints(self):
+        @triton.jit
+        def triton_poi_fused_sin_0(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+            xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:]
+            xmask = xindex < xnumel
+            tmp0 = tl.load(in_ptr0 + xindex, xmask)
+            tl.store(out_ptr0 + xindex, tl.sin(tmp0), xmask)
+
+        triton_meta = {
+            "device": DeviceProperties(
+                type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+            ),
+            "signature": {
+                "in_ptr0": "*fp32",
+                "out_ptr0": "*fp32",
+                "xnumel": "i32",
+                "XBLOCK": "constexpr",
+            },
+            "constants": {},
+        }
+
+        # AsyncCompile forwards autotune_lookup_table entries keyed by the size_hints in
+        # the kernel source, so the autotuner must look up with those hints.
+        lookup_key = generate_lookup_hash_from_source_code(
+            str({"x": 64}), triton_poi_fused_sin_0.src
+        )
+        lookup_config = {"XBLOCK": 512, "num_warps": 8, "num_stages": 1}
+        with config.patch(autotune_lookup_table={lookup_key: lookup_config}):
+            autotuner = pointwise(
+                {"x": 64},
+                triton_meta=triton_meta,
+                inductor_meta={"dynamic_xnumel": True},
+            )(triton_poi_fused_sin_0)
+
+        self.assertEqual(autotuner.size_hints, {"x": 64})
+        self.assertEqual(
+            [(cfg.kwargs, cfg.num_warps) for cfg in autotuner.configs],
+            [({"XBLOCK": 512}, 8)],
+        )
+
+        # Coordinate descent may still grow XBLOCK past the hint.
+        self.assertEqual(
+            autotuner.coordesc_tuner.get_config_max("x"), TRITON_MAX_BLOCK["X"]
+        )
+
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    def test_dynamic_xnumel_in_inductor_meta(self):
+        x = torch.randn(8, 64, device=GPU_TYPE)
+        for dynamic in (False, True):
+            _, codes = run_and_get_code(torch.compile(torch.sin, dynamic=dynamic), x)
+            self.assertEqual("'dynamic_xnumel': True" in "\n".join(codes), dynamic)
 
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(

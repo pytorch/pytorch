@@ -4877,6 +4877,8 @@ def _subkernel_fingerprint(combo_meta: dict[str, Any], i: int) -> tuple[Any, ...
         sub_meta.get("uses_device_tma", False),
         tuple(sorted(tma.items())),
         tuple(sorted(tiling_scores.items())),
+        sub_meta.get("dynamic_xnumel", False),
+        sub_meta.get("xnumel_upper_bound"),
     )
 
 
@@ -5311,11 +5313,28 @@ def pointwise(
         raise AssertionError("no_x_dim should not be set for this heuristic")
 
     numel = functools.reduce(operator.mul, size_hints.values())
-    bs = max(256, min(numel // 128, 1024))
+    max_bs = 1024
+    bs = max(256, min(numel // 128, max_bs))
+    config_size_hints = size_hints
+
+    if len(size_hints) == 1 and inductor_meta.get("dynamic_xnumel"):
+        # A dynamic xnumel's hint is one sample size, often a small warmup batch.
+        # Use the block of a large xnumel, up to the xnumel's upper bound.
+        # TODO: 2D/3D pointwise, reduction and shared-block combo kernels still size
+        # from a dynamic hint (and per-sub-kernel combo coordinate descent caps blocks
+        # at it). Each needs its own large-size configs, benchmarked separately.
+        bs = max_bs
+        max_xblock = min(
+            TRITON_MAX_BLOCK["X"],
+            next_power_of_2(
+                inductor_meta.get("xnumel_upper_bound", TRITON_MAX_BLOCK["X"])
+            ),
+        )
+        config_size_hints = {"x": max(size_hints["x"], max_xblock)}
 
     hinted_configs = autotune_hints_to_configs(
         inductor_meta.get("autotune_hints", OrderedSet()),
-        size_hints,
+        config_size_hints,
         bs,
         triton_meta["device"],
     )
@@ -5329,7 +5348,7 @@ def pointwise(
 
     pointwise_heuristic = get_codegen_heuristic("pointwise", triton_meta["device"].type)
     configs = pointwise_heuristic.get_configs(
-        size_hints,
+        config_size_hints,
         bs,
         triton_config_with_settings,
         hinted_configs,
@@ -5341,6 +5360,7 @@ def pointwise(
     if return_configs:
         return configs
 
+    # The source's size_hints: AsyncCompile keys autotune_lookup_table entries by them.
     return cached_autotune(
         size_hints,
         configs,

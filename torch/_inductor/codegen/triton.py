@@ -8403,6 +8403,30 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["RSPLIT_SIZE"] = self.rsplit_size
             if self.mix_order_row_groups > 1:
                 out["mix_order_row_groups"] = self.mix_order_row_groups
+
+        # Only 1D pointwise kernels consume dynamic_xnumel / xnumel_upper_bound.
+        # An xnumel provably equal to 1 has no mask (`_has_constant_mask`), so its
+        # kernel needs the XBLOCK=1 config of its size hint.
+        if (
+            self._get_heuristic() == "pointwise"
+            and len(get_pointwise_prefixes(self.numels)) == 1
+        ):
+            xnumel = V.graph.sizevars.simplify(self.numels["x"])
+            if not isinstance(xnumel, (sympy.Integer, int)) and not (
+                V.graph.sizevars.statically_known_equals(xnumel, 1)
+            ):
+                out["dynamic_xnumel"] = True
+
+                # A finite upper bound below TRITON_MAX_BLOCK["X"] (e.g. mark_dynamic's
+                # max) caps the blocks; larger bounds give identical configs to unbounded.
+                xnumel_upper = V.graph.sizevars.shape_env.bound_sympy(xnumel).upper
+                if (
+                    isinstance(xnumel_upper, sympy.Integer)
+                    and int(xnumel_upper) > 0
+                    and next_power_of_2(int(xnumel_upper)) < TRITON_MAX_BLOCK["X"]
+                ):
+                    out["xnumel_upper_bound"] = int(xnumel_upper)
+
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"

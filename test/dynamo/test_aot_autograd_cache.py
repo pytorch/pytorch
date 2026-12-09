@@ -71,7 +71,12 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_SLOW,
     TEST_XPU,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_triton
+from torch.testing._internal.inductor_utils import (
+    dynamic_1d_pointwise_skips_autotune,
+    GPU_TYPE,
+    HAS_GPU,
+    requires_triton,
+)
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils.checkpoint import (
@@ -440,7 +445,8 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        autotune_expect = 2 if device == GPU_TYPE else 0
+        skips_autotune = dynamic_1d_pointwise_skips_autotune(device, dynamic)
+        autotune_expect = 2 if device == GPU_TYPE and not skips_autotune else 0
 
         if functorch_config.bundled_autograd_cache:
             self.assertEqual(len(cache_info.inductor_artifacts), 0)

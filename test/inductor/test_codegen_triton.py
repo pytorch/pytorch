@@ -7,6 +7,7 @@ import unittest
 from collections import namedtuple, OrderedDict
 from enum import Enum, IntEnum
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, Mock, patch
 
 import sympy
@@ -44,7 +45,7 @@ from torch._inductor.codegen.wrapper import (
 )
 from torch._inductor.dtype_propagation import DtypePropagationOpsHandler, promote_types
 from torch._inductor.graph import GraphLowering
-from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties
+from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties, InductorMeta
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
     get_importable_constexpr_types,
@@ -975,6 +976,64 @@ def helper(x):
 
         self.assertFalse(kernel.no_x_dim)
         self.assertEqual(kernel.fixed_config["RSPLIT_SIZE"], 18)
+
+    @unittest.skipUnless(has_triton_package(), "requires triton")
+    def test_dynamic_xnumel_skips_xnumel_provably_one(self):
+        from torch._inductor.runtime.triton_heuristics import pointwise
+
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
+        shape_env = V.graph.sizevars.shape_env
+        u0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(u0, compiler_min=1, compiler_max=64)
+        u_large = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(u_large, compiler_min=1, compiler_max=16384)
+        device = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+
+        # Min(1, u0) is provably 1: the kernel drops its x mask, so its configs must
+        # keep XBLOCK=1. u0 keeps the mask, and its blocks grow past the hint up to
+        # its upper bound, 64. Large bounds (>= TRITON_MAX_BLOCK["X"]) omit
+        # xnumel_upper_bound so identical-config combo sub-kernels share a fingerprint.
+        for xnumel, dynamic_xnumel, expected_bound, max_xblock in (
+            (sympy.Min(1, u0), False, None, 1),
+            (u0, True, 64, 64),
+            (u_large, True, None, 1024),
+        ):
+            kernel = TritonKernel(
+                {"x": xnumel}, features=SIMDKernelFeatures([], xnumel, sympy.S.One)
+            )
+            with V.set_kernel_handler(kernel):
+                meta = kernel.inductor_meta_per_kernel()
+                has_constant_xmask = kernel._has_constant_xmask()
+
+            configs = pointwise(
+                {"x": 1},
+                triton_meta={"device": device},
+                inductor_meta=cast(InductorMeta, meta),
+                return_configs=True,
+            )
+
+            self.assertEqual(has_constant_xmask, not dynamic_xnumel)
+            self.assertEqual(meta.get("dynamic_xnumel", False), dynamic_xnumel)
+            self.assertEqual(meta.get("xnumel_upper_bound"), expected_bound)
+            self.assertEqual(max(cfg.kwargs["XBLOCK"] for cfg in configs), max_xblock)
+
+        # Non-1D pointwise and reduction kernels omit dynamic_xnumel / xnumel_upper_bound.
+        for numels, rnumel in (
+            ({"y": sympy.Integer(8), "x": u0}, sympy.S.One),
+            ({"x": u0, "r0_": sympy.Integer(16)}, sympy.Integer(16)),
+        ):
+            kernel = TritonKernel(
+                numels,
+                features=SIMDKernelFeatures([], u0, rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=False,
+            )
+            with V.set_kernel_handler(kernel):
+                meta = kernel.inductor_meta_per_kernel()
+            self.assertNotIn("dynamic_xnumel", meta)
+            self.assertNotIn("xnumel_upper_bound", meta)
 
     def test_reduction_invariant_load_indexing(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))

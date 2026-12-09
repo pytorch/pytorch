@@ -9,14 +9,16 @@ import string
 import sys
 import unittest
 import unittest.mock
+from collections.abc import Callable
 from subprocess import CalledProcessError
 
 import torch
 import torch._inductor.config as config
-
 from torch._dynamo.device_interface import get_interface_for_device
-from torch._inductor import compile_fx  # noqa: F401
-from torch._inductor import ir
+from torch._inductor import (
+    compile_fx,  # noqa: F401
+    ir,
+)
 from torch._inductor.utils import (
     _device_is_available,
     get_gpu_shared_memory,
@@ -26,16 +28,6 @@ from torch._inductor.utils import (
     is_gpu,
     OrderedSet,
 )
-from torch.utils._helion import has_helion
-from torch.utils._pallas import has_pallas_package, has_tpu_pallas
-from torch.utils._triton import (
-    has_triton,
-    has_triton_block_ptr,
-    has_triton_cpu_backend,
-    has_triton_for_device,
-    has_triton_stable_tma_api,
-)
-from torch.utils._config_module import ConfigModule
 from torch.testing._internal.common_device_type import (
     get_desired_device_type_test_bases,
 )
@@ -48,8 +40,17 @@ from torch.testing._internal.common_utils import (
     TEST_INDUCTOR_RUN_CPU,
     TestCase,
 )
+from torch.utils._config_module import ConfigModule
+from torch.utils._helion import has_helion
+from torch.utils._pallas import has_pallas_package, has_tpu_pallas
+from torch.utils._triton import (
+    has_triton,
+    has_triton_block_ptr,
+    has_triton_cpu_backend,
+    has_triton_for_device,
+    has_triton_stable_tma_api,
+)
 
-from collections.abc import Callable
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -216,7 +217,8 @@ def skipDeviceIf(cond, msg, *, device):
 
             add_skip_condition(
                 inner,
-                lambda cls: type(device) is str and vars(cls).get("_device_at_collection") == device,
+                lambda cls: type(device) is str
+                and vars(cls).get("_device_at_collection") == device,
                 msg,
             )
             return inner
@@ -514,7 +516,12 @@ def patch_lowering(lowering_overrides):
     import torch._inductor.lowering as inductor_lowering
 
     with unittest.mock.patch.dict(inductor_lowering.lowerings):
-        for op, (fn, broadcast, type_promotion_kind, convert_input_to_bool) in lowering_overrides.items():
+        for op, (
+            fn,
+            broadcast,
+            type_promotion_kind,
+            convert_input_to_bool,
+        ) in lowering_overrides.items():
             inductor_lowering._register_lowering(
                 op,
                 fn,
@@ -621,7 +628,10 @@ def patch_inductor_backend(
             original_custom_backend_config,
         )
 
-def patch_custom_fallback_pass(predicate: Callable[[torch.fx.Node], bool]) -> contextlib.ContextDecorator:
+
+def patch_custom_fallback_pass(
+    predicate: Callable[[torch.fx.Node], bool],
+) -> contextlib.ContextDecorator:
     """
     Create a custom pass which falls back based on the provided predicate. For example,
     we could provide a predicate which returns True for all aten.add.default nodes.
@@ -638,5 +648,10 @@ def patch_custom_fallback_pass(predicate: Callable[[torch.fx.Node], bool]) -> co
         def uuid(self):
             return None
 
-
     return config.patch(post_grad_custom_pre_pass=Pass())
+
+
+def dynamic_1d_pointwise_skips_autotune(device: str, dynamic: bool) -> bool:
+    """True when a dynamic 1D pointwise kernel has one default config (CUDA non-ROCm)."""
+    # See PointwiseHeuristic._dynamic_1d_configs.
+    return dynamic and device == "cuda" and torch.version.hip is None
