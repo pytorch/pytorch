@@ -525,7 +525,11 @@ def huber_loss_backward_out(
 
 @torch.jit.unused
 def _class_index_dtype(num_classes: int) -> torch.dtype:
-    """int32 if every class index provably fits in it (without adding a dynamic guard), else int64."""
+    """Return int32 if `[0, num_classes)` fits without adding a dynamic guard, else int64.
+
+    Marked `@torch.jit.unused` because TorchScript compiles `_nll_loss_backward`
+    for JVP and cannot import `symbolic_shapes.statically_known_true`.
+    """
     from torch.fx.experimental.symbolic_shapes import statically_known_true
 
     if statically_known_true(num_classes <= torch.iinfo(torch.int32).max):
@@ -535,7 +539,11 @@ def _class_index_dtype(num_classes: int) -> torch.dtype:
 
 @torch.jit.unused
 def _is_statically_nonempty(tensor: Tensor) -> bool:
-    """True if `tensor` provably has an element, without adding a dynamic guard."""
+    """True if `tensor` provably has an element, without adding a dynamic guard.
+
+    Marked `@torch.jit.unused` because TorchScript compiles `_nll_loss_backward`
+    for JVP and cannot import `symbolic_shapes.statically_known_true`.
+    """
     from torch.fx.experimental.symbolic_shapes import statically_known_true
 
     return statically_known_true(tensor.numel() > 0)
@@ -560,16 +568,17 @@ def _nll_loss_backward(
     if self.dim() == 1 and target.dim() > 0:
         target = target[0]
 
-    # grad_input is -grad_output at the target class and zero elsewhere. Build
-    # it as a pointwise one-hot select rather than a scatter into zeros, so
-    # every other class is exactly zero. Targets outside [0, num_classes),
-    # including ignore_index, become -1 and match no class, which lets the
-    # class compare run in int32 when the classes fit.
+    # Build a pointwise one-hot select: -grad_output at the target class and
+    # exact 0 elsewhere. Targets outside [0, num_classes) or equal to
+    # ignore_index map to -1, matching no class and allowing int32 comparison
+    # when the class count fits.
     num_classes = self.shape[channel_dim]
-    # ATen's nll_loss_backward supports uint8 (Byte) targets on CPU/CUDA;
-    # promote before comparing against num_classes, filling -1, or indexing weight.
+
+    # ATen's nll_loss_backward accepts uint8 targets on CPU/CUDA; promote before
+    # comparing against num_classes, filling -1, or indexing weight.
     if target.dtype == torch.uint8:
         target = target.to(torch.int64)
+
     target = target.unsqueeze(channel_dim)
     in_range = (target != ignore_index) & (target >= 0) & (target < num_classes)
 
@@ -591,12 +600,14 @@ def _nll_loss_backward(
             new_shape[channel_dim] = weight.shape[0]
             grad_output = grad_output * weight.reshape(new_shape)
 
-    # TorchScript compiles this decomposition for jvp; keep int64 there.
+    # TorchScript compiles this decomposition for JVP; keep int64 there.
     if torch.jit.is_scripting():
         index_dtype = torch.int64
     else:
         index_dtype = _class_index_dtype(num_classes)
+
     target = torch.where(in_range, target, -1).to(index_dtype)
+
     # classes broadcasts along the leading (batch) dims by rank alone, which is
     # how the auto-chunker recognizes an operand that is not chunked.
     classes_shape = [num_classes] + [1] * (self.dim() - channel_dim - 1)

@@ -1375,37 +1375,45 @@ def _right_aligned_shape(node, ndim):
     val = node.meta.get("val") if isinstance(node, torch.fx.Node) else None
     if not isinstance(val, torch.Tensor) or val.dim() > ndim:
         return None
+
     return [1] * (ndim - val.dim()) + list(val.shape)
 
 
 def _fits_index_dtype(dtype: torch.dtype, length) -> bool:
-    """True if dtype is int32/int64 and every index in [0, length) fits without wrapping."""
+    """True if `dtype` is int32/int64 and every index in `[0, length)` fits without wrapping."""
     if dtype == torch.int64:
         return True
+
     if dtype == torch.int32:
         return statically_known_true(length <= torch.iinfo(torch.int32).max)
+
     return False
 
 
 def _is_arange_in_dim(node, dim, ndim, length):
-    """True if ``node`` is ``iota(length)`` viewed to size ``length`` at ``dim``
-    and 1 elsewhere, with an int32/int64 dtype wide enough to represent
-    ``[0, length)`` without wrapping. ``node`` must have ``dim`` itself, not
-    just broadcast to it."""
+    """True if `node` is `iota(0, length, step=1)` viewed onto `dim` with an int32/int64 index dtype.
+
+    Example (`ndim=3, dim=1, length=C`):
+        iota(C).view(C, 1)  -> True   (has dim 1 explicitly)
+        iota(1).view(1)     -> False  (only broadcasts to dim 1)
+    """
     shape = _right_aligned_shape(node, ndim)
     if (
         shape is None
         or node.meta["val"].dim() < ndim - dim
         or not all(
-            statically_known_true(sz == (length if d == dim else 1))
-            for d, sz in enumerate(shape)
+            statically_known_true(size == (length if axis == dim else 1))
+            for axis, size in enumerate(shape)
         )
     ):
         return False
+
     if not _fits_index_dtype(node.meta["val"].dtype, length):
         return False
+
     while node.target in (aten.view.default, aten.unsqueeze.default):
         node = node.args[0]
+
     return (
         node.target is prims.iota.default
         and node.kwargs.get("start") == 0
@@ -1413,10 +1421,30 @@ def _is_arange_in_dim(node, dim, ndim, length):
     )
 
 
+def _is_positive_zero_scalar_full(node) -> bool:
+    """True if `node` is `aten.full([], +0)` (excludes `-0.0` and `bool`)."""
+    if (
+        not isinstance(node, torch.fx.Node)
+        or node.target is not aten.full.default
+        or len(node.args) < 2
+        or node.args[0] != []
+    ):
+        return False
+
+    background_value = node.args[1]
+    return (
+        isinstance(background_value, (int, float))
+        and not isinstance(background_value, bool)
+        and background_value == 0
+        and math.copysign(1.0, float(background_value)) > 0
+    )
+
+
 def _one_hot_and_sum_dtype(match):
-    """The matched where node and the dtype the sum reduces in. The sum may
-    read the where through an upcast, as in log_softmax_backward for
-    low-precision inputs."""
+    """Return `(one_hot_where_node, sum_input_dtype)` for a `one_hot_sum` match.
+
+    The sum may read the `where` through an upcast (e.g. `log_softmax_backward` on bf16).
+    """
     sum_input = match.output_node().args[0]
     one_hot = (
         sum_input.args[0]
@@ -1427,12 +1455,17 @@ def _one_hot_and_sum_dtype(match):
 
 
 def _one_hot_sum_selector(match):
-    """Returns (selector, classes) if the match sums, over ``dim``,
-    ``where(selector == classes, val, 0)`` where classes is arange along
-    ``dim``, selector is an integer tensor of full rank and selector and val
-    are broadcast along ``dim``; otherwise None."""
+    """Return `(selector, classes)` if `match` is a foldable one-hot sum, else `None`.
+
+    Requires:
+        - `config.optimize_one_hot_sum` enabled and a single reduced dim
+        - floating sum dtype with a lossless cast from the `where` dtype
+        - scalar `+0` background and `val` broadcast along the reduced dim
+        - full-rank int32/int64 `selector` broadcast along `dim` and `classes = arange(length)` on `dim`
+    """
     if not config.optimize_one_hot_sum:
         return None
+
     dims = match.kwargs["dim"]
     one_hot, sum_dtype = _one_hot_and_sum_dtype(match)
     one_hot_val = one_hot.meta.get("val")
@@ -1445,6 +1478,7 @@ def _one_hot_sum_selector(match):
         or not _is_lossless_fp_widening_cast(one_hot_val.dtype, sum_dtype)
     ):
         return None
+
     ndim = one_hot_val.dim()
     dim = dims[0] % ndim
     length = one_hot_val.shape[dim]
@@ -1453,30 +1487,19 @@ def _one_hot_sum_selector(match):
         shape = _right_aligned_shape(node, ndim)
         return shape is not None and statically_known_true(shape[dim] == 1)
 
-    background = match.kwargs["background"]
-    bg_val = (
-        background.args[1]
-        if isinstance(background, torch.fx.Node)
-        and background.target is aten.full.default
-        and len(background.args) >= 2
-        and background.args[0] == []
-        else None
-    )
     if not (
-        bg_val is not None
-        and not isinstance(bg_val, bool)
-        and bg_val == 0
-        and math.copysign(1.0, float(bg_val)) > 0
+        _is_positive_zero_scalar_full(match.kwargs["background"])
         and is_broadcast(match.kwargs["val"])
     ):
         return None
+
     for selector, classes in (
         (match.kwargs["lhs"], match.kwargs["rhs"]),
         (match.kwargs["rhs"], match.kwargs["lhs"]),
     ):
-        # Require an int32/int64 selector wide enough for ``length``: a float
+        # Require an int32/int64 selector wide enough for `length`: a float
         # selector can fall between classes, and narrow integers (e.g. int8 or
-        # uint8) wrap ``selector < length`` when ``length`` exceeds iinfo.max.
+        # uint8) wrap `selector < length` when `length` exceeds iinfo.max.
         selector_val = selector.meta.get("val")
         if (
             isinstance(selector_val, torch.Tensor)
@@ -1486,20 +1509,23 @@ def _one_hot_sum_selector(match):
             and _is_arange_in_dim(classes, dim, ndim, length)
         ):
             return selector, classes
+
     return None
 
 
 def one_hot_sum(match: Match, *, lhs, rhs, val, background, dim):
-    """
-    Replace ``sum(where(selector == arange(N), val, 0), dim, keepdim=True)`` by
-    the single selected term, avoiding a reduction over ``dim``. Exactly one
-    class can match, and only if selector is in [0, N). Casting ``val`` first
-    to ``one_hot_dtype`` preserves the ``where`` rounding (e.g. int64 -> fp32
-    before upcasting to fp64), and checking ``!= 0`` keeps the sum's +0 for
-    ``-0.0``.
+    """Fold `sum(where(selector == arange(N), val, 0), dim, keepdim=True)` into a pointwise select.
 
-    This arises in the cross-entropy backward, where log_softmax_backward sums
-    the one-hot gradient from nll_loss_backward over the class dim.
+    Before -> after (`N = 4`):
+
+        selector = [[2], [-1], [1]]
+        val      = [[5.0], [7.0], [-0.0]]
+        before:  sum(where(selector == [0, 1, 2, 3], val, 0.0), dim=1, keepdim=True)
+        after:   where((0 <= selector < 4) & (val != 0), val, 0.0)
+        result:  [[5.0], [0.0], [+0.0]]  # out-of-range -> 0; -0.0 -> +0.0 as in sum
+
+    Casts `val` through `one_hot_dtype` before `sum_dtype` to preserve `where` rounding
+    (e.g. int64 -> fp32 -> fp64).
     """
     from torch._inductor import metrics
 
@@ -1548,5 +1574,5 @@ for _sum_input in (
         CallFunction(aten.sum.dim_IntList, _sum_input, KeywordArg("dim"), True),
         # pyrefly: ignore [bad-argument-type]
         pass_dict=patterns,
-        extra_check=lambda m: _one_hot_sum_selector(m) is not None,
+        extra_check=lambda match: _one_hot_sum_selector(match) is not None,
     )(one_hot_sum)

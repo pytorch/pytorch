@@ -205,8 +205,7 @@ class TestScatterOpt(TestCase):
     def test_cross_entropy_loss(self):
         """
         Linear + CrossEntropyLoss weight gradients match eager. nll_loss_backward
-        decomposes to a one-hot select, so there is no full+scatter to match;
-        one_hot_sum folds the class sum of its gradient instead.
+        decomposes to a one-hot select, so there is no full+scatter to match.
         """
         B, T, D, V = 32, 1024, 768, 50257
         if not DO_PERF_TEST:
@@ -233,7 +232,6 @@ class TestScatterOpt(TestCase):
             raise AssertionError(f"{ref_grad=}\n{act_grad=}")
 
         self.check_metric(0)
-        self.assertGreaterEqual(metrics.num_matches_for_one_hot_sum, 1)
 
         if DO_PERF_TEST:
             if GPU_TYPE == "xpu":

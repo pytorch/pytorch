@@ -12360,7 +12360,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             )
 
         # A data-dependent class count that may be zero: the weight check must not
-        # guard on it, and the class sum (one_hot_sum folds it) must not read weight[0].
+        # guard on it, and broadcasting weight (can_gather=False) avoids reading weight[0].
         def first_classes(grad_output, input, target, weight, num_classes):
             num_classes = num_classes.item()
             torch._check(num_classes >= 0)
@@ -12380,6 +12380,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                     torch.rand(8),
                     torch.tensor(num_classes),
                 ),
+            )
+
+        # An empty weight with C > 0 must raise instead of returning an unweighted gradient.
+        with self.assertRaisesRegex(
+            Exception, "weight tensor should be defined either for all or no classes"
+        ):
+            torch.compile(fn)(
+                torch.randn((), device=self.device),
+                torch.randn((2, 3, 2, 2), device=self.device),
+                torch.zeros((2, 2, 2), dtype=torch.int64, device=self.device),
+                torch.empty(0, device=self.device),
             )
 
     def test_isinf(self):
@@ -25573,6 +25584,8 @@ if RUN_GPU:
 
         @skip_if_not_triton
         def test_cross_entropy_backward_has_no_class_reduction(self):
+            from torch._inductor import metrics
+
             # nll_loss_backward's one-hot gradient is summed over the classes by
             # log_softmax_backward; that sum must fold to the selected term.
             def fn(x, labels, weight, upcast):
@@ -25599,11 +25612,13 @@ if RUN_GPU:
                     weight = weight.to(torch.float32 if upcast else dtype)
                 x = torch.randn(64, 1000, device=GPU_TYPE, dtype=dtype)
                 x.requires_grad_()
+                metrics.reset()
                 torch._dynamo.reset()
                 result, code = run_and_get_code(
                     torch.compile(fn, dynamic=dynamic), x, labels, weight, upcast
                 )
                 self.assertEqual(result, fn(x, labels, weight, upcast))
+                self.assertGreaterEqual(metrics.num_matches_for_one_hot_sum, 1)
                 (backward,) = [c for c in code if "log_softmax_backward" in c]
                 self.assertNotIn("triton_red_", backward)
                 self.assertNotIn("triton_per_", backward)
