@@ -104,7 +104,7 @@ jobs:
             set -ex
 
             DOWNLOAD_SCCACHE=0
-            SCCACHE_VERSION="0.4.1"
+            SCCACHE_VERSION="0.16.0"
             LOCAL_PATH="/usr/local/bin"
 
             if [ ! -f "${LOCAL_PATH}/sccache" ]; then
@@ -118,7 +118,8 @@ jobs:
             fi
 
             if [ "${DOWNLOAD_SCCACHE}" == "1" ]; then
-              sudo curl --retry 3 --retry-all-errors "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v0.4.1-${RUNNER_ARCH}" --output "${LOCAL_PATH}/sccache"
+              sudo rm -f "${LOCAL_PATH}/sccache"
+              sudo curl --retry 3 --retry-all-errors -f "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v${SCCACHE_VERSION}-${RUNNER_ARCH}" --output "${LOCAL_PATH}/sccache"
               sudo chmod +x "${LOCAL_PATH}/sccache"
             fi
 
@@ -130,6 +131,7 @@ jobs:
               # The runner has access to the S3 bucket via IAM profile without the need
               # for any credential
               echo "SCCACHE_BUCKET=ossci-compiler-cache-circleci-v2" >> "${GITHUB_ENV}"
+              echo "SCCACHE_REGION=us-east-1" >> "${GITHUB_ENV}"
               echo "SCCACHE_S3_KEY_PREFIX=${GITHUB_WORKFLOW}" >> "${GITHUB_ENV}"
             fi
 
