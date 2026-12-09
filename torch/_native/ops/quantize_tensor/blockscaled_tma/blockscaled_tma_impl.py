@@ -455,7 +455,8 @@ def _blockscaled_tma_impl_dual(
 
     MXFP uses 1x32 blocks; NVFP4 uses 1x16 blocks and a supplied per-plane
     decoding scale for each orientation. Both return swizzled scales.
-    Square scaling is only supported for MXFP8 and preserves scale shapes.
+    Square scaling is only supported for MXFP8. Scale shapes are the same
+    for 1x32 and 32x32 scaling.
 
     Args:
         input (Tensor): CUDA tensor with the layout and dtypes described by
