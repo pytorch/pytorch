@@ -9434,6 +9434,24 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out.untyped_storage().nbytes(), 0)
 
     @onlyNativeDeviceTypes
+    @expectedFailureMPS  # https://github.com/pytorch/pytorch/pull/206784
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize_test("loss", ["mse", "smooth_l1", "huber"])
+    def test_loss_backward_mean_reduced_precision(self, device, dtype, loss):
+        # The mean's norm is 1/numel (2/numel for mse), which is subnormal in half above 2^14 elements, so
+        # reduced precision gradients must be computed in float and rounded once. grad_output is scaled up
+        # to keep the gradients in half's normal range.
+        x = torch.randn(100_000, device=device, dtype=dtype)
+        t = torch.randn(100_000, device=device, dtype=dtype)
+        grad_output = torch.tensor(1024.0, device=device, dtype=dtype)
+        fn = getattr(torch.ops.aten, f"{loss}_loss_backward")
+        args = () if loss == "mse" else (0.5,)
+        mean = 1
+        actual = fn(grad_output, x, t, mean, *args)
+        expected = fn(grad_output.float(), x.float(), t.float(), mean, *args).to(dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @onlyNativeDeviceTypes
     def test_smooth_l1_loss_vs_huber_loss(self, device):
         def _make_test_tensor(shape, contiguous=True):
             if contiguous:
