@@ -347,6 +347,31 @@ with torch.xpu._DeviceGuard(0):
 class TestUserStreamCompile(InductorTestCase):
     """End-to-end tests for torch.compile with user stream contexts."""
 
+    def test_backward_streams_weak_only_input(self):
+        # The backward stream syncs read saved activations only as control_deps
+        # ordering deps, which memory planning used to reject.
+        def model(x, y):
+            stream_1 = torch.Stream(device=GPU_TYPE)
+            stream_2 = torch.Stream(device=GPU_TYPE)
+            current = device_module.current_stream()
+            stream_1.wait_stream(current)
+            stream_2.wait_stream(current)
+            with stream_1:
+                output_1 = 2 * x + y
+            with stream_2:
+                output_2 = 2 * x + y
+            current.wait_stream(stream_2)
+            return output_1, output_2
+
+        compiled_model = torch.compile(model, backend="inductor", fullgraph=True)
+        x = torch.ones((2, 2), device=GPU_TYPE, requires_grad=True)
+        y = torch.ones((2, 2), device=GPU_TYPE, requires_grad=True)
+        _, output = compiled_model(x, y)
+        output.sum().backward()
+
+        self.assertEqual(x.grad, torch.full((2, 2), 2.0, device=GPU_TYPE))
+        self.assertEqual(y.grad, torch.ones((2, 2), device=GPU_TYPE))
+
     def test_compile_with_user_stream_context(self):
         """Test that user code with stream context compiles and runs correctly."""
         from torch._inductor.utils import run_and_get_code
