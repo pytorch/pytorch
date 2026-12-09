@@ -53,15 +53,14 @@ using at::cuda::detail::kBuiltSm100;
 
 enum class DeviceArch { None, Sm90, Sm100 };
 
-// The arch to dispatch to on the current device, or None if its kernels were
-// not built.
-DeviceArch built_device_arch() {
-  const cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
-  const int major = properties != nullptr ? properties->major : 0;
-  if (major == 9 && kBuiltSm90) {
+// The arch family of the current device, or None if grouped mm does not
+// support the device.
+DeviceArch device_arch() {
+  const int major = at::cuda::getCurrentDeviceProperties()->major;
+  if (major == 9) {
     return DeviceArch::Sm90;
   }
-  if ((major == 10 || major == 11) && kBuiltSm100) {
+  if (major == 10 || major == 11) {
     return DeviceArch::Sm100;
   }
   return DeviceArch::None;
@@ -362,7 +361,7 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
   //       ((M >= 2048 && K >= 2048) || (M >= 2048 && N >= 2048) ||
   //        (K >= 2048 && N >= 2048));
   bool small = (M <= 128 || N <= 128);
-  const DeviceArch arch = built_device_arch();
+  const DeviceArch arch = device_arch();
 
   if constexpr (kBuiltSm100) {
     if (arch == DeviceArch::Sm100) {
@@ -412,6 +411,7 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
       return;
     }
   }
+  TORCH_CHECK(arch != DeviceArch::None, "grouped mm is not supported on this device");
   at::cuda::detail::cutlass_arch_not_built("grouped mm");
 }
 
@@ -459,7 +459,8 @@ void bf16bf16_grouped_mm(
 
 bool bf16bf16_grouped_mm_built_for_device() {
 #if defined(BUILD_GG_KERNEL)
-  return built_device_arch() != DeviceArch::None;
+  const DeviceArch arch = device_arch();
+  return (arch == DeviceArch::Sm90 && kBuiltSm90) || (arch == DeviceArch::Sm100 && kBuiltSm100);
 #else
   return false;
 #endif

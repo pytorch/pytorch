@@ -28,21 +28,19 @@ static constexpr bool cuda_arch_list_has(int lo, int hi) {
 // ranges mirror the enable_*_kernel_for_* wrappers below. kBuiltSm120 is
 // deliberately stricter than enable_3x_kernel_for_sm10_or_later (any arch >=
 // 1000), and the sparse semi-structured kernels have no wrapper at all.
-static constexpr bool kBuiltSm8x = cuda_arch_list_has(800, 900);
-static constexpr bool kBuiltSm89 = cuda_arch_list_has(890, 900);
-static constexpr bool kBuiltSm90 = cuda_arch_list_has(900, 1000);
+constexpr bool kBuiltSm8x = cuda_arch_list_has(800, 900);
+constexpr bool kBuiltSm89 = cuda_arch_list_has(890, 900);
+constexpr bool kBuiltSm90 = cuda_arch_list_has(900, 1000);
 // 10.x and 11.x.
-static constexpr bool kBuiltSm100 = cuda_arch_list_has(1000, 1200);
-static constexpr bool kBuiltSm120 = cuda_arch_list_has(1200, 1300);
+constexpr bool kBuiltSm100 = cuda_arch_list_has(1000, 1200);
+constexpr bool kBuiltSm120 = cuda_arch_list_has(1200, 1300);
 
 #define CUTLASS_COMMON_STRINGIZE_IMPL(...) #__VA_ARGS__
 #define CUTLASS_COMMON_STRINGIZE(...) CUTLASS_COMMON_STRINGIZE_IMPL(__VA_ARGS__)
 
 // static: __CUDA_ARCH_LIST__ differs between TUs, so the bodies do too.
 [[noreturn]] static void cutlass_arch_not_built(const char* op) {
-  const cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
-  const int major = properties != nullptr ? properties->major : 0;
-  const int minor = properties != nullptr ? properties->minor : 0;
+  const cudaDeviceProp& properties = *at::cuda::getCurrentDeviceProperties();
 #ifdef __CUDA_ARCH_LIST__
   // A comma-separated list, so C10_STRINGIZE would see several arguments.
   constexpr const char* built = CUTLASS_COMMON_STRINGIZE(__CUDA_ARCH_LIST__);
@@ -53,14 +51,14 @@ static constexpr bool kBuiltSm120 = cuda_arch_list_has(1200, 1300);
       false,
       op,
       " was not built for compute capability ",
-      major,
+      properties.major,
       ".",
-      minor,
+      properties.minor,
       " (built for arch codes ",
       built,
       "). Rebuild PyTorch from source with this capability in "
       "TORCH_CUDA_ARCH_LIST; on 10.x and later also with \"",
-      major,
+      properties.major,
       ".0\", which the arch-specific kernels (e.g. 10.3, 12.1) require.");
 }
 #undef CUTLASS_COMMON_STRINGIZE
