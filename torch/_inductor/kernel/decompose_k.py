@@ -40,6 +40,7 @@ def effective_two_ctas(config: BlackwellBMMConfig) -> bool:
 
 
 def _decompose_k_choice_name(
+    prefix: str,
     input_nodes: list[Buffer],
     layout: Layout,
     k_split: int,
@@ -64,13 +65,13 @@ def _decompose_k_choice_name(
         ),
     )
     geometry_hash = hashlib.sha256(repr(tensor_geometry).encode()).hexdigest()[:12]
-    name = f"decompose_k_mm_{k_split}_split_{bmm_backend}_{geometry_hash}"
+    name = f"{prefix}_{k_split}_split_{bmm_backend}_{geometry_hash}"
     if bmm_backend == "triton":
         name = f"{name}_config_{bmm_config_index}"
     return name
 
 
-def decomposeK(a, b, k_splits, bmm_backend="aten", bmm_config_index=-1):
+def decomposeK(a, b, k_splits, bmm_backend="aten", bmm_config_index=-1, bias=None):
     """Compute an MM as independent K partitions followed by a reduction.
 
     With the ATen BMM, a K that k_splits is not known to divide leaves k_splits
@@ -106,12 +107,28 @@ def decomposeK(a, b, k_splits, bmm_backend="aten", bmm_config_index=-1):
     reduced_buf = torch.sum(result, 0)
     if remainder is not None:
         reduced_buf += remainder
+    if bias is not None:
+        # As addmm does: add the bias to the FP32 sum, then round once.
+        reduced_buf = reduced_buf + bias
     return reduced_buf.to(a.dtype)
 
 
+def decomposeK_addmm(bias, a, b, k_splits, bmm_backend="aten", bmm_config_index=-1):
+    """``bias + a @ b`` (alpha = beta = 1) as decompose-K."""
+    return decomposeK(a, b, k_splits, bmm_backend, bmm_config_index, bias=bias)
+
+
 class DecomposeKSubgraphTemplate(SubgraphTemplate):
-    def __init__(self):
-        super().__init__(name="decompose_k")
+    def __init__(
+        self,
+        name: str = "decompose_k",
+        fn: Any = decomposeK,
+        choice_prefix: str = "decompose_k_mm",
+    ):
+        super().__init__(name=name)
+        # decomposeK takes (a, b); decomposeK_addmm takes (bias, a, b).
+        self.fn = fn
+        self.choice_prefix = choice_prefix
 
     def generate(  # type: ignore[override]
         self,
@@ -126,6 +143,7 @@ class DecomposeKSubgraphTemplate(SubgraphTemplate):
         from ..decomposition import select_decomp_table
 
         name = _decompose_k_choice_name(
+            self.choice_prefix,
             input_nodes,
             layout,
             k_split,
@@ -138,7 +156,7 @@ class DecomposeKSubgraphTemplate(SubgraphTemplate):
             decompositions = select_decomp_table()
             fn = make_fx(
                 functools.partial(
-                    decomposeK,
+                    self.fn,
                     k_splits=k_split,
                     bmm_backend=bmm_backend,
                     bmm_config_index=bmm_config_index,
@@ -155,6 +173,9 @@ class DecomposeKSubgraphTemplate(SubgraphTemplate):
 
 
 decompose_k_subgraph_template = DecomposeKSubgraphTemplate()
+decompose_k_addmm_subgraph_template = DecomposeKSubgraphTemplate(
+    name="decompose_k_addmm", fn=decomposeK_addmm, choice_prefix="decompose_k_addmm"
+)
 
 
 def _blackwell_decompose_k_partial_kwargs(

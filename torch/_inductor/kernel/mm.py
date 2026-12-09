@@ -80,7 +80,10 @@ from ..utils import (
     use_triton_tma_template,
     use_triton_xpu_template,
 )
-from .decompose_k import decompose_k_subgraph_template
+from .decompose_k import (
+    decompose_k_addmm_subgraph_template,
+    decompose_k_subgraph_template,
+)
 from .mm_common import (
     _fits_int32_buffer_span,
     _is_static_problem,
@@ -1106,6 +1109,14 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
                     kernel_inputs_aten, [addmm_contiguous_subgraph_template], name
                 )
             )
+            if use_triton_template(
+                layout, check_max_autotune=True
+            ) and use_decompose_k_choice(m, n, k, allow_ragged=True):
+                choices.extend(
+                    V.choices.get_template_configs(
+                        kernel_inputs_aten, [decompose_k_addmm_subgraph_template], name
+                    )
+                )
     # Single unified call for all templates
     choices.extend(
         V.choices.get_template_configs(kernel_inputs, templates_to_use, name)
