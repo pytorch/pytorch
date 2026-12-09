@@ -1019,6 +1019,30 @@ class TritonTemplateKernel(TritonKernel):
                 fixed_blocks[block_name] = int(val)
         return fixed_blocks
 
+    def _template_pdl_launch(self) -> bool:
+        """Record a TEMPLATE_PDL kernel as a PDL trigger; return whether to PDL-launch it.
+
+        Such a template waits for the previous grid before touching memory and
+        signals its dependents. Launch it with PDL only when the previous kernel on
+        its stream is such a template; without enable_pdl (see use_template_pdl)
+        other kernels do not signal before they exit, so the launch would gain
+        nothing. The wait precedes every global access, including device-side
+        descriptors written to a workspace that the previous template may share, so
+        a workspace needs no exclusion. Only the final codegen of a scheduler node
+        counts, not autotuning or fusion benchmarks.
+        """
+        scheduler = getattr(V.graph, "scheduler", None)
+        if scheduler is None or scheduler.current_node is None:
+            return False
+        node = scheduler.current_node
+        if self.output_node.get_name() not in node.get_buffer_names():
+            return False
+        scheduler.pdl_trigger_nodes.add(node)
+        previous_nodes = scheduler.previous_nodes
+        return (
+            bool(previous_nodes) and previous_nodes[-1] in scheduler.pdl_trigger_nodes
+        )
+
     def jit_lines(self):
         """Render decorators and metadata for the generated Triton template."""
         if self.use_jit:
@@ -1059,6 +1083,9 @@ class TritonTemplateKernel(TritonKernel):
         for k in forwarded_cuda_compile_options():
             if v := self.meta.get(k, None):
                 triton_meta_extra[k] = v
+
+        if self.meta.get("TEMPLATE_PDL") and self._template_pdl_launch():
+            triton_meta["launch_pdl"] = True
 
         if self.triton_meta is None:
             self.triton_meta = triton_meta
