@@ -214,37 +214,63 @@ def _filter_tdm_descriptor_block_configs(
     ]
 
 
-# rocm-origami pip pkg is only available on ROCm builds and is only used when
-# both max_autotune and config.rocm.origami are enabled (env-var driven, set once
-# at config import). Cache the import here so the hot path never pays an exception
-# and CUDA/CPU/origami-disabled processes never attempt the import.
-if IS_ROCM and config.max_autotune and config.rocm.origami:
-    try:
-        import origami  # type: ignore[import-not-found]
+# rocm-origami pip pkg is only available on ROCm builds. config.rocm.origami is
+# read here once (env-var driven); the import itself is deferred to first use in
+# _get_origami(), after the caller's max-autotune gates, so that max-autotune
+# enabled later by config.patch / torch.compile(mode="max-autotune") still gets
+# Origami and processes that never autotune never import it. Read the module only
+# through _get_origami(); tests may mock.patch this binding.
+_ORIGAMI_NOT_LOADED: Any = object()
+origami: Any = _ORIGAMI_NOT_LOADED if IS_ROCM and config.rocm.origami else None
+_origami_lock = Lock()
 
-        try:
-            _origami_version = importlib.metadata.version("rocm-origami")
-        except importlib.metadata.PackageNotFoundError:
-            _origami_version = None
-        _rocm_version = _rocm_version_tuple()
-        if _origami_version is not None and not _origami_package_supported(
-            _rocm_version, _origami_version
-        ):
-            log.warning(
-                "rocm-origami %s is not compatible with ROCm %d.%d; upgrade to "
-                "rocm-origami>=0.0.3 or set TORCHINDUCTOR_ORIGAMI=0. Origami disabled.",
-                _origami_version,
-                *_rocm_version,
-            )
-            origami = None
+
+def _load_origami() -> Any:
+    """Import rocm-origami; return None if missing or incompatible."""
+    try:
+        import origami as origami_module  # type: ignore[import-not-found]
     except ImportError:
-        origami = None
         log.info(
             "rocm-origami not installed; ROCm Origami config selection disabled. "
             "Install via pip install rocm-origami to enable."
         )
-else:
-    origami = None
+        return None
+    except Exception as err:
+        # e.g. a broken native extension; cache the failure instead of failing
+        # (and retrying) every max-autotune compile.
+        log.warning(
+            "rocm-origami failed to import (%s: %s); Origami disabled.",
+            type(err).__name__,
+            err,
+        )
+        return None
+    try:
+        origami_version = importlib.metadata.version("rocm-origami")
+    except Exception:
+        # Missing or malformed metadata: skip the version check.
+        origami_version = None
+    rocm_version = _rocm_version_tuple()
+    if origami_version is not None and not _origami_package_supported(
+        rocm_version, origami_version
+    ):
+        log.warning(
+            "rocm-origami %s is not compatible with ROCm %d.%d; upgrade to "
+            "rocm-origami>=0.0.3 or set TORCHINDUCTOR_ORIGAMI=0. Origami disabled.",
+            origami_version,
+            *rocm_version,
+        )
+        return None
+    return origami_module
+
+
+def _get_origami() -> Any:
+    """Return the rocm-origami module, or None if unusable. Imports once."""
+    global origami
+    if origami is _ORIGAMI_NOT_LOADED:
+        with _origami_lock:
+            if origami is _ORIGAMI_NOT_LOADED:
+                origami = _load_origami()
+    return origami
 
 
 # TODO(rocm-origami): replace these wrappers with public accessors when the
@@ -363,7 +389,7 @@ def _origami_flex_attention_tiles(
     sub-GEMM's best tiles instead, then let measured autotuning choose among their
     backend variants.
     """
-    origami_module = origami
+    origami_module = _get_origami()
     if origami_module is None:
         return ()
 
@@ -2496,8 +2522,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
     ) -> list[FlexConfig]:
         """Use Origami to replace the dense DEFAULT pool on measured targets."""
         if (
-            origami is None
-            or not _origami_enabled()
+            not _origami_enabled()
             or not config.max_autotune
             or config.max_autotune_flex_search_space != "DEFAULT"
             or not context.is_noop_block_mask
@@ -2566,6 +2591,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             or batch_size != kv_batch_size
             or qk_head_dim != v_head_dim
         ):
+            return configs
+
+        if _get_origami() is None:
             return configs
 
         candidate_tiles = tuple(
@@ -2952,10 +2980,12 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         """Origami replaces the regular configs, so use it only for in-tree
         heuristics and not when max_mm_configs is set. Customize configs by
         subclassing; setting mm_configs on an in-tree instance has no effect while
-        Origami is on (patch rocm.origami to False instead)."""
+        Origami is on (patch rocm.origami to False instead). Origami configs carry
+        no hint_override, so multi_kernel_hints also uses the regular configs."""
         return (
             type(self).__module__ == __name__
             and config.test_configs.max_mm_configs is None
+            and not config.multi_kernel_hints
         )
 
     def _origami_select_configs(
@@ -3082,33 +3112,37 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # usable selection, so restrict origami to fully static problems and let
         # symbolic shapes fall through to the regular config generator below.
         mnk_static = all(not getattr(x, "free_symbols", None) for x in (m, n, k))
+        # Debug-only logs: check the log level first so they import origami only
+        # when debug logging is on.
+        log_origami_skip = log.isEnabledFor(logging.DEBUG) and _origami_enabled()
         if (
-            origami is not None
-            and _origami_enabled()
+            log_origami_skip
             and not mnk_static
             and config.max_autotune_gemm_search_space == "DEFAULT"
+            and _get_origami() is not None
         ):
             log.debug("Origami skipped: symbolic m/n/k, using regular config generator")
         if (
-            origami is not None
-            and _origami_enabled()
+            log_origami_skip
             and config.max_autotune_gemm_search_space == "DEFAULT"
             and not self._origami_may_select()
+            and _get_origami() is not None
         ):
             log.debug(
-                "Origami skipped: %s is not an in-tree heuristic or max_mm_configs is set",
+                "Origami skipped: %s is not an in-tree heuristic, or max_mm_configs "
+                "or multi_kernel_hints is set",
                 type(self).__name__,
             )
-        # `origami is not None` is the module-load gate (set at import time);
+        # `_get_origami()` imports rocm-origami on first use (None if unusable);
         # `_origami_enabled()` checks config.rocm.origami at call time so that
         # config.patch({"rocm.origami": False}) disables the origami path even
         # after the module has been imported.
         if (
-            origami is not None
-            and _origami_enabled()
+            _origami_enabled()
             and self._origami_may_select()
             and config.max_autotune_gemm_search_space == "DEFAULT"
             and mnk_static
+            and _get_origami() is not None
         ):
             # Extract device and strides for origami GEMM
             device = kernel_inputs.device()
@@ -3152,7 +3186,15 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             )
             try:
                 origami_configs, origami_triton_configs = self._origami_select_configs(
-                    origami, allcfgs, m, n, k, dtype, device, a_stride, b_stride
+                    _get_origami(),
+                    allcfgs,
+                    m,
+                    n,
+                    k,
+                    dtype,
+                    device,
+                    a_stride,
+                    b_stride,
                 )
                 origami_error = False
             except _ORIGAMI_ERRORS as err:
@@ -3254,14 +3296,16 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         else:
             # Warn if origami was enabled but not used due to EXHAUSTIVE search space.
             if (
-                origami is not None
-                and _origami_enabled()
+                _origami_enabled()
                 and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
+                and _get_origami() is not None
             ):
-                log.warning(
+                torch._logging.warning_once(
+                    log,
                     "Origami is enabled but not used: search space is set to EXHAUSTIVE. "
                     "Origami only operates with DEFAULT search space. "
-                    "Set max_autotune_gemm_search_space='DEFAULT' to enable origami optimization."
+                    "Set max_autotune_gemm_search_space='DEFAULT' to enable origami optimization, "
+                    "or TORCHINDUCTOR_ORIGAMI=0 to silence this warning.",
                 )
             for c in configs(
                 m,
