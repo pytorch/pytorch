@@ -31,6 +31,18 @@ def stream_and_device(stream: torch.Stream) -> tuple[torch.Stream, torch.device]
     return torch.ops.libtorch_agn_2_17.stream_and_device.default(stream)
 
 
+def stream_device_type(stream: torch.Stream) -> torch.device:
+    return torch.ops.libtorch_agn_2_17.stream_device_type.default(stream)
+
+
+def stream_device_index(stream: torch.Stream) -> int:
+    return torch.ops.libtorch_agn_2_17.stream_device_index.default(stream)
+
+
+def compare_streams(lhs: torch.Stream, rhs: torch.Stream) -> tuple[bool, bool]:
+    return torch.ops.libtorch_agn_2_17.compare_streams.default(lhs, rhs)
+
+
 def __getattr__(name):
     """Proxy for inherited ops from previous versions."""
     if name.startswith("_"):

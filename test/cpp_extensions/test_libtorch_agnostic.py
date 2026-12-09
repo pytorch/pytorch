@@ -1329,6 +1329,53 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(returned, original)
         self.assertEqual(stream_device, original.device)
 
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_stream_device_type(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        stream = torch.Stream(device=device)
+        self.assertEqual(
+            libtorch_agnostic.ops.stream_device_type(stream),
+            torch.device(self.device_type),
+        )
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_stream_device_index(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        stream = torch.Stream(device=device)
+        self.assertEqual(
+            libtorch_agnostic.ops.stream_device_index(stream), stream.device_index
+        )
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDAAndPRIVATEUSE1
+    def test_stream_comparisons(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        first = torch.Stream(device=device)
+        second = torch.Stream(device=device)
+        self.assertNotEqual(first.stream_id, second.stream_id)
+        self.assertEqual(
+            libtorch_agnostic.ops.compare_streams(first, first), (True, False)
+        )
+        self.assertEqual(
+            libtorch_agnostic.ops.compare_streams(first, second), (False, True)
+        )
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDA
+    @deviceCountAtLeast(2)
+    def test_stream_comparisons_across_devices(self, devices):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        first = torch.cuda.default_stream(devices[0])
+        second = torch.cuda.default_stream(devices[1])
+        self.assertEqual(first.stream_id, second.stream_id)
+        self.assertEqual(
+            libtorch_agnostic.ops.compare_streams(first, second), (False, True)
+        )
+
     @onlyCUDA
     def test_stream(self, device):
         import libtorch_agn_2_9 as libtorch_agnostic
