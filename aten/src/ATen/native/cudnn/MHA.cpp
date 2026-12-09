@@ -743,6 +743,26 @@ enum UIDS {
   PAGE_TABLE_V
 };
 
+void bind_cudnn_sdpa_metadata(
+    std::unordered_map<int64_t, void*>& pack,
+    const Tensor& metadata,
+    int64_t batch,
+    bool stats) {
+  constexpr std::array<UIDS, 7> uids = {
+      SEQ_LEN_Q,
+      SEQ_LEN_KV,
+      RAG_Q_OFF,
+      RAG_K_OFF,
+      RAG_V_OFF,
+      RAG_O_OFF,
+      RAG_LSE_OFF};
+  auto* data = metadata.data_ptr<int32_t>();
+  const auto stride = cudnn_sdpa_metadata_stride(batch);
+  for (size_t i = 0; i < (stats ? 7 : 6); ++i) {
+    pack[uids[i]] = data + i * stride;
+  }
+}
+
 // cuDNN describes packed THD storage as nominal BHSD. Ragged offsets provide
 // each sequence base, so the unused batch stride is an INT_MAX placeholder.
 std::vector<int64_t> thd_to_bhsd_strides(const Tensor& tensor) {
@@ -1675,8 +1695,7 @@ void run_cudnn_SDP_fprop(
   checkSDPAAlignment(k, "key");
   checkSDPAAlignment(v, "value");
   checkSDPABiasAlignment(attn_bias);
-  Tensor seqlen_q, seqlen_kv;
-  Tensor rag_off_q, rag_off_k, rag_off_v, rag_off_o, rag_off_lse;
+  Tensor metadata;
 
   if (!o.defined()) {
     // q is passed to us in BHSD dim order
@@ -1703,25 +1722,16 @@ void run_cudnn_SDP_fprop(
   }
 
   if (use_ragged) {
-    seqlen_q = at::full({b, 1, 1, 1}, s_q, q.options().dtype(kInt));
-    seqlen_kv = at::full({b, 1, 1, 1}, s_kv, q.options().dtype(kInt));
-    auto cum_seqlen_q = at::full({b + 1, 1, 1, 1}, s_q, q.options().dtype(kInt))
-                            .cumsum(0, kInt)
-                            .add_(-s_q);
-    auto cum_seqlen_kv =
-        at::full({b + 1, 1, 1, 1}, s_kv, q.options().dtype(kInt))
-            .cumsum(0, kInt)
-            .add_(-s_kv);
-    // Use packed BSHD token stride (H * D) matching the strides passed to
-    // cuDNN, since stride(-2) is meaningless when seq_len == 1.
-    rag_off_q = cum_seqlen_q.mul(q.size(1) * q.size(3));
-    rag_off_k = cum_seqlen_kv.mul(k.size(1) * k.size(3));
-    rag_off_v = cum_seqlen_kv.mul(v.size(1) * v.size(3));
-    rag_off_o = cum_seqlen_q.mul(o.size(1) * o.size(3));
-    if (return_softmaxstats) {
-      rag_off_lse =
-          cum_seqlen_q.mul(softmaxstats.size(1) * softmaxstats.size(3));
-    }
+    metadata = make_cudnn_sdpa_metadata(
+        q,
+        b,
+        s_q,
+        s_kv,
+        {s_q * q.size(1) * q.size(3),
+         s_kv * k.size(1) * k.size(3),
+         s_kv * v.size(1) * v.size(3),
+         s_q * o.size(1) * o.size(3),
+         s_q * h});
   }
 
   const auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -1799,15 +1809,7 @@ void run_cudnn_SDP_fprop(
     variant_pack[OFFSET] = _dropoutoffset.mutable_data_ptr();
   }
   if (use_ragged) {
-    variant_pack[SEQ_LEN_Q] = seqlen_q.mutable_data_ptr();
-    variant_pack[SEQ_LEN_KV] = seqlen_kv.mutable_data_ptr();
-    variant_pack[RAG_Q_OFF] = rag_off_q.mutable_data_ptr();
-    variant_pack[RAG_K_OFF] = rag_off_k.mutable_data_ptr();
-    variant_pack[RAG_V_OFF] = rag_off_v.mutable_data_ptr();
-    variant_pack[RAG_O_OFF] = rag_off_o.mutable_data_ptr();
-    if (return_softmaxstats) {
-      variant_pack[RAG_LSE_OFF] = rag_off_lse.mutable_data_ptr();
-    }
+    bind_cudnn_sdpa_metadata(variant_pack, metadata, b, return_softmaxstats);
   }
   auto workspace_size = mha_graph.get_workspace_size();
   auto workspace_ptr =
@@ -2075,8 +2077,7 @@ void run_cudnn_SDP_bprop(
       attn_bias.has_value(),
       dropout_probability,
       /*is_backward=*/true);
-  Tensor seqlen_q, seqlen_kv;
-  Tensor rag_off_q, rag_off_k, rag_off_v, rag_off_o, rag_off_lse;
+  Tensor metadata;
 
   auto dprops = at::cuda::getCurrentDeviceProperties();
   auto _dropoutseed = dropoutseed;
@@ -2116,21 +2117,16 @@ void run_cudnn_SDP_bprop(
   if (use_ragged) {
     // Restore the internal BSH statistics consumed by ragged backward.
     softmaxstats_ = softmaxstats.transpose(1, 2).contiguous().transpose(1, 2);
-    seqlen_q = at::full({b, 1, 1, 1}, s_q, q.options().dtype(kInt));
-    seqlen_kv = at::full({b, 1, 1, 1}, s_kv, q.options().dtype(kInt));
-    auto cum_seqlen_q = at::full({b + 1, 1, 1, 1}, s_q, q.options().dtype(kInt))
-                            .cumsum(0, kInt)
-                            .add_(-s_q);
-    auto cum_seqlen_kv =
-        at::full({b + 1, 1, 1, 1}, s_kv, q.options().dtype(kInt))
-            .cumsum(0, kInt)
-            .add_(-s_kv);
-    rag_off_q = cum_seqlen_q.mul(q.size(1) * q.size(3));
-    rag_off_k = cum_seqlen_kv.mul(k.size(1) * k.size(3));
-    rag_off_v = cum_seqlen_kv.mul(v.size(1) * v.size(3));
-    rag_off_o = cum_seqlen_q.mul(o.size(1) * o.size(3));
-    rag_off_lse =
-        cum_seqlen_q.mul(softmaxstats_.size(1) * softmaxstats_.size(3));
+    metadata = make_cudnn_sdpa_metadata(
+        q,
+        b,
+        s_q,
+        s_kv,
+        {s_q * q.size(1) * q.size(3),
+         s_kv * k.size(1) * k.size(3),
+         s_kv * v.size(1) * v.size(3),
+         s_q * o.size(1) * o.size(3),
+         s_q * h});
   }
 
   cudnnHandle_t handle = getCudnnHandle();
@@ -2203,13 +2199,7 @@ void run_cudnn_SDP_bprop(
     variant_pack[BIAS] = attn_bias.value().mutable_data_ptr();
   }
   if (use_ragged) {
-    variant_pack[SEQ_LEN_Q] = seqlen_q.mutable_data_ptr();
-    variant_pack[SEQ_LEN_KV] = seqlen_kv.mutable_data_ptr();
-    variant_pack[RAG_Q_OFF] = rag_off_q.mutable_data_ptr();
-    variant_pack[RAG_K_OFF] = rag_off_k.mutable_data_ptr();
-    variant_pack[RAG_V_OFF] = rag_off_v.mutable_data_ptr();
-    variant_pack[RAG_O_OFF] = rag_off_o.mutable_data_ptr();
-    variant_pack[RAG_LSE_OFF] = rag_off_lse.mutable_data_ptr();
+    bind_cudnn_sdpa_metadata(variant_pack, metadata, b, true);
   }
 
   auto workspace_size = mha_graph.get_workspace_size();
