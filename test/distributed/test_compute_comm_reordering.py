@@ -6,6 +6,7 @@ import torch
 import torch._dynamo
 import torch._dynamo.logging
 import torch._dynamo.test_case
+import torch.distributed as dist
 
 # for some reason importing functional collectives after dynamo breaks collectives handling!
 import torch.distributed._functional_collectives as _functional_collectives
@@ -27,9 +28,12 @@ from torch.testing._internal.common_distributed import (
     _dynamo_dist_per_rank_init,
     at_least_x_gpu,
     DynamoDistributedMultiProcTestCase,
-    requires_accelerator_dist_backend,
 )
-from torch.testing._internal.common_utils import HardwareClassification, parametrize
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    parametrize,
+    TestCase,
+)
 from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
@@ -81,7 +85,6 @@ def create_grouped_node_for_allreduce_and_its_deps(snodes):
     return new_snode_order
 
 
-@requires_accelerator_dist_backend()
 @unittest.skipIf(
     torch._inductor.config.triton.native_matmul,
     "native matmul is fused with surrounding ops",
@@ -105,6 +108,13 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         # hack: no matter whether we have 2 or 3 or 4 gpus, just run on 2
         # works around issue with skipif<2 and workers with unpredictable #s gpu
         return 2
+
+    def _pg_backend(self, device_type):
+        # Real collectives need a backend actually built into this build.
+        backend = self.backend(device_type)
+        if at_least_x_gpu(2) and not dist.is_backend_available(backend):
+            self.skipTest(f"distributed backend '{backend}' is not available")
+        return backend
 
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
@@ -130,7 +140,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -177,7 +187,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -234,7 +244,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -298,7 +308,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -361,7 +371,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
         with _dynamo_dist_per_rank_init(
             self.rank,
             self.world_size,
-            self.backend(device_type),
+            self._pg_backend(device_type),
             fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
@@ -422,7 +432,7 @@ class TestComputeCommReorderingMultiProc(DynamoDistributedMultiProcTestCase):
             with _dynamo_dist_per_rank_init(
                 self.rank,
                 self.world_size,
-                self.backend(device_type),
+                self._pg_backend(device_type),
                 fake_pg=not at_least_x_gpu(2),
                 rdvz_file=self.file_name,
             ):
@@ -504,7 +514,7 @@ graph():
             fn(g1, g2, g3)
 
 
-class TestCommAnalysisHeuristics(DynamoDistributedMultiProcTestCase):
+class TestCommAnalysisHeuristics(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_nccl_heuristics(self):
@@ -537,7 +547,7 @@ class TestCommAnalysisHeuristics(DynamoDistributedMultiProcTestCase):
 
 
 instantiate_device_type_tests(
-    TestComputeCommReorderingMultiProc, globals(), except_for="cpu", allow_xpu=True
+    TestComputeCommReorderingMultiProc, globals(), except_for=["cpu"], allow_xpu=True
 )
 
 if __name__ == "__main__":
