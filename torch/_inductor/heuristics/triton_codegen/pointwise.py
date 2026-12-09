@@ -57,10 +57,11 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 # 1D bulk TMA copies prefer a wider block with 2 warps on sm90+ (#187175);
                 # triton_config raises blocks of 128+ elements to 4 warps (#97950).
                 xblock = min(2 * bs, size_hints["x"])
-                return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
-            configs = self._configs_1d(
-                size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
-            )
+                configs = [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
+            else:
+                configs = self._configs_1d(
+                    size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+                )
         elif n == 2:
             configs = self._configs_2d(
                 size_hints,

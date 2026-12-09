@@ -313,6 +313,28 @@ class TestTuningList(TestCase):
             [c.kwargs for c in generated] + [BLOCKS["reduction"]],
         )
 
+    # config.triton.autotune_tensor_descriptor benchmarks a kernel against a TMA variant
+    # of itself, which carries the same entry. A 1D pointwise variant gets a single
+    # candidate of its own, from a return of its own.
+    def test_1d_pointwise_tma_variant_gets_one_candidate_by_default(self):
+        self.assertEqual(len(self.candidates("pointwise", tma_variant=True)), 1)
+
+    @parametrize(
+        "label", ["pointwise", "tiled_pointwise", "reduction", "persistent_reduction"]
+    )
+    def test_supplied_configs_reach_tma_variants(self, label):
+        generated = self.candidates(label, tma_variant=True)
+        appended = self.candidates(label, self.table(label), tma_variant=True)
+        self.assertEqual(
+            [c.kwargs for c in appended],
+            [c.kwargs for c in generated] + [BLOCKS[label]],
+        )
+        replaced = self.table(label, mode="replace")
+        self.assertEqual(
+            [c.kwargs for c in self.candidates(label, replaced, tma_variant=True)],
+            [BLOCKS[label]],
+        )
+
     def test_device_post_processing_sees_appended_configs_but_not_a_replacement(self):
         # The DEFAULT hint ends in _finalize_configs, where a device heuristic adds and
         # filters candidates; ROCm's adds two.
