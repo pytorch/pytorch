@@ -2728,7 +2728,7 @@ class triton:
         os.environ.get("TORCHINDUCTOR_HOST_SIDE_TMA_WITH_CUDAGRAPHS", "1") == "1"
     )
     # Programmatic dependent launch (PDL) between consecutive Blackwell persistent
-    # GEMM templates that use host-side TMA descriptors. Each such template waits
+    # TMA mm templates that use host-side TMA descriptors. Each such template waits
     # for the previous grid before touching memory and signals its dependents; it is
     # launched with PDL only when the previous kernel on its stream is such a
     # template, so its launch and prologue overlap that kernel's tail. Not combined
@@ -2780,7 +2780,7 @@ class triton:
     # Programmatic Dependent Launch improves launch latency on Nvidia Hopper+ devices
     # If set to true, will generate PDL code on devices that support it.
     # If set to false, will not generate PDL code for pointwise/reduction kernels
-    # (template_pdl covers the Blackwell GEMM templates).
+    # (template_pdl covers the Blackwell persistent TMA mm template).
     enable_pdl = os.environ.get("TORCHINDUCTOR_ENABLE_PDL", "0") == "1"
 
     mix_order_reduction = (

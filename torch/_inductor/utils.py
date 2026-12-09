@@ -3223,7 +3223,7 @@ def use_host_side_tma(kernel_inputs: KernelInputs | None = None) -> bool:
 
 
 def use_template_pdl(host_side_tma: bool) -> bool:
-    """Whether a Blackwell persistent GEMM template takes part in PDL (TEMPLATE_PDL).
+    """Whether the Blackwell persistent TMA mm template takes part in PDL (TEMPLATE_PDL).
 
     Such a template waits for the previous grid before touching memory and signals
     its dependents. The compiler may move the signal up to kernel start, so every

@@ -1,9 +1,4 @@
 {{def_kernel("A", "B")}}
-    {%- if TEMPLATE_PDL is defined and TEMPLATE_PDL %}
-    # PDL: the previous grid may still be running; wait for it (and its memory)
-    # before touching global memory. A no-op unless launched with PDL.
-    tl.extra.cuda.gdc_wait()
-    {%- endif %}
     BATCH = BATCH_SIZE
     M = LOGICAL_M
     N = LOGICAL_N
@@ -155,8 +150,3 @@
                 val_shape=("BLOCK_M", "BLOCK_N // EPILOGUE_SUBTILE")
             )}}
             {%- endif %}
-    {%- if TEMPLATE_PDL is defined and TEMPLATE_PDL %}
-    # Let a PDL-launched dependent start; it waits for this grid before touching
-    # memory. The compiler may move this signal up to kernel start.
-    tl.extra.cuda.gdc_launch_dependents()
-    {%- endif %}
