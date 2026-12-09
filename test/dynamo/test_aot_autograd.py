@@ -2021,8 +2021,8 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         )
 
     def test_input_mutation_storage_overlap_skips_dynamo_created_inputs(self):
-        # nn.Parameter(x) and random.random() become graph inputs whose sources
-        # (SyntheticLocalSource, RandomValueSource) guards can't read.
+        # nn.Parameter(x) resolves to its backing source L['x'] and deduplicates,
+        # while random.random() (RandomValueSource) is skipped because guards can't read it.
         def f(x, y):
             p = torch.nn.Parameter(x)
             y.add_(random.random())
@@ -2039,6 +2039,115 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         (partition_guard,) = compiler.partition_guards()
         names = {source.name for source in partition_guard.input_sources}
         self.assertEqual(names, {"L['x']", "L['y']"})
+
+    def test_input_mutation_storage_overlap_nn_parameter_recompiles(self):
+        def f(x, y):
+            p = torch.nn.Parameter(y, requires_grad=False)
+            x.add_(1)
+            return p.clone()
+
+        counter = CompileCounterWithBackend("aot_eager")
+        opt_f = torch.compile(f, backend=counter, dynamic=False)
+        opt_f(torch.zeros(4), torch.zeros(2))
+
+        base = torch.zeros(4)
+        base_ref = base.clone()
+        out = opt_f(base, base[:2])
+        out_ref = f(base_ref, base_ref[:2])
+        self.assertEqual(out, out_ref)
+        self.assertEqual(base, base_ref)
+        self.assertEqual(counter.frame_count, 2)
+        (failure,) = guard_failures[f.__code__]
+        self.assertIn("___check_storage_overlap_partition", failure)
+
+    def test_input_mutation_storage_overlap_nn_parameter_mutated_recompiles(self):
+        def f(x, y):
+            p = torch.nn.Parameter(y, requires_grad=False)
+            p.add_(1)
+            return x.clone(), y.clone()
+
+        compiler = _AOTGuardCapture()
+        torch.compile(f, backend=compiler, dynamic=False)(
+            torch.zeros(4), torch.zeros(4)
+        )
+        (partition_guard,) = compiler.partition_guards()
+        self.assertEqual(
+            {s.name for s in partition_guard.input_sources}, {"L['x']", "L['y']"}
+        )
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("aot_eager")
+        opt_f = torch.compile(f, backend=counter, dynamic=False)
+        opt_f(torch.zeros(3), torch.zeros(3))
+
+        base = torch.zeros(4)
+        base_ref = base.clone()
+        self.assertEqual(
+            opt_f(base[:3].detach(), base[1:].detach()),
+            f(base_ref[:3].detach(), base_ref[1:].detach()),
+        )
+        self.assertEqual(base, base_ref)
+        self.assertEqual(counter.frame_count, 2)
+        (failure,) = guard_failures[f.__code__]
+        self.assertIn("___check_storage_overlap_partition", failure)
+
+    def test_input_mutation_storage_overlap_nn_parameter_chained_recompiles(self):
+        def f(x, y):
+            p = torch.nn.Parameter(
+                torch.nn.Parameter(y, requires_grad=False), requires_grad=False
+            )
+            x.add_(1)
+            return p.clone()
+
+        counter = CompileCounterWithBackend("aot_eager")
+        opt_f = torch.compile(f, backend=counter, dynamic=False)
+        opt_f(torch.zeros(3), torch.zeros(3))
+
+        base = torch.zeros(4)
+        base_ref = base.clone()
+        self.assertEqual(
+            opt_f(base[:3].detach(), base[1:].detach()),
+            f(base_ref[:3].detach(), base_ref[1:].detach()),
+        )
+        self.assertEqual(base, base_ref)
+        self.assertEqual(counter.frame_count, 2)
+        (failure,) = guard_failures[f.__code__]
+        self.assertIn("___check_storage_overlap_partition", failure)
+
+    def test_input_mutation_storage_overlap_nn_parameter_unsupported_overlap_errors(
+        self,
+    ):
+        with self.subTest("undetached_views"):
+
+            def f1(x, y):
+                p = torch.nn.Parameter(y, requires_grad=False)
+                x.add_(1)
+                return p.clone()
+
+            opt_f1 = torch.compile(f1, backend="aot_eager", dynamic=False)
+            opt_f1(torch.zeros(3), torch.zeros(3))
+            base = torch.zeros(4)
+            with self.assertRaisesRegex(Exception, r"mixed autograd \._base states"):
+                opt_f1(base[:3], base[1:])
+            (failure,) = guard_failures[f1.__code__]
+            self.assertIn("___check_storage_overlap_partition", failure)
+
+        with self.subTest("requires_grad_true"):
+
+            def f2(x, y):
+                p = torch.nn.Parameter(y)
+                x.add_(1)
+                return p.clone()
+
+            opt_f2 = torch.compile(f2, backend="aot_eager", dynamic=False)
+            opt_f2(torch.zeros(4), torch.zeros(2))
+            base = torch.zeros(4)
+            with self.assertRaisesRegex(
+                Exception, r"not differentiable views of each other"
+            ):
+                opt_f2(base, base[:2])
+            (failure,) = guard_failures[f2.__code__]
+            self.assertIn("___check_storage_overlap_partition", failure)
 
     def test_input_mutation_storage_overlap_guards_assume_constant_result_alias(self):
         const = torch.zeros(4)
@@ -2566,6 +2675,39 @@ class StorageOverlapAnalysisTests(torch._inductor.test_case.TestCase):
         # The hint path ran and built the meta tensors.
         self.assertTrue(results)
         self.assertTrue(all(r is not None for r in results))
+
+    def test_input_mutation_storage_overlap_nn_parameter_dynamic_guard_sources(self):
+        def f(x, y):
+            p = torch.nn.Parameter(y, requires_grad=False)
+            x.add_(1)
+            return p.clone()
+
+        compiler = _AOTGuardCapture()
+        torch.compile(f, backend=compiler, dynamic=True)(torch.zeros(6), torch.zeros(3))
+        (partition_guard,) = compiler.partition_guards()
+        self.assertEqual(
+            {s.name for s in partition_guard.input_sources}, {"L['x']", "L['y']"}
+        )
+
+    def test_guardable_source_synthetic_local_source(self):
+        from torch._dynamo.source import GlobalSource, LocalSource, SyntheticLocalSource
+
+        self.assertEqual(
+            input_output_analysis._guardable_source(SyntheticLocalSource("tmp")),
+            SyntheticLocalSource("tmp"),
+        )
+        self.assertEqual(
+            input_output_analysis._guardable_source(
+                SyntheticLocalSource("tmp", backing_source=LocalSource("y"))
+            ),
+            LocalSource("y"),
+        )
+        self.assertEqual(
+            input_output_analysis._guardable_source(
+                SyntheticLocalSource("tmp", backing_source=ConstantSource("c"))
+            ),
+            GlobalSource("c"),
+        )
 
 
 class AotAutogradFallbackTestsDevice(torch._inductor.test_case.TestCase):
