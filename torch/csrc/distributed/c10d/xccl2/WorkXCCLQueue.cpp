@@ -4,7 +4,8 @@
 
 namespace c10d::xccl2 {
 
-WorkXCCL::WorkStatus WorkXCCLQueue::garbageCollectLocked() {
+WorkXCCL::WorkStatus WorkXCCLQueue::garbageCollectLocked(
+    std::vector<std::shared_ptr<WorkXCCL::State>>& finished) {
   WorkXCCL::WorkStatus overall_status = WorkXCCL::WorkStatus::COMPLETED;
 
   // Keep popping completed elements until we hit an in-progress element
@@ -25,6 +26,7 @@ WorkXCCL::WorkStatus WorkXCCLQueue::garbageCollectLocked() {
         // watchdog that runs garbageCollect(), so park the inputs here and let
         // the next enqueueWork() clear them. The state holds no tensors and is
         // dropped here.
+        finished.push_back(work.state);
         completedInputTensors_.push(std::move(work.inputTensors));
         work_queue.pop();
         // Continue to the next element in the queue
@@ -32,6 +34,7 @@ WorkXCCL::WorkStatus WorkXCCLQueue::garbageCollectLocked() {
           status == WorkXCCL::WorkStatus::TIMEDOUT ||
           status == WorkXCCL::WorkStatus::ERROR) {
         // Return the error status immediately
+        finished.push_back(work.state);
         return status;
       } else {
         // NOT_STARTED or INPROGRESS - stop processing this queue
@@ -58,8 +61,19 @@ WorkXCCL::WorkStatus WorkXCCLQueue::garbageCollectLocked() {
 // work_queues_mutex_ ensures proper synchronization - both garbageCollect() and
 // enqueueWork() acquire the mutex before accessing stream_work_queues_.
 WorkXCCL::WorkStatus WorkXCCLQueue::garbageCollect() {
-  std::lock_guard<std::mutex> lock(work_queues_mutex_);
-  return garbageCollectLocked();
+  std::vector<std::shared_ptr<WorkXCCL::State>> finished;
+  WorkXCCL::WorkStatus status = WorkXCCL::WorkStatus::COMPLETED;
+  {
+    std::lock_guard<std::mutex> lock(work_queues_mutex_);
+    status = garbageCollectLocked(finished);
+  }
+  // Published with no queue lock held on purpose: a future callback may take a
+  // lock of its own (e.g. the GIL), and holding work_queues_mutex_ across it
+  // would put enqueueWork -- every collective on this backend -- behind it.
+  for (const auto& state : finished) {
+    state->publishResult();
+  }
+  return status;
 }
 
 // Must be called on a caller thread, without work_queues_mutex_ held.
@@ -81,6 +95,7 @@ WorkXCCL::WorkStatus WorkXCCLQueue::finalize() {
   // as defensive programming, just in case someone moves the thread join order
   // later.  The cost of the lock itself should be small on modern linux systems
   // (uncontended locks are typically just an atomic operation).
+  std::vector<std::shared_ptr<WorkXCCL::State>> finished;
   WorkXCCL::WorkStatus status = WorkXCCL::WorkStatus::COMPLETED;
   {
     std::lock_guard<std::mutex> lock(work_queues_mutex_);
@@ -88,7 +103,7 @@ WorkXCCL::WorkStatus WorkXCCLQueue::finalize() {
     // Initialize the status to COMPLETED to cover the case where the queue is
     // empty
     while (!stream_work_queues_.empty()) {
-      status = garbageCollectLocked();
+      status = garbageCollectLocked(finished);
       if (status == WorkXCCL::WorkStatus::ERROR ||
           status == WorkXCCL::WorkStatus::TIMEDOUT ||
           status == WorkXCCL::WorkStatus::COMPLETED) {
@@ -96,10 +111,29 @@ WorkXCCL::WorkStatus WorkXCCLQueue::finalize() {
       }
     }
 
+    // Works still queued on any stream will never finish once the communicator
+    // is torn down; fail those not already terminal so their result futures
+    // complete, as TIMEDOUT if the drain stopped on a timed-out work.
+    const auto forced = status == WorkXCCL::WorkStatus::TIMEDOUT
+        ? WorkXCCL::WorkStatus::TIMEDOUT
+        : WorkXCCL::WorkStatus::ERROR;
+    for (auto& [_, work_queue] : stream_work_queues_) {
+      for (; !work_queue.empty(); work_queue.pop()) {
+        auto& state = work_queue.front().state;
+        state->checkStatus();
+        state->setStatusIfPending(forced);
+        finished.push_back(state);
+      }
+    }
+
     // NOTE: finalize MUST return without holding references to any work state
     // or tensor, otherwise it may leak them and cause side effects.
     stream_work_queues_.clear();
   }
+  for (const auto& state : finished) {
+    state->publishResult();
+  }
+  finished.clear();
   clearCompletedInputTensors();
 
   return status;
@@ -111,7 +145,7 @@ bool WorkXCCLQueue::empty() {
 }
 
 void WorkXCCLQueue::enqueueWork(
-    c10::intrusive_ptr<WorkXCCL> work,
+    const c10::intrusive_ptr<WorkXCCL>& work,
     c10::xpu::XPUStream stream) {
   {
     std::lock_guard<std::mutex> lock(work_queues_mutex_);
