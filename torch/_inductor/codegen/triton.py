@@ -5739,8 +5739,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         #   3.2) Its not its last load
         #   3.3) This load will not be lifted to the body
         #  4) Single-use coalesced indirect loads whose iteration count is
-        #  statically >= 2x the backing buffer size use the default policy
-        #  instead of evict_first so reused gather rows stay in L2.
+        #  >= 2x the backing buffer size (by size hint when symbolic) use the
+        #  default policy instead of evict_first so reused gather rows stay in L2.
         #
         is_coalesced = any(
             i == 1 for i in self.get_strides_of_load(original_index).values()
@@ -5786,8 +5786,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                             or t.block_size_str() in load_shape
                         )
                     )
-                    reused_indirect_load = V.graph.sizevars.statically_known_geq(
-                        iter_numel, 2 * buf.get_numel()
+                    # A cache hint only: when the sizes are symbolic (e.g. a dynamic
+                    # token count), compare their size hints, which adds no guard.
+                    sizevars = V.graph.sizevars
+                    min_iter_numel = 2 * buf.get_numel()
+                    reused_indirect_load = sizevars.statically_known_geq(
+                        iter_numel, min_iter_numel
+                    ) or (
+                        sizevars.optimization_hint(iter_numel)
+                        >= sizevars.optimization_hint(min_iter_numel)
                     )
 
             def decide_later():

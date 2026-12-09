@@ -24134,6 +24134,28 @@ if RUN_GPU:
             self.assertEqual(len(indirect_dyn), 1)
             self.assertNotIn("eviction_policy=", indirect_dyn[0])
 
+            # Symbolic token count, static table: the size hints decide. The cached
+            # graph keeps its first hints, so compile each case without caches.
+            def dynamic_tokens(tokens):
+                idx_t = torch.randint(0, 64, (tokens,), device=GPU_TYPE)
+                dy_t = torch.randn(tokens, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+                torch._dynamo.mark_dynamic(idx_t, 0)
+                torch._dynamo.mark_dynamic(dy_t, 0)
+                torch._dynamo.reset()
+                with config.patch(force_disable_caches=True):
+                    code = run_and_get_triton_code(torch.compile(f), table, idx_t, dy_t)
+                return indirect_loads(code)
+
+            # 512 tokens over 64 rows: 8x reuse at the hint.
+            indirect_hint_8x = dynamic_tokens(512)
+            self.assertEqual(len(indirect_hint_8x), 1)
+            self.assertNotIn("eviction_policy=", indirect_hint_8x[0])
+
+            # 96 tokens over 64 rows: 1.5x reuse at the hint keeps evict_first.
+            indirect_hint_1_5x = dynamic_tokens(96)
+            self.assertEqual(len(indirect_hint_1_5x), 1)
+            self.assertIn("eviction_policy='evict_first'", indirect_hint_1_5x[0])
+
             # Outer gather-reduction (has_rindex=False, r-axis carried via tmp):
             # 4x reuse drops evict_first; 1x keeps evict_first.
             def f_outer(table, idx):
