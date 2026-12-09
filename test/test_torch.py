@@ -1596,7 +1596,6 @@ class TestTorchDeviceType(TestCase):
             False)
 
     @skipIfTorchInductor("aot-autograd issue")
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5306
     def test_deterministic_max_pool3d(self, device):
         test_cases = [
             # size, kernel_size, stride, padding, dilation, ceil_mode
@@ -1610,11 +1609,14 @@ class TestTorchDeviceType(TestCase):
         for size, ks, st, pa, di, cm in test_cases:
             input = torch.randn(*size, device=device, requires_grad=True)
             grad = None
+            grad_out = None
             with DeterministicGuard(True):
                 for _ in range(5):
                     res, _ = torch.nn.functional.max_pool3d(
                         input, ks, st, pa, di, cm, return_indices=True)
-                    res.backward(torch.ones_like(res))
+                    if grad_out is None:
+                        grad_out = torch.randn_like(res)
+                    res.backward(grad_out)
                     if grad is None:
                         grad = input.grad
                     else:
@@ -1932,6 +1934,15 @@ class TestTorchDeviceType(TestCase):
 
     @onlyAccelerator
     @largeTensorTest('49GB')
+    # Under Inductor, autotuning the in-place cumsum kernel copies the 24GiB mutated
+    # buffer to pinned host memory (rounded up to a 32GiB block) while ~44GiB of device
+    # memory is reserved. On the Windows ROCm UMA iGPU device and pinned memory share
+    # system RAM and the commit limit, so the pinned allocation fails with
+    # hipErrorOutOfMemory unless nothing else is running. hipMemGetInfo over-reports
+    # free memory on this iGPU, so largeTensorTest does not skip it.
+    @skipIfTorchInductor("Inductor autotune pins a 32GiB host copy on top of ~44GiB reserved "
+                         "device memory, exceeding shared RAM on the UMA iGPU",
+                         condition=TEST_WITH_TORCHINDUCTOR and IS_WINDOWS and TEST_WITH_ROCM)
     def test_cumsum_64bit_indexing(self, device):
         b = torch.ones(2 * 4096 * 8, 100000, dtype=torch.float, device=device)
         b /= 100000
