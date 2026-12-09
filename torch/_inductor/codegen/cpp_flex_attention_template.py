@@ -1682,10 +1682,13 @@ class CppFlexAttentionTemplate(CppTemplate):
     def gemm_blocking(self, n_dim, is_decoding: bool) -> GemmBlocking:
         if is_decoding:
             return GemmBlocking(1, 16, 1)
+        # 8 x {64,32} exceeds the registered CppMicroGemmFP32Vec caps (AVX2 4x24, AVX-512 8x48)
+        # and spills, but measured faster than register-fitting blockings on AVX2 and AVX-512
+        # because operand reuse outweighs the spills here
         n = sympy.sympify(n_dim)
         block_n = 16
         if n.is_number:
-            block_n = next((bn for bn in (64, 32, 16) if int(n) % bn == 0), 16)
+            block_n = next((bn for bn in (64, 32) if int(n) % bn == 0), 16)
         return GemmBlocking(8, block_n, 1)
 
     def micro_gemm_define(

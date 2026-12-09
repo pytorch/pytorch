@@ -725,6 +725,10 @@ inline void {{kernel_name}}_transpose_b_kernel(
     c10::ForcedUnroll<ROWS * COLS>{}(storec);
 
 {%- else %}
+    {%- if tail_n %}
+    // The tail kernel is only called with N < BLOCK_N, so only the second (inner
+    // product) implementation is emitted: the first one loads full BLOCK_N columns.
+    {%- else %}
     // Use 2 implementations for the transposed B:
     // First implementation:
     //   Transpose first and then perform outer product calculation in sub-blocks,
@@ -733,9 +737,6 @@ inline void {{kernel_name}}_transpose_b_kernel(
     //   Directly perform inner product calculation in sub-blocks,
     //   which introduces an additional vector reduction of [M, N] compared to the non-transpose version.
     // Therefore, when M * N / (K * N) is large, the first implementation has better performance.
-    {%- if tail_n %}
-    // The tail kernel is only called with N < BLOCK_N, which the first implementation cannot handle
-    {%- else %}
     if (K % Vectorized::size() == 0 && 24 * BLOCK_M > K) {
         // First implementation:
         constexpr auto VLEN = Vectorized::size();
