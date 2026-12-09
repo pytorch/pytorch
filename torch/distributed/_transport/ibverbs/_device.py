@@ -23,9 +23,9 @@ class DeviceCapabilities:
     max_msg_sz: int
     max_rd_atomic: int
     queue_depth: int
-    cq_depth: int
     port_attr: Any
     gid_obj: Any
+    max_cqe: int = 0
 
 
 def _pci_address(device: torch.device) -> str | None:
@@ -155,9 +155,6 @@ def _query_capabilities(
     max_cqe = int(getattr(dev_attr, "max_cqe", 0))
     if max_cqe > 0:
         clamped_depth = min(clamped_depth, max_cqe)
-        cq_depth = min(max(clamped_depth, 64), max_cqe)
-    else:
-        cq_depth = max(clamped_depth, 64)
 
     port_max_msg = int(getattr(port_attr, "max_msg_sz", 0))
     max_msg_sz = (
@@ -171,7 +168,7 @@ def _query_capabilities(
         max_msg_sz=max_msg_sz,
         max_rd_atomic=max_rd_atomic,
         queue_depth=clamped_depth,
-        cq_depth=cq_depth,
         port_attr=port_attr,
         gid_obj=gid_obj,
+        max_cqe=max_cqe,
     )

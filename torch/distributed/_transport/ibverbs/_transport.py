@@ -15,7 +15,7 @@ import torch
 
 from .._api import MemoryView, MutableMemoryView, PeerId, RemoteBuffer, Transport
 from .._work import _FutureWork, _validate_timeout, wait_all
-from ._connection import _ConnectionManager, _Peer
+from ._connection import _ConnectionManager, _is_positive_int, _MAX_QPS_PER_PEER, _Peer
 from ._device import _query_capabilities, _select_rdma_device
 from ._memory import (
     _Registration,
@@ -65,15 +65,21 @@ class IBVerbsTransport(Transport):
           QP-exchange side channel (defaults to ``socket.gethostname()``).
         - ``ib_port``: InfiniBand/RoCE HCA port number (``1..255``, default ``1``).
         - ``gid_index``: GID table index on ``ib_port`` (auto-selected if ``None``).
-        - ``queue_depth``: Maximum send work requests per QP (default ``128``).
+        - ``num_qps``: Maximum RC queue pairs per peer; connections negotiate
+          ``min(local, remote)`` (default ``4``).
+        - ``stripe_threshold``: Minimum transfer size in bytes to stripe across
+          multiple QPs (default ``1 << 20``).
+        - ``queue_depth``: Requested hardware send queue depth per QP, clamped
+          to HCA ``max_qp_wr`` and ``max_cqe // num_qps``; excess work requests
+          are queued in software (default ``128``).
         - ``timeout``: Default timeout in seconds for operations (default ``30.0``).
 
     ``ibverbs`` is an optional dependency imported lazily on use. Supports
     multi-peer RC connections with simultaneous or one-sided ``connect(url)``
-    over TCP, CPU and CUDA (dma-buf / GPUDirect) tensor registration, and
-    asynchronous ``Work`` / ``asyncio`` operations. A completion error
-    transitions the affected peer's QP to ``ERR`` and fails its pending
-    transfers.
+    over TCP, CPU and CUDA (dma-buf / GPUDirect) tensor registration, multi-QP
+    striping and large-message splitting, and asynchronous ``Work`` /
+    ``asyncio`` operations. A completion error transitions all QPs of the
+    affected peer to ``ERR`` and fails its pending transfers.
     """
 
     def __init__(
@@ -84,16 +90,26 @@ class IBVerbsTransport(Transport):
         host: str | None = None,
         ib_port: int = 1,
         gid_index: int | None = None,
+        num_qps: int = 4,
+        stripe_threshold: int = 1 << 20,
         queue_depth: int = 128,
         timeout: float = 30.0,
     ) -> None:
         super().__init__(device)
         if self.device is not None and self.device.type not in ("cpu", "cuda"):
             raise ValueError("ibverbs transport requires a CPU or CUDA device")
-        if not 1 <= ib_port <= 255:
+        if not _is_positive_int(ib_port) or ib_port > 255:
             raise ValueError(f"ib_port must be between 1 and 255, got {ib_port}")
-        if queue_depth <= 0:
-            raise ValueError("queue_depth must be positive")
+        if not _is_positive_int(num_qps):
+            raise ValueError("num_qps must be a positive integer")
+        if num_qps > _MAX_QPS_PER_PEER:
+            raise ValueError(
+                f"num_qps ({num_qps}) exceeds maximum ({_MAX_QPS_PER_PEER})"
+            )
+        if not _is_positive_int(stripe_threshold):
+            raise ValueError("stripe_threshold must be a positive integer")
+        if not _is_positive_int(queue_depth):
+            raise ValueError("queue_depth must be a positive integer")
         host = socket.gethostname() if host is None else host
         if not host:
             raise ValueError("host cannot be empty")
@@ -125,10 +141,25 @@ class IBVerbsTransport(Transport):
 
         self._context = rdma_device.open()
         self._pd: Any = None
+        self._lock = threading.RLock()
+        self._close_lock = threading.Lock()
         try:
             self._pd = self._context.alloc_pd()
             self._caps = _query_capabilities(
                 self._context, rdma_device.name, ib_port, gid_index, queue_depth
+            )
+            self._conn = _ConnectionManager(
+                self._ib,
+                self._context,
+                self._pd,
+                self._caps,
+                engine_id=self._engine_id,
+                host=host,
+                timeout=self._timeout,
+                access_flags=self._access_flags(),
+                num_qps=num_qps,
+                stripe_threshold=stripe_threshold,
+                lock=self._lock,
             )
         except Exception:
             if self._pd is not None:
@@ -138,19 +169,6 @@ class IBVerbsTransport(Transport):
             self._context = None
             raise
 
-        self._lock = threading.RLock()
-        self._close_lock = threading.Lock()
-        self._conn = _ConnectionManager(
-            self._ib,
-            self._context,
-            self._pd,
-            self._caps,
-            engine_id=self._engine_id,
-            host=host,
-            timeout=self._timeout,
-            access_flags=self._access_flags(),
-            lock=self._lock,
-        )
         self._rdma_write_op = self._ib.WROpcode.RDMA_WRITE
         self._rdma_read_op = self._ib.WROpcode.RDMA_READ
         self._signaled_flag = self._ib.SendFlags.SIGNALED
@@ -317,8 +335,6 @@ class IBVerbsTransport(Transport):
         reg.ensure_valid()
         if local_buffer.size() > remote_buffer.length:
             raise ValueError("local view does not fit in remote buffer")
-        if local_buffer.size() > self._caps.max_msg_sz:
-            raise ValueError("transfer size exceeds HCA max_msg_sz")
         peer = self._conn.get_peer(remote_buffer.engine_id)
         if peer is None:
             raise ValueError("remote buffer belongs to an unconnected peer")
@@ -372,8 +388,16 @@ class IBVerbsTransport(Transport):
             )
             if view.size() == 0:
                 return _completed_work()
-            sge = reg.mr.sge(view._length, view._offset)
-            rkey = remote.rkey
+            chunks = peer.build_transfer_chunks(
+                self._ib,
+                opcode,
+                reg.mr,
+                view._offset,
+                remote.address,
+                remote.rkey,
+                view._length,
+                signaled_flag=self._signaled_flag,
+            )
             cuda_device = reg.device_index if operation == "READ" else None
             work_timeout = (
                 max(0.0, deadline - time.monotonic())
@@ -381,21 +405,22 @@ class IBVerbsTransport(Transport):
                 else effective_timeout
             )
             transfer = self._progress.register_transfer(
-                peer, reg, view, cuda_device=cuda_device, timeout=work_timeout
+                peer,
+                chunks,
+                reg,
+                view,
+                cuda_device=cuda_device,
+                timeout=work_timeout,
             )
-        try:
-            wr = self._ib.SendWR(
-                wr_id=transfer.wr_id,
-                sg_list=[sge],
-                opcode=opcode,
-                send_flags=self._signaled_flag,
-                remote_addr=remote.address,
-                rkey=rkey,
-            )
-            peer.post_send(wr)
-        except BaseException as error:
-            self._progress.cancel_unposted(transfer, error)
-            raise
+
+        error, unposted, nothing_posted = peer.post_chunks(chunks)
+        if error is not None:
+            if self._progress.abort_unposted(
+                transfer, unposted, error, nothing_posted=nothing_posted
+            ):
+                raise error
+            self._progress.notify_posted()
+            return transfer.work
         self._progress.notify_posted()
         return transfer.work
 
