@@ -76,6 +76,15 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             configs = self._configs_1d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
+            max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
+                "max_autotune_pointwise"
+            )
+            if (
+                not max_autotune
+                and inductor_meta.get("dynamic_xnumel")
+                and not inductor_meta.get("atomic_add_found")
+            ):
+                return configs
             return configs + extra_configs
         if n == 2:
             configs = self._configs_2d(
@@ -97,11 +106,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
     ):
-        if not inductor_meta.get("autotune_pointwise", True) and not (
-            inductor_meta.get("max_autotune")
-            or inductor_meta.get("max_autotune_pointwise")
-        ):
+        max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
+            "max_autotune_pointwise"
+        )
+        if not max_autotune and not inductor_meta.get("autotune_pointwise", True):
             return [triton_config_fn(size_hints, bs)]
+
         configs = [
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),
@@ -114,7 +124,29 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             configs.append(
                 triton_config_fn(size_hints, bs // 2, num_elements_per_warp=128)
             )
+
+        # TODO: max_autotune and coordinate descent time only the first call, so a
+        # small one can pick a block that is slow at large sizes (SwiGLU [16384, 2, 2048]
+        # bf16, GB300: 512/8 warps 61.6 us vs 1024/4 31.6 us). Needs re-tuning by size.
+        if not max_autotune and inductor_meta.get("dynamic_xnumel"):
+            return self._dynamic_1d_configs(configs, hinted_configs, inductor_meta)
         return configs
+
+    def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
+        """Pick the default-mode configs of a 1D kernel whose xnumel is dynamic.
+
+        Autotuning times the configs on the first call, often a small warmup batch
+        that can't tell them apart, and its pick then serves every size. So most
+        kernels keep one config:
+
+            hinted (bucketize)  -> hinted_configs[0]: one element per thread
+            atomic add          -> every config: its fastest block depends on how
+                                   often its writes collide
+            any other kernel    -> configs[0]: bs elements, e.g. 1024 with 4 warps
+        """
+        if inductor_meta.get("atomic_add_found"):
+            return configs
+        return hinted_configs[:1] or configs[:1]
 
     def _configs_2d(
         self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta
@@ -168,6 +200,11 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
 
     Inherits _configs_3d from PointwiseHeuristic (same configs).
     """
+
+    def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
+        # Large-xnumel sizing still applies, but keep autotuning all ROCm configs
+        # (single-config default is only measured on CUDA).
+        return configs
 
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
@@ -235,6 +272,11 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
 @register_codegen_heuristic("pointwise", "xpu", register=torch.xpu._is_compiled())
 class XPUPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for XPU devices."""
+
+    def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
+        # Large-xnumel sizing still applies, but keep autotuning all XPU configs
+        # (single-config default is only measured on CUDA).
+        return configs
 
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta

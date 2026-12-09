@@ -659,3 +659,9 @@ def patch_custom_fallback_pass(predicate: Callable[[torch.fx.Node], bool]) -> co
 
 
     return config.patch(post_grad_custom_pre_pass=Pass())
+
+
+def dynamic_1d_pointwise_skips_autotune(device: str, dynamic: bool) -> bool:
+    """True when a dynamic 1D pointwise kernel has one default config (CUDA non-ROCm)."""
+    # See PointwiseHeuristic._dynamic_1d_configs.
+    return dynamic and device == "cuda" and torch.version.hip is None
