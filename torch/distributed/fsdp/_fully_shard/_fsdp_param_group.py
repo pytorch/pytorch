@@ -220,7 +220,7 @@ class AllReduceState(NamedTuple):
     # physical block before this layer's AR or hook finishes under slow AR,
     # causing gradient aliasing. See PR #140044, PR #180900.
     all_reduce_input: torch.Tensor
-    event: torch.Event | None  # all-reduce event
+    event: torch.Event | None  # post-reduce event, after the last read of the input
 
 
 class FSDPParamGroup:
@@ -352,6 +352,11 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
+        # Storages handed over as sharded gradients that already have a free
+        # finalizer, so a reused comm output buffer does not get one per step
+        self._guarded_storages: weakref.WeakSet[torch.UntypedStorage] = (
+            weakref.WeakSet()
+        )
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -831,7 +836,7 @@ class FSDPParamGroup:
                     post_reduce_stream,
                     self._post_reduce_event,
                     all_reduce_input,
-                    all_reduce_event,
+                    _,
                     self._partial_reduce_output,
                 ) = foreach_reduce(
                     fsdp_params_with_grad,
@@ -908,13 +913,10 @@ class FSDPParamGroup:
                         self._post_reduce_event
                     )
                 if all_reduce_input is not None:
-                    if self.device.type != "cpu":
-                        if all_reduce_event is None:
-                            raise AssertionError(
-                                "Expected all_reduce_event to be set for non-CPU device"
-                            )
+                    # Not the all-reduce event: the post-reduce ops (postdivide,
+                    # cast, accumulation, offload, hooks) read the input after it
                     self._all_reduce_state = AllReduceState(
-                        all_reduce_input, all_reduce_event
+                        all_reduce_input, self._post_reduce_event
                     )
 
     def finalize_backward(self):
@@ -1099,15 +1101,17 @@ class FSDPParamGroup:
         # runs just before its free, so use it to make the allocation streams
         # wait on the freeing stream: the reduce-scatter stream for views of the
         # reduce-scatter output, the post-reduce stream for cast or copied grads.
-        storages: dict[int, torch.UntypedStorage] = {}
+        storages: list[torch.UntypedStorage] = []
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
             if grad is None:
                 continue
             local_grad = grad._local_tensor if isinstance(grad, DTensor) else grad
-            if local_grad.device.type != "cpu":
-                storage = local_grad.untyped_storage()
-                storages[storage.data_ptr()] = storage
+            storage = local_grad.untyped_storage()
+            if local_grad.is_cpu or storage in self._guarded_storages:
+                continue
+            self._guarded_storages.add(storage)
+            storages.append(storage)
         if not storages:
             return
         allocation_streams = tuple(
@@ -1122,13 +1126,13 @@ class FSDPParamGroup:
             for stream in allocation_streams:
                 stream.wait_stream(freeing_stream)
 
-        for storage in storages.values():
+        for storage in storages:
             weakref.finalize(storage, wait_for_freeing_stream).atexit = False
 
     def _release_all_reduce_state(self) -> None:
         # The all-reduce input is allocated on the reduce-scatter stream (or, for
-        # a reused single-rank input, the current stream) and last read on the
-        # all-reduce stream. Order both possible allocation streams behind that
+        # a reused single-rank input, the current stream) and last read by the
+        # post-reduce ops. Order both possible allocation streams behind that
         # read before dropping the reference: reuse goes through the allocation
         # stream, and so does the sync before a release of the freed block.
         all_reduce_state = self._all_reduce_state
