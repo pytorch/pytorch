@@ -32,11 +32,57 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 namespace at {
 
 class Tensor;
+
+namespace native::xnnpack::internal {
+TORCH_API void register_backend();
+} // namespace native::xnnpack::internal
+
+// Note [Scoped deterministic algorithms]
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Context::setDeterministicAlgorithms changes the process-wide default, not
+// an active override. Overrides are per OS thread and propagate through
+// ThreadLocalState: autograd engine threads inherit the override of the thread
+// calling backward(), and at::launch tasks inherit the launching thread's
+// override. If a node recorded a forward override, the eager engine runs it
+// under the stricter of that override and the backward caller's effective
+// policy: error takes precedence over warn-only, then disabled. Nodes created
+// without an override, and leaf gradient accumulators (shared across
+// forwards), use the policy of the thread calling backward(). New Python
+// threads and at::parallel_for workers do not inherit overrides; read the
+// setting before entering a parallel region.
+struct DeterministicAlgorithmsSetting {
+  bool enabled;
+  bool warn_only;
+};
+
+// An absent override contributes no constraint; if both are absent, the
+// merged policy must still fall back to the caller's setting.
+inline std::optional<DeterministicAlgorithmsSetting>
+stricterDeterministicOverride(
+    std::optional<DeterministicAlgorithmsSetting> a,
+    std::optional<DeterministicAlgorithmsSetting> b) {
+  if (!b) {
+    return a;
+  }
+  if (!a || !a->enabled) {
+    return b;
+  }
+  if (!b->enabled) {
+    return a;
+  }
+  return DeterministicAlgorithmsSetting{true, a->warn_only && b->warn_only};
+}
+
+TORCH_API std::optional<DeterministicAlgorithmsSetting>
+getDeterministicAlgorithmsOverride();
+TORCH_API void setDeterministicAlgorithmsOverride(
+    std::optional<DeterministicAlgorithmsSetting> setting);
 
 enum class TORCH_API Float32MatmulPrecision { HIGHEST, HIGH, MEDIUM };
 
@@ -346,9 +392,16 @@ class TORCH_API Context {
   //      }
   //    }
 
+  //
+  // deterministicAlgorithms() and deterministicAlgorithmsWarnOnly() return the
+  // current thread's override when one is set (see
+  // Note [Scoped deterministic algorithms]), otherwise the process-wide default
+  // that setDeterministicAlgorithms sets.
   bool deterministicAlgorithms() const;
   bool deterministicAlgorithmsWarnOnly() const;
   void setDeterministicAlgorithms(bool /*b*/, bool /*warn_only*/);
+  bool deterministicAlgorithmsDefault() const;
+  bool deterministicAlgorithmsWarnOnlyDefault() const;
   bool deterministicFillUninitializedMemory() const;
   void setDeterministicFillUninitializedMemory(bool /*b*/);
 
@@ -401,6 +454,10 @@ class TORCH_API Context {
   void setAllowTF32CuBLAS(bool /*b*/);
   Float32MatmulPrecision float32MatmulPrecision() const;
   Float32Precision float32Precision(Float32Backend backend, Float32Op op) const;
+  // The setting as stored, before inheritance is resolved (may be NONE or
+  // DEFAULT), so that it can be saved and restored exactly.
+  Float32Precision rawFloat32Precision(Float32Backend backend, Float32Op op)
+      const;
   CuBLASReductionOption allowFP16ReductionCuBLAS() const;
   void setAllowFP16ReductionCuBLAS(
       bool allow_reduced_precision,
@@ -412,6 +469,9 @@ class TORCH_API Context {
   bool allowFP16AccumulationCuBLAS() const;
   void setAllowFP16AccumulationCuBLAS(bool /*b*/);
   bool rocmAllowGroupGemmCk() const;
+  // ROCM_ALLOW_GROUP_GEMM_CK_TILE: true forces CK-tile grouped GEMM, false
+  // disables it, nullopt (unset) lets a heuristic pick per call.
+  std::optional<bool> rocmAllowGroupGemmCkTile() const;
   bool preferCublasltGroupedGemm() const;
   void setPreferCublasltGroupedGemm(bool /*b*/);
 
@@ -454,6 +514,17 @@ class TORCH_API Context {
   void unsetDefaultMobileCPUAllocator();
   bool allowFP16ReductionCPU() const;
   void setAllowFP16ReductionCPU(bool /*b*/);
+  // Gates the native-AOT DispatchStubs consulted by generated structured
+  // wrappers (see NativeAotStubs.h). Off means stock kernels even with an
+  // AOT kernel library loaded, e.g. for reference computations.
+  bool allowNativeAot() const;
+  void setAllowNativeAot(bool /*b*/);
+  // Ops whose declaration is UNCONDITIONAL read this instead: their AOT
+  // kernels are the implementation, so allowNativeAot must not mask them.
+  // Default false; torch._native._unconditional_masked() is the only caller
+  // that flips it, so a numerics test can obtain stock aten values.
+  bool maskUnconditionalNativeAot() const;
+  void setMaskUnconditionalNativeAot(bool /*b*/);
 
   // Preserved for BC
   void lazyInitCUDA() {
@@ -552,6 +623,8 @@ class TORCH_API Context {
   std::atomic<at::QEngine> quantized_engine = at::QEngine::NoQEngine;
   std::optional<bool> enable_sparse_tensor_invariant_checks = std::nullopt;
   bool allow_fp16_reduction_cpu = false;
+  bool allow_native_aot = true;
+  bool mask_unconditional_native_aot = false;
 
   using Key = std::pair<Float32Backend, Float32Op>;
   std::unordered_map<Key, Float32Precision, c10::hash<Key>> fp32_precision = {

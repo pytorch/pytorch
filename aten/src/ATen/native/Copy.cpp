@@ -5,17 +5,23 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/TensorSubclassLikeUtils.h>
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/native/quantized/Copy.h>
 #include <ATen/native/mps/Copy.h>
 #include <ATen/native/vulkan/ops/Copy.h>
+#include <ATen/native/ForeachUtils.h>
+#include <ATen/native/Resize.h>
 #include <ATen/native/TensorShape.h>
 #include <ATen/quantized/Quantizer.h>
 #include <ATen/vulkan/Context.h>
 #include <ATen/metal/Context.h>
 #include <ATen/Parallel.h>
 #include <c10/util/irange.h>
+
+#include <cstring>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -26,9 +32,9 @@
 #include <ATen/ops/_propagate_xla_data_native.h>
 #include <ATen/ops/copy.h>
 #include <ATen/ops/copy_native.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/_foreach_copy.h>
 #include <ATen/ops/_foreach_copy_native.h>
-#include <ATen/ops/empty.h>
 #include <ATen/ops/empty_strided.h>
 #include <ATen/ops/expand_copy.h>
 #endif
@@ -44,6 +50,13 @@ namespace {
 
 using namespace at;
 
+bool has_same_dense_layout(const Tensor& self, const Tensor& src) {
+  return self.sizes().equals(src.sizes()) &&
+      ((self.is_contiguous() && src.is_contiguous()) ||
+       (self.is_non_overlapping_and_dense() &&
+        self.strides().equals(src.strides())));
+}
+
 bool copy_transpose_valid(const Tensor& self, const Tensor& src) {
   const int MIN_SZ = 60 * 60;
   return self.is_contiguous() && src.numel() != 0 && src.dim() == 2 &&
@@ -56,18 +69,10 @@ bool copy_transpose_valid(const Tensor& self, const Tensor& src) {
       self.numel() >= MIN_SZ;
 }
 
-#if !defined(C10_MOBILE)
 #define _AT_DISPATCH_CP_TYPES(TYPE, NAME, ...)                              \
         AT_DISPATCH_V2(                             \
             TYPE, NAME, AT_WRAP(__VA_ARGS__), kComplexHalf, kBComplex32, kHalf, kBool, kBFloat16, \
             AT_EXPAND(AT_FLOAT8_TYPES), AT_EXPAND(AT_ALL_TYPES_AND_COMPLEX), AT_EXPAND(AT_BAREBONES_UNSIGNED_TYPES))
-#else
-#define _AT_DISPATCH_CP_TYPES(TYPE, NAME, ...)     \
-        AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND5(    \
-            kComplexHalf, kBComplex32, kHalf,      \
-            kBool, kBFloat16, TYPE, NAME,          \
-            __VA_ARGS__)
-#endif
 
 // special case copy where tensor is contiguous and src is a transposed matrix
 // This can be generalized to most copies, but it's trickier
@@ -80,7 +85,6 @@ void copy_same_type_transpose_(Tensor& self, const Tensor& src) {
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers)
     BLOCK_SZ = 60;
   }
-  Tensor buf = empty({BLOCK_SZ, BLOCK_SZ}, self.options());
 
   // The code below is implemented with the assumption that sizes are equal
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(self.sizes().equals(src.sizes()));
@@ -88,12 +92,21 @@ void copy_same_type_transpose_(Tensor& self, const Tensor& src) {
   _AT_DISPATCH_CP_TYPES(self.scalar_type(), "copy_", [&] {
     const scalar_t* sp = src.const_data_ptr<scalar_t>();
     scalar_t* rp = self.data_ptr<scalar_t>();
-    scalar_t* bp = buf.data_ptr<scalar_t>();
 
     int64_t NR = src.size(0);
     int64_t NC = src.size(1);
-    for (int64_t R = 0; R < NR; R += BLOCK_SZ) {
-      for (int64_t C = 0; C < NC; C += BLOCK_SZ) {
+    // Blocks write disjoint parts of self, so threads can take ranges of them
+    // (in row-major block order); each range needs its own buffer.
+    int64_t row_blocks = (NR + BLOCK_SZ - 1) / BLOCK_SZ;
+    int64_t col_blocks = (NC + BLOCK_SZ - 1) / BLOCK_SZ;
+    int64_t grain_size =
+        std::max<int64_t>(1, at::internal::GRAIN_SIZE / (BLOCK_SZ * BLOCK_SZ));
+    at::parallel_for(0, row_blocks * col_blocks, grain_size, [&](int64_t first, int64_t last) {
+      auto buf = std::make_unique<scalar_t[]>(BLOCK_SZ * BLOCK_SZ);
+      scalar_t* bp = buf.get();
+      for (const auto b : c10::irange(first, last)) {
+        int64_t R = b / col_blocks * BLOCK_SZ;
+        int64_t C = b % col_blocks * BLOCK_SZ;
         const scalar_t* spo = sp + R + C * NR;
         scalar_t* rpo = rp + C + R * NC;
 
@@ -122,7 +135,7 @@ void copy_same_type_transpose_(Tensor& self, const Tensor& src) {
           memcpy(rpo + r * NC, bp + r * BLOCK_SZ, nc * sizeof(scalar_t));
         }
       }
-    }
+    });
   });
 }
 
@@ -136,6 +149,32 @@ bool is_supported_device(Device device) {
 } // namespace
 
 namespace at::native {
+
+// Shell dtypes have no defined value conversion. Rejecting casts on the host
+// keeps every backend consistent with tracing; on CUDA they would otherwise
+// device-assert in the dynamic-cast kernel.
+void check_shell_dtype_cast(ScalarType src, ScalarType dst) {
+  if (dst == src || !(isShellType(dst) || isShellType(src))) {
+    return;
+  }
+  if (dst == ScalarType::Float4_e2m1fn_x2 ||
+      src == ScalarType::Float4_e2m1fn_x2) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false,
+        "Casting from ", src, " to ", dst, " is not supported. "
+        "torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no "
+        "elementwise conversion. To decode, use .view(torch.uint8) and unpack "
+        "the nibbles (low 4 bits are the first element, high 4 bits the "
+        "second); to encode, pack fp4 codes into torch.uint8 and "
+        ".view(torch.float4_e2m1fn_x2).");
+  }
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      false,
+      "Casting from ", src, " to ", dst, " is not supported: ",
+      isShellType(src) ? src : dst,
+      " is a shell dtype with no defined conversions. Use .view() to "
+      "reinterpret the bytes as a same-size integer dtype instead.");
+}
 
 static Tensor & copy_impl(Tensor & self, const Tensor & src, bool non_blocking) {
   // TODO: this should be handled during dispatch, but that's missing...
@@ -152,11 +191,9 @@ static Tensor & copy_impl(Tensor & self, const Tensor & src, bool non_blocking) 
   // https://github.com/pytorch/pytorch/issues/88543
   #ifdef USE_FBGEMM
     if (((self.dtype() == at::kFloat && src.dtype() == at::kHalf) ||
-         (self.dtype() == at::kHalf && src.dtype() == at::kFloat)) &&
+        (self.dtype() == at::kHalf && src.dtype() == at::kFloat)) &&
         (self.device().is_cpu() && src.device().is_cpu()) &&
-        ((self.is_contiguous() && src.is_contiguous()) ||
-         (self.is_non_overlapping_and_dense() && self.strides() == src.strides())) &&
-        (self.sizes() == src.sizes())) {
+        has_same_dense_layout(self, src)) {
       if (src.dtype() == at::kFloat && self.dtype() == at::kHalf) {
         auto* output_ptr =
             reinterpret_cast<fbgemm::float16*>(self.data_ptr<at::Half>());
@@ -198,6 +235,10 @@ static Tensor & copy_impl(Tensor & self, const Tensor & src, bool non_blocking) 
   if (self.is_same(src)) {
     return self;
   }
+
+  // Checked for every device, including meta and out-of-tree backends, so
+  // eager and FakeTensor tracing reject the same casts.
+  check_shell_dtype_cast(src.scalar_type(), self.scalar_type());
 
   // Copies into meta self are OK and just ignored (similar to inplace)
   if (self.is_meta()) {
@@ -255,8 +296,9 @@ static Tensor & copy_impl(Tensor & self, const Tensor & src, bool non_blocking) 
   }
 
   // Exit early if self and src are views of the same data
+  const bool is_alias = self.is_alias_of(src);
   const bool is_same_data = (
-      self.is_alias_of(src) &&
+      is_alias &&
       self.storage_offset() == src.storage_offset() &&
       self.strides().equals(src.strides()) &&
       self.sizes().equals(src.sizes()) &&
@@ -268,6 +310,25 @@ static Tensor & copy_impl(Tensor & self, const Tensor & src, bool non_blocking) 
     return self;
   }
 
+  // The typed bool copy kernel canonicalizes non-standard true values, and
+  // TensorIterator parallelizes copies at or above GRAIN_SIZE.
+  if (self.numel() < at::internal::GRAIN_SIZE &&
+      self.scalar_type() == src.scalar_type() &&
+      self.scalar_type() != at::kBool &&
+      self.device().is_cpu() && src.device().is_cpu() &&
+      !self.is_quantized() &&
+      self.is_conj() == src.is_conj() &&
+      self.is_neg() == src.is_neg() &&
+      !is_alias &&
+      has_same_dense_layout(self, src)) {
+    if (self.numel() > 0) {
+      std::memcpy(
+          self.data_ptr(),
+          src.const_data_ptr(),
+          static_cast<size_t>(self.numel()) * self.itemsize());
+    }
+    return self;
+  }
 
   auto iter = TensorIteratorConfig()
     .add_output(self)
@@ -336,7 +397,45 @@ Tensor copy(const Tensor& self, const Tensor& src, bool non_blocking) {
   return r;
 }
 
+Tensor& copy_out(const Tensor& self, const Tensor& src, bool non_blocking, Tensor& out) {
+  // Functional copy() starts from clone_preserve_strides(self), which clones
+  // all of self's storage. out= discards the result's strides and the copy
+  // overwrites every element, so only self's sizes, dtype and device matter.
+  // Quantized self keeps copy(): copy_() into an empty quantized tensor would
+  // not get self's quantizer.
+  const bool dense = !areAnyTensorSubclassLike({self, src, out}) &&
+      self.layout() == kStrided && src.layout() == kStrided && out.layout() == kStrided &&
+      !self.is_nested() && !src.is_nested() && !out.is_nested() &&
+      (self.device().is_cpu() || self.device().is_cuda()) &&
+      !self.is_quantized() && !isShellType(self.scalar_type());
+  // get_overlap_status() compares storages, not addresses. Separate storages
+  // can share memory (e.g. two from_file(shared=True) mappings of one file),
+  // but every in-tree way to create them makes the storage non-resizable, so
+  // resizable() is a conservative proxy for ruling that out.
+  if (dense &&
+      self.device() == src.device() && self.device() == out.device() &&
+      self.scalar_type() == src.scalar_type() &&
+      self.scalar_type() == out.scalar_type() &&
+      self.sizes().equals(src.sizes()) && self.sizes().equals(out.sizes()) &&
+      src.storage().resizable() && out.storage().resizable() &&
+      at::get_overlap_status(src, out) == at::MemOverlapStatus::No) {
+    return out.copy_(src, non_blocking);
+  }
+
+  auto result = dense ? at::empty(self.sizes(), self.options()).copy_(src, non_blocking)
+                      : at::copy(self, src, non_blocking);
+  // Same as resize_out_helper and copy_arg in
+  // aten/src/ATen/templates/CompositeViewCopyKernels.cpp.
+  resize_output(out, result.sizes());
+  TORCH_CHECK(result.dtype() == out.dtype(),
+      "Expected out tensor to have dtype ", result.dtype(), ", but got ", out.dtype(), " instead");
+  TORCH_CHECK(result.device() == out.device(),
+      "Expected out tensor to have device ", result.device(), ", but got ", out.device(), " instead");
+  return out.copy_(result);
+}
+
 ::std::vector<at::Tensor> _foreach_copy(at::TensorList self, at::TensorList src, bool non_blocking) {
+  check_foreach_api_restrictions(self, src);
   std::vector<at::Tensor> outs;
   outs.reserve(self.size());
   // This is a very slow implementation, but needs to directly call the copy() kernel above to handle

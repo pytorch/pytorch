@@ -18,7 +18,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrderEntry
 from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
@@ -33,13 +33,90 @@ from torch.distributed.tensor._ops._view_ops import (
 )
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.distributed.tensor.placement_types import _StridedShard, Placement
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipGPUIf,
+)
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    subtest,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
     LocalDTensorContinuousTestBase,
+    make_full_tensor,
+    patched_distribute_tensor,
 )
 from torch.utils import _pytree as pytree
+
+
+aten = torch.ops.aten
+
+
+class DTensorInplaceViewTest(DTensorContinuousTestBase):
+    world_size = 4
+
+    @skipGPUIf(torch.accelerator.device_count() < 4, "requires four devices")
+    @parametrize(
+        "op,shape,args,placement",
+        [
+            subtest((aten.squeeze_.default, (4, 1), (), Shard(0)), name="squeeze"),
+            subtest((aten.squeeze_.dim, (4, 1), (1,), Shard(0)), name="squeeze_dim"),
+            subtest((aten.squeeze_.dims, (4, 1), ((1,),), Shard(0)), name="dims"),
+            subtest((aten.squeeze_.dim, (0, 1), (1,), Shard(0)), name="empty"),
+            subtest((aten.squeeze_.default, (0, 1, 4), (), Shard(0)), name="zero_size"),
+            subtest((aten.squeeze_.dim, (4, 2), (1,), Shard(0)), name="noop"),
+            subtest((aten.t_.default, (3, 3), (), Replicate()), name="square_t"),
+            subtest((aten.t_.default, (2, 3), (), Replicate()), name="rectangular_t"),
+        ],
+    )
+    def test_metadata(self, device, op, shape, args, placement):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        inp = torch.arange(math.prod(shape), device=mesh.device_type).reshape(shape)
+        dt = distribute_tensor(inp, mesh, [placement]).clone()
+        other = dt.clone()
+        self.assertIs(dt._spec, other._spec)
+        old_meta = dt._spec.tensor_meta
+        expected = op(inp.clone(), *args)
+        with CommDebugMode() as comm:
+            result = op(dt, *args)
+        self.assertIs(result, dt)
+        self.assertEqual(comm.get_total_counts(), 0)
+        self.assertEqual(dt.shape, expected.shape)
+        self.assertEqual(dt.stride(), expected.stride())
+        self.assertEqual(dt._spec.shape, expected.shape)
+        self.assertEqual(dt._spec.stride, expected.stride())
+        self.assertEqual(dt.placements, (placement,))
+        self.assertEqual(dt.full_tensor(), expected)
+        self.assertEqual(other._spec.tensor_meta, old_meta)
+        self.assertEqual(other.full_tensor(), inp)
+        self.assertEqual((dt + 1).full_tensor(), expected + 1)
+
+    @skipGPUIf(torch.accelerator.device_count() < 4, "requires four devices")
+    def test_shard_order(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (2, 2))
+        inp = torch.arange(8, device=mesh.device_type).reshape(8, 1)
+        order = (ShardOrderEntry(0, (1, 0)),)
+        dt = patched_distribute_tensor(inp, mesh, [Shard(0), Shard(0)], order)
+        # The shard-order helper infers the wrapper's shape from the local tensor.
+        dt = DTensor(dt.to_local(), dt._spec, requires_grad=False)
+        old_spec = dt._spec
+        old_meta = old_spec.tensor_meta
+        with CommDebugMode() as comm:
+            result = dt.squeeze_(1)
+        self.assertIs(result, dt)
+        self.assertEqual(comm.get_total_counts(), 0)
+        self.assertEqual(dt.shape, (8,))
+        self.assertEqual(dt.stride(), (1,))
+        self.assertEqual(dt._spec.shard_order, order)
+        self.assertEqual(old_spec.tensor_meta, old_meta)
+        self.assertEqual(make_full_tensor(dt), inp.squeeze(1))
+
+
+instantiate_device_type_tests(DTensorInplaceViewTest, globals())
 
 
 class TestViewOps(DTensorContinuousTestBase):
@@ -291,6 +368,45 @@ class TestViewOps(DTensorContinuousTestBase):
         )
         self.assertEqual(input_tgt, [Replicate()])
         self.assertEqual(output, [Replicate()])
+
+    def test_broadcast_dim_shard_falls_back_to_replicate(self):
+        rule = dim_maps[torch.broadcast_to](torch.empty(3, 1), (2, 3, 4))
+        for src, mesh_sizes, expected_tgt, expected_out in (
+            ([Shard(1)], (2,), [Replicate()], [Replicate()]),
+            ([Shard(0)], (2,), [Shard(0)], [Shard(1)]),
+            (
+                [Shard(0), Shard(1)],
+                (2, 2),
+                [Shard(0), Replicate()],
+                [Shard(1), Replicate()],
+            ),
+        ):
+            with self.subTest(src=src):
+                input_tgt, output = propagate_shape_and_sharding(
+                    src, (3, 1), rule, mesh_sizes
+                )
+                self.assertEqual(input_tgt, expected_tgt)
+                self.assertEqual(output, expected_out)
+
+    def test_expand_shard_on_broadcast_dim(self):
+        x = torch.arange(3.0, device=self.device_type).reshape(3, 1)
+        ops = {
+            "expand": lambda t: t.expand(3, 4),
+            "expand_copy": lambda t: torch.ops.aten.expand_copy.default(t, [3, 4]),
+            "broadcast_to": lambda t: torch.broadcast_to(t, (2, 3, 4)),
+        }
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        for name, op in ops.items():
+            with self.subTest(op=name):
+                result = op(distribute_tensor(x, mesh, [Shard(1)]))
+                self.assertEqual(result.placements, (Replicate(),))
+                self.assertEqual(result.full_tensor(), op(x))
+
+        mesh_2d = init_device_mesh(self.device_type, (self.world_size // 2, 2))
+        x = torch.arange(6.0, device=self.device_type).reshape(6, 1)
+        result = distribute_tensor(x, mesh_2d, [Shard(0), Shard(1)]).expand(6, 4)
+        self.assertEqual(result.placements, (Shard(0), Replicate()))
+        self.assertEqual(result.full_tensor(), x.expand(6, 4))
 
     def test_double_shard_split_validation(self):
         """[Shard(0), Shard(0)] through Split correctly validates divisibility."""
@@ -686,6 +802,78 @@ class TestViewOps(DTensorContinuousTestBase):
         result_pmax = torch.view_as_complex(inp_dt_pmax)
         # P(max) should NOT propagate - output should be Replicate
         self.assertIsInstance(result_pmax.placements[0], Replicate)
+
+    def test_view_groups_empty(self):
+        # The grouping loop matches running products of sizes; a zero-size dim
+        # used to make it loop forever (e.g. (6, 0) -> (0, 2, 3)) or divide by
+        # zero (e.g. (2, 0, 4) -> (4, 0)).
+        shapes = [
+            (0,), (0, 4), (4, 0), (2, 0), (6, 0), (0, 2, 3), (2, 0, 4),
+            (0, 2, 2), (3, 0, 2), (0, 1), (1, 0), (2, 3, 0),
+        ]  # fmt: skip
+        for from_size, to_size in itertools.product(shapes, shapes):
+            dim_map = view_groups(from_size, to_size)
+            self.assertEqual(len(dim_map), len(to_size))
+        # Leading dims that match are forwarded, the rest form one group.
+        self.assertEqual(
+            view_groups([4, 0, 2], [4, 2, 0]),
+            (
+                InputDim(0),
+                Split(InputDim(2), (2, 0), 0),
+                Split(InputDim(2), (2, 0), 1),
+            ),
+        )
+
+    def test_dtensor_view_empty(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        for from_size, to_size in [
+            ((0,), (0, 4)),
+            ((0, 4), (-1,)),
+            ((6, 0), (0, 2, 3)),
+            ((2, 0, 4), (4, 0)),
+            ((0, 4), (0, 2, 2)),
+        ]:
+            full = torch.empty(from_size, device=self.device_type)
+            expected = full.view(to_size)
+            dt = distribute_tensor(full, mesh, [Replicate()])
+            for op in (torch.Tensor.view, torch.Tensor.reshape):
+                out = op(dt, to_size)
+                self.assertEqual(out.placements, (Replicate(),))
+                self.assertEqual(out.full_tensor(), expected)
+            for placement in [Replicate()] + [Shard(d) for d in range(len(from_size))]:
+                dt = distribute_tensor(full, mesh, [placement])
+                out = torch.ops.aten.view_copy(dt, to_size)
+                self.assertEqual(out.full_tensor(), expected)
+                # A strict view of a shard it cannot keep raises (it used to
+                # hang or divide by zero before reaching placements).
+                for op in (torch.Tensor.view, torch.Tensor.reshape):
+                    try:
+                        out = op(dt, to_size)
+                    except RuntimeError as e:
+                        self.assertRegex(str(e), "redistribut|unevenly sharded")
+                    else:
+                        self.assertEqual(out.full_tensor(), expected)
+
+    def test_dtensor_view_empty_keeps_shard(self):
+        # Empty shapes the grouping loop handles keep its dim map, so a shard
+        # on a dim that maps one-to-one stays put with no communication.
+        mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        full = torch.empty(6, 0, 4, device=self.device_type)
+        expected = full.view(2, 3, 0, 4)
+        for mesh, placements, out_placements in [
+            (mesh_1d, [Shard(2)], (Shard(3),)),
+            (mesh_2d, [Shard(0), Replicate()], (Shard(0), Replicate())),
+            (mesh_2d, [Replicate(), Shard(2)], (Replicate(), Shard(3))),
+            (mesh_2d, [Shard(0), Shard(2)], (Shard(0), Shard(3))),
+        ]:
+            dt = distribute_tensor(full, mesh, placements)
+            for op in (torch.Tensor.view, torch.Tensor.reshape):
+                with CommDebugMode() as comm_mode:
+                    out = op(dt, (2, 3, 0, 4))
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, out_placements)
+                self.assertEqual(out.full_tensor(), expected)
 
     def test_dtensor_view_op_uneven(self):
         """
@@ -2399,11 +2587,10 @@ class TestViewOps(DTensorContinuousTestBase):
             self.assertEqual(r.full_tensor(), e)
 
     def test_flatten_then_unbind_on_strided_shard_dim(self):
-        """Verify _StridedShard is detected by unbind on the shard dim.
+        """Unbinding on a _StridedShard dim raises.
 
-        gen_unbind_strategy uses is_tensor_dim_sharded which calls is_shard(),
-        missing _StridedShard. Unbinding on a _StridedShard dim should raise
-        RuntimeError (same as unbinding on a regular Shard dim).
+        Redistributing would turn the view operation into a copy, so callers
+        must redistribute explicitly before unbinding.
         """
         mesh = init_device_mesh(self.device_type, (self.world_size,))
         shape = (2, self.world_size * 2, 3)
@@ -2414,9 +2601,14 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertIsInstance(dt_flat.placements[0], _StridedShard)
         self.assertEqual(dt_flat.placements[0].dim, 0)
 
-        # unbind on the _StridedShard dim (dim 0) — should raise
-        with self.assertRaises(RuntimeError):
-            torch.unbind(dt_flat, dim=0)
+        with CommDebugMode() as comm_mode:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Attempted to unbind along the sharded dimension 0. "
+                "Please redistribute the input explicitly before unbinding.",
+            ):
+                torch.unbind(dt_flat, dim=0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
 
     def test_flatten_then_add_strided_shard_inputs(self):
         """Verify _StridedShard is treated as shard in placement merge.
@@ -2511,6 +2703,36 @@ class TestViewOps(DTensorContinuousTestBase):
 
         with self.assertRaisesRegex(RuntimeError, "Sharding propagation failed"):
             dtensor_x.view(-1, 8)
+
+    def test_transpose_0d(self):
+        # ATen accepts dims 0 / -1 for a 0-d tensor (the transpose is the
+        # identity); the DTensor dim map used to index an empty dim list.
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.tensor(3.0, device=self.device_type)
+        dx = distribute_tensor(x, mesh, [Replicate()])
+        for fn in (
+            lambda t: t.transpose(0, -1),
+            lambda t: torch.transpose_copy(t, -1, 0),
+            lambda t: torch.ops.aten.transpose.int(t, 0, 0),
+        ):
+            out = fn(dx)
+            self.assertEqual(out.placements, (Replicate(),))
+            self.assertEqual(out.full_tensor(), fn(x))
+
+    def test_transpose_copy(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.randn(6, 12, device=self.device_type)
+        for placement, expected in (
+            (Shard(0), Shard(1)),
+            (Shard(1), Shard(0)),
+            (Replicate(), Replicate()),
+        ):
+            dx = distribute_tensor(x, mesh, [placement])
+            with CommDebugMode() as comm_mode:
+                out = torch.transpose_copy(dx, 0, 1)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(out.placements, (expected,))
+            self.assertEqual(out.full_tensor(), torch.transpose_copy(x, 0, 1))
 
     def test_squeeze_(self):
         mesh_2d = init_device_mesh(self.device_type, (3, 2), mesh_dim_names=("a", "b"))
@@ -2732,6 +2954,40 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result3.shape, torch.Size([2, self.world_size // 2]))
         self.assertEqual(result3.placements, (Shard(0), Shard(1)))
         self.assertEqual(result3.full_tensor(), x3.squeeze(0))
+
+    def test_squeeze_dim_map_keeps_zero_size_dims(self):
+        squeeze = dim_maps[torch.squeeze]
+        x = torch.empty(1, 0, 0, 6)
+        self.assertEqual(squeeze(x), tuple(map(InputDim, (1, 2, 3))))
+        self.assertEqual(squeeze(x, 1), tuple(map(InputDim, range(4))))
+        self.assertEqual(squeeze(x, (0, 1)), tuple(map(InputDim, (1, 2, 3))))
+
+    @parametrize(
+        "shape,shard_dim,dims,expected_dim",
+        [
+            subtest(((1, 0, 0, 6), 3, None, 2), name="all"),
+            subtest(((1, 0, 0, 6), 3, 1, 3), name="zero_dim"),
+            subtest(((1, 0, 0, 6), 3, (0, 1), 2), name="dims"),
+            subtest(((1, 0, 6), 1, None, 0), name="shard_zero"),
+            subtest(((0, 1, 6), 2, None, 1), name="zero_one"),
+            subtest(((1, 6, 1, 6), 3, None, 1), name="no_zero"),
+        ],
+    )
+    def test_squeeze_zero_size_dims(self, shape, shard_dim, dims, expected_dim):
+        # eager squeeze only removes size-1 dims, size-0 dims keep their shard
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.arange(math.prod(shape), device=self.device_type).reshape(shape)
+        args = () if dims is None else (dims,)
+        result = distribute_tensor(x, mesh, [Shard(shard_dim)]).squeeze(*args)
+        self.assertEqual(result.placements, (Shard(expected_dim),))
+        self.assertEqual(result.full_tensor(), x.squeeze(*args))
+
+    def test_squeeze_zero_size_dims_2d_mesh(self):
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        x = torch.empty(1, 0, 0, 6, device=self.device_type)
+        result = distribute_tensor(x, mesh, [Shard(3), Shard(2)]).squeeze()
+        self.assertEqual(result.placements, (Shard(2), Shard(1)))
+        self.assertEqual(result.full_tensor(), x.squeeze())
 
     def test_storage_offset_slice(self):
         """
@@ -3147,6 +3403,7 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
 
+instantiate_parametrized_tests(TestViewOps)
 TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     TestViewOps,
     skipped_tests=[

@@ -20,6 +20,10 @@ from torch._inductor.runtime.hints import TileHint, TRITON_MAX_BLOCK
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from triton import Config
+else:
+    from torch._inductor.runtime.triton_compat import Config
+
 
 # ----------------------------------------------------------------------
 # Default (CUDA) pointwise heuristic
@@ -42,6 +46,11 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
         if n == 1:
+            if inductor_meta.get("tma_variant"):
+                # 1D bulk TMA copies prefer a wider block with 2 warps on sm90+ (#187175);
+                # triton_config raises blocks of 128+ elements to 4 warps (#97950).
+                xblock = min(2 * bs, size_hints["x"])
+                return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
             return self._configs_1d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
@@ -54,7 +63,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 tile_hint,
                 inductor_meta,
             )
-        if n == 3:
+        if n >= 3:
             return self._configs_3d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
@@ -202,7 +211,7 @@ class XPUPointwiseHeuristic(PointwiseHeuristic):
         )
         if len(configs) > 1:
             configs.append(
-                # intel-xpu-backend-for-triton #5133
+                # intel-xpu-backend-for-triton #5124
                 triton_config_fn(size_hints, 32)
             )
         return configs
