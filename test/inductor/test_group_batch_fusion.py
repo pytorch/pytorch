@@ -20,6 +20,7 @@ from torch._inductor.fx_passes.group_batch_fusion import (
     BatchSubPostGradFusion,
     default_graph_search_options,
 )
+from torch._inductor.fx_passes.pad_mm import _pad_pass_measured
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -1620,16 +1621,72 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(subsets, [2])
         self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
 
+    def _run_batch_linear_lhs_eval(self, module, x, *, shape_padding=True, **cfg):
+        torch._dynamo.reset()
+        counters.clear()
+        with (
+            torch._inductor.config.patch(shape_padding=shape_padding, **cfg),
+            torch.no_grad(),
+        ):
+            expected = module(x)
+            actual, codes = run_and_get_code(torch.compile(module, fullgraph=True), x)
+        self.assertEqual(actual, expected, rtol=2e-2, atol=2e-2)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        return actual, codes[0]
+
     @requires_gpu()
-    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA alignment path")
+    @unittest.skipUnless(
+        _pad_pass_measured(torch.device(GPU_TYPE)), "pad_mm backend alignment path"
+    )
+    @parametrize("bias", [False, True])
+    @parametrize("shape_padding", [True, False])
     @torch._inductor.config.patch(
         freezing=False,
         post_grad_fusion_options={
             "batch_linear_lhs": {"min_fuse_set_size": 2},
         },
     )
-    def test_batch_linear_lhs_gpu_align_and_pad(self):
-        class M(torch.nn.Module):
+    def test_batch_linear_lhs_gpu_align_and_pad(self, bias, shape_padding):
+        """(4, 32) bf16 reorders aligned 32 to offset 0 and pads to 40 when shape_padding=True."""
+
+        class TwoBranchLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.unaligned = torch.nn.Linear(64, 4, bias=bias)
+                self.aligned = torch.nn.Linear(64, 32, bias=bias)
+                self.up = torch.nn.Linear(32, 64, bias=False)
+
+            def forward(self, x):
+                return self.up(self.aligned(x)) + self.unaligned(x).sum(
+                    dim=-1, keepdim=True
+                )
+
+        x = torch.randn(16, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        module = TwoBranchLinear().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        actual, code = self._run_batch_linear_lhs_eval(
+            module, x, shape_padding=shape_padding
+        )
+        self.assertEqual(actual.shape, (16, 64))
+        width = 40 if shape_padding else 36
+        FileCheck().check(f"((16, {width}), ({width}, 1)").check(
+            "reinterpret_tensor(buf"
+        ).check(f"(16, 32), ({width}, 1), 0)").run(code)
+
+    @requires_gpu()
+    @unittest.skipUnless(
+        _pad_pass_measured(torch.device(GPU_TYPE)), "pad_mm backend alignment path"
+    )
+    @torch._inductor.config.patch(
+        freezing=False,
+        shape_padding=True,
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_gpu_align_training_and_edge_cases(self):
+        """Training gradients, tiny-sum skip, reorder-only, 9-sibling pad, and tight byte cap."""
+
+        class TwoBranchLinear(torch.nn.Module):
             def __init__(self, n1, n2, bias=False):
                 super().__init__()
                 self.a = torch.nn.Linear(64, n1, bias=bias)
@@ -1637,70 +1694,37 @@ class TestGroupBatchFusion(TestCase):
                 self.up = torch.nn.Linear(n2, 64, bias=False)
 
             def forward(self, x):
-                y1 = self.a(x)
-                y2 = self.b(x)
-                return self.up(y2) + y1.sum(dim=-1, keepdim=True)
+                return self.up(self.b(x)) + self.a(x).sum(dim=-1, keepdim=True)
 
         x = torch.randn(16, 64, device=GPU_TYPE, dtype=torch.bfloat16)
 
-        # Unaligned first (4, 32) bf16 -> reordered [32, 4], padded to 40, offset 0 for 32.
-        for bias in (False, True):
-            torch._dynamo.reset()
-            counters.clear()
-            mod = M(4, 32, bias=bias).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-            with torch._inductor.config.patch(shape_padding=True), torch.no_grad():
-                ref = mod(x)
-                out, code = run_and_get_code(torch.compile(mod, fullgraph=True), x)
-            self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
-            self.assertEqual(out.shape, (16, 64))
-            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-            FileCheck().check("((16, 40), (40, 1)").check(
-                "reinterpret_tensor(buf"
-            ).check("(16, 32), (40, 1), 0)").run(code[0])
-
-        # With shape_padding=False -> still reorders aligned slice to offset 0, skips pad.
+        # Training fwd+bwd: reordered weights produce matching gradients.
         torch._dynamo.reset()
         counters.clear()
-        mod_np = M(4, 32, bias=False).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-        with torch._inductor.config.patch(shape_padding=False), torch.no_grad():
-            ref_np = mod_np(x)
-            out_np, code_np = run_and_get_code(torch.compile(mod_np, fullgraph=True), x)
-        self.assertEqual(out_np, ref_np, rtol=2e-2, atol=2e-2)
-        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-        FileCheck().check("((16, 36), (36, 1)").check("reinterpret_tensor(buf").check(
-            "(16, 32), (36, 1), 0)"
-        ).run(code_np[0])
-
-        # Training fwd+bwd: verifies reordered weights produce matching gradients.
-        torch._dynamo.reset()
-        counters.clear()
-        mod_tr = M(4, 32, bias=True).to(device=GPU_TYPE, dtype=torch.bfloat16)
-        mod_ref = copy.deepcopy(mod_tr)
-        x_tr = x.clone().requires_grad_(True)
+        train_mod = TwoBranchLinear(4, 32, bias=True).to(
+            device=GPU_TYPE, dtype=torch.bfloat16
+        )
+        ref_mod = copy.deepcopy(train_mod)
+        x_train = x.clone().requires_grad_(True)
         x_ref = x.clone().requires_grad_(True)
-        with torch._inductor.config.patch(shape_padding=True):
-            out_tr = torch.compile(mod_tr, fullgraph=True)(x_tr)
-            out_tr.sum().backward()
-        out_ref = mod_ref(x_ref)
+        out_train = torch.compile(train_mod, fullgraph=True)(x_train)
+        out_train.sum().backward()
+        out_ref = ref_mod(x_ref)
         out_ref.sum().backward()
-        self.assertEqual(out_tr, out_ref, rtol=2e-2, atol=2e-2)
+        self.assertEqual(out_train, out_ref, rtol=2e-2, atol=2e-2)
         self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-        for p_tr, p_ref in zip(mod_tr.parameters(), mod_ref.parameters()):
-            self.assertEqual(p_tr.grad, p_ref.grad, rtol=3e-2, atol=3e-2)
+        for param_train, param_ref in zip(train_mod.parameters(), ref_mod.parameters()):
+            self.assertEqual(param_train.grad, param_ref.grad, rtol=3e-2, atol=3e-2)
 
         # Tiny unaligned sum (1, 1) bf16 stays unpadded (width 2, not bloated to 8).
-        torch._dynamo.reset()
-        counters.clear()
-        mod_tiny = M(1, 1, bias=False).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-        with torch._inductor.config.patch(shape_padding=True), torch.no_grad():
-            ref_t = mod_tiny(x)
-            out_t, code_t = run_and_get_code(torch.compile(mod_tiny, fullgraph=True), x)
-        self.assertEqual(out_t, ref_t, rtol=2e-2, atol=2e-2)
-        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-        FileCheck().check("((16, 2), (2, 1)").run(code_t[0])
+        tiny_mod = (
+            TwoBranchLinear(1, 1).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        )
+        _, tiny_code = self._run_batch_linear_lhs_eval(tiny_mod, x)
+        FileCheck().check("((16, 2), (2, 1)").run(tiny_code)
 
-        # Reorder-only (4, 32, 4) -> total 40 already aligned (pad=0), aligned 32 at offset 0.
-        class M3(torch.nn.Module):
+        # Reorder-only (4, 32, 4) -> total 40 already aligned (pad=0), 32 at offset 0.
+        class ThreeBranchLinear(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.a = torch.nn.Linear(64, 4, bias=False)
@@ -1715,48 +1739,14 @@ class TestGroupBatchFusion(TestCase):
                     + self.c(x).sum(dim=-1, keepdim=True)
                 )
 
-        torch._dynamo.reset()
-        counters.clear()
-        mod3 = M3().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-        with torch._inductor.config.patch(shape_padding=True), torch.no_grad():
-            ref3 = mod3(x)
-            out3, code3 = run_and_get_code(torch.compile(mod3, fullgraph=True), x)
-        self.assertEqual(out3, ref3, rtol=2e-2, atol=2e-2)
-        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        three_mod = ThreeBranchLinear().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        _, three_code = self._run_batch_linear_lhs_eval(three_mod, x)
         FileCheck().check("((16, 40), (40, 1)").check("reinterpret_tensor(buf").check(
             "(16, 32), (40, 1), 0)"
-        ).run(code3[0])
+        ).run(three_code)
 
-        # Shared dim=1 cat consumer feeding a GEMM preserves split_with_sizes + cat
-        # cancellation (both (4, 32, 4) and (3, 32) emit 1 Triton kernel and 1 activation buffer).
-        class M3CatMM(torch.nn.Module):
-            def __init__(self, widths):
-                super().__init__()
-                self.projs = torch.nn.ModuleList(
-                    [torch.nn.Linear(64, w, bias=False) for w in widths]
-                )
-                self.down = torch.nn.Linear(sum(widths), 64, bias=False)
-
-            def forward(self, x):
-                return self.down(torch.cat([p(x) for p in self.projs], dim=1))
-
-        for widths, total_w in (((4, 32, 4), 40), ((3, 32), 35)):
-            torch._dynamo.reset()
-            counters.clear()
-            mod_cat = M3CatMM(widths).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-            with torch._inductor.config.patch(shape_padding=True), torch.no_grad():
-                ref_c = mod_cat(x)
-                out_c, code_c = run_and_get_code(
-                    torch.compile(mod_cat, fullgraph=True), x
-                )
-            self.assertEqual(out_c, ref_c, rtol=2e-2, atol=2e-2)
-            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-            # Only 1 Triton kernel (weight cat) and 1 (16, total_w) buffer: activation cat cancelled.
-            self.assertEqual(code_c[0].count("@triton.jit"), 1)
-            self.assertEqual(code_c[0].count(f"((16, {total_w}), ({total_w}, 1)"), 1)
-
-        # 9-sibling unaligned fusion pads the last slice before cat (keeps 1 fused weight buffer).
-        class M9(torch.nn.Module):
+        # 9-sibling unaligned fusion pads only the last slice (no full (64, 67) copy).
+        class NineBranchLinear(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 widths = [3] + [8] * 8
@@ -1765,68 +1755,87 @@ class TestGroupBatchFusion(TestCase):
                 )
 
             def forward(self, x):
-                return torch.stack([p(x).sum(dim=-1) for p in self.projs])
+                return torch.stack([proj(x).sum(dim=-1) for proj in self.projs])
 
         torch._dynamo.reset()
         counters.clear()
-        mod9 = M9().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-        with torch._inductor.config.patch(shape_padding=True), torch.no_grad():
-            ref9 = mod9(x)
-            out9, code9 = run_and_get_code(torch.compile(mod9, fullgraph=True), x)
-        self.assertEqual(out9, ref9, rtol=5e-2, atol=5e-2)
+        nine_mod = NineBranchLinear().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        with torch.no_grad():
+            expected_nine = nine_mod(x)
+            actual_nine, codes_nine = run_and_get_code(
+                torch.compile(nine_mod, fullgraph=True), x
+            )
+        self.assertEqual(actual_nine, expected_nine, rtol=5e-2, atol=5e-2)
         self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-        # Padded width 67 -> 72; no full (64, 67) intermediate weight copy buffer.
-        FileCheck().check("((16, 72), (72, 1)").run(code9[0])
-        self.assertNotIn("((64, 67),", code9[0])
+        FileCheck().check("((16, 72), (72, 1)").run(codes_nine[0])
+        self.assertNotIn("((64, 67),", codes_nine[0])
 
-        # Tight max_fuse_tensor_bytes drops padding cleanly while keeping fusion & reorder.
-        # Unpadded weights: 64 * (4 + 32) * 2B = 4608B; padded adds 64 * 4 * 2B = 512B -> 5120B.
-        torch._dynamo.reset()
-        counters.clear()
-        mod_cap = M(4, 32, bias=False).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        # Tight byte cap (4608B = exact unpadded weights) drops pad, keeps fusion & reorder.
+        cap_mod = (
+            TwoBranchLinear(4, 32).to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        )
         cap_opts = {
             "batch_linear_lhs": {
                 "min_fuse_set_size": 2,
                 "max_fuse_tensor_bytes_batch_linear_lhs": 4608,
             }
         }
-        with (
-            torch._inductor.config.patch(
-                shape_padding=True, post_grad_fusion_options=cap_opts
-            ),
-            torch.no_grad(),
-        ):
-            ref_cap = mod_cap(x)
-            out_cap, code_cap = run_and_get_code(
-                torch.compile(mod_cap, fullgraph=True), x
-            )
-        self.assertEqual(out_cap, ref_cap, rtol=2e-2, atol=2e-2)
-        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        _, cap_code = self._run_batch_linear_lhs_eval(
+            cap_mod, x, post_grad_fusion_options=cap_opts
+        )
         self.assertEqual(counters["inductor"]["batch_linear_lhs_pad_declined"], 1)
         FileCheck().check("((16, 36), (36, 1)").check("reinterpret_tensor(buf").check(
             "(16, 32), (36, 1), 0)"
-        ).run(code_cap[0])
+        ).run(cap_code)
 
     @requires_gpu()
-    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA alignment path")
+    @unittest.skipUnless(
+        _pad_pass_measured(torch.device(GPU_TYPE)), "pad_mm backend alignment path"
+    )
+    @parametrize("widths,total_width", [((4, 32, 4), 40), ((3, 32), 35)])
+    @torch._inductor.config.patch(
+        freezing=False,
+        shape_padding=True,
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_gpu_align_preserves_dim1_cat(self, widths, total_width):
+        """Shared dim=1 cat consumer skips reorder/pad so split_with_sizes + cat cancels."""
+
+        class CatMM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.projs = torch.nn.ModuleList(
+                    [torch.nn.Linear(64, w, bias=False) for w in widths]
+                )
+                self.down = torch.nn.Linear(sum(widths), 64, bias=False)
+
+            def forward(self, x):
+                return self.down(torch.cat([proj(x) for proj in self.projs], dim=1))
+
+        x = torch.randn(16, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        cat_mod = CatMM().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        _, code = self._run_batch_linear_lhs_eval(cat_mod, x)
+        # Only 1 Triton kernel (weight cat) and 1 (16, total_width) buffer: activation cat cancelled.
+        self.assertEqual(code.count("@triton.jit"), 1)
+        self.assertEqual(code.count(f"((16, {total_width}), ({total_width}, 1)"), 1)
+
+    @requires_gpu()
+    @unittest.skipUnless(
+        _pad_pass_measured(torch.device(GPU_TYPE)), "pad_mm backend alignment path"
+    )
     @torch._inductor.config.patch(
         batch_invariant=True,
         freezing=False,
         shape_padding=True,
-        post_grad_fusion_options={
-            "batch_linear_lhs": {
-                "min_fuse_set_size": 2,
-                "max_fuse_tensor_bytes_batch_linear_lhs": 6000,
-            }
-        },
     )
     def test_batch_linear_lhs_batch_invariant_pad_ignores_batch_size(self):
-        # Weights are 64 * 36 * 2 = 4608 bytes, the pad adds 512, and each
-        # returned row adds a 72-byte copy. Fused bytes with the pad:
-        #   batch 1:  4608 + 72 + 512   = 5192 <= 6000
-        #   batch 16: 4608 + 1152 + 512 = 6272 >  6000
-        # Under batch_invariant both batches must keep the same unpadded width.
-        class M(torch.nn.Module):
+        # Weights are 64 * 36 * 2 = 4608 bytes, pad adds 512 bytes (5120 total),
+        # and each returned row would add 72 copy bytes (at batch 32: 4608 + 2304
+        # = 6912 > 6000). Under batch_invariant the byte cap ignores batch-dependent
+        # output-copy bytes so both fusion and padding stay identical for batch 1, 16, 32.
+        class TwoOutputs(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.a = torch.nn.Linear(64, 4, bias=False)
@@ -1835,21 +1844,29 @@ class TestGroupBatchFusion(TestCase):
             def forward(self, x):
                 return self.a(x), self.b(x)
 
-        mod = M().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
-        x = torch.randn(16, 64, device=GPU_TYPE, dtype=torch.bfloat16)
-        for batch in (1, 16):
-            torch._dynamo.reset()
-            counters.clear()
-            with torch.no_grad():
-                ref = mod(x[:batch])
-                out, code = run_and_get_code(
-                    torch.compile(mod, fullgraph=True), x[:batch]
+        module = TwoOutputs().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        x = torch.randn(32, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        for max_bytes, expected_width, expected_pad_declined in (
+            (6000, 40, 0),
+            (4608, 36, 1),
+        ):
+            opts = {
+                "batch_linear_lhs": {
+                    "min_fuse_set_size": 2,
+                    "max_fuse_tensor_bytes_batch_linear_lhs": max_bytes,
+                }
+            }
+            for batch in (1, 16, 32):
+                _, code = self._run_batch_linear_lhs_eval(
+                    module, x[:batch], post_grad_fusion_options=opts
                 )
-
-            self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
-            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
-            self.assertEqual(counters["inductor"]["batch_linear_lhs_pad_declined"], 1)
-            FileCheck().check(f"(({batch}, 36), (36, 1)").run(code[0])
+                self.assertEqual(
+                    counters["inductor"]["batch_linear_lhs_pad_declined"],
+                    expected_pad_declined,
+                )
+                FileCheck().check(
+                    f"(({batch}, {expected_width}), ({expected_width}, 1)"
+                ).run(code)
 
     @parametrize("alias", ["self", "transpose", "view"])
     @torch._inductor.config.patch(
