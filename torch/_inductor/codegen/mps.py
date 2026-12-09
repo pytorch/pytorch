@@ -59,7 +59,17 @@ DTYPE_TO_METAL = {
     torch.float: "float",
     torch.half: "half",
     torch.bfloat16: "bfloat",
+    torch.float8_e4m3fn: "c10::metal::float8_e4m3fn",
+    torch.float8_e8m0fnu: "c10::metal::float8_e8m0fnu",
+    # Two packed e2m1 values that kernels only copy or bitcast, as Triton does
+    torch.float4_e2m1fn_x2: "uchar",
 }
+FP8_METAL_NAMES = {
+    torch.float8_e4m3fn: "fp8e4m3fn",
+    torch.float8_e8m0fnu: "fp8e8m0fnu",
+}
+# Reduced-precision types that are computed in float32
+LOW_PRECISION_TYPES = (torch.float16, torch.bfloat16, *FP8_METAL_NAMES)
 
 
 def value_to_metal(val: float | int | bool | str | CSEVariable) -> str:
@@ -86,6 +96,12 @@ class MetalExprPrinter(ExprPrinter_):
         if expr.is_integer:
             return f"c10::metal::floor_divide({x}, {div})"
         return f"metal::floor({x}) / ({div})"
+
+    def _print_PythonMod(self, expr: sympy.Expr) -> str:
+        x, div = expr.args
+        if x.is_nonnegative and div.is_nonnegative:
+            return f"({self.doprint(x)}) % ({self.doprint(div)})"
+        return f"c10::metal::remainder({self.doprint(x)}, {self.doprint(div)})"
 
     def _print_ModularIndexing(self, expr: sympy.Expr) -> str:
         x, div, mod = expr.args
@@ -162,6 +178,8 @@ class MetalExprPrinter(ExprPrinter_):
         x, y = map(self.doprint, expr.args)
         return f"metal::precise::pow(static_cast<float>({x}), static_cast<float>({y}))"
 
+    _print_FloatPow = _print_PowByNatural
+
     def _print_ToFloat(self, expr: sympy.Expr) -> str:
         if len(expr.args) != 1:
             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
@@ -219,7 +237,7 @@ class MetalOverrides(OpOverrides):
                 "float64 cast requested, probably from tensorify_python_scalars"
             )
             return f"static_cast<float>({x})"
-        if use_compute_types and dtype in (torch.float16, torch.bfloat16):
+        if use_compute_types and dtype in LOW_PRECISION_TYPES:
             return f"static_cast<float>(static_cast<{DTYPE_TO_METAL[dtype]}>({x}))"
         return f"static_cast<{DTYPE_TO_METAL[dtype]}>({x})"
 
@@ -227,7 +245,14 @@ class MetalOverrides(OpOverrides):
     def to_dtype_bitcast(
         x: CSEVariable, dtype: torch.dtype, src_dtype: torch.dtype
     ) -> str:
-        return f"as_type<{DTYPE_TO_METAL[dtype]}>(static_cast<{DTYPE_TO_METAL[src_dtype]}>({x}))"
+        # as_type rejects fp8 structs; fp8 values are held as float, so go through the encoders
+        if src_dtype in FP8_METAL_NAMES:
+            src = f"c10::metal::detail::{FP8_METAL_NAMES[src_dtype]}_from_fp32({x})"
+        else:
+            src = f"static_cast<{DTYPE_TO_METAL[src_dtype]}>({x})"
+        if dtype in FP8_METAL_NAMES:
+            return f"c10::metal::detail::{FP8_METAL_NAMES[dtype]}_to_fp32(as_type<uchar>({src}))"
+        return f"as_type<{DTYPE_TO_METAL[dtype]}>({src})"
 
     @staticmethod
     def constant(val: bool | float | int, dtype: torch.dtype) -> str:
@@ -687,11 +712,13 @@ class MetalKernel(SIMDKernel):
         index = self.prepare_indexing(index)
         dtype = V.graph.get_dtype(name)
         line = f"{var}[{self.index_to_str(index)}]"
-        if dtype in [torch.float16, torch.bfloat16]:
+        if dtype in LOW_PRECISION_TYPES:
             # TODO(NS): Figure out the right balance between optype casts
             # op_math_t for half-precision floats should be float32
             # Otherwise it can lead to a correctness issues with eager
-            line = f"static_cast<float>({line})"
+            # fp8 structs can't be static_cast from the constant address space
+            cast = "c10::metal::cast_to" if dtype in FP8_METAL_NAMES else "static_cast"
+            line = f"{cast}<float>({line})"
             dtype = torch.float32
         return self.cse.generate(self.loads, line, dtype=dtype)
 
@@ -709,15 +736,20 @@ class MetalKernel(SIMDKernel):
             atomic_type = f"c10::metal::AtomicType<{dtype_str}>"
             cast_var = f"reinterpret_cast<device {atomic_type}::type *>({var})"
             line = f"{atomic_type}::atomic_add({cast_var}, {self.index_to_str(index)}, {cast_val});"
-            # Past the reduction every thread holds the same value, so only one may accumulate it
-            if self.features.is_reduction() and not self.inside_reduction:
-                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
-                line = f"if ({reduction_dim.name} == 0) {line}"
         else:
             raise RuntimeError(f"Unimplemented store mode {mode}")
         if self.inside_reduction:
             self.compute.writeline(DeferredLine(name, line))
         else:
+            if self.features.is_reduction() and self.max_threadgroup_size > 1:
+                # Past the reduction all lanes hold the same value, so only lane 0 stores.
+                # In-place stores wait until every lane has loaded the old value.
+                if self.mutations and not self.stores:
+                    self.stores.writeline(
+                        "threadgroup_barrier(metal::mem_flags::mem_device);"
+                    )
+                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
+                line = f"if ({reduction_dim.name} == 0) {line}"
             self.stores.writeline(DeferredLine(name, line))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
@@ -783,11 +815,12 @@ class MetalKernel(SIMDKernel):
             raise AssertionError("expected to be inside reduction")
         if self._load_mask:
             raise AssertionError("expected no load mask during reduction")
-        if self.max_threadgroup_size == 1:
-            # Loop over every reduction dim, including those the value does not index
-            for tree in self.range_trees:
-                if tree.is_reduction:
-                    tree.full_range().codegen()
+        # Loop over every reduction dim, including those the value does not index,
+        # otherwise a reduction of a constant over more than max_threadgroup_size
+        # elements would only accumulate one value per thread
+        for tree in self.range_trees:
+            if tree.is_reduction:
+                tree.full_range().codegen()
 
         def _unwrap_helper(res3: CSEVariable) -> tuple[CSEVariable, ...]:
             # Unwraps vec3 dtype into individual components
@@ -858,7 +891,7 @@ class MetalKernel(SIMDKernel):
             acc_dtype = DTYPE_TO_COMPUTATION_DTYPE[src_dtype]
             acc_buf = self._new_idxvar(acc_dtype, shmem_buf_size)
             if not self.multistage_reduction_entry:
-                val = value
+                val = f"static_cast<{DTYPE_TO_METAL[acc_dtype]}>({value})"  # type: ignore[assignment]
             else:
                 default_val, reduction_op = (
                     (0, "+") if reduction_type == "sum" else (1, "*")
