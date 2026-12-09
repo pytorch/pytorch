@@ -38,6 +38,7 @@ _P = ParamSpec("_P")
 class FunctionCtx:
     _input_grad_buffers: tuple[torch.Tensor | None, ...]
     output_grad_dtypes: "tuple[torch.dtype | None, ...] | None"
+    saved_tensors: tuple[torch.Tensor, ...]
 
     @property
     def input_grad_buffers(self) -> tuple[torch.Tensor | None, ...]:
@@ -557,7 +558,7 @@ class _SingleLevelFunction(
         raise NotImplementedError("setup_context is not implemented.")
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: Any) -> Any:
+    def backward(ctx: Any, *grad_outputs: Any, **kwargs: Any) -> Any:
         r"""Define a formula for differentiating the operation with backward mode automatic differentiation.
 
         This function is to be overridden by all subclasses.
