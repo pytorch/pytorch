@@ -854,12 +854,23 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
     ):
         return box
 
+    # Decompose-K launches several kernels. Eager benchmarking charges it a launch
+    # gap per kernel that a graph run under CUDA graphs does not pay, so time this
+    # selection by CUDA graph replay when the graph will run under one.
+    benchmark_with_cudagraphs = (
+        decompose_k_subgraph_template in templates_to_use
+        and inductor_config.triton.cudagraphs
+        and V.graph.disable_cudagraphs_reason is None
+        and layout.device.type == "cuda"
+        and torch.version.hip is None
+    )
     node, _ = autotune_select_algorithm(
         name,
         choices,
         kernel_inputs.nodes(),
         layout,
         best_config_future=best_config_future,
+        benchmark_with_cudagraphs=benchmark_with_cudagraphs,
     )
     return node
 

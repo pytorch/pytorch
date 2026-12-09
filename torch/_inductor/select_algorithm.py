@@ -4777,18 +4777,6 @@ class AlgorithmSelectorCache(PersistentCache):
         for preprocessing_fn in self.preprocessing_fns:
             choices = preprocessing_fn(choices)
 
-        # A subgraph choice (decompose-K, for example) launches several kernels.
-        # Eager benchmarking charges it a launch gap per kernel that a graph run
-        # under CUDA graphs does not pay, so time every choice in a CUDA graph
-        # when this graph will run under one.
-        if (
-            not benchmark_with_cudagraphs
-            and config.triton.cudagraphs
-            and layout.device.type == "cuda"
-            and any(isinstance(choice, SubgraphChoiceCaller) for choice in choices)
-        ):
-            benchmark_with_cudagraphs = True
-
         # Apply benchmark_with_cudagraphs to all choices
         if benchmark_with_cudagraphs:
             for choice in choices:

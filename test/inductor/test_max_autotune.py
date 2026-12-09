@@ -3932,11 +3932,6 @@ class TestMaxAutotune(TestCase):
         finally:
             clear_preprocessing_fns(clear_defaults=False)
 
-    @fresh_cache()
-    @unittest.skipIf(
-        config.triton.native_matmul,
-        "native matmul takes different tuning configs",
-    )
     @unittest.skipIf(
         config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
     )
@@ -3944,47 +3939,55 @@ class TestMaxAutotune(TestCase):
         config.triton.native_matmul,
         "ignore decompose_k when native matmul codegen",
     )
-    @unittest.skipIf(GPU_TYPE != "cuda", "CUDA graphs are CUDA only")
+    @unittest.skipIf(GPU_TYPE != "cuda" or torch.version.hip, "CUDA graphs on CUDA")
     @parametrize("cudagraphs", (False, True))
     @config.patch(
         max_autotune=True,
         max_autotune_gemm_backends="ATEN,TRITON",
         autotune_fallback_to_aten=False,
+        autotune_cudagraph_benchmarking=False,
     )
     def test_decompose_k_benchmarks_in_cuda_graph_under_cudagraphs(self, cudagraphs):
-        # A selection with a multi-kernel subgraph choice (decompose-K) is timed in
-        # CUDA graphs when the graph will run under cudagraphs.
-        from torch._inductor.runtime.benchmarking import Benchmarker
-
+        # An mm selection with decompose-K choices is timed by CUDA graph replay
+        # when the graph will run under cudagraphs, and eagerly otherwise.
         a = torch.randn(32, 32768, device=GPU_TYPE).div(32).half()
         b = torch.randn(32768, 32, device=GPU_TYPE).div(32).half()
-        graph_benchmarks = 0
-        original = Benchmarker.benchmark_gpu_with_cuda_graph
+        selections: list[list] = []
 
-        def counting(self, *args, **kwargs):
-            nonlocal graph_benchmarks
-            graph_benchmarks += 1
-            return original(self, *args, **kwargs)
+        def record(choices):
+            selections.append(list(choices))
+            return choices
 
         torch._dynamo.reset()
         get_k_splits.cache_clear()
         use_decompose_k_choice.cache_clear()
-        with (
-            config.patch(
-                {
-                    "triton.cudagraphs": cudagraphs,
-                    "triton.num_decompose_k_splits": 2,
-                    "fx_graph_cache": False,
-                }
-            ),
-            patch.object(Benchmarker, "benchmark_gpu_with_cuda_graph", counting),
-        ):
-            out = torch.compile(lambda x, y: x @ y)(a, b)
+        add_preprocessing_fn(record)
+        try:
+            with config.patch(
+                {"triton.cudagraphs": cudagraphs, "triton.num_decompose_k_splits": 2}
+            ):
+                out = torch.compile(lambda x, y: x @ y)(a, b)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+            get_k_splits.cache_clear()
+            use_decompose_k_choice.cache_clear()
         torch.testing.assert_close(
             out.float(), a.float() @ b.float(), atol=1e-2, rtol=1e-2
         )
-        self.assertEqual(graph_benchmarks > 0, cudagraphs)
+        [mm_choices] = [
+            choices
+            for choices in selections
+            if any(c.name.startswith("decompose_k_mm") for c in choices)
+        ]
+        self.assertTrue(
+            all(c._benchmark_with_cudagraphs == cudagraphs for c in mm_choices)
+        )
 
+    @fresh_cache()
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "native matmul takes different tuning configs",
+    )
     @config.patch(
         max_autotune=True,
         max_autotune_gemm_backends="TRITON",
@@ -9094,7 +9097,6 @@ class TestMaxAutotuneAsyncPipelined(TestMaxAutotune, TestEpilogueFusionStaticAna
     """Tests for AsyncPipelinedAutotuning path."""
 
     SKIP_TESTS = {
-        "test_decompose_k_benchmarks_in_cuda_graph_under_cudagraphs": "Choices are benchmarked in the pipelined autotune worker, outside the patched benchmarker",
         "test_inf_timing": "Logs not consistent with async pipelined autotuning",
         "test_non_contiguous_input_mm_plus_mm": "Flaky on trunk",
         "test_autotune_device_guard": "Flaky on trunk",
