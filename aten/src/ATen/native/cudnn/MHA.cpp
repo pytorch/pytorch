@@ -310,21 +310,6 @@ bool has_foldable_cudnn_sdpa_layout(
       bias.stride(0) == bias.size(1) * bias.stride(1);
 }
 
-bool can_fold_cudnn_sdpa(
-    const Tensor& q,
-    const Tensor& k,
-    const Tensor& v,
-    const Tensor& o,
-    const std::optional<Tensor>& attn_bias,
-    double dropout_probability) {
-  static const bool enabled =
-      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
-  // Folding runs before the empty-input early return; leave empty inputs alone.
-  return enabled && q.numel() > 0 &&
-      has_foldable_cudnn_sdpa_layout(
-             q, k, v, o, attn_bias, dropout_probability);
-}
-
 void fold_cudnn_sdpa_views(
     Tensor& q,
     Tensor& k,
@@ -383,22 +368,40 @@ int roundup_query_length(
       return_softmaxstats && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
 }
 
-// Whether we will use ragged offsets in the dense (non-nested) path
-// to avoid recompilation
-bool use_ragged_in_dense(
+bool forced_cudnn_sdpa_bucketing_enabled(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const std::optional<Tensor>& attn_bias,
+    bool is_backward) {
+  static const bool enabled =
+      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
+  if (!enabled || q.numel() == 0) {
+    return false;
+  }
+  TORCH_WARN_ONCE(
+      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
+      "Please report any issues to https://github.com/pytorch/pytorch/issues.");
+  static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  const auto major = at::cuda::getCurrentDeviceProperties()->major;
+  // SM8x and SM12x backward cannot consume packed LSE.
+  if ((is_backward && (major == 8 || major == 12)) ||
+      (major == 8 && version < 91801) ||
+      (version < 90600 && (q.size(1) != k.size(1) || q.size(1) != v.size(1)))) {
+    return false;
+  }
+  // Ragged FP32 bias can fault at execution on SM10x and SM11x.
+  return !(
+      (major == 10 || major == 11) && attn_bias &&
+      attn_bias->scalar_type() == kFloat);
+}
+
+bool can_force_cudnn_sdpa_bucketing(
     const Tensor& q,
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
     double dropout_probability) {
-  static bool flag =
-      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
-  if (!flag) {
-    return flag;
-  }
-  TORCH_WARN_ONCE(
-      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
-      "Please report any issues to https://github.com/pytorch/pytorch/issues.");
   if (dropout_probability != 0.0) {
     TORCH_WARN_ONCE(
         "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 does not support dropout. "
@@ -1882,8 +1885,11 @@ void run_cudnn_SDP_fprop(
   }
   // Preserve the returned layout if ragged execution needs a BSHD buffer.
   Tensor o = o_out;
-  const bool folded =
-      can_fold_cudnn_sdpa(q, k, v, o, attn_bias_input, dropout_probability);
+  const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
+      q, k, v, attn_bias_input, /*is_backward=*/false);
+  const bool folded = force_bucket &&
+      has_foldable_cudnn_sdpa_layout(
+                          q, k, v, o, attn_bias_input, dropout_probability);
   if (folded) {
     attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
     fold_cudnn_sdpa_views(q, k, v, o, b, h);
@@ -1901,7 +1907,8 @@ void run_cudnn_SDP_fprop(
   checkSDPABiasAlignment(attn_bias);
   Tensor metadata;
 
-  bool use_ragged = use_ragged_in_dense(q, k, v, o, dropout_probability);
+  bool use_ragged = force_bucket &&
+      can_force_cudnn_sdpa_bucketing(q, k, v, o, dropout_probability);
   std::optional<CudnnSDPABiasLayout> bias_layout;
   if (use_ragged) {
     bias_layout.emplace(attn_bias_input, q, k, return_softmaxstats);
@@ -2300,8 +2307,11 @@ void run_cudnn_SDP_bprop(
   Tensor o = o_input, dO = dO_input;
   Tensor dQ = dQ_out, dK = dK_out, dV = dV_out;
   Tensor softmaxstats_input = softmaxstats;
-  const bool folded =
-      can_fold_cudnn_sdpa(q, k, v, o, attn_bias_input, dropout_probability);
+  const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
+      q, k, v, attn_bias_input, /*is_backward=*/true);
+  const bool folded = force_bucket &&
+      has_foldable_cudnn_sdpa_layout(
+                          q, k, v, o, attn_bias_input, dropout_probability);
   if (folded) {
     attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
     fold_cudnn_sdpa_views(q, k, v, o, b, h);
@@ -2336,7 +2346,8 @@ void run_cudnn_SDP_bprop(
     _dropoutoffset = dropoutoffset.to(kLong);
   }
 
-  bool use_ragged = use_ragged_in_dense(q, k, v, o, dropout_probability);
+  bool use_ragged = force_bucket &&
+      can_force_cudnn_sdpa_bucketing(q, k, v, o, dropout_probability);
   std::optional<CudnnSDPABiasLayout> bias_layout;
   if (use_ragged) {
     bias_layout.emplace(attn_bias_input, q, k, true);
