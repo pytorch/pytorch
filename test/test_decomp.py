@@ -22,6 +22,7 @@ from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_TRITON,
+    SM80OrLater,
     TEST_CUDA,
     tf32_off,
 )
@@ -30,9 +31,12 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
+    onlyCUDA,
     onlyNativeDeviceTypes,
+    onlyOn,
     ops,
     skip,
+    skipCUDAIf,
     skipOps,
     xfail,
 )
@@ -1989,6 +1993,163 @@ class DecompOneOffTests(TestCase):
 
             self.assertEqual(res.dtype, torch.float32)
             self.assertEqual(res, ref)
+
+    @onlyOn(["cpu", "cuda", "xpu"])
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipIfCrossRef
+    def test_addmm_out_dtype_decomp_same_dtype_and_errors(self, device):
+        # 200 * 200 * 8 overflows fp16 (max 65504) unless alpha scales it first.
+        big = torch.full((4, 8), 200.0, dtype=torch.float16, device=device)
+        bias_fp16 = make_tensor((4,), dtype=torch.float16, device=device)
+        ref = torch.ops.aten.addmm.dtype(
+            bias_fp16, big, big.mT, torch.float16, beta=1, alpha=1e-3
+        )
+        res = torch._decomp.decompositions.addmm_dtype(
+            bias_fp16, big, big.mT, out_dtype=torch.float16, beta=1, alpha=1e-3
+        )
+        self.assertEqual(res.dtype, torch.float16)
+        self.assertEqual(res, ref)
+
+        mat1 = make_tensor((4, 8), dtype=torch.bfloat16, device=device)
+        mat2 = make_tensor((8, 4), dtype=torch.bfloat16, device=device)
+
+        # beta == 0 still validates bias dtype and device, matching eager.
+        with self.assertRaisesRegex(RuntimeError, "self dtype"):
+            torch._decomp.decompositions.addmm_dtype(
+                bias_fp16, mat1, mat2, out_dtype=torch.float32, beta=0
+            )
+
+        if self.device_type != "cpu":
+            cpu_bias = make_tensor((4,), dtype=torch.float32, device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "(same|expected) device"):
+                torch._decomp.decompositions.addmm_dtype(
+                    cpu_bias, mat1, mat2, out_dtype=torch.float32, beta=0
+                )
+
+    @onlyOn(["cpu", "cuda", "xpu"])
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipIfCrossRef
+    @parametrize(
+        "input_dtype,out_dtype,bias_dtype,bias_shape,beta,alpha",
+        [
+            subtest(
+                (torch.bfloat16, torch.float32, torch.float32, (2, 4, 4), 1, 1),
+                name="fp32_bias",
+            ),
+            subtest(
+                (torch.bfloat16, torch.float32, torch.bfloat16, (4,), 2, 3),
+                name="bf16_broadcast_bias",
+            ),
+            subtest(
+                (torch.bfloat16, torch.float32, torch.float32, (2, 4, 4), 0, 0.5),
+                name="beta_zero_nan_bias",
+            ),
+            subtest(
+                (torch.float16, torch.float16, torch.float16, (4,), 1, 1e-3),
+                name="same_dtype_fp16_scale",
+            ),
+            subtest(
+                (torch.bfloat16, torch.float32, torch.float32, (4,), 1, 0),
+                name="alpha_zero",
+            ),
+        ],
+    )
+    def test_baddbmm_out_dtype_decomp(
+        self, device, input_dtype, out_dtype, bias_dtype, bias_shape, beta, alpha
+    ):
+        if input_dtype == torch.float16:
+            # 200 * 200 * 8 overflows fp16 (max 65504) unless alpha scales it first.
+            batch1 = torch.full((2, 4, 8), 200.0, dtype=input_dtype, device=device)
+            batch2 = batch1.mT
+        else:
+            batch1 = make_tensor((2, 4, 8), dtype=input_dtype, device=device)
+            batch2 = make_tensor((2, 8, 4), dtype=input_dtype, device=device)
+
+        if alpha == 0 and self.device_type == "cuda":
+            # cuBLAS skips the product at alpha == 0, so inf in a batch gives no NaN.
+            batch1[0, 0, 0] = float("inf")
+
+        bias = make_tensor(bias_shape, dtype=bias_dtype, device=device)
+        if beta == 0:
+            bias.fill_(float("nan"))
+
+        ref = torch.ops.aten.baddbmm.dtype(
+            bias, batch1, batch2, out_dtype, beta=beta, alpha=alpha
+        )
+        res = torch._decomp.decompositions.baddbmm_dtype(
+            bias, batch1, batch2, out_dtype=out_dtype, beta=beta, alpha=alpha
+        )
+        self.assertEqual(res.dtype, out_dtype)
+        self.assertEqual(res, ref)
+
+    @onlyOn(["cpu", "cuda", "xpu"])
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipIfCrossRef
+    def test_baddbmm_out_dtype_decomp_noncontiguous_bias_strides(self, device):
+        batch1 = make_tensor((2, 4, 8), dtype=torch.bfloat16, device=device)
+        batch2 = make_tensor((2, 8, 4), dtype=torch.bfloat16, device=device)
+        bias = make_tensor((2, 4, 4), dtype=torch.float32, device=device).mT
+
+        ref = torch.ops.aten.baddbmm.dtype(
+            bias, batch1, batch2, torch.float32, beta=2, alpha=3
+        )
+        res = torch._decomp.decompositions.baddbmm_dtype(
+            bias, batch1, batch2, out_dtype=torch.float32, beta=2, alpha=3
+        )
+        self.assertEqual(res.stride(), ref.stride())
+        self.assertEqual(res, ref)
+
+    @onlyCUDA
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipIfCrossRef
+    def test_baddbmm_out_dtype_decomp_alpha_zero_no_gemm_or_temp(self, device):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        batch1 = make_tensor((2, 4, 8), dtype=torch.bfloat16, device=device)
+        batch2 = make_tensor((2, 8, 4), dtype=torch.bfloat16, device=device)
+        bias = make_tensor((4,), dtype=torch.float32, device=device)
+
+        decomposition = partial(
+            torch._decomp.decompositions.baddbmm_dtype,
+            out_dtype=torch.float32,
+            alpha=0,
+        )
+        targets = [
+            node.target
+            for node in make_fx(decomposition)(bias, batch1, batch2).graph.nodes
+        ]
+        # Skip the GEMM without allocating throwaway meta tensors.
+        self.assertNotIn(torch.ops.aten.bmm.dtype, targets)
+        self.assertNotIn(torch.ops.aten.new_empty.default, targets)
+        self.assertNotIn(torch.ops.aten._to_copy.default, targets)
+
+    @onlyOn(["cpu", "cuda", "xpu"])
+    @skipIfCrossRef
+    @parametrize("out_dtype", [torch.float32, torch.bfloat16])
+    def test_addmm_baddbmm_out_dtype_decomp_symbolic_scalars(self, device, out_dtype):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # A SymFloat beta or alpha (e.g. from .item()) adds no guard on its value.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            addmm_out = torch.ops.aten.addmm.dtype(
+                torch.empty(4, dtype=out_dtype, device=device),
+                torch.empty(4, 8, dtype=torch.bfloat16, device=device),
+                torch.empty(8, 4, dtype=torch.bfloat16, device=device),
+                out_dtype,
+                beta=shape_env.create_unbacked_symfloat(),
+                alpha=shape_env.create_unbacked_symfloat(),
+            )
+            baddbmm_out = torch.ops.aten.baddbmm.dtype(
+                torch.empty(4, dtype=out_dtype, device=device),
+                torch.empty(2, 4, 8, dtype=torch.bfloat16, device=device),
+                torch.empty(2, 8, 4, dtype=torch.bfloat16, device=device),
+                out_dtype,
+                beta=shape_env.create_unbacked_symfloat(),
+                alpha=shape_env.create_unbacked_symfloat(),
+            )
+        self.assertEqual(addmm_out.shape, (4, 4))
+        self.assertEqual(baddbmm_out.shape, (2, 4, 4))
 
     @onlyCPU
     @skipIfCrossRef

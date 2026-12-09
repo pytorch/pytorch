@@ -2,9 +2,11 @@
 import dataclasses
 import itertools
 import logging
+import numbers
 from typing import TYPE_CHECKING
 
 import torch
+from torch._decomp.decompositions import _gemm_skipped_at_alpha_zero
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 from torch._inductor.kernel.mm_common import load_kernel_template
@@ -16,6 +18,7 @@ from ..runtime.runtime_utils import get_max_y_grid
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
+    realize_inputs,
     SymbolicGridFn,
     TritonTemplate,
 )
@@ -216,6 +219,12 @@ aten_bmm_dtype = ExternKernelChoice(
 aten_baddbmm = ExternKernelChoice(
     torch.baddbmm, "at::baddbmm_out", op_overload=aten.baddbmm.out
 )
+aten_baddbmm_dtype = ExternKernelChoice(
+    torch.baddbmm,
+    "at::baddbmm_dtype_out",
+    name="baddbmm_dtype",
+    op_overload=aten.baddbmm.dtype_out,
+)
 
 # This path targets vmapped dot products and similar tiny vector contractions,
 # where extern bmm launch overhead and lost fusion dominate. Keep the threshold
@@ -304,10 +313,16 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
                 t = ir.ExternKernel.require_contiguous(t)
             return t
 
-        if is_valid_to_require_contiguous(mat1):
+        # Only a bmm node holds mat1 and mat2 in args[0] and args[1].
+        target = getattr(V.graph.current_node, "target", None)
+        is_bmm_node = (
+            isinstance(target, torch._ops.OpOverload)
+            and target.overloadpacket is aten.bmm
+        )
+        if is_bmm_node and is_valid_to_require_contiguous(mat1):
             meta_mat1 = V.graph.current_node.args[0]
             mat1 = may_require_contiguous(mat1, meta_mat1)
-        if is_valid_to_require_contiguous(mat2):
+        if is_bmm_node and is_valid_to_require_contiguous(mat2):
             meta_mat2 = V.graph.current_node.args[1]
             mat2 = may_require_contiguous(mat2, meta_mat2)
 
@@ -473,7 +488,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     return node
 
 
-@L.register_lowering(aten.baddbmm)
+# tuned_baddbmm_dtype lowers aten.baddbmm.dtype.
+@L.register_lowering([aten.baddbmm.default, aten.baddbmm.out])
 def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
     """
     Lowering for autotuning aten.mm with different backends (Aten, Triton, CUTLASS, etc.)
@@ -562,4 +578,87 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
     )
 
     node, _ = autotune_select_algorithm(name, choices, kernel_inputs.nodes(), layout)
+    return node
+
+
+@L.register_lowering(aten.baddbmm.dtype, type_promotion_kind=None)
+def tuned_baddbmm_dtype(inp, mat1, mat2, out_dtype, *, alpha=1, beta=1, layout=None):
+    """Lowering for ``aten.baddbmm.dtype``, e.g. bf16 batches accumulated into fp32.
+
+    ``type_promotion_kind=None`` keeps the batches bf16: default promotion with an
+    fp32 ``inp`` would upcast them and run an fp32 GEMM.
+
+        out_dtype == batch dtype  plain baddbmm (``tuned_baddbmm``)
+        cpp_wrapper or AOTI       bmm.dtype, then one pointwise kernel
+        otherwise                 at::baddbmm_dtype_out only, also under max-autotune
+    """
+    device_type = mat1.get_device().type
+    torch._check(
+        device_type in ("cpu", "cuda", "xpu"),
+        lambda: f"out_dtype is only supported for CPU, CUDA or XPU, but got {device_type}",
+    )
+
+    # Same dtype: run plain baddbmm to match eager (see `baddbmm_dtype`).
+    if out_dtype == mat1.get_dtype():
+        return lowerings[aten.baddbmm.default](
+            inp, mat1, mat2, alpha=alpha, beta=beta, layout=layout
+        )
+
+    # TODO: drop the cpp_wrapper fallback once aten.baddbmm.dtype_out has an
+    # AOTI C shim (torchgen/aoti/fallback_ops.py).
+    if V.graph.cpp_wrapper:
+        # Skip the GEMM where eager does: inf and NaN in the batches don't propagate.
+        if _gemm_skipped_at_alpha_zero(alpha, mat1.get_device()):
+            result = lowerings[aten.full](
+                [*mat1.get_size()[:2], mat2.get_size()[2]],
+                0,
+                dtype=out_dtype,
+                device=mat1.get_device(),
+            )
+        else:
+            result = lowerings[aten.bmm](mat1, mat2, out_dtype, layout=layout)
+            if not isinstance(alpha, numbers.Number) or alpha != 1:
+                result = lowerings[aten.mul](alpha, result)
+
+        # beta == 0 ignores inp, NaN and inf included.
+        if isinstance(beta, numbers.Number) and beta == 0:
+            return result
+
+        inp = L.to_dtype(inp, out_dtype)
+        if not isinstance(beta, numbers.Number) or beta != 1:
+            inp = lowerings[aten.mul](beta, inp)
+        return lowerings[aten.add](result, inp)
+
+    m, n, k, layout, mat1, mat2 = mm_args(
+        mat1, mat2, layout=layout, out_dtype=out_dtype
+    )
+    # The kernel broadcasts inp: expanding it here would copy it to [B, M, N].
+    inp = realize_inputs(inp)
+
+    batch_size = mat1.get_size()[0]
+    counters["aten_mm_info"][f"aten.baddbmm_{batch_size}_{m}_{n}_{k}"] += 1
+    log.info(
+        "Tuned aten.baddbmm.dtype: batch_size=%s, m=%s, n=%s, k=%s, mat1_dtype=%s, mat2_dtype=%s, inp=%s, output_layout=%s",
+        batch_size,
+        m,
+        n,
+        k,
+        mat1.get_dtype(),
+        mat2.get_dtype(),
+        inp.get_dtype(),
+        layout,
+    )
+
+    kernel_inputs = MMKernelInputs(
+        [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta), out_dtype=out_dtype
+    )
+    choices = V.choices.get_template_configs(
+        kernel_inputs,
+        [aten_baddbmm_dtype],
+        "baddbmm",
+        kwarg_overrides={aten_baddbmm_dtype.uid: {"out_dtype": out_dtype}},
+    )
+    node, _ = autotune_select_algorithm(
+        "baddbmm", choices, kernel_inputs.nodes(), layout
+    )
     return node

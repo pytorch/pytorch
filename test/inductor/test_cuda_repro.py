@@ -34,6 +34,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
+    SM80OrLater,
     SM90OrLater,
     TEST_MULTIGPU,
     tf32_on_and_off,
@@ -167,6 +168,37 @@ class CudaReproTests(TestCase):
         self.assertEqual(result, expected)
         if not cpp_wrapper:
             FileCheck().check("extern_kernels.addmm_dtype").run(code)
+
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @parametrize("self_dtype", [torch.float32, torch.bfloat16])
+    @parametrize("inp_shape", [(4, 64, 32), (32,), ()])
+    @parametrize("beta", [0.0, 1.0, 2.0])
+    @parametrize("cpp_wrapper", [False, True])
+    def test_baddbmm_out_dtype_compile(self, self_dtype, inp_shape, beta, cpp_wrapper):
+        inp = torch.randn(inp_shape, device=device_type, dtype=self_dtype)
+        if beta == 0:
+            # beta == 0 ignores inp, NaN included.
+            inp.view(-1)[0] = float("nan")
+        a = torch.randn(4, 64, 16, device=device_type, dtype=torch.bfloat16)
+        b = torch.randn(4, 16, 32, device=device_type, dtype=torch.bfloat16)
+
+        def fn(inp, x, y):
+            return torch.baddbmm(
+                inp, x, y, out_dtype=torch.float32, beta=beta, alpha=0.5
+            )
+
+        expected = fn(inp, a, b)
+        with config.patch(cpp_wrapper=cpp_wrapper):
+            result, (code, *_) = run_and_get_code(
+                torch.compile(fn, backend="inductor", fullgraph=True), inp, a, b
+            )
+        self.assertEqual(result.dtype, expected.dtype)
+        self.assertEqual(result, expected)
+        if not cpp_wrapper:
+            # One GEMM on the bf16 batches: no kernel upcasts them or expands inp first.
+            FileCheck().check_not("def triton").check(
+                "extern_kernels.baddbmm_dtype"
+            ).run(code)
 
     @parametrize("self_dtype", [torch.float32, torch.bfloat16])
     @parametrize("coordinate_descent_tuning", [False, True])

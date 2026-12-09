@@ -763,7 +763,7 @@ def maybe_range_pretune(winner: ExternKernelCaller) -> None:
     try:
         # Bias-first ops take [bias, mat1, mat2]; every other GEMM choice takes
         # mat1/mat2 first (scaled variants trail scale/bias tensors after).
-        bias_first = choice_name in ("addmm", "addmm_dtype", "baddbmm")
+        bias_first = choice_name in ("addmm", "addmm_dtype", "baddbmm", "baddbmm_dtype")
         a, b = (nodes[1], nodes[2]) if bias_first else (nodes[0], nodes[1])
         a_sz = a.get_size()
         b_sz = b.get_size()
