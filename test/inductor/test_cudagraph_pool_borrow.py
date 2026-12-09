@@ -160,6 +160,13 @@ def _manager() -> cudagraph_trees.CUDAGraphTreeManager:
     return manager
 
 
+def _run_on_tree_stream(test: TestCase) -> None:
+    """Regions borrow only on the tree's stream: run the test on it."""
+    ctx = torch.cuda.stream(cudagraph_trees.get_cudagraph_tree_stream(0))
+    ctx.__enter__()
+    test.addCleanup(ctx.__exit__, None, None, None)
+
+
 @contextlib.contextmanager
 def _borrow(device_index: int = 0) -> Generator[bool, None, None]:
     """An eager region borrowing as a borrowing graph's call does."""
@@ -214,6 +221,36 @@ def _copy(y: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor) -> torch.Te
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TreeStreamTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_stream_fetched_at_the_start_of_the_loop(self) -> None:
+        # A program fetches the tree's stream before any compiled call created
+        # the tree, and runs its whole loop on it: the tree warms up, records
+        # and replays on that stream, and regions on it borrow.
+        torch._dynamo.reset()
+        cudagraph_trees.reset_cudagraph_trees()
+        torch.cuda.empty_cache()
+        cudagraph_trees.track_replay_streams()
+        self.assertIsNone(cudagraph_trees.get_manager(0, create_if_none_exists=False))
+        stream = cudagraph_trees.get_cudagraph_tree_stream(0)
+        with torch.cuda.stream(stream):
+            tree = _Tree(_copy)
+            self.assertIs(_manager().stream, stream)
+            for _ in range(2):
+                y = tree.run_a()
+                y_ref = y.clone()
+                with _borrow(0) as borrowed:
+                    z = torch.mean(_cat([y, y]).view(_R, 2, _C), dim=1)
+                self.assertTrue(borrowed)
+                torch.testing.assert_close(z, y_ref)
+                tree.run_b(z)
+        # The stream outlives a reset: a loop already on it keeps borrowing.
+        cudagraph_trees.reset_cudagraph_trees()
+        self.assertIs(cudagraph_trees.get_cudagraph_tree_stream(0), stream)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class AllocatorBorrowScopeTest(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -222,6 +259,7 @@ class AllocatorBorrowScopeTest(TestCase):
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
         cudagraph_trees.track_replay_streams()
+        _run_on_tree_stream(self)
         self.tree = _Tree(_copy)
 
     def test_temporaries_that_fit_reserve_nothing(self) -> None:
@@ -259,18 +297,17 @@ class AllocatorBorrowScopeTest(TestCase):
             pool_inside, _ = _pool_bytes(self.tree.pool)
             grown = torch.cuda.memory_reserved() - reserved
             in_pool = sum(_in_pool(t, self.tree.pool) for t in temps)
-            manager = _manager()
-            tree_stream = manager.stream.cuda_stream
-            # Misses come from the default pool on the caller's stream.
-            on_tree_stream = [
-                s
+            # Misses come from the default pool.
+            spilled_pools = {
+                tuple(s["segment_pool_id"])
                 for s in torch.cuda.memory_snapshot()
-                if tuple(s["segment_pool_id"]) != self.tree.pool
-                and s["stream"] == tree_stream
-            ]
+                for t in temps
+                if not _in_pool(t, self.tree.pool)
+                and s["address"] <= t.data_ptr() < s["address"] + s["total_size"]
+            }
             del temps
         self.assertTrue(borrowed)
-        self.assertEqual(on_tree_stream, [])
+        self.assertEqual(spilled_pools, {(0, 0)})
         self.assertEqual(pool_inside, pool_reserved)
         self.assertGreater(in_pool, 0)
         self.assertGreaterEqual(grown, _GIB)
@@ -460,7 +497,7 @@ class AllocatorBorrowScopeTest(TestCase):
         all_segments = _pool_segments(self.tree.pool)
         self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
         with _borrow(0) as borrowed:
-            self.assertNotEqual(torch.cuda.current_stream().cuda_stream, tree_stream)
+            self.assertEqual(torch.cuda.current_stream().cuda_stream, tree_stream)
             temp = _cat([y, y, y, y])
             self.assertTrue(_in_segments(temp, all_segments))
             self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
@@ -607,6 +644,7 @@ class LiveOutputViewTest(TestCase):
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
         cudagraph_trees.track_replay_streams()
+        _run_on_tree_stream(self)
         self.x = torch.randn(1 << 24, device="cuda")  # 64 MiB
         self.graph = torch.compile(_base_view_and_other, mode="reduce-overhead")
         for _ in range(3):  # warm up, record, execute
@@ -697,6 +735,7 @@ class AllocatorBorrowFuzzTest(TestCase):
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
         cudagraph_trees.track_replay_streams()
+        _run_on_tree_stream(self)
         self.tree = _Tree(_copy)
 
     def _one_scope(self, seed: int, side: torch.cuda.Stream) -> None:

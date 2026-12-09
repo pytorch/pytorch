@@ -382,6 +382,28 @@ def get_container(device_index: int) -> TreeManagerContainer:
         return container_dict[device_index]
 
 
+# This thread's tree streams, by device. Kept across reset_cudagraph_trees, so a
+# region told to run on one (get_cudagraph_tree_stream) keeps borrowing.
+_tree_streams = threading.local()
+
+
+def get_cudagraph_tree_stream(device_index: int | None = None) -> torch.Stream:
+    """The stream this thread's cudagraph trees on the device warm up and record
+    on; their pool's blocks are allocated on it. Compiled regions that aren't
+    cudagraphed borrow the pool's dead memory only when they run on it. The same
+    stream across reset_cudagraph_trees."""
+    if device_index is None:
+        device_index = torch.accelerator.current_device_index()
+    streams: dict[int, torch.Stream] | None = getattr(_tree_streams, "by_device", None)
+    if streams is None:
+        streams = _tree_streams.by_device = {}
+    stream = streams.get(device_index)
+    if stream is None:
+        stream = tree_backend.get_graph_interface().create_stream(device_index)
+        streams[device_index] = stream
+    return stream
+
+
 def get_manager(
     device_index: int | None = None, create_if_none_exists: bool = True
 ) -> CUDAGraphTreeManager | None:
@@ -2970,7 +2992,7 @@ class CUDAGraphTreeManager:
         graph_interface = tree_backend.get_graph_interface()
         with graph_capture_lock, torch.accelerator.device_index(device_index):
             torch.accelerator.synchronize()
-            self.stream = graph_interface.create_stream(device_index)
+            self.stream = get_cudagraph_tree_stream(device_index)
             self.stream.wait_stream(torch.accelerator.current_stream())
 
             # Keeps Memory Pool Alive
