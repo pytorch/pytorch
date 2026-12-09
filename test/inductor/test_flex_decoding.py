@@ -1841,14 +1841,28 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @skipCUDAIf(True, "Not supported on CUDA")
     @skipXPUIf(True, "Not supported on XPU")
     @parametrize_device_dtype("dtypes")
-    @common_utils.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-    @common_utils.parametrize("head_dim", [16, 72])
-    def test_flash_decoding_fp8_kv_cache(self, device, dtype, kv_dtype, head_dim):
+    # None keeps that tensor in the query dtype
+    @common_utils.parametrize(
+        "k_dtype,v_dtype",
+        [
+            (torch.float8_e4m3fn, torch.float8_e4m3fn),
+            (torch.float8_e5m2, torch.float8_e5m2),
+            (torch.float8_e4m3fn, None),
+            (None, torch.float8_e5m2),
+        ],
+        name_fn=lambda k, v: f"k_{k or 'query'}_v_{v or 'query'}".replace("torch.", ""),
+    )
+    # 16: the K micro gemm takes its transpose path; 72, 92: different K/N vector tails
+    @common_utils.parametrize("head_dim", [16, 72, 92])
+    def test_flash_decoding_fp8_kv_cache(
+        self, device, dtype, k_dtype, v_dtype, head_dim
+    ):
+        k_dtype, v_dtype = k_dtype or dtype, v_dtype or dtype
         B, Hq, Hkv, KV_S = 2, 8, 2, 2048
         q = torch.randn(B, Hq, 1, head_dim, device=device, dtype=dtype)
         k = torch.randn(B, Hkv, KV_S, head_dim, device=device, dtype=dtype)
         v = torch.randn(B, Hkv, KV_S, head_dim, device=device, dtype=dtype)
-        k, v = k.to(kv_dtype), v.to(kv_dtype)
+        k, v = k.to(k_dtype), v.to(v_dtype)
         # Per-head key scale, as used to dequantize an FP8 key cache
         k_scale = torch.rand(Hq, device=device) + 0.5
 
@@ -1867,9 +1881,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         ref = attention(*query_key_value_clones(q, k, v, dtype))
         self._check_out(golden, ref, out)
         # The decoding template reads the FP8 cache without an upcast kernel
-        kv_t = DTYPE_TO_CPP[kv_dtype]
-        self.assertIn(f"const {kv_t}* k_data", code[0])
-        self.assertIn(f"const {kv_t}* v_data", code[0])
+        for name, kv_dtype in [("k_data", k_dtype), ("v_data", v_dtype)]:
+            if kv_dtype != dtype:
+                self.assertIn(f"const {DTYPE_TO_CPP[kv_dtype]}* {name}", code[0])
         self.assertIn("PARTITION_SIZE", code[0])
 
     @supported_platform

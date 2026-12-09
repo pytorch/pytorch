@@ -370,7 +370,6 @@ def lower_cpu(
         kv_block_size=SPARSE_KV_BLOCK_SIZE,
         q_block_size=SPARSE_Q_BLOCK_SIZE,
         partition_size=PARTITION_SIZE,
-        use_decoding=use_decoding,
         has_other_buffer=has_other_buffer,
         no_full_kv_block=no_full_kv_block,
         fake_buffers=fake_buffers,

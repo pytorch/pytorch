@@ -356,8 +356,8 @@ extern "C"
 
   // Inputs/outputs buffers
   const scalar_t* q_data = query;
-  const {{key_t}}* k_data = key;
-  const {{value_t}}* v_data = value;
+  const {{kernel.dtype(key)}}* k_data = key;
+  const {{kernel.dtype(value)}}* v_data = value;
   scalar_t* out_data = output;
 
 """
@@ -1120,50 +1120,46 @@ FLEX_DECODING_TEMPLATE = r"""
 
         auto v_addr =
             v_data + i_kv * vStrideB + j_kv * vStrideH + n * vStrideN;
-{%- if lowp_v %}
-        // cpublas::brgemm has no overload for a value in a lower precision than query
-        {
+        // Fallback Half brgemm is slower than micro gemm. cpublas::brgemm also needs V in
+        // the query dtype, while micro gemm converts a lower-precision V to fp32 on load.
+{%- if use_brgemm_v %}
+        at::native::cpublas::brgemm(
+              cur_qSplitSize,
+              headSize_v,
+              cur_kvSplitSize,
+              cur_kvSplitSize,
+              vStrideN,
+              headSize_v,
+              token_num > 0,
+              {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
+              v_addr,
+              tmp_out,
+              false);
 {%- else %}
-        // Fallback Half brgemm is slower than micro gemm
-        if constexpr (!std::is_same_v<scalar_t, at::Half>) {
-          at::native::cpublas::brgemm(
-                cur_qSplitSize,
-                headSize_v,
-                cur_kvSplitSize,
-                cur_kvSplitSize,
-                vStrideN,
-                headSize_v,
-                token_num > 0,
-                {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
-                v_addr,
-                tmp_out,
-                false);
+        if (token_num > 0) {
+          {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(true)>(
+            {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
+            v_addr,
+            tmp_out,
+            cur_qSplitSize,
+            headSize_v,
+            cur_kvSplitSize,
+            cur_kvSplitSize,
+            vStrideN,
+            headSize_v);
         } else {
-{%- endif %}
-          if (token_num > 0) {
-            {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(true)>(
-              {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
-              v_addr,
-              tmp_out,
-              cur_qSplitSize,
-              headSize_v,
-              cur_kvSplitSize,
-              cur_kvSplitSize,
-              vStrideN,
-              headSize_v);
-          } else {
-            {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(false)>(
-              {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
-              v_addr,
-              tmp_out,
-              cur_qSplitSize,
-              headSize_v,
-              cur_kvSplitSize,
-              cur_kvSplitSize,
-              vStrideN,
-              headSize_v);
-          }
+          {{kernel.kernel_name}}_kernel_micro_gemm<static_cast<bool>(false)>(
+            {{kernel.kernel_name}}_conditional_data_ptr(logits, logits_reduced) + token_num,
+            v_addr,
+            tmp_out,
+            cur_qSplitSize,
+            headSize_v,
+            cur_kvSplitSize,
+            cur_kvSplitSize,
+            vStrideN,
+            headSize_v);
         }
+{%- endif %}
         token_num += cur_kvSplitSize;
       }
       if (skipped_partition) {
@@ -1174,11 +1170,9 @@ FLEX_DECODING_TEMPLATE = r"""
       // Move to the next query
       at::native::data_index_step(i, batchSize, j, num_head, partition_id, num_partitions);
     }
-{%- if not lowp_v %}
+{%- if use_brgemm_v %}
 
-    if constexpr (!std::is_same_v<scalar_t, at::Half>) {
-      at::native::cpublas::brgemm_release();
-    }
+    at::native::cpublas::brgemm_release();
 {%- endif %}
   });
 
@@ -1278,7 +1272,6 @@ class CppFlexAttentionTemplate(CppTemplate):
         kv_block_size,
         q_block_size,
         partition_size,
-        use_decoding,
         has_other_buffer,
         no_full_kv_block,
         fake_buffers,
@@ -1313,7 +1306,9 @@ class CppFlexAttentionTemplate(CppTemplate):
         self.kv_block_size = kv_block_size
         self.q_block_size = q_block_size
         self.partition_size = partition_size
-        self.use_decoding = use_decoding
+        self.use_decoding = self.use_flex_decoding(
+            input_nodes[0], input_nodes[1], partition_size, kv_block_size
+        )
         self.has_other_buffer = has_other_buffer
         self.no_full_kv_block = no_full_kv_block
         self.other_buffer_input_offset = 2
@@ -1325,8 +1320,15 @@ class CppFlexAttentionTemplate(CppTemplate):
         self.kernel_input_name_to_buffer = kernel_input_name_to_buffer
         self.block_vars = block_vars
         # Key/value may be in a lower precision than query (e.g. an FP8 KV cache)
+        q_dtype = self.input_nodes[0].get_dtype()
         self.key_dtype = self.input_nodes[1].get_dtype()
         self.value_dtype = self.input_nodes[2].get_dtype()
+        lowp_kv = self.key_dtype != q_dtype or self.value_dtype != q_dtype
+        if lowp_kv and not self.use_decoding:
+            raise AssertionError(
+                f"{self.key_dtype} key / {self.value_dtype} value with a {q_dtype} query "
+                "are only supported by FLEX_DECODING_TEMPLATE"
+            )
         self.extra_sizevars = list(
             OrderedSet(
                 val
@@ -1520,7 +1522,6 @@ class CppFlexAttentionTemplate(CppTemplate):
         kv_block_size,
         q_block_size,
         partition_size,
-        use_decoding,
         has_other_buffer,
         no_full_kv_block,
         fake_buffers,
@@ -1547,7 +1548,6 @@ class CppFlexAttentionTemplate(CppTemplate):
             kv_block_size=kv_block_size,
             q_block_size=q_block_size,
             partition_size=partition_size,
-            use_decoding=use_decoding,
             has_other_buffer=has_other_buffer,
             no_full_kv_block=no_full_kv_block,
             fake_buffers=fake_buffers,
@@ -1569,23 +1569,24 @@ class CppFlexAttentionTemplate(CppTemplate):
         partition_size: int,
         kv_block_size: int,
     ) -> bool:
-        # choose from FLEX_ATTENTION or FLEX_DECODING
         # Logical (B, H, S, D) sizes; the backing buffer may have a different shape.
-        q_batch_size, q_num_heads, q_seq_len, _ = query.get_size()
+        q_batch_size, _, q_seq_len, _ = query.get_size()
         k_seq_len = key.get_size()[2]
-        if not all(
-            sympy.sympify(val).is_number
-            for val in [q_batch_size, q_num_heads, q_seq_len, k_seq_len]
-        ):
-            return False
-        # if static shape, FLEX_DECODING will be chosen with these conditions:
-        #  1) partition size is multiple of kv block size, so each partition has several blocks
-        #  2) decoding scenario: q seq length is 1
-        #  3) The actual k seq length (k_seq_len / q_batch_size) is large enough
-        return bool(
+        min_kv_per_seq = max(partition_size * 2, 512)
+        sv = V.graph.sizevars
+        # statically_known_* adds no guards: a size that cannot be proven falls back
+        # to FLEX_ATTENTION_TEMPLATE.
+        return (
+            # Each partition holds a whole number of KV blocks.
             partition_size % kv_block_size == 0
-            and q_seq_len == 1
-            and k_seq_len / q_batch_size >= max(partition_size * 2, 512)
+            # Decoding: a single query token.
+            and sv.statically_known_equals(q_seq_len, 1)
+            # Non-empty batch; with B == 0 the KV length check below passes trivially.
+            and sv.statically_known_gt(q_batch_size, 0)
+            # The KV length per sequence (k_seq_len / B, since a paged KV cache of
+            # shape (1, H, MAX_S, D) is shared by the batch) spans at least two
+            # partitions and 512 tokens, so splitting KV across threads pays off.
+            and sv.statically_known_geq(k_seq_len, q_batch_size * min_kv_per_seq)
         )
 
     def render(  # type: ignore[override,return]
@@ -1612,8 +1613,8 @@ class CppFlexAttentionTemplate(CppTemplate):
         value = kernel.permute(self.input_nodes[2], [0, 2, 1, 3])
         self.accumulate_dtype = torch.float
         self.input_dtype = query.layout.dtype
-        lowp_k = self.key_dtype != self.input_dtype
-        lowp_v = self.value_dtype != self.input_dtype
+        q_dtype = self.input_dtype
+        use_brgemm_v = q_dtype != torch.float16 and self.value_dtype == q_dtype
 
         num_threads = parallel_num_threads()
         if not isinstance(self.output_node, ir.IRNode):
@@ -1651,9 +1652,7 @@ class CppFlexAttentionTemplate(CppTemplate):
             mask_buf_idx=self.mask_buf_idx,
             partition_size=self.partition_size,
             amx_supported=self.amx_supported,
-            key_t=kernel.dtype(key) if lowp_k else "scalar_t",
-            value_t=kernel.dtype(value) if lowp_v else "scalar_t",
-            lowp_v=lowp_v,
+            use_brgemm_v=use_brgemm_v,
         )
         with contextlib.ExitStack() as stack:
             for buf in self.fake_buffers:
