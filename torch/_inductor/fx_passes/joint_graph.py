@@ -1271,7 +1271,20 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
-def scatter_upon_const_tensor_extra_check(m):
+# Most indices per row along the scatter dim that scatter_add_upon_zeros accepts. Every
+# output element compares itself against all of them: with 16 indices on 32k-long rows,
+# that costs more than ATen's deterministic scatter_add.
+# TODO: the cost is indices x row length. A cap on their product would also accept k = 16
+# on short rows (3-14x faster than ATen's deterministic scatter_add on GB300, E <= 1024)
+# and reject k = 8 on 152k-long rows (0.77x standalone). Picking it needs a new sweep.
+_MAX_SCATTER_INDICES = 8
+
+
+def scatter_upon_const_tensor_extra_check(m, max_indices: int = 1):
+    """Shape checks shared by the full + scatter rewrites.
+
+    `max_indices` caps the indices per row along dim; aten.scatter.value keeps 1.
+    """
     if not config.optimize_scatter_upon_const_tensor:
         return False
     full_shape = [
@@ -1288,7 +1301,8 @@ def scatter_upon_const_tensor_extra_check(m):
         return False
 
     # Checked before the sizes below, so a selector this rejects adds no size guard.
-    if not statically_known_true(selector_ft.size(dim) == 1):
+    num_indices = selector_ft.size(dim)
+    if not (isinstance(num_indices, int) and 1 <= num_indices <= max_indices):
         return False
 
     # With no output element along dim, nothing would check the indices: eager raises
@@ -1347,6 +1361,10 @@ def scatter_upon_const_tensor(
 
     TODO: Support tensor values for aten.scatter.src as well (scatter_add into
     zeros is handled by scatter_add_upon_zeros below).
+    TODO: k > 1 indices per row. The where fuses the mask into its consumer (DSv3
+    router fwd, deterministic algorithms, GB300: 41.0 -> 32.0 us), but standalone it
+    loses to ATen's 2-kernel scatter (0.32x at E = 152064, k = 8). Needs a choice
+    that knows whether the mask fuses, i.e. in the scheduler.
     """
     from torch._inductor import metrics
 
@@ -1408,7 +1426,12 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
     ):
         return False
 
-    return scatter_upon_const_tensor_extra_check(match)
+    # More than one index per row costs a compare per index for every output element.
+    # On GPU, Inductor's atomic scatter_add is usually faster, but its sum order changes
+    # from run to run and with batch size.
+    deterministic = config.deterministic_mode_enabled() or config.batch_invariant
+    max_indices = _MAX_SCATTER_INDICES if deterministic else 1
+    return scatter_upon_const_tensor_extra_check(match, max_indices)
 
 
 @register_graph_pattern(
@@ -1434,11 +1457,15 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
 def scatter_add_upon_zeros(
     match: Match, shape, background_val, dtype, dim, selector, src
 ):
-    """Replace scatter_add into zeros with a one-hot where when each output gets at most one value.
+    """Replace scatter_add into zeros with a sum of one-hot wheres, one per index along dim.
 
-    Example (gather backward):
-        scatter_add(zeros[T, V], -1, index[T, 1], grad[T, 1])
-        -> 0 + where(index == arange(V), grad, 0)
+    Example (gather backward of a top-2 router):
+        scatter_add(zeros[T, E], -1, index[T, 2], grad[T, 2])
+        -> 0 + where(index[:, 0:1] == arange(E), grad[:, 0:1], 0)
+             + where(index[:, 1:2] == arange(E), grad[:, 1:2], 0)
+
+    Each output adds its row's sources in index order, so the result is deterministic
+    without atomics, and repeated indices accumulate as in scatter_add.
 
     TODO: with no consumer to fuse into, the where is slower than zeros + scatter_add
     (GB300, fp32 [4096, 151936] on dim -1: 0.92x; [151936, 4096] on dim 0: 0.67x).
@@ -1453,7 +1480,14 @@ def scatter_add_upon_zeros(
         length = shape[dim]
         view_shape = [1] * len(shape)
         view_shape[dim] = length
-        positions = torch.arange(length, device=selector.device, dtype=torch.int64)
+        # int32 positions when they fit: every output compares itself against all of
+        # its row's indices, and int64 compares are slower.
+        position_dtype = (
+            torch.int32
+            if statically_known_true(length <= torch.iinfo(torch.int32).max)
+            else torch.int64
+        )
+        positions = torch.arange(length, device=selector.device, dtype=position_dtype)
         positions = positions.view(*view_shape)
 
         # Gathering selector from the positions returns the same values while keeping
@@ -1463,7 +1497,9 @@ def scatter_add_upon_zeros(
         # Add onto +0.0 as scatter_add does: a -0.0 src gives +0.0, and a NaN src the
         # device add's NaN.
         total = torch.zeros((), dtype=src.dtype, device=src.device)
-        total = total + torch.where(selector == positions, src, 0)
+        for i in range(selector.size(dim)):
+            mask = selector.narrow(dim, i, 1) == positions
+            total = total + torch.where(mask, src.narrow(dim, i, 1), 0)
 
         # torch.where(mask, bool_src, 0) promotes to int64; cast back to self's dtype.
         return total.to(dtype)
