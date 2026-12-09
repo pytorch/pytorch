@@ -41,8 +41,18 @@ class ShardedTensorTestBase(MultiProcessTestCase):
         # Bind the per-rank device for accelerator backends. gloo is excluded: it
         # is the default backend for cpu and mps, which have no per-rank
         # accelerator device index.
-        if torch.accelerator.is_available() and backend != dist.Backend.GLOO:
-            torch.accelerator.set_device_index(self.rank)
+        if backend != dist.Backend.GLOO:
+            device_type = getattr(self, "device_type", None)
+            # Bind on the device type the test was instantiated for:
+            # torch.accelerator is the process-wide default accelerator, which is
+            # a different type on a host that registers more than one.
+            device_mod = (
+                torch.get_device_module(device_type)
+                if device_type is not None
+                else torch.accelerator
+            )
+            if device_mod.is_available():
+                device_mod.set_device(self.rank)
 
     def init_rpc(self):
         rpc_backend_options = rpc.TensorPipeRpcBackendOptions(
