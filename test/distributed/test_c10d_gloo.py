@@ -3520,17 +3520,14 @@ class CommTest(CommTestBase):
         for root_rank in ranks:
             self._test_broadcast_coalesced(process_group, device, root_rank)
 
-    @skip_if_lt_x_gpu(2)
     @requires_gloo()
     def test_gloo_rank_membership(self):
         self._test_rank_membership(backend="gloo")
 
-    @skip_if_lt_x_gpu(2)
     @requires_gloo()
     def test_tensor_dtype_mismatch(self):
         self._test_tensor_dtype_mismatch(backend="gloo")
 
-    @skip_if_lt_x_gpu(2)
     @requires_gloo()
     def test_tensor_dtype_complex(self):
         self._test_tensor_dtype_complex(backend="gloo")
