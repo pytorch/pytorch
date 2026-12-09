@@ -280,85 +280,108 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
     def test_dedup_negative_controls_and_dynamic_symbols(self):
         """Differing config, true input aliasing, dtype, shape, or distinct
         symbolic dims must not share a compiled artifact."""
+        with self.subTest("distinct_config_aliasing_dtype_shape"):
 
-        def distinct_fn(a, b, c, d):
-            with fx_traceback.annotate(
-                {"compile_with_inductor": {"inductor_configs": {"max_autotune": False}}}
-            ):
-                r1 = a + b
-            s1 = torch.sin(r1)
-            with fx_traceback.annotate(
-                {"compile_with_inductor": {"inductor_configs": {"max_autotune": True}}}
-            ):
-                r2 = s1 + b
-            s2 = torch.sin(r2)
-            # Two distinct placeholders sharing the exact same storage.
-            v1, v2 = s2.view(8, 16), s2.view(16, 8).view(8, 16)
-            with fx_traceback.annotate(
-                {"compile_with_inductor": {"inductor_configs": {"max_autotune": False}}}
-            ):
-                r3 = v1 + v2
-            c_in = c + torch.sin(r3).mean().to(c.dtype)
-            with fx_traceback.annotate(
-                {"compile_with_inductor": {"inductor_configs": {"max_autotune": False}}}
-            ):
-                r4 = c_in + c
-            d_in = d + torch.sin(r4).mean().to(d.dtype)
-            with fx_traceback.annotate(
-                {"compile_with_inductor": {"inductor_configs": {"max_autotune": False}}}
-            ):
-                r5 = d_in + d
-            return r5.sum()
+            def distinct_fn(a, b, c, d):
+                with fx_traceback.annotate(
+                    {
+                        "compile_with_inductor": {
+                            "inductor_configs": {"max_autotune": False}
+                        }
+                    }
+                ):
+                    r1 = a + b
+                s1 = torch.sin(r1)
+                with fx_traceback.annotate(
+                    {
+                        "compile_with_inductor": {
+                            "inductor_configs": {"max_autotune": True}
+                        }
+                    }
+                ):
+                    r2 = s1 + b
+                s2 = torch.sin(r2)
+                # Two distinct placeholders sharing the exact same storage.
+                v1, v2 = s2.view(8, 16), s2.view(16, 8).view(8, 16)
+                with fx_traceback.annotate(
+                    {
+                        "compile_with_inductor": {
+                            "inductor_configs": {"max_autotune": False}
+                        }
+                    }
+                ):
+                    r3 = v1 + v2
+                c_in = c + torch.sin(r3).mean().to(c.dtype)
+                with fx_traceback.annotate(
+                    {
+                        "compile_with_inductor": {
+                            "inductor_configs": {"max_autotune": False}
+                        }
+                    }
+                ):
+                    r4 = c_in + c
+                d_in = d + torch.sin(r4).mean().to(d.dtype)
+                with fx_traceback.annotate(
+                    {
+                        "compile_with_inductor": {
+                            "inductor_configs": {"max_autotune": False}
+                        }
+                    }
+                ):
+                    r5 = d_in + d
+                return r5.sum()
 
-        opt_d = torch.compile(
-            distinct_fn,
-            backend=aot_eager_regional_inductor(serialize=False),
-            fullgraph=True,
-        )
-        a = torch.randn(8, 16)
-        b = torch.randn(8, 16)
-        c = torch.randn(8, 16, dtype=torch.float64)
-        d = torch.randn(4, 16)
-        with mock.patch.object(
-            torch._inductor,
-            "standalone_compile",
-            wraps=torch._inductor.standalone_compile,
-        ) as spy_compile:
-            self.assertEqual(opt_d(a, b, c, d), distinct_fn(a, b, c, d))
-        self.assertEqual(spy_compile.call_count, 5)
+            opt_d = torch.compile(
+                distinct_fn,
+                backend=aot_eager_regional_inductor(serialize=False),
+                fullgraph=True,
+            )
+            a = torch.randn(8, 16)
+            b = torch.randn(8, 16)
+            c = torch.randn(8, 16, dtype=torch.float64)
+            d = torch.randn(4, 16)
+            with mock.patch.object(
+                torch._inductor,
+                "standalone_compile",
+                wraps=torch._inductor.standalone_compile,
+            ) as spy_compile:
+                self.assertEqual(opt_d(a, b, c, d), distinct_fn(a, b, c, d))
+            self.assertEqual(spy_compile.call_count, 5)
 
         # Dynamic symbols: chain an unmarked op between b and c so all 3
         # regions stay separate partitions. Regions 0 and 1 share x's symbol
         # (hit -> 1 compile); region 2 uses y's distinct symbol (miss -> 2nd
         # compile, keeping ShapeEnv guards intact on both symbols).
-        def sym_fn(x, y):
-            with fx_traceback.annotate({"compile_with_inductor": 0}):
-                a = x * 2 + 1
-            s = torch.sin(a)
-            with fx_traceback.annotate({"compile_with_inductor": 1}):
-                b = s * 2 + 1
-            y_in = y + torch.sin(b).sum()
-            with fx_traceback.annotate({"compile_with_inductor": 2}):
-                c = y_in * 2 + 1
-            return b.sum() + c.sum()
+        with self.subTest("dynamic_symbols"):
 
-        x = torch.randn(16, 32)
-        y = torch.randn(16, 32)
-        torch._dynamo.mark_dynamic(x, 0)
-        torch._dynamo.mark_dynamic(y, 0)
-        opt_s = torch.compile(
-            sym_fn,
-            backend=aot_eager_regional_inductor(serialize=False),
-            fullgraph=True,
-        )
-        with mock.patch.object(
-            torch._inductor,
-            "standalone_compile",
-            wraps=torch._inductor.standalone_compile,
-        ) as spy_compile:
-            self.assertEqual(opt_s(x, y), sym_fn(x, y))
-            self.assertEqual(opt_s(x[:6], y[:10]), sym_fn(x[:6], y[:10]))
-        self.assertEqual(spy_compile.call_count, 2)
+            def sym_fn(x, y):
+                with fx_traceback.annotate({"compile_with_inductor": 0}):
+                    a = x * 2 + 1
+                s = torch.sin(a)
+                with fx_traceback.annotate({"compile_with_inductor": 1}):
+                    b = s * 2 + 1
+                y_in = y + torch.sin(b).sum()
+                with fx_traceback.annotate({"compile_with_inductor": 2}):
+                    c = y_in * 2 + 1
+                return b.sum() + c.sum()
+
+            x = torch.randn(16, 32)
+            y = torch.randn(16, 32)
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(y, 0)
+            opt_s = torch.compile(
+                sym_fn,
+                backend=aot_eager_regional_inductor(serialize=False),
+                fullgraph=True,
+            )
+            with mock.patch.object(
+                torch._inductor,
+                "standalone_compile",
+                wraps=torch._inductor.standalone_compile,
+            ) as spy_compile:
+                self.assertEqual(opt_s(x, y), sym_fn(x, y))
+                self.assertEqual(opt_s(x[:6], y[:10]), sym_fn(x[:6], y[:10]))
+            self.assertEqual(spy_compile.call_count, 2)
 
         # BypassAOTAutogradCache fallback: freezing=True, torch.cond, and
         # shape_env=None must fall back cleanly instead of raising.
@@ -372,137 +395,152 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
             return b
 
         x_small = torch.randn(8, 16)
-        with (
-            torch._inductor.config.patch(fx_graph_cache=False),
-            mock.patch.object(
-                torch._inductor,
-                "standalone_compile",
-                wraps=torch._inductor.standalone_compile,
-            ) as spy_compile,
-        ):
-            opt_nocache = torch.compile(
-                plain_two_regions,
+        with self.subTest("fx_graph_cache_false"):
+            with (
+                torch._inductor.config.patch(fx_graph_cache=False),
+                mock.patch.object(
+                    torch._inductor,
+                    "standalone_compile",
+                    wraps=torch._inductor.standalone_compile,
+                ) as spy_compile,
+            ):
+                opt_nocache = torch.compile(
+                    plain_two_regions,
+                    backend=aot_eager_regional_inductor(serialize=False),
+                    fullgraph=True,
+                )
+                self.assertEqual(opt_nocache(x_small), plain_two_regions(x_small))
+            self.assertEqual(spy_compile.call_count, 1)
+
+        with self.subTest("freezing_true"):
+            with (
+                torch.no_grad(),
+                torch._inductor.config.patch(freezing=True),
+            ):
+                opt_freeze = torch.compile(
+                    plain_two_regions,
+                    backend=aot_eager_regional_inductor(serialize=False),
+                    fullgraph=True,
+                )
+                self.assertEqual(opt_freeze(x_small), plain_two_regions(x_small))
+
+        with self.subTest("torch_cond"):
+
+            def cond_region(x):
+                with fx_traceback.annotate({"compile_with_inductor": 0}):
+                    return torch.cond(
+                        x.sum() > 0, lambda t: t + 1, lambda t: t - 1, (x,)
+                    )
+
+            opt_cond = torch.compile(
+                cond_region,
                 backend=aot_eager_regional_inductor(serialize=False),
                 fullgraph=True,
             )
-            self.assertEqual(opt_nocache(x_small), plain_two_regions(x_small))
-        self.assertEqual(spy_compile.call_count, 1)
+            self.assertEqual(opt_cond(x_small), cond_region(x_small))
 
-        with (
-            torch.no_grad(),
-            torch._inductor.config.patch(freezing=True),
-        ):
-            opt_freeze = torch.compile(
-                plain_two_regions,
-                backend=aot_eager_regional_inductor(serialize=False),
-                fullgraph=True,
-            )
-            self.assertEqual(opt_freeze(x_small), plain_two_regions(x_small))
+        with self.subTest("shape_env_none"):
+            with FakeTensorMode(shape_env=None) as fm_nose:
+                fx_nose = fm_nose.from_tensor(torch.ones(4, 4))
+                g_nose = torch.fx.Graph()
+                pn = g_nose.placeholder("x")
+                pn.meta["val"] = fx_nose
+                an = g_nose.call_function(torch.ops.aten.add.Tensor, (pn, 1.0))
+                an.meta["val"] = fx_nose + 1.0
+                an.meta["custom"] = {"compile_with_inductor": 0}
+                g_nose.output(an)
+                gm_nose = torch.fx.GraphModule({}, g_nose)
+                with torch._guards.tracing(torch._guards.TracingContext(fm_nose)):
+                    compiled_nose = regional_inductor(gm_nose, None)
+            self.assertEqual(compiled_nose([torch.ones(4, 4)]), torch.full((4, 4), 2.0))
 
-        def cond_region(x):
-            with fx_traceback.annotate({"compile_with_inductor": 0}):
-                return torch.cond(x.sum() > 0, lambda t: t + 1, lambda t: t - 1, (x,))
+        with self.subTest("preexisting_arg_0"):
+            # Pre-existing arg_0 placeholder name must still canonicalize identically.
+            g1 = torch.fx.Graph()
+            p1, p2 = g1.placeholder("x"), g1.placeholder("arg_0")
+            g1.output(g1.call_function(torch.ops.aten.add.Tensor, (p1, p2)))
+            gm1 = torch.fx.GraphModule({}, g1)
 
-        opt_cond = torch.compile(
-            cond_region,
-            backend=aot_eager_regional_inductor(serialize=False),
-            fullgraph=True,
-        )
-        self.assertEqual(opt_cond(x_small), cond_region(x_small))
+            g2 = torch.fx.Graph()
+            q1, q2 = g2.placeholder("p"), g2.placeholder("q")
+            g2.output(g2.call_function(torch.ops.aten.add.Tensor, (q1, q2)))
+            gm2 = torch.fx.GraphModule({}, g2)
 
-        with FakeTensorMode(shape_env=None) as fm_nose:
-            fx_nose = fm_nose.from_tensor(torch.ones(4, 4))
-            g_nose = torch.fx.Graph()
-            pn = g_nose.placeholder("x")
-            pn.meta["val"] = fx_nose
-            an = g_nose.call_function(torch.ops.aten.add.Tensor, (pn, 1.0))
-            an.meta["val"] = fx_nose + 1.0
-            an.meta["custom"] = {"compile_with_inductor": 0}
-            g_nose.output(an)
-            gm_nose = torch.fx.GraphModule({}, g_nose)
-            with torch._guards.tracing(torch._guards.TracingContext(fm_nose)):
-                compiled_nose = regional_inductor(gm_nose, None)
-        self.assertEqual(compiled_nose([torch.ones(4, 4)]), torch.full((4, 4), 2.0))
-
-        # Pre-existing arg_0 placeholder name must still canonicalize identically.
-        g1 = torch.fx.Graph()
-        p1, p2 = g1.placeholder("x"), g1.placeholder("arg_0")
-        g1.output(g1.call_function(torch.ops.aten.add.Tensor, (p1, p2)))
-        gm1 = torch.fx.GraphModule({}, g1)
-
-        g2 = torch.fx.Graph()
-        q1, q2 = g2.placeholder("p"), g2.placeholder("q")
-        g2.output(g2.call_function(torch.ops.aten.add.Tensor, (q1, q2)))
-        gm2 = torch.fx.GraphModule({}, g2)
-
-        _canonicalize_submod_for_cache(gm1)
-        _canonicalize_submod_for_cache(gm2)
-        self.assertEqual(gm1.code, gm2.code)
+            _canonicalize_submod_for_cache(gm1)
+            _canonicalize_submod_for_cache(gm2)
+            self.assertEqual(gm1.code, gm2.code)
 
         # Direct pre-AOT hand-built graphs with mutable ops (OpOverload,
         # OpOverloadPacket, call_method) on aliased views of different base
         # shapes must skip canonicalization, not collide, and match eager.
         for kind in ("overload", "packet", "method"):
-            with FakeTensorMode(shape_env=ShapeEnv()) as fake_mode:
-                base_2d = fake_mode.from_tensor(torch.ones(4, 4))
-                v0a = base_2d.view(-1)[0:8]
-                v0b = base_2d.view(-1)[4:12]
-                base_1d = fake_mode.from_tensor(torch.ones(16))
-                v1a = base_1d[0:8]
-                v1b = base_1d[4:12]
+            with self.subTest(mutable_kind=kind):
+                with FakeTensorMode(shape_env=ShapeEnv()) as fake_mode:
+                    base_2d = fake_mode.from_tensor(torch.ones(4, 4))
+                    v0a = base_2d.view(-1)[0:8]
+                    v0b = base_2d.view(-1)[4:12]
+                    base_1d = fake_mode.from_tensor(torch.ones(16))
+                    v1a = base_1d[0:8]
+                    v1b = base_1d[4:12]
 
-                ga = torch.fx.Graph()
-                n0a, n0b = ga.placeholder("v0a"), ga.placeholder("v0b")
-                n1a, n1b = ga.placeholder("v1a"), ga.placeholder("v1b")
-                for n, v in ((n0a, v0a), (n0b, v0b), (n1a, v1a), (n1b, v1b)):
-                    n.meta["val"] = v
+                    ga = torch.fx.Graph()
+                    n0a, n0b = ga.placeholder("v0a"), ga.placeholder("v0b")
+                    n1a, n1b = ga.placeholder("v1a"), ga.placeholder("v1b")
+                    for n, v in ((n0a, v0a), (n0b, v0b), (n1a, v1a), (n1b, v1b)):
+                        n.meta["val"] = v
 
-                def _emit_add_(lhs, val, rid):
-                    if kind == "overload":
-                        node = ga.call_function(torch.ops.aten.add_.Tensor, (lhs, 1.0))
-                    elif kind == "packet":
-                        node = ga.call_function(torch.ops.aten.add_, (lhs, 1.0))
-                    else:
-                        node = ga.call_method("add_", (lhs, 1.0))
-                    node.meta["val"] = val
-                    node.meta["custom"] = {
-                        "compile_with_inductor": {"inductor_region": rid}
+                    def _emit_add_(lhs, val, rid):
+                        if kind == "overload":
+                            node = ga.call_function(
+                                torch.ops.aten.add_.Tensor, (lhs, 1.0)
+                            )
+                        elif kind == "packet":
+                            node = ga.call_function(torch.ops.aten.add_, (lhs, 1.0))
+                        else:
+                            node = ga.call_method("add_", (lhs, 1.0))
+                        node.meta["val"] = val
+                        node.meta["custom"] = {
+                            "compile_with_inductor": {"inductor_region": rid}
+                        }
+                        return node
+
+                    op0a = _emit_add_(n0a, v0a, 0)
+                    op0b = ga.call_function(torch.ops.aten.add.Tensor, (op0a, n0b))
+                    op0b.meta["val"] = v0a + v0b
+                    op0b.meta["custom"] = {
+                        "compile_with_inductor": {"inductor_region": 0}
                     }
-                    return node
-
-                op0a = _emit_add_(n0a, v0a, 0)
-                op0b = ga.call_function(torch.ops.aten.add.Tensor, (op0a, n0b))
-                op0b.meta["val"] = v0a + v0b
-                op0b.meta["custom"] = {"compile_with_inductor": {"inductor_region": 0}}
-                op1a = _emit_add_(n1a, v1a, 1)
-                op1b = ga.call_function(torch.ops.aten.add.Tensor, (op1a, n1b))
-                op1b.meta["val"] = v1a + v1b
-                op1b.meta["custom"] = {"compile_with_inductor": {"inductor_region": 1}}
-                ga.output((op0b, op1b))
-                gm_alias = torch.fx.GraphModule({}, ga)
-                with (
-                    mock.patch.object(
-                        torch._inductor,
-                        "standalone_compile",
-                        wraps=torch._inductor.standalone_compile,
-                    ) as spy_compile,
-                    torch._guards.tracing(torch._guards.TracingContext(fake_mode)),
-                ):
-                    compiled_alias = regional_inductor(gm_alias, None)
-            self.assertEqual(spy_compile.call_count, 2)
-            r0_base = torch.ones(4, 4)
-            r1_base = torch.ones(16)
-            o0, o1 = compiled_alias(
-                [
-                    r0_base.view(-1)[0:8],
-                    r0_base.view(-1)[4:12],
-                    r1_base[0:8],
-                    r1_base[4:12],
-                ]
-            )
-            expected = torch.tensor([4.0, 4.0, 4.0, 4.0, 3.0, 3.0, 3.0, 3.0])
-            self.assertEqual(o0, expected)
-            self.assertEqual(o1, expected)
+                    op1a = _emit_add_(n1a, v1a, 1)
+                    op1b = ga.call_function(torch.ops.aten.add.Tensor, (op1a, n1b))
+                    op1b.meta["val"] = v1a + v1b
+                    op1b.meta["custom"] = {
+                        "compile_with_inductor": {"inductor_region": 1}
+                    }
+                    ga.output((op0b, op1b))
+                    gm_alias = torch.fx.GraphModule({}, ga)
+                    with (
+                        mock.patch.object(
+                            torch._inductor,
+                            "standalone_compile",
+                            wraps=torch._inductor.standalone_compile,
+                        ) as spy_compile,
+                        torch._guards.tracing(torch._guards.TracingContext(fake_mode)),
+                    ):
+                        compiled_alias = regional_inductor(gm_alias, None)
+                self.assertEqual(spy_compile.call_count, 2)
+                r0_base = torch.ones(4, 4)
+                r1_base = torch.ones(16)
+                o0, o1 = compiled_alias(
+                    [
+                        r0_base.view(-1)[0:8],
+                        r0_base.view(-1)[4:12],
+                        r1_base[0:8],
+                        r1_base[4:12],
+                    ]
+                )
+                expected = torch.tensor([4.0, 4.0, 4.0, 4.0, 3.0, 3.0, 3.0, 3.0])
+                self.assertEqual(o0, expected)
+                self.assertEqual(o1, expected)
 
     def test_dedup_symint_placeholders(self):
         """Two regions computing `s // 2` share one compile when they read the same
@@ -736,7 +774,16 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
                     opt_strict(x)
 
     def test_dedup_skips_side_effects_in_hops_and_container_inputs(self):
-        """A mutation inside a HOP subgraph, with_effects, or a container input skips canonicalization."""
+        """A mutation inside a HOP subgraph, side-effecting HOPs, or a container input skips canonicalization."""
+        from torch._higher_order_ops.cutedsl_kernel_wrap import (
+            cutedsl_kernel_wrapper_mutation,
+        )
+        from torch._higher_order_ops.print import print as hop_print
+        from torch._higher_order_ops.register_hook import register_hook_op
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            triton_kernel_wrapper_mutation,
+        )
+
         inner = torch.fx.Graph()
         inner_x = inner.placeholder("x")
         inner.output((inner.call_function(torch.ops.aten.add_.Tensor, (inner_x, 1.0)),))
@@ -762,6 +809,54 @@ class RegionalInductorTests(torch._inductor.test_case.TestCase):
         )
         effects_gm = torch.fx.GraphModule({}, effects_graph)
         self.assertFalse(_can_canonicalize_submod(effects_gm, [torch.ones(0)]))
+
+        for hop in (triton_kernel_wrapper_mutation, cutedsl_kernel_wrapper_mutation):
+            with self.subTest(user_kernel_hop=hop.name()):
+                kernel_graph = torch.fx.Graph()
+                kx = kernel_graph.placeholder("x")
+                kernel_graph.output(
+                    (
+                        kernel_graph.call_function(
+                            hop,
+                            (),
+                            {
+                                "kernel_idx": 0,
+                                "constant_args_idx": 0,
+                                "kwargs": {"x": kx},
+                            },
+                        ),
+                    )
+                )
+                self.assertFalse(
+                    _can_canonicalize_submod(
+                        torch.fx.GraphModule({}, kernel_graph), [torch.ones(4)]
+                    )
+                )
+
+        print_graph = torch.fx.Graph()
+        px = print_graph.placeholder("x")
+        print_graph.output((print_graph.call_function(hop_print, ("{x}",), {"x": px}),))
+        self.assertFalse(
+            _can_canonicalize_submod(
+                torch.fx.GraphModule({}, print_graph), [torch.ones(4)]
+            )
+        )
+
+        hook_body = torch.fx.Graph()
+        grad = hook_body.placeholder("grad")
+        hook_body.output(
+            (hook_body.call_function(torch.ops.aten.add.Tensor, (grad, 1.0)),)
+        )
+        hook_graph = torch.fx.Graph()
+        hx = hook_graph.placeholder("x")
+        hook_attr = hook_graph.get_attr("hook_0")
+        hook_graph.output(
+            (hook_graph.call_function(register_hook_op, (hx, hook_attr)),)
+        )
+        hook_gm = torch.fx.GraphModule(
+            {"hook_0": torch.fx.GraphModule({}, hook_body)}, hook_graph
+        )
+        self.assertFalse(_can_canonicalize_submod(hook_gm, [torch.ones(4)]))
 
         add_graph = torch.fx.Graph()
         add_x = add_graph.placeholder("x")

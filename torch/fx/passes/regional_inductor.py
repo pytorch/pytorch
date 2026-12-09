@@ -58,7 +58,7 @@ def _can_canonicalize_submod(
     aten.add.Tensor, operator.getitem, operator.floordiv, torch.sym_max    OK
     torch.cond and other HOPs (uncacheable ones bypass the cache later)  OK
     aten.add_.Tensor, aten.add.out, c10d.allreduce_                       skip: mutation
-    triton_kernel_wrapper_mutation, with_effects                         skip: side effect
+    user-kernel mutation HOPs, impure HOPs, with_effects, register_hook  skip: side effect
     a HOP whose subgraph calls aten.add_.Tensor                          skip: mutation
     aten.as_strided.default(x, size, stride, storage_offset)             skip: offset not in key
     aten.add_ (OpOverloadPacket), call_method, call_module, torch.fill_   skip: not allowlisted
@@ -72,6 +72,8 @@ def _can_canonicalize_submod(
         if isinstance(inp, (list, tuple, dict)):
             return False
 
+        # Skip pre-AOT grad-tracking inputs and FakeTensors carrying baked
+        # constant/item_memo values, which autograd_cache_key does not hash.
         if isinstance(inp, torch.Tensor) and (
             inp.requires_grad
             or getattr(inp, "constant", None) is not None
@@ -102,6 +104,9 @@ def _can_canonicalize_submod(
             # as_strided's storage_offset counts from the start of x's storage, and
             # the cache key does not record x's own offset: x = b[0:8] and
             # x = b[2:10] would share one compiled artifact.
+            # TODO: record input storage_offset in AOTAutogradCache / FX graph
+            # cache keys when the graph reads storage-relative offsets so these
+            # regions can deduplicate too (touches global cache keys; separate PR).
             arg_names = [arg.name for arg in target._schema.arguments]
             args_by_name = {**dict(zip(arg_names, sub_node.args)), **sub_node.kwargs}
             if args_by_name.get("storage_offset") is not None:
@@ -114,12 +119,18 @@ def _can_canonicalize_submod(
                 and not target._schema.is_mutable
             )
         elif isinstance(target, torch._ops.HigherOrderOperator):
-            is_functional = target.name() not in (
-                "triton_kernel_wrapper_mutation",
-                "with_effects",
+            from torch._higher_order_ops.user_kernel_hop import (
+                is_user_kernel_mutation_hop,
+            )
+
+            is_functional = (
+                not is_user_kernel_mutation_hop(target)
+                and not sub_node.is_impure(impure_random=False)
+                and target.name() not in ("with_effects", "register_hook")
             )
         else:
             is_functional = target in _pure_python_targets()
+
         if not is_functional:
             return False
 
@@ -148,6 +159,9 @@ def _canonicalize_submod_for_cache(submod: torch.fx.GraphModule) -> None:
         for sub_node in submod.graph.nodes
         if sub_node.op == "output" or _is_symint_placeholder(sub_node)
     }
+
+    # _Namespace has no public reset API; reset to kept_names so renames
+    # assign arg_0, n_0, ... in node order.
     namespace = submod.graph._graph_namespace
     namespace._used_names = set(kept_names)
     namespace._base_count = {}
@@ -168,6 +182,7 @@ def _canonicalize_submod_for_cache(submod: torch.fx.GraphModule) -> None:
                 namespace._used_names.add(new_name)
             else:
                 sub_node._rename(new_name)
+
             if sub_node.op == "placeholder":
                 sub_node.target = sub_node.name
 
@@ -209,22 +224,69 @@ def _disable_remat_for_regional_subcompile() -> Iterator[None]:
         yield
 
 
-def _compile_submod(gm: torch.fx.GraphModule, prefix: str) -> torch.fx.GraphModule:
+_InputLayout = tuple[str, str, str] | str
+_InProcessCacheKey = tuple[str, tuple[_InputLayout, ...]]
+
+
+def _in_process_cache_key(
+    submod: torch.fx.GraphModule,
+    fake_inputs: list[Any],
+    submod_name: str,
+) -> _InProcessCacheKey | None:
+    """Return `(aot_key, input_layouts)` for in-process dedup, or None to compile per site."""
+    import torch._inductor.config as inductor_config
     from torch._functorch._aot_autograd.autograd_cache import BypassAOTAutogradCache
     from torch._inductor.codecache import BypassFxGraphCache
-    from torch._inductor.standalone_compile import (
-        AOTCompiledArtifact,
-        autograd_cache_key,
-    )
+    from torch._inductor.standalone_compile import autograd_cache_key
+
+    # Include exact symbolic identities of fake_inputs so distinct symbols (s0 vs s1)
+    # miss here and fall through to AOTAutogradCache._check_guards replay, while
+    # repeated layers sharing s0 hit in O(1).
+    try:
+        # This key never leaves the process, so it does not need the FX graph cache.
+        # freezing=True and uncacheable ops (torch.cond) still raise BypassAOTAutogradCache.
+        with inductor_config.patch(fx_graph_cache=True):
+            aot_key, _ = autograd_cache_key(
+                submod,
+                fake_inputs,
+                dynamic_shapes="from_tracing_context",
+                aot=True,
+            )
+
+        input_layouts: tuple[_InputLayout, ...] = tuple(
+            (repr(inp.shape), repr(inp.stride()), repr(inp.storage_offset()))
+            if isinstance(inp, torch.Tensor)
+            else repr(inp)
+            for inp in fake_inputs
+        )
+        return (aot_key, input_layouts)
+    except Exception as exc:
+        # As in AOTAutogradCache.load, a region whose key fails compiles without dedup.
+        # Strict mode raises any error but a Bypass, which only marks the region uncacheable.
+        is_bypass = isinstance(exc, (BypassAOTAutogradCache, BypassFxGraphCache))
+        if not is_bypass and (
+            torch._functorch.config.strict_autograd_cache
+            or torch._dynamo.config.strict_precompile
+        ):
+            raise
+
+        logger.debug(
+            "Skipping in-process dedup for submodule %s: %s",
+            submod_name,
+            exc,
+        )
+        return None
+
+
+def _compile_submod(gm: torch.fx.GraphModule, prefix: str) -> torch.fx.GraphModule:
+    from torch._inductor.standalone_compile import AOTCompiledArtifact
 
     # Deduplicate structurally identical submodules within a single pass
     # (e.g., repeated transformer layers) by canonicalizing per-site node names
     # and keying on AOTAutogradCache's own cache key. Reused call sites emit no
     # structured-trace records of their own; the records carry the first site's
-    # subgraph_name. Note: GraphPickler serialization still visits each call site.
-    compiled_cache: dict[
-        tuple[str, tuple[str, ...]], tuple[str, Callable[..., Any]]
-    ] = {}
+    # subgraph_name.
+    compiled_cache: dict[_InProcessCacheKey, tuple[str, Callable[..., Any]]] = {}
 
     for node in gm.graph.nodes:
         if node.op == "call_module" and node.target.startswith(prefix):
@@ -287,50 +349,11 @@ def _compile_submod(gm: torch.fx.GraphModule, prefix: str) -> torch.fx.GraphModu
                     )
                 )
 
-                cache_key: tuple[str, tuple[str, ...]] | None = None
-                if can_share_in_process:
-                    # Include exact symbolic identities of fake_inputs in the
-                    # in-process key so distinct symbols (s0 vs s1) miss here
-                    # and fall through to AOTAutogradCache._check_guards replay,
-                    # while repeated layers sharing s0 hit in O(1).
-                    try:
-                        # This key never leaves the process, so it does not need the
-                        # FX graph cache. freezing=True and uncacheable ops (torch.cond)
-                        # still raise BypassAOTAutogradCache and compile per site.
-                        with inductor_config.patch(fx_graph_cache=True):
-                            aot_key, _ = autograd_cache_key(
-                                submod,
-                                fake_inputs,
-                                dynamic_shapes="from_tracing_context",
-                                aot=True,
-                            )
-                        sym_sig = tuple(
-                            repr(inp.shape)
-                            + repr(inp.stride())
-                            + repr(inp.storage_offset())
-                            if isinstance(inp, torch.Tensor)
-                            else repr(inp)
-                            for inp in fake_inputs
-                        )
-                        cache_key = (aot_key, sym_sig)
-                    except Exception as exc:
-                        # As in AOTAutogradCache.load, a region whose key fails compiles
-                        # without dedup. Strict mode raises any error but a Bypass, which
-                        # only marks the region as uncacheable.
-                        is_bypass = isinstance(
-                            exc, (BypassAOTAutogradCache, BypassFxGraphCache)
-                        )
-                        if not is_bypass and (
-                            torch._functorch.config.strict_autograd_cache
-                            or torch._dynamo.config.strict_precompile
-                        ):
-                            raise
-                        logger.debug(
-                            "Skipping in-process dedup for submodule %s: %s",
-                            node.target,
-                            exc,
-                        )
-                        cache_key = None
+                cache_key = (
+                    _in_process_cache_key(submod, fake_inputs, node.target)
+                    if can_share_in_process
+                    else None
+                )
 
                 cached = (
                     compiled_cache.get(cache_key) if cache_key is not None else None
