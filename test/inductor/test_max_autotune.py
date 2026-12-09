@@ -4754,6 +4754,60 @@ class TestMaxAutotune(TestCase):
         err = (out.float() - ref).abs()
         self.assertTrue(bool((err <= 1e-2 + 1e-1 * ref.abs()).all()))
 
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @fresh_cache()
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="ATEN,TRITON",
+        autotune_fallback_to_aten=False,
+    )
+    def test_decompose_k_addmm(self):
+        # addmm gets decompose-K too: the bias is added to the FP32 partial sum.
+        M, N, K = 64, 64, 2**16
+        torch.manual_seed(0)
+        a = torch.randn(M, K, device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randn(K, N, device=GPU_TYPE).to(torch.bfloat16)
+        bias = torch.randn(N, device=GPU_TYPE).to(torch.bfloat16)
+        ref = a.float() @ b.float() + bias.float()
+        # The bias is added before the one rounding: 257 + 0.75 rounds to 258 in
+        # bf16, while rounding 257 first (to 256) would give 256.
+        a_ones = torch.ones_like(a)
+        b_257 = torch.zeros_like(b)
+        b_257[:257] = 1
+        bias_frac = torch.full_like(bias, 0.75)
+        names: list[str] = []
+
+        def keep_decompose_k(choices):
+            # Also runs for the partials inside the subgraph; leave those alone.
+            kept = [c for c in choices if c.name.startswith("decompose_k_addmm")]
+            names.extend(c.name for c in kept)
+            return kept or choices
+
+        torch._dynamo.reset()
+        get_k_splits.cache_clear()
+        add_preprocessing_fn(keep_decompose_k)
+        try:
+            with config.patch({"triton.num_decompose_k_splits": 1}):
+                fn = torch.compile(lambda c, x, y: torch.addmm(c, x, y))
+                out, code = run_and_get_code(fn, bias, a, b)
+                out_exact = fn(bias_frac, a_ones, b_257)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+            get_k_splits.cache_clear()
+
+        self.assertTrue(names, names)
+        self.assertTrue(all(n.startswith("decompose_k_addmm_") for n in names))
+        FileCheck().check("extern_kernels.bmm_dtype").run(code[0])
+        err = (out.float() - ref).abs()
+        self.assertTrue(bool((err <= 1e-2 + 1e-1 * ref.abs()).all()))
+        self.assertTrue(bool((out_exact == 258).all()))
+
     @config.patch(
         {"test_configs.max_mm_configs": 4, "max_autotune_gemm_backends": "TRITON"}
     )

@@ -12,6 +12,7 @@ from torch.utils._ordered_set import OrderedSet
 from ...ir import get_free_symbols
 from ...kernel.decompose_k import (
     BLACKWELL_DECOMPOSE_K_PARTIAL_CONFIGS,
+    decompose_k_addmm_subgraph_template,
     decompose_k_subgraph_template,
     effective_two_ctas,
 )
@@ -98,6 +99,9 @@ def filter_decompose_k_splits(
 
 
 @register_template_heuristic(decompose_k_subgraph_template.uid, None, op_name="mm")
+@register_template_heuristic(
+    decompose_k_addmm_subgraph_template.uid, None, op_name="addmm"
+)
 class EmptyDecomposeKConfigHeuristics(TemplateConfigHeuristics):
     """empty heuristics to skip decompose k on anything not cuda"""
 
@@ -107,12 +111,22 @@ class EmptyDecomposeKConfigHeuristics(TemplateConfigHeuristics):
     "xpu",
     op_name="mm",
 )
+@register_template_heuristic(
+    decompose_k_addmm_subgraph_template.uid,
+    "xpu",
+    op_name="addmm",
+)
 # Register on CUDA (both NVIDIA and ROCm/HIP)
 # Runtime enablement is controlled by config.triton.num_decompose_k_splits (0 disables)
 @register_template_heuristic(
     decompose_k_subgraph_template.uid,
     "cuda",
     op_name="mm",
+)
+@register_template_heuristic(
+    decompose_k_addmm_subgraph_template.uid,
+    "cuda",
+    op_name="addmm",
 )
 # TODO(coconutruben): enable decompose k on other devices (xpu, cpu, mps, mtia)
 # by either adding specific register_template_heuristic tags, or setting the
