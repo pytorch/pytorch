@@ -46,6 +46,10 @@
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_devcomm_manager.hpp>
 #endif
 
+#if defined(USE_CUDA) || defined(USE_ROCM)
+#include <torch/csrc/distributed/c10d/cuda/RegistrationAllocator.hpp>
+#endif
+
 #ifdef USE_C10D_MPI
 #include <torch/csrc/distributed/c10d/ProcessGroupMPI.hpp>
 #endif
@@ -1932,6 +1936,26 @@ instead.)")
       py::arg("device"));
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
 #endif // USE_C10D_NCCL
+
+#if defined(USE_CUDA) || defined(USE_ROCM)
+  module.def(
+      "_new_registration_allocator",
+      [](std::vector<c10::intrusive_ptr<::c10d::Backend>> backends,
+         c10::DeviceIndex device,
+         std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
+             allocator,
+         bool symmetric)
+          -> std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> {
+        return ::c10d::RegistrationAllocator::create(
+            std::move(backends), device, std::move(allocator), symmetric);
+      },
+      py::arg("backends"),
+      py::arg("device"),
+      py::arg("allocator"),
+      py::arg("symmetric"),
+      py::call_guard<py::gil_scoped_release>(),
+      R"(The allocator behind ``torch.distributed._new_mem_pool``.)");
+#endif // USE_CUDA || USE_ROCM
 
   auto store =
       py::class_<::c10d::Store, c10::intrusive_ptr<::c10d::Store>, PythonStore>(

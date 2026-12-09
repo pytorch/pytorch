@@ -776,6 +776,57 @@ class TORCH_API Backend : public torch::CustomClassHolder {
             "Backend ", getBackendName(), " does not support getMemAllocator"));
   }
 
+  // Segment registration for dist._new_mem_pool. The pool's allocator calls
+  // checkSegmentRegistration once per backend when the pool is created, then
+  // registerSegment / deregisterSegment for each segment it allocates / frees,
+  // outside the caching allocator's lock. Override all three together.
+  // - Calls run on the thread that allocates or frees the segment (a free can
+  //   come from pool destruction, empty_cache or an out-of-memory retry), with
+  //   the segment's device current. Calls can run concurrently: a backend
+  //   synchronizes its own state and must not call back into the allocator.
+  // - registerSegment can run while a CUDA graph is captured (relaxed capture
+  //   mode, with the capturing stream current).
+  // - registerSegment may run before the backend has a communicator. The
+  //   backend then registers the segment once it creates one, in call order.
+  //   Symmetric registration is collective: every rank registers the same
+  //   segments in the same order.
+  // - The pool keeps the backend alive until its last segment is freed, which
+  //   can be after shutdown() or abort(); deregisterSegment must still succeed
+  //   then.
+  // - deregisterSegment must accept a segment whose registration failed
+  //   (rollback), and must raise if the backend may still use its storage; the
+  //   allocator then keeps the storage instead of freeing it.
+  virtual void checkSegmentRegistration(
+      c10::Device /*device*/,
+      bool /*symmetric*/) {
+    TORCH_CHECK(
+        false,
+        c10::str(
+            "Backend ",
+            getBackendName(),
+            " does not support MemPool segment registration"));
+  }
+  virtual void registerSegment(
+      void* /*ptr*/,
+      size_t /*size*/,
+      c10::Device /*device*/,
+      bool /*symmetric*/) {
+    TORCH_CHECK(
+        false,
+        c10::str(
+            "Backend ",
+            getBackendName(),
+            " does not support MemPool segment registration"));
+  }
+  virtual void deregisterSegment(void* /*ptr*/) {
+    TORCH_CHECK(
+        false,
+        c10::str(
+            "Backend ",
+            getBackendName(),
+            " does not support MemPool segment registration"));
+  }
+
   // Allocate tensor (aten::empty) from backend's communication-optimized memory
   // pool
   virtual at::Tensor allocateTensor(long size, at::TensorOptions options = {}) {
