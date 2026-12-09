@@ -27,6 +27,16 @@ def _sleep():
     time.sleep(1000)
 
 
+def _exit_immediately():
+    import os
+
+    os._exit(1)
+
+
+def _exit_after_put(q):
+    q.put("done")
+
+
 class TestMultiProcContinuousHarness(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -69,6 +79,47 @@ class TestMultiProcContinuousHarness(TestCase):
     def test_pass(self):
         self._wait(["ok", "ok"])
         self.assertFalse(self.Fake.poison_pill)
+
+    def test_poison_pill_not_inherited(self):
+        # A failure in a base test class must not skip a subclass's tests.
+        Sub = type("Sub", (self.Fake,), {"task_queues": []})
+        self.Fake.poison_pill = True
+        try:
+            with patch.object(Sub, "_ensure_processes_spawned"):
+                Sub("test_x").setUp()
+                Sub.poison_pill = True
+                with self.assertRaisesRegex(unittest.SkipTest, "Previous test failed"):
+                    Sub("test_x").setUp()
+        finally:
+            self.Fake.poison_pill = False
+
+    def test_root_cause_beats_generic_crash(self):
+        with self.assertRaisesRegex(ValueError, "root cause"):
+            self._wait([RuntimeError("Exited with -6"), ValueError("root cause")])
+        self.assertTrue(self.Fake.poison_pill)
+
+    def test_retrieve_result_detects_dead_worker_quickly(self):
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        p = ctx.Process(target=_exit_immediately, daemon=True)
+        p.start()
+        p.join()
+        start = time.monotonic()
+        rv = cd.retrieve_result_from_completion_queue(p, q, timeout=300)
+        elapsed = time.monotonic() - start
+        self.assertIsInstance(rv, RuntimeError)
+        self.assertIn("Exited with 1", str(rv))
+        # Must not sleep for timeout // 4 (75s) when worker is already dead.
+        self.assertLess(elapsed, 2.0)
+
+    def test_retrieve_result_returns_queued_item_after_exit(self):
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        p = ctx.Process(target=_exit_after_put, args=(q,), daemon=True)
+        p.start()
+        p.join()
+        rv = cd.retrieve_result_from_completion_queue(p, q, timeout=30)
+        self.assertEqual(rv, "done")
 
     def test_teardown_kills_hung_ranks(self):
         ctx = multiprocessing.get_context("spawn")
