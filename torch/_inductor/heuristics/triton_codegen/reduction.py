@@ -711,6 +711,10 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 TRITON_MAX_MIX_ORDER_XBLOCK,
             )
         )
+        # num_warps is sized for a single row and a block has at most 64K registers,
+        # so cap the tile at 16384 elements (at least one row); wider tiles spill.
+        max_x_block = last_power_of_2(max(16384 // rnumel_hint, 1))
+        x_block = max(min(x_block, max_x_block), required_x_block)
         while rsplit_size % x_block != 0:
             x_block //= 2
         if x_block < required_x_block:
