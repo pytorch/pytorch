@@ -136,7 +136,8 @@ struct RNNTest : torch::test::SeedingFixture {};
 namespace {
 // By default cuDNN RNNs run float32 math in TF32 on Ampere and later GPUs. That
 // makes CPU-vs-CUDA outputs differ by ~1e-5 to 1e-4 (observed on GB300, sm103),
-// which says nothing about correctness, so these comparisons run in full float32.
+// which says nothing about correctness, so these comparisons run in full
+// float32.
 class ScopedDisableCuDNNRNNTF32 {
  public:
   ScopedDisableCuDNNRNNTF32()
