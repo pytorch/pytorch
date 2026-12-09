@@ -461,7 +461,8 @@ def finishes_in_place(node: scheduler.BaseSchedulerNode) -> bool:
         return False
     layout = buffer.get_output_spec()
     return (
-        type(layout) in (ir.FixedLayout, ir.FlexibleLayout)
+        isinstance(layout, ir.Layout)
+        and type(layout) in (ir.FixedLayout, ir.FlexibleLayout)
         and layout.is_contiguous()
         and V.graph.sizevars.statically_known_equals(layout.offset, 0)
     )
@@ -476,7 +477,8 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
         raise AssertionError(type(buffer))
     layout = buffer.get_output_spec()
     if not (
-        type(layout) in (ir.FixedLayout, ir.FlexibleLayout)
+        isinstance(layout, ir.Layout)
+        and type(layout) in (ir.FixedLayout, ir.FlexibleLayout)
         and layout.is_contiguous()
         and V.graph.sizevars.statically_known_equals(layout.offset, 0)
     ):
