@@ -56,6 +56,7 @@ def item_impl(self: ComplexTensor) -> complex:
 
 
 rev_impl = register_simple(prims.rev)
+copy_strided_impl = register_simple(prims.copy_strided)
 
 
 INDUCTOR_OPS = [
