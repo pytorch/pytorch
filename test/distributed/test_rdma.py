@@ -18,6 +18,7 @@ from torch.distributed import _rdma as rdma
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    TEST_WITH_ROCM,
     TestCase,
 )
 
@@ -43,8 +44,12 @@ def _active_devices() -> list[str]:
     )
     if names:
         return [n.strip() for n in names.split(",") if n.strip()]
+    try:
+        devices = rdma.get_device_list()
+    except rdma.RdmaError:
+        return []
     active = []
-    for device in rdma.get_device_list():
+    for device in devices:
         try:
             with open(
                 os.path.join(SYSFS, device.name, "ports", str(PORT), "state")
@@ -249,6 +254,7 @@ class TestRdmaVerbs(TestCase):
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
 @unittest.skipIf(not torch.cuda.is_available(), "needs a GPU")
+@unittest.skipIf(TEST_WITH_ROCM, "CUDA DMA-BUF RDMA test")
 @unittest.skipIf(not HAS_CUDA_BINDINGS, "needs cuda.bindings")
 class TestRdmaCudaMemory(TestCase):
     hw_classification = HardwareClassification.CUDA
