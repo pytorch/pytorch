@@ -11049,17 +11049,98 @@ class foreach_max_sample_func(foreach_inputs_sample_func):
         return False
 
 
+class foreach_clamp_sample_func(foreach_inputs_sample_func):
+    def sample_zero_size_tensor_inputs(
+        self, opinfo, device, dtype, requires_grad, **kwargs
+    ):
+        if "num_input_tensors" in kwargs:
+            raise AssertionError("num_input_tensors should not be in kwargs")
+        _foreach_inputs_kwargs = {
+            k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()
+        }
+        _foreach_inputs_kwargs["requires_grad"] = requires_grad
+        input = sample_inputs_foreach(
+            None,
+            device,
+            dtype,
+            NUM_SIZE0_TENSORS,
+            zero_size=True,
+            **_foreach_inputs_kwargs,
+        )
+        disable_fastpath = dtype not in floating_types_and(torch.half, torch.bfloat16)
+        yield ForeachSampleInput(
+            input, min=-0.5, max=0.5, disable_fastpath=disable_fastpath
+        )
+
+    def __call__(self, opinfo, device, dtype, requires_grad, **kwargs):
+        num_input_tensors = kwargs.pop("num_input_tensors", foreach_num_tensors)
+        if not isinstance(num_input_tensors, list):
+            raise AssertionError(
+                f"Expected num_input_tensors to be a list, got {type(num_input_tensors)}"
+            )
+        _foreach_inputs_kwargs = {
+            k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()
+        }
+        _foreach_inputs_kwargs["requires_grad"] = requires_grad
+        allow_higher_dtype_scalars = kwargs.pop("allow_higher_dtype_scalars", False)
+
+        is_float = dtype in floating_types_and(torch.half, torch.bfloat16)
+        if requires_grad:
+            bounds_list: tuple[tuple[Any, Any], ...] = (
+                (-0.5, 0.5),
+                (None, 0.5),
+                (-0.5, None),
+            )
+        elif is_float:
+            bounds_list = (
+                (0.0, 0.5),
+                (1.0, -1.0),
+                (None, 0.5),
+                (0.0, None),
+                (float("nan"), 0.5),
+            )
+        else:
+            bounds_list = ((-1, 1), (None, 1), (0, None))
+            if allow_higher_dtype_scalars and dtype != torch.bool:
+                bounds_list = bounds_list + ((-0.5, 0.5),)
+
+        for num_tensors, (lo, hi), intersperse_empty_tensors in product(
+            num_input_tensors, bounds_list, (True, False)
+        ):
+            if (
+                intersperse_empty_tensors
+                and device != "cpu"
+                and num_tensors != num_input_tensors[0]
+            ):
+                continue
+            _foreach_inputs_kwargs["intersperse_empty_tensors"] = (
+                intersperse_empty_tensors
+            )
+            input = sample_inputs_foreach(
+                None,
+                device,
+                dtype,
+                num_tensors,
+                zero_size=False,
+                **_foreach_inputs_kwargs,
+            )
+            has_nan = any(isinstance(b, float) and math.isnan(b) for b in (lo, hi))
+            disable_fastpath = (not is_float) or has_nan
+            yield ForeachSampleInput(
+                input, min=lo, max=hi, disable_fastpath=disable_fastpath
+            )
+
+
 class foreach_norm_sample_func(foreach_inputs_sample_func):
     def sample_zero_size_tensor_inputs(self, opinfo, device, dtype, requires_grad, **kwargs):
         if "num_input_tensors" in kwargs:
             raise AssertionError("num_input_tensors should not be in kwargs")
         _foreach_inputs_kwargs = {k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()}
         _foreach_inputs_kwargs["requires_grad"] = requires_grad
-        for ord in (0, 1, 2, -1, -2, float('inf'), float('-inf')):
+        # Negative and +/-inf norms are undefined on empty tensors (same filter as __call__).
+        for ord in (0, 1, 2):
             input = sample_inputs_foreach(None, device, dtype, NUM_SIZE0_TENSORS, zero_size=True, **_foreach_inputs_kwargs)
-            disable_fastpath = True
-            if ord in (0, 1, 2, float('inf')) and dtype in floating_types_and(torch.half, torch.bfloat16):
-                disable_fastpath = False
+            disable_fastpath = dtype not in floating_types_and(torch.half, torch.bfloat16)
             yield ForeachSampleInput(input, ord=ord, disable_fastpath=disable_fastpath)
 
     def __call__(self, opinfo, device, dtype, requires_grad, **kwargs):
@@ -11888,6 +11969,31 @@ def _sample_inputs_foreach_mm(opinfo, device, dtype, requires_grad, **kwargs):
 
 
 foreach_other_op_db: list[ForeachFuncInfo] = [
+    ForeachFuncInfo(
+        "clamp",
+        sample_inputs_func=foreach_clamp_sample_func(1, False, False),
+        dtypesIfHpu=custom_types(
+            torch.float32,
+            torch.bfloat16,
+            torch.float16,
+            torch.int64,
+            torch.int32,
+            torch.int8,
+            torch.bool,
+        ),
+        supports_autograd=True,
+        supports_inplace_autograd=True,
+        supports_forward_ad=True,
+        decorators=(
+            DecorateInfo(
+                unittest.expectedFailure,
+                "TestForeachDevice",
+                "test_autodiff",
+                device_type=("cuda", "xpu"),
+                dtypes=(torch.complex128,),
+            ),
+        ),
+    ),
     ForeachFuncInfo(
         "lerp",
         sample_inputs_func=foreach_inputs_sample_func(3, True, True),
