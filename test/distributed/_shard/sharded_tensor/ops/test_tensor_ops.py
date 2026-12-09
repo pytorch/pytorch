@@ -6,11 +6,9 @@ import torch
 import torch.distributed._shard.sharded_tensor as sharded_tensor
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._shard.sharded_tensor import (
     ShardedTensorTestBase,
-    TEST_GPU_NUM,
     with_comms,
 )
 
@@ -19,7 +17,6 @@ class TestTensorOps(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_deep_copy(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -38,7 +35,6 @@ class TestTensorOps(ShardedTensorTestBase):
         self.assertFalse(copied_st is st)
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_inplace_copy(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -65,7 +61,6 @@ class TestTensorOps(ShardedTensorTestBase):
             self.assertEqual(st_with_grad.local_tensor(), ones_st.local_tensor())
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_clone(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -84,7 +79,6 @@ class TestTensorOps(ShardedTensorTestBase):
         self.assertFalse(copied_st is st)
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_detach(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -109,7 +103,6 @@ class TestTensorOps(ShardedTensorTestBase):
             self.assertFalse(local_shard.tensor.requires_grad)
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_set_requires_grad(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
