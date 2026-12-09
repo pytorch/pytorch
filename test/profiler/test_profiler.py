@@ -96,12 +96,8 @@ def get_profiler_activities(device_type):
     return activities
 
 
-# if tqdm is not shutdown properly, it will leave the monitor thread alive.
-# This causes an issue in the multithreading test because we check all events
-# in that test with their tids. The events that correspond to these lingering
-# threads all have TID of (uint64_t)(-1) which is invalid.
-# The work around is turning off monitoring thread when tqdm is loaded.
-# Since these are unit tests, it is safe to turn off monitor thread.
+# The Python tracer records every live thread, and an idle tqdm monitor thread
+# shows up with tid -1. Turn it off; that is safe in unit tests.
 try:
     import tqdm
 
@@ -765,6 +761,18 @@ class TestProfiler(TestCase):
                 self.assertFalse(t.is_alive())
 
         roots = prof.profiler.kineto_results.experimental_event_tree()
+
+        # Idle threads the test didn't start keep tid -1, so keep only roots from
+        # this file; the no_tid check below still covers the test's own threads.
+        def from_this_file(root):
+            return any(
+                isinstance(node.extra_fields, _ExtraFields_PyCall)
+                and os.path.basename(node.extra_fields.callsite.file_name)
+                == os.path.basename(__file__)
+                for node in _utils.traverse_dfs([root])
+            )
+
+        roots = [root for root in roots if from_this_file(root)]
         nodes = [
             node
             for node in _utils.traverse_dfs(roots)

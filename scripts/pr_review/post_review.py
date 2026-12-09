@@ -35,11 +35,12 @@ Invariants:
   only on the changes since (APPROVED_SHA), the verdict stands. Anything that
   check cannot read leaves the verdict blocking, and a clean verdict told of
   an approval that no longer binds withdraws no earlier request.
-- A newer REQUEST_CHANGES replaces an older one in the review decision. A
-  COMMENT does not, so after a clean verdict earlier requests are dismissed.
-  The only other dismissals are a run retracting its own review because the
-  head moved, and `--withdraw-opted-out`, which dismisses every standing
-  request once the PR carries the opt-out label.
+- A newer REQUEST_CHANGES replaces an older one by the same login in the
+  review decision. A COMMENT does not, so after a clean verdict earlier
+  requests are dismissed. The only other dismissals are a run retracting its
+  own review because the head moved, `--withdraw-opted-out`, which dismisses
+  every standing request once the PR carries the opt-out label, and a request
+  by another of AUTHORS that a newer request hides, since it would stand.
 - While a run reviews, the newest visible review is marked in progress, its
   body collapsed under a status line (`--mark-pending`). A run that ends
   without replacing it, failed, skipped or opted out, puts the body back
@@ -60,6 +61,7 @@ Invariants:
   one gets its body back, whichever run marked it). A notice that differs,
   such as one put back defused, is replaced. A change request it leaves
   standing stays after an opt-out until a maintainer dismisses it.
+- Reviews by REVIEW_AUTHOR or any login in AUTHORS are this workflow's.
 - API errors are warnings. The step fails only when an earlier change request
   may still stand after a clean or approved verdict.
 """
@@ -95,6 +97,8 @@ from extract_verdict import (
 # what stops a human pasting it into their own review.
 MARKER = "<!-- hardened-pr-review -->"
 DEFAULT_AUTHOR = "github-actions[bot]"
+# Every login this workflow has posted as: GitHub Actions, then the PR review App.
+AUTHORS = (DEFAULT_AUTHOR, "pytorch-pr-review[bot]")
 RETRIES = 3
 MAX_WAIT = 60  # longest rate-limit wait honoured; the job has a 10-minute budget
 _sleep = time.sleep
@@ -128,6 +132,17 @@ _VERDICT_LINE = {
 
 def warn(msg: str) -> None:
     print(f"::warning::{msg}")
+
+
+def login(item: dict) -> str:
+    return (item.get("user") or {}).get("login") or ""
+
+
+def is_ours(review: dict, author: str) -> bool:
+    """Whether this workflow posted `review`, as `author` or an earlier login."""
+    return (login(review) == author or login(review) in AUTHORS) and (
+        review.get("body") or ""
+    ).startswith(MARKER)
 
 
 def defuse_bot_commands(text: str) -> str:
@@ -701,10 +716,7 @@ def earlier_reviews(
     mine = [
         r
         for r in listing
-        if isinstance(r.get("id"), int)
-        and r["id"] < new_id
-        and (r.get("user") or {}).get("login") == author
-        and (r.get("body") or "").startswith(MARKER)
+        if isinstance(r.get("id"), int) and r["id"] < new_id and is_ours(r, author)
     ]
     state: dict[str, bool] = {}
     for i in range(0, len(mine), 100):
@@ -761,8 +773,7 @@ def ours(gh: GitHub, pr: int, author: str) -> set[int]:
     return {
         r["id"]
         for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
-        if (r.get("user") or {}).get("login") == author
-        and (r.get("body") or "").startswith(MARKER)
+        if is_ours(r, author)
     }
 
 
@@ -1013,7 +1024,7 @@ def restore_pending(gh: GitHub, pr: int, author: str, run_id: str) -> None:
     """
     for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews"):
         body = r.get("body") or ""
-        if (r.get("user") or {}).get("login") != author or pending_run(body) != run_id:
+        if not is_ours(r, author) or pending_run(body) != run_id:
             continue
         original = unwrapped(body)
         if original == body:
@@ -1190,14 +1201,9 @@ def _backfill(gh: GitHub, pr: int, author: str, new_id: int) -> None:
 
 def latest_is_request(listing: list[dict], author: str) -> bool:
     """Whether this workflow's newest review requests changes, so that it, not
-    any earlier one, is what stands."""
-    mine = [
-        r
-        for r in listing
-        if (r.get("user") or {}).get("login") == author
-        and (r.get("body") or "").startswith(MARKER)
-        and isinstance(r.get("id"), int)
-    ]
+    any earlier one, is what stands. An earlier request by another login would
+    stand too; `hide_earlier` dismisses it."""
+    mine = [r for r in listing if is_ours(r, author) and isinstance(r.get("id"), int)]
     return bool(mine) and max(mine, key=lambda r: r["id"]).get("state") == (
         "CHANGES_REQUESTED"
     )
@@ -1278,9 +1284,7 @@ def standing_requests(gh: GitHub, pr: int, author: str) -> list[dict]:
     return [
         r
         for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
-        if r.get("state") == "CHANGES_REQUESTED"
-        and (r.get("user") or {}).get("login") == author
-        and (r.get("body") or "").startswith(MARKER)
+        if r.get("state") == "CHANGES_REQUESTED" and is_ours(r, author)
     ]
 
 
@@ -1716,18 +1720,47 @@ def replace_earlier(gh, pr, sha, author, new):
     return new["id"]
 
 
+REPLACED = "Replaced: a newer automated review requests changes."
+
+
 def hide_earlier(gh, pr, author, new):
     """Hide this workflow's reviews older than `new`.
 
     An earlier change request is hidden only if `new` requests changes too;
-    otherwise it waits until `clear_after_clean` has dismissed it.
+    otherwise it waits until `clear_after_clean` has dismissed it. Earlier
+    requests by another login, hidden ones too, are dismissed first, since
+    `new` does not replace them; one that cannot be dismissed is not hidden.
     """
     listing = gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
     # Its state now, not when posted: an overlapping run may have dismissed it.
     now = next((r for r in listing if r.get("id") == new["id"]), new)
     replaced = now.get("state") == "CHANGES_REQUESTED"
+    standing = set()
+    for old in listing if replaced else []:
+        if (
+            old.get("state") != "CHANGES_REQUESTED"
+            or login(old) == login(now)
+            or not is_ours(old, author)
+            or not isinstance(old.get("id"), int)
+            or old["id"] >= new["id"]
+        ):
+            continue
+        try:
+            gh.request(
+                "PUT",
+                f"/repos/{gh.repo}/pulls/{pr}/reviews/{old['id']}/dismissals",
+                {"message": REPLACED, "event": "DISMISS"},
+            )
+        except GitHubError as exc:
+            warn(f"could not dismiss replaced review {old['id']}: {exc}")
+            standing.add(old["id"])
     visible, _ = earlier_reviews(gh, pr, author, new["id"], listing)
-    visible = [r for r in visible if r.get("state") != "CHANGES_REQUESTED" or replaced]
+    visible = [
+        r
+        for r in visible
+        if (r.get("state") != "CHANGES_REQUESTED" or replaced)
+        and r["id"] not in standing
+    ]
     comments = pr_comments(gh, pr) if visible else None
     # Newest first; one failure does not stop the rest.
     for old in sorted(visible, key=lambda r: r["id"], reverse=True):
