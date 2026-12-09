@@ -481,8 +481,22 @@ void GenericActivityProfiler::configure(
 
   config_ = config.clone();
 
+  // If a trace that was never reset still holds the library, that carries
+  // over.
+  bool gpuTracingBusy = false;
+  if (!gpuTracingAcquired_ && wantsGpuTracing()) {
+    gpuTracingAcquired_ = acquireGpuTracing();
+    gpuTracingBusy = !gpuTracingAcquired_;
+  }
+
   // Ensure we're starting in a clean state
   resetTraceData();
+
+  if (gpuTracingBusy) {
+    LOG(WARNING) << "GPU tracing library is in use; this trace skips the "
+                    "profiler's own GPU tracing. Child profilers still run.";
+    addMetadata("gpu_tracing_busy", "1");
+  }
 
   derivedConfig_.reset();
   derivedConfig_ = std::make_unique<ConfigDerivedState>(*config_);
@@ -669,6 +683,12 @@ void GenericActivityProfiler::stopTraceInternal(
 void GenericActivityProfiler::resetInternal() {
   acceptCpuTraces_ = false;
   resetTraceData();
+  // Not shouldTraceGpu(): deviceTracingLibraryUsable_ and config_ can change
+  // after the acquire, and a trace can be reset more than once.
+  if (gpuTracingAcquired_) {
+    gpuTracingAcquired_ = false;
+    releaseGpuTracing();
+  }
 }
 
 void GenericActivityProfiler::finalizeTrace(
