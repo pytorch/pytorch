@@ -1,4 +1,1 @@
-from .cutedsl_impl import register_to_dispatch
-
-
-register_to_dispatch()
+"""MXFP6 ``_scaled_mm_v2`` native-AOT kernels; see aot.py."""

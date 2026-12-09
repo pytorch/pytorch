@@ -34,13 +34,12 @@ from torch._inductor.heuristics.template.flex_gemm import (
 from torch._inductor.kernel.flex_gemm import lowering
 from torch._inductor.ops_handler import ReductionType
 from torch._inductor.utils import run_and_get_code
-from torch._native.registry import get_dsl_operations
 from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     BF16X9_SUPPORTED,
     CDNA5OrLater,
-    IS_SM10X,
+    PLATFORM_SUPPORTS_MXFP6_SCALED_MM,
     RDNA3OrLater,
     SM100OrLater,
     SM120OrLater,
@@ -3169,13 +3168,9 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             )
         self.assertIs(type(raised.exception), error)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(
-        not IS_SM10X, "the MXFP6 eager kernel requires an SM100-family GPU"
-    )
-    @unittest.skipIf(
-        not TEST_CUDA or "_scaled_mm_v2.out" not in get_dsl_operations("cutedsl"),
-        "the MXFP6 CuTeDSL override is not registered",
+        not PLATFORM_SUPPORTS_MXFP6_SCALED_MM,
+        "the MXFP6 eager kernels need an SM100-family GPU and native-AOT",
     )
     @parametrize("backend", (None, "eager", "aot_eager"))
     def test_scaled_mm_mxfp6_non_inductor_backend(self, backend):

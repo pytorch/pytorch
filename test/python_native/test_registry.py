@@ -1133,61 +1133,6 @@ class TestRegistryRuntime(TestCase):
         out = torch.ops.aten.mul.Tensor(a, b)
         self.assertTrue(torch.equal(out, torch.tensor([42.0, 42.0])))
 
-    def test_dtypes_gate_keeps_other_calls_out_of_python(self):
-        cond = MagicMock(return_value=True)
-        self.registry.register_op_override(
-            "test_dsl",
-            "aten",
-            "cat",
-            "CPU",
-            cond,
-            lambda tensors, dim=0: torch.full((1,), 42.0),
-            dtypes=(torch.float64,),
-        )
-        self._install("cat", "CPU")
-
-        floats = [torch.tensor([1.0]), torch.tensor([2.0])]
-        self.assertEqual(torch.ops.aten.cat(floats), torch.tensor([1.0, 2.0]))
-        cond.assert_not_called()
-        # A gated dtype anywhere in a Tensor list reaches the router.
-        mixed = [floats[0], torch.tensor([2.0], dtype=torch.float64)]
-        self.assertEqual(torch.ops.aten.cat(mixed), torch.tensor([42.0]))
-        cond.assert_called_once()
-
-    def test_dtypes_gate_needs_every_override_to_declare_dtypes(self):
-        gated = MagicMock(return_value=False)
-        ungated = MagicMock(return_value=False)
-        for cond, dtypes in ((gated, (torch.float64,)), (ungated, None)):
-            self.registry.register_op_override(
-                "test_dsl",
-                "aten",
-                "mul.Tensor",
-                "CPU",
-                cond,
-                lambda a, b: torch.zeros_like(a),
-                dtypes=dtypes,
-            )
-        self._install("mul.Tensor", "CPU")
-
-        out = torch.ops.aten.mul.Tensor(torch.tensor([2.0]), torch.tensor([4.0]))
-        # Before assertEqual, whose comparison calls mul again.
-        gated.assert_called_once()
-        ungated.assert_called_once()
-        self.assertEqual(out, torch.tensor([8.0]))
-
-    def test_empty_dtypes_rejected(self):
-        # An empty gate would silently never run the override.
-        with self.assertRaisesRegex(ValueError, "non-empty"):
-            self.registry.register_op_override(
-                "test_dsl",
-                "aten",
-                "mul.Tensor",
-                "CPU",
-                lambda a, b: True,
-                lambda a, b: a,
-                dtypes=(),
-            )
-
     def test_no_recursion_in_aten_backward_formula(self):
         """Backward of bmm calls bmm again; the fallback must bypass the router.
 

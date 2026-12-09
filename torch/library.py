@@ -518,19 +518,6 @@ class Library:
         _impls.add(key)
         self._op_impls.add(key)
 
-    def _impl_with_dtype_gate(self, op_name, fn, dispatch_key, fallback, dtypes):
-        r"""Like ``impl(op_name, fn, dispatch_key, with_keyset=True)``, but
-        ``fn`` only runs when some Tensor argument has one of ``dtypes``;
-        other calls run the ``fallback`` kernel from C++ without entering Python.
-        """
-        name = self._resolve_op_name(op_name, "impl")
-        if self.m is None:
-            raise AssertionError("Library object has been destroyed")
-        self.m._impl_with_dtype_gate(name, dispatch_key, fn, fallback, list(dtypes))
-        key = self.ns + "/" + name.split("::")[-1] + "/" + dispatch_key
-        _impls.add(key)
-        self._op_impls.add(key)
-
     def register_symm_mem_args(self, op_name, arg_names):
         r"""Registers which arguments require symmetric memory allocation for an operator.
 

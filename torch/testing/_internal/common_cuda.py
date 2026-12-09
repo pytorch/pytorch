@@ -551,7 +551,19 @@ def evaluate_platform_supports_fp8_sparse():
             )
     return False
 
+def evaluate_platform_supports_mxfp6_scaled_mm():
+    # MXFP6 _scaled_mm_v2 runs only through native-AOT kernels embedded at build time.
+    if not TEST_CUDA or torch.version.hip is not None:
+        return False
+    try:
+        archs = torch.ops._native_aot.archs__scaled_mm_v2()
+    except (AttributeError, RuntimeError):
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major * 10 + minor in archs
+
 PLATFORM_SUPPORTS_MX_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_mx_gemm())
+PLATFORM_SUPPORTS_MXFP6_SCALED_MM: bool = LazyVal(lambda: evaluate_platform_supports_mxfp6_scaled_mm())
 PLATFORM_SUPPORTS_MXFP8_CAST: bool = LazyVal(lambda: evaluate_platform_supports_mxfp8_cast())
 PLATFORM_SUPPORTS_FP8: bool = LazyVal(lambda: evaluate_platform_supports_fp8())
 PLATFORM_SUPPORTS_FP8_SPARSE: bool = LazyVal(lambda: evaluate_platform_supports_fp8_sparse())

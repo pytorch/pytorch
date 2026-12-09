@@ -7582,8 +7582,7 @@ def scaled_mm(
     ``[K/4, N]``, both contiguous along K, with K a multiple of 128. Each takes one
     contiguous ``float8_e8m0fnu`` scale with ``BlockWise1x32`` and ``SWIZZLE_32_4_4``.
     The output is bfloat16 or float32, and bias is not supported. It runs on
-    SM10.x GPUs through a CuTeDSL kernel, which needs the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages.
+    SM10.x GPUs through QuACK kernels compiled into PyTorch's Linux CUDA builds.
 
     Args:
         scale_a: Tensor containing decoding scaling factors for mat_a
