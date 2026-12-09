@@ -4,6 +4,7 @@ import functools
 from collections.abc import Callable
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._higher_order_ops.auto_functionalize import (
@@ -966,8 +967,10 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             force_enable_grad=True,
         )
 
-        _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
-            while_loop_op(
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            bw_outs = while_loop_op(
                 # pyrefly: ignore [bad-argument-type]
                 cond_gm,
                 # pyrefly: ignore [bad-argument-type]
@@ -979,8 +982,9 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                     *init_grad_additional_inputs,
                 ),
                 (*fw_carries, *ctx.additional_inputs),
-            ),
-            [1, len(init_grad_carries), len(init_grad_additional_inputs)],
+            )
+        _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
+            bw_outs, [1, len(init_grad_carries), len(init_grad_additional_inputs)]
         )
         return (
             None,
