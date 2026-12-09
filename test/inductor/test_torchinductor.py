@@ -525,12 +525,13 @@ def _conv_bwd_uses_triton_templates(
     return uses_triton
 
 
-def _collect_conv2d_grads(fn, x, weight, bias):
+def _collect_conv2d_grads(fn, x, weight, bias, grad_dtype=None):
     inputs = [t.detach().clone().requires_grad_(True) for t in (x, weight, bias)]
     out = fn(*inputs)
-    # Same upstream gradient for the eager and compiled calls.
+    # Same upstream gradient for the eager and compiled calls. grad_dtype
+    # lets an fp64 reference reuse the low-precision runs' gradient.
     torch.manual_seed(0)
-    out.backward(torch.randn_like(out))
+    out.backward(torch.randn_like(out, dtype=grad_dtype).to(out.dtype))
     return (out.detach(), inputs[0].grad, inputs[1].grad, inputs[2].grad)
 
 
@@ -6783,6 +6784,8 @@ for dtype in (torch.int32, torch.int64):
             )
 
     @skip_if_cpu
+    # cpp_wrapper on MPS cannot compile this (get_mps_lib_0_handle undeclared).
+    @skip_if_mps
     @with_tf32_off
     @parametrize("dtype", (torch.float32, torch.bfloat16))
     @parametrize(
@@ -6818,16 +6821,16 @@ for dtype in (torch.int32, torch.int64):
             weight = torch.randn(128, 64, 3, 3, device=self.device, dtype=dtype)
             bias = torch.randn(128, device=self.device, dtype=dtype)
             expected = _collect_conv2d_grads(fn, x, weight, bias)
+            # Eager and compiled may pick different cuDNN algorithms, so
+            # compare both against an fp64 reference.
+            inputs64 = [t.double() for t in (x, weight, bias)]
+            expected_fp64 = _collect_conv2d_grads(fn, *inputs64, grad_dtype=dtype)
             actual, code = run_and_get_cpp_code(
                 lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
             )
             # Same predicate the lowering uses, read while max_autotune is on.
             uses_triton = _conv_bwd_uses_triton_templates(self.device, dtype)
-        if dtype == torch.bfloat16:
-            tol = {"atol": 1e-2, "rtol": 1e-2}
-        else:
-            tol = {"atol": 1e-4, "rtol": 1e-4}
-        self.assertEqual(actual, expected, **tol)
+        self.assertTrue(same(expected, actual, fp64_ref=expected_fp64))
         self.assertIn("CppWrapperCodeCache", code)
         self.assertNotIn("call_aten_dw", code)
         self.assertNotIn("call_aten_dx", code)
