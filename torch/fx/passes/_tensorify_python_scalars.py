@@ -88,6 +88,7 @@ SUPPORTED_OPS = {
     torch.ops.aten.pow.Tensor_Tensor: torch.ops.aten.pow.Tensor_Tensor,
     torch.ops.aten.lerp.Scalar: torch.ops.aten.lerp.Tensor,
     torch.ops.aten.addcmul.default: torch.ops.aten.addcmul.default,
+    torch.ops.aten.addcdiv.default: torch.ops.aten.addcdiv.default,
     operator.mul: torch.ops.aten.mul.Tensor,
     operator.add: torch.ops.aten.add.Tensor,
     operator.sub: torch.ops.aten.sub.Tensor,
@@ -116,6 +117,13 @@ _ALPHA_KWARG_OPS: frozenset[torch._ops.OpOverload] = frozenset(
         torch.ops.aten.sub.Tensor,
     }
 )
+
+# Ops computing `self + value * op(tensor1, tensor2)` with keyword-only `value`,
+# mapped to `op`.
+_VALUE_KWARG_OPS: dict[torch._ops.OpOverload, torch._ops.OpOverload] = {
+    torch.ops.aten.addcmul.default: torch.ops.aten.mul.Tensor,
+    torch.ops.aten.addcdiv.default: torch.ops.aten.div.Tensor,
+}
 
 SUPPORTED_METHOD_OPS = {
     "mul_": torch.ops.aten.mul_.Tensor,
@@ -475,7 +483,8 @@ def _tensorify_impl(
                 # Fold SymFloat `alpha=` on floating add/sub into addcmul(a, b, +-alpha)
                 # (preserving CUDA FMA rounding order even under strict_pointwise /
                 # emulate_precision_casts) and SymFloat `value=` on floating addcmul
-                # into addcmul(self, mul(t1, t2), value) in compute_dtype.
+                # or addcdiv into addcmul(self, mul(t1, t2) or div(t1, t2), value) in
+                # compute_dtype.
                 kwargs = dict(node.kwargs)
                 if (
                     replacement_op in _ALPHA_KWARG_OPS
@@ -536,7 +545,7 @@ def _tensorify_impl(
                         args[0] = _upcast_tensor_proxy(args[0], compute_dtype)
                         args[1] = torch.ops.aten.mul.Scalar(alpha_proxy, other)
                 elif (
-                    replacement_op is torch.ops.aten.addcmul.default
+                    (inner_op := _VALUE_KWARG_OPS.get(replacement_op)) is not None
                     and compute_dtype.is_floating_point
                     and len(args) == 3
                     and isinstance(val_node := kwargs.get("value"), fx.Node)
@@ -555,7 +564,8 @@ def _tensorify_impl(
                     self_c = _upcast_tensor_proxy(args[0], compute_dtype)
                     t1_c = _upcast_tensor_proxy(args[1], compute_dtype)
                     t2_c = _upcast_tensor_proxy(args[2], compute_dtype)
-                    inner = torch.ops.aten.mul.Tensor(t1_c, t2_c)
+                    inner = inner_op(t1_c, t2_c)
+                    replacement_op = torch.ops.aten.addcmul.default
                     args = [self_c, inner, val_proxy]
 
                 # MetaProxy.__torch_function__ only unwraps positional args; bail out

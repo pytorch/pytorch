@@ -1404,6 +1404,36 @@ else:
                 self.assertEqual(o, r)
         self.assertEqual(cnt.frame_count, 1)
 
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(
+        specialize_float=False,
+        assume_static_by_default=False,
+        capture_scalar_outputs=True,
+    )
+    def test_unspecialized_float_addcdiv_value_and_item_lerp_tensorify(self, backend):
+        # aten.addcdiv reaches the pass when Dynamo does not decompose it (method
+        # form, or addcdiv_ without Dynamo decompositions). A lerp weight from
+        # .item() is an unbacked float that crosses +-0.5 here.
+        p, m = torch.randn(8), torch.randn(8)
+        v = torch.randn(8).abs() + 0.1
+        for fn, make_scalar, dynamo_config in (
+            (lambda p, m, v, s: p.addcdiv(m, v, value=s), float, {}),
+            (
+                lambda p, m, v, s: p.clone().addcdiv_(m, v, value=s),
+                float,
+                {"enable_dynamo_decompositions": False},
+            ),
+            (lambda p, m, v, s: torch.lerp(p, m, s.item()), torch.tensor, {}),
+        ):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            fn_opt = torch.compile(fn, backend=cnt)
+            with torch._dynamo.config.patch(dynamo_config):
+                for s in (0.1, 0.8, -0.7):
+                    scalar = make_scalar(s)
+                    self.assertEqual(fn_opt(p, m, v, scalar), fn(p, m, v, scalar))
+            self.assertEqual(cnt.frame_count, 1)
+
     @parametrize("backend", ["aot_eager", "inductor"])
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
     def test_unspecialized_float_alpha_addcmul_edges(self, backend):

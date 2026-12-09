@@ -21971,9 +21971,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @xfail_if_triton_cpu
     @requires_cuda_and_triton
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
-    @config.patch({"emulate_precision_casts": True})
+    @config.patch(
+        {"emulate_precision_casts": True, "eager_numerics.division_rounding": True}
+    )
     def test_tensorify_alpha_lerp_addcmul_fma_bitwise_equal(self):
-        """Tensorified add/sub(alpha=), lerp, and addcmul(value=) preserve eager CUDA FMA bits."""
+        """Tensorified add/sub(alpha=), lerp, and addcmul/addcdiv(value=) preserve eager CUDA FMA bits."""
         from torch._dynamo.testing import CompileCounterWithBackend
 
         atol = 1e-5 if TEST_WITH_ROCM else 0
@@ -21988,6 +21990,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                     lambda x, y, z, s: torch.add(x, y, alpha=s),
                     lambda x, y, z, s: torch.sub(x, y, alpha=s),
                     lambda x, y, z, s: torch.addcmul(x, y, z, value=s),
+                    lambda x, y, z, s: x.addcdiv(y, z.abs() + 1.0, value=s),
                     lambda x, y, z, s: torch.lerp(x, y, s),
                 ):
                     torch._dynamo.reset()

@@ -372,14 +372,14 @@ if torch.distributed.is_available():
 @register_decomposition([aten.lerp.Scalar])
 def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch.Tensor:
     # Let tensorify_python_scalars expand SymFloat weights that depend on a float
-    # input via a branchless dual-formula in compute_dtype instead of adding +-0.5
-    # inequality guards (which AOTAutogradCache could otherwise drop). Pure
-    # shape-derived SymFloats (no FLOAT symbols) fall through and decompose here.
+    # input or a float `.item()` via a branchless dual-formula, without +-0.5 guards:
+    # AOTAutogradCache could drop them, and an unbacked float can't answer them.
+    # Pure shape-derived SymFloats (no float symbols) fall through and decompose here.
     if isinstance(weight, torch.SymFloat):
         from torch.utils._sympy.symbol import symbol_is_type, SymT
 
         syms = weight.node.expr.free_symbols
-        if any(symbol_is_type(s, SymT.FLOAT) for s in syms):
+        if any(symbol_is_type(s, (SymT.FLOAT, SymT.UNBACKED_FLOAT)) for s in syms):
             return NotImplemented
     # Decompose into sub + add(alpha=weight) so that the add lowering emits FMA,
     # matching eager CUDA's dual-formula (see aten/src/ATen/native/Lerp.h).
