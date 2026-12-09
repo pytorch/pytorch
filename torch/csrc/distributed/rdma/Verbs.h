@@ -75,9 +75,23 @@ struct DeviceAttr {
   uint8_t physPortCnt;
 };
 
+struct TORCH_API WorkCompletion {
+  uint64_t wrId;
+  int status;
+  int opcode;
+  uint32_t vendorErr;
+  uint32_t byteLen;
+  uint32_t immData;
+  uint32_t qpNum;
+  unsigned int wcFlags;
+
+  std::string statusStr() const;
+};
+
 TORCH_API std::vector<DeviceInfo> getDeviceList();
 
 class ProtectionDomain;
+class CompletionQueue;
 class MemoryRegion;
 
 // Each object keeps its parent alive. close() frees the verbs object now and
@@ -99,6 +113,7 @@ class TORCH_API Context : public std::enable_shared_from_this<Context> {
   Gid queryGid(uint8_t port, int index);
   DeviceAttr queryDevice();
   std::shared_ptr<ProtectionDomain> allocPd();
+  std::shared_ptr<CompletionQueue> createCq(int cqe);
 
   abi::ibv_context* handle();
   abi::ibv_context* acquireChild();
@@ -178,6 +193,29 @@ class TORCH_API MemoryRegion {
   const uint64_t iova_;
   std::mutex mutex_;
   abi::ibv_mr* mr_;
+};
+
+class TORCH_API CompletionQueue {
+ public:
+  CompletionQueue(std::shared_ptr<Context> context, abi::ibv_cq* cq);
+  ~CompletionQueue();
+  CompletionQueue(const CompletionQueue&) = delete;
+  CompletionQueue& operator=(const CompletionQueue&) = delete;
+
+  const std::shared_ptr<Context>& context() const {
+    return context_;
+  }
+  bool closed();
+  void close();
+  int cqe();
+  std::vector<WorkCompletion> poll(int maxEntries);
+
+  abi::ibv_cq* handle();
+
+ private:
+  const std::shared_ptr<Context> context_;
+  std::mutex mutex_;
+  abi::ibv_cq* cq_;
 };
 
 } // namespace torch::distributed::rdma

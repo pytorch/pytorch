@@ -1,9 +1,11 @@
 #include <torch/csrc/distributed/rdma/Verbs.h>
 
+#include <arpa/inet.h>
 #ifdef __linux__
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -23,6 +25,8 @@ constexpr const char* kVerbsBase = "IBVERBS_1.1";
 constexpr const char* kVerbsRegMrIova2 = "IBVERBS_1.8";
 constexpr const char* kVerbsDmabuf = "IBVERBS_1.12";
 #endif
+
+constexpr unsigned int kWcWithImm = 1 << 1;
 
 struct VerbsLib {
   std::string error;
@@ -207,6 +211,11 @@ bool hasDmabuf() {
   return isAvailable() && verbsLib().reg_dmabuf_mr != nullptr;
 }
 
+std::string WorkCompletion::statusStr() const {
+  const char* s = verbs().wc_status_str(status);
+  return s ? s : "unknown";
+}
+
 std::vector<DeviceInfo> getDeviceList() {
   const auto& lib = verbs();
   int num = 0;
@@ -292,7 +301,8 @@ void Context::close() {
       name_,
       ": cannot close the context because ",
       open,
-      " protection domains that use it are open. Close them first.");
+      " protection domains or completion queues that use it are open."
+      " Close them first.");
   errno = 0;
   int rc = verbs().close_device(ctx_);
   if (rc != 0) {
@@ -408,6 +418,26 @@ std::shared_ptr<ProtectionDomain> Context::allocPd() {
     return std::make_shared<ProtectionDomain>(shared_from_this(), pd);
   } catch (...) {
     lib.dealloc_pd(pd);
+    removeChild();
+    throw;
+  }
+}
+
+std::shared_ptr<CompletionQueue> Context::createCq(int cqe) {
+  TORCH_CHECK_VALUE(cqe > 0, "cqe must be positive, but it is ", cqe);
+  const auto& lib = verbs();
+  abi::ibv_context* ctx = acquireChild();
+  errno = 0;
+  abi::ibv_cq* cq = lib.create_cq(ctx, cqe, nullptr, nullptr, 0);
+  if (cq == nullptr) {
+    int err = lastErrno();
+    removeChild();
+    fail(name_, "ibv_create_cq (cqe " + std::to_string(cqe) + ")", err);
+  }
+  try {
+    return std::make_shared<CompletionQueue>(shared_from_this(), cq);
+  } catch (...) {
+    lib.destroy_cq(cq);
     removeChild();
     throw;
   }
@@ -597,6 +627,88 @@ uint32_t MemoryRegion::lkey() {
 uint32_t MemoryRegion::rkey() {
   std::lock_guard<std::mutex> lock(mutex_);
   return checked()->rkey;
+}
+
+CompletionQueue::CompletionQueue(
+    std::shared_ptr<Context> context,
+    abi::ibv_cq* cq)
+    : context_(std::move(context)), cq_(cq) {}
+
+CompletionQueue::~CompletionQueue() {
+  if (cq_ != nullptr) {
+    errno = 0;
+    int rc = verbsLib().destroy_cq(cq_);
+    if (rc != 0) {
+      LOG(WARNING) << context_->name() << ": ibv_destroy_cq failed: "
+                   << c10::utils::str_error(errnoOf(rc));
+    }
+    context_->removeChild();
+  }
+}
+
+bool CompletionQueue::closed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return cq_ == nullptr;
+}
+
+void CompletionQueue::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (cq_ == nullptr) {
+    return;
+  }
+  errno = 0;
+  int rc = verbs().destroy_cq(cq_);
+  if (rc != 0) {
+    fail(context_->name(), "ibv_destroy_cq", errnoOf(rc));
+  }
+  cq_ = nullptr;
+  context_->removeChild();
+}
+
+abi::ibv_cq* CompletionQueue::handle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(
+      cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  return cq_;
+}
+
+int CompletionQueue::cqe() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(
+      cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  return cq_->cqe;
+}
+
+std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
+  TORCH_CHECK_VALUE(
+      maxEntries > 0, "max_entries must be positive, but it is ", maxEntries);
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(
+      cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  int count = std::min(maxEntries, std::max(cq_->cqe, 1));
+  std::vector<abi::ibv_wc> wcs(count);
+  errno = 0;
+  int n = cq_->context->ops.poll_cq(cq_, count, wcs.data());
+  if (n < 0) {
+    // Providers return negative sentinel codes (e.g. mlx5 CQ_POLL_ERR = -2),
+    // not -errno, so report errno if set or EIO otherwise.
+    fail(context_->name(), "ibv_poll_cq", lastErrno());
+  }
+  std::vector<WorkCompletion> out;
+  out.reserve(n);
+  for (int i = 0; i < n; i++) {
+    const auto& w = wcs[i];
+    out.push_back(
+        {w.wr_id,
+         w.status,
+         w.opcode,
+         w.vendor_err,
+         w.byte_len,
+         (w.wc_flags & kWcWithImm) ? ntohl(w.imm_data) : 0,
+         w.qp_num,
+         w.wc_flags});
+  }
+  return out;
 }
 
 } // namespace torch::distributed::rdma
