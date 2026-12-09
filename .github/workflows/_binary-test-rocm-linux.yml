@@ -50,7 +50,10 @@ on:
         required: false
         type: string
         # This job starts the builder image with docker run, so it needs a
-        # runner with a Docker daemon (not the no-dind mi350.1 job-pod runners).
+        # runner with a Docker daemon. linux.rocm.gpu.mi350.1 is moving to
+        # no-dind job-pod runners, which have none.
+        # TODO: run this job in a job container so it no longer needs Docker,
+        # then go back to the mi350 label and drop gfx950.1.
         default: linux.rocm.gpu.gfx950.1
       timeout-minutes:
         required: false
