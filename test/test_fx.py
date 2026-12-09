@@ -6953,6 +6953,10 @@ class TestFunctionalTracing(JitTestCase):
             ValueError,
             "precalculated_scale must be a list of tensors",
         ),
+        "quantize_tensor_dual": (
+            ValueError,
+            "dual precalculated_scale must be a pair of tensor lists",
+        ),
         "relu": CONTROL_FLOW,
         "relu6": CONTROL_FLOW,
         "rrelu": CONTROL_FLOW,
