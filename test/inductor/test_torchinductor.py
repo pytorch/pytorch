@@ -24074,29 +24074,28 @@ if RUN_GPU:
             self.assertIn("eviction_policy='evict_last'", lines[0])
             self.assertIn("eviction_policy='evict_first'", lines[1])
 
-        @config.patch("triton.multi_kernel", False)
-        def test_no_evict_first_for_reused_indirect_gather(self):
-            def indirect_loads(code):
-                return [
-                    line
-                    for line in code.split("\n")
-                    if "tl.load(" in line
-                    and "tmp" in line.split("tl.load(", 1)[1].split(",", 1)[0]
-                ]
+        def _indirect_load_policies(self, code: str) -> list[str | None]:
+            policies = []
+            for line in code.splitlines():
+                if not re.search(r"tl\.load\([^,]*\btmp\d+\b", line):
+                    continue
+                match = re.search(r"eviction_policy='([^']+)'", line)
+                policies.append(match.group(1) if match else None)
+            return policies
 
+        @config.patch("triton.multi_kernel", False)
+        def test_no_evict_first_for_reused_indirect_gather_static(self):
             def f(table, idx, dy):
                 return (table[idx].float() * dy.float()).sum(dim=-1)
 
-            # Reused gather table (4x more iterations than table elements):
-            # omit evict_first on the indirect load while keeping it on dy.
             table = torch.randn(64, 256, device=GPU_TYPE, dtype=torch.bfloat16)
             idx = torch.randint(0, 64, (256,), device=GPU_TYPE)
             dy = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+
+            # 4x reused table: omit evict_first on the indirect load while keeping it on dy.
             code = run_and_get_triton_code(torch.compile(f), table, idx, dy)
-            load_lines = [line for line in code.split("\n") if "tl.load(" in line]
-            indirect = indirect_loads(code)
-            self.assertEqual(len(indirect), 1)
-            self.assertNotIn("eviction_policy=", indirect[0])
+            load_lines = [line for line in code.splitlines() if "tl.load(" in line]
+            self.assertEqual(self._indirect_load_policies(code), [None])
             self.assertTrue(
                 any("eviction_policy='evict_first'" in line for line in load_lines)
             )
@@ -24105,9 +24104,7 @@ if RUN_GPU:
             idx_1x = torch.randperm(64, device=GPU_TYPE)
             dy_1x = torch.randn(64, 256, device=GPU_TYPE, dtype=torch.bfloat16)
             code_1x = run_and_get_triton_code(torch.compile(f), table, idx_1x, dy_1x)
-            indirect_1x = indirect_loads(code_1x)
-            self.assertEqual(len(indirect_1x), 1)
-            self.assertIn("eviction_policy='evict_first'", indirect_1x[0])
+            self.assertEqual(self._indirect_load_policies(code_1x), ["evict_first"])
 
             # Multiple indirect loads of the same table: keep evict_last on first load.
             def f_multi(table, idx1, idx2):
@@ -24117,10 +24114,18 @@ if RUN_GPU:
             code_multi = run_and_get_triton_code(
                 torch.compile(f_multi), table, idx, idx2
             )
-            indirect_multi = indirect_loads(code_multi)
-            self.assertEqual(len(indirect_multi), 2)
-            self.assertIn("eviction_policy='evict_last'", indirect_multi[0])
-            self.assertNotIn("eviction_policy=", indirect_multi[1])
+            self.assertEqual(
+                self._indirect_load_policies(code_multi), ["evict_last", None]
+            )
+
+        @config.patch("triton.multi_kernel", False)
+        def test_no_evict_first_for_reused_indirect_gather_dynamic(self):
+            def f(table, idx, dy):
+                return (table[idx].float() * dy.float()).sum(dim=-1)
+
+            table = torch.randn(64, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+            idx_1x = torch.randperm(64, device=GPU_TYPE)
+            dy = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.bfloat16)
 
             # Dynamic shape where iteration count is statically >= 2x table numel.
             def f_dyn(table, idx_1x, dy_4x):
@@ -24130,13 +24135,11 @@ if RUN_GPU:
             code_dyn = run_and_get_triton_code(
                 torch.compile(f_dyn, dynamic=True), table, idx_1x, dy
             )
-            indirect_dyn = indirect_loads(code_dyn)
-            self.assertEqual(len(indirect_dyn), 1)
-            self.assertNotIn("eviction_policy=", indirect_dyn[0])
+            self.assertEqual(self._indirect_load_policies(code_dyn), [None])
 
             # Symbolic token count, static table: the size hints decide. The cached
             # graph keeps its first hints, so compile each case without caches.
-            def dynamic_tokens(tokens):
+            def dynamic_token_policies(tokens: int) -> list[str | None]:
                 idx_t = torch.randint(0, 64, (tokens,), device=GPU_TYPE)
                 dy_t = torch.randn(tokens, 256, device=GPU_TYPE, dtype=torch.bfloat16)
                 torch._dynamo.mark_dynamic(idx_t, 0)
@@ -24144,17 +24147,19 @@ if RUN_GPU:
                 torch._dynamo.reset()
                 with config.patch(force_disable_caches=True):
                     code = run_and_get_triton_code(torch.compile(f), table, idx_t, dy_t)
-                return indirect_loads(code)
+                return self._indirect_load_policies(code)
 
-            # 512 tokens over 64 rows: 8x reuse at the hint.
-            indirect_hint_8x = dynamic_tokens(512)
-            self.assertEqual(len(indirect_hint_8x), 1)
-            self.assertNotIn("eviction_policy=", indirect_hint_8x[0])
+            # 512 tokens over 64 rows: 8x reuse at the hint drops evict_first.
+            self.assertEqual(dynamic_token_policies(512), [None])
 
             # 96 tokens over 64 rows: 1.5x reuse at the hint keeps evict_first.
-            indirect_hint_1_5x = dynamic_tokens(96)
-            self.assertEqual(len(indirect_hint_1_5x), 1)
-            self.assertIn("eviction_policy='evict_first'", indirect_hint_1_5x[0])
+            self.assertEqual(dynamic_token_policies(96), ["evict_first"])
+
+        @config.patch("triton.multi_kernel", False)
+        def test_no_evict_first_for_reused_indirect_gather_reduction_shapes(self):
+            table = torch.randn(64, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+            idx = torch.randint(0, 64, (256,), device=GPU_TYPE)
+            idx_1x = torch.randperm(64, device=GPU_TYPE)
 
             # Outer gather-reduction (has_rindex=False, r-axis carried via tmp):
             # 4x reuse drops evict_first; 1x keeps evict_first.
@@ -24162,16 +24167,14 @@ if RUN_GPU:
                 return table[idx].float().sum(dim=0)
 
             code_outer_4x = run_and_get_triton_code(torch.compile(f_outer), table, idx)
-            indirect_outer_4x = indirect_loads(code_outer_4x)
-            self.assertEqual(len(indirect_outer_4x), 1)
-            self.assertNotIn("eviction_policy=", indirect_outer_4x[0])
+            self.assertEqual(self._indirect_load_policies(code_outer_4x), [None])
 
             code_outer_1x = run_and_get_triton_code(
                 torch.compile(f_outer), table, idx_1x
             )
-            indirect_outer_1x = indirect_loads(code_outer_1x)
-            self.assertEqual(len(indirect_outer_1x), 1)
-            self.assertIn("eviction_policy='evict_first'", indirect_outer_1x[0])
+            self.assertEqual(
+                self._indirect_load_policies(code_outer_1x), ["evict_first"]
+            )
 
             # Reduction-invariant 1x gather (r-axis not in indirect load): keep evict_first.
             def f_rinv(table, idx_1x, dy_3d):
@@ -24181,9 +24184,12 @@ if RUN_GPU:
             code_rinv = run_and_get_triton_code(
                 torch.compile(f_rinv), table, idx_1x, dy_3d
             )
-            indirect_rinv = indirect_loads(code_rinv)
-            self.assertEqual(len(indirect_rinv), 1)
-            self.assertIn("eviction_policy='evict_first'", indirect_rinv[0])
+            self.assertEqual(self._indirect_load_policies(code_rinv), ["evict_first"])
+
+        @config.patch("triton.multi_kernel", False)
+        def test_no_evict_first_for_reused_indirect_gather_grid_split(self):
+            def f(table, idx, dy):
+                return (table[idx].float() * dy.float()).sum(dim=-1)
 
             # Grid-split reduction 1x control: split axis must not inflate iter_numel.
             with config.patch("triton.split_reductions_as_grid", True):
@@ -24193,9 +24199,10 @@ if RUN_GPU:
                 code_split = run_and_get_triton_code(
                     torch.compile(f), t_wide, idx_wide, dy_wide
                 )
-                indirect_split = indirect_loads(code_split)
-                self.assertEqual(len(indirect_split), 1)
-                self.assertIn("eviction_policy='evict_first'", indirect_split[0])
+                self.assertIn("rsplit_id", code_split)
+                self.assertEqual(
+                    self._indirect_load_policies(code_split), ["evict_first"]
+                )
 
         @config.patch("triton.skip_l1_cache", True)
         def test_skip_l1_cache(self):
