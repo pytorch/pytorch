@@ -136,6 +136,29 @@ def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> Non
         )
 
 
+def _constant_last_flag(flag: VariableTracker) -> Any:
+    # OrderedDict.move_to_end/popitem decide the move direction at trace time,
+    # so a non-constant `last` must not silently default to True. The context
+    # names both methods because this helper serves move_to_end and popitem,
+    # and the registry linter only records context strings written literally
+    # at the unimplemented() call.
+    if not flag.is_python_constant():
+        unimplemented(
+            gb_type="OrderedDict move_to_end/popitem with non-constant last",
+            context="OrderedDict.move_to_end/popitem",
+            explanation=(
+                "Dynamo cannot trace this call with a non-constant `last` "
+                "argument because the move direction must be known at trace "
+                f"time. Flag type: {flag.python_type_name()}."
+            ),
+            hints=[
+                "Pass a compile-time constant for the `last` argument.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
+        )
+    return flag.as_python_constant()
+
+
 def _is_set_or_dictview(obj: VariableTracker) -> bool:
     """PyAnySet_Check(other) || PyDictViewSet_Check(other)"""
     try:
@@ -1453,10 +1476,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             raise_observed_exception(KeyError, tx)
 
         last = True
-        if len(args) == 2 and args[1].is_python_constant():
-            last = args[1].as_python_constant()
-        if "last" in kwargs and kwargs["last"].is_python_constant():
-            last = kwargs["last"].as_python_constant()
+        if len(args) == 2:
+            last = _constant_last_flag(args[1])
+        if "last" in kwargs:
+            last = _constant_last_flag(kwargs["last"])
 
         self.items.move_to_end(HashableTracker(args[0]), last=last)
         return ConstantVariable.create(None)
@@ -1473,10 +1496,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             )
 
         last = True
-        if len(args) == 1 and args[0].is_python_constant():
-            last = args[0].as_python_constant()
-        if "last" in kwargs and kwargs["last"].is_python_constant():
-            last = kwargs["last"].as_python_constant()
+        if len(args) == 1:
+            last = _constant_last_flag(args[0])
+        if "last" in kwargs:
+            last = _constant_last_flag(kwargs["last"])
 
         k, v = self.items.popitem(last=last)
         self.should_reconstruct_all = True

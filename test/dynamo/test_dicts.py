@@ -182,6 +182,51 @@ class DictTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(key), expected
         )
 
+    @parametrize("as_kwarg", [False, True])
+    def test_move_to_end_non_constant_last_flag_graph_breaks(self, as_kwarg):
+        # A non-constant `last` cannot be resolved at trace time; it must
+        # graph break instead of silently defaulting to True.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            if as_kwarg:
+                od.move_to_end("b", last=flag)
+            else:
+                od.move_to_end("b", flag)
+            return list(od.keys())
+
+        with self.assertRaisesRegex(Unsupported, "non-constant last"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(False))
+
+    def test_move_to_end_non_constant_last_flag_matches_eager(self):
+        # After the graph break, the resume section runs move_to_end eagerly
+        # and must agree with eager execution on the resulting key order.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", flag)
+            return list(od.keys())
+
+        flag = torch.tensor(False)
+        self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
+    @parametrize("as_kwarg", [False, True])
+    def test_popitem_non_constant_last_flag_graph_breaks(self, as_kwarg):
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            if as_kwarg:
+                return od.popitem(last=flag)
+            return od.popitem(flag)
+
+        with self.assertRaisesRegex(Unsupported, "non-constant last"):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(False))
+
+    def test_popitem_non_constant_last_flag_matches_eager(self):
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            return od.popitem(flag)
+
+        flag = torch.tensor(False)
+        self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
+
     def test_dict_repr_custom_new_input(self):
         class Mapping(dict):
             def __new__(cls, *args, **kwargs):
