@@ -67,7 +67,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     CellContentsSource,
@@ -1709,7 +1709,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             self._setup_exception(tx, arg)
             return self.gen_send_ex(tx, ConstantVariable.create(None), True)
 
-        from torch._dynamo.symbolic_convert import pyerr_given_exception_match
+        from torch._dynamo._exception_stack import pyerr_given_exception_match
 
         arg = args[1] if len(args) > 1 else args[0]
         yf = self.pygen_yf()
@@ -3330,7 +3330,16 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a missing {name!r} attribute on a wrapper "
+                    f"around {self.value.__qualname__}. When a context decorator "
+                    "such as torch.no_grad() creates a wrapper, it can copy "
+                    "attributes from the callable being wrapped. Dynamo checks "
+                    "that the callable lacks this attribute because adding it "
+                    "could make the next wrapper expose it. This recompiles "
+                    "even if the wrapper is never called."
+                ),
             )
         msg = f"'{self.python_type_name()}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -4991,9 +5000,17 @@ class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
                 tx, f"pytree_get_node_type requires exactly 1 argument, got {len(args)}"
             )
         type_source = None
-        if args[0].source:
-            install_guard(args[0].source.make_guard(GuardBuilder.TYPE_MATCH))
-            type_source = TypeSource(args[0].source)
+        if arg_source := args[0].source:
+            install_guard(
+                arg_source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo resolved the type of {strip_local_scope(arg_source.name)!r} "
+                    "while tracing torch.utils._pytree._get_node_type. The traced "
+                    "code may depend on that type, so changing it requires "
+                    "recompilation."
+                ),
+            )
+            type_source = TypeSource(arg_source)
         python_type = args[0].python_type()
         if is_namedtuple_class(python_type):
             collections_source = ImportSource("collections")
