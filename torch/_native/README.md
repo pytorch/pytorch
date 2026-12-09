@@ -153,6 +153,12 @@ Notes:
   dispatch key; the router tries them in registration order and stops at
   the first `cond` that returns `True`. See § "Registration Orders and You"
   below for how to control ordering.
+* The router is a Python kernel, so every call of the overridden op pays a
+  C++ -> Python round trip, even when `cond` is False. If `cond` can only be
+  True when some Tensor argument has one of a few dtypes, pass them as
+  `dtypes=(...)`: calls without such a Tensor then run the native kernel from
+  C++ and never enter Python. The gate applies only when every active override
+  of the (op, dispatch key) passes `dtypes`.
 
 ## Using Overrides with `torch.export` and `torch.compile`
 

@@ -1,4 +1,4 @@
-"""``aten::_scaled_mm_mxfp6`` through the vendored QuACK block-scaled GEMM."""
+"""MXFP6 ``aten::_scaled_mm_v2`` through the vendored QuACK block-scaled GEMM."""
 
 import torch
 from torch._prims_common.wrappers import _maybe_resize_out
@@ -134,7 +134,7 @@ def _launch(mat_a, mat_b, scale_a, scale_b, blocks_a, blocks_b, out, hw):
         # may have compiled it while this one waited.
         with CUTEDSL_COMPILE_LOCK:
             if key not in _WARM:
-                cached_plan(_WARM, key, run, op="aten::_scaled_mm_mxfp6")
+                cached_plan(_WARM, key, run, op="aten::_scaled_mm_v2")
                 return result
     run()
     return result

@@ -73,6 +73,7 @@ class _OverrideNode:
     unconditional_override: bool = False
     active: bool = True
     try_initialize_runtime: _OpRuntimeInitFn | None = None
+    dtypes: frozenset[torch.dtype] | None = None
 
 
 # (op_symbol, dispatch_key, graph) -> graph. The namespace is deliberately not
@@ -406,14 +407,20 @@ def _get_or_create_library(dispatch_key: str) -> torch.library.Library:
 
 
 def _install_override(
-    lib_symbol: str, op_symbol: str, dispatch_key: str, kernel: Callable
+    lib_symbol: str,
+    op_symbol: str,
+    dispatch_key: str,
+    kernel: Callable,
+    fallback: "torch._C._SafeKernelFunction",
+    dtypes: frozenset[torch.dtype] | None,
 ) -> None:
     """
     Install (or replace) a kernel at (lib_symbol, op_symbol, dispatch_key).
 
     Creates a fresh Library per (lib, op, key) so we can tear down just this
     one override via `_destroy_override` without affecting any other
-    override at the same dispatch key.
+    override at the same dispatch key. With `dtypes`, calls without a Tensor
+    argument of those dtypes run `fallback` in C++ and never enter `kernel`.
     """
     key = (lib_symbol, op_symbol, dispatch_key)
     # Destroy any existing library so its kernel is fully removed before
@@ -424,7 +431,10 @@ def _install_override(
         existing._destroy()
 
     lib = torch.library.Library(lib_symbol, "IMPL", dispatch_key)
-    lib.impl(op_symbol, kernel, dispatch_key, with_keyset=True)
+    if dtypes is None:
+        lib.impl(op_symbol, kernel, dispatch_key, with_keyset=True)
+    else:
+        lib._impl_with_dtype_gate(op_symbol, kernel, dispatch_key, fallback, dtypes)
     _override_libs[key] = lib
 
 
@@ -903,6 +913,7 @@ def register_op_override(
     try_initialize_runtime: _OpRuntimeInitFn | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
+    dtypes: Iterable[torch.dtype] | None = None,
 ) -> None:
     """
     Register a passed override function to the dispatcher.
@@ -933,6 +944,13 @@ def register_op_override(
             user-facing filters -- deregister_op_overrides() and
             python_native.<dsl>.disabled() leave it installed, because
             masking it would change results rather than just performance.
+        dtypes: Optional promise that `cond` is False unless some Tensor
+            argument has one of these dtypes. When every active override of
+            the (op, key) gives one, calls without such a Tensor skip the
+            Python router and run the original kernel from C++, which keeps
+            a narrow override from slowing down every other call of the op.
+            The gate sees arguments as the dispatcher passes them, so a Python
+            number in a Tensor slot counts as a float64, int64 or bool tensor.
 
     Raises:
         ValueError: If lib_symbol is not in _ALLOWED_LIB_SYMBOLS, if
@@ -955,6 +973,11 @@ def register_op_override(
             f"kernel redispatches to the overridden op and would recurse "
             f"otherwise."
         )
+
+    if dtypes is not None:
+        dtypes = frozenset(dtypes)
+        if not dtypes:
+            raise ValueError("dtypes must be None or non-empty")
 
     if unconditional_override and try_initialize_runtime is not None:
         raise ValueError(
@@ -990,6 +1013,7 @@ def register_op_override(
             try_initialize_runtime=try_initialize_runtime,
             unconditional_override=unconditional_override,
             node_id=node_id,
+            dtypes=dtypes,
         )
     )
     _graphs[key] = op_graph
@@ -1204,6 +1228,8 @@ def _register_overrides_from_graph(
     lib = _get_or_create_library(dispatch_key)
 
     cond_impl: list[tuple[_OpCondFn, str, _OpRuntimeInitFn | None]] = []
+    # The C++ dtype gate applies only if every active override declares dtypes.
+    gate_dtypes: frozenset[torch.dtype] | None = frozenset()
 
     # node.node_id is minted once at `register_op_override` time and is
     # stable across reorder / deregister / reenable -- never regenerate it
@@ -1217,6 +1243,10 @@ def _register_overrides_from_graph(
             _register_node_impl(lib, node, dispatch_key)
             cond_impl.append((node.cond_fn, node.node_id, node.try_initialize_runtime))
             node.active = True
+            if gate_dtypes is not None:
+                gate_dtypes = (
+                    gate_dtypes | node.dtypes if node.dtypes is not None else None
+                )
         else:
             node.active = False
 
@@ -1341,7 +1371,9 @@ def _register_overrides_from_graph(
         return _cast_to_weak_dtype(result, cast_dtype)
 
     # Eager path: install a fresh override for this (lib, op, key).
-    _install_override(lib_symbol, op_symbol, dispatch_key, eager_router)
+    _install_override(
+        lib_symbol, op_symbol, dispatch_key, eager_router, fallback_kernel, gate_dtypes
+    )
 
     # Only callers using native_decomp_table() opt into this compile router.
     if overload is not None:

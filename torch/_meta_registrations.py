@@ -7792,7 +7792,8 @@ def meta_scaled_mm_v2(
     use_fast_accum: bool = False,
 ):
     # Per-recipe scale validation lives in the C++ TORCH_META_FUNC
-    # (validate_scaled_mm_v2_inputs) and runs in eager. This
+    # (validate_scaled_mm_v2_inputs) and runs in eager; for MXFP6 on CUDA the
+    # torch._native override replaces that kernel and runs the checks itself. This
     # Python meta exists because the structured C++ meta sizes its output via
     # IntArrayRef, which specializes symbolic dims under fake-tensor tracing
     # (breaking mark_dynamic and unbacked symints). Same pattern as meta_mm.
@@ -7828,22 +7829,6 @@ def meta_scaled_mm_v2(
             bias is None, lambda: "MXFP6 scaled_mm does not support bias"
         )
     return torch.empty(self.size(0), mat2.size(1), dtype=_out_dtype, device=self.device)
-
-
-@register_meta([aten._scaled_mm_mxfp6.default])
-def meta_scaled_mm_mxfp6(self, mat2, scale_a, scale_b, out_dtype):
-    from torch._native.ops.scaled_mm.validation import validate_mxfp6_scaled_mm
-
-    validate_mxfp6_scaled_mm(self, mat2, scale_a, scale_b, out_dtype)
-    return torch.empty(self.size(0), mat2.size(1), dtype=out_dtype, device=self.device)
-
-
-@register_meta([aten._scaled_mm_mxfp6.out])
-def meta_scaled_mm_mxfp6_out(self, mat2, scale_a, scale_b, out_dtype, *, out):
-    from torch._native.ops.scaled_mm.validation import validate_mxfp6_scaled_mm
-
-    validate_mxfp6_scaled_mm(self, mat2, scale_a, scale_b, out_dtype, out)
-    return _maybe_resize_out(out, (self.size(0), mat2.size(1)))
 
 
 @register_meta([aten._scaled_addmm.default])

@@ -195,6 +195,58 @@ class PythonKernelHolder : public c10::OperatorKernel {
   }
 };
 
+// A Python kernel that only runs when some Tensor argument has one of
+// `dtypes`. Other calls go straight to `fallback`, the kernel it replaced,
+// without entering Python. torch._native uses it for overrides that only
+// handle those dtypes, since a Python round trip would cost every other call
+// of the op tens of microseconds.
+class DtypeGatedPythonKernelHolder : public PythonKernelHolder {
+  c10::SafeKernelFunction fallback_;
+  std::bitset<static_cast<size_t>(c10::ScalarType::NumOptions)> dtypes_;
+
+  bool has_gated_dtype(const at::Tensor& t) const {
+    return t.defined() && dtypes_.test(static_cast<size_t>(t.scalar_type()));
+  }
+
+ public:
+  DtypeGatedPythonKernelHolder(
+      py::object func,
+      c10::DispatchKey dispatch_key,
+      c10::SafeKernelFunction fallback,
+      const std::vector<at::ScalarType>& dtypes)
+      : PythonKernelHolder(std::move(func), dispatch_key, /*with_keyset=*/true),
+        fallback_(std::move(fallback)) {
+    for (const auto dtype : dtypes) {
+      dtypes_.set(static_cast<size_t>(dtype));
+    }
+  }
+
+  void operator()(
+      const c10::OperatorHandle& op,
+      c10::DispatchKeySet keyset,
+      torch::jit::Stack* stack) {
+    for (const auto& ivalue :
+         torch::jit::last(*stack, op.schema().arguments().size())) {
+      bool gated = false;
+      if (ivalue.isTensor()) {
+        gated = has_gated_dtype(ivalue.toTensor());
+      } else if (ivalue.isTensorList() || ivalue.isOptionalTensorList()) {
+        for (const auto& nv : ivalue.toListRef()) {
+          if (!nv.isNone() && has_gated_dtype(nv.toTensor())) {
+            gated = true;
+            break;
+          }
+        }
+      }
+      if (gated) {
+        PythonKernelHolder::operator()(op, keyset, stack);
+        return;
+      }
+    }
+    fallback_.callBoxed(op, keyset, stack);
+  }
+};
+
 // @todo sahanp: Afait only register is used in the codebase. This can be
 // removed / simplified
 static torch::_RegisterOrVerify register_or_verify() {
@@ -901,6 +953,39 @@ void initDispatchBindings(PyObject* module) {
           py::arg("dispatch"),
           py::arg("func"),
           py::arg("with_keyset") = false)
+      .def(
+          "_impl_with_dtype_gate",
+          [](const py::object& self,
+             const char* name,
+             c10::DispatchKey dispatch,
+             py::object func,
+             c10::SafeKernelFunction fallback,
+             const std::vector<at::ScalarType>& dtypes) {
+            HANDLE_TH_ERRORS
+            auto& lib = self.cast<torch::Library&>();
+            lib.impl(
+                name,
+                torch::dispatch(
+                    dispatch,
+                    CppFunction::makeFromBoxedFunctor(
+                        std::make_unique<DtypeGatedPythonKernelHolder>(
+                            func, dispatch, std::move(fallback), dtypes))),
+                register_or_verify());
+            python_registrations_.withLock([&](auto& regs) {
+              regs[lib._resolve(name)].insert_or_assign(
+                  dispatch,
+                  std::make_shared<c10::SafePyObject>(
+                      func.release().ptr(), getPyInterpreter()));
+            });
+            END_HANDLE_TH_ERRORS_PYBIND
+          },
+          "Like impl(with_keyset=True), but `func` only runs when a Tensor "
+          "argument has one of `dtypes`; other calls run `fallback`.",
+          py::arg("name"),
+          py::arg("dispatch"),
+          py::arg("func"),
+          py::arg("fallback"),
+          py::arg("dtypes"))
       .def(
           "define",
           [](const py::object& self,
