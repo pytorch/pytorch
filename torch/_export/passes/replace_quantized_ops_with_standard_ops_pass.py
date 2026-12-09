@@ -5,7 +5,7 @@ import operator
 import torch
 import torch.export._trace
 from torch._ops import OpOverload
-from torch.ao.quantization.fx._decomposed import (
+from torch._quantized_decomposed import (
     dequantize_per_channel,
     dequantize_per_tensor,
     quantize_per_tensor,

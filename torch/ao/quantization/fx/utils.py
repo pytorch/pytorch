@@ -10,6 +10,9 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+
+# importing the lib so that the quantized_decomposed ops are registered
+from torch._quantized_decomposed import quantized_decomposed_lib  # noqa: F401
 from torch.ao.quantization import QConfigAny, QuantType
 from torch.ao.quantization.backend_config import DTypeWithConstraints
 from torch.ao.quantization.fake_quantize import (
@@ -35,8 +38,6 @@ from torch.ao.quantization.utils import (
 from torch.fx import GraphModule, map_arg
 from torch.fx.graph import Graph, Node
 
-# importing the lib so that the quantized_decomposed ops are registered
-from ._decomposed import quantized_decomposed_lib  # noqa: F401
 from .custom_config import PrepareCustomConfig
 
 

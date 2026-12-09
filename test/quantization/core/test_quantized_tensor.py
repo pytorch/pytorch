@@ -1467,7 +1467,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_quantize_per_tensor(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randn(5, 10)
         test_cases = [
             (torch.quint8, torch.uint8, 0, 255),
@@ -1485,7 +1485,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_quantize_per_tensor_bfloat16_input(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randint(1, 10, (5, 5)).to(torch.float32)
         scale, zero_point = _calculate_dynamic_qparams(X, torch.quint8)
         quantized_X = torch.quantize_per_tensor(X, scale, zero_point, torch.quint8)
@@ -1496,7 +1496,7 @@ class TestQuantizedTensor(TestCase):
         self.assertEqual(quantized_X.int_repr(), quantized_decomposed_X)
 
     def test_decomposed_dequantize_per_tensor(self):
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randn(5, 10)
         test_cases = [
             (torch.quint8, torch.uint8, 0, 255),
@@ -1518,7 +1518,7 @@ class TestQuantizedTensor(TestCase):
             self.assertEqual(dequantized_X, dequantized_decomposed_X)
 
     def test_decomposed_dynamic_quant_pattern(self):
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randn(5, 10)
         dtype = torch.uint8
         qdtype = torch.quint8
@@ -1542,7 +1542,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_quantize_per_channel(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randn(5, 10)
         qdtype = torch.quint8
         dtype = torch.uint8
@@ -1560,7 +1560,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_quantize_per_channel_bfloat16_input(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randint(1, 10, (5, 5)).to(torch.float32)
         qdtype = torch.quint8
         dtype = torch.uint8
@@ -1578,7 +1578,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_dequantize_per_channel(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         X = torch.randn(5, 10)
         qdtype = torch.quint8
         dtype = torch.uint8
@@ -1602,7 +1602,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_choose_qparams_per_token_asymmetric_backward(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         x = torch.randn(2, 3).requires_grad_()
         (s, zp) = torch.ops.quantized_decomposed._choose_qparams_per_token_asymmetric_impl(x, torch.int8)
         out = x.div(s).add(zp).round()
@@ -1610,7 +1610,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_quantize_per_channel_group(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         qmin, qmax = (-8, 7)
         group_size = 128
         x = torch.randn(100, 256)
@@ -1637,7 +1637,7 @@ class TestQuantizedTensor(TestCase):
 
     def test_decomposed_quantize_per_token(self):
         # register the ops
-        import torch.ao.quantization.fx._decomposed
+        import torch._quantized_decomposed
         qmin, qmax = (-8, 7)
         x = torch.randn(100, 256)
         s = torch.randn(100, 1)

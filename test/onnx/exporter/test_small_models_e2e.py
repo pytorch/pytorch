@@ -12,7 +12,7 @@ import pytest
 import transformers
 
 import torch
-import torch.ao.quantization.fx._decomposed
+import torch._quantized_decomposed
 from torch.onnx._internal.exporter import (
     _constants,
     _core,

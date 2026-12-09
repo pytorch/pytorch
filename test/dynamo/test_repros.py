@@ -8324,7 +8324,7 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
                 self.scale = 1 / torch.finfo(torch.float8_e4m3fn).max
 
             def forward(self, x):
-                from torch.ao.quantization.fx._decomposed import (
+                from torch._quantized_decomposed import (
                     dequantize_per_tensor,
                     quantize_per_tensor,
                 )
