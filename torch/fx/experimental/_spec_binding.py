@@ -187,12 +187,21 @@ def _bind_spec_to_call(
     arguments the caller actually supplied.
 
     For ``f(x, *rest, mask=None, **kw)`` called as ``f(a, b, mask=m, other=o)``,
-    the positional result has entries labeled ``"x"`` and ``0``: ``a`` gets
-    the named spec for ``x``, and ``b`` gets the first ``*args`` spec. The
-    keyword result maps ``"mask"`` to its named spec and ``"other"`` to its
-    ``**kwargs`` spec. Missing specs become ``None``; nested specs are
-    returned unchanged. The last two results are the matched named and
-    ``**kwargs`` keys, which export uses to report unused spec entries.
+    the results are::
+
+        positional = [
+            ("x", named spec for x),  # for a, bound to parameter x
+            (0, first *args spec),    # for b, the first element of *rest
+        ]
+        keyword = {
+            "mask": named spec for mask,   # for m
+            "other": **kwargs spec "other",  # for o, collected into **kw
+        }
+
+    Each positional label is either a parameter name or an index within
+    ``*args``. Missing specs become ``None``; nested specs are returned
+    unchanged. The last two results are the matched named and ``**kwargs``
+    keys, which export uses to report unused spec entries.
     """
     named = params_spec._named_args
     varargs = params_spec._varargs or []
