@@ -20,6 +20,7 @@ from torch._custom_class_base import CustomClassBase
 from torch._prims_common import (
     compute_elementwise_output_strides,
     is_non_overlapping_and_dense_or_false,
+    suggest_memory_format,
 )
 from torch._subclasses.fake_tensor import is_fake, is_fake_tensor
 from torch.fx.experimental._backward_state import BackwardState
@@ -190,7 +191,7 @@ class InputAliasInfo:
 
 @dataclass
 class MemoryFormatMeta:
-    # For static shapes we guess the output's strides (dense if it has gaps or overlap)
+    # For static shapes we guess the output's strides; see Note [Tangents memory format].
     size: Sequence[int] | None = None
     stride: Sequence[int] | None = None
 
@@ -226,15 +227,12 @@ class MemoryFormatMeta:
 
         if use_memory_format:
             return MemoryFormatMeta(
-                # pyrefly: ignore [unbound-name]
-                memory_format=torch._prims_common.suggest_memory_format(t),
+                memory_format=suggest_memory_format(t),
             )
 
         stride = t.stride()
-        if t.layout == torch.strided and not is_non_overlapping_and_dense_or_false(t):
-            # An output with gaps (a split) or overlap (unfold). Guess dense strides in
-            # its dim order: empty_like and attention backward make gradients that way.
-            # Its own strides would copy each gradient, and with overlap lose values.
+        if not is_non_overlapping_and_dense_or_false(t):
+            # See Note [Tangents memory format].
             stride = compute_elementwise_output_strides(t)
 
         return MemoryFormatMeta(

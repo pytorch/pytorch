@@ -83,6 +83,9 @@ static_input_logger = getArtifactLogger("torch._dynamo", "cudagraph_static_input
 # We assume tangents memory format to be similar to corresponding output's memory_format.
 # The idea is that we are technically making a guess about the strides of our tangents,
 # while we trace out the joint.
+# Static outputs with gaps (e.g. split) or overlap (e.g. unfold) instead guess dense strides
+# in the output's dim order (`MemoryFormatMeta.from_tensor`): their own strides would copy
+# every dense gradient, and with overlap lose values during coercion.
 # If runtime specified tangents will not have the same memory format as predicted traced tangents,
 # we coerce them at runtime to traced tangents memory format.
 
