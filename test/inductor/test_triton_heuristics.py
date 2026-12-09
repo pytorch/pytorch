@@ -27,6 +27,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     runOnRocm,
     skipIfRocm,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -1052,43 +1053,45 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(scalar_tiled_products[0], 4096)
         self.assertIn(baseline_rblock, scalar_tiled_products)
 
-    def test_sm103_inner_register_intensive_config(self):
-        """Register-intensive inner reductions on sm_103 add a (2048, nw=4) 16-elm/thread candidate."""
+    def _sm103_inner_config_values(
+        self, cc, size_hints, device_type="cuda", **meta_overrides
+    ):
         cuda_dev = self._fake_cuda_device_properties()
-
-        def config_values(cc, size_hints, device_type="cuda", **meta_overrides):
-            device = cuda_dev._replace(type=device_type, major=cc // 10, cc=cc)
-            meta = {
-                "reduction_hint": ReductionHint.INNER,
-                "num_load": 9,
-                "num_reduction": 1,
-                **meta_overrides,
-            }
-            configs = _reduction_configs(
-                size_hints=size_hints,
-                inductor_meta=meta,
-                triton_meta={"device": device},
+        device = cuda_dev._replace(type=device_type, major=cc // 10, cc=cc)
+        meta = {
+            "reduction_hint": ReductionHint.INNER,
+            "num_load": 9,
+            "num_reduction": 1,
+            **meta_overrides,
+        }
+        configs = _reduction_configs(
+            size_hints=size_hints,
+            inductor_meta=meta,
+            triton_meta={"device": device},
+        )
+        return [
+            (
+                config.kwargs.get("XBLOCK"),
+                config.kwargs.get("R0_BLOCK"),
+                config.num_warps,
             )
-            return [
-                (
-                    config.kwargs.get("XBLOCK"),
-                    config.kwargs.get("R0_BLOCK"),
-                    config.num_warps,
-                )
-                for config in configs
-            ]
+            for config in configs
+        ]
 
-        # Register-intensive (x >= 1024, loads_and_red >= 10, r >= 32768) on sm_103 gets (2048, nw=4).
+    def test_sm103_inner_register_intensive_positive(self):
+        """Register-intensive inner reductions on sm_103 add a (2048, num_warps=4)
+        16 elements/thread candidate."""
+        # Register-intensive (x >= 1024, loads_and_red >= 10, r >= 32768) -> (2048, num_warps=4).
         self.assertEqual(
-            config_values(103, {"x": 16384, "r0_": 65536}),
+            self._sm103_inner_config_values(103, {"x": 16384, "r0_": 65536}),
             [(1, 1024, 8), (1, 2048, 4)],
         )
         self.assertEqual(
-            config_values(103, {"x": 16384, "r0_": 32768}),
+            self._sm103_inner_config_values(103, {"x": 16384, "r0_": 32768}),
             [(1, 1024, 8), (1, 2048, 4)],
         )
         self.assertEqual(
-            config_values(
+            self._sm103_inner_config_values(
                 103,
                 {"x": 16384, "r0_": 65536},
                 autotune_hints={AutotuneHint.SCALAR_ACCUMULATORS},
@@ -1096,51 +1099,113 @@ class TestTritonHeuristics(TestCase):
             [(1, 4096, 16), (1, 8192, 4), (1, 16384, 8), (1, 2048, 4)],
         )
 
-        # Non-register-intensive on sm_103 still gets (4096, nw=8).
+        # Non-register-intensive on sm_103 keeps (4096, num_warps=8).
         self.assertEqual(
-            config_values(103, {"x": 16384, "r0_": 65536}, num_load=2, num_reduction=1),
+            self._sm103_inner_config_values(
+                103, {"x": 16384, "r0_": 65536}, num_load=2, num_reduction=1
+            ),
             [(1, 1024, 8), (1, 4096, 8)],
         )
 
-        for name, cc, hints, extra, expected in (
-            ("small_r_1024", 103, {"x": 16384, "r0_": 1024}, {}, [(2, 1024, 8)]),
-            ("short_row_8192", 103, {"x": 16384, "r0_": 8192}, {}, [(1, 1024, 8)]),
-            ("short_row_16384", 103, {"x": 16384, "r0_": 16384}, {}, [(1, 1024, 8)]),
-            ("sm90", 90, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
-            ("sm100", 100, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
-            (
-                "hip",
-                103,
-                {"x": 16384, "r0_": 65536},
-                {"device_type": "hip"},
-                [(1, 1024, 8)],
+    @parametrize(
+        "cc,size_hints,extra,expected",
+        [
+            subtest(
+                (103, {"x": 16384, "r0_": 1024}, {}, [(2, 1024, 8)]),
+                name="small_r_1024",
             ),
-            *(
-                (key, 103, {"x": 16384, "r0_": 65536}, {key: True}, [(1, 1024, 8)])
-                for key in (
-                    "deterministic",
-                    "are_deterministic_algorithms_enabled",
-                    "force_filter_reduction_configs",
-                )
+            subtest(
+                (103, {"x": 16384, "r0_": 8192}, {}, [(1, 1024, 8)]),
+                name="short_row_8192",
             ),
-        ):
-            with self.subTest(case=name):
-                self.assertEqual(config_values(cc, hints, **extra), expected)
+            subtest(
+                (103, {"x": 16384, "r0_": 16384}, {}, [(1, 1024, 8)]),
+                name="short_row_16384",
+            ),
+            subtest(
+                (90, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
+                name="sm90",
+            ),
+            subtest(
+                (100, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
+                name="sm100",
+            ),
+            subtest(
+                (
+                    103,
+                    {"x": 16384, "r0_": 65536},
+                    {"device_type": "hip"},
+                    [(1, 1024, 8)],
+                ),
+                name="hip",
+            ),
+            subtest(
+                (
+                    103,
+                    {"x": 16384, "r0_": 65536},
+                    {"deterministic": True},
+                    [(1, 1024, 8)],
+                ),
+                name="deterministic",
+            ),
+            subtest(
+                (
+                    103,
+                    {"x": 16384, "r0_": 65536},
+                    {"are_deterministic_algorithms_enabled": True},
+                    [(1, 1024, 8)],
+                ),
+                name="are_deterministic_algorithms_enabled",
+            ),
+            subtest(
+                (
+                    103,
+                    {"x": 16384, "r0_": 65536},
+                    {"force_filter_reduction_configs": True},
+                    [(1, 1024, 8)],
+                ),
+                name="force_filter_reduction_configs",
+            ),
+        ],
+    )
+    def test_sm103_inner_register_intensive_excluded(
+        self, cc, size_hints, extra, expected
+    ):
+        self.assertEqual(
+            self._sm103_inner_config_values(cc, size_hints, **extra), expected
+        )
 
-        # max_autotune offers every default candidate, outside deterministic mode.
+    @parametrize(
+        "num_load,sm103_config,key",
+        [
+            subtest(
+                (9, (1, 2048, 4), "max_autotune"), name="reg_intensive_max_autotune"
+            ),
+            subtest(
+                (9, (1, 2048, 4), "max_autotune_reduction"),
+                name="reg_intensive_max_autotune_reduction",
+            ),
+            subtest((2, (1, 4096, 8), "max_autotune"), name="default_max_autotune"),
+            subtest(
+                (2, (1, 4096, 8), "max_autotune_reduction"),
+                name="default_max_autotune_reduction",
+            ),
+        ],
+    )
+    def test_sm103_inner_max_autotune_includes_default_candidates(
+        self, num_load, sm103_config, key
+    ):
+        """max_autotune includes every default sm_103 candidate outside deterministic mode."""
         hints = {"x": 16384, "r0_": 65536}
-        for num_load, sm103_config in ((9, (1, 2048, 4)), (2, (1, 4096, 8))):
-            for key in ("max_autotune", "max_autotune_reduction"):
-                with self.subTest(num_load=num_load, key=key):
-                    default = config_values(103, hints, num_load=num_load)
-                    autotuned = config_values(
-                        103, hints, num_load=num_load, **{key: True}
-                    )
-                    deterministic = config_values(
-                        103, hints, num_load=num_load, deterministic=True, **{key: True}
-                    )
-                    self.assertLessEqual(set(default), set(autotuned))
-                    self.assertNotIn(sm103_config, deterministic)
+        default = self._sm103_inner_config_values(103, hints, num_load=num_load)
+        autotuned = self._sm103_inner_config_values(
+            103, hints, num_load=num_load, **{key: True}
+        )
+        deterministic = self._sm103_inner_config_values(
+            103, hints, num_load=num_load, deterministic=True, **{key: True}
+        )
+        self.assertLessEqual(set(default), set(autotuned))
+        self.assertNotIn(sm103_config, deterministic)
 
     def test_inner_reduction_no_split_threshold_is_nvidia_only(self):
         from torch._inductor.choices import InductorChoices
