@@ -22826,6 +22826,40 @@ if RUN_GPU and GPU_TYPE == "cuda":
 
             self._check_precision_configs(device, check)
 
+            # A non-CPU backend without OPMATH_SCALAR_CASTING must still round alpha
+            # rather than inheriting CPU mul's FP32 scalar rule via the 0-d CPU tensor.
+            from torch._inductor.codegen.common import BackendFeature
+            from torch._inductor.graph import GraphLowering
+
+            orig_has_feature = GraphLowering.has_feature
+
+            def without_opmath_scalar_casting(graph, dev, feat):
+                if feat == BackendFeature.OPMATH_SCALAR_CASTING:
+                    return False
+                return orig_has_feature(graph, dev, feat)
+
+            rounded_alpha = torch.tensor(0.7, dtype=dtype).float()
+            vals = torch.linspace(-8, 8, 257).to(dtype)
+            rounded_expected = -(vals.float() * rounded_alpha).to(dtype)
+            fp32_expected = -(vals.float() * 0.7).to(dtype)
+            diff_idx = (rounded_expected != fp32_expected).nonzero()[0].item()
+            other = vals[diff_idx].clone()
+
+            with (
+                config.patch(emulate_precision_casts=True, force_disable_caches=True),
+                patch.object(
+                    GraphLowering, "has_feature", without_opmath_scalar_casting
+                ),
+            ):
+                torch._dynamo.reset()
+                actual = torch.compile(fn, fullgraph=True)(zeros, other)
+                self.assertEqual(
+                    actual,
+                    rounded_expected[diff_idx].expand_as(zeros).to(device),
+                    atol=0,
+                    rtol=0,
+                )
+
     instantiate_device_type_tests(
         CudaScalarAddSubPrecisionTest, globals(), only_for="cuda"
     )
@@ -22856,6 +22890,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
                     small * 1e5,
                     x / 3.87,
                     torch.ops.aten.div.Scalar(x, 3.87),
+                    torch.ops.prims.div(x, 3.87),
                 )
 
             def check():
@@ -22894,6 +22929,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
                 actual = torch.compile(fn, fullgraph=True)(x)
                 expected = fn(x)
                 self.assertEqual(actual, expected, atol=0, rtol=0)
+
                 # The tensor constant is rounded to bf16/fp16; the scalar is not.
                 self.assertFalse(torch.equal(expected[0], expected[2]))
 
@@ -22927,9 +22963,9 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
             def fn(x):
                 return x * 3.87, x / 3.87
 
-            def run(fn):
+            def run(target_fn):
                 inp = x.detach().clone().requires_grad_()
-                out = fn(inp)
+                out = target_fn(inp)
                 grad = torch.autograd.grad(out, inp, (grad_output, grad_output))[0]
                 return out, grad
 
