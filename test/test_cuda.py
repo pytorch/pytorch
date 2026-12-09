@@ -827,8 +827,8 @@ print(t.is_pinned())
         gc.collect()
         torch.cuda.empty_cache()
 
-        def assert_matches_stats():
-            stats = torch.cuda.memory_stats()
+        def assert_matches_stats(device=None):
+            stats = torch.cuda.memory_stats(device)
             with unittest.mock.patch.object(
                 torch._C,
                 "_cuda_memoryStats",
@@ -836,12 +836,19 @@ print(t.is_pinned())
                     "memory_allocated/memory_reserved should not build full memory stats"
                 ),
             ):
-                allocated = torch.cuda.memory_allocated()
-                reserved = torch.cuda.memory_reserved()
+                allocated = torch.cuda.memory_allocated(device)
+                reserved = torch.cuda.memory_reserved(device)
             self.assertEqual(allocated, stats["allocated_bytes.all.current"])
             self.assertEqual(reserved, stats["reserved_bytes.all.current"])
 
         assert_matches_stats()
+        # Also cover the explicit-device paths: an int, a torch.device, and (on
+        # multi-GPU) a device other than the current one.
+        current = torch.cuda.current_device()
+        assert_matches_stats(current)
+        assert_matches_stats(torch.device("cuda", current))
+        if torch.cuda.device_count() > 1:
+            assert_matches_stats((current + 1) % torch.cuda.device_count())
         t = torch.empty(1024, dtype=torch.float32, device="cuda")
         assert_matches_stats()
 
@@ -12030,6 +12037,7 @@ for args in ((a, b), (a, b, False)):
         tests = [
             f"{module}.TestMemPool.test_mempool_cudamallocasync",
             f"{module}.TestMemPool.test_mempool_cudamallocasync_custom_allocator",
+            f"{module}.TestCuda.test_memory_allocated_and_reserved_fast_path",
         ]
         child_code = (
             "import sys, unittest; "
