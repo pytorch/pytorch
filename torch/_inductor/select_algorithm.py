@@ -2747,7 +2747,8 @@ class TritonTemplateKernel(TritonKernel):
                 DeferredLine(
                     name,
                     f"{desc} = tl.make_tensor_descriptor({var}, "
-                    f"shape={self.index_to_str(shape)}, strides={strides}, "
+                    f"shape={self.index_to_str(shape)}, "
+                    f"strides={self.index_to_str(strides)}, "
                     f"block_shape=[{rows}, {cols}])",
                 )
             )
@@ -2809,7 +2810,8 @@ class TritonTemplateKernel(TritonKernel):
                 DeferredLine(
                     name,
                     f"{desc} = tl.make_tensor_descriptor({var}, "
-                    f"shape={self.index_to_str(shape)}, strides={strides}, "
+                    f"shape={self.index_to_str(shape)}, "
+                    f"strides={self.index_to_str(strides)}, "
                     f"block_shape=[{', '.join(map(str, block))}])",
                 )
             )
@@ -3649,7 +3651,8 @@ class TritonTemplateKernel(TritonKernel):
             # batch's, and a row tile's partial index counts tiles per batch.
             batch, row = origin[:2]
             batches, rows_per_batch = template_output_size(self.output_node)[:2]
-            rows_per_batch = int(rows_per_batch)
+            # M may be dynamic; only partials, which need it static (see
+            # finishes_from_partials), use the row tile count.
             row_tiles = ceildiv(rows_per_batch, rows)
             row = batch * rows_per_batch + row
             row_bound = (batch + 1) * rows_per_batch
