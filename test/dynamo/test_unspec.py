@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import contextlib
+import itertools
 import math
 import random
 import subprocess
@@ -33,9 +34,11 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
+    set_default_dtype,
     skipIfWindows,
 )
 from torch.testing._internal.logging_utils import logs_to_string
+from torch.utils._triton import has_triton
 
 
 # The intention of this test file is you should put test cases specifically
@@ -1963,6 +1966,25 @@ else:
         guard_log = log_stream.getvalue()
         self.assertNotIn("unknown source", guard_log)
 
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_foreach_add_cpu_low_precision(self, backend):
+        # Eager CPU add rounds the scalar to bf16/fp16, so the float specializes and
+        # compiled add matches eager bitwise. In bf16, eager [-2.0] + 2.003 is 0.0;
+        # an unrounded fp32 scalar would give 0.003.
+        for dtype in (torch.bfloat16, torch.float16):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            compiled_add = torch.compile(
+                lambda xs, s: torch._foreach_add(xs, s), backend=cnt
+            )
+            xs = [torch.tensor([-2.0, 1.0], dtype=dtype)]
+            for s in (2.003, 0.37, 2.9):
+                self.assertEqual(
+                    compiled_add(xs, s), torch._foreach_add(xs, s), atol=0, rtol=0
+                )
+            self.assertGreater(cnt.frame_count, 1)
+
 
 class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -2027,6 +2049,157 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
         res = opt_fn(x, scaler)
         self.assertTrue(same(ref, res))
         self.assertEqual(ref.device, res.device)
+
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_foreach_scalar_tensorify(self, device, backend):
+        # foreach mul/add, functional and in-place, with a new float each call
+        # compile once and match eager bitwise. A [fp32, fp64] list needs two
+        # scalar dtypes, so it specializes the float and recompiles per value.
+        if backend == "inductor" and device != "cpu" and not has_triton():
+            self.skipTest("requires Triton")
+
+        def inplace(op):
+            def fn(xs, s):
+                ys = [x.clone() for x in xs]
+                op(ys, s)
+                return ys
+
+            return fn
+
+        ops = (
+            lambda xs, s: torch._foreach_mul(xs, 1.0 - s * 0.1),
+            lambda xs, s: torch._foreach_add(xs, -s),
+            inplace(lambda ys, s: torch._foreach_mul_(ys, 1.0 - s * 0.1)),
+            inplace(lambda ys, s: torch._foreach_add_(ys, -s)),
+        )
+        self._check_foreach_scalar_tensorify(device, backend, ops)
+
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_foreach_div_tensorify(self, device, backend):
+        # Eager CUDA multiplies by the fp64 reciprocal; CPU and slow-path
+        # backends divide. XPU's eager div kernel lives out-of-tree, so check
+        # accuracy and frame counts there without pinning 1-ULP rounding.
+        if backend == "inductor" and device != "cpu" and not has_triton():
+            self.skipTest("requires Triton")
+
+        def inplace_div(xs, s):
+            ys = [x.clone() for x in xs]
+            torch._foreach_div_(ys, s * 3.0)
+            return ys
+
+        ops = (lambda xs, s: torch._foreach_div(xs, s * 3.0), inplace_div)
+        self._check_foreach_scalar_tensorify(
+            device, backend, ops, exact=device != "xpu"
+        )
+
+        # Special divisors match eager bitwise too, -0.0 included.
+        torch._dynamo.reset()
+        xs = [torch.randn(64, device=device) * 3]
+        compiled_div = torch.compile(
+            lambda xs, s: torch._foreach_div(xs, s), backend=backend
+        )
+        for s in (0.0, -0.0, math.inf, -math.inf, math.nan):
+            self.assertEqual(
+                compiled_div(xs, s), torch._foreach_div(xs, s), atol=0, rtol=0
+            )
+
+    def _check_foreach_scalar_tensorify(self, device, backend, ops, *, exact=True):
+        dtype_lists = [
+            [torch.float32],
+            [torch.float64],
+            [torch.float32, torch.float64],
+        ]
+        # On CPU, bf16/fp16 foreach add specializes (see
+        # test_unspecialized_float_foreach_add_cpu_low_precision), and eager
+        # in-place mul rounds the scalar while the functionalized graph does not.
+        if device != "cpu":
+            dtype_lists += [
+                [torch.bfloat16],
+                [torch.float16],
+                [torch.bfloat16, torch.float32],
+            ]
+        scalars = (0.0013, 0.37, 2.9)
+        tol = {"atol": 0, "rtol": 0} if exact else {}
+        for op, dtypes in itertools.product(ops, dtype_lists):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            compiled_op = torch.compile(op, backend=cnt)
+            xs = [torch.randn(64, device=device, dtype=dtype) * 3 for dtype in dtypes]
+            for s in scalars:
+                self.assertEqual(compiled_op(xs, s), op(xs, s), **tol)
+
+            if dtypes == [torch.float32, torch.float64]:
+                self.assertGreater(cnt.frame_count, 1)
+            else:
+                self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_foreach_scalar_keeps_eager_dtype(
+        self, device, backend
+    ):
+        # With an fp32 0-d scalar these lists would return fp32, so the float
+        # specializes: a 0-d bf16/fp16 entry, and int/bool entries under a
+        # bf16/fp16 default dtype (int32 * 0.37 is the default dtype in eager).
+        if backend == "inductor" and device != "cpu" and not has_triton():
+            self.skipTest("requires Triton")
+
+        cases = (
+            (
+                torch.float32,
+                [
+                    torch.tensor(1.2345, device=device, dtype=torch.bfloat16),
+                    torch.randn(8, device=device, dtype=torch.bfloat16),
+                ],
+            ),
+            (torch.float32, [torch.tensor(1.2345, device=device, dtype=torch.float16)]),
+            (torch.bfloat16, [torch.arange(8, device=device, dtype=torch.int32)]),
+            (torch.float16, [torch.arange(8, device=device) % 2 == 0]),
+        )
+        ops = (
+            lambda xs, s: torch._foreach_mul(xs, s),
+            lambda xs, s: torch._foreach_add(xs, s),
+            lambda xs, s: torch._foreach_div(xs, s),
+        )
+        for (default_dtype, xs), op in itertools.product(cases, ops):
+            with set_default_dtype(default_dtype):
+                torch._dynamo.reset()
+                compiled_op = torch.compile(op, backend=backend)
+                for s in (0.37, 2.9):
+                    out, expected = compiled_op(xs, s), op(xs, s)
+                    self.assertEqual(
+                        [t.dtype for t in out], [t.dtype for t in expected]
+                    )
+                    self.assertEqual(out, expected)
+
+    @onlyAccelerator
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(
+        specialize_float=False,
+        assume_static_by_default=False,
+        capture_scalar_outputs=True,
+    )
+    def test_unspecialized_float_foreach_scalar_from_device_item(self, device, backend):
+        # A float from a device tensor's `.item()` would become a 0-d device
+        # tensor, which a CPU list can't take: the op keeps its Python scalar.
+        if backend == "inductor" and not has_triton():
+            self.skipTest("requires Triton")
+
+        def fn(xs, t):
+            s = t.item()
+            return (
+                torch._foreach_mul(xs, s),
+                torch._foreach_add(xs, s),
+                torch._foreach_div(xs, s),
+            )
+
+        xs = [torch.randn(8)]
+        compiled_fn = torch.compile(fn, backend=backend)
+        for value in (0.37, 2.9):
+            t = torch.tensor(value, device=device)
+            self.assertEqual(compiled_fn(xs, t), fn(xs, t))
 
 
 instantiate_device_type_tests(UnspecTestsDevice, globals(), allow_xpu=True)

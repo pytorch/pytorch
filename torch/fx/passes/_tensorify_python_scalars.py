@@ -12,7 +12,12 @@ import torch.fx as fx
 from torch._dynamo.exc import TensorifyScalarRestartAnalysis
 from torch._dynamo.symbolic_convert import TensorifyState
 from torch._dynamo.utils import _is_tensorify_enabled, get_metrics_context
-from torch._prims_common import corresponding_real_dtype, get_computation_dtype
+from torch._prims_common import (
+    corresponding_real_dtype,
+    elementwise_dtypes,
+    ELEMENTWISE_TYPE_PROMOTION_KIND,
+    get_computation_dtype,
+)
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.fx._utils import lazy_format_graph_code
 from torch.fx.experimental.symbolic_shapes import (
@@ -108,6 +113,17 @@ SUPPORTED_OPS = {
     operator.ne: torch.ops.aten.ne.Tensor,
     torch.ops.aten.clamp_min.default: torch.ops.aten.clamp_min.Tensor,
     torch.ops.aten.clamp_max.default: torch.ops.aten.clamp_max.Tensor,
+    # CUDA `_foreach_add.Tensor` rejects a CPU 0-d tensor; `_foreach_add.List` broadcasts it.
+    torch.ops.aten._foreach_add.Scalar: torch.ops.aten._foreach_add.List,
+    torch.ops.aten._foreach_mul.Scalar: torch.ops.aten._foreach_mul.Tensor,
+    torch.ops.aten._foreach_div.Scalar: torch.ops.aten._foreach_div.Tensor,
+    # TODO: SymFloat `alpha=` on `_foreach_add.List` (foreach SGD, Adadelta) and `value=`
+    # on `_foreach_addcdiv.Scalar` (foreach RMSprop) still specialize lr, so a schedule
+    # recompiles until recompile_limit. They need an FMA-exact lowering, like the
+    # `aten.addcmul` one for `alpha=` below.
+    # TODO: the backward of `_foreach_div.Scalar` calls `aten.div.Scalar(grad, s)`,
+    # which is not supported here, so foreach div on lists that require grad still
+    # specializes s. It needs the CUDA reciprocal rewrite used for `_foreach_div.Scalar`.
 }
 
 # Ops whose keyword-only `alpha` scalar multiplies args[1] before add/sub.
@@ -269,7 +285,7 @@ def _tensorify_impl(
     def _tensorify_symfloat(
         sym_node: fx.Node,
         compute_dtype: torch.dtype,
-        out_device: torch.device,
+        out_device: torch.device | None,
         local_symbols: set[sympy.Symbol],
     ) -> MetaProxy:
         sym_val = sym_node.meta["val"]
@@ -292,6 +308,9 @@ def _tensorify_impl(
 
         # Upcast is irrelevant for bool outputs. Keep complex targets' real dtype.
         if compute_dtype != torch.bool:
+            # TODO: eager CPU add rounds the scalar to a bf16/fp16 tensor's dtype; here it
+            # stays fp32, so CPU `add.Tensor` can be off by half the scalar's ulp (bf16
+            # [-2.0] + 2.003: 0.003, eager 0.0). Inductor's CPU add should round it.
             target_dtype = (
                 corresponding_real_dtype(compute_dtype)
                 if compute_dtype.is_complex
@@ -305,7 +324,11 @@ def _tensorify_impl(
         # Move non-CPU scalar proxies (from `.item()` on an accelerator) onto the
         # consumer device so CPU ops never crash or silently promote 0-d outputs.
         proxy_device = proxy.node.meta["val"].device
-        if proxy_device.type != "cpu" and proxy_device != out_device:
+        if (
+            out_device is not None
+            and proxy_device.type != "cpu"
+            and proxy_device != out_device
+        ):
             proxy = torch.ops.prims.device_put.default(proxy, out_device)
 
         return proxy
@@ -513,12 +536,46 @@ def _tensorify_impl(
                 # symbolic expression instead of treating them as a tensorify
                 # failure here.
                 out_val = node.meta.get("val")
-                if not isinstance(out_val, torch.Tensor):
+                if isinstance(out_val, list) and out_val:
+                    is_foreach = True
+                    out_dtypes = [v.dtype for v in out_val]
+                    out_device: torch.device | None = None
+                elif isinstance(out_val, torch.Tensor):
+                    is_foreach = False
+                    out_dtypes = [out_val.dtype]
+                    out_device = out_val.device
+                else:
                     continue
 
-                out_dtype = out_val.dtype
-                out_device = out_val.device
+                out_dtype = out_dtypes[0]
                 compute_dtype = get_computation_dtype(out_dtype)
+
+                # A foreach op returns one tensor per list entry, and one 0-d tensor
+                # in compute_dtype serves them all. Each entry must keep the dtype
+                # the Python scalar gave it, or the float specializes:
+                #   [bf16 2-D, fp32 1-D]        fp32 scalar                OK
+                #   [fp32, fp64]                fp64 needs an fp64 scalar  specialize
+                #   [bf16 0-d]                  bf16 * fp32 0-d -> fp32    specialize
+                #   [int32] under bf16 default  int32 * fp32 0-d -> fp32   specialize
+                scalar_keeps_out_dtypes = True
+                if is_foreach:
+                    scalar_like = torch.empty((), dtype=compute_dtype, device="meta")
+                    scalar_keeps_out_dtypes = all(
+                        elementwise_dtypes(
+                            entry.meta["val"],
+                            scalar_like,
+                            type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+                        )[1]
+                        == entry_out_dtype
+                        and get_computation_dtype(entry_out_dtype) == compute_dtype
+                        for entry, entry_out_dtype in zip(node.args[0], out_dtypes)
+                    )
+
+                use_foreach_div_reciprocal = (
+                    is_foreach
+                    and replacement_op is torch.ops.aten._foreach_div.Tensor
+                    and any(v.device.type == "cuda" for v in out_val)
+                )
 
                 args: list[Any] = []
                 local_symbols: set[sympy.Symbol] = set()
@@ -531,10 +588,19 @@ def _tensorify_impl(
                         and "val" in a.meta
                         and isinstance(a.meta["val"], torch.SymFloat)
                     ):
+                        if not scalar_keeps_out_dtypes:
+                            failed = True
+                            break
+
                         transform = True
+                        scalar_compute_dtype = (
+                            torch.float64
+                            if use_foreach_div_reciprocal
+                            else compute_dtype
+                        )
                         try:
                             proxy = _tensorify_symfloat(
-                                a, compute_dtype, out_device, local_symbols
+                                a, scalar_compute_dtype, out_device, local_symbols
                             )
                         except NotImplementedError:
                             transform = False
@@ -543,12 +609,62 @@ def _tensorify_impl(
                         args.append(proxy)
                     elif isinstance(a, fx.Node):
                         args.append(MetaProxy(a, tracer=tracer, fake_mode=fake_mode))
+                    elif is_foreach and isinstance(a, list):
+                        args.append(
+                            [
+                                MetaProxy(t, tracer=tracer, fake_mode=fake_mode)
+                                for t in a
+                            ]
+                        )
                     else:
                         args.append(a)
 
                 if failed:
                     failed_tensorify_ops.add(str(node.target))
                     continue
+
+                if transform and is_foreach:
+                    # A CPU 0-d tensor works with entries on any device; a device
+                    # 0-d tensor (e.g. CUDA `.item()`) only works on its own device.
+                    scalar_device = args[1].node.meta["val"].device
+                    if scalar_device.type != "cpu" and any(
+                        v.device != scalar_device for v in out_val
+                    ):
+                        failed_tensorify_ops.add(str(node.target))
+                        continue
+
+                    # Eager CPU add rounds the scalar to a bf16/fp16 entry's dtype,
+                    # but Inductor's CPU add of an fp32 0-d tensor does not.
+                    if replacement_op is torch.ops.aten._foreach_add.List and any(
+                        v.device.type == "cpu"
+                        and v.dtype in (torch.bfloat16, torch.float16)
+                        for v in out_val
+                    ):
+                        failed_tensorify_ops.add(str(node.target))
+                        continue
+
+                    # `_foreach_add.List` takes one scalar tensor per list entry.
+                    if replacement_op is torch.ops.aten._foreach_add.List:
+                        args[1] = [args[1]] * len(args[0])
+
+                    # Eager CUDA `_foreach_div.Scalar` multiplies by the fp64
+                    # reciprocal (`scalar_reciprocal`); CPU and slow-path backends
+                    # (MPS/MTIA) divide via `_foreach_div.Tensor`.
+                    # TODO: per-element fp64 reciprocal slows low-fp64 GPUs on 2-7
+                    # distinct LR schedules (e.g. 1.51x slower on GB300 AdamW bf16)
+                    # until 0-d fp64 CPU scalar ops are hoisted out of GPU kernels.
+                    if use_foreach_div_reciprocal:
+                        args[1] = torch.ops.aten.reciprocal.default(args[1])
+                        target_scalar_dtype = (
+                            corresponding_real_dtype(compute_dtype)
+                            if compute_dtype.is_complex
+                            else compute_dtype
+                        )
+                        if target_scalar_dtype != torch.float64:
+                            args[1] = torch.ops.prims.convert_element_type.default(
+                                args[1], target_scalar_dtype
+                            )
+                        replacement_op = torch.ops.aten._foreach_mul.Tensor
 
                 lerp_proxy: MetaProxy | None = None
                 if (
@@ -631,8 +747,11 @@ def _tensorify_impl(
                         else replacement_op(*args, **kwargs)
                     )
 
+                    # Foreach outputs need no cast: `scalar_keeps_out_dtypes`
+                    # checked that each entry keeps its dtype.
                     if (
                         not is_inplace_method
+                        and not is_foreach
                         and replacement_proxy.node.meta["val"].dtype != out_dtype
                     ):
                         replacement_proxy = (

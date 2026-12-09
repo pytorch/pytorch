@@ -10,8 +10,10 @@ import torch
 import torch._inductor
 from torch._higher_order_ops import foreach_map
 from torch._inductor import config
+from torch._inductor.compile_fx import compile_fx_inner
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_fw_bw_and_get_code
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing._internal.common_utils import (
     decorateIf,
     instantiate_parametrized_tests,
@@ -1092,7 +1094,9 @@ class ForeachTests(TestCase):
         unittest.skip("requires GPU"),
         lambda params: params["device"] != "cpu" and (not HAS_GPU),
     )
-    @parametrize("case", ("add", "mul_self", "sgd_momentum"))
+    @parametrize(
+        "case", ("add", "mul_self", "mul_tensor", "div_tensor", "sgd_momentum")
+    )
     @parametrize("device", ("cpu", GPU_TYPE))
     def test_inplace_foreach_computed_into_target(self, device, case):
         # The value of an in-place foreach op that reads its target only where
@@ -1118,6 +1122,10 @@ class ForeachTests(TestCase):
         def fn(x, y):
             if case == "add":
                 torch._foreach_add_([x], [y])
+            elif case == "mul_tensor":
+                torch._foreach_mul_([x], y[0, 0])
+            elif case == "div_tensor":
+                torch._foreach_div_([x], y[0, 0])
             else:
                 torch._foreach_mul_([x], [x])
 
@@ -1148,6 +1156,75 @@ class ForeachTests(TestCase):
         expected = x + x.flip(0)
         self.assertEqual(self._nodes_pre_fusion(fn, x), 2)
         self.assertEqual(x, expected)
+
+    @decorateIf(
+        unittest.skip("requires GPU"),
+        lambda params: params["device"] != "cpu" and (not HAS_GPU),
+    )
+    # Dynamo cannot trace a complex `.item()`, used by foreach add and mul_item.
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda params: params["case"] in ("add_computed", "mul_item")
+        and params["dtype"] == torch.complex64,
+    )
+    @parametrize("dtype", (torch.float32, torch.complex64))
+    @parametrize(
+        "case", ("mul_computed", "add_computed", "mul_item", "mul_view", "add_swapped")
+    )
+    @parametrize("device", ("cpu", GPU_TYPE))
+    @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
+    def test_inplace_foreach_reads_other_target(self, device, case, dtype):
+        # y's update reads x, which the same foreach op writes: it must read the old x.
+        # Inductor has no complex codegen, so complex64 runs ATen's foreach kernels.
+        def fn(x, y):
+            if case == "mul_computed":
+                torch._foreach_mul_([x, y], x[0] + 1)
+            elif case == "mul_item":
+                torch._foreach_mul_([x, y], x[0].item())
+            elif case == "add_computed":
+                torch._foreach_add_([x, y], x[0] + 1)
+            elif case == "mul_view":
+                x_new, y_new = torch._foreach_mul([x, y], x[0])
+                x.copy_(x_new)
+                y.copy_(y_new)
+            elif case == "add_swapped":
+                x_new, y_new = torch._foreach_add([x, y], [y, x])
+                x.copy_(x_new)
+                y.copy_(y_new)
+            else:
+                raise ValueError(f"unexpected case: {case}")
+
+        x = torch.tensor([2.0, 3.0], device=device, dtype=dtype)
+        y = torch.tensor([10.0, 20.0], device=device, dtype=dtype)
+        x_eager, y_eager = x.clone(), y.clone()
+        fn(x_eager, y_eager)
+        torch.compile(fn, fullgraph=True)(x, y)
+        self.assertEqual(x, x_eager)
+        self.assertEqual(y, y_eager)
+
+    @decorateIf(
+        unittest.skip("requires GPU"),
+        lambda params: params["device"] != "cpu" and (not HAS_GPU),
+    )
+    @parametrize("device", ("cpu", GPU_TYPE))
+    def test_inplace_foreach_shared_buffer_views_read_other_target(self, device):
+        """Views sharing one target buffer still realize all updates before mutating."""
+
+        def fn(buf, ones):
+            first = buf[:2]
+            second = buf[2:]
+            torch.ops.aten._foreach_add_.List([first, second], [ones, first * 2])
+            return (buf,)
+
+        ones = torch.ones(2, device=device)
+        buf_eager = torch.tensor([2.0, 3.0, 10.0, 20.0], device=device)
+        fn(buf_eager, ones)
+
+        buf_ind = torch.tensor([2.0, 3.0, 10.0, 20.0], device=device)
+        gm = make_fx(fn)(buf_ind.clone(), ones)
+        compiled = compile_fx_inner(gm, [buf_ind.clone(), ones])
+        (out,) = compiled([buf_ind, ones])
+        self.assertEqual(out, buf_eager)
 
     @requires_gpu
     def test_multi_device(self):
