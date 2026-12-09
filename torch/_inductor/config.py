@@ -1400,6 +1400,22 @@ always_keep_tensor_constants = False
 # assert that indirect indexing does not read / write out of bounds
 assert_indirect_indexing = True
 
+# Accumulating index_put into a small fp32 CUDA destination: scatter into
+# private copies of the destination and sum them, instead of having every
+# update contend for the same few addresses (e.g. an embedding backward into a
+# 524x64 table takes 1e9 atomic adds onto 33.5K addresses). Applies when each
+# destination element receives at least `privatize_small_scatter_min_updates`
+# updates on average, so that zero-filling and summing the copies (2 x copies
+# reads/writes per element) stays small next to the updates; the copies use
+# at most `privatize_small_scatter_max_bytes` of workspace.
+privatize_small_scatter = (
+    os.environ.get("TORCHINDUCTOR_PRIVATIZE_SMALL_SCATTER", "1") == "1"
+)
+privatize_small_scatter_max_copies = 127
+privatize_small_scatter_min_copies = 8
+privatize_small_scatter_min_updates = 2048
+privatize_small_scatter_max_bytes = 32 * 1024 * 1024
+
 # skip emitting runtime assertions for unbacked symbols in generated code
 do_not_emit_runtime_assertions = False
 

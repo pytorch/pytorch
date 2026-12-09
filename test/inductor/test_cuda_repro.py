@@ -239,6 +239,37 @@ class CudaReproTests(TestCase):
             )
             self.assertEqual(actual_exponent, expected_exponent)
 
+    def test_index_put_accumulate_privatized(self):
+        # Many updates into a small fp32 destination are accumulated into
+        # private copies of it, then summed, instead of contending on the same
+        # few addresses.
+        def fn(table, idx, vals):
+            return table.index_put_((idx,), vals, accumulate=True)
+
+        table = torch.zeros(37, 16, device="cuda")
+        # skewed: half of the updates go to row 3
+        idx = torch.randint(0, 37, (20000,), device="cuda")
+        idx[::2] = 3
+        vals = torch.randn(20000, 16, device="cuda")
+        expected = fn(table.clone().double(), idx, vals.double())
+
+        with config.patch(privatize_small_scatter_min_updates=1):
+            actual, (code,) = run_and_get_code(
+                torch.compile(fn), table.clone(), idx, vals
+            )
+        self.assertEqual(actual, expected.float(), atol=1e-4, rtol=1e-4)
+        # 127 private copies of the 37x16 table
+        FileCheck().check("tl.atomic_add").check("% 127").check("(127, 37, 16)").run(
+            code
+        )
+
+        with config.patch(privatize_small_scatter=False):
+            actual, (code,) = run_and_get_code(
+                torch.compile(fn), table.clone(), idx, vals
+            )
+        self.assertEqual(actual, expected.float(), atol=1e-4, rtol=1e-4)
+        FileCheck().check_not("(127, 37, 16)").run(code)
+
     def test_index_put_issue(self):
         def forward(
             self,
