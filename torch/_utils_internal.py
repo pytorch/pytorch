@@ -450,6 +450,14 @@ def find_compile_subproc_binary() -> str | None:
     return None
 
 
+def get_vec_isa_probe_cmd(lib_path: str) -> list[str] | None:
+    """
+    Allows overriding the subprocess command used to probe whether a compiled
+    VecISA shared library can be loaded.
+    """
+    return None
+
+
 def get_torch_source_version() -> str:
     """Return the source commit hash for the current PyTorch build."""
     import torch.version as torch_version
