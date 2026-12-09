@@ -43,7 +43,7 @@ from torch.testing._internal.common_utils import dtype_name, freeze_rng_state, r
     TEST_WITH_TORCHDYNAMO, HardwareClassification, serialTest, decorateIf, skipIfCppFakeTensor, \
     skipIfXpu
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUDNN, \
-    SM80OrLater, has_device_side_assert
+    PLATFORM_SUPPORTS_BF16, has_device_side_assert
 from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _CUTEDSL_RMSNORM_ARCHES
 from torch._native.utils.capability import _arch_ok as _cutedsl_arch_ok
 from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, CriterionTest, \
@@ -15778,7 +15778,7 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("dtype", [torch.float16, torch.bfloat16])
     @decorateIf(
         unittest.skip('bf16 requires SM80+ on CUDA'),
-        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_linear_cross_entropy_none_reduction_chunked(
         self, device, dtype, bias
@@ -15792,7 +15792,7 @@ class TestNNDeviceType(NNTestCase):
         unsaturated (mild cancellation, error ~ dtype eps); worst-case ULP
         calibration across (policy, dtype, device) belongs in the harness.
         """
-        if dtype == torch.bfloat16 and "cuda" in device and not SM80OrLater:
+        if dtype == torch.bfloat16 and "cuda" in device and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bf16 requires SM80+ on CUDA")
         torch.manual_seed(0)
         N, F_, C = 16, 8, 32
@@ -15980,7 +15980,7 @@ class TestNNDeviceType(NNTestCase):
     )
     @decorateIf(
         unittest.skip('bf16 requires SM80+ on CUDA'),
-        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_linear_cross_entropy_loss_with_acc_dtype(self, device, dtype, acc_policy, bias):
         if (
@@ -15991,7 +15991,7 @@ class TestNNDeviceType(NNTestCase):
             and acc_policy == "compact"
         ):
             self.skipTest("times out on ROCm 10")
-        if dtype == torch.bfloat16 and "cuda" in device and not SM80OrLater:
+        if dtype == torch.bfloat16 and "cuda" in device and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bf16 requires SM80+ on CUDA")
         self._test_linear_cross_entropy_loss(
             device=device, dtype=dtype, acc_policy=acc_policy,
@@ -16007,7 +16007,7 @@ class TestNNDeviceType(NNTestCase):
     )
     @decorateIf(
         unittest.skip('bf16 requires SM80+ on CUDA'),
-        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_linear_cross_entropy_loss_none_reduction_with_acc_dtype(
         self, device, dtype, acc_policy, bias
@@ -16026,7 +16026,7 @@ class TestNNDeviceType(NNTestCase):
         # against the fp64 reference across acc_policy / dtype / bias,
         # with its own ULP caps. See the ``none_reduction`` cap block
         # in _test_linear_cross_entropy_loss.
-        if dtype == torch.bfloat16 and "cuda" in device and not SM80OrLater:
+        if dtype == torch.bfloat16 and "cuda" in device and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bf16 requires SM80+ on CUDA")
         self._test_linear_cross_entropy_loss(
             device=device, dtype=dtype, acc_policy=acc_policy,
@@ -16049,7 +16049,7 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("acc_policy", ["accurate", "compact", "auto"])
     @decorateIf(
         unittest.skip('bf16 requires SM80+ on CUDA'),
-        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_linear_cross_entropy_loss_prob_target_with_acc_dtype(
         self, device, dtype, acc_policy, bias
@@ -16057,7 +16057,7 @@ class TestNNDeviceType(NNTestCase):
         # Mixed-precision probability-target leg (exercises the
         # prob_target_buf scratch: weight*target staged at the logits
         # dtype).
-        if dtype == torch.bfloat16 and "cuda" in device and not SM80OrLater:
+        if dtype == torch.bfloat16 and "cuda" in device and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bf16 requires SM80+ on CUDA")
         self._test_linear_cross_entropy_loss(
             device=device, dtype=dtype, acc_policy=acc_policy,
@@ -16083,12 +16083,12 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("acc_policy", ["accurate", "compact", "auto"])
     @decorateIf(
         unittest.skip('bf16 requires SM80+ on CUDA'),
-        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and 'cuda' in p['device'] and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_linear_cross_entropy_loss_prob_target_none_reduction_with_acc_dtype(
         self, device, dtype, acc_policy, bias
     ):
-        if dtype == torch.bfloat16 and "cuda" in device and not SM80OrLater:
+        if dtype == torch.bfloat16 and "cuda" in device and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bf16 requires SM80+ on CUDA")
         self._test_linear_cross_entropy_loss(
             device=device, dtype=dtype, acc_policy=acc_policy,
