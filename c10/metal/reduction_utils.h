@@ -105,11 +105,11 @@ inline T simd_min(T val) {
 template <typename Op, typename T>
 inline T simd_shuffle_reduce(T val) {
   const auto lane = ::metal::simd_prefix_exclusive_sum(1u);
-  const auto nactive = ::metal::simd_sum(1u);
+  const auto remaining = ::metal::simd_sum(1u) - lane;
   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
     const auto other =
         as_type<T>(::metal::simd_shuffle_down(as_type<int2>(val), i));
-    if (lane + i < nactive) {
+    if (i < remaining) {
       val = Op::apply(val, other);
     }
   }
