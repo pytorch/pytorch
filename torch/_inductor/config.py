@@ -2773,13 +2773,15 @@ class triton:
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_THRESHOLD", "32")
     )
 
-    # Offer ATen decompose_k for an mm whose K is a backed dynamic dimension
-    # that some split provably divides. The choice is made on the hints and
-    # guarded on K >= threshold * max(M, N), so a K on the other side of the
-    # threshold recompiles. Dims under a strict user min/max
-    # (mark_dynamic(min=, max=)) are skipped so the guard cannot narrow them.
-    # A dynamic K gets the default splits (16 to 256) without the
-    # num_decompose_k_splits and decompose_k_max_k_per_split limits.
+    # Offer ATen decompose_k for an mm whose K is a backed dynamic dimension.
+    # The choice is made on the hints and guarded on K >= threshold * max(M, N),
+    # so a K on the other side of the threshold recompiles. If no split provably
+    # divides K, decomposeK runs the leftover rows as one extra MM, offered only
+    # when the hints give M * N * K >= 2**33 (no guard, so the first K decides).
+    # Dims under a strict user min/max (mark_dynamic(min=, max=)) are skipped so
+    # the guard cannot narrow them. A dynamic K gets the default splits (16 to
+    # 256) without the num_decompose_k_splits and decompose_k_max_k_per_split
+    # limits.
     decompose_k_dynamic_k = (
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_DYNAMIC_K", "0") == "1"
     )
