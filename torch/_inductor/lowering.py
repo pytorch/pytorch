@@ -5390,6 +5390,14 @@ def _privatized_scatter_copies(self, values_numel) -> int:
 
 
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """
+    Lower ``self[indices] = values`` (``+=`` if ``accumulate``) in place.
+
+    Boolean indices, deterministic mode, and dtypes without a usable atomic
+    add fall back to ATen. Everything else becomes a Scatter into ``self``;
+    many accumulating updates into a small destination first go through
+    private copies (see ``_privatized_scatter_copies``).
+    """
     if may_realize:
 
         def indice_slice_from_randperm(indice):
