@@ -126,6 +126,7 @@ log = logging.getLogger(__name__)
 from torch.fx.experimental._size_hinting import (
     _guarding_hint_or_throw_base,
     _optimization_hint_base,
+    _sub_unbacked_exprs,
 )
 
 
@@ -4276,6 +4277,8 @@ class ShapeEnv:
 
         # Version counter used to invalidate cached values
         self._var_to_range_version_counter = 0
+        # Bumped when backed hints change after their symbols were created.
+        self._hints_version_counter = 0
         self._prev_cache_key = self._get_key()
         self._version_counter = 0
         # Separate counter tracking only replacement changes. Together with
@@ -4433,7 +4436,7 @@ class ShapeEnv:
         self,
         source: Source,
         check_fn: Callable[[sympy.Symbol], sympy.Expr],
-        hint: int | None = None,
+        hints: Mapping[sympy.Symbol, int] | None = None,
     ) -> Generator[None, None, None]:
         """
         Temporarily add symbol-level axioms to the ShapeEnv. This is useful when you want to "fork"
@@ -4447,14 +4450,13 @@ class ShapeEnv:
             source: The source of the symbol to specialize
             check_fn: A function that takes a sympy Symbol and returns a sympy expression
                      representing a constraint/specialization to be applied
-            hint: The size hint for the symbol while patched, e.g. the runtime size that
-                  satisfied ``check_fn``. Defaults to the hint the symbol was created with.
+            hints: Backed hints to use while patched, e.g. the sizes of the call that
+                   satisfied ``check_fn``: ``{s0: 32, s1: 80}``. Other symbols keep
+                   the hints they were created with.
         """
         name = source.name
         # The size after guard replacements: a symbol (`s_gate`) or expr (`2*s_a`).
         sym = self.replace(self.source_to_var[name])
-        original_hint = self.backed_var_to_val[sym]
-        original_override = self.var_to_hint_override.get(sym)
         expr = check_fn(SymInt(SymNode(sym, self, int, None))).node._expr
         new_axioms = dict(self.get_implications(self.simplify(expr)))
         added_replacements = {}
@@ -4469,12 +4471,16 @@ class ShapeEnv:
                 self.replacements[axiom.lhs] = axiom.rhs
                 added_replacements[axiom.lhs] = axiom.rhs
         self.axioms.update(new_axioms)
-        # Set after check_fn has run: if it raises, the hint stays as it was.
-        if hint is not None:
-            self.backed_var_to_val[sym] = sympy.Integer(hint)
-            # The FX graph cache keys on hint overrides, not hints: without this, the
-            # generic graph's compiled kernels would be served back.
-            self.var_to_hint_override[sym] = hint
+
+        # Set after check_fn has run: if it raises, the hints stay as they were.
+        hints = hints or {}
+        original_hints = self._set_backed_hints(hints)
+        # The FX graph cache keys on hint overrides, not on hints. An override on the
+        # specialized size keeps this graph's entry apart from the generic graph's.
+        overridden = sym.free_symbols & hints.keys()
+        original_overrides = {s: self.var_to_hint_override.get(s) for s in overridden}
+        for s in overridden:
+            self.var_to_hint_override[s] = hints[s]
         self._bump_replacements_version()
 
         # We need to freeze the ShapeEnv because any additional modification of
@@ -4487,13 +4493,41 @@ class ShapeEnv:
                 self.axioms.pop(k, None)
             for k in added_replacements:
                 self.replacements.pop(k, None)
-            self.backed_var_to_val[sym] = original_hint
-            if original_override is None:
-                self.var_to_hint_override.pop(sym, None)
-            else:
-                self.var_to_hint_override[sym] = original_override
+            self._set_backed_hints(original_hints)
+            for s, override in original_overrides.items():
+                if override is None:
+                    self.var_to_hint_override.pop(s, None)
+                else:
+                    self.var_to_hint_override[s] = override
             self._bump_replacements_version()
             self.frozen = False
+
+    def _set_backed_hints(
+        self, hints: Mapping[sympy.Symbol, int]
+    ) -> dict[sympy.Symbol, int]:
+        """Set backed hints and clear the caches that read them.
+
+        Returns the old hints, to restore them with another call.
+        """
+        if not hints:
+            return {}
+
+        original_hints = {s: int(self.backed_var_to_val[s]) for s in hints}
+        for s, hint in hints.items():
+            self.backed_var_to_val[s] = sympy.Integer(hint)
+
+        # _lru_cache methods (e.g. _maybe_evaluate_static) clear on a _get_key() change.
+        self._hints_version_counter += 1
+        self._update_version_counter()
+        # These caches assume a backed hint never changes, so clear them here.
+        for cached_fn in (
+            ShapeEnv.size_hint,
+            ShapeEnv.guarding_hint_or_throw,
+            ShapeEnv.has_guarding_hint,
+            _sub_unbacked_exprs,
+        ):
+            cached_fn.cache_clear()
+        return original_hints
 
     def check_equal(self, other: ShapeEnv) -> None:
         """Compare another ShapeEnv for equivalence"""
@@ -4520,6 +4554,7 @@ class ShapeEnv:
             "_prev_cache_key",
             "_version_counter",
             "_var_to_range_version_counter",
+            "_hints_version_counter",
             "dim_constraints",
             # source locations are OK to diverge
             "var_to_range_sloc",
@@ -4910,10 +4945,10 @@ class ShapeEnv:
             self.frozen = old_frozen
             self._error_on_new_guards = old_error
 
-    def _get_key(self) -> tuple[int, int, int, int, int, int]:
+    def _get_key(self) -> tuple[int, int, int, int, int, int, int]:
         """
-        Defines the current "state" of the guards we've accumulated in this ShapeEnv.
-        Determines when we need to invalidate our cache
+        Defines the current "state" of the guards and hints we've accumulated in this
+        ShapeEnv. Determines when we need to invalidate our cache
         """
         return (
             len(self.replacements),
@@ -4922,6 +4957,7 @@ class ShapeEnv:
             len(self.real_tensor_prop_unbacked_vals),
             len(self.axioms),
             self._var_to_range_version_counter,
+            self._hints_version_counter,
         )
 
     def _bump_replacements_version(self) -> None:
@@ -5340,7 +5376,10 @@ class ShapeEnv:
     ]:
         dim = len(ex_size)
 
-        if not hint_overrides:
+        # A frozen ShapeEnv keeps its hints: a specialization compile hints with the
+        # sizes of the call that selected it (patch_source_specialization), not with
+        # mark_dynamic's hint_override.
+        if not hint_overrides or self.frozen:
             hint_overrides = {}
 
         # Reimplement the legacy behavior

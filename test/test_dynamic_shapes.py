@@ -7984,6 +7984,39 @@ class ShapeEnvAxiomCacheInvalidationTest(TestCase):
             )
 
 
+class ShapeEnvPatchedHintCacheTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @skipIfTorchDynamo("directly exercises ShapeEnv caches")
+    def test_patched_hints_refresh_cached_hints(self):
+        from torch._dynamo.source import ConstantSource
+
+        shape_env = ShapeEnv()
+        source = ConstantSource("rows")
+        s0 = shape_env.create_symbol(4, source=source, dynamic_dim=DimDynamic.DYNAMIC)
+        u0 = shape_env.create_unbacked_symint().node.expr
+        # The specialization repeats known axioms, so it adds none.
+        known = shape_env.get_implications(shape_env.simplify(sympy.Gt(s0, 2)))
+        shape_env.axioms.update(dict(known))
+
+        def cached_hints():
+            return (
+                shape_env._maybe_evaluate_static(s0, compute_hint=True),
+                shape_env.guarding_hint_or_throw(s0),
+                shape_env.size_hint(s0 + 1),
+                shape_env.optimization_hint(s0 + u0) - shape_env.optimization_hint(u0),
+            )
+
+        self.assertEqual(cached_hints(), (4, 4, 5, 4))
+        with shape_env.patch_source_specialization(
+            source, lambda s: s > 2, hints={s0: 32}
+        ):
+            self.assertEqual(cached_hints(), (32, 32, 33, 32))
+            self.assertEqual(shape_env.var_to_hint_override, {s0: 32})
+        self.assertEqual(cached_hints(), (4, 4, 5, 4))
+        self.assertEqual(shape_env.var_to_hint_override, {})
+
+
 class ShapeEnvFallbackCacheTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 

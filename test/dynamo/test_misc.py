@@ -13511,33 +13511,54 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         from torch._dynamo.backends.common import aot_autograd
         from torch._functorch.aot_autograd import make_boxed_func
 
-        hints = []
-        hint_overrides = []
+        # Per compile: (rows hint, cols hint, rows SymNode hint, rows hint override).
+        seen = []
+        symbols = []
 
         def fw_compiler(gm, example_inputs):
-            (x,) = (t for t in example_inputs if isinstance(t, torch.Tensor))
-            rows = x.shape[0].node
-            hints.append(int(rows.shape_env.backed_var_to_val[rows.expr]))
-            # The FX graph cache keys on hint overrides, so this keeps the two graphs apart.
-            hint_overrides.append(rows.shape_env.var_to_hint_override.get(rows.expr))
+            tensors = [t for t in example_inputs if isinstance(t, torch.Tensor)]
+            x = next(t for t in tensors if isinstance(t.shape[0], torch.SymInt))
+            w = next(t for t in tensors if isinstance(t.shape[1], torch.SymInt))
+            rows, cols = x.shape[0].node, w.shape[1].node
+            shape_env = rows.shape_env
+            seen.append(
+                (
+                    int(shape_env.backed_var_to_val[rows.expr]),
+                    int(shape_env.backed_var_to_val[cols.expr]),
+                    rows.hint,
+                    # In the FX graph cache key: keeps the two graphs apart.
+                    shape_env.var_to_hint_override.get(rows.expr),
+                )
+            )
+            symbols.append((shape_env, rows.expr, cols.expr))
             return make_boxed_func(gm.forward)
 
-        def fn(x):
-            return x.cos()
+        def fn(x, w):
+            return x @ w
 
         opt_fn = torch.compile(fn, backend=aot_autograd(fw_compiler=fw_compiler))
 
-        def make_input(rows):
-            x = torch.randn(rows, 3)
-            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
-            return x
+        def make_inputs(rows, cols):
+            x, w = torch.randn(rows, 3), torch.randn(3, cols)
+            torch._dynamo.mark_dynamic(
+                x, 0, hint_override=8, specialize_on=[lambda s: s > 16]
+            )
+            torch._dynamo.mark_dynamic(w, 1)
+            torch._dynamo.mark_static(x, 1)
+            torch._dynamo.mark_static(w, 0)
+            return x, w
 
-        opt_fn(make_input(4))
-        x = make_input(32)
-        self.assertEqual(opt_fn(x), fn(x))
-        # The generic graph is hinted with 4, the `s > 16` graph with the 32 that selected it.
-        self.assertEqual(hints, [4, 32])
-        self.assertEqual(hint_overrides, [None, 32])
+        opt_fn(*make_inputs(4, 10))
+        x, w = make_inputs(32, 80)
+        self.assertEqual(opt_fn(x, w), fn(x, w))
+        # The generic graph uses the hint override 8 and the first call's 10 columns.
+        # The `s > 16` graph uses all the sizes of the call that selected it.
+        self.assertEqual(seen, [(8, 10, 8, 8), (32, 80, 32, 32)])
+        # After the specialization compiles, the hints are restored.
+        shape_env, rows, cols = symbols[1]
+        self.assertEqual(shape_env.backed_var_to_val[rows], 8)
+        self.assertEqual(shape_env.backed_var_to_val[cols], 10)
+        self.assertEqual(shape_env.var_to_hint_override[rows], 8)
 
     def test_specialize_on_size_shared_with_another_input(self):
         def fn(gate, x):
