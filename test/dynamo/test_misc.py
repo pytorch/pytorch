@@ -13526,7 +13526,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                     int(shape_env.backed_var_to_val[rows.expr]),
                     int(shape_env.backed_var_to_val[cols.expr]),
                     rows.hint,
-                    # In the FX graph cache key: keeps the two graphs apart.
+                    # hint_override applies to the generic graph only.
                     shape_env.var_to_hint_override.get(rows.expr),
                 )
             )

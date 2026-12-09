@@ -8012,9 +8012,46 @@ class ShapeEnvPatchedHintCacheTest(TestCase):
             source, lambda s: s > 2, hints={s0: 32}
         ):
             self.assertEqual(cached_hints(), (32, 32, 33, 32))
-            self.assertEqual(shape_env.var_to_hint_override, {s0: 32})
         self.assertEqual(cached_hints(), (4, 4, 5, 4))
-        self.assertEqual(shape_env.var_to_hint_override, {})
+
+    @skipIfTorchDynamo("directly exercises ShapeEnv caches")
+    def test_each_patch_decides_with_its_own_axioms_and_hints(self):
+        from torch._dynamo.source import ConstantSource
+
+        shape_env = ShapeEnv()
+        source = ConstantSource("rows")
+        s0 = shape_env.create_symbol(4, source=source, dynamic_dim=DimDynamic.DYNAMIC)
+        # Dynamo freezes the ShapeEnv once the generic graph's guards are built.
+        shape_env.freeze()
+
+        # Per patch: s0 > 16 by evaluate_expr and by a runtime assert, s0's replacement.
+        # The first patch decides s0 > 16 from its hint, which adds a guard on s0.
+        decisions = []
+        for check_fn, hint in (
+            (lambda s: s > 20, 32),
+            (lambda s: s < 10, 8),
+            (lambda s: s == 32, 32),
+        ):
+            with shape_env.patch_source_specialization(
+                source, check_fn, hints={s0: hint}
+            ):
+                self.assertTrue(shape_env.specialization_axioms)
+                decisions.append(
+                    (
+                        bool(shape_env.evaluate_expr(sympy.Gt(s0, 16))),
+                        shape_env.guard_or_defer_runtime_assert(
+                            sympy.Gt(s0, 16), "rows > 16"
+                        ),
+                        shape_env.replacements.get(s0),
+                    )
+                )
+        self.assertEqual(
+            decisions, [(True, True, None), (False, False, None), (True, True, 32)]
+        )
+        # The restore leaves no guard and no FX graph cache key part behind.
+        self.assertEqual(shape_env.guards, [])
+        self.assertFalse(shape_env.specialization_axioms)
+        self.assertTrue(shape_env.frozen)
 
 
 class ShapeEnvFallbackCacheTest(TestCase):
