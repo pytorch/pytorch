@@ -20722,6 +20722,26 @@ A.last
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    @parametrize(
+        "call",
+        [
+            lambda: hasattr(x=2),
+            lambda: staticmethod(func=id),
+            lambda: classmethod(),
+            lambda: itertools.product(0, repeat=1, foo=2),
+            lambda: itertools.product(0, foo=2),
+        ],
+    )
+    def test_builtin_call_error_messages(self, call):
+        def fn(x):
+            try:
+                call()
+            except TypeError as e:
+                return x + 1, str(e)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_builtin_bytes_zero_args(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn():
