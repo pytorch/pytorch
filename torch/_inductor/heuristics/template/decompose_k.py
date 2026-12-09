@@ -21,6 +21,7 @@ from ...utils import (
     ceildiv,
     get_k_splits,
     get_num_sms,
+    get_ragged_k_splits,
     rocm_gfx_arch,
     use_triton_blackwell_tma_template,
 )
@@ -146,7 +147,9 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             backend.strip().upper()
             for backend in config.triton.decompose_k_bmm_backends.split(",")
         )
-        k_splits = get_k_splits(m, n, k)
+        # A static K that no split divides still decomposes; both partial
+        # backends handle the leftover K rows.
+        k_splits = get_k_splits(m, n, k) or get_ragged_k_splits(m, n, k)
         tile_size = config.triton.decompose_k_min_output_tile_size
         if (
             tile_size > 0
@@ -171,16 +174,20 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         ]
 
         if "ATEN" in bmm_backends:
-            # A dynamic K reaches here without a dividing split only after
+            # Without a dividing split, decomposeK runs the leftover K rows as an
+            # extra MM. A dynamic K reaches here that way only after
             # use_decompose_k_choice's opt-in, user-range and M * N * K >= 2**33
-            # checks; decomposeK then runs the leftover K rows as an extra MM.
+            # checks.
             for k_split in exact_k_splits or k_splits:
                 yield {"k_split": k_split, "bmm_backend": "aten"}
 
         # Return before the TMA checks below, which install guards. The Triton
         # partial BMM specializes K, which would recompile for every dynamic K.
         dynamic_k = bool(get_free_symbols(k, unbacked_only=False))
-        if "TRITON" not in bmm_backends or not exact_k_splits or dynamic_k:
+        # For a static K, k_splits either all divide it or all leave a ragged
+        # last chunk, which the partial zero-fills.
+        triton_k_splits = [] if dynamic_k else k_splits
+        if "TRITON" not in bmm_backends or not triton_k_splits:
             return
 
         mat1, mat2 = kernel_inputs.mat1mat2()
@@ -237,7 +244,7 @@ class DecomposeKConfigHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             )
         ]
 
-        for k_split in exact_k_splits:
+        for k_split in triton_k_splits:
             for config_index in config_indices:
                 partial_config = BLACKWELL_DECOMPOSE_K_PARTIAL_CONFIGS[config_index]
                 if exceeds_smem is not None and exceeds_smem(
