@@ -17,6 +17,7 @@ from typing_extensions import TypeIs
 
 import torch
 from torch._dynamo.source import GetItemSource
+from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
 from ..exc import raise_observed_exception, unimplemented
@@ -285,12 +286,16 @@ class ConstantVariable(VariableTracker):
     def as_python_constant(self) -> Any:
         return self.value
 
-    def can_reconstruct_value(
+    def can_reconstruct(
         self, codegen: PyCodegen, *, visiting: set[int]
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         if not ConstantVariable.is_constant_vt(self):
-            return super().can_reconstruct_value(codegen, visiting=visiting)
-        return True if is_safe_constant(self.value) else None
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return (
+            ReconstructionStatus.PROVEN
+            if is_safe_constant(self.value)
+            else ReconstructionStatus.UNKNOWN
+        )
 
     def is_python_constant(self) -> Literal[True]:
         return True
@@ -594,12 +599,7 @@ class StrConstantVariable(ConstantVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # str.format with non-constant arguments (e.g. a tensor) builds a
-        # StringFormatVariable through the str.format builtin.
-        from .builder import SourcelessBuilder
-
-        fmt = SourcelessBuilder.create_internal_builtin(str.format)
-        return fmt.call_function(tx, [self, *args], kwargs)
+        return variables.StringFormatVariable.create(tx, self.value, args, kwargs)
 
     tp_methods = {
         **_tp_methods,

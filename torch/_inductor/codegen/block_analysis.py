@@ -183,7 +183,7 @@ class BlockPatternMatcher:
             raise AssertionError("Expected not to match the leading dimension!")
         if not sizevars.statically_known_multiple_of(numel, slice_numels[0]):
             return None
-        dims[0] = numel / slice_numels[0]
+        dims[0] = FloorDiv(numel, slice_numels[0])
 
         # Sanity check that we can recover the index from the matched subexpressions.
         matched_index = sympy_dot(strides, block_index_exprs)
