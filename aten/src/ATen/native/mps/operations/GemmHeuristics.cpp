@@ -234,13 +234,15 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
   const int64_t cores = cores_ > 0 ? cores_ : kGemvDefaultCores;
   const int64_t block_n = int64_t{c10::metal::simdgroup_size} * t.vec;
 
-  // Very long fp32 reductions prefer scalar columns unless wide enough to fill
-  // every core of a scalar_cols_cores+ GPU with 8-byte loads; those take
-  // vec-wide loads at 1/vec the K-split, the same bytes per threadgroup.
+  // Very long fp32 reductions prefer scalar columns unless vec-aligned and wide
+  // enough to fill every core of a scalar_cols_cores+ GPU with 8-byte loads;
+  // those take vec-wide loads at 1/vec the K-split (no lower than nsimd_min,
+  // the smallest built), the same bytes per threadgroup.
   if (t.scalar_cols_k && K >= t.scalar_cols_k && outlen >= t.small_outlen) {
     const bool fills_cores = outlen >= int64_t{c10::metal::simdgroup_size} * cores;
-    const bool use_vec2 = cores >= t.scalar_cols_cores && fills_cores;
-    return use_vec2 ? clamp_vec({t.nsimd_max / t.vec, t.vec}, align) : GemvConfig{t.nsimd_max, 1};
+    const bool use_vec2 = cores >= t.scalar_cols_cores && fills_cores && (align & (t.vec - 1)) == 0;
+    const int nsimd_vec = std::max(t.nsimd_min, t.nsimd_max / t.vec);
+    return use_vec2 ? GemvConfig{nsimd_vec, t.vec} : GemvConfig{t.nsimd_max, 1};
   }
   // Small outputs stay cache-resident, and outputs below one standard block
   // per core under-fill gemv_t, so stream them with 16-byte-load t2d.
