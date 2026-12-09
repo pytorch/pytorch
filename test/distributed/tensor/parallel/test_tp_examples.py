@@ -30,9 +30,7 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.distributed.tensor.parallel.input_reshard import input_reshard
 from torch.testing._internal.common_device_type import (
-    Capability,
     instantiate_device_type_tests,
-    requires_capabilities,
     skipXPUIf,
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -68,6 +66,14 @@ class ExpCommCounts(NamedTuple):
     optim: dict | None = None
 
 
+def fp64_supported(device: str) -> bool:
+    try:
+        torch.ones(1, dtype=torch.float64, device=device).add_(1.0)
+        return True
+    except Exception:
+        return False
+
+
 class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
     hw_classification = HardwareClassification.ACCELERATOR
@@ -87,13 +93,15 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                 ).to_local()
             self.assertEqual(param_m2, param_m1)
 
-    def _test_mlp_training_e2e(self, is_seq_parallel=False, recompute_activation=False):
+    def _test_mlp_training_e2e(
+        self, device_type, is_seq_parallel=False, recompute_activation=False
+    ):
         inp_size = [8, 10]
         # Ensure all tp ranks have same input.
         rng_seed = self.rank if is_seq_parallel else 0
         torch.manual_seed(rng_seed)
-        inp = torch.rand(*inp_size, device=self.device_type)
-        model = MLPModule(self.device_type)
+        inp = torch.rand(*inp_size, device=device_type)
+        model = MLPModule(device_type)
         model_tp = deepcopy(model)
 
         # Ensure model are initialized the same way.
@@ -102,7 +110,7 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         # Shard module and initialize optimizer.
         LR = 0.25
         device_mesh = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(0, NUM_DEVICES),
         )
         parallelize_plan = {
@@ -166,17 +174,17 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         # Due to the trick we use for Partial aggregation, we only check the weight when local_rank = 0.
         self._check_module(model, model_tp)
 
-        inp = torch.rand(*inp_size, device=self.device_type)
+        inp = torch.rand(*inp_size, device=device_type)
         output = model(inp)
         output_tp = model_tp(inp)
         self.assertEqual(output, output_tp)
 
-    def _test_mlp_inference(self, device_mesh):
+    def _test_mlp_inference(self, device_mesh, device_type):
         inp_size = [8, 10]
         # Ensure all tp ranks have same input.
         torch.manual_seed(0)
-        inp = torch.rand(*inp_size, device=self.device_type)
-        model = MLPModule(self.device_type)
+        inp = torch.rand(*inp_size, device=device_type)
+        model = MLPModule(device_type)
         model_tp = deepcopy(model)
 
         # Ensure model are initialized the same way.
@@ -199,26 +207,30 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     # @parametrize("recompute_activation", [True, False])
     @parametrize("recompute_activation", [False])
     def test_mlp_training(self, device, is_seq_parallel, recompute_activation):
+        device_type = torch.device(device).type
         self._test_mlp_training_e2e(
-            is_seq_parallel=is_seq_parallel, recompute_activation=recompute_activation
+            device_type,
+            is_seq_parallel=is_seq_parallel,
+            recompute_activation=recompute_activation,
         )
 
     @with_comms
     def test_mlp_inference(self, device):
+        device_type = torch.device(device).type
         device_mesh = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(0, NUM_DEVICES),
         )
         with torch.inference_mode():
-            self._test_mlp_inference(device_mesh)
+            self._test_mlp_inference(device_mesh, device_type)
 
-    def _setup_single_gpu_model(self, model_args, dtype):
-        return Transformer(model_args).to(device=self.device_type, dtype=dtype)
+    def _setup_single_gpu_model(self, model_args, dtype, device_type):
+        return Transformer(model_args).to(device=device_type, dtype=dtype)
 
-    def _setup_tp_model(self, model, is_seq_parallel, dtype):
+    def _setup_tp_model(self, model, is_seq_parallel, dtype, device_type):
         model_tp = deepcopy(model)
         self._check_module(model, model_tp)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(0, NUM_DEVICES))
+        device_mesh = DeviceMesh(device_type, torch.arange(0, NUM_DEVICES))
         local_output_for_attn = dtype is torch.float64
         return Transformer.parallelize(
             model_tp,
@@ -291,22 +303,25 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                 if n not in thaw_params:
                     p.requires_grad_(False)
 
-    @requires_capabilities(Capability.dtype.fp64)
     @with_comms
     @skip_unless_torch_gpu
     @parametrize("is_seq_parallel", [True, False])
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1555")
     def test_transformer_training_float64(self, device, is_seq_parallel):
-        self._test_transformer_training(is_seq_parallel, torch.float64)
+        if not fp64_supported(device):
+            self.skipTest(f"float64 is not supported on {device}")
+        device_type = torch.device(device).type
+        self._test_transformer_training(is_seq_parallel, torch.float64, device_type)
 
     @with_comms
     @skip_unless_torch_gpu
     @parametrize("is_seq_parallel", [True, False])
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1555")
     def test_transformer_training_float32(self, device, is_seq_parallel):
-        self._test_transformer_training(is_seq_parallel, torch.float32)
+        device_type = torch.device(device).type
+        self._test_transformer_training(is_seq_parallel, torch.float32, device_type)
 
-    def _test_transformer_training(self, is_seq_parallel, dtype):
+    def _test_transformer_training(self, is_seq_parallel, dtype, device_type):
         EXP_BASE_CC = ExpCommCounts(
             fwd={all_reduce: 6, all_gather: 1}, bwd={all_reduce: 9}
         )
@@ -320,10 +335,10 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         # behaviors when comparing single-gpu models with multi-gpu models.
         model_args = ModelArgs(dropout_p=0.0)
         model = self._setup_single_gpu_model(
-            model_args, dtype
+            model_args, dtype, device_type
         )  # Step 1: Initialize single-gpu models.
         model_tp = self._setup_tp_model(
-            model, is_seq_parallel, dtype
+            model, is_seq_parallel, dtype, device_type
         )  # Step 2: Setup tp model, place onto device mesh.
         optim, optim_tp = self._setup_optimizer(
             model, model_tp
@@ -340,9 +355,7 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         torch.manual_seed(0)
         steps = 10 if dtype is torch.float64 else 1
         for _ in range(steps):
-            inp = torch.randint(
-                model_args.vocab_size, inp_size, device=self.device_type
-            )
+            inp = torch.randint(model_args.vocab_size, inp_size, device=device_type)
             expected_fwd_comms = (
                 EXP_SEQ_PARALLEL_CC.fwd if is_seq_parallel else EXP_BASE_CC.fwd
             )
@@ -360,7 +373,6 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                 model, model_tp, optim, optim_tp, expected_optim_comms
             )
 
-    @requires_capabilities(Capability.dtype.fp64)
     @with_comms
     @skip_unless_torch_gpu
     @parametrize(
@@ -381,7 +393,12 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     def test_transformer_req_grad_float64(
         self, device, thaw_params, is_seq_parallel, dtype, exp_cnts
     ):
-        self._test_transformer_req_grad(thaw_params, is_seq_parallel, dtype, exp_cnts)
+        if not fp64_supported(device):
+            self.skipTest(f"float64 is not supported on {device}")
+        device_type = torch.device(device).type
+        self._test_transformer_req_grad(
+            thaw_params, is_seq_parallel, dtype, exp_cnts, device_type
+        )
 
     @with_comms
     @skip_unless_torch_gpu
@@ -461,24 +478,29 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     def test_transformer_req_grad_float32(
         self, device, thaw_params, is_seq_parallel, dtype, exp_cnts
     ):
-        self._test_transformer_req_grad(thaw_params, is_seq_parallel, dtype, exp_cnts)
+        device_type = torch.device(device).type
+        self._test_transformer_req_grad(
+            thaw_params, is_seq_parallel, dtype, exp_cnts, device_type
+        )
 
-    def _test_transformer_req_grad(self, thaw_params, is_seq_parallel, dtype, exp_cnts):
+    def _test_transformer_req_grad(
+        self, thaw_params, is_seq_parallel, dtype, exp_cnts, device_type
+    ):
         # Sample a subset of `requires_grad` patterns
 
         # disabling dropout to facilitate single gpu to multi-device comparison
         # disable weight-tying to enable more fine-tuning configurations
         model_args = ModelArgs(dropout_p=0.0, weight_tying=False)
         model = self._setup_single_gpu_model(
-            model_args, dtype
+            model_args, dtype, device_type
         )  # Step 1: Initialize single-gpu models.
         model_tp = self._setup_tp_model(
-            model, is_seq_parallel, dtype
+            model, is_seq_parallel, dtype, device_type
         )  # Step 2: Setup tp model, place onto device mesh.
         optim, optim_tp = self._setup_optimizer(
             model, model_tp
         )  # Step 3: Setup optimizers for both models
-        DistTensorParallelExampleTest._thaw_params(
+        self._thaw_params(
             thaw_params, model, model_tp
         )  # Step 4: set `requires_grad` patterns
 
@@ -491,7 +513,7 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                 )
 
         torch.manual_seed(0)
-        inp = torch.randint(model_args.vocab_size, inp_size, device=self.device_type)
+        inp = torch.randint(model_args.vocab_size, inp_size, device=device_type)
         output, output_tp = self._validate_fwd(model, model_tp, inp, check_comms=False)
         self._validate_bwd(
             model, model_tp, output, output_tp, exp_cnts.bwd, check_comms=True
@@ -502,6 +524,8 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_weight_tying(self, device):
+        device_type = torch.device(device).type
+
         class TestModule(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -514,17 +538,17 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
             def forward(self, x):
                 return self.fc(self.embedding(x))
 
-        model = TestModule().to(self.device_type)
+        model = TestModule().to(device_type)
         parallelize_plan = {
             "embedding": ColwiseParallel(),
             "fc": RowwiseParallel(),
         }
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         parallelize_module(model, device_mesh, parallelize_plan)
 
         input_size = [5]
         torch.manual_seed(0)
-        inp = torch.randint(16, input_size, device=self.device_type)
+        inp = torch.randint(16, input_size, device=device_type)
 
         @maybe_run_for_local_tensor
         def assert_not_equal(a, b):
@@ -553,6 +577,7 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_loss_parallel(self, device):
+        device_type = torch.device(device).type
         device_mesh = self.build_device_mesh()
         comm_mode = CommDebugMode()
 
@@ -561,10 +586,10 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
             (2, (8, channel_size), (8,)),  # calling aten.nll_loss_forward
             (3, (8, channel_size, 12), (8, 12)),  # calling aten.nll_loss2d_forward
         ]
-        weight = torch.rand(channel_size, device=self.device_type)
+        weight = torch.rand(channel_size, device=device_type)
         for input_ndim, input_size, target_size in test_setup:
-            x = torch.rand(*input_size, device=self.device_type, requires_grad=True)
-            target = torch.randint(channel_size, target_size, device=self.device_type)
+            x = torch.rand(*input_size, device=device_type, requires_grad=True)
+            target = torch.randint(channel_size, target_size, device=device_type)
 
             shard_dims = list(range(input_ndim))
             reductions = ["none", "mean", "sum"]
@@ -612,16 +637,17 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     def test_loss_parallel_multi_dim_mesh(self, device):
         """Test loss_parallel with multi-dimensional DeviceMesh (e.g. DP + TP)."""
         # Create a 2D mesh: (dp=2, tp=2) on 4 GPUs
+        device_type = torch.device(device).type
         mesh_2d = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(self.world_size).reshape(2, 2),
             mesh_dim_names=("dp", "tp"),
         )
 
         channel_size, channel_dim = 16, 1
-        x = torch.rand(8, channel_size, device=self.device_type, requires_grad=True)
-        target = torch.randint(channel_size, (8,), device=self.device_type)
-        weight = torch.rand(channel_size, device=self.device_type)
+        x = torch.rand(8, channel_size, device=device_type, requires_grad=True)
+        target = torch.randint(channel_size, (8,), device=device_type)
+        weight = torch.rand(channel_size, device=device_type)
 
         # Input: Shard(0) on dp (batch), Shard(1) on tp (vocab/channel)
         dist_x = distribute_tensor(x, mesh_2d, [Shard(0), Shard(channel_dim)])
@@ -719,15 +745,16 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     @skip_if_lt_x_gpu(4)
     def test_loss_parallel_replicate_non_tp_dim(self, device):
         """Non-TP mesh dim = Replicate (not Shard) must also work."""
+        device_type = torch.device(device).type
         mesh_2d = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(self.world_size).reshape(2, 2),
             mesh_dim_names=("rep", "tp"),
         )
 
         channel_size, channel_dim = 16, 1
-        x = torch.rand(8, channel_size, device=self.device_type, requires_grad=True)
-        target = torch.randint(channel_size, (8,), device=self.device_type)
+        x = torch.rand(8, channel_size, device=device_type, requires_grad=True)
+        target = torch.randint(channel_size, (8,), device=device_type)
 
         # Input: Replicate on the first dim, Shard(channel_dim) on TP
         dist_x = distribute_tensor(x, mesh_2d, [Replicate(), Shard(channel_dim)])
@@ -765,15 +792,16 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     def test_loss_parallel_tp_not_last_dim(self, device):
         """TP mesh dim need not be the last dim: (tp, dp) ordering must also work."""
         # Create a 2D mesh with TP as the FIRST dim: (tp=2, dp=2)
+        device_type = torch.device(device).type
         mesh_2d = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(self.world_size).reshape(2, 2),
             mesh_dim_names=("tp", "dp"),
         )
 
         channel_size, channel_dim = 16, 1
-        x = torch.rand(8, channel_size, device=self.device_type, requires_grad=True)
-        target = torch.randint(channel_size, (8,), device=self.device_type)
+        x = torch.rand(8, channel_size, device=device_type, requires_grad=True)
+        target = torch.randint(channel_size, (8,), device=device_type)
 
         # Input: Shard(channel_dim) on tp (first), Shard(0) on dp (second)
         dist_x = distribute_tensor(x, mesh_2d, [Shard(channel_dim), Shard(0)])
@@ -800,18 +828,17 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         dim-shift in target/output placements (Shard(2) on input → Shard(1) on
         the (batch, seq) target) and the ``nll_loss2d_forward/backward`` path.
         """
+        device_type = torch.device(device).type
         mesh_2d = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(self.world_size).reshape(2, 2),
             mesh_dim_names=("cp", "tp"),
         )
 
         batch, channel_size, seq = 4, 16, 6
         channel_dim = 1
-        x = torch.rand(
-            batch, channel_size, seq, device=self.device_type, requires_grad=True
-        )
-        target = torch.randint(channel_size, (batch, seq), device=self.device_type)
+        x = torch.rand(batch, channel_size, seq, device=device_type, requires_grad=True)
+        target = torch.randint(channel_size, (batch, seq), device=device_type)
 
         # Input: Shard(seq) on cp (non-TP), Shard(class) on tp.
         dist_x = distribute_tensor(x, mesh_2d, [Shard(2), Shard(channel_dim)])
@@ -858,17 +885,18 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
     @skip_if_lt_x_gpu(4)
     def test_loss_parallel_invalid_non_tp_placement(self, device):
         """Non-TP mesh dim with a placement that is neither Shard nor Replicate is rejected."""
+        device_type = torch.device(device).type
         mesh_2d = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(self.world_size).reshape(2, 2),
             mesh_dim_names=("dp", "tp"),
         )
 
         channel_size, channel_dim = 16, 1
         local_x = torch.rand(
-            4, channel_size // 2, device=self.device_type, requires_grad=True
+            4, channel_size // 2, device=device_type, requires_grad=True
         )
-        local_target = torch.randint(channel_size, (4,), device=self.device_type)
+        local_target = torch.randint(channel_size, (4,), device=device_type)
 
         # Force a Partial placement on the non-TP (dp) mesh dim via from_local.
         dist_x = DTensor.from_local(
@@ -889,15 +917,16 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         """On multi-dim mesh with a batch-sharded non-TP dim, a plain torch.Tensor
         target is ambiguous (full global vs. local slice) and must be rejected.
         """
+        device_type = torch.device(device).type
         mesh_2d = DeviceMesh(
-            self.device_type,
+            device_type,
             torch.arange(self.world_size).reshape(2, 2),
             mesh_dim_names=("dp", "tp"),
         )
 
         channel_size, channel_dim = 16, 1
-        x = torch.rand(8, channel_size, device=self.device_type, requires_grad=True)
-        target = torch.randint(channel_size, (8,), device=self.device_type)
+        x = torch.rand(8, channel_size, device=device_type, requires_grad=True)
+        target = torch.randint(channel_size, (8,), device=device_type)
 
         dist_x = distribute_tensor(x, mesh_2d, [Shard(0), Shard(channel_dim)])
 
