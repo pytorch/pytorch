@@ -10,7 +10,7 @@ from torch.testing._internal.common_utils import (
     TemporaryFileName,
     TEST_XPU,
 )
-from torch.xpu._utils import get_xpu_arch, XPUArch
+from torch.xpu._utils import get_xpu_arch, get_xpu_codename, XPUArch, XPUCodename
 
 
 XPU_ALREADY_INITIALIZED_ON_IMPORT = torch.xpu.is_initialized()
@@ -42,16 +42,18 @@ Xe2_Or_Later = LazyVal(
     lambda: torch.xpu.is_available() and get_xpu_arch() >= XPUArch.Xe2
 )
 
+# SYCL-TLA tests are Linux-only and gated to BMG (PVC is excluded due to
+# https://github.com/intel/torch-xpu-ops/issues/4094).
+_SYCL_TLA_SUPPORTED_CODENAMES = (XPUCodename.BMG,)
 
-def evaluate_platform_supports_flash_attention():
-    if TEST_XPU:
-        return not IS_WINDOWS and Xe2_Or_Later
-    return False
-
-
-PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU: bool = LazyVal(
-    lambda: evaluate_platform_supports_flash_attention()
+PLATFORM_SUPPORTS_SYCL_TLA: bool = LazyVal(
+    lambda: TEST_XPU
+    and not IS_WINDOWS
+    and get_xpu_codename() in _SYCL_TLA_SUPPORTED_CODENAMES
 )
+
+# Flash attention on XPU is currently backed by SYCL-TLA.
+PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU: bool = PLATFORM_SUPPORTS_SYCL_TLA
 
 # Importing this module should NOT eagerly initialize XPU
 if not XPU_ALREADY_INITIALIZED_ON_IMPORT:
