@@ -1871,8 +1871,10 @@ class _InProcessFxCompile(FxCompile):
                 # Graphs that the checks after lowering are known to skip (symbolic
                 # inputs under cudagraph_skip_dynamic_graphs, an incompatible op)
                 # run eagerly, where host-side TMA descriptors cost host time per
-                # launch. The FX wrapper passes kernels raw tensors, not host
-                # descriptors.
+                # launch. The FX wrapper launches kernels through the Triton HOP,
+                # whose tma_descriptor_metadata only builds from_tensor descriptors
+                # (not the templates' permuted or dynamic ones), so a template
+                # with host descriptors would get raw tensors.
                 graph.cudagraphs_enabled = (
                     bool(cudagraphs)
                     and not aot_mode
