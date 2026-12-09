@@ -271,10 +271,10 @@ def _by_arch(sidecars: list[dict]) -> dict[str, list[dict]]:
     return {arch: groups[arch] for arch in ordered}
 
 
-# Tensor-shaped C++ types the gate must recognize or refuse: torchgen renders
-# Tensor? as at::OptionalTensorRef and Tensor[] as at::ITensorListRef, and
-# index.Tensor's covers signature carries c10::List<optional<at::Tensor>> --
-# none of which fit the two accessors below.
+# Tensor-shaped C++ types the gate must recognize or refuse: it handles at::Tensor,
+# optional tensors (std::optional, OptionalTensorRef) and tensor lists
+# (ITensorListRef, TensorList), and refuses the rest, such as index.Tensor's
+# c10::List<optional<at::Tensor>>.
 _TENSOR_ISH = re.compile(r"\bat::\w*Tensor\w*|\bc10::List<")
 
 # A sidecar prefix must be usable as a C identifier: it is pasted into
@@ -305,28 +305,36 @@ def _int32_size_gate(params: str) -> str:
     """
     # The at::Tensor names in scope: the prelude sees plain `const at::Tensor&`,
     # cpp_covers sees out-variant outputs as `const std::optional<at::Tensor>&`.
+    # Optional tensors (std::optional or a structured impl's OptionalTensorRef)
+    # share has_value() and ->; tensor lists are iterated.
     plain: list[str] = []
     optional: list[str] = []
+    lists: list[str] = []
     for p in _split_params(params):
         ctype, name = _param_type_and_name(p)
         if name == "aot_result":
             continue
-        if ctype in ("std::optional<at::Tensor>", "::std::optional<at::Tensor>"):
+        if ctype in (
+            "std::optional<at::Tensor>",
+            "::std::optional<at::Tensor>",
+            "at::OptionalTensorRef",
+        ):
             optional.append(name)
+        elif ctype in ("at::ITensorListRef", "at::TensorList"):
+            lists.append(name)
         elif ctype == "at::Tensor":
             plain.append(name)
         elif _TENSOR_ISH.search(ctype):
-            # Each remaining tensor-shaped type needs its own accessor
-            # (OptionalTensorRef has no has_value(); the others are
-            # sequences), so guessing emits an ungated dim or C++ that does
-            # not compile. The next op to use one gets this message.
+            # Each remaining tensor-shaped type needs its own accessor, so
+            # guessing emits an ungated dim or C++ that does not compile. The
+            # next op to use one gets this message.
             raise RuntimeError(
                 f"_int32_size_gate: unhandled tensor-like parameter type "
                 f"{ctype!r} (arg {name!r}). Teach the gate this type -- gating "
                 f"it wrongly would let a >=2^31 dim through the launcher's "
                 f"static_cast<int32_t>, or emit C++ that does not compile."
             )
-    if not plain and not optional:
+    if not plain and not optional and not lists:
         return ""
     checks = [
         f"{n}.sizes().end() != std::find_if({n}.sizes().begin(), {n}.sizes().end(), _naot_dim_too_big)"
@@ -336,6 +344,12 @@ def _int32_size_gate(params: str) -> str:
         f"({n}.has_value() && {n}->sizes().end() != "
         f"std::find_if({n}->sizes().begin(), {n}->sizes().end(), _naot_dim_too_big))"
         for n in optional
+    ]
+    checks += [
+        f"std::any_of({n}.begin(), {n}.end(), [](const at::Tensor& t) {{ return "
+        f"t.sizes().end() != std::find_if(t.sizes().begin(), t.sizes().end(), "
+        f"_naot_dim_too_big); }})"
+        for n in lists
     ]
     return (
         "  // Size gate: the DSL's exported ABI carries int32_t shape slots\n"

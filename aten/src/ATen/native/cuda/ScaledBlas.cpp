@@ -1716,15 +1716,15 @@ void scaled_mm_cuda_v2_impl(
           const Scalar& beta,
           const Scalar& alpha) {
   const char* op_name = accumulator ? "torch._scaled_addmm" : "torch._scaled_mm";
-  // The torch._native CuTeDSL override on _scaled_mm_v2 (CUDA) runs MXFP6
-  // calls, so this kernel only sees them when that override is not installed.
+  // MXFP6 runs through the native-AOT kernels for _scaled_mm_v2
+  // (torch/_native/ops/scaled_mm/aot.py), consulted before this impl, so this
+  // kernel only sees MXFP6 when they are not embedded for this device.
   TORCH_CHECK_NOT_IMPLEMENTED(
       mat_a.scalar_type() != kFloat6_e2m3fn_x4,
-      "MXFP6 scaled_mm needs an SM100-family NVIDIA GPU and runs through the "
-      "CuTeDSL override in torch._native, which is not active: it needs the "
-      "nvidia-cutlass-dsl and apache-tvm-ffi packages at a supported version "
-      "(TORCH_LOGS=+native_dsl shows why registration was skipped), or "
-      "TORCH_DISABLE_NATIVE_JIT=1 is set, or the override was disabled.");
+      "MXFP6 scaled_mm needs an SM100-family NVIDIA GPU and a PyTorch build "
+      "with its native-AOT kernels embedded (Linux CUDA builds run "
+      "tools/native_aot/build_stage2.py with an SM100-family target in "
+      "TORCH_CUDA_ARCH_LIST); this build has none for this device.");
   bool allowed_device = scaled_mm_arch_allowed();
   TORCH_CHECK_NOT_IMPLEMENTED(
       allowed_device,

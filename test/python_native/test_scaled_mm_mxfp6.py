@@ -1,17 +1,15 @@
 # Owner(s): ["module: dsl-native-ops"]
 #
-# MXFP6 (float6_e2m3fn_x4) aten::_scaled_mm_v2 calls run through a CuTeDSL
-# override, the vendored QuACK block-scaled GEMM on SM100.
+# MXFP6 (float6_e2m3fn_x4) aten::_scaled_mm_v2 calls run through native-AOT
+# kernels built from the vendored QuACK block-scaled GEMM on SM100.
 
 import math
-import threading
 import unittest
-from unittest.mock import MagicMock
 
 import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.testing._internal.common_cuda import IS_SM10X, TEST_CUDA
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_MXFP6_SCALED_MM
 from torch.testing._internal.common_quantized import (
     _float6_e2m3fn_x4_to_float32,
     to_blocked,
@@ -24,12 +22,6 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     TestCase,
 )
-
-
-def _override_registered() -> bool:
-    from torch._native.registry import get_dsl_operations
-
-    return "_scaled_mm_v2.out" in get_dsl_operations("cutedsl")
 
 
 def _quantize(value):
@@ -83,11 +75,11 @@ def _scaled_mm_v2_args(a, b, scale_a, scale_b, out_dtype, *, swizzle_b=None):
     )
 
 
-@unittest.skipUnless(TEST_CUDA and IS_SM10X, "requires an SM100-family GPU")
 @unittest.skipUnless(
-    TEST_CUDA and _override_registered(), "CuTeDSL override not registered"
+    PLATFORM_SUPPORTS_MXFP6_SCALED_MM,
+    "requires an SM100-family GPU and the MXFP6 native-AOT kernels",
 )
-class TestScaledMmMXFP6CuTeDSL(TestCase):
+class TestScaledMmMXFP6CUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     def assertMatches(self, out, reference, out_dtype=torch.bfloat16):
@@ -146,7 +138,7 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         out = torch.empty(7, dtype=torch.bfloat16, device="cuda")
         torch.ops.aten._scaled_mm_v2.out(*args, out=out)
         self.assertMatches(out, reference)
-        with self.assertRaisesRegex(ValueError, "expected out"):
+        with self.assertRaisesRegex(RuntimeError, "same device"):
             torch.ops.aten._scaled_mm_v2.out(*args, out=out.cpu())
 
     def test_empty_and_zero_k(self):
@@ -165,69 +157,20 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         torch.ops.aten._scaled_mm_v2.out(*args, out=out)
         self.assertMatches(out, reference)
 
-    def test_other_dtypes_stay_out_of_python(self):
-        # The override declares its dtype, so fp8 calls never reach its cond.
-        from torch._native import registry
-
-        key = ("aten", "_scaled_mm_v2", "CUDA")
-        node = registry._graphs[key][0]
-        original = node.cond_fn
-        node.cond_fn = MagicMock(wraps=original)
-        try:
-            registry._register_overrides_from_graph(*key, registry._graphs[key])
-            a = torch.randn(128, 512, device="cuda").to(torch.float8_e4m3fn)
-            b = torch.randn(256, 512, device="cuda").to(torch.float8_e4m3fn).t()
-            one = torch.ones((), device="cuda")
-            recipe = [F.ScalingType.TensorWise.value]
-            swizzle = [F.SwizzleType.NO_SWIZZLE.value]
-            torch.ops.aten._scaled_mm_v2(
-                a,
-                b,
-                [one],
-                recipe,
-                swizzle,
-                [one],
-                recipe,
-                swizzle,
-                None,
-                torch.bfloat16,
-            )
-            node.cond_fn.assert_not_called()
-            mxfp6 = _scaled_mm_v2_args(*_operands(128, 256, 512)[:4], torch.bfloat16)
-            torch.ops.aten._scaled_mm_v2(*mxfp6)
-            node.cond_fn.assert_called_once()
-        finally:
-            node.cond_fn = original
-            registry._register_overrides_from_graph(*key, registry._graphs[key])
-
-    def test_override_validates_its_inputs(self):
-        # The override replaces the C++ kernel that runs _scaled_mm_v2's meta,
-        # so it checks its inputs itself.
+    def test_validates_inputs(self):
+        # The structured wrapper and meta check the call before the kernels run.
         a, b, scale_a, scale_b, _ = _operands(128, 256, 512)
 
-        def op(a, b, scale_a, scale_b, out_dtype=torch.bfloat16, **kwargs):
-            args = _scaled_mm_v2_args(a, b, scale_a, scale_b, out_dtype, **kwargs)
+        def op(a, b, scale_a, scale_b, out_dtype=torch.bfloat16):
+            args = _scaled_mm_v2_args(a, b, scale_a, scale_b, out_dtype)
             return torch.ops.aten._scaled_mm_v2(*args)
 
         def op_out(a, b, scale_a, scale_b, *, out):
             args = _scaled_mm_v2_args(a, b, scale_a, scale_b, torch.bfloat16)
             return torch.ops.aten._scaled_mm_v2.out(*args, out=out)
 
-        with self.assertRaisesRegex(ValueError, "SWIZZLE_32_4_4"):
-            op(a, b, scale_a, scale_b, swizzle_b=F.SwizzleType.NO_SWIZZLE)
-        with self.assertRaisesRegex(ValueError, "contraction_dim"):
-            torch.ops.aten._scaled_mm_v2(
-                *_scaled_mm_v2_args(a, b, scale_a, scale_b, torch.bfloat16), [0, 1]
-            )
-        cases = {
-            "got torch.float8_e8m0fnu on cpu": (a, b, scale_a.cpu(), scale_b),
-            "multiple of 128": (a[:, :16], b[:16], scale_a, scale_b),
-            "float6_e2m3fn_x4": (a.view(torch.uint8), b, scale_a, scale_b),
-            "elements": (a, b, scale_a[:-1], scale_b),
-        }
-        for message, args in cases.items():
-            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
-                op(*args)
+        with self.assertRaisesRegex(RuntimeError, "same device"):
+            op(a, b, scale_a.cpu(), scale_b)
         with self.assertRaisesRegex(ValueError, "out_dtype"):
             op(a, b, scale_a, scale_b, torch.int32)
         # Scales are checked before ``out`` is touched, also for empty products.
@@ -235,10 +178,12 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         strided = strided[::2].copy_(scale_b)
         bad_scales = {
             "elements": (scale_b[:-1], scale_b),
-            "contiguous scale_b, got strides": (strided, None),
-            "got torch.float8_e8m0fnu on cpu": (scale_b.cpu(), scale_b[:0].cpu()),
-            "got torch.float32 on cuda": (scale_b.float(), scale_b[:0].float()),
-            "got torch.uint8 on cuda": (
+            "contiguous scales": (strided, None),
+            "Float8_e8m0fnu scales, got scale_b with dtype Float": (
+                scale_b.float(),
+                scale_b[:0].float(),
+            ),
+            "Float8_e8m0fnu scales, got scale_b with dtype Byte": (
                 scale_b.view(torch.uint8),
                 scale_b[:0].view(torch.uint8),
             ),
@@ -267,6 +212,19 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         b = torch.empty(b.shape, dtype=b.dtype, device="cuda").copy_(b)
         self.assertEqual(b.stride(), (1, 1))
         self.assertMatches(_scaled_mm(a, b, scale_a, scale_b), reference)
+        a, b, scale_a, scale_b, reference = _operands(1, 256, 512)
+        a = torch.empty(a.shape[::-1], dtype=a.dtype, device="cuda").t().copy_(a)
+        self.assertEqual(a.stride(), (1, 1))
+        self.assertMatches(_scaled_mm(a, b, scale_a, scale_b), reference)
+
+    def test_misaligned_operand_rows_raise(self):
+        # A view one element (3 bytes) into its storage passes meta, but TMA
+        # needs 32-byte aligned rows.
+        a, b, scale_a, scale_b, _ = _operands(128, 256, 512)
+        storage = torch.empty(a.numel() + 1, dtype=a.dtype, device="cuda")
+        shifted = storage[1:].view(a.shape).copy_(a)
+        with self.assertRaisesRegex(ValueError, "32-byte aligned operand rows"):
+            _scaled_mm(shifted, b, scale_a, scale_b)
 
     def test_compile_dynamic(self):
         from torch._dynamo.testing import CompileCounterWithBackend
@@ -309,7 +267,7 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
 
     @unittest.skipUnless(torch.cuda.device_count() > 1, "requires two GPUs")
     def test_direct_op_on_another_device(self):
-        # The override replaces the generated kernel's device guard.
+        # The kernels launch under the structured kernel's device guard.
         a, b, scale_a, scale_b, reference = _operands(128, 256, 512)
         args = [t.to("cuda:1") for t in (a, b, scale_a, scale_b)]
         # A side stream makes a launch on the wrong device or stream race visibly.
@@ -323,25 +281,6 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         stream.synchronize()
         self.assertEqual(out.device, torch.device("cuda:1"))
         self.assertMatches(out.cpu().cuda(), reference)
-
-    def test_warm_launch_skips_compile_lock(self):
-        from torch._native.cutedsl.compile_lock import CUTEDSL_COMPILE_LOCK
-
-        a, b, scale_a, scale_b, reference = _operands(128, 256, 512)
-        _scaled_mm(a, b, scale_a, scale_b)
-        results = []
-        # Another thread compiling holds the lock; a compiled shape does not wait.
-        with CUTEDSL_COMPILE_LOCK:
-            thread = threading.Thread(
-                target=lambda: results.append(_scaled_mm(a, b, scale_a, scale_b))
-            )
-            thread.start()
-            thread.join(timeout=60)
-            finished_under_lock = not thread.is_alive()
-        thread.join()
-        self.assertTrue(finished_under_lock)
-        self.assertEqual(len(results), 1)
-        self.assertMatches(results[0], reference)
 
     def test_scaled_addmm_raises(self):
         a, b, scale_a, scale_b, _ = _operands(128, 256, 512)
@@ -359,15 +298,18 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         with self.assertRaisesRegex(NotImplementedError, "bias"):
             _scaled_mm(a, b, scale_a, scale_b, bias=bias)
 
-    def test_disabled_override_reports_it(self):
+    def test_aot_switch_keeps_mxfp6(self):
+        # These are the only MXFP6 kernels, so the user-facing switch keeps them.
         a, b, scale_a, scale_b, reference = _operands(128, 256, 512)
-        # The override is the only MXFP6 kernel, so the DSL filter keeps it.
-        with torch.backends.python_native.cutedsl.disabled():
+        previous = torch._native.aot_enabled()
+        torch._native.set_aot_enabled(False)
+        try:
             self.assertMatches(_scaled_mm(a, b, scale_a, scale_b), reference)
+        finally:
+            torch._native.set_aot_enabled(previous)
         with (
-            torch.backends.python_native.cutedsl.disabled(),
             torch._native._unconditional_masked(),
-            self.assertRaisesRegex(NotImplementedError, "CuTeDSL override"),
+            self.assertRaisesRegex(NotImplementedError, "native-AOT kernels"),
         ):
             _scaled_mm(a, b, scale_a, scale_b)
 
@@ -423,7 +365,7 @@ class TestScaledMmMXFP6Generic(TestCase):
             _scaled_mm(*args, bias=bias)
 
 
-instantiate_parametrized_tests(TestScaledMmMXFP6CuTeDSL)
+instantiate_parametrized_tests(TestScaledMmMXFP6CUDA)
 
 
 if __name__ == "__main__":
