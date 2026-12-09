@@ -777,6 +777,8 @@ class CachingAutotuner(KernelInterface):
             [] if reset_to_zero_arg_names is None else reset_to_zero_arg_names
         )
         self.optimize_mem = optimize_mem
+        # Most bytes that bench() lets clones of mutated args take; see bench().
+        self._clone_room_limit: int | None = None
         cached_config = lookup_autotune_config(
             size_hints, fn, self.inductor_meta, heuristic_type
         )
@@ -1863,35 +1865,40 @@ class CachingAutotuner(KernelInterface):
         if with_profiler and not autograd_profiler._is_profiler_enabled:
             from torch._inductor.utils import do_bench_using_profiling
 
-            return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
+            def benchmark():
+                return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
 
-        benchmark_kwargs = (
-            {}
-            if self.device_props.type == "cpu"
-            else {"rep": 40, "is_vetted_benchmarking": True}
-        )
-        result = benchmarker.benchmark(
-            fn=kernel_call,
-            device=self.device_props.type,
-            **benchmark_kwargs,  # type: ignore[arg-type]
-        )
+        else:
+            benchmark_kwargs = (
+                {}
+                if self.device_props.type == "cpu"
+                else {"rep": 40, "is_vetted_benchmarking": True}
+            )
+
+            def benchmark():
+                return benchmarker.benchmark(
+                    fn=kernel_call,
+                    device=self.device_props.type,
+                    **benchmark_kwargs,  # type: ignore[arg-type]
+                )
+
+        result = benchmark()
 
         # The benchmark raises the peak memory (e.g. by an L2 flush buffer). If that made
-        # room to clone args restored from CPU above, later benches will clone them too:
-        # time again with those clones, so that all timings include the same copies.
-        # Each pass keeps a strict subset of the CPU copies, or stops, so the loop ends.
-        while result != float("inf") and cpu_copies:
+        # room to clone args restored from CPU above, time once more with those clones.
+        # The first time this autotuner gets here, fix the room at its current size:
+        # later benches then clone the same args, and the clones' own memory can't make
+        # room for more clones.
+        if result != float("inf") and cpu_copies:
+            if self._clone_room_limit is None:
+                self._clone_room_limit = self._clone_room()
             next_without_room = self._mutated_args_without_clone_room(*args, **kwargs)
-            if len(next_without_room) >= len(cpu_copies) or any(
-                name not in cpu_copies for name, _ in next_without_room
+            # A strict subset: memory in use can grow between reads.
+            if len(next_without_room) < len(cpu_copies) and all(
+                name in cpu_copies for name, _ in next_without_room
             ):
-                break
-            cpu_copies = {name: cpu_copies[name] for name, _ in next_without_room}
-            result = benchmarker.benchmark(
-                fn=kernel_call,
-                device=self.device_props.type,
-                **benchmark_kwargs,  # type: ignore[arg-type]
-            )
+                cpu_copies = {name: cpu_copies[name] for name, _ in next_without_room}
+                result = benchmark()
 
         # benchmarker.benchmark() only returns float("inf") when catching an
         # "invalid configuration" exception - all other exceptions are re-raised.
@@ -1936,23 +1943,15 @@ class CachingAutotuner(KernelInterface):
 
         The smallest args take the room first, so more room only shortens the list.
 
-        Example: max_memory_allocated() - memory_allocated() is 150 MB, and the mutated
-        in_ptr0 and in_ptr1 are 120 MB and 60 MB. in_ptr1 fits and leaves 90 MB:
+        Example: _clone_room() is 150 MB, and the mutated in_ptr0 and in_ptr1 are
+        120 MB and 60 MB. in_ptr1 fits and leaves 90 MB:
             -> [("in_ptr0", in_ptr0)]
         """
         if not self.optimize_mem:
             return []
 
-        try:
-            if torch.accelerator.current_accelerator() is None:
-                # No initialized accelerator; skip memory-optimized path
-                return []
-            budget = (
-                torch.accelerator.max_memory_allocated()
-                - torch.accelerator.memory_allocated()
-            )
-        except RuntimeError:
-            # Possibly a custom CUDA allocator, see https://github.com/pytorch/pytorch/issues/163257
+        budget = self._clone_room()
+        if budget is None:
             return []
 
         mutated_args = []
@@ -1988,6 +1987,25 @@ class CachingAutotuner(KernelInterface):
             else:
                 budget -= size
         return args_without_room
+
+    def _clone_room(self) -> int | None:
+        """Bytes that clones of mutated args can take: the room under the peak memory,
+        at most `_clone_room_limit`. None without memory counters."""
+        try:
+            if torch.accelerator.current_accelerator() is None:
+                # No initialized accelerator; skip memory-optimized path
+                return None
+            room = (
+                torch.accelerator.max_memory_allocated()
+                - torch.accelerator.memory_allocated()
+            )
+        except RuntimeError:
+            # Possibly a custom CUDA allocator, see https://github.com/pytorch/pytorch/issues/163257
+            return None
+
+        if self._clone_room_limit is not None:
+            room = min(room, self._clone_room_limit)
+        return room
 
     def restore_args_from_cpu(self, cpu_copies):
         for pair in cpu_copies.values():

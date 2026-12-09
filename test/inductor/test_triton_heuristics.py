@@ -2269,7 +2269,14 @@ class TestArgumentCloneAndRestore(TestCase):
         # arg_sizes: in_ptr0 and out_ptr0, as fractions of the flush buffer.
         for case, mutated_arg_names, arg_sizes, first_config_spills, cpu_copies in (
             ("one arg", ["in_ptr0"], (3 / 4, 3 / 4), False, []),
-            ("two args", ["in_ptr0", "out_ptr0"], (3 / 4, 3 / 4), False, []),
+            # Only one of them fits in the room the first benchmark made.
+            (
+                "two args",
+                ["in_ptr0", "out_ptr0"],
+                (3 / 4, 3 / 4),
+                False,
+                ["out_ptr0"],
+            ),
             # in_ptr0 never fits next to the flush buffer and the out_ptr0 clone.
             (
                 "two args of different sizes",
@@ -2361,18 +2368,21 @@ class TestArgumentCloneAndRestore(TestCase):
                 self.assertEqual(snapshots, [["in_ptr0"]] * num_launchers)
 
     @staticmethod
-    def _bench_with_fake_memory(arg_sizes, num_configs=1, timing=1.0, busy_reads=False):
+    def _bench_with_fake_memory(
+        arg_sizes, num_configs=1, timing=1.0, busy_reads=False, with_profiler=False
+    ):
         """Run bench() on CPU once per config, with fake memory counters and a fake
         benchmarker that runs the kernel once next to a 128-byte flush buffer.
         busy_reads: every other read of the memory in use sees 1 KiB more (no room).
 
         Example: arg_sizes [100, 100] (bytes) returns the args each benchmark restored
         from a CPU copy, per config, and the args copied to CPU, in order:
-            [[["in_out_ptr0", "in_out_ptr1"], ["in_out_ptr1"], []]],
+            [[["in_out_ptr0", "in_out_ptr1"], ["in_out_ptr1"]]],
             ["in_out_ptr0", "in_out_ptr1"]
         """
         arg_names = [f"in_out_ptr{i}" for i in range(len(arg_sizes))]
         autotuner = object.__new__(CachingAutotuner)
+        autotuner._clone_room_limit = None
         autotuner.fn = types.SimpleNamespace(arg_names=arg_names)
         autotuner.mutated_arg_names = arg_names
         autotuner.reset_to_zero_arg_names = []
@@ -2417,8 +2427,6 @@ class TestArgumentCloneAndRestore(TestCase):
             )
 
         def benchmark(fn, device, **kwargs):
-            if len(cpu_copies_per_benchmark[-1]) > 10:
-                raise RuntimeError("bench() keeps timing the same config")
             memory.allocated += 128
             memory.peak = max(memory.peak, memory.allocated)
             fn()
@@ -2438,10 +2446,16 @@ class TestArgumentCloneAndRestore(TestCase):
                 "torch._inductor.runtime.triton_heuristics.benchmarker.benchmark",
                 benchmark,
             ),
+            patch(
+                "torch._inductor.utils.do_bench_using_profiling",
+                lambda fn, warmup, rep: benchmark(fn, "cuda"),
+            ),
         ):
             for _ in range(num_configs):
                 cpu_copies_per_benchmark.append([])
-                autotuner.bench(MagicMock(n_spills=None), *args)
+                autotuner.bench(
+                    MagicMock(n_spills=None), *args, with_profiler=with_profiler
+                )
         return cpu_copies_per_benchmark, copied_to_cpu
 
     def test_bench_with_fake_memory_counters(self):
@@ -2454,6 +2468,20 @@ class TestArgumentCloneAndRestore(TestCase):
 
         with self.subTest("memory in use changes between reads"):
             cpu_copies, _ = self._bench_with_fake_memory([60], busy_reads=True)
+            # The check after the benchmark sees the memory busy again: no re-time.
+            self.assertEqual(cpu_copies, [[["in_out_ptr0"]]])
+
+        with self.subTest("args that each fit next to the flush buffer"):
+            cpu_copies, _ = self._bench_with_fake_memory([100] * 20, num_configs=3)
+            # One re-time clones in_out_ptr0. Its clone raises the peak, but later
+            # configs get no more room, so they clone the same arg.
+            self.assertEqual([len(per_config) for per_config in cpu_copies], [2, 1, 1])
+            timed_copies = [per_config[-1] for per_config in cpu_copies]
+            self.assertEqual(len(timed_copies[0]), 19)
+            self.assertEqual(timed_copies, [timed_copies[0]] * 3)
+
+        with self.subTest("with_profiler"):
+            cpu_copies, _ = self._bench_with_fake_memory([60], with_profiler=True)
             self.assertEqual(cpu_copies, [[["in_out_ptr0"], []]])
 
         with self.subTest("invalid config"):
@@ -2463,7 +2491,7 @@ class TestArgumentCloneAndRestore(TestCase):
         with self.subTest("fewer CPU copies reuse the first snapshot"):
             cpu_copies, copied_to_cpu = self._bench_with_fake_memory([100, 100])
             self.assertEqual(
-                cpu_copies, [[["in_out_ptr0", "in_out_ptr1"], ["in_out_ptr1"], []]]
+                cpu_copies, [[["in_out_ptr0", "in_out_ptr1"], ["in_out_ptr1"]]]
             )
             self.assertEqual(copied_to_cpu, ["in_out_ptr0", "in_out_ptr1"])
 
