@@ -5541,6 +5541,10 @@ def is_cudagraph_unsafe_fx_node(fx_node: torch.fx.Node) -> bool:
     - Ops with sparse tensor outputs
     """
     target = fx_node.target
+    # An effectful op reaches here wrapped as with_effects(token, op, *args);
+    # classify the wrapped op.
+    if target is torch.ops.higher_order.with_effects and len(fx_node.args) > 1:
+        target = fx_node.args[1]
 
     # Check against the forbidden ops set
     if str(target) in FORBIDDEN_CUDAGRAPH_OPS:
