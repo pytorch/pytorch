@@ -917,7 +917,6 @@ def call_aten_dw(
     x_t,
     go_t,
     *,
-    w_shape,
     stride,
     padding,
     dilation,
@@ -931,8 +930,10 @@ def call_aten_dw(
     else:
         memory_fmt = torch.contiguous_format
 
+    # out has the weight's shape, and unlike the symbolic IR sizes it is
+    # concrete under dynamic shapes.
     dummy_weight = torch.empty(
-        w_shape, dtype=out.dtype, device=x_t.device, memory_format=memory_fmt
+        out.shape, dtype=out.dtype, device=x_t.device, memory_format=memory_fmt
     )
 
     # convolution_backward.out copies every return value. Masked-off gradients
@@ -961,7 +962,6 @@ def call_aten_dx(
     go_t,
     w_t,
     *,
-    x_shape,
     stride,
     padding,
     dilation,
@@ -975,8 +975,9 @@ def call_aten_dx(
     else:
         memory_fmt = torch.contiguous_format
 
+    # Same as call_aten_dw: out has the input's shape and stays concrete.
     dummy_input = torch.empty(
-        x_shape, dtype=out.dtype, device=go_t.device, memory_format=memory_fmt
+        out.shape, dtype=out.dtype, device=go_t.device, memory_format=memory_fmt
     )
 
     # Same constraint as call_aten_dw: the out overload cannot accept the
@@ -1292,7 +1293,6 @@ def convolution_backward_lowering(
                     input_nodes=args_w,
                     layout=layout_dw,
                     ordered_kwargs_for_cpp_kernel=[
-                        "w_shape",
                         "stride",
                         "padding",
                         "dilation",
@@ -1300,7 +1300,6 @@ def convolution_backward_lowering(
                         "output_padding",
                         "groups",
                     ],
-                    w_shape=weight.get_size(),
                     stride=stride,
                     padding=padding,
                     dilation=dilation,
@@ -1326,7 +1325,6 @@ def convolution_backward_lowering(
                     input_nodes=args_x,
                     layout=layout_dx,
                     ordered_kwargs_for_cpp_kernel=[
-                        "x_shape",
                         "stride",
                         "padding",
                         "dilation",
@@ -1334,7 +1332,6 @@ def convolution_backward_lowering(
                         "output_padding",
                         "groups",
                     ],
-                    x_shape=input.get_size(),
                     stride=stride,
                     padding=padding,
                     dilation=dilation,

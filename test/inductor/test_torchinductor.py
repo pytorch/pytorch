@@ -25634,7 +25634,6 @@ class ConvBackwardATenWrapperTest(TorchTestCase):
         got_weight = call_aten_dw(
             x,
             grad_output,
-            w_shape=tuple(weight.shape),
             out=grad_weight,
             **common,
         )
@@ -25645,7 +25644,6 @@ class ConvBackwardATenWrapperTest(TorchTestCase):
         got_input = call_aten_dx(
             grad_output,
             weight,
-            x_shape=tuple(x.shape),
             out=grad_input,
             **common,
         )
