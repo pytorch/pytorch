@@ -774,6 +774,8 @@ class TestBenchmarker(TestCase):
                 _bench, "get_interface_for_device", return_value=FakeDeviceInterface()
             ),
             patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
+            # keep the zero_() flush; the ROCm read flush needs a real buffer
+            patch.object(_bench, "has_triton", return_value=False),
             # the timings are only filtered for HIP on Windows
             patch.object(_bench.torch._utils, "IS_WINDOWS", True),
             patch.object(_bench.torch.version, "hip", "7.2"),
