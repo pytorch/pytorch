@@ -1,3 +1,5 @@
+import warnings
+
 import torch
 
 from .._core import ComplexTensor
@@ -18,9 +20,19 @@ aten = torch.ops.aten
 
 # TODO (hameerabbasi): Not being tested
 @register_force_test(prims.convert_element_type)
-def convert_element_type_impl(x: ComplexTensor, dtype: torch.dtype) -> ComplexTensor:
-    dtype = complex_to_real_dtype(dtype)
+def convert_element_type_impl(
+    x: ComplexTensor, dtype: torch.dtype
+) -> ComplexTensor | torch.Tensor:
     u, v = split_complex_tensor(x)
+    if dtype == torch.bool:
+        return u.to(torch.bool) | v.to(torch.bool)
+    if not dtype.is_complex:
+        warnings.warn(
+            "Casting complex values to real discards the imaginary part", UserWarning
+        )
+        return prims.convert_element_type(u, dtype)
+
+    dtype = complex_to_real_dtype(dtype)
     u_out = prims.convert_element_type(u, dtype)
     v_out = prims.convert_element_type(v, dtype)
 
@@ -44,6 +56,7 @@ def item_impl(self: ComplexTensor) -> complex:
 
 
 rev_impl = register_simple(prims.rev)
+copy_strided_impl = register_simple(prims.copy_strided)
 
 
 INDUCTOR_OPS = [

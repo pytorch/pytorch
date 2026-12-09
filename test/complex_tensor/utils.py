@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field, fields
-from enum import auto, Enum
+from enum import auto, Flag
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -35,8 +36,9 @@ COMPLEX_DTYPES = set(COMPLEX_TO_REAL)
 BINARY_NONLINEAR_CUDA_TOL = {"rtol": 5e-6, "atol": 2e-5}
 
 
-class Variant(Enum):
+class Variant(Flag):
     Op = auto()
+    OpInterleaved = auto()
     GradCheck = auto()
     Distributed = auto()
 
@@ -57,6 +59,7 @@ def _as_complex_dtensor(arg: torch.Tensor | Any) -> torch.Tensor | Any:
 
 TRANSFORM_FUNCS = {
     Variant.Op: _as_complex_tensor,
+    Variant.OpInterleaved: functools.partial(_as_complex_tensor, interleaved=True),
     Variant.Distributed: _as_complex_dtensor,
 }
 
@@ -74,7 +77,16 @@ class Descriptor:
         if fields1 != fields2:
             return False
 
+        if (
+            self.variant is not None
+            and other.variant is not None
+            and other.variant not in self.variant
+        ):
+            return False
+
         for f in fields1:
+            if f.name == "variant":
+                continue
             f1 = getattr(self, f.name)
             f2 = getattr(other, f.name)
             if f1 is not None and f2 is not None and f1 != f2:
@@ -160,7 +172,7 @@ class TestCase(PytorchTestCase):
     def check_consistency(
         self, device: str, dtype: torch.dtype, op: OpInfo, variant: Variant
     ) -> None:
-        if variant not in {Variant.Op, Variant.Distributed}:
+        if variant not in {Variant.Op, Variant.OpInterleaved, Variant.Distributed}:
             raise AssertionError(
                 f"`check_consistency` called with the wrong `variant`: {variant}"
             )
@@ -197,14 +209,75 @@ class TestCase(PytorchTestCase):
 
             self.assertSameResult(expected, actual, **kwargs)
 
-    def check_grad(self, device: str, dtype: torch.dtype, op: OpInfo) -> None:
+    def check_consistency_compiled(
+        self, device: str, dtype: torch.dtype, op: OpInfo, variant: Variant
+    ):
+        if variant != Variant.Op:
+            raise AssertionError(
+                f"`check_consistency` called with the wrong `variant`: {variant}"
+            )
         desc = Descriptor(
             op=get_overload_packet_from_name(op.aten_name),
             device_type=torch.device(device).type,
             dtype=dtype,
-            variant=Variant.GradCheck,
+            variant=variant,
         )
         self.conditional_skip(desc)
+        kwargs = self.get_extra_kwargs(desc)
+
+        sample_inputs = op.sample_inputs(device, dtype)
+
+        for sample_input in sample_inputs:
+
+            def expected(sample_input=sample_input):
+                return op(
+                    sample_input.input,
+                    *sample_input.args,
+                    **sample_input.kwargs,
+                )
+
+            def actual(sample_input=sample_input):
+                return torch.compile(op)(
+                    sample_input.input,
+                    *sample_input.args,
+                    **sample_input.kwargs,
+                )
+
+            self.assertSameResult(expected, actual, **kwargs)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._old_enable_complex_wrapper = torch._functorch.config.enable_complex_wrapper
+        torch._functorch.config.enable_complex_wrapper = True
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        torch._functorch.config.enable_complex_wrapper = cls._old_enable_complex_wrapper
+
+    def check_grad(
+        self, device: str, dtype: torch.dtype, op: OpInfo, variant: Variant
+    ) -> None:
+        if variant not in {Variant.Op, Variant.OpInterleaved}:
+            raise AssertionError(
+                f"`check_grad` called with the wrong `variant`: {variant}"
+            )
+        desc = Descriptor(
+            op=get_overload_packet_from_name(op.aten_name),
+            device_type=torch.device(device).type,
+            dtype=dtype,
+            variant=Variant.GradCheck | variant,
+        )
+        self.conditional_skip(desc)
+        transform_fn = TRANSFORM_FUNCS[variant]
+
+        def transform(t: Any) -> Any:
+            # `InterleavedComplexTensor` wraps a detached view, so it is a fresh leaf.
+            out = transform_fn(t)
+            if out is not t and t.requires_grad and not out.requires_grad:
+                out.requires_grad_()
+            return out
 
         sample_inputs = op.sample_inputs(device, dtype, requires_grad=True)
 
@@ -214,7 +287,7 @@ class TestCase(PytorchTestCase):
             # `requires_grad` flag.
             args, kwargs = (sample_input.input, *sample_input.args), sample_input.kwargs
             args, kwargs = tree_map(
-                _as_complex_tensor,
+                transform,
                 (args, kwargs),
                 is_leaf=lambda x: isinstance(x, torch.Tensor) and x.dtype.is_complex,
             )
@@ -246,6 +319,49 @@ class TestCase(PytorchTestCase):
                     check_forward_ad=True,
                 )
             )
+
+    def check_grad_compiled(self, device: str, dtype: torch.dtype, op: OpInfo) -> None:
+        desc = Descriptor(
+            op=get_overload_packet_from_name(op.aten_name),
+            device_type=torch.device(device).type,
+            dtype=dtype,
+            variant=Variant.GradCheck | Variant.Op,
+        )
+        self.conditional_skip(desc)
+        tol = self.get_extra_kwargs(desc)
+
+        for sample_input in op.sample_inputs(device, dtype, requires_grad=True):
+            args, kwargs = (sample_input.input, *sample_input.args), sample_input.kwargs
+            out_fn = sample_input.output_process_fn_grad
+            inputs = [
+                t
+                for t in tree_flatten((args, kwargs))[0]
+                if isinstance(t, torch.Tensor) and t.requires_grad
+            ]
+
+            def fn(*args: Any, out_fn=out_fn, **kwargs: Any) -> Any:
+                return out_fn(op.gradcheck_wrapper(op, *args, **kwargs))
+
+            def run(f, args=args, kwargs=kwargs, inputs=inputs) -> Any:
+                outs = [
+                    o
+                    for o in tree_flatten(f(*args, **kwargs))[0]
+                    if isinstance(o, torch.Tensor) and o.requires_grad
+                ]
+                if not outs:
+                    return outs
+                # Same cotangents for eager and compiled.
+                torch.manual_seed(0)
+                grad_outs = [torch.randn_like(o) for o in outs]
+                grads = torch.autograd.grad(outs, inputs, grad_outs, allow_unused=True)
+                return outs, grads
+
+            def actual(fn=fn, run=run) -> Any:
+                # Each sample recompiles; reset so the recompile limit isn't hit.
+                torch._dynamo.reset()
+                return run(torch.compile(fn))
+
+            self.assertSameResult(lambda run=run, fn=fn: run(fn), actual, **tol)
 
 
 aten = torch.ops.aten

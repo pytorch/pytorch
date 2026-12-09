@@ -6,12 +6,13 @@ from typing import Any, TYPE_CHECKING
 
 import torch
 
-from .._core import ComplexTensor
+from .._core import ComplexTensor, InterleavedComplexTensor
 from .common import (
     _get_func_name,
     COMPLEX_TO_REAL,
     complex_to_real_dtype,
     is_complex,
+    is_complex_tensor,
     OpType,
     promote_tensors,
     REAL_TO_COMPLEX,
@@ -64,8 +65,16 @@ def register_binary_linear_inplace(
     op: OpType, out_of_place_impl: Callable[..., Any]
 ) -> Callable[..., Any]:
     def impl(
-        lhs: ComplexTensor, rhs: ComplexTensor, *args: Any, **kwargs: Any
-    ) -> ComplexTensor:
+        lhs: ComplexTensor | torch.Tensor, rhs: ComplexTensor, *args: Any, **kwargs: Any
+    ) -> ComplexTensor | torch.Tensor:
+        # Like native, the complex result can't be written into a real `lhs`.
+        torch._check(
+            lhs.dtype.is_complex,
+            lambda: (
+                f"result type {torch.promote_types(lhs.dtype, rhs.dtype)} "
+                f"can't be cast to the desired output type {lhs.dtype}"
+            ),
+        )
         result = out_of_place_impl(lhs, rhs, *args, **kwargs)
         lhs.copy_(result)
         return lhs
@@ -119,7 +128,9 @@ for simple_op in SIMPLE_OPS_LIST:
     globals()[_get_func_name(simple_op)] = register_simple(simple_op)
 
 
-def _set_wrapper_metadata(self: ComplexTensor, like: torch.Tensor) -> None:
+def _set_wrapper_metadata(
+    self: ComplexTensor | InterleavedComplexTensor, like: torch.Tensor
+) -> None:
     # Autograd returns `self` for in-place ops, so its sizes/strides must match `like`'s.
     # The wrapper's storage is synthetic, so use the meta `set_`, which grows it as needed.
     python_key = torch._C.DispatchKeySet(torch._C.DispatchKey.Python)
@@ -172,10 +183,15 @@ del inplace_view_op
 
 @register_complex(aten.resize_)
 def resize__impl(
-    self: ComplexTensor,
+    self: ComplexTensor | InterleavedComplexTensor,
     size: list[int],
     memory_format: torch.memory_format | None = None,
-) -> ComplexTensor:
+) -> ComplexTensor | InterleavedComplexTensor:
+    if isinstance(self, InterleavedComplexTensor):
+        self._data.resize_(size, memory_format=memory_format)
+        _set_wrapper_metadata(self, self._data)
+        return self
+
     # E.g. `from_interleaved` of an empty tensor leaves both components viewing one
     # storage, so they would overlap once resized.
     if self._re.untyped_storage()._cdata == self._im.untyped_storage()._cdata:
@@ -190,7 +206,6 @@ def resize__impl(
 # TODO (hameerabbasi): Not being tested
 SIMPLE_FORCE_TESTED_OPS = [
     aten.col2im,
-    aten.alias,
     aten.lift_fresh,
     aten._unsafe_view,
     aten.index,
@@ -216,6 +231,7 @@ INDUCTOR_OPS = [
     aten._fft_c2r,
     aten._fft_r2c,
     aten._linalg_det,
+    aten._linalg_eigh,
     aten._linalg_eigvals,
     aten._linalg_slogdet,
     aten._linalg_solve_ex,
@@ -242,7 +258,9 @@ INDUCTOR_OPS = [
     aten.fft_rfftn,
     aten.linalg_cholesky_ex,
     aten.linalg_cross,
+    aten.linalg_eig,
     aten.linalg_eigvals,
+    aten.linalg_householder_product,
     aten.linalg_inv_ex,
     aten.linalg_ldl_factor_ex,
     aten.linalg_ldl_solve,
@@ -262,19 +280,6 @@ for inductor_op in INDUCTOR_OPS:
     globals()[_get_func_name(inductor_op)] = register_inductor(inductor_op)
 
 del inductor_op
-
-# Their backward formulas write in-place through views, which don't alias for
-# `ComplexTensor`, so they'd give silently wrong gradients.
-_linalg_eigh_impl = register_inductor(
-    aten._linalg_eigh,
-    backward_unsupported=lambda A, UPLO="L", compute_v=True, **kwargs: compute_v,
-)
-linalg_eig_impl = register_inductor(
-    aten.linalg_eig, backward_unsupported=lambda *args, **kwargs: True
-)
-linalg_householder_product_impl = register_inductor(
-    aten.linalg_householder_product, backward_unsupported=lambda *args, **kwargs: True
-)
 
 # some binary ops which we can stamp out
 mul_impl = register_binary_nonlinear(aten.mul)
@@ -301,7 +306,16 @@ sub_impl = register_binary_linear(aten.sub)
 sub__impl = register_binary_linear_inplace(aten.sub_, sub_impl)
 diagonal_scatter_impl = register_binary_linear(aten.diagonal_scatter)
 fill_impl = register_binary_linear(aten.fill)
-fill__impl = register_binary_linear_inplace(aten.fill_, fill_impl)
+
+
+# Not `register_binary_linear_inplace`: like native, filling a real `self` with a complex
+# value discards the imaginary part (with a warning, via `copy_`) instead of raising.
+@register_complex(aten.fill_)
+def fill__impl(
+    self: ComplexTensor | torch.Tensor, value: ComplexTensor
+) -> ComplexTensor | torch.Tensor:
+    self.copy_(fill_impl(self, value))
+    return self
 
 
 @register_complex(aten.copy)
@@ -353,6 +367,16 @@ def div_impl(
     )
 
 
+div__impl = register_binary_linear_inplace(aten.div_, div_impl)
+
+
+@register_complex(aten.tril_)
+def tril__impl(self: ComplexTensor, diagonal: int = 0) -> ComplexTensor:
+    self.re.tril_(diagonal)
+    self.im.tril_(diagonal)
+    return self
+
+
 @register_complex(aten.reciprocal)
 def reciprocal_impl(self: ComplexTensor) -> ComplexTensor:
     self_r, self_i = split_complex_tensor(self)
@@ -362,6 +386,19 @@ def reciprocal_impl(self: ComplexTensor) -> ComplexTensor:
         aten.div(self_r, den).to(out_dt),
         aten.div(-self_i, den).to(out_dt),
     )
+
+
+@register_complex(aten.alias)
+def alias_impl(
+    self: ComplexTensor | InterleavedComplexTensor,
+) -> ComplexTensor | InterleavedComplexTensor:
+    if isinstance(self, InterleavedComplexTensor):
+        out = InterleavedComplexTensor(self._data)
+        torch._C._set_neg(out, self.is_neg())
+        torch._C._set_conj(out, self.is_conj())
+        return out
+
+    return ComplexTensor(aten.alias(self.re), aten.alias(self.im))
 
 
 # reductions
@@ -442,7 +479,7 @@ def angle_impl(self: ComplexTensor) -> torch.Tensor:
 def acos_impl(self: ComplexTensor) -> ComplexTensor:
     _, y = split_complex_tensor(self)
     acosh_z = torch.acosh(self)
-    if not isinstance(acosh_z, ComplexTensor):
+    if not is_complex_tensor(acosh_z):
         raise AssertionError(f"acosh_z must be a ComplexTensor, got {type(acosh_z)}")
     acosh_z_re, acosh_z_im = split_complex_tensor(acosh_z)
     sign_im = 2 * torch.signbit(y) - 1
@@ -453,7 +490,7 @@ def acos_impl(self: ComplexTensor) -> ComplexTensor:
 def asin_impl(self: ComplexTensor) -> ComplexTensor:
     x, y = split_complex_tensor(self)
     asinh_iz = torch.asinh(ComplexTensor(-y, x))
-    if not isinstance(asinh_iz, ComplexTensor):
+    if not is_complex_tensor(asinh_iz):
         raise AssertionError(f"asinh_iz must be a ComplexTensor, got {type(asinh_iz)}")
     asinh_iz_re, asinh_iz_im = split_complex_tensor(asinh_iz)
     return ComplexTensor(asinh_iz_im, -asinh_iz_re)
@@ -463,7 +500,7 @@ def asin_impl(self: ComplexTensor) -> ComplexTensor:
 def atan_impl(self: ComplexTensor) -> ComplexTensor:
     x, y = split_complex_tensor(self)
     tanh_iz = torch.atanh(ComplexTensor(-y, x))
-    if not isinstance(tanh_iz, ComplexTensor):
+    if not is_complex_tensor(tanh_iz):
         raise AssertionError(f"tanh_iz must be a ComplexTensor, got {type(tanh_iz)}")
     tanh_iz_re, tanh_iz_im = split_complex_tensor(tanh_iz)
     return ComplexTensor(tanh_iz_im, -tanh_iz_re)
@@ -489,7 +526,7 @@ def atanh_impl(self: ComplexTensor) -> ComplexTensor:
     ret = 0.5 * (
         torch.log(ComplexTensor(1 + x, y)) - torch.log(ComplexTensor(1 - x, -y))
     )
-    if not isinstance(ret, ComplexTensor):
+    if not is_complex_tensor(ret):
         raise AssertionError(f"ret must be a ComplexTensor, got {type(ret)}")
     ret_re, ret_im = split_complex_tensor(ret)
 
@@ -515,7 +552,7 @@ def cosh_impl(self: ComplexTensor) -> ComplexTensor:
 def sin_impl(self: ComplexTensor) -> ComplexTensor:
     x, y = split_complex_tensor(self)
     sinh_iz = torch.sinh(ComplexTensor(-y, x))
-    if not isinstance(sinh_iz, ComplexTensor):
+    if not is_complex_tensor(sinh_iz):
         raise AssertionError(f"sinh_iz must be a ComplexTensor, got {type(sinh_iz)}")
     sinh_iz_re, sinh_iz_im = split_complex_tensor(sinh_iz)
     return ComplexTensor(sinh_iz_im, -sinh_iz_re)
@@ -534,7 +571,7 @@ def sinh_impl(self: ComplexTensor) -> ComplexTensor:
 def tan_impl(self: ComplexTensor) -> ComplexTensor:
     x, y = split_complex_tensor(self)
     tanh_iz = torch.tanh(ComplexTensor(-y, x))
-    if not isinstance(tanh_iz, ComplexTensor):
+    if not is_complex_tensor(tanh_iz):
         raise AssertionError(f"tanh_iz must be a ComplexTensor, got {type(tanh_iz)}")
     tanh_iz_re, tanh_iz_im = split_complex_tensor(tanh_iz)
     return ComplexTensor(tanh_iz_im, -tanh_iz_re)
@@ -933,7 +970,7 @@ def addmm_impl(
     alpha: int | float | complex = 1,
 ) -> ComplexTensor:
     ret = beta * input + alpha * torch.mm(mat1, mat2)
-    if not isinstance(ret, ComplexTensor):
+    if not is_complex_tensor(ret):
         raise AssertionError(f"ret must be a ComplexTensor, got {type(ret)}")
     ret_r, ret_i = split_complex_tensor(ret)
     if out_dtype is not None:
@@ -972,7 +1009,12 @@ def logical_not_impl(self: ComplexTensor, *args: Any, **kwargs: Any) -> torch.Te
 
 @register_complex(aten.view_as_real)
 def view_as_real_impl(self: ComplexTensor) -> torch.Tensor:
-    return torch.stack([self.re, self.im], dim=-1)
+    re, im = self.re, self.im
+    out = torch.stack([re, im], dim=-1)
+    if re.is_contiguous():
+        return out
+    # Match the strides of the interleaved view, e.g. of `stft(return_complex=False)`.
+    return torch.ops.prims.copy_strided(out, [2 * s for s in re.stride()] + [1])
 
 
 @register_real_to_complex(aten.view_as_complex.default)
@@ -1053,25 +1095,53 @@ def conj_physical_impl(self: ComplexTensor) -> ComplexTensor:
 @register_complex(aten._conj)
 def _conj_impl(self: ComplexTensor) -> ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
+    if isinstance(self, InterleavedComplexTensor):
+        out = aten.alias(self)
+        torch._C._set_conj(out, not self.is_conj())
+        return out
+
     return ComplexTensor(aten.alias(self.re), -self.im)
 
 
 @register_complex(aten._neg_view)
 def _neg_view_impl(self: ComplexTensor) -> ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
+    if isinstance(self, InterleavedComplexTensor):
+        out = aten.alias(self)
+        torch._C._set_neg(out, not self.is_neg())
+        return out
+
     return ComplexTensor(-self.re, -self.im)
 
 
 @register_complex(aten.resolve_conj)
-def resolve_conj_impl(self: ComplexTensor) -> ComplexTensor:
+def resolve_conj_impl(self: ComplexTensor) -> InterleavedComplexTensor | ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
-    return self
+    conj = self.is_conj()
+    if not conj:
+        return aten.alias(self)
+
+    re, im = split_complex_arg(self)
+    re, im = re.clone(), im.clone()
+    neg = self.is_neg()
+    if neg:
+        re, im = aten._neg_view(re), aten._neg_view(im)
+    return ComplexTensor(re, im)
 
 
 @register_complex(aten.resolve_neg)
-def resolve_neg_impl(self: ComplexTensor) -> ComplexTensor:
+def resolve_neg_impl(self: ComplexTensor) -> InterleavedComplexTensor | ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
-    return self
+    neg = self.is_neg()
+    if not neg:
+        return aten.alias(self)
+
+    re, im = split_complex_arg(self)
+    re, im = re.clone(), im.clone()
+    conj = self.is_conj()
+    if conj:
+        im = aten._neg_view(im)
+    return ComplexTensor(re, im)
 
 
 @register_complex(aten.index_add)
@@ -1352,6 +1422,7 @@ def _to_copy_default(
         device=device,
         pin_memory=pin_memory,
         non_blocking=non_blocking,
+        copy=True,
         memory_format=memory_format,
         _op=aten._to_copy,
     )
@@ -1365,27 +1436,49 @@ def _to_copy_out(
     memory_format: torch.memory_format | None = None,
     out: torch.Tensor | ComplexTensor,
 ) -> ComplexTensor | torch.Tensor:
-    temp = _to_copy_default(
+    cp = to_dtype_layout(
         self,
         dtype=out.dtype,
         layout=out.layout,
         device=out.device,
         pin_memory=out.is_pinned(),
         non_blocking=non_blocking,
+        copy=True,
+        memory_format=memory_format,
+        _op=aten._to_copy,
     )
-    out.copy_(temp)
-    return out
+    return out.copy_(cp, non_blocking=non_blocking)
 
 
 @register_complex(aten.view.dtype)
 def view_dtype_impl(
-    self: ComplexTensor,
+    self: ComplexTensor | InterleavedComplexTensor,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    if dtype != self.dtype:
+    if not isinstance(self, InterleavedComplexTensor) and dtype != self.dtype:
         raise RuntimeError(
             "Cannot view a non-interleaved complex tensor as a different dtype; use view_copy instead."
         )
+
+    if not dtype.is_complex:
+        if self.is_conj():
+            raise RuntimeError("Cannot take a real view of conjugated tensor.")
+        if isinstance(self, ComplexTensor):
+            raise AssertionError("Unreachable due to condition above.")
+        data = self._data.view(dtype)
+        if self.is_neg():
+            data = aten._neg_view(data)
+        return data
+
+    if isinstance(self, InterleavedComplexTensor):
+        out = InterleavedComplexTensor(self._data.view(dtype))
+        if self.is_neg():
+            out = torch._neg_view(out)
+
+        if self.is_conj():
+            out = torch.conj(out)
+
+        return out
 
     re, im = split_complex_arg(self)
     return ComplexTensor(re.view(dtype=re.dtype), im.view(dtype=im.dtype))
@@ -1393,9 +1486,19 @@ def view_dtype_impl(
 
 @register_complex(aten.view.default)
 def view_default_impl(
-    self: ComplexTensor,
+    self: ComplexTensor | InterleavedComplexTensor,
     shape: tuple[int, ...],
 ) -> torch.Tensor:
+    if isinstance(self, InterleavedComplexTensor):
+        out = InterleavedComplexTensor(self._data.view(shape))
+        if self.is_neg():
+            out = torch._neg_view(out)
+
+        if self.is_conj():
+            out = torch.conj(out)
+
+        return out
+
     re, im = split_complex_arg(self)
     return ComplexTensor(
         re.view(shape),

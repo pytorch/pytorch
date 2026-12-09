@@ -1,9 +1,9 @@
 # Owner(s): ["module: dynamo"]
 import itertools
-import unittest
 
 import torch
 import torch._dynamo.test_case
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -15,12 +15,13 @@ class ComplexDynamoTestCase(torch._dynamo.test_case.TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls._old_enable_complex_wrapper = torch._functorch.config.enable_complex_wrapper
         torch._functorch.config.enable_complex_wrapper = True
 
     @classmethod
     def tearDownClass(cls):
         super().tearDownClass()
-        torch._functorch.config.enable_complex_wrapper = False
+        torch._functorch.config.enable_complex_wrapper = cls._old_enable_complex_wrapper
 
 
 def sample_function(a: torch.Tensor, b: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -72,21 +73,7 @@ class ComplexTests(ComplexDynamoTestCase):
         x = torch.randn(2, 2)
         self.assertEqual(fn_c(a, b, x), f(a, b, x))
 
-    def test_incorrect_aliasing_semantics_raises(self):
-        # view_as_real decomposes to stack (a copy), so mutation of the
-        # original complex tensor does not propagate through the view.
-        def f(a):
-            out = torch.view_as_real(a)
-            a[...] = torch.zeros_like(a)
-            return out
-
-        a = torch.randn(2, 2, dtype=torch.complex64)
-        fn_c = torch.compile(f, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-        self.assertRaises(RuntimeError, fn_c, a)
-
-    @unittest.expectedFailure
     def test_incorrect_aliasing_semantics(self):
-        # Once this succeeds, remove the xfail and the test above
         def f(a):
             out = torch.view_as_real(a)
             a[...] = torch.zeros_like(a)
@@ -119,7 +106,6 @@ class ComplexTests(ComplexDynamoTestCase):
         self.assertEqual(f(), fn_c())
 
     def test_complex_output_aliases_input(self):
-        # Once this succeeds, remove the xfail and the test above
         def f(a):
             return a[...]
 
@@ -131,20 +117,7 @@ class ComplexTests(ComplexDynamoTestCase):
         a[...] = torch.zeros_like(a)
         self.assertEqual(ref, test)
 
-    def test_complex_input_mutation_raises(self):
-        def f(a, b):
-            a.mul_(b)
-            return a.abs()
-
-        a = torch.randn(2, 2, dtype=torch.complex64)
-        b = torch.randn(2, 2, dtype=torch.complex64)
-
-        fn_c = torch.compile(f, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-        self.assertRaises(RuntimeError, fn_c, a, b)
-
-    @unittest.expectedFailure
     def test_complex_input_mutation(self):
-        # Once this succeeds, remove the xfail and the test above
         def f(a, b):
             a.mul_(b)
             return a.abs()
@@ -158,6 +131,209 @@ class ComplexTests(ComplexDynamoTestCase):
         a_test = a.clone()
         self.assertEqual(f(a_test, b), fn_c(a_ref, b))
         self.assertEqual(a_test, a_ref)
+
+    def _check_input_mutation(self, f, backend):
+        a = torch.randn(2, 3, dtype=torch.complex64)
+        b = torch.randn(2, 3, dtype=torch.complex64)
+        a_ref = a.clone()
+        a_test = a.clone()
+        fn_c = torch.compile(f, backend=backend, fullgraph=True)
+        self.assertEqual(fn_c(a_test, b), f(a_ref, b))
+        self.assertEqual(a_test, a_ref)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_complex_input_mutation_through_view(self, backend):
+        def f(a, b):
+            a[0].mul_(b[0])
+            return a.abs()
+
+        self._check_input_mutation(f, backend)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_complex_input_mutation_through_view_as_real(self, backend):
+        def f(a, b):
+            torch.view_as_real(a).mul_(3)
+            return a * b
+
+        self._check_input_mutation(f, backend)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_complex_input_mutation_returns_view(self, backend):
+        def f(a, b):
+            a.mul_(b)
+            return a[0]
+
+        self._check_input_mutation(f, backend)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_output_views_other_output(self, backend):
+        def f():
+            a = torch.randn(5, 5, dtype=torch.complex64)
+            return a, a.view(25), torch.view_as_real(a)
+
+        a, c, r = torch.compile(f, backend=backend, fullgraph=True)()
+        self.assertEqual(c, a.view(25))
+        self.assertEqual(r, torch.view_as_real(a))
+        self.assertEqual(c.untyped_storage().data_ptr(), a.untyped_storage().data_ptr())
+        self.assertEqual(r.untyped_storage().data_ptr(), a.untyped_storage().data_ptr())
+        a.add_(1)
+        self.assertEqual(c, a.view(25))
+        self.assertEqual(r, torch.view_as_real(a))
+
+    def test_duplicate_complex_output(self):
+        # Dynamo deduplicates `return t, t`, so drive the pass directly.
+        from torch._functorch._aot_autograd.complex_decomposition import (
+            decompose_complex_in_graph,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def f(x):
+            t = x * 2
+            return t, t
+
+        x = torch.randn(5, 5, dtype=torch.complex64)
+        gm = make_fx(f, tracing_mode="fake")(x)
+        a, b = decompose_complex_in_graph(gm, [x])(x)
+        self.assertIs(a, b)
+        self.assertEqual(a, f(x)[0])
+
+    def _check_outputs(self, f, backend, *args, dynamic=None, check_layout=True):
+        ref = f(*args)
+        test = torch.compile(f, backend=backend, fullgraph=True, dynamic=dynamic)(*args)
+        self.assertEqual(test, ref)
+        for t, r in zip(test, ref):
+            self.assertEqual(t.is_conj(), r.is_conj())
+            if check_layout and is_non_overlapping_and_dense_or_false(r):
+                self.assertEqual(t.stride(), r.stride())
+                self.assertEqual(t.is_neg(), r.is_neg())
+        ptr = [o.untyped_storage().data_ptr() for o in test]
+        ref_ptr = [o.untyped_storage().data_ptr() for o in ref]
+        for i, j in itertools.combinations(range(len(ref)), 2):
+            self.assertEqual(ptr[i] == ptr[j], ref_ptr[i] == ref_ptr[j])
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_output_views_non_contiguous_output(self, backend):
+        def f(x):
+            t = (x * 2).t()
+            return t, t[1]
+
+        self._check_outputs(f, backend, torch.randn(3, 4, dtype=torch.complex64))
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_output_views_non_dense_output(self, backend):
+        def f(x):
+            a = (x * 2)[:, :3]
+            return a, a[1]
+
+        self._check_outputs(f, backend, torch.randn(4, 5, dtype=torch.complex64))
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_output_split_of_other_output(self, backend):
+        def f(x):
+            t = x * 2
+            return t, *t.split(2)
+
+        self._check_outputs(f, backend, torch.randn(5, 4, dtype=torch.complex64))
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_output_conj_of_other_output(self, backend):
+        def f(x):
+            t = x * 2
+            return t, t.conj()
+
+        with torch.no_grad():
+            self._check_outputs(f, backend, torch.randn(3, 4, dtype=torch.complex64))
+
+    def test_output_neg_view_of_other_output(self):
+        # Inductor materializes neg views, even without the complex wrapper.
+        def f(x):
+            t = x * 2
+            return t, t.conj().imag
+
+        with torch.no_grad():
+            self._check_outputs(
+                f, "aot_eager", torch.randn(3, 4, dtype=torch.complex64)
+            )
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_output_views_interleaved_output(self, backend):
+        def f(x):
+            t = x * 2
+            return x[0], t, t[0], torch.linalg.matrix_exp(x)
+
+        # `InterleavedComplexTensor` outputs don't get their strides restored.
+        x = torch.randn(5, 5, dtype=torch.complex64).t()
+        self._check_outputs(f, backend, x, check_layout=False)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_expanded_output(self, backend):
+        def f(x):
+            return ((x * 2).expand(3, 4),)
+
+        self._check_outputs(f, backend, torch.randn(4, dtype=torch.complex64))
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_unbacked_output(self, backend):
+        def f(x, mask):
+            return ((x[mask] * 2).t(),)
+
+        x = torch.randn(4, 3, dtype=torch.complex64)
+        mask = torch.tensor([True, False, True, True])
+        self._check_outputs(f, backend, x, mask, check_layout=False)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_non_contiguous_output_mutated_with_grad(self, backend):
+        def f(x):
+            return (x * 2).t()
+
+        x = torch.randn(3, 4, dtype=torch.complex64, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        for fn, inp in (
+            (torch.compile(f, backend=backend, fullgraph=True), x),
+            (f, x_ref),
+        ):
+            y = fn(inp)
+            y.add_(1)
+            y.abs().sum().backward()
+        self.assertEqual(x.grad, x_ref.grad)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_dynamic_view_of_output(self, backend):
+        def f(x):
+            t = x * 2
+            return t, t.view(t.shape[0] * t.shape[1])
+
+        x = torch.randn(3, 4, dtype=torch.complex64)
+        self._check_outputs(f, backend, x, dynamic=True)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_conj_output(self, backend):
+        def f(x):
+            a = x * 2
+            return a, a.conj(), (x + 1).conj()
+
+        x = torch.randn(5, dtype=torch.complex64)
+        a, c, d = torch.compile(f, backend=backend, fullgraph=True)(x)
+        self.assertTrue(c.is_conj())
+        self.assertTrue(d.is_conj())
+        self.assertEqual((a, c, d), f(x))
+        self.assertEqual(c.untyped_storage().data_ptr(), a.untyped_storage().data_ptr())
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_saved_conj_of_complex_input(self, backend):
+        def f(a, y):
+            return a * y
+
+        a = torch.rand(3, dtype=torch.double, requires_grad=True)
+        y = torch.rand(3, dtype=torch.cdouble)
+        a_ref = a.detach().clone().requires_grad_()
+        out = torch.compile(f, backend=backend, fullgraph=True)(a, y)
+        ref = f(a_ref, y)
+        self.assertEqual(out, ref)
+        out.abs().sum().backward()
+        ref.abs().sum().backward()
+        self.assertEqual(a.grad, a_ref.grad)
 
     def test_aliasing_semantics(self):
         def mutate():
