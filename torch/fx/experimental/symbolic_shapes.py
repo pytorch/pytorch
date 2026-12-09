@@ -4456,8 +4456,9 @@ class ShapeEnv:
             check_fn: A function that takes a sympy Symbol and returns a sympy expression
                      representing a constraint/specialization to be applied
             hints: Backed hints to use while patched, e.g. the sizes of the call that
-                   satisfied ``check_fn``: ``{s0: 32, s1: 80}``. Other symbols keep
-                   the hints they were created with.
+                   satisfied ``check_fn``: ``{s0: 32, s1: 80}``. Replaced backed symbols
+                   whose replacement evaluates from ``hints`` are hinted too; other
+                   symbols keep the hints they were created with.
         """
         name = source.name
         # The size after guard replacements: a symbol (`s_gate`) or expr (`2*s_a`).
@@ -4489,13 +4490,47 @@ class ShapeEnv:
         self.specialization_axioms = new_axioms
 
         # Set after check_fn has run: if it raises, the hints stay as they were.
-        hints = hints or {}
-        original_hints = self._set_backed_hints(hints)
+        patched_hints: dict[sympy.Symbol, int] = dict(hints) if hints else {}
+        if self.replacements:
+            # A size replaced by a guard (e.g. s_x -> 2*s_a) is not a graph input,
+            # so derive its hint from its replacement, following chained replacements.
+            resolved: dict[sympy.Basic, sympy.Basic] = {
+                symbol: sympy.Integer(hint) for symbol, hint in patched_hints.items()
+            }
+            pending = [symbol for symbol in self.replacements if symbol not in resolved]
+            while pending:
+                next_pending = []
+                progressed = False
+                for symbol in pending:
+                    expr = self.replacements[symbol]
+                    free_symbols = expr.free_symbols
+                    if not free_symbols <= resolved.keys():
+                        next_pending.append(symbol)
+                        continue
+
+                    try:
+                        value = expr.xreplace(resolved) if free_symbols else expr
+                    except (ZeroDivisionError, ValueError):
+                        continue
+
+                    if isinstance(value, sympy.Integer):
+                        resolved[symbol] = value
+                        progressed = True
+                        if isinstance(
+                            self.backed_var_to_val.get(symbol), sympy.Integer
+                        ):
+                            patched_hints[symbol] = int(value)
+
+                if not progressed:
+                    break
+                pending = next_pending
+
+        original_hints = self._set_backed_hints(patched_hints)
         # hint_override only applies to the generic graph, so here it follows the hint.
-        overridden = self.var_to_hint_override.keys() & hints.keys()
+        overridden = self.var_to_hint_override.keys() & patched_hints.keys()
         original_overrides = {s: self.var_to_hint_override[s] for s in overridden}
         for s in overridden:
-            self.var_to_hint_override[s] = hints[s]
+            self.var_to_hint_override[s] = patched_hints[s]
         self._bump_replacements_version()
 
         # We need to freeze the ShapeEnv because any additional modification of

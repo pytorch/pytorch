@@ -13603,6 +13603,25 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         ):
             opt_fn(gate, x)
 
+        # With duck shaping off, x + y replaces y's symbol with x's (`s_y -> s_x`).
+        # Both specializations must hint the replaced symbol too.
+        def add(x, y):
+            return x + y
+
+        torch._dynamo.reset()
+        with torch.fx.experimental._config.patch(use_duck_shape=False):
+            counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            opt_add = torch.compile(add, backend=counter)
+            for rows in (4, 64, 32):
+                x, y = torch.randn(rows, 3), torch.randn(rows, 3)
+                torch._dynamo.mark_dynamic(
+                    x, 0, specialize_on=[lambda s: s == 32, lambda s: s > 16]
+                )
+                torch._dynamo.maybe_mark_dynamic(y, 0)
+                self.assertEqual(opt_add(x, y), add(x, y))
+            # The generic graph, `s > 16`, and `s == 32`.
+            self.assertEqual(counter.frame_count, 3)
+
         # Unbacked dims have no backed symbol: warn once and run only the generic graph.
         def cos(x):
             return x.cos()
@@ -13629,51 +13648,51 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
     def test_specialize_on_size_rewritten_as_expression(self):
         import sympy
 
-        def make_inputs(rows, *other_sizes):
+        def make_inputs(rows, *other_sizes, predicate=lambda s: s > 16):
             others = [torch.randn(size, 3) for size in other_sizes]
             for other in others:
                 torch._dynamo.maybe_mark_dynamic(other, 0)
             x = torch.randn(rows, 3)
-            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[predicate])
             return *others, x
 
         # Each guard rewrites x's size: 2*s_a, s_a + 1, s_a + s_b, s_a*s_b.
-        # Calls use 8 rows, then 32 (compiles `s > 16`), then 36 (cached dispatch).
+        # Calls use 8 rows, then 32 (compiles the specialized graph), then cached dispatch.
         cases = [
-            (
-                lambda a, x: torch.cat([a, a]) + x,
-                lambda rows: make_inputs(rows, rows // 2),
-            ),
-            (
-                lambda a, x: a + x[1:],
-                lambda rows: make_inputs(rows, rows - 1),
-            ),
+            (lambda a, x: torch.cat([a, a]) + x, lambda rows: (rows // 2,)),
+            (lambda a, x: a + x[1:], lambda rows: (rows - 1,)),
             (
                 lambda a, b, x: torch.cat([a, b]) + x,
-                lambda rows: make_inputs(rows, rows // 2 - 1, rows // 2 + 1),
+                lambda rows: (rows // 2 - 1, rows // 2 + 1),
             ),
             (
                 lambda a, b, x: x + (a[:, :1] * b[:, 0]).reshape(-1, 1),
-                lambda rows: make_inputs(rows, 2, rows // 2),
+                lambda rows: (2, rows // 2),
             ),
         ]
-        for fn, make_case_inputs in cases:
-            torch._dynamo.reset()
-            counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
-            opt_fn = torch.compile(fn, backend=counter)
-            for rows in (8, 32):
-                inputs = make_case_inputs(rows)
-                self.assertEqual(opt_fn(*inputs), fn(*inputs))
-            self.assertEqual(counter.frame_count, 2)
+        for predicate, cached_rows in (
+            (lambda s: s > 16, 36),
+            (lambda s: s == 32, 32),
+        ):
+            for fn, other_sizes in cases:
+                torch._dynamo.reset()
+                counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+                opt_fn = torch.compile(fn, backend=counter)
+                for rows in (8, 32):
+                    inputs = make_inputs(rows, *other_sizes(rows), predicate=predicate)
+                    self.assertEqual(opt_fn(*inputs), fn(*inputs))
+                self.assertEqual(counter.frame_count, 2)
 
-            # Cached dispatch must evaluate the compiled Python expression, not SymPy.
-            cached_inputs = make_case_inputs(36)
-            with mock.patch.object(
-                sympy.Expr,
-                "xreplace",
-                side_effect=AssertionError("sympy.Expr.xreplace called at dispatch"),
-            ):
-                self.assertEqual(opt_fn(*cached_inputs), fn(*cached_inputs))
+                # Cached dispatch must evaluate the compiled Python expression, not SymPy.
+                cached_inputs = make_inputs(
+                    cached_rows, *other_sizes(cached_rows), predicate=predicate
+                )
+                with mock.patch.object(
+                    sympy.Expr,
+                    "xreplace",
+                    side_effect=AssertionError("sympy.Expr.xreplace called at dispatch"),
+                ):
+                    self.assertEqual(opt_fn(*cached_inputs), fn(*cached_inputs))
 
         # Neither a nor x is a graph input, so this graph does not use x's size.
         def unused_sizes(a, x, y):

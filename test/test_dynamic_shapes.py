@@ -8053,6 +8053,57 @@ class ShapeEnvPatchedHintCacheTest(TestCase):
         self.assertFalse(shape_env.specialization_axioms)
         self.assertTrue(shape_env.frozen)
 
+    @skipIfTorchDynamo("directly exercises ShapeEnv replacement hinting")
+    def test_patched_hints_derive_replaced_symbols(self):
+        from torch._dynamo.source import ConstantSource
+
+        shape_env = ShapeEnv(duck_shape=False)
+        source0 = ConstantSource("s0")
+        s0 = shape_env.create_symbol(4, source=source0, dynamic_dim=DimDynamic.DYNAMIC)
+        s1 = shape_env.create_symbol(
+            5, source=ConstantSource("s1"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s2 = shape_env.create_symbol(
+            10, source=ConstantSource("s2"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_half = shape_env.create_symbol(
+            2, source=ConstantSource("s_half"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_div = shape_env.create_symbol(
+            2, source=ConstantSource("s_div"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_denom = shape_env.create_symbol(
+            2, source=ConstantSource("s_denom"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        s_float = shape_env.create_symbol(
+            2.0, source=ConstantSource("s_float"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+
+        # Insert s2 before s1 to exercise chained replacement resolution regardless of order.
+        shape_env.replacements[s2] = 2 * s1
+        shape_env.replacements[s1] = s0 + 1
+        shape_env.replacements[s_half] = s0 / 2
+        shape_env.replacements[s_div] = FloorDiv(s0, s_denom)
+        shape_env.replacements[s_float] = 2 * s0
+        shape_env.freeze()
+
+        with shape_env.patch_source_specialization(
+            source0, lambda s: s == 15, hints={s0: 15, s_denom: 0}
+        ):
+            # Path compression narrows s2 to [32, 32]; its derived hint must match.
+            self.assertEqual(shape_env.replace(s2), 32)
+            self.assertEqual(shape_env.backed_var_to_val[s1], 16)
+            self.assertEqual(shape_env.backed_var_to_val[s2], 32)
+            # Non-integer (15/2), division-by-zero, and float symbols keep their hints.
+            self.assertEqual(shape_env.backed_var_to_val[s_half], 2)
+            self.assertEqual(shape_env.backed_var_to_val[s_div], 2)
+            self.assertEqual(shape_env.backed_var_to_val[s_float], sympy.Float(2.0))
+
+        self.assertEqual(shape_env.backed_var_to_val[s0], 4)
+        self.assertEqual(shape_env.backed_var_to_val[s1], 5)
+        self.assertEqual(shape_env.backed_var_to_val[s2], 10)
+        self.assertEqual(shape_env.backed_var_to_val[s_denom], 2)
+
 
 class ShapeEnvFallbackCacheTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
