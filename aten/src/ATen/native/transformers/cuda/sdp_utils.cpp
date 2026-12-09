@@ -801,6 +801,27 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
     }
     return false;
   }
+  // cuDNN can produce NaNs in the query gradient for masked SDPA on SM100/103
+  // with both head dimensions 256 and fewer than 128 keys. Treat unknown
+  // symbolic sizes as potentially affected. See #206817.
+  const auto* query_dprops =
+      at::cuda::getDeviceProperties(params.query.get_device());
+  if (head_dim_limit == 256 && (query_dprops->major == 10 &&
+      (query_dprops->minor == 0 ||
+       query_dprops->minor == 3)) &&
+      params.attn_mask.has_value() &&
+      params.query.requires_grad() && at::GradMode::is_enabled() &&
+      TORCH_GUARD_OR_TRUE(d_qk.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(d_v.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_ge(2)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_lt(128))) {
+    if (debug) {
+      TORCH_WARN(
+          "cuDNN SDPA on SM100/103 can produce NaNs in the query gradient with "
+          "an attention mask, head dimensions of 256, and fewer than 128 keys.");
+    }
+    return false;
+  }
   if (!(TORCH_GUARD_OR_FALSE((d_qk % 8).sym_eq(0)) &&
         TORCH_GUARD_OR_FALSE((d_v % 8).sym_eq(0)))) {
     if (debug) {
@@ -832,9 +853,14 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
       return false;
     }
   }
-  if (!TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
+  // cuDNN >= 9.14.0 supports s_k == 1 in forward only; backward still fails (see #138529).
+  if ((input_requires_grad(params) || cudnn_version < 91400) &&
+      !TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
     if (debug) {
-      TORCH_WARN_ONCE("cudnn SDPA does not support key/value sequence length 1.");
+      TORCH_WARN(
+          "cudnn SDPA does not support key/value sequence length 1 ",
+          cudnn_version < 91400 ? "with cuDNN < 9.14.0."
+                                : "with gradients enabled.");
     }
     return false;
   }
@@ -1290,16 +1316,20 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
   }
   if (has_only_dense_inputs(params)) {
 #ifdef USE_ROCM
-    constexpr bool supports_gqa = false;
-    constexpr bool supports_mqa = false;
+    // AOTriton infers Hq/Hk from the tensors; the CK backend requires Hq == Hk.
+    const bool is_ck =
+        at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
+    const auto check_num_heads = is_ck
+        ? check_batch_size_and_num_heads_dense<false, true, false>
+        : check_batch_size_and_num_heads_dense<true, true, true>;
 #else
-    constexpr bool supports_gqa = true;
-    constexpr bool supports_mqa = true;
+    const auto check_num_heads =
+        check_batch_size_and_num_heads_dense<true, true, true>;
 #endif
-    constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
+    const auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim=*/>,
-        check_batch_size_and_num_heads_dense<supports_gqa, true, supports_mqa>,
+        check_num_heads,
         check_data_ptr_alignment_mem_efficient});
     for (auto& constraint : dense_constraints) {
       if (!constraint(params, debug)) {

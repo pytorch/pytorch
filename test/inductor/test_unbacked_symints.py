@@ -1192,6 +1192,69 @@ class TestUnbackedSymints(InductorTestCase):
                 side_effect=AssertionError("unexpected optimization hint"),
             ):
                 self.assertTrue(layout.is_stride_ordered([2, 1, 0]))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    @parametrize("dimension_multiplier", (False, True))
+    def test_stride_ordered_zero_capable_multiplier_needs_layout_context(
+        self, device, dimension_multiplier
+    ):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint().node.expr
+        sizevars = SizeVarAllocator(shape_env)
+        layout = ir.FixedLayout(
+            torch.device(device),
+            torch.float32,
+            size=[seq if dimension_multiplier else 2, 8, 16],
+            stride=[256 * seq, 256, 1],
+        )
+        with (
+            V.set_graph_handler(mock.Mock(sizevars=sizevars)),
+            mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ),
+        ):
+            self.assertEqual(layout.is_stride_ordered([2, 1, 0]), dimension_multiplier)
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(256 * seq, 256))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    @parametrize("dimension_multiplier", (False, True))
+    def test_stride_ordered_derived_multiple_uses_layout_context(
+        self, device, dimension_multiplier
+    ):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        start = shape_env.create_unbacked_symint().node.expr
+        count = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(start, 2, 2046)
+        shape_env.constrain_symbol_range(count, 0, 2046)
+        inner = 2048 - start
+        outer = sympy.expand(count * inner)
+        sizevars = SizeVarAllocator(shape_env)
+        layout = ir.FixedLayout(
+            torch.device(device),
+            torch.float32,
+            size=[count if dimension_multiplier else 2, 2],
+            stride=[outer, inner],
+        )
+        with (
+            V.set_graph_handler(mock.Mock(sizevars=sizevars)),
+            mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ),
+        ):
+            self.assertEqual(layout.is_stride_ordered([1, 0]), dimension_multiplier)
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(outer, inner))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
 
     def test_stride_ordered_rejects_unproved_unbacked_layout(self, device):
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -1408,6 +1471,7 @@ class TestUnbackedSymints(InductorTestCase):
         fallback_sizevars = mock.Mock()
         fallback_sizevars.guard_or_false.return_value = False
         fallback_sizevars.statically_known_multiple_of.return_value = False
+        fallback_sizevars.statically_known_gt.return_value = True
         graph = mock.Mock(sizevars=fallback_sizevars)
         with V.set_graph_handler(graph):
             self.assertFalse(ir.Layout._stride_expr_ge_or_false(left, right))
@@ -1484,6 +1548,7 @@ class TestUnbackedSymints(InductorTestCase):
             torch._dynamo.decorators.mark_unbacked(x, 0)
             self.assertEqual(compiled(x), fn(x))
 
+    @dynamo_config.patch(error_on_recompile=True)
     def test_reshape_indexer_unbacked_total_size_fixes_value(self, device):
         # Reshape [4*u0, 32, 4096] -> [128, 4096]
         def fn(x):
@@ -1497,7 +1562,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         bad = torch.randn(2, 32, 4608, device=device)
         torch._dynamo.decorators.mark_unbacked(bad, 0)
-        with self.assertRaisesRegex(RuntimeError, r"Eq\(u0, 1\)"):
+        with self.assertRaisesRegex(RuntimeError, r"u0 <= 1"):
             compiled(bad)
 
     def test_reshape_indexer_fallback(self, device):

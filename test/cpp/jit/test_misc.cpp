@@ -1347,6 +1347,130 @@ TEST(RecordFunctionTest, OperatorNameOverload) {
       << "Expected aten::pow.Tensor_Scalar to have been called and recorded, but it was not";
 }
 
+// at::detail::num_callback_sources may count too high, which only costs the
+// slow path, but never too low, which would skip registered callbacks.
+TEST(RecordFunctionTest, CallbackSourceCount) {
+  at::clearCallbacks();
+  auto count = [] { return at::detail::num_callback_sources.load(); };
+  auto callback = [] {
+    return at::RecordFunctionCallback(
+        [](const at::RecordFunction&) -> std::unique_ptr<at::ObserverContext> {
+          return nullptr;
+        });
+  };
+  // The exported version, for code built against older headers, agrees with
+  // the inline one.
+  auto has_step_callbacks = [](bool expected) {
+    const auto scope = at::RecordScope::FUNCTION;
+    EXPECT_EQ(at::getStepCallbacksUnlessEmpty(scope).has_value(), expected);
+    EXPECT_EQ(
+        at::getStepCallbacksUnlessEmptyInline(scope).has_value(), expected);
+  };
+  const auto base = count();
+  // Nothing else leaves callbacks registered, so anything else is drift.
+  EXPECT_EQ(base, 0);
+  has_step_callbacks(false);
+
+  // One per global callback.
+  auto g1 = at::addGlobalCallback(callback());
+  auto g2 = at::addGlobalCallback(callback());
+  EXPECT_EQ(count(), base + 2);
+  has_step_callbacks(true);
+  at::removeCallback(g1);
+  EXPECT_EQ(count(), base + 1);
+  at::removeCallback(g2);
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  // One per thread that has thread-local callbacks.
+  auto t1 = at::addThreadLocalCallback(callback());
+  auto t2 = at::addThreadLocalCallback(callback());
+  EXPECT_EQ(count(), base + 1);
+  has_step_callbacks(true);
+  at::removeCallback(t1);
+  EXPECT_EQ(count(), base + 1);
+  at::removeCallback(t2);
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  at::addGlobalCallback(callback());
+  at::addThreadLocalCallback(callback());
+  EXPECT_EQ(count(), base + 2);
+  at::clearCallbacks();
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  // A thread that exits without removing its thread-local callback.
+  std::thread([&] {
+    at::addThreadLocalCallback(callback());
+    EXPECT_EQ(count(), base + 1);
+    has_step_callbacks(true);
+  }).join();
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  // Thread-local callbacks carried to another thread, which then restores its
+  // own state. Once the main thread drops the callback, only the other
+  // thread's count keeps the counter nonzero, so if it didn't count itself,
+  // operator calls there would skip the callback.
+  static std::atomic<int> op_calls;
+  op_calls = 0;
+  auto handle = at::addThreadLocalCallback(at::RecordFunctionCallback(
+      [](const at::RecordFunction& fn) -> std::unique_ptr<at::ObserverContext> {
+        if (fn.scope() == at::RecordScope::FUNCTION) {
+          ++op_calls;
+        }
+        return nullptr;
+      }));
+  at::ThreadLocalState state;
+  at::removeCallback(handle);
+  EXPECT_EQ(count(), base);
+  std::thread([&] {
+    EXPECT_EQ(count(), base);
+    has_step_callbacks(false);
+    {
+      at::ThreadLocalStateGuard guard(state);
+      EXPECT_EQ(count(), base + 1);
+      has_step_callbacks(true);
+      at::ones({1});
+      EXPECT_GT(op_calls.load(), 0);
+    }
+    EXPECT_EQ(count(), base);
+    has_step_callbacks(false);
+    const int calls = op_calls.load();
+    at::ones({1});
+    EXPECT_EQ(op_calls.load(), calls);
+  }).join();
+  EXPECT_EQ(count(), base);
+}
+
+// A thread_local destroyed after the thread's LocalCallbackManager, as a
+// profiler's state can be at thread exit, can still remove the callbacks it
+// added.
+TEST(RecordFunctionTest, RemoveCallbackAfterLocalManagerDestroyed) {
+  at::clearCallbacks();
+  std::thread([] {
+    struct RemoveAtExit {
+      std::vector<at::CallbackHandle> handles;
+      ~RemoveAtExit() {
+        for (auto handle : handles) {
+          at::removeCallback(handle);
+        }
+      }
+    };
+    // Constructed before the LocalCallbackManager, so destroyed after it.
+    static thread_local RemoveAtExit remove_at_exit;
+    auto callback = at::RecordFunctionCallback(
+        [](const at::RecordFunction&) -> std::unique_ptr<at::ObserverContext> {
+          return nullptr;
+        });
+    remove_at_exit.handles.push_back(at::addThreadLocalCallback(callback));
+    remove_at_exit.handles.push_back(at::addGlobalCallback(callback));
+  }).join();
+  EXPECT_FALSE(at::hasGlobalCallbacks());
+  EXPECT_EQ(at::detail::num_callback_sources.load(), 0);
+}
+
 class TestThreadLocalDebugInfo : public c10::DebugInfoBase {
  public:
   int getModelId() const {
