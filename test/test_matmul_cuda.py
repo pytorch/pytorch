@@ -1585,21 +1585,21 @@ print("DONE", flush=True)
             C = f(A, B, offs)
         self.assertEqual(C, C_ref)
 
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm supported on SM90")
-    def test_grouped_gemm_2d_3d_few_rows_per_group(self, device):
-        # Few rows per group, as MoE experts get at decode, with an empty group.
-        # On SM100 the CUTLASS kernel swaps A and B. Average rows per group:
-        #   offs [1, 3, 3, 4, 6]: 6 // 5 = 1, the 256x32 tile (up to 24)
-        #   offs [0, 40, 120, 180, 260]: 260 // 5 = 52, the 256x128 tile (25 to 96)
-        dtype = torch.bfloat16
-        weight = torch.randn(5, 1024, 256, device=device, dtype=dtype)
-        for offs_list in ([1, 3, 3, 4, 6], [0, 40, 120, 180, 260]):
-            offs = torch.tensor(offs_list, device=device, dtype=torch.int32)
-            A = torch.randn(offs_list[-1], 256, device=device, dtype=dtype)
-            # B column-major (as in x @ weight.T) and row-major
-            for B in (weight.transpose(-2, -1), weight.transpose(-2, -1).contiguous()):
-                C = torch._grouped_mm(A, B, offs=offs)
-                self.assertEqual(C, self.grouped_gemm_reference(A, B, offs))
+    @dtypes(torch.bfloat16)
+    def test_grouped_gemm_2d_3d_few_rows_per_group(self, device, dtype):
+        # Few rows per group with an empty group; covers both sides of the
+        # N > 128 guard and both swap tiles in dispatch_bf16_grouped_kernel_on_tile_size.
+        for N in (128, 1024):
+            weight = torch.randn(5, N, 256, device=device, dtype=dtype)
+
+            for offs_list in ([1, 3, 3, 4, 6], [0, 40, 120, 180, 260]):
+                offs = torch.tensor(offs_list, device=device, dtype=torch.int32)
+                A = torch.randn(offs_list[-1], 256, device=device, dtype=dtype)
+
+                # B column-major (as in x @ weight.T) and row-major
+                for B in (weight.transpose(-2, -1), weight.transpose(-2, -1).contiguous()):
+                    C = torch._grouped_mm(A, B, offs=offs)
+                    self.assertEqual(C, self.grouped_gemm_reference(A, B, offs))
 
     def test_grouped_gemm_doubly_non_contiguous(self, device):
         # Verify that doubly-non-contiguous inputs (neither stride is 1)

@@ -1,11 +1,13 @@
 #pragma once
 #include <cutlass/util/packed_stride.hpp>
+#include <type_traits>
 
 namespace at::cuda::detail {
 
 using Strides = std::array<int64_t, 3>;
 
 template <
+    bool SwapAB = false,
     typename DtypeA,
     typename DtypeB,
     typename DtypeOutput,
@@ -43,8 +45,7 @@ __global__ void prepare_grouped_gemm_data(
     int64_t a_scale_stride,
     int64_t b_scale_stride,
     bool a_row_major = true,
-    bool b_row_major = false,
-    bool swap_ab = false) {
+    bool b_row_major = false) {
   int32_t tid = threadIdx.x;
   int32_t delta = 0;
   int32_t offset = 0;
@@ -139,23 +140,6 @@ __global__ void prepare_grouped_gemm_data(
       inputB_scale_ptrs[tid] = scale_B + tid * b_scale_stride;
     }
   }
-  if (swap_ab) {
-    // Swap A and B: out_g^T (N, M) = B_g^T (N, K) @ A_g^T (K, M).
-    // With few rows per group (e.g. MoE experts at decode), B's N rows then
-    // fill the tile's long side and A's few rows go to its short side.
-    // Only pointers, shapes and strides change; out^T is column-major.
-    // Scales are not swapped: only the unscaled bf16 kernel sets swap_ab.
-    DtypeA* a_ptr = A_ptrs[tid];
-    A_ptrs[tid] = reinterpret_cast<DtypeA*>(B_ptrs[tid]);
-    B_ptrs[tid] = reinterpret_cast<DtypeB*>(a_ptr);
-    problem_sizes[tid] = ProblemShape(N, M, K);
-    stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {ldb, ldb, 1});
-    stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {lda, lda, 1});
-    stride_output[tid] = cutlass::make_cute_packed_stride(
-        StrideOutput{}, {ldoutput, ldoutput, 1});
-    return;
-  }
-  problem_sizes[tid] = ProblemShape(M, N, K);
 
   // make_cute_packed_stride only replaces one of the stride elements with
   // one the provided values in the shape arguments
@@ -165,9 +149,28 @@ __global__ void prepare_grouped_gemm_data(
   // is fine for these stride construction purposes - the one that will be used
   // for replacement is correct, the other one is ignored, and we don't have to
   // branch on whether A/B are row-major
-  stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {lda, lda, 1});
-  stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {ldb, ldb, 1});
-  stride_output[tid] =
-      cutlass::make_cute_packed_stride(StrideOutput{}, {M, ldoutput, 1});
+  if constexpr (SwapAB) {
+    // out_g^T (N, M) = B_g^T (N, K) @ A_g^T (K, M), written column-major.
+    static_assert(
+        std::is_same_v<DtypeA, DtypeB>,
+        "SwapAB requires matching A and B element types");
+    CUDA_KERNEL_ASSERT(
+        scale_A == nullptr && scale_B == nullptr &&
+        "SwapAB does not swap scales\n");
+    DtypeA* a_ptr = A_ptrs[tid];
+    A_ptrs[tid] = B_ptrs[tid];
+    B_ptrs[tid] = a_ptr;
+    problem_sizes[tid] = ProblemShape(N, M, K);
+    stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {ldb, ldb, 1});
+    stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {lda, lda, 1});
+    stride_output[tid] = cutlass::make_cute_packed_stride(
+        StrideOutput{}, {ldoutput, ldoutput, 1});
+  } else {
+    problem_sizes[tid] = ProblemShape(M, N, K);
+    stride_A[tid] = cutlass::make_cute_packed_stride(StrideA{}, {lda, lda, 1});
+    stride_B[tid] = cutlass::make_cute_packed_stride(StrideB{}, {ldb, ldb, 1});
+    stride_output[tid] =
+        cutlass::make_cute_packed_stride(StrideOutput{}, {M, ldoutput, 1});
+  }
 }
 } // namespace at::cuda::detail
