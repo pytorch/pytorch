@@ -4128,6 +4128,25 @@ def forward(self, primals_1):
     return (as_strided_scatter, add_1)""",
         )
 
+    def test_input_mutation_aliases_other_input_effect_tokens(self):
+        # torch.linalg.inv runs the effectful aten::_linalg_check_errors, so the
+        # synthetic-base metadata has to keep the effect token.
+        def f(a, b, m):
+            a.add_(1)
+            return a + b + torch.linalg.inv(m).sum()
+
+        def inp_callable(req_grad):
+            base = torch.ones(4, 2, requires_grad=req_grad)
+            x = base.add(1)
+            return [base], [x[0], x[0], torch.eye(2) * 2]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+
     def test_input_mutation_aliases_other_input2(self):
         def f(a, b):
             a.add_(1)
@@ -15086,6 +15105,8 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    # Effect tokens fail under the cache, even without aliased inputs.
+    "test_input_mutation_aliases_other_input_effect_tokens",
 )
 
 
