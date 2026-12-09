@@ -32,6 +32,8 @@ if _HAS_BINDINGS:
         open_device,
         PortAttr,
         ProtectionDomain,
+        QPInfo,
+        QueuePair,
         RdmaError,
         unavailable_reason as _unavailable_reason,
         WorkCompletion,
@@ -56,6 +58,7 @@ __all__ = [
     "LinkLayer",
     "MTU",
     "PortState",
+    "QPState",
     "RdmaError",
     "WCOpcode",
     "WCStatus",
@@ -74,10 +77,22 @@ if _HAS_BINDINGS:
         "MemoryRegion",
         "PortAttr",
         "ProtectionDomain",
+        "QPInfo",
+        "QueuePair",
         "WorkCompletion",
         "get_device_list",
         "open_device",
     ]
+
+
+class QPState(IntEnum):
+    RESET = 0
+    INIT = 1
+    RTR = 2
+    RTS = 3
+    SQD = 4
+    SQE = 5
+    ERR = 6
 
 
 class MTU(IntEnum):

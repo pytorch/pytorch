@@ -75,6 +75,20 @@ struct DeviceAttr {
   uint8_t physPortCnt;
 };
 
+struct TORCH_API QPInfo {
+  uint32_t qpNum;
+  uint32_t psn;
+  uint16_t lid;
+  Gid gid;
+  uint8_t port;
+  uint8_t mtu;
+
+  static constexpr size_t kWireSize = 28;
+  static void validate(uint32_t qpNum, uint32_t psn, uint8_t port, uint8_t mtu);
+  std::string toBytes() const;
+  static QPInfo fromBytes(const std::string& data);
+};
+
 struct TORCH_API WorkCompletion {
   uint64_t wrId;
   int status;
@@ -93,6 +107,7 @@ TORCH_API std::vector<DeviceInfo> getDeviceList();
 class ProtectionDomain;
 class CompletionQueue;
 class MemoryRegion;
+class QueuePair;
 
 // Each object keeps its parent alive. close() frees the verbs object now and
 // fails while children that depend on it are still open.
@@ -152,6 +167,14 @@ class TORCH_API ProtectionDomain
       uint64_t iova,
       int fd,
       unsigned int access);
+  std::shared_ptr<QueuePair> createQp(
+      const std::shared_ptr<CompletionQueue>& sendCq,
+      const std::shared_ptr<CompletionQueue>& recvCq,
+      uint32_t maxSendWr,
+      uint32_t maxRecvWr,
+      uint32_t maxSendSge,
+      uint32_t maxRecvSge,
+      uint32_t maxInlineData);
 
   abi::ibv_pd* handle();
   abi::ibv_pd* acquireChild();
@@ -211,11 +234,42 @@ class TORCH_API CompletionQueue {
   std::vector<WorkCompletion> poll(int maxEntries);
 
   abi::ibv_cq* handle();
+  abi::ibv_cq* acquireChild();
+  void removeChild();
 
  private:
   const std::shared_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_cq* cq_;
+  std::atomic<int> children_{0};
+};
+
+class TORCH_API QueuePair {
+ public:
+  QueuePair(
+      std::shared_ptr<ProtectionDomain> pd,
+      std::shared_ptr<CompletionQueue> sendCq,
+      std::shared_ptr<CompletionQueue> recvCq,
+      abi::ibv_qp* qp);
+  ~QueuePair();
+  QueuePair(const QueuePair&) = delete;
+  QueuePair& operator=(const QueuePair&) = delete;
+
+  bool closed();
+  void close();
+  uint32_t qpNum();
+  int state();
+  QPInfo localInfo(uint8_t port, int gidIndex, uint32_t psn);
+
+ private:
+  abi::ibv_qp* checked();
+  const std::string& deviceName() const;
+
+  const std::shared_ptr<ProtectionDomain> pd_;
+  const std::shared_ptr<CompletionQueue> sendCq_;
+  const std::shared_ptr<CompletionQueue> recvCq_;
+  std::mutex mutex_;
+  abi::ibv_qp* qp_;
 };
 
 } // namespace torch::distributed::rdma

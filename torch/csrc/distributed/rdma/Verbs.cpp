@@ -211,6 +211,54 @@ bool hasDmabuf() {
   return isAvailable() && verbsLib().reg_dmabuf_mr != nullptr;
 }
 
+std::string QPInfo::toBytes() const {
+  std::string out(kWireSize, '\0');
+  auto* p = reinterpret_cast<uint8_t*>(out.data());
+  uint32_t qpn = htonl(qpNum);
+  uint32_t psnBe = htonl(psn);
+  uint16_t lidBe = htons(lid);
+  std::memcpy(p, &qpn, 4);
+  std::memcpy(p + 4, &psnBe, 4);
+  std::memcpy(p + 8, &lidBe, 2);
+  std::memcpy(p + 10, gid.data(), 16);
+  p[26] = port;
+  p[27] = mtu;
+  return out;
+}
+
+void QPInfo::validate(uint32_t qpNum, uint32_t psn, uint8_t port, uint8_t mtu) {
+  TORCH_CHECK_VALUE(qpNum <= 0xFFFFFF, "qp_num must be a 24-bit value");
+  TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(
+      mtu >= 1 && mtu <= 5, "mtu must be an ibv_mtu value from 1 to 5");
+}
+
+QPInfo QPInfo::fromBytes(const std::string& data) {
+  TORCH_CHECK_VALUE(
+      data.size() == kWireSize,
+      "QPInfo data must have ",
+      kWireSize,
+      " bytes, but it has ",
+      data.size());
+  const auto* p = reinterpret_cast<const uint8_t*>(data.data());
+  QPInfo info{};
+  uint32_t qpn = 0;
+  uint32_t psnBe = 0;
+  uint16_t lidBe = 0;
+  std::memcpy(&qpn, p, 4);
+  std::memcpy(&psnBe, p + 4, 4);
+  std::memcpy(&lidBe, p + 8, 2);
+  std::memcpy(info.gid.data(), p + 10, 16);
+  info.qpNum = ntohl(qpn);
+  info.psn = ntohl(psnBe);
+  info.lid = ntohs(lidBe);
+  info.port = p[26];
+  info.mtu = p[27];
+  validate(info.qpNum, info.psn, info.port, info.mtu);
+  return info;
+}
+
 std::string WorkCompletion::statusStr() const {
   const char* s = verbs().wc_status_str(status);
   return s ? s : "unknown";
@@ -476,7 +524,7 @@ void ProtectionDomain::close() {
       context_->name(),
       ": cannot close the protection domain because ",
       open,
-      " memory regions that use it are open. Close them first.");
+      " memory regions or queue pairs that use it are open. Close them first.");
   errno = 0;
   int rc = verbs().dealloc_pd(pd_);
   if (rc != 0) {
@@ -562,6 +610,73 @@ std::shared_ptr<MemoryRegion> ProtectionDomain::regDmabufMr(
   } catch (...) {
     lib.dereg_mr(mr);
     removeChild();
+    throw;
+  }
+}
+
+std::shared_ptr<QueuePair> ProtectionDomain::createQp(
+    const std::shared_ptr<CompletionQueue>& sendCq,
+    const std::shared_ptr<CompletionQueue>& recvCq,
+    uint32_t maxSendWr,
+    uint32_t maxRecvWr,
+    uint32_t maxSendSge,
+    uint32_t maxRecvSge,
+    uint32_t maxInlineData) {
+  TORCH_CHECK_VALUE(
+      sendCq && recvCq, "a queue pair needs a send and a receive CQ");
+  TORCH_CHECK_VALUE(
+      sendCq->context() == context_ && recvCq->context() == context_,
+      "the completion queues must belong to the context of the protection"
+      " domain (",
+      context_->name(),
+      ")");
+  const auto& lib = verbs();
+  abi::ibv_pd* pd = acquireChild();
+  abi::ibv_cq* sendHandle = nullptr;
+  try {
+    sendHandle = sendCq->acquireChild();
+  } catch (...) {
+    removeChild();
+    throw;
+  }
+  abi::ibv_cq* recvHandle = sendHandle;
+  if (recvCq != sendCq) {
+    try {
+      recvHandle = recvCq->acquireChild();
+    } catch (...) {
+      sendCq->removeChild();
+      removeChild();
+      throw;
+    }
+  }
+  auto releaseChildren = [&]() {
+    if (recvCq != sendCq) {
+      recvCq->removeChild();
+    }
+    sendCq->removeChild();
+    removeChild();
+  };
+  abi::ibv_qp_init_attr attr{};
+  attr.send_cq = sendHandle;
+  attr.recv_cq = recvHandle;
+  attr.qp_type = abi::IBV_QPT_RC;
+  attr.cap.max_send_wr = maxSendWr;
+  attr.cap.max_recv_wr = maxRecvWr;
+  attr.cap.max_send_sge = maxSendSge;
+  attr.cap.max_recv_sge = maxRecvSge;
+  attr.cap.max_inline_data = maxInlineData;
+  errno = 0;
+  abi::ibv_qp* qp = lib.create_qp(pd, &attr);
+  if (qp == nullptr) {
+    int err = lastErrno();
+    releaseChildren();
+    fail(context_->name(), "ibv_create_qp", err);
+  }
+  try {
+    return std::make_shared<QueuePair>(shared_from_this(), sendCq, recvCq, qp);
+  } catch (...) {
+    lib.destroy_qp(qp);
+    releaseChildren();
     throw;
   }
 }
@@ -656,6 +771,13 @@ void CompletionQueue::close() {
   if (cq_ == nullptr) {
     return;
   }
+  int open = children_.load();
+  TORCH_CHECK(
+      open == 0,
+      context_->name(),
+      ": cannot close the completion queue because ",
+      open,
+      " queue pairs that use it are open. Close them first.");
   errno = 0;
   int rc = verbs().destroy_cq(cq_);
   if (rc != 0) {
@@ -670,6 +792,18 @@ abi::ibv_cq* CompletionQueue::handle() {
   TORCH_CHECK(
       cq_ != nullptr, context_->name(), ": the completion queue is closed");
   return cq_;
+}
+
+abi::ibv_cq* CompletionQueue::acquireChild() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(
+      cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  children_++;
+  return cq_;
+}
+
+void CompletionQueue::removeChild() {
+  children_--;
 }
 
 int CompletionQueue::cqe() {
@@ -709,6 +843,103 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
          w.wc_flags});
   }
   return out;
+}
+
+QueuePair::QueuePair(
+    std::shared_ptr<ProtectionDomain> pd,
+    std::shared_ptr<CompletionQueue> sendCq,
+    std::shared_ptr<CompletionQueue> recvCq,
+    abi::ibv_qp* qp)
+    : pd_(std::move(pd)),
+      sendCq_(std::move(sendCq)),
+      recvCq_(std::move(recvCq)),
+      qp_(qp) {}
+
+QueuePair::~QueuePair() {
+  if (qp_ != nullptr) {
+    errno = 0;
+    int rc = verbsLib().destroy_qp(qp_);
+    if (rc != 0) {
+      LOG(WARNING) << deviceName() << ": ibv_destroy_qp failed: "
+                   << c10::utils::str_error(errnoOf(rc));
+    }
+    if (recvCq_ != sendCq_) {
+      recvCq_->removeChild();
+    }
+    sendCq_->removeChild();
+    pd_->removeChild();
+  }
+}
+
+const std::string& QueuePair::deviceName() const {
+  return pd_->context()->name();
+}
+
+bool QueuePair::closed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return qp_ == nullptr;
+}
+
+void QueuePair::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (qp_ == nullptr) {
+    return;
+  }
+  errno = 0;
+  int rc = verbs().destroy_qp(qp_);
+  if (rc != 0) {
+    fail(deviceName(), "ibv_destroy_qp", errnoOf(rc));
+  }
+  qp_ = nullptr;
+  if (recvCq_ != sendCq_) {
+    recvCq_->removeChild();
+  }
+  sendCq_->removeChild();
+  pd_->removeChild();
+}
+
+abi::ibv_qp* QueuePair::checked() {
+  TORCH_CHECK(qp_ != nullptr, deviceName(), ": the queue pair is closed");
+  return qp_;
+}
+
+uint32_t QueuePair::qpNum() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return checked()->qp_num;
+}
+
+int QueuePair::state() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  abi::ibv_qp_attr attr{};
+  abi::ibv_qp_init_attr init{};
+  errno = 0;
+  int rc = verbs().query_qp(checked(), &attr, abi::IBV_QP_STATE, &init);
+  if (rc != 0) {
+    fail(deviceName(), "ibv_query_qp", errnoOf(rc));
+  }
+  return attr.qp_state;
+}
+
+QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  auto& context = pd_->context();
+  PortAttr attr = context->queryPort(port);
+  TORCH_CHECK(
+      attr.activeMtu >= 1 && attr.activeMtu <= 5,
+      deviceName(),
+      ": port ",
+      static_cast<int>(port),
+      " has invalid active_mtu ",
+      attr.activeMtu);
+  QPInfo info{};
+  info.qpNum = qpNum();
+  info.psn = psn;
+  info.lid = attr.lid;
+  info.gid = context->queryGid(port, gidIndex);
+  info.port = port;
+  info.mtu = static_cast<uint8_t>(attr.activeMtu);
+  return info;
 }
 
 } // namespace torch::distributed::rdma
