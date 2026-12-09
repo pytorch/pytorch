@@ -16,9 +16,10 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
 )
-from torch.testing._internal.distributed._shard.sharded_tensor import TEST_GPU_NUM
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorContinuousTestBase,
+from torch.testing._internal.distributed._shard.sharded_tensor import (
+    ShardedTensorTestBase,
+    TEST_GPU_NUM,
+    with_comms,
 )
 
 
@@ -101,10 +102,11 @@ class CustomSharder(Sharder):
         )
 
 
-class TestCustomSharder(DTensorContinuousTestBase):
+class TestCustomSharder(ShardedTensorTestBase):
     world_size = TEST_GPU_NUM
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_custom_sharder(self, device):
         device_type = torch.device(device).type
@@ -155,6 +157,7 @@ class TestCustomSharder(DTensorContinuousTestBase):
 
         self.assertEqual(local_output, sharded_output)
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_custom_sharder_errors(self, device):
         device_type = torch.device(device).type
