@@ -555,6 +555,9 @@ class TestShardingSpec(TestCase):
             validate_non_overlapping_shards_metadata(shards)
 
     def test_custom_sharding_spec(self):
+        # Metadata-only: placements are parsed into remote devices but never
+        # resolved to a real device, so CPU placements are sufficient and this
+        # test does not need an accelerator.
         ranks = [
             "rank:0/cpu:0",
             "rank:1/cpu:1",
