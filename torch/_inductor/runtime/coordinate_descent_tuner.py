@@ -17,7 +17,12 @@ from .hints import (
     TRITON_MAX_BLOCK,
     TRITON_MAX_TENSOR_NUMEL,
 )
-from .runtime_utils import get_max_y_grid, red_text, triton_config_to_hashable
+from .runtime_utils import (
+    get_max_y_grid,
+    next_power_of_2,
+    red_text,
+    triton_config_to_hashable,
+)
 from .tiling import (
     block_to_prefix,
     get_max_block,
@@ -102,7 +107,21 @@ class CoordescTuner:
     def get_config_max(self, prefix: str) -> int:
         max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
         size_hint = self.size_hints.get(prefix) if self.size_hints is not None else None
-        return min(max_block, size_hint) if size_hint is not None else max_block
+        if size_hint is None:
+            return max_block
+
+        # A dynamic xnumel's hint is one sample size: cap a 1D kernel's XBLOCK at the
+        # xnumel's upper bound instead.
+        is_dynamic_1d_xblock = (
+            prefix == "x"
+            and self.size_hints is not None
+            and len(self.size_hints) == 1
+            and self.inductor_meta.get("dynamic_xnumel", False)
+        )
+        if is_dynamic_1d_xblock:
+            xnumel_upper_bound = self.inductor_meta.get("xnumel_upper_bound", max_block)
+            size_hint = max(size_hint, next_power_of_2(xnumel_upper_bound))
+        return min(max_block, size_hint)
 
     def get_warpsmax(self):
         # Avoid querying device directly if device properties are populated in inductor_meta

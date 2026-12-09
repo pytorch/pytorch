@@ -130,6 +130,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import skipIfXpu
 from torch.testing._internal.inductor_utils import (
+    dynamic_1d_pointwise_skips_autotune,
     get_func_call,
     get_kernel_launch,
     GPU_TYPE,
@@ -5751,7 +5752,9 @@ class TestMaxAutotuneRemoteCache(TestCase):
                 torch.compile(mm, dynamic=dynamic)(a, b)
                 reset()
             global_stats.report()
-            self.assertEqual(global_stats.autotune_remote, Stats(2, 3, 2))
+            skips_autotune = dynamic_1d_pointwise_skips_autotune(GPU_TYPE, dynamic)
+            expected = Stats(0, 0, 0) if skips_autotune else Stats(2, 3, 2)
+            self.assertEqual(global_stats.autotune_remote, expected)
 
 
 class _TestTritonTemplateCaller(TritonTemplateCaller):

@@ -11,6 +11,7 @@ import unittest
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -59,6 +60,7 @@ from torch.testing._internal.triton_utils import (
     requires_xpu_and_triton,
 )
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._triton import has_triton_package
 
 
 aten = torch.ops.aten
@@ -3324,6 +3326,53 @@ class ComboKernelTestsMaxAutotune(TestCase):
                     expected_groups,
                     lambda msg: f"{msg}\n{desc}: expected {expected_groups} group(s), got {len(groups)}",
                 )
+
+    @unittest.skipUnless(has_triton_package(), "requires triton")
+    def test_subkernel_fingerprint_splits_groups(self):
+        """A static and a dynamic 1D pointwise sub-kernel with the same size hint get
+        different configs, so they tune in separate groups.
+        """
+        from torch._inductor.runtime.hints import DeviceProperties, InductorMeta
+        from torch._inductor.runtime.triton_heuristics import (
+            _handle_combo_kernel_per_subkernel_blocks,
+        )
+
+        combo_meta: dict[str, Any] = {
+            "num_kernels": 2,
+            "autotune_grouping": True,
+            "block_arg_names": ("XBLOCK_0", "XBLOCK_1"),
+        }
+        for i in range(2):
+            combo_meta[f"heuristic_{i}"] = "pointwise"
+            combo_meta[f"size_hints_{i}"] = {"x": 16384}
+            combo_meta[f"tile_hint_{i}"] = "TileHint.DEFAULT"
+            combo_meta[f"inductor_meta_{i}"] = {
+                "num_load": 1,
+                "num_store": 1,
+                "num_reduction": 0,
+                "autotune_hints": (),
+                "no_x_dim": False,
+            }
+        combo_meta["inductor_meta_1"]["dynamic_xnumel"] = True
+        inductor_meta: InductorMeta = {
+            "combo_grid_meta": combo_meta,
+            "autotune_pointwise": True,
+        }
+        device = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+
+        _handle_combo_kernel_per_subkernel_blocks(
+            {"x": 16384}, inductor_meta, triton_meta={"device": device}
+        )
+
+        groups = {
+            tuple(group["member_indices"]): [
+                (cfg.kwargs["XBLOCK"], cfg.num_warps) for cfg in group["configs"]
+            ]
+            for group in inductor_meta["combo_tuning_groups"]
+        }
+        self.assertEqual(groups, {(0,): [(256, 4), (128, 4)], (1,): [(1024, 4)]})
 
     @requires_gpu_and_triton
     @parametrize("per_subkernel", [True, False])

@@ -149,6 +149,26 @@ class TestCoordinateDescentTuner(TestCase):
         neighbors = tuner.get_neighbour_configs(baseline, "XBLOCK")
         self.assertCountEqual([c.kwargs["XBLOCK"] for c in neighbors], [8, 32])
 
+    def test_dynamic_xnumel_config_max(self):
+        def config_max(size_hints, **inductor_meta):
+            tuner = CoordescTuner(size_hints=size_hints, inductor_meta=inductor_meta)
+            return tuner.get_config_max("x")
+
+        # Only a 1D kernel with a dynamic xnumel lets XBLOCK grow past the hint,
+        # up to the xnumel's upper bound.
+        self.assertEqual(config_max({"x": 64}, dynamic_xnumel=False), 64)
+        self.assertEqual(
+            config_max({"x": 64}, dynamic_xnumel=True), TRITON_MAX_BLOCK["X"]
+        )
+        self.assertEqual(
+            config_max({"x": 64}, dynamic_xnumel=True, xnumel_upper_bound=200), 256
+        )
+        self.assertEqual(config_max({"x": 64, "y": 64}, dynamic_xnumel=True), 64)
+        # Missing "x" size hint must fall back to max_block rather than crashing.
+        self.assertEqual(
+            config_max({"r0_": 64}, dynamic_xnumel=True), TRITON_MAX_BLOCK["X"]
+        )
+
     def test_y_grid_overflow_without_z(self):
         tuner = CoordescTuner(size_hints={"x": 16, "y": 65536})
         self.assertTrue(

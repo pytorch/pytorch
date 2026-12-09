@@ -179,11 +179,16 @@ class DeterministicTest(TestCase):
     )
     def test_pointwise_config_numerics(self, deterministic, fp_fusion):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
-        def fn(x, buf):
-            return x / x.shape[0] * 0.01 + buf * 0.99
+        def fn(x, buf, n):
+            return x / n * 0.01 + buf * 0.99
 
-        x = torch.randn(16384, device=GPU_TYPE)
-        buf = torch.randn(16384, device=GPU_TYPE)
+        # The odd xnumel masks the loads and the dynamic n keeps the divide: both are
+        # needed for the two configs to differ. x is static because a dynamic 1D
+        # kernel gets one config.
+        x = torch.randn(16383, device=GPU_TYPE)
+        buf = torch.randn(16383, device=GPU_TYPE)
+        torch._dynamo.mark_static(x)
+        torch._dynamo.mark_static(buf)
         xblocks, outs = [], []
         # Force opposite timing winners (smallest vs largest XBLOCK).
         for prefer_small in (True, False):
@@ -205,7 +210,7 @@ class DeterministicTest(TestCase):
                 fresh_cache(),
                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
             ):
-                outs.append(torch.compile(fn, dynamic=True)(x, buf))
+                outs.append(torch.compile(fn, dynamic=True)(x, buf, 16383))
             xblocks.append(min(seen) if prefer_small else max(seen))
 
         self.assertNotEqual(xblocks[0], xblocks[1])
