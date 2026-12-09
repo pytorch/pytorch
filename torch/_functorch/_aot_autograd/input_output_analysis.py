@@ -48,6 +48,7 @@ from .schemas import (
     GraphSignature,
     InputAliasInfo,
     MemoryFormatMeta,
+    MutationType,
     OutputAliasInfo,
     OutputType,
     ViewAndMutationMeta,
@@ -174,6 +175,7 @@ def remove_dupe_metadata(
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 view_meta_sequence=o.view_meta_sequence,
+                replay_under_no_grad=o.replay_under_no_grad,
             )
             for o in m.output_info
         ],
@@ -246,9 +248,16 @@ def create_synthetic_base_metadata(
             else m.input_info[outer_indices[0]].mutates_metadata
         )
         requires_grad = any(m.input_info[x].requires_grad for x in outer_indices)
-        mutations_under_no_grad_or_inference_mode = all(
-            m.input_info[x].mutations_under_no_grad_or_inference_mode
-            for x in outer_indices
+        mutations_under_no_grad_or_inference_mode = (
+            all(
+                m.input_info[x].mutations_under_no_grad_or_inference_mode
+                for x in outer_indices
+                if m.input_info[x].mutates_data
+            )
+            if len(outer_indices) > 1
+            else m.input_info[
+                outer_indices[0]
+            ].mutations_under_no_grad_or_inference_mode
         )
 
         mutation_inductor_storage_resize = all(
@@ -342,7 +351,15 @@ def create_synthetic_base_metadata(
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 view_meta_sequence=o.view_meta_sequence,
+                replay_under_no_grad=o.replay_under_no_grad,
             )
+        )
+
+    def is_out_graph_data_mutating_grad_input(info) -> bool:
+        return (
+            info.mutation_type == MutationType.MUTATED_OUT_GRAPH
+            and info.mutates_data
+            and info.requires_grad
         )
 
     inner_mutated_tangents_and_memory_formats = [
@@ -352,7 +369,7 @@ def create_synthetic_base_metadata(
             TangentAOTInput(InputMutationAOTOutput(x_desc)),
         )
         for inner_idx, (x, x_desc) in enumerate(zip(inner_args, inner_args_desc))
-        if input_infos[inner_idx].mutates_data and input_infos[inner_idx].requires_grad
+        if is_out_graph_data_mutating_grad_input(input_infos[inner_idx])
     ]
     inner_mutated_tangents = [
         x[0][0] for x in inner_mutated_tangents_and_memory_formats
@@ -365,13 +382,21 @@ def create_synthetic_base_metadata(
     ]
 
     output_info = existing_output_infos + input_metadata_output_info
-    # Regenerate traced tangents to include mutated inputs including synthetic bases
+
+    num_outer_mutated_tangents = len(
+        [info for info in m.input_info if is_out_graph_data_mutating_grad_input(info)]
+    )
+
+    # The leading entries of ``m.traced_tangents`` are the tangents of the
+    # outer inputs that are MUTATED_OUT_GRAPH, mutate data, and require grad.
+    # The synthetic base contributes one inner tangent, so slice the original
+    # tangents by the outer count rather than the inner count.
     traced_tangents = (
-        inner_mutated_tangents + m.traced_tangents[len(inner_mutated_tangents) :]
+        inner_mutated_tangents + m.traced_tangents[num_outer_mutated_tangents:]
     )
     traced_tangents_descs = (
         inner_mutated_tangents_descs
-        + m.traced_tangents_descs[len(inner_mutated_tangents) :]
+        + m.traced_tangents_descs[num_outer_mutated_tangents:]
     )
     if m.subclass_tangent_meta is None:
         raise AssertionError("m.subclass_tangent_meta must not be None")
@@ -379,7 +404,7 @@ def create_synthetic_base_metadata(
         # pyrefly: ignore[bad-argument-type]
         PlainTensorMeta(0, memory_format=x)
         for x in inner_mutated_tangents_memory_formats
-    ] + m.subclass_tangent_meta[len(inner_mutated_tangents) :]
+    ] + m.subclass_tangent_meta[num_outer_mutated_tangents:]
 
     return (
         ViewAndMutationMeta(
