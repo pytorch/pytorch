@@ -20,9 +20,6 @@ from torch.testing._internal.distributed._shard.sharded_tensor import (
     TEST_GPU_NUM,
     with_comms,
 )
-from torch.testing._internal.distributed._shard.sharded_tensor._test_ops_common import (
-    generate_chunk_sharding_specs_for_test,
-)
 from torch.testing._internal.distributed._shard.test_common import SimpleMegatronLM
 
 
@@ -71,7 +68,10 @@ class TestShardingPlan(ShardedTensorTestBase):
     @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_sharding_plan_errors(self, device):
         device_type = torch.device(device).type
-        rowwise_sharding_spec = generate_chunk_sharding_specs_for_test(1)[0]
+        rowwise_sharding_spec = ChunkShardingSpec(
+            dim=1,
+            placements=[f"rank:{i}/{device_type}:{i}" for i in range(TEST_GPU_NUM)],
+        )
         sharding_plan_wrong_plan = ShardingPlan(
             plan={
                 "fc1.weight": torch.randn(3, 4),
