@@ -390,6 +390,31 @@ class TestFullyShardMemory(FSDPTestContinuous):
             },
             functools.partial(self._test_sharded_grads_on_current_stream, meshes),
         )
+        # A single-rank FSDP group with an all-reduce hook reduces into the
+        # packed input on the current stream, so its gradients are there even
+        # with the option off. An accumulating backward holds them with the
+        # all-reduce buffer and keeps the reduce-scatter event.
+        model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16)).to(device_type)
+        for module in (*model, model):
+            fully_shard(module, mesh=meshes["hsdp_2x1"]["shard"])
+        model.set_reduce_buffers_in_current_stream(False)
+        for layer in model:
+            layer.set_all_reduce_hook(lambda tensor: None)
+        model(torch.randn(4, 16, device=device_type)).sum().backward()
+        model.set_manual_backward_finalization(True)
+        model(torch.randn(4, 16, device=device_type)).sum().backward()
+        # Manual finalization defers the first layer's reduction
+        group = model[1]._get_fsdp_state()._fsdp_param_groups[0]
+        state = group._all_reduce_state
+        self.assertEqual(state.allocation_stream, torch.cuda.current_stream())
+        held_ptrs = {b.untyped_storage().data_ptr() for b in state.all_reduce_input}
+        for fsdp_param in group.fsdp_params:
+            grad = fsdp_param.sharded_param.grad.to_local()
+            self.assertIn(grad.untyped_storage().data_ptr(), held_ptrs)
+        (rs_state,) = model._get_fsdp_state()._comm_ctx.reduce_scatter_states
+        self.assertIs(rs_state.param_group, group)
+        self.assertIsNot(rs_state.event, group._post_reduce_event)
+        model.finalize_backward()
 
     def _test_sharded_grads_on_current_stream(
         self,
@@ -427,6 +452,9 @@ class TestFullyShardMemory(FSDPTestContinuous):
             fully_shard(layer, **fsdp_kwargs)
         fully_shard(model, **fsdp_kwargs)
         model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
+        # Keep the reduce-scatter state of every group for the check after the
+        # third backward. Root lazy init reads this value.
+        model.set_reduce_scatter_max_input_buffers(len(model))
         if all_reduce_hook:
             for layer in model:
                 layer.set_all_reduce_hook(lambda tensor: None)
@@ -514,7 +542,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             comm_ctx = model._get_fsdp_state()._comm_ctx
             states = [
                 (state.param_group, state.buffers)
-                for state in comm_ctx.reduce_scatter_states
+                for state in reversed(comm_ctx.reduce_scatter_states)
             ]
         else:
             states = [
@@ -522,7 +550,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 for group in groups
                 if group._all_reduce_state is not None
             ]
-        self.assertTrue(states)
+        self.assertEqual([group for group, _ in states], groups[1:])
         for group, buffers in states:
             if isinstance(buffers, torch.Tensor):
                 buffers = [buffers]
