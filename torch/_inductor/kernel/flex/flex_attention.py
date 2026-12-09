@@ -1197,8 +1197,13 @@ def flex_attention_backward(*args, **kwargs):
         score_mod_other_buffers=score_mod_other_buffers,
     ):
         needs_block_mask = not is_trivial_mask_graph(mask_graph.graph_module)
+        # Defensive: the FLASH backward's LSE stride handling is unverified, so give
+        # it dense LSE and dLSE buffers like the forward produces.
+        logsumexp = cast(TensorBox, ExternKernel.require_contiguous(logsumexp))
         if grad_logsumexp is not None:
-            (grad_logsumexp,) = maybe_realize([grad_logsumexp])
+            grad_logsumexp = cast(
+                TensorBox, ExternKernel.require_contiguous(grad_logsumexp)
+            )
 
         score_is_trivial = is_trivial_score_graph(fw_graph.graph_module)
         return create_flex_flash_attention_backward_kernel(
