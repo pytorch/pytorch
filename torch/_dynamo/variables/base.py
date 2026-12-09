@@ -35,6 +35,7 @@ from torch._C._dynamo import (
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
 from .._source_range_format import format_source_range
@@ -2407,6 +2408,20 @@ class VariableTracker(metaclass=VariableTrackerMeta):
 
     def reconstruct(self, codegen: PyCodegen) -> None:
         raise NotImplementedError
+
+    def can_reconstruct(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        """Classify reconstruction of the value without its source."""
+        # Keep negative proofs aligned with reconstruct and PyCodegen's special routes.
+        if isinstance(self.mutation_type, AttributeMutationNew):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            type(self).reconstruct is VariableTracker.reconstruct
+            and type(self).as_python_constant is VariableTracker.as_python_constant
+        ):
+            return ReconstructionStatus.IMPOSSIBLE
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen: PyCodegen) -> str:
         raise NotImplementedError(f"reconstruct_pycode not implemented for {self}")
