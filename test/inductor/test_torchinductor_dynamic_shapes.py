@@ -1149,9 +1149,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
         recompile, correct results, and no 2**31 guard. To reach both kernels with small
         inputs, the int32 limit is lowered from 2**31 to 64K elements (the generated
         check becomes `size <= 65536`). cooperative=True repeats this with cooperative
-        reductions, each of whose two kernels allocates its own scratch workspace in its
-        branch. Its shapes keep rows
-        <= the example's 8: a cooperative kernel launches rows * RSPLIT co-resident
+        reductions, whose int32 kernel's scratch workspace is allocated before the
+        `if`, as with the flag off, and the int64 kernel's in its branch. Its shapes
+        keep rows <= the example's 8: a cooperative kernel launches rows * RSPLIT co-resident
         blocks, with RSPLIT picked from the row hint."""
 
         def fn(x):
@@ -1295,13 +1295,15 @@ class TestInductorDynamic(DynamicShapesTestCase):
             self.assertIn(f"[Provenance debug handles] {name}:", code)
 
     @onlyAccelerator
-    def test_dual_index_dtype_same_buffers(self, device):
+    @parametrize("persistent_version", ["int32", "int64"])
+    def test_dual_index_dtype_same_buffers(self, device, persistent_version):
         """The int32 and int64 kernels can make different reduction choices, forced
-        here: only the kernel built with the example's hints may be persistent. The
-        looped one writes y to memory and reads it back after the amax; the persistent
-        one keeps y in registers. The int32 kernel does not write y, and y is only
-        allocated in the int64 branch, right before its launch, and freed right after
-        it."""
+        here: only one of them may be persistent. The looped one writes y to memory
+        and reads it back after the amax; the persistent one keeps y in registers.
+        Neither is rebuilt to write the same buffers as the other. The int32 kernel's
+        memory is planned as with the flag off: if it writes y, y is allocated before
+        the `if`; if only the int64 kernel writes y, y is only allocated in the int64
+        branch, right before its launch, and freed right after it."""
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch._inductor.codegen.triton import TritonKernel
 
@@ -1315,8 +1317,11 @@ class TestInductorDynamic(DynamicShapesTestCase):
                 rebuilt_keeping.append(keep)
             return keep
 
-        def with_example_hints_only(self):
-            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+        def only_persistent_version(self):
+            has_int64_hints = (
+                V.graph.sizevars.optimization_hint_overrides_key is not None
+            )
+            if has_int64_hints != (persistent_version == "int64"):
                 return False
             return should_use_persistent_reduction(self)
 
@@ -1331,7 +1336,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
             config.patch(dual_index_dtype_kernels=True),
             _lowered_int32_limit(),
             unittest.mock.patch.object(
-                TritonKernel, "should_use_persistent_reduction", with_example_hints_only
+                TritonKernel, "should_use_persistent_reduction", only_persistent_version
             ),
             unittest.mock.patch.object(
                 SIMDScheduling,
@@ -1347,14 +1352,15 @@ class TestInductorDynamic(DynamicShapesTestCase):
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
 
-        # Neither kernel was rebuilt to write the same buffers. The persistent int32
-        # kernel keeps y in registers; the looped int64 kernel writes y, whose buffer
-        # is only allocated in its branch, right before its launch, and freed right
-        # after it.
         self.assertFalse(rebuilt_keeping)
-        self.assertExpectedInline(
-            _dispatch_block(code),
-            """\
+        call = code[code.index("def call(") :]
+        before_if = call[: call.index(" <= ")]
+        y_before_if = "buf0 = empty_strided_cuda((s77, 512)" in before_if
+        self.assertEqual(y_before_if, persistent_version == "int64", before_if)
+        if persistent_version == "int32":
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
@@ -1364,32 +1370,48 @@ else:
     triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
     del buf0
 """,
-        )
+            )
+        else:
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+if 512*s77 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+else:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+""",
+            )
 
     @onlyAccelerator
-    def test_dual_index_dtype_workspace_in_branch(self, device):
-        """When only one version of a reduction is a cooperative reduction, only that
-        version's branch allocates the cooperative scratch workspace, right before its
-        launch, and frees it right after."""
+    @parametrize("cooperative_version", ["int32", "int64"])
+    def test_dual_index_dtype_workspace_in_branch(self, device, cooperative_version):
+        """When only one version of a reduction is a cooperative reduction, the
+        wrapper allocates its scratch workspace as follows. The int32 version's memory
+        is planned as with the flag off: its workspace is allocated before the `if`.
+        The int64 version's workspace is only allocated in its branch, right before its
+        launch, and freed right after."""
         from torch._inductor.codegen.triton import TritonKernel
 
         should_use_cooperative_reduction = TritonKernel.should_use_cooperative_reduction
 
-        def with_example_hints_only(self):
-            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+        def only_cooperative_version(self):
+            has_int64_hints = (
+                V.graph.sizevars.optimization_hint_overrides_key is not None
+            )
+            if has_int64_hints != (cooperative_version == "int64"):
                 return False
             return should_use_cooperative_reduction(self)
 
         def fn(x):
             return x.sum(-1)
 
-        def make(rows):
+        def make(shape):
             # Integer values keep the cooperative kernel's sums exact.
-            x = torch.randint(-8, 8, (rows, 512), device=device).float()
-            torch._dynamo.mark_dynamic(x, 0)
-            return x
+            return torch.randint(-8, 8, shape, device=device).float()
 
-        compiled = torch.compile(fn)
+        compiled = torch.compile(fn, dynamic=True)
         with (
             config.patch(
                 {
@@ -1401,32 +1423,48 @@ else:
             unittest.mock.patch.object(
                 TritonKernel,
                 "should_use_cooperative_reduction",
-                with_example_hints_only,
+                only_cooperative_version,
             ),
         ):
-            _, (code, *_) = run_and_get_code(compiled, make(8))
-            # Past the lowered int32 limit and below it, in both orders. The int32
-            # (cooperative) kernel only runs with rows <= the example's 8: it launches
-            # rows * RSPLIT co-resident blocks.
-            for rows in [256, 3, 256, 8]:
-                x = make(rows)
+            _, (code, *_) = run_and_get_code(compiled, make((8, 512)))
+            # Past the lowered int32 limit and below it, in both orders. Rows stay <=
+            # the example's 8: a cooperative kernel launches rows * RSPLIT co-resident
+            # blocks.
+            for shape in [(8, 16384), (3, 7), (4, 30000), (8, 512)]:
+                x = make(shape)
                 self._assert_dual_launch(compiled, fn, (x,), x.numel())
 
         call = code[code.index("def call(") :]
-        self.assertNotIn("workspace", call[: call.index(" <= ")])
-        self.assertExpectedInline(
-            _dispatch_block(code),
-            """\
-if 512*s77 <= 65536:
-    workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
+        before_if = call[: call.index(" <= ")]
+        self.assertEqual(
+            "workspace" in before_if, cooperative_version == "int32", before_if
+        )
+        if cooperative_version == "int32":
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_0.run(arg0_1, buf0, semaphores_cuda_0, workspace_0, s77, 512, stream=raw_stream0)
-    del workspace_0
+    triton_unk_fused_sum_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_sum_1.run(arg0_1, buf0, s77, 512, stream=raw_stream0)
+    triton_red_fused_sum_1.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 """,
-        )
+            )
+        else:
+            self.assertExpectedInline(
+                _dispatch_block(code),
+                """\
+if s27*s77 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_sum_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
+else:
+    workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
+    raw_stream0 = get_raw_stream(0)
+    triton_unk_fused_sum_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
+    del workspace_0
+""",
+            )
 
     @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
