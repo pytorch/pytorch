@@ -961,6 +961,7 @@ def foreach_reduce(
         )
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
+        reduce_output_data_ptr = reduce_output.untyped_storage().data_ptr()
         for fsdp_param, new_sharded_grad in zip(fsdp_params, sharded_grads):
             to_accumulate_grad = fsdp_param.sharded_param.grad is not None
             if fsdp_param.offload_to_cpu:
@@ -1002,7 +1003,7 @@ def foreach_reduce(
                 # padding copy, allocated on allocation_stream
                 views_reduce_output = (
                     new_sharded_grad.untyped_storage().data_ptr()
-                    == reduce_output.untyped_storage().data_ptr()
+                    == reduce_output_data_ptr
                 )
                 fsdp_param.sharded_grad_on_current_stream = (
                     not fsdp_param.offload_to_cpu
