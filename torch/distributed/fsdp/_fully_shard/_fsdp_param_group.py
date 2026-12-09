@@ -5,7 +5,7 @@ import contextlib
 import functools
 import logging
 from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple, NoReturn, TYPE_CHECKING
+from typing import Any, Literal, NamedTuple, TYPE_CHECKING
 from typing_extensions import TypeVarTuple
 
 import torch
@@ -21,14 +21,9 @@ from torch.distributed.fsdp._common_utils import (
 from torch.profiler import record_function
 from torch.utils.hooks import RemovableHandle
 
-from ._all_gather_layout import (
-    _PersistentBuffers,
-    AllGatherLayout,
-    DEFAULT_ALL_GATHER_LAYOUT,
-    DefaultAllGatherLayout,
-)
 from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
+    _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
     _wait_all_gather,
     AllGather,
@@ -88,6 +83,15 @@ class FSDPCommContext:
     all_gather_state: AllGatherState | None = None
     active_gradient_reduction: _GradientReductionState | None = None
 
+    def __init__(self) -> None:
+        # Post-forward order for implicit backward prefetching. Clear via
+        # clear_post_forward_order() so _forward_start_indices stays in sync.
+        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        # Indices in post_forward_order where each root forward began. Implicit
+        # backward prefetch stops at these boundaries so a microbatch never
+        # prefetches a prior forward's modules.
+        self._forward_start_indices: set[int] = set()
+
     def lazy_init(self, device: torch.device):
         self.device_handle = _get_device_handle(device.type)
         # Setting the all-gather/reduce-scatter streams to be higher priority
@@ -125,8 +129,18 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        # Post-forward order for explicit backward prefetching
-        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        self.clear_post_forward_order()
+
+    def mark_forward_start(self) -> None:
+        """Record the start index of a root forward in ``post_forward_order``."""
+        if not self.post_forward_order:
+            self._forward_start_indices.clear()
+        self._forward_start_indices.add(len(self.post_forward_order))
+
+    def clear_post_forward_order(self) -> None:
+        """Clear ``post_forward_order`` and its recorded forward boundaries."""
+        self.post_forward_order.clear()
+        self._forward_start_indices.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -267,11 +281,8 @@ class FSDPParamGroup:
 
         # - Communication and communication/computation overlap
         self.comm_ctx = FSDPCommContext()
-        self._all_gather_layout: AllGatherLayout = DEFAULT_ALL_GATHER_LAYOUT
-        # FSDP-owned buffers behind the all-gather outputs when a custom layout
-        # chose them on the first unshard, freed on reshard
-        self._all_gather_buffers: _PersistentBuffers | None = None
-        # See Note [Reduce-scatter input fn]
+        # See Note [All-gather output fn] and Note [Reduce-scatter input fn]
+        self._all_gather_output_fn: Callable = _default_all_gather_output_fn
         self._prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn
         self._reduce_scatter_param_indices: list[int] = []
         self._fsdp_params_deferring_grad_upcast: list[FSDPParam] = []
@@ -404,7 +415,6 @@ class FSDPParamGroup:
         self._register_state_dict_hooks()
 
     def set_symm_mem(self, backend: Literal["NCCL"] = "NCCL") -> None:
-        self._check_layout_comm(self._all_gather_layout, SymmMemAllGather)
         if not isinstance(self._all_gather_comm, (DefaultAllGather | SymmMemAllGather)):
             raise AssertionError(
                 "cannot call set_symm_mem() "
@@ -431,8 +441,6 @@ class FSDPParamGroup:
         Whether to (try to) use the ProcessGroup's allocate_tensor method for
         the staging buffers for collective comms.
         """
-        comm_type = ProcessGroupAllocAllGather if enable else DefaultAllGather
-        self._check_layout_comm(self._all_gather_layout, comm_type)
         if not isinstance(
             self._all_gather_comm, (DefaultAllGather | ProcessGroupAllocAllGather)
         ):
@@ -494,7 +502,6 @@ class FSDPParamGroup:
                 param_all_gather_input_dtypes=[],
                 param_all_gather_input_numels=[],
                 all_gather_input_split_sizes=[],
-                all_gather_input_outer_sizes=[],
             )
 
             return
@@ -507,7 +514,6 @@ class FSDPParamGroup:
                 *self.comm_ctx.get_all_gather_streams(async_op, self._training_state),
                 self.device,
                 self._all_gather_comm,
-                self._all_gather_layout,
             )
 
     @_disable_functorch_if_active
@@ -576,11 +582,11 @@ class FSDPParamGroup:
 
         else:
             with record_function(self._with_fqn("FSDP::all_gather_copy_out")):
-                self._all_gather_buffers = foreach_all_gather_copy_out(
+                foreach_all_gather_copy_out(
                     self._all_gather_result,
                     self.fsdp_params,
                     self._all_gather_process_group,
-                    self._all_gather_buffers,
+                    all_gather_output_fn=self._all_gather_output_fn,
                 )
 
         for fsdp_param in self.fsdp_params:
@@ -1086,41 +1092,27 @@ class FSDPParamGroup:
         self._all_reduce_state = None
 
     def _backward_prefetch(self) -> None:
-        if self._training_state == TrainingState.PRE_BACKWARD:
-            if not self._post_forward_indices:
-                # Can be cleared if running multiple `backward`s
-                return
-            curr_index = self._post_forward_indices.pop()
-            if self._num_param_groups > 1:
-                # Backward fires groups in reverse forward order:
-                # N-1, N-2, ..., 1, 0.  Index 1 is always the
-                # penultimate group regardless of N.  Prefetching here
-                # lets the next module's AG overlap with group 0's RS
-                # without holding unsharded params too long (as would
-                # happen if we prefetched from N-1).
-                if self._param_group_index != 1:
-                    return
-                # E.g. fully_shard(block, shard_placement_fn=...) creates two
-                # param groups per block (dense + moe), giving
-                # post_forward_order = [block0, block0.moe, block1, block1.moe].
-                # block1.moe walks back past block1 to prefetch block0.moe then block0.
-                curr_modules = self.modules
-                target_modules: tuple[nn.Module, ...] | None = None
-                for step in range(1, curr_index + 1):
-                    target = self.comm_ctx.post_forward_order[curr_index - step]
-                    if target.modules is curr_modules:
-                        continue
-                    if target_modules is None:
-                        target_modules = target.modules
-                    elif target.modules is not target_modules:
-                        break
-                    # Prefetch all groups of the target module in
-                    # reverse forward order (highest index first),
-                    # matching the explicit path in _pre_backward.
-                    self._prefetch_unshard(target, "backward")
-            elif curr_index > 0:
-                target = self.comm_ctx.post_forward_order[curr_index - 1]
-                self._prefetch_unshard(target, "backward")
+        if self._training_state != TrainingState.PRE_BACKWARD:
+            return
+        if not self._post_forward_indices:
+            # Can be cleared if running multiple `backward`s
+            return
+        curr_index = self._post_forward_indices.pop()
+        # FSDPState._pre_backward invokes pre_backward() for groups 0..N-1 in
+        # forward order; trigger prefetch once on the last group so every group
+        # of this module has unsharded before queuing predecessor all-gathers.
+        if self._param_group_index != self._num_param_groups - 1:
+            return
+        module_start = curr_index - self._param_group_index
+        if module_start <= 0 or module_start in self.comm_ctx._forward_start_indices:
+            return
+        order = self.comm_ctx.post_forward_order
+        prev_last = order[module_start - 1]
+        if prev_last.modules is self.modules:
+            return
+        prev_start = max(0, module_start - (prev_last._param_group_index + 1))
+        for idx in range(module_start - 1, prev_start - 1, -1):
+            self._prefetch_unshard(order[idx], "backward")
 
     @staticmethod
     def _prefetch_unshard(
@@ -1152,26 +1144,15 @@ class FSDPParamGroup:
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
             self._sharded_state = ShardedState.SHARDED
-            self._free_all_gather_buffers()
 
     def _to_sharded_post_forward(self):
         if not self.is_sharded_post_forward:
             # Check every parameter before resharding any
             for fsdp_param in self.fsdp_params:
                 fsdp_param.check_post_forward_reshard()
-            # Parameters copy their post-forward shards out of shared buffers
-            # before the group frees them
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded_post_forward()
             self._sharded_state = ShardedState.SHARDED_POST_FORWARD
-            self._free_all_gather_buffers()
-
-    def _free_all_gather_buffers(self) -> None:
-        # Every parameter's unsharded storage views the shared buffers
-        if self._all_gather_buffers is not None and not any(
-            fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
-        ):
-            self._all_gather_buffers.free()
 
     def _to_unsharded(self):
         if not self.is_unsharded:
@@ -1190,18 +1171,6 @@ class FSDPParamGroup:
     @property
     def is_unsharded(self) -> bool:
         return self._sharded_state == ShardedState.UNSHARDED
-
-    def _removed_all_gather_output_fn(self, *args: Any) -> NoReturn:
-        raise AttributeError(
-            "FSDPParamGroup._all_gather_output_fn was removed; install the copy-out "
-            "function with set_all_gather_layout(DefaultAllGatherLayout(fn)), which "
-            "calls fn(output, outputs, *, split_sizes, outer_sizes, world_size)"
-        )
-
-    # 2.15's private hook, so that using it fails instead of being ignored
-    _all_gather_output_fn = property(
-        _removed_all_gather_output_fn, _removed_all_gather_output_fn
-    )
 
     @contextlib.contextmanager
     def use_training_state(self, training_state: TrainingState):
@@ -1405,40 +1374,6 @@ class FSDPParamGroup:
                 f"{self._reduce_scatter_comm.__class__.__name__}. Keep "
                 "max_input_buffers=1 with symmetric memory, or use the default "
                 "reduce-scatter comm."
-            )
-
-    def _check_all_gather_replaceable(self) -> None:
-        # Only the layout that created a group's outputs can refill them, and a
-        # pending first all-gather adopts its layout's outputs when it completes
-        if self._all_gather_result is not None or self.is_unsharded:
-            raise RuntimeError(
-                self._with_fqn(
-                    "cannot replace the all-gather layout while an all-gather is "
-                    "pending or parameters are unsharded; reshard, or call "
-                    "reset_iter_state() after a failed unshard"
-                )
-            )
-        if any(p._keep_all_gather_output_storage for p in self.fsdp_params):
-            raise RuntimeError(
-                self._with_fqn(
-                    "cannot replace the all-gather layout after parameters adopted "
-                    "outputs from the installed custom layout"
-                )
-            )
-
-    def _check_layout_comm(self, layout: AllGatherLayout, comm_type: type) -> None:
-        # Installed comms expect the default copy-in into the output they allocate,
-        # while a custom layout packs its own input and carries its own comm
-        custom_layout = not isinstance(layout, DefaultAllGatherLayout)
-        if custom_layout and comm_type is not DefaultAllGather:
-            raise ValueError(
-                self._with_fqn(
-                    f"all-gather layout {type(layout).__name__} cannot use "
-                    f"{comm_type.__name__}: comms from set_custom_all_gather(), "
-                    "set_symm_mem_for_comm() and "
-                    "set_allocate_memory_from_process_group_for_comm() only work "
-                    "with DefaultAllGatherLayout; a custom layout carries its own comm"
-                )
             )
 
 
