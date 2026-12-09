@@ -512,6 +512,7 @@ class breakable_graph:
         self._debug_log: logging.Logger | None = None
         self._forked_stream_ids: set[int] = set()
         self._event_to_stream_id: dict[int, int] = {}
+        self._liveness_outputs: set[int] = set()
 
     def _is_capturing_stream_id(self, stream_id: int) -> bool:
         return stream_id == self._capture_stream_id
@@ -532,6 +533,10 @@ class breakable_graph:
             **self._graph_kwargs,
         )
         graph_ctx.__enter__()
+        if g._tracker is not None:
+            # With check_input_liveness, tensors from earlier segments are
+            # internal to the capture, not inputs of this segment.
+            g._tracker._internal_outputs.update(self._liveness_outputs)
         self._graph_ctx = graph_ctx
         self._current_graph = g
 
@@ -543,6 +548,8 @@ class breakable_graph:
             if graph_ctx is None or g is None:
                 raise AssertionError("expected an active CUDA graph segment")
             graph_ctx.__exit__(None, None, None)
+            if g._tracker is not None:
+                self._liveness_outputs.update(g._tracker._internal_outputs)
             if self._capture_pool is None:
                 self._capture_pool = g.pool()
         except torch.AcceleratorError as e:
@@ -638,6 +645,7 @@ class breakable_graph:
         self._failed = False
         self._event_to_stream_id.clear()
         self._forked_stream_ids.clear()
+        self._liveness_outputs = set()
         self._debug_log = None
 
     def __exit__(

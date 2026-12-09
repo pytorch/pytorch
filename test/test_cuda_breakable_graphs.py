@@ -36,7 +36,7 @@ from torch.testing._internal.two_tensor import TwoTensor
 
 
 class TestBreakableGraphAPI(TestCase):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.CUDA
 
     def test_exports(self):
         for name in breakable_graphs.__all__:
@@ -551,6 +551,28 @@ class TestBreakableCUDAGraph(TestCase):
         for call in graph_cls.call_args_list:
             self.assertEqual({k: call.kwargs[k] for k in options}, options)
 
+    def test_input_liveness_across_breaks(self, device):
+        x = torch.ones(8, device=device)
+        out = torch.empty_like(x)
+        graph = BreakableCUDAGraph()
+
+        def fn():
+            y = x * 2
+            force_no_graph()
+            out.copy_(y + 1)
+            return y.data_ptr()
+
+        with breakable_graph(graph, check_input_liveness=True):
+            y_ptr = fn()
+        segments = [g for g in graph._segments if isinstance(g, torch.cuda.CUDAGraph)]
+        # y comes from the first segment, so the second does not track it as an
+        # input that must stay alive.
+        self.assertIn(x.data_ptr(), segments[0]._tracker._external_inputs)
+        self.assertNotIn(y_ptr, segments[1]._tracker._external_inputs)
+        out.zero_()
+        graph.replay()
+        self.assertEqual(out, torch.full_like(out, 3))
+
     def test_capture_without_cuda_work(self, device):
         graph = BreakableCUDAGraph()
         with breakable_graph(graph):
@@ -644,14 +666,16 @@ class TestBreakableCUDAGraph(TestCase):
             return real_graph(*args, **kwargs) if len(calls) == 1 else failing
 
         graph = BreakableCUDAGraph()
+        stream = torch.cuda.Stream()
         with patch.object(torch.cuda, "graph", side_effect=make):
             with self.assertRaisesRegex(RuntimeError, "failed entry"):
-                with breakable_graph(graph, stream=torch.cuda.Stream()):
+                with breakable_graph(graph, stream=stream):
                     x.add_(1)
                     force_no_graph()
         self.assertEqual(len(calls), 2)
         self.assertFalse(is_in_breakable_graph())
-        self.assertNotCapturing()
+        with torch.cuda.stream(stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
         self.assertEqual(breakable_graphs._active_captures, set())
         with self.assertRaisesRegex(RuntimeError, "replay"):
             graph.replay()
@@ -1002,9 +1026,11 @@ class TestBreakableCUDAGraph(TestCase):
             try:
                 with torch.cuda.stream(stream):
                     graph.capture_begin(capture_error_mode="thread_local")
-                    y.add_(1)
-                    eager(y)
-                    graph.capture_end()
+                    try:
+                        y.add_(1)
+                        eager(y)
+                    finally:
+                        graph.capture_end()
             except Exception as e:
                 errors.append(e)
 
@@ -1012,7 +1038,8 @@ class TestBreakableCUDAGraph(TestCase):
         with breakable_graph(BreakableCUDAGraph(), capture_error_mode="thread_local"):
             x.add_(1)
             thread = threading.Thread(
-                target=plain_capture, args=(plain, torch.cuda.Stream())
+                target=contextvars.Context().run,
+                args=(plain_capture, plain, torch.cuda.Stream()),
             )
             thread.start()
             thread.join()
