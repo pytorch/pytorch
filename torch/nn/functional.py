@@ -7939,12 +7939,15 @@ def _default_flex_gemm_backend(mat_a: Tensor) -> str:
     return "TRITON"
 
 
-def _resolve_flex_gemm_kernel_options(
-    mat_a: Tensor,
+def _call_flex_gemm(
+    gemm_op: _Any,
+    gemm_args: tuple[_Any, ...],
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
     kernel_options: FlexGemmKernelOptions | None,
     *,
+    gemm_kwargs: dict[str, _Any] | None = None,
     default_backend: str | None = None,
-) -> dict[str, _Any]:
+) -> _T_flex_gemm:
     if kernel_options is not None and not isinstance(kernel_options, dict):
         raise RuntimeError(
             f"kernel_options must be a dict, got {type(kernel_options).__name__}"
@@ -7956,9 +7959,18 @@ def _resolve_flex_gemm_kernel_options(
         resolved["backend"] = (
             default_backend
             if default_backend is not None
-            else _default_flex_gemm_backend(mat_a)
+            else _default_flex_gemm_backend(gemm_args[0])
         )
-    return resolved
+    return _cast(
+        _T_flex_gemm,
+        torch._higher_order_ops.flex_gemm(
+            gemm_op,
+            gemm_args,
+            epilogue_fn,
+            gemm_kwargs=gemm_kwargs,
+            kernel_options=resolved,
+        ),
+    )
 
 
 def flex_mm(
@@ -8021,16 +8033,7 @@ def flex_mm(
         ... )
         >>> out = fn(a, b)
     """
-    resolved = _resolve_flex_gemm_kernel_options(mat_a, kernel_options)
-    return _cast(
-        _T_flex_gemm,
-        torch._higher_order_ops.flex_gemm(
-            torch.mm,
-            (mat_a, mat_b),
-            epilogue_fn,
-            kernel_options=resolved,
-        ),
-    )
+    return _call_flex_gemm(torch.mm, (mat_a, mat_b), epilogue_fn, kernel_options)
 
 
 def flex_bmm(
@@ -8071,16 +8074,7 @@ def flex_bmm(
         Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
         returned by ``epilogue_fn``.
     """
-    resolved = _resolve_flex_gemm_kernel_options(mat_a, kernel_options)
-    return _cast(
-        _T_flex_gemm,
-        torch._higher_order_ops.flex_gemm(
-            torch.bmm,
-            (mat_a, mat_b),
-            epilogue_fn,
-            kernel_options=resolved,
-        ),
-    )
+    return _call_flex_gemm(torch.bmm, (mat_a, mat_b), epilogue_fn, kernel_options)
 
 
 def flex_scaled_mm(
@@ -8147,25 +8141,19 @@ def flex_scaled_mm(
         Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
         returned by ``epilogue_fn``.
     """
-    resolved = _resolve_flex_gemm_kernel_options(
-        mat_a, kernel_options, default_backend="QUACK"
-    )
-    gemm_kwargs: dict[str, _Any] = {
-        "scale_recipe_a": scale_recipe_a,
-        "scale_recipe_b": scale_recipe_b,
-        "swizzle_a": swizzle_a,
-        "swizzle_b": swizzle_b,
-        "output_dtype": output_dtype,
-    }
-    return _cast(
-        _T_flex_gemm,
-        torch._higher_order_ops.flex_gemm(
-            scaled_mm,
-            (mat_a, mat_b, scale_a, scale_b),
-            epilogue_fn,
-            gemm_kwargs=gemm_kwargs,
-            kernel_options=resolved,
-        ),
+    return _call_flex_gemm(
+        scaled_mm,
+        (mat_a, mat_b, scale_a, scale_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={
+            "scale_recipe_a": scale_recipe_a,
+            "scale_recipe_b": scale_recipe_b,
+            "swizzle_a": swizzle_a,
+            "swizzle_b": swizzle_b,
+            "output_dtype": output_dtype,
+        },
+        default_backend="QUACK",
     )
 
 
@@ -8210,14 +8198,10 @@ def flex_grouped_mm(
         Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
         returned by ``epilogue_fn``.
     """
-    resolved = _resolve_flex_gemm_kernel_options(mat_a, kernel_options)
-    return _cast(
-        _T_flex_gemm,
-        torch._higher_order_ops.flex_gemm(
-            grouped_mm,
-            (mat_a, mat_b),
-            epilogue_fn,
-            gemm_kwargs={"offs": offs},
-            kernel_options=resolved,
-        ),
+    return _call_flex_gemm(
+        grouped_mm,
+        (mat_a, mat_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={"offs": offs},
     )

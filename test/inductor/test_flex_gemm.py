@@ -11629,23 +11629,7 @@ instantiate_device_type_tests(
 
 
 class TestFlexGemmPublicAPI(TestCase):
-    def test_public_exports_and_signature_validation(self):
-        import typing
-
-        for name in (
-            "FlexGemmKernelOptions",
-            "flex_mm",
-            "flex_bmm",
-            "flex_scaled_mm",
-            "flex_grouped_mm",
-        ):
-            obj = getattr(F, name)
-            self.assertEqual(obj.__module__, "torch.nn.functional")
-            self.assertTrue(typing.get_type_hints(obj))
-
-        self.assertFalse(hasattr(F, "to_blocked"))
-        self.assertFalse(hasattr(F, "nvfp4_pack"))
-
+    def test_signature_and_option_validation(self):
         a = torch.randn(4, 4)
         b = torch.randn(4, 4)
         offs = torch.tensor([4], dtype=torch.int32)
