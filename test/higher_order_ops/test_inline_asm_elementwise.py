@@ -18,7 +18,10 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._higher_order_ops.inline_asm_elementwise import inline_asm_elementwise
 from torch._inductor import config, metrics
 from torch._inductor.utils import run_and_get_kernels
-from torch.testing._internal.common_cuda import evaluate_gfx_arch_within, SM70OrLater
+from torch.testing._internal.common_cuda import (
+    evaluate_gfx_arch_within,
+    PLATFORM_SUPPORTS_TRITON,
+)
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCUDA,
@@ -42,7 +45,8 @@ from torch.testing._internal.common_utils import (
 from torch.utils._triton import has_triton
 
 
-# Upstream Triton enables LLVM real-true16 for Navi3, Navi3.5, Navi4 and gfx1250.
+# Upstream Triton enables LLVM real-true16 for Navi3, Navi3.5, Navi4 and
+# gfx1250/gfx1250-strict.
 TRUE16_ARCH = (*NAVI3_ARCH, *NAVI3_5_ARCH, *NAVI4_ARCH, *MI450_ARCH)
 
 
@@ -95,6 +99,20 @@ TEST_CASES = [
         ),
         "v_add_f32 $0, $1, $2" if torch.version.hip else "add.f32 $0, $1, $2;",
         "=v, v, v" if torch.version.hip else "=f,f,f",
+        torch.float32,
+        lambda x, y: x + y,
+    ),
+    # AMDGCN routes the sum through physical v0, declared as a clobber.
+    AsmTestCase(
+        "add_f32_clobber",
+        lambda: (
+            torch.randn(100, device="cuda", dtype=torch.float32),
+            torch.randn(100, device="cuda", dtype=torch.float32),
+        ),
+        "v_add_f32 v0, $1, $2\nv_mov_b32 $0, v0"
+        if torch.version.hip
+        else "add.f32 $0, $1, $2;",
+        "=v,v,v,~{v0}" if torch.version.hip else "=f,f,f",
         torch.float32,
         lambda x, y: x + y,
     ),
@@ -332,7 +350,7 @@ TEST_CASE_NAMES = [tc.name for tc in TEST_CASES]
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
-@unittest.skipIf(not SM70OrLater, "Requires SM70+")
+@unittest.skipIf(not PLATFORM_SUPPORTS_TRITON, "Requires SM70+")
 @instantiate_parametrized_tests
 class TestInlineAsmElementwise(TestCase):
     """Parametrized tests for inline_asm_elementwise."""
@@ -631,7 +649,7 @@ class TestInlineAsmElementwiseMultipleOutputs(TestCase):
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
-@unittest.skipIf(not SM70OrLater, "Requires SM70+")
+@unittest.skipIf(not PLATFORM_SUPPORTS_TRITON, "Requires SM70+")
 class TestInlineAsmElementwiseEdgeCases(TestCase):
     """Tests for edge cases."""
 
@@ -776,7 +794,7 @@ class TestInlineAsmElementwiseEdgeCases(TestCase):
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
-@unittest.skipIf(not SM70OrLater, "Requires SM70+")
+@unittest.skipIf(not PLATFORM_SUPPORTS_TRITON, "Requires SM70+")
 @xfailIfNoAcceleratorTriton
 class TestInlineAsmPackPadding(TestCase):
     """Test that pack padding works when block size < pack."""
@@ -988,7 +1006,6 @@ def xor_words(pairs, maximum, outputs):
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
-@unittest.skipIf(not SM70OrLater, "Requires SM70+")
 @unittest.skipIf(not has_triton(), "Requires Triton")
 class TestInlineAsmConcat(TestCase):
     def setUp(self):
