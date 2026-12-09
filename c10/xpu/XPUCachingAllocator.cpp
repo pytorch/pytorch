@@ -2426,7 +2426,7 @@ static void local_raw_delete(void* ptr);
 
 class NativeCachingAllocator : public XPUAllocator {
  private:
-  alignas(hardware_destructive_interference_size) mutable std::mutex mutex;
+  alignas(hardware_destructive_interference_size) std::mutex mutex;
   ska::flat_hash_map<void*, Block*> allocated_blocks;
   c10::ApproximateClockToUnixTimeConverter clock_converter;
 
@@ -2643,29 +2643,17 @@ class NativeCachingAllocator : public XPUAllocator {
 
   std::optional<AllocationStreamInfo> allocation_stream_info(
       const void* ptr) const override {
-    if (!ptr) {
+    auto* block = ptr
+        ? const_cast<NativeCachingAllocator*>(this)->get_allocated_block(
+              const_cast<void*>(ptr))
+        : nullptr;
+    if (!block) {
       return std::nullopt;
     }
-    sycl::queue* queue = nullptr;
-    DeviceIndex device = 0;
-    CaptureId_t capture_id = 0;
-    bool private_pool = false;
-    {
-      std::scoped_lock<std::mutex> lock(mutex);
-      auto it = allocated_blocks.find(const_cast<void*>(ptr));
-      if (it == allocated_blocks.end()) {
-        return std::nullopt;
-      }
-      const Block* block = it->second;
-      queue = block->queue;
-      device = block->device;
-      capture_id = block->capture_id;
-      private_pool = block->pool->owner_PrivatePool != nullptr;
-    }
     return AllocationStreamInfo{
-        xpu::getStreamFromExternal(queue, device).unwrap(),
-        capture_id,
-        private_pool};
+        xpu::getStreamFromExternal(block->queue, block->device).unwrap(),
+        block->capture_id,
+        block->pool->owner_PrivatePool != nullptr};
   }
 
   DeviceStats getDeviceStats(DeviceIndex device) override {

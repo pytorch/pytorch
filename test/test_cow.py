@@ -27,7 +27,10 @@ TEST_CUDAMALLOCASYNC = TEST_CUDA and (
     torch.cuda.get_allocator_backend() == "cudaMallocAsync"
 )
 
-_requires_capture = skipCUDAIf(
+_requires_native_allocator = skipCUDAIf(
+    TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata"
+)
+_requires_cow_capture = skipCUDAIf(
     not TEST_CUDA_GRAPH or TEST_CUDAMALLOCASYNC,
     (
         "requires CUDA graph support"
@@ -102,7 +105,7 @@ def _capture_ancestors(stream):
 class TestCOW(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @_requires_capture
+    @_requires_native_allocator
     @deviceCountAtLeast(2)
     def test_non_current_device(self, devices):
         with torch.accelerator.device_index(torch.device(devices[0]).index):
@@ -118,7 +121,7 @@ class TestCOW(TestCase):
             self.assertEqual(x, torch.full_like(x, 2))
             self.assertEqual(y, torch.full_like(y, 3))
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     def test_readonly_sharing(self, device, captured):
         with _streams(device, 1) as (a,):
@@ -137,7 +140,7 @@ class TestCOW(TestCase):
             self.assertTrue(torch._C._is_cow_tensor(z))
             self.assertEqual(out, torch.full_like(out, 2))
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     @parametrize("pointer", [False, True])
     def test_materialize_on_another_stream(self, device, captured, pointer):
@@ -163,7 +166,7 @@ class TestCOW(TestCase):
                 self.assertEqual(y, inp + (0 if pointer else 1))
                 self.assertEqual(out, (inp + (0 if pointer else 1)) * 2)
 
-    @_requires_capture
+    @_requires_native_allocator
     @parametrize("resize_to_zero", [False, True])
     def test_resize_cow_storage(self, device, resize_to_zero):
         x = torch.ones(8, device=device)
@@ -184,7 +187,7 @@ class TestCOW(TestCase):
         self.assertEqual(z, x)
         self.assertEqual(y, torch.full_like(y, 2))
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     @parametrize("lazy_read", [False, True])
     def test_steal_waits_for_readers(self, device, captured, lazy_read):
@@ -209,7 +212,7 @@ class TestCOW(TestCase):
                 self.assertEqual(out, inp if lazy_read else inp * 2)
                 self.assertEqual(y, inp + 1)
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     @parametrize("read_before_clone", [False, True])
     @parametrize("complete", [False, True])
@@ -245,7 +248,7 @@ class TestCOW(TestCase):
                 self.assertEqual(x, inp)
                 self.assertEqual(y, inp + 1)
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     @parametrize("reuse_on_a", [False, True])
     def test_materialized_allocation_reuse(self, device, captured, reuse_on_a):
@@ -271,7 +274,7 @@ class TestCOW(TestCase):
             self.assertEqual(replacement, torch.full_like(replacement, 99))
             self.assertEqual(x, torch.ones_like(x))
 
-    @_requires_capture
+    @_requires_native_allocator
     @parametrize("complete", [False, True])
     def test_retired_allocation_is_bounded_and_released(self, device, complete):
         initial = torch.accelerator.memory_allocated(device)
@@ -295,7 +298,7 @@ class TestCOW(TestCase):
         finally:
             torch.UntypedStorage._free_weak_ref(weak_storage)
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     @parametrize("pointer", [False, True])
     def test_completed_materialization_allows_stealing(self, device, captured, pointer):
@@ -325,7 +328,7 @@ class TestCOW(TestCase):
                 self.assertEqual(x, inp + (3 if pointer else 5))
                 self.assertEqual(y, inp + 1)
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     @parametrize("steal", [False, True])
     @parametrize("op", ["const_data_ptr", "data_ptr", "neg", "zero_", "_lazy_clone"])
@@ -338,11 +341,7 @@ class TestCOW(TestCase):
                 z = y._lazy_clone()
                 alias = x.view(-1)
                 ptr = y.const_data_ptr()
-                # XPU graph capture rejects a forked stream that is never joined,
-                # whereas CUDA tolerates it; skip forking unused stream d on XPU.
-                fork_streams = (
-                    [b, c] if (not steal and self.device_type == "xpu") else [b, c, d]
-                )
+                fork_streams = [b, c, d] if steal else [b, c]
                 for stream in fork_streams:
                     stream.wait_stream(a)
                 with b:
@@ -373,7 +372,7 @@ class TestCOW(TestCase):
                 self.assertEqual(second, inp * 3)
                 self.assertEqual(y, inp + 1 if steal else torch.full_like(inp, 99))
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("captured", [False, True])
     def test_completed_references_allow_chained_clones(self, device, captured):
         with _streams(device, 1) as (a,):
@@ -403,7 +402,7 @@ class TestCOW(TestCase):
                     self.assertEqual(y, torch.full_like(y, i + 11))
                     self.assertEqual(z, torch.full_like(z, i + 21))
 
-    @_requires_capture
+    @_requires_cow_capture
     @parametrize("same_stream", [False, True])
     def test_lazy_clone_graph_input_uses_eager_copy(self, device, same_stream):
         a = torch.Stream(device=device)
@@ -428,7 +427,7 @@ class TestCOW(TestCase):
                 self.assertEqual(out, inp + 1)
         current.wait_stream(a)
 
-    @_requires_capture
+    @_requires_cow_capture
     def test_capture_boundary_errors(self, device):
         a = torch.Stream(device=device)
         x = torch.ones(1024, device=device)
@@ -462,7 +461,7 @@ class TestCOW(TestCase):
         graph.replay()
         self.assertEqual(y, torch.ones_like(y))
 
-    @_requires_capture
+    @_requires_cow_capture
     def test_graph_output_snapshot(self, device):
         with _streams(device, 1) as (a,):
             inp = torch.ones(1024, device=device)
@@ -476,7 +475,7 @@ class TestCOW(TestCase):
             self.assertEqual(snapshot, torch.full_like(snapshot, 2))
             self.assertEqual(out, torch.full_like(out, 6))
 
-    @_requires_capture
+    @_requires_cow_capture
     def test_lazy_clone_empty_tensor_in_capture(self, device):
         with _streams(device, 1) as (a,):
             with _capture(a) as graph:
@@ -493,7 +492,7 @@ class TestCOW(TestCase):
             graph.replay()
             self.assertEqual(z, torch.ones_like(z))
 
-    @_requires_capture
+    @_requires_cow_capture
     def test_unique_materialization_rejects_foreign_capture(self, device):
         with _streams(device, 2) as (a, b):
             x = torch.ones(8, device=device)
@@ -646,12 +645,12 @@ class TestCOWFallbackCudaOnly(TestCase):
 
 
 instantiate_device_type_tests(
-    TestCOW, globals(), except_for=("cpu", "mps", "hpu", "privateuse1"), allow_xpu=True
+    TestCOW, globals(), except_for=("cpu", "hpu", "privateuse1"), allow_xpu=True
 )
 instantiate_device_type_tests(
     TestCOWFallback,
     globals(),
-    except_for=("cpu", "mps", "hpu", "privateuse1"),
+    except_for=("cpu", "hpu", "privateuse1"),
     allow_xpu=True,
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
