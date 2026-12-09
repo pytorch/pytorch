@@ -161,15 +161,24 @@ void WindowAllocator::freeSegment(void* ptr) {
   inner_->raw_delete(ptr);
 }
 
-bool WindowAllocator::hasLiveSegments() const {
+std::vector<size_t> WindowAllocator::liveSegmentSizes() const {
   std::unique_lock lock(mutex_, std::try_to_lock);
-  return !lock.owns_lock() || !segments_.empty();
+  TORCH_CHECK(
+      lock.owns_lock(),
+      "Cannot reconfigure while a MemPool allocation or cleanup is in progress");
+  std::vector<size_t> sizes;
+  sizes.reserve(segments_.size());
+  for (const auto& segment : segments_) {
+    sizes.push_back(segment.size);
+  }
+  return sizes;
 }
 
-void WindowAllocator::attach(Backend& backend) {
+void WindowAllocator::attach(
+    const std::function<void(void*, size_t, bool)>& registerSegment) {
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto& segment : segments_) {
-    backend.registerSegment(segment.ptr, segment.size, symmetric_);
+    registerSegment(segment.ptr, segment.size, symmetric_);
   }
 }
 

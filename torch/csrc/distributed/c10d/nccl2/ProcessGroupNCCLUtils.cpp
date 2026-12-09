@@ -678,7 +678,7 @@ void ProcessGroupNCCL::enableCollectivesTiming() {
   event_pool_->enableTiming();
 }
 
-void ProcessGroupNCCL::attachMemoryHook() {
+void ProcessGroupNCCL::attachMemoryHook(std::chrono::milliseconds timeout) {
   NCCLCachingAllocatorHook::getInstance().registerComm(this);
   std::lock_guard<std::mutex> lock(window_allocators_mutex_);
   for (const auto& weak : windowAllocators_) {
@@ -694,7 +694,9 @@ void ProcessGroupNCCL::attachMemoryHook() {
         static_cast<int>(allocator->device()),
         " but the communicator was created on ",
         device_);
-    allocator->attach(*this);
+    allocator->attach([this, timeout](void* ptr, size_t size, bool symmetric) {
+      registerSegment(ptr, size, symmetric, timeout);
+    });
   }
 }
 
@@ -770,12 +772,17 @@ void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
   }
 }
 
-bool ProcessGroupNCCL::hasLiveSymmetricSegments() {
+std::vector<size_t> ProcessGroupNCCL::liveSymmetricSegmentSizes() {
   std::lock_guard<std::mutex> lock(window_allocators_mutex_);
-  return std::ranges::any_of(windowAllocators_, [](const auto& weak) {
+  std::vector<size_t> sizes;
+  for (const auto& weak : windowAllocators_) {
     auto allocator = weak.lock();
-    return allocator && allocator->symmetric() && allocator->hasLiveSegments();
-  });
+    if (allocator && allocator->symmetric()) {
+      const auto live = allocator->liveSegmentSizes();
+      sizes.insert(sizes.end(), live.begin(), live.end());
+    }
+  }
+  return sizes;
 }
 
 void ProcessGroupNCCL::attachWindowAllocator(
@@ -808,6 +815,14 @@ void ProcessGroupNCCL::attachWindowAllocator(
 }
 
 void ProcessGroupNCCL::registerSegment(void* ptr, size_t size, bool symmetric) {
+  registerSegment(ptr, size, symmetric, options_c10d_->timeout);
+}
+
+void ProcessGroupNCCL::registerSegment(
+    void* ptr,
+    size_t size,
+    bool symmetric,
+    std::chrono::milliseconds timeout) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   // Without a communicator, attachMemoryHook replays the registration.
   if (nccl_comm_ == nullptr) {
@@ -828,7 +843,7 @@ void ProcessGroupNCCL::registerSegment(void* ptr, size_t size, bool symmetric) {
                 .first;
   auto rollback =
       c10::make_scope_exit([&] { memoryRegistrationHandles_.erase(it); });
-  const auto rc = ensureSymmetricWindow(it);
+  const auto rc = ensureSymmetricWindow(it, timeout);
   TORCH_CHECK(
       rc != ncclInvalidUsage,
       "Cannot give segment ",
@@ -897,7 +912,8 @@ void ProcessGroupNCCL::register_address(
   if (!symm) {
     return;
   }
-  auto rc = ensureSymmetricWindow(memoryRegistrationHandles_.find(addr));
+  auto rc = ensureSymmetricWindow(
+      memoryRegistrationHandles_.find(addr), options_c10d_->timeout);
   TORCH_CHECK(
       rc != ncclInvalidUsage,
       "Cannot register segment ",
@@ -990,11 +1006,12 @@ ncclResult_t ProcessGroupNCCL::ensureSegmentWindow(const void* ptr) {
   if (it == memoryRegistrationHandles_.end()) {
     return ncclInvalidArgument;
   }
-  return ensureSymmetricWindow(it);
+  return ensureSymmetricWindow(it, options_c10d_->timeout);
 }
 
 ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
-    RegistrationMap::iterator it) {
+    RegistrationMap::iterator it,
+    std::chrono::milliseconds timeout) {
 #if defined(USE_ROCM)
   // RCCL can create host-RMA windows for ordinary HIP allocations. Enforce the
   // NCCL2 allocator contract for every path that creates a window. Return
@@ -1009,8 +1026,7 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
     return ncclSuccess;
   }
   auto win = std::make_unique<ncclWindow_t>(nullptr);
-  const auto deadline =
-      std::chrono::steady_clock::now() + options_c10d_->timeout;
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   try {
     TORCH_CHECK_WITH(
         DistBackendError,
@@ -1038,7 +1054,7 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
             DistBackendError,
             std::chrono::steady_clock::now() < deadline,
             "NCCL symmetric window registration timed out after ",
-            options_c10d_->timeout.count(),
+            timeout.count(),
             " ms");
         NCCL_CHECK(
             nccl_api_,
@@ -1062,7 +1078,7 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
     comm_state_ = CommState::ERROR;
     try {
       // Only this thread issues NCCL calls until the pending job is stopped.
-      abortCommLocked(options_c10d_->timeout);
+      abortCommLocked(timeout);
     } catch (const std::exception& e) {
       // NCCL may still write its output if abort failed. The allocator's
       // rollback also retains backing memory in that case.

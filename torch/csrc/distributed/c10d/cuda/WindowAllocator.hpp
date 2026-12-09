@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -36,11 +37,11 @@ class TORCH_CUDA_CPP_API WindowAllocator final
   c10::DeviceIndex device() const {
     return device_;
   }
-  bool hasLiveSegments() const;
+  std::vector<size_t> liveSegmentSizes() const;
   // Used by allocator hooks to exclude segments registered by this allocator.
   static bool ownsSegment(void* ptr, c10::DeviceIndex device);
   // Registers live segments when a backend creates its communicator.
-  void attach(Backend& backend);
+  void attach(const std::function<void(void*, size_t, bool)>& registerSegment);
 
  private:
   WindowAllocator(
