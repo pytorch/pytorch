@@ -305,7 +305,6 @@
       "test/inductor/test_cudagraph_trees.py",
       "test/inductor/test_custom_op_autotune.py",
       "test/inductor/test_custom_op_out_lowering.py",
-      "test/inductor/test_custom_post_grad_passes.py",
       "test/inductor/test_cutlass_backend.py",
       "test/inductor/test_cutlass_evt.py",
       "test/inductor/test_decompose_mem_bound_mm.py",
