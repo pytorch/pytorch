@@ -557,6 +557,40 @@ def _get_total_cache_entry_count(
     return torch._C._dynamo.eval_frame._get_total_cache_entry_count(code)
 
 
+def _raise_if_shapes_spec_hidden_by_wrapper(
+    spec: ShapesSpec | None, traced_callable: Any
+) -> None:
+    """Reject a spec that names parameters a decorator's wrapper hides.
+
+    ``traced_callable`` is the callable whose own frame Dynamo traces first.
+    Spec names come from its public signature, which ``inspect.signature``
+    reads through ``functools.wraps``. If a user decorator replaced it with
+    ``wrapper(*args, **kwargs)``, the traced frame has no local named after
+    those parameters, so the spec would silently not apply.
+    """
+    if spec is None or spec._params is None or not spec._params._named_args:
+        return
+    try:
+        public = inspect.signature(traced_callable)
+        traced = inspect.signature(traced_callable, follow_wrapped=False)
+    except (TypeError, ValueError):
+        return
+    hidden = sorted(
+        name
+        for name in spec._params._named_args
+        if name in public.parameters and name not in traced.parameters
+    )
+    if hidden:
+        name = getattr(traced_callable, "__qualname__", repr(traced_callable))
+        raise ValueError(
+            f"torch.compile(dynamic_shapes=...) names {hidden} as parameters of "
+            f"{name}{public}, but {name} is wrapped by a decorator, and Dynamo "
+            f"traces the wrapper{traced} instead, so the spec would not apply. "
+            "Key the spec by the wrapper's own parameters, for example "
+            "{'*args': [TensorSpec(...)]}, or compile the undecorated function."
+        )
+
+
 class OptimizedModule(torch.nn.Module):
     """
     Wraps the original nn.Module object and later patches its
@@ -641,6 +675,9 @@ class OptimizedModule(torch.nn.Module):
             )
         else:
             # Invoke hooks outside of dynamo then pickup the inner frame
+            _raise_if_shapes_spec_hidden_by_wrapper(
+                self.dynamo_ctx._dynamic_shapes, self._orig_mod.forward
+            )
             self.forward = self.dynamo_ctx(self._orig_mod.__call__)
 
         if _static_getattr(self._orig_mod, "_initialize_hook") is not None:
@@ -1237,6 +1274,8 @@ class _TorchDynamoContext:
             # call to a builtin without a frame for us to capture
             _inline_target, fn = fn, external_utils.wrap_inline(fn)
 
+        if _inline_target is None:
+            _raise_if_shapes_spec_hidden_by_wrapper(self._dynamic_shapes, fn)
         enter_exit_hooks = self.enter_exit_hooks
         if self._dynamic_shapes is not None and _inline_target is not None:
             # Dynamo checks its per-code cache before the frame callback can

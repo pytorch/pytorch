@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import functools
 import itertools
 
 import torch
@@ -2001,6 +2002,14 @@ class TestWalkSpecRaises(TestCase):
         )
 
 
+def _forwarding_decorator(f):
+    @functools.wraps(f)
+    def wrapper(*args, **kwargs):
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
 @instantiate_parametrized_tests
 class TestShapeSpecForwardingFrame(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -2100,6 +2109,40 @@ class TestShapeSpecForwardingFrame(TestCase):
             "shapes_spec declares dim 1 as static with value 3, but got 5",
         ):
             compiled(x)
+
+    @parametrize("kind", ["function", "module"])
+    def test_user_decorator_hides_named_spec_raises(self, kind):
+        def fn(x):
+            return x.sin()
+
+        class Module(torch.nn.Module):
+            @_forwarding_decorator
+            def forward(self, x):
+                return x.sin()
+
+        target = _forwarding_decorator(fn) if kind == "function" else Module()
+        with self.assertRaisesRegex(ValueError, r"names \['x'\] as parameters of"):
+            torch.compile(
+                target,
+                backend="eager",
+                dynamic_shapes={"x": TensorSpec([ShapeVar("batch"), 3])},
+            )
+
+    def test_user_decorator_with_wrapper_layout_spec(self):
+        def fn(x):
+            return x.sin()
+
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(
+            _forwarding_decorator(fn),
+            fullgraph=True,
+            backend=backend,
+            dynamic_shapes={"*args": [TensorSpec([ShapeVar("batch"), 3])]},
+        )
+        for n in (4, 6):
+            x = torch.randn(n, 3)
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(len(backend.graphs), 1)
 
     def test_nested_and_variadic_specs(self):
         @torch.no_grad()
