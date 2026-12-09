@@ -1475,13 +1475,11 @@ optimize_scatter_upon_const_tensor = (
     os.environ.get("TORCHINDUCTOR_OPTIMIZE_SCATTER_UPON_CONST_TENSOR", "1") == "1"
 )
 
-# Fold add(y, accumulating_scatter(full(0), ...)) into accumulating_scatter(y, ...),
-# replacing zero-fill + add with a single copy of y when the sum is materialized.
-# Skipped in deterministic and batch-invariant modes. Integer sums fold (exact).
-# Float sums fold only when y is bf16/fp16 cast up to fp32/fp64 (e.g. an AMP
-# gradient): each hit then rounds against |y|, which stays below y's own bf16/fp16
-# rounding while a row gets fewer than ~2**16 (bf16) or ~2**13 (fp16) hits.
-# Untouched slots keep y's -0.0.
+# Fold materialized add(y, scatter_on_zeros) into scatter(y). Skipped in deterministic
+# and batch-invariant modes. Integers always fold. Floats fold only for bf16/fp16 ->
+# fp32/fp64 upcasts: each hit adds at most one fp32 rounding of |y|. That stays below
+# y's bf16/fp16 rounding for fewer than ~2**16 (bf16) or ~2**13 (fp16) hits per row;
+# untouched slots keep y's -0.0.
 fold_add_into_scatter_on_zeros = (
     os.environ.get("TORCHINDUCTOR_FOLD_ADD_INTO_SCATTER_ON_ZEROS", "1") == "1"
 )

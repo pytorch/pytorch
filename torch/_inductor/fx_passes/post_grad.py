@@ -1279,14 +1279,22 @@ def _is_accumulating_scatter(node: torch.fx.Node) -> bool:
 def _is_scatter_on_zeros(node: torch.fx.Node) -> bool:
     if not _is_accumulating_scatter(node):
         return False
+
     base = node.args[0]
-    return (
+    if not (
         isinstance(base, torch.fx.Node)
         and base.op == "call_function"
         and base.target is aten.full.default
         and len(base.args) >= 2
-        and not isinstance(base.args[1], bool)
-        and base.args[1] == 0
+    ):
+        return False
+
+    fill_value = base.args[1]
+    # Reject bool fills: False == 0 in Python.
+    return (
+        isinstance(fill_value, (int, float))
+        and not isinstance(fill_value, bool)
+        and fill_value == 0
     )
 
 
@@ -1341,21 +1349,38 @@ def _is_fusible_sole_consumer(use: torch.fx.Node) -> bool:
         add -> relu, add -> sum, add -> view -> relu   -> True
         add -> copy_, add -> view -> copy_, add -> mm  -> False
     """
-    if use.op != "call_function":
-        return False
+    # Cannot reuse `utils.is_pointwise_use`: it treats `copy_` as a view, and
+    # `all([])` on a userless mutating op returns True.
+    worklist = [use]
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    while worklist:
+        node = worklist.pop()
+        if node in seen:
+            continue
+        seen.add(node)
 
-    target = use.target
-    if isinstance(target, torch._ops.OpOverload) and target._schema.is_mutable:
-        return False
+        if node.op != "call_function":
+            return False
 
-    if target is operator.getitem or _is_view_op(target):
-        return len(use.users) > 0 and all(
-            _is_fusible_sole_consumer(user) for user in use.users
-        )
+        target = node.target
+        if isinstance(target, torch._ops.OpOverload) and target._schema.is_mutable:
+            return False
 
-    return isinstance(target, torch._ops.OpOverload) and (
-        torch.Tag.pointwise in target.tags or torch.Tag.reduction in target.tags
-    )
+        if target is operator.getitem or _is_view_op(target):
+            if not node.users:
+                return False
+            worklist.extend(node.users)
+            continue
+
+        if not (
+            isinstance(target, torch._ops.OpOverload)
+            and (
+                torch.Tag.pointwise in target.tags or torch.Tag.reduction in target.tags
+            )
+        ):
+            return False
+
+    return True
 
 
 def _is_add_materialized(
@@ -1364,22 +1389,25 @@ def _is_add_materialized(
 ) -> bool:
     """True when the add result is materialized rather than fused into one consumer.
 
-    Walks forward through chained add(..., scatter_on_zeros) nodes (memoized so long
-    chains stay O(N)) so chained sums (e.g. (y + s0) + s1 -> output, view, or mm)
-    fold, while add -> pointwise/reduction stays unfolded because that consumer
-    already fuses the add at equal memory cost.
+    Example:
+        y + s0 -> output          -> True
+        (y + s0) + s1 -> output   -> True   (walks chained scatter-on-zeros adds)
+        y + s0 -> relu            -> False  (consumer fuses the add)
+        y + s0 with 2 users       -> True
     """
     visited: list[torch.fx.Node] = []
-    curr = node
+    add_node = node
     while True:
-        if curr in memo:
-            result = memo[curr]
+        if add_node in memo:
+            result = memo[add_node]
             break
-        visited.append(curr)
-        if len(curr.users) != 1:
+
+        visited.append(add_node)
+        if len(add_node.users) != 1:
             result = True
             break
-        sole_user = next(iter(curr.users))
+
+        sole_user = next(iter(add_node.users))
         if (
             sole_user.op == "call_function"
             and sole_user.target is aten.add.Tensor
@@ -1387,34 +1415,32 @@ def _is_add_materialized(
             and len(sole_user.args) == 2
             and any(
                 isinstance(arg, torch.fx.Node)
-                and arg is not curr
+                and arg is not add_node
                 and _is_scatter_on_zeros(arg)
                 for arg in sole_user.args
             )
         ):
-            curr = sole_user
+            add_node = sole_user
             continue
+
         result = not _is_fusible_sole_consumer(sole_user)
         break
-    for v in visited:
-        memo[v] = result
+
+    for visited_node in visited:
+        memo[visited_node] = result
     return result
 
 
 def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
-    """Accumulate a scatter on zeros straight into the other addend.
-
-    When the sum is materialized, replaces zero-fill + trailing add with a single
-    copy of the addend. Skips sums made solely of scatters-on-zeros (e.g. bilinear
-    upsample backward's 4 parallel corner index_puts) so horizontal fusion stays
-    intact.
+    """Accumulate a materialized scatter on zeros straight into the other addend.
 
     Example:
-        add(y, index_put(zeros, [idx], v, True)) -> index_put(y, [idx], v, True)
+        add(y, index_put(zeros, [idx], v, True))   -> index_put(y, [idx], v, True)
 
         y int64                                    -> folds (exact)
         y = convert_element_type(y_bf16, float32)  -> folds (e.g. an AMP gradient)
         y float32, float64 or complex              -> skipped
+        add(scatter_on_zeros, scatter_on_zeros)    -> skipped (keeps horizontal fusion)
     """
     # Scatters on zeros, and sums made only of them; folding into such a sum is skipped.
     zero_scatter_sums: OrderedSet[torch.fx.Node] = OrderedSet()
@@ -1448,9 +1474,11 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
         if not isinstance(out, torch.Tensor):
             continue
 
-        is_float = out.dtype.is_floating_point or out.dtype.is_complex
+        is_float_or_complex = out.dtype.is_floating_point or out.dtype.is_complex
 
-        # TODO: chained 2+ scatters feeding one pointwise consumer could also save memory traffic.
+        # TODO: chained 2+ scatters feeding one pointwise or reduction consumer could fold
+        # earlier scatters to save one zero-fill + add per extra scatter; deferred because
+        # the final add must stay fused with the consumer without extra copies.
         if not _is_add_materialized(node, materialized_memo):
             continue
 
@@ -1460,7 +1488,7 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
 
             # A float fold rounds each hit against |addend|, so its error grows with the
             # hits on one row. A bf16/fp16 upcast addend already has a larger rounding error.
-            if is_float and not _is_low_precision_upcast(addend):
+            if is_float_or_complex and not _is_low_precision_upcast(addend):
                 continue
 
             if get_mutation_region_id(graph, scatter) != get_mutation_region_id(
@@ -1495,9 +1523,10 @@ def fold_add_into_scatter_on_zeros(graph: torch.fx.Graph) -> None:
             ):
                 continue
 
+            scatter_target = cast(torch._ops.OpOverload, scatter.target)
             with graph.inserting_before(node):
                 folded = graph.call_function(
-                    scatter.target, (addend, *scatter.args[1:]), scatter.kwargs
+                    scatter_target, (addend, *scatter.args[1:]), scatter.kwargs
                 )
             folded.meta = scatter.meta.copy()
             folded.meta["val"] = out
