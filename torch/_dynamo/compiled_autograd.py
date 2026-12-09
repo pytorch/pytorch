@@ -141,7 +141,6 @@ def extract_bw_module(CompiledFunction: _AOTCompiledFunction) -> GraphModule:
         )
 
 
-# Note: [Anomaly Mode Semantics in Compiled Autograd]
 # We lazily bind "functional backward" variants for PyTorch built-in autograd
 # nodes to this class. Example: torch._dynamo.compiled_autograd.ops.MulBackward0
 # Each "functional backward" is bound the first time the node's apply_with_saved
