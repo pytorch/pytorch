@@ -12186,6 +12186,34 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compiled_out[1].size(0), 3)
         self.assertEqual(compiled_out, mod(x))
 
+    @parametrize("backend", ["none", "eager", "aot_eager"])
+    def test_while_loop_autograd_complex(self, backend):
+        # Complex carries and additional inputs are differentiable too.
+        w = torch.randn(3, dtype=torch.complex64, requires_grad=True)
+
+        def f(z, w):
+            def cond_fn(i, z):
+                return i < 2
+
+            def body_fn(i, z):
+                return i + 1, z * 2 + w
+
+            return torch._higher_order_ops.while_loop(
+                cond_fn, body_fn, (torch.tensor(0), z)
+            )[1]
+
+        def f_exp(z, w):
+            for _ in range(2):
+                z = z * 2 + w
+            return z
+
+        z = torch.randn(3, dtype=torch.complex64, requires_grad=True)
+        fn = f if backend == "none" else torch.compile(f, backend=backend)
+        grads = torch.autograd.grad(fn(z, w).abs().sum(), (z, w))
+        z_exp, w_exp = z.detach().requires_grad_(), w.detach().requires_grad_()
+        grads_exp = torch.autograd.grad(f_exp(z_exp, w_exp).abs().sum(), (z_exp, w_exp))
+        self.assertEqual(grads, grads_exp)
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):
         backend = torch._dynamo.testing.AotEagerAndRecordGraphs()

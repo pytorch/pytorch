@@ -846,11 +846,17 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         # inductor codegen, where we need to do a non-uniform treatment for None and tensors.
         # So we set up masks and filter the None gradients so that only tensors are returned from each step.
         carries_tensor_masks = [
-            bool(isinstance(t, torch.Tensor) and t.dtype.is_floating_point)
+            bool(
+                isinstance(t, torch.Tensor)
+                and (t.dtype.is_floating_point or t.dtype.is_complex)
+            )
             for t in ctx.carries
         ]
         additional_inputs_tensor_masks = [
-            bool(isinstance(t, torch.Tensor) and t.dtype.is_floating_point)
+            bool(
+                isinstance(t, torch.Tensor)
+                and (t.dtype.is_floating_point or t.dtype.is_complex)
+            )
             for t in ctx.additional_inputs
         ]
 
