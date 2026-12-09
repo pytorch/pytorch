@@ -81,10 +81,16 @@ class TestShardUtilsDistributedDTensor(DTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardUtilsDistributed, globals(), except_for="cpu", allow_xpu=True
+    TestShardUtilsDistributed,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestShardUtilsDistributedDTensor, globals(), except_for="cpu", allow_xpu=True
+    TestShardUtilsDistributedDTensor,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()
