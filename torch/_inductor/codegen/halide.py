@@ -1879,19 +1879,20 @@ class HalideScheduling(SIMDScheduling):
     def define_kernel(self, src_code, node_schedule, kernel):
         """Codegen kernel definition to go in output wrapper code"""
         wrapper = V.graph.wrapper_code
-        if src_code in wrapper.src_to_kernel:
-            kernel_name = wrapper.src_to_kernel[src_code]
+        meta = kernel.halide_kernel_meta()
+        # Buffer offsets live in the meta, not the source
+        key = f"{meta!r}\n{src_code}"
+        if key in wrapper.src_to_kernel:
+            kernel_name = wrapper.src_to_kernel[key]
         else:
             kernel_name = f"halide_kernel_{wrapper.next_kernel_suffix()}"
-            wrapper.src_to_kernel[src_code] = kernel_name
+            wrapper.src_to_kernel[key] = kernel_name
             wrapper.add_import_once(
                 "from torch._inductor.runtime.hints import HalideMeta, HalideInputSpec"
             )
 
             compile_wrapper = IndentedBuffer()
-            compile_wrapper.writeline(
-                f"async_compile.halide({kernel.halide_kernel_meta()!r}, '''"
-            )
+            compile_wrapper.writeline(f"async_compile.halide({meta!r}, '''")
             compile_wrapper.splice(src_code, strip=True)
             compile_wrapper.writeline("''')")
 
