@@ -105,6 +105,8 @@ A {class}`torch.dtype` is an object that represents the data type of a
     elements and will **not** unpack/repack the 6-bit values. DLPack exchanges it
     as `kDLFloat6_e2m3fn` with `bits=6, lanes=4`, so shapes and strides count
     3-byte elements; importing `lanes=1` or padded sub-byte tensors raises.
+    Printing shows each element as its three raw bytes (`uint8` values), not
+    decoded values, because the dtype has no casts.
 
 **Note**: legacy constructors such as `torch.*.FloatTensor`, `torch.*.DoubleTensor`, `torch.*.HalfTensor`,
 `torch.*.BFloat16Tensor`, `torch.*.ByteTensor`, `torch.*.CharTensor`, `torch.*.ShortTensor`, `torch.*.IntTensor`,
