@@ -379,6 +379,8 @@ non_decreasing_unary_ops = [
     # foreach variants
     aten._foreach_exp.default,
     aten._foreach_exp_.default,
+    aten._foreach_clamp.default,
+    aten._foreach_clamp_.default,
     aten._foreach_clamp_max_.Scalar,
     aten._foreach_clamp_min_.Scalar,
 ]

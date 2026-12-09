@@ -7,8 +7,10 @@ import struct
 import unittest
 
 import torch
+from torch._inductor.utils import run_and_get_code
 from torch._prims_common import _uncastable_shell_dtypes
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
@@ -1003,7 +1005,8 @@ tensor([[[ 0,  1,  2],
         b = self._random(3, 132, 264, device=device)
         check(b)
         check(b[:, :128, 4:260])
-        check(b, 2, 0, 1)
+        # the row slice keeps TensorIterator from merging the 3 and 128 dims
+        check(b[:, :128], 2, 0, 1)
         check(self._random(132, 3, 264, device=device).transpose(0, 1))
         check(self._random(2, 2, 136, 400, device=device)[:, 1])
         # a transposed destination
@@ -1015,6 +1018,9 @@ tensor([[[ 0,  1,  2],
         # large enough to skip the CPU memset fast path
         for shape in ((4, 8), (1024, 1024)):
             x = torch.zeros(shape, dtype=self.dtype, device=device)
+            self.assertEqual(x.view(torch.uint8).count_nonzero().item(), 0)
+            # zero_ on nonzero data, since fresh memory is often already zero
+            x = self._random(*shape, device=device).zero_()
             self.assertEqual(x.view(torch.uint8).count_nonzero().item(), 0)
         x = self._random(64, 32, device=device)
         x_ref = _as_bytes(x).clone()
@@ -1064,6 +1070,32 @@ tensor([[[ 0,  1,  2],
             fullgraph=True,
         )
         self.assertEqual(fn(x), x[:, 8:].contiguous().view(torch.uint8))
+
+    @unittest.skipIf(IS_WINDOWS, "torch.compile not supported on Windows yet")
+    def test_compile_inductor_falls_back(self, device):
+        # Inductor has no type for the 3-byte element: views stay in the graph
+        # and every other op runs as an ATen fallback instead of failing codegen.
+        x = self._random(8, 16, device=device)
+
+        def fn(t):
+            return (
+                t.clone(),
+                torch.cat([t, t]),
+                t.t().contiguous(),
+                t[:, 4:12],
+                t.unfold(1, 4, 4),
+                t[:, :8].reshape(16, 4),
+            )
+
+        for dynamic in (False, True):
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+            out, (code,) = run_and_get_code(compiled, x)
+            for got, want in zip(out, fn(x), strict=True):
+                self.assertEqual(_as_bytes(got), _as_bytes(want))
+            # views run in ATen too, since some lower to copy kernels
+            FileCheck().check("aten.unfold.default").run(code)
+            FileCheck().check_not("@triton.jit").check_not("cpp_fused").run(code)
 
     def test_save_load(self, device):
         x = self._random(4, 8, device=device)[:, 2:6]

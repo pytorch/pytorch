@@ -2868,6 +2868,70 @@ def helper(x):
             "(AutotuneHint.ONE_ELEMENT_PER_THREAD, AutotuneHint.SCALAR_ACCUMULATORS)",
         )
 
+    @parametrize("persistent_reduction", [False, True])
+    def test_reduction_skips_identity_broadcast(self, persistent_reduction):
+        xnumel, rnumel = sympy.Integer(64), sympy.Integer(128)
+        expected = "tl.broadcast_to(tmp0, [XBLOCK, R0_BLOCK])"
+        with patch.object(
+            self._graph,
+            "get_current_device_or_throw",
+            return_value=torch.device("cpu"),
+        ):
+            for shape, expect_broadcast in (
+                (("XBLOCK", "R0_BLOCK"), False),
+                (["XBLOCK", "R0_BLOCK"], False),
+                ((1, 1), True),
+                (("XBLOCK", 1), True),
+            ):
+                with self.subTest(shape=shape):
+                    kernel = TritonKernel(
+                        {"x": xnumel, "r0_": rnumel},
+                        features=SIMDKernelFeatures([], xnumel, rnumel),
+                        override_persistent_reduction=persistent_reduction,
+                        override_cooperative_reduction=False,
+                    )
+                    kernel.inside_reduction = True
+                    value = TritonCSEVariable(
+                        "tmp0", ValueRanges.unknown(), torch.float32, shape=shape
+                    )
+                    with V.set_kernel_handler(kernel):
+                        kernel.reduction(torch.float32, torch.float32, "sum", value)
+                    code = kernel.compute.getvalue()
+                    if expect_broadcast:
+                        self.assertIn(expected, code)
+                    else:
+                        self.assertNotIn("tl.broadcast_to(", code)
+
+    @parametrize("cooperative_reduction", [False, True])
+    def test_softmax_fallback_scopes_cse(self, cooperative_reduction):
+        xnumel, rnumel = sympy.Integer(64), sympy.Integer(128)
+        with patch.object(
+            self._graph,
+            "get_current_device_or_throw",
+            return_value=torch.device("cpu"),
+        ):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=True,
+                override_cooperative_reduction=cooperative_reduction,
+            )
+            cse = kernel.cse
+            with kernel:
+                value = kernel.cse.newvar(
+                    dtype=torch.float32, shape=("XBLOCK", "R0_BLOCK")
+                )
+                vmax, _ = kernel.reduction(
+                    torch.float32, torch.float32, "online_softmax_reduce", value
+                )
+                ops.exp(ops.sub(value, vmax))
+            self.assertIs(kernel.cse, cse)
+            expression = f" = {value} - {vmax}\n"
+            self.assertEqual(
+                kernel.compute.getvalue().count(expression),
+                2 if cooperative_reduction else 1,
+            )
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
