@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import functools
 import itertools
 
 import torch
@@ -23,7 +24,11 @@ from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
 )
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 def _reset_uid_counter():
@@ -1995,6 +2000,170 @@ class TestWalkSpecRaises(TestCase):
             "\"cfg['x']\", at 'cfg' the spec is TensorSpec, but "
             "the source has further access past it",
         )
+
+
+def _forwarding_decorator(f):
+    @functools.wraps(f)
+    def wrapper(*args, **kwargs):
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
+@instantiate_parametrized_tests
+class TestShapeSpecForwardingFrame(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "kind",
+        ["function", "inner_spec", "outer_spec", "bound_method", "module", "linear"],
+    )
+    @parametrize("keyword", [False, True])
+    def test_forwarding_frame(self, kind, keyword):
+        from torch.fx.experimental.dynamic_spec import dynamic_spec
+
+        def fn(x):
+            return x.sin()
+
+        class Module(torch.nn.Module):
+            @torch.no_grad()
+            def forward(self, x):
+                return x.sin()
+
+        name = "input" if kind == "linear" else "x"
+        spec = {name: TensorSpec([ShapeVar("batch"), 3])}
+        if kind == "inner_spec":
+            target = torch.no_grad()(dynamic_spec(spec)(fn))
+            spec = None
+        elif kind == "outer_spec":
+            target = dynamic_spec(spec)(torch.no_grad()(fn))
+            spec = None
+        elif kind == "bound_method":
+            target = Module().forward
+        elif kind == "module":
+            target = Module()
+        elif kind == "linear":
+            target = torch.nn.Linear(3, 3)
+        else:
+            target = torch.no_grad()(fn)
+
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(
+            target, fullgraph=True, backend=backend, dynamic_shapes=spec
+        )
+        for n in (4, 6):
+            x = torch.randn(n, 3, requires_grad=True)
+            actual = compiled(**{name: x}) if keyword else compiled(x)
+            self.assertEqual(actual, target(x))
+            self.assertEqual(actual.requires_grad, kind == "linear")
+        self.assertEqual(len(backend.graphs), 1)
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.InternalTorchDynamoError,
+            "shapes_spec declares dim 1 as static with value 3, but got 5",
+        ):
+            x = torch.randn(4, 5, requires_grad=True)
+            if keyword:
+                compiled(**{name: x})
+            else:
+                compiled(x)
+
+    def test_positional_only_name_can_also_be_a_keyword_key(self):
+        @torch.no_grad()
+        def fn(x, /, **kwargs):
+            return x.sin(), kwargs["x"].cos()
+
+        spec = ParamsSpec(
+            {
+                "x": TensorSpec([ShapeVar("positional"), 3]),
+                "**kwargs": {"x": TensorSpec([ShapeVar("keyword"), 5])},
+            }
+        )
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(
+            fn, fullgraph=True, backend=backend, dynamic_shapes=spec
+        )
+        for n in (4, 8):
+            a, b = torch.randn(n, 3), torch.randn(n + 1, 5)
+            self.assertEqual(compiled(a, x=b), fn(a, x=b))
+        self.assertEqual(len(backend.graphs), 1)
+
+    def test_cached_graph_without_spec_cannot_bypass_wrapper_spec(self):
+        @torch.no_grad()
+        def fn(x):
+            return x.sin()
+
+        backend = EagerAndRecordGraphs()
+        x = torch.randn(4, 5)
+        torch.compile(fn, fullgraph=True, backend=backend)(x)
+        self.assertEqual(len(backend.graphs), 1)
+
+        compiled = torch.compile(
+            fn,
+            fullgraph=True,
+            backend=backend,
+            dynamic_shapes={"x": TensorSpec([ShapeVar("batch"), 3])},
+        )
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.InternalTorchDynamoError,
+            "shapes_spec declares dim 1 as static with value 3, but got 5",
+        ):
+            compiled(x)
+
+    @parametrize("kind", ["function", "module"])
+    def test_user_decorator_hides_named_spec_raises(self, kind):
+        def fn(x):
+            return x.sin()
+
+        class Module(torch.nn.Module):
+            @_forwarding_decorator
+            def forward(self, x):
+                return x.sin()
+
+        target = _forwarding_decorator(fn) if kind == "function" else Module()
+        with self.assertRaisesRegex(ValueError, r"names \['x'\] as parameters of"):
+            torch.compile(
+                target,
+                backend="eager",
+                dynamic_shapes={"x": TensorSpec([ShapeVar("batch"), 3])},
+            )
+
+    def test_user_decorator_with_wrapper_layout_spec(self):
+        def fn(x):
+            return x.sin()
+
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(
+            _forwarding_decorator(fn),
+            fullgraph=True,
+            backend=backend,
+            dynamic_shapes={"*args": [TensorSpec([ShapeVar("batch"), 3])]},
+        )
+        for n in (4, 6):
+            x = torch.randn(n, 3)
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(len(backend.graphs), 1)
+
+    def test_nested_and_variadic_specs(self):
+        @torch.no_grad()
+        def fn(x, *args, **kwargs):
+            return x[0].sin(), args[0].cos(), kwargs["mask"].neg()
+
+        spec = ParamsSpec(
+            {
+                "x": SeqSpec([TensorSpec([ShapeVar("x")])]),
+                "*args": [TensorSpec([ShapeVar("arg")])],
+                "**kwargs": {"mask": TensorSpec([ShapeVar("mask")])},
+            }
+        )
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(
+            fn, fullgraph=True, backend=backend, dynamic_shapes=spec
+        )
+        for n in (4, 8):
+            x, extra, mask = torch.randn(n), torch.randn(n + 1), torch.randn(n + 2)
+            self.assertEqual(compiled([x], extra, mask=mask), fn([x], extra, mask=mask))
+        self.assertEqual(len(backend.graphs), 1)
 
 
 class TestDynamicSpecDecoratorCompile(TestCase):

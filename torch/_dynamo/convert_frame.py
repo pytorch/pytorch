@@ -44,6 +44,7 @@ import typing
 import unittest
 import unittest.mock as mock
 import weakref
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import CellType, CodeType, FunctionType, ModuleType
 from typing import Any, cast, NoReturn
@@ -61,6 +62,8 @@ from torch._logging import structured
 from torch._utils import normalize_path_separator
 from torch._utils_internal import compile_time_strobelight_meta, signpost_event
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
+from torch.fx.experimental._spec_binding import _bind_spec_to_call
+from torch.fx.experimental.dynamic_spec import ShapesSpec
 from torch.fx.experimental.symbolic_shapes import (
     ConstraintViolationError,
     GuardOnDataDependentSymNode,
@@ -430,6 +433,48 @@ def get_compile_id(
     )
 
 
+_shapes_spec_wrapper: ContextVar[tuple[CodeType, Any, Any] | None] = ContextVar(
+    "_shapes_spec_wrapper", default=None
+)
+
+
+def _set_shapes_spec_wrapper(
+    code: CodeType, target: Any, public_callable: Any
+) -> Callable[[], None]:
+    token = _shapes_spec_wrapper.set((code, target, public_callable))
+    return functools.partial(_shapes_spec_wrapper.reset, token)
+
+
+def _shapes_spec_for_frame(
+    code: CodeType, local_scope: dict[str, Any]
+) -> ShapesSpec | None:
+    wrapper = _shapes_spec_wrapper.get()
+    if wrapper is None:
+        return None
+    spec = config._dynamic_shapes_spec
+    if spec is None or spec._params is None:
+        return None
+    wrapper_code, target, public_callable = wrapper
+    # wrap_inline uses the same code object for different callables.
+    if code is not wrapper_code or local_scope.get("fn") is not target:
+        return None
+    args, kwargs = local_scope["args"], local_scope["kwargs"]
+    if isinstance(public_callable, torch.nn.Module):
+        public_callable = public_callable.forward
+    try:
+        sig = inspect.signature(public_callable)
+        sig.bind(*args, **kwargs)
+    except (TypeError, ValueError):
+        return None
+    positional, keyword = _bind_spec_to_call(
+        sig, args, kwargs, spec._params, respect_keyword_parameter_kinds=True
+    )
+    return ShapesSpec(
+        {"*args": [subspec for _, subspec in positional], "**kwargs": keyword},
+        assumptions=spec.assumptions,
+    )
+
+
 class ConvertFrameAssert:
     def __init__(
         self,
@@ -596,11 +641,18 @@ class ConvertFrameAssert:
                 if self._recompile_limit is not None
                 else contextlib.nullcontext()
             )
-            with compile_ctx, recompile_ctx:
+            local_scope = frame.f_locals
+            frame_spec = _shapes_spec_for_frame(code, local_scope)
+            spec_ctx = (
+                config.patch(_dynamic_shapes_spec=frame_spec)
+                if frame_spec is not None
+                else contextlib.nullcontext()
+            )
+            with compile_ctx, recompile_ctx, spec_ctx:
                 result = _compile(
                     frame.f_code,
                     frame.f_globals,
-                    frame.f_locals,
+                    local_scope,
                     frame.f_builtins,
                     frame.closure,
                     self._torchdynamo_orig_backend,
