@@ -422,7 +422,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         device_module = torch.get_device_module(device_type)
         local_device_idx = self.rank_to_GPU[self.rank][0]
         device_module.set_device(local_device_idx)
-        device_module.memory._set_allocator_settings("expandable_segments:True")
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
 
         b, t, d = 64, 1, 101024
         inp = torch.ones((b, t, d), device=device_type) * (self.rank + 1)
@@ -445,7 +445,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         device_module.synchronize()
 
         self.assertEqual(static_output.sum().item(), expected_sum)
-        device_module.memory._set_allocator_settings("expandable_segments:False")
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
