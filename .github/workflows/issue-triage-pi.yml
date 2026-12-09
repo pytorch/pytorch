@@ -168,9 +168,11 @@ jobs:
           role-to-assume: arn:aws:iam::308535385114:role/gha_workflow_claude_code
           aws-region: us-east-1
 
-      # A dedicated app keeps the model's reads off the shared GITHUB_TOKEN rate limit.
+      # A dedicated app keeps the model's reads off the shared GITHUB_TOKEN rate
+      # limit. GITHUB_TOKEN reads if minting fails.
       - name: Mint read-only triage app token
         id: app-token
+        continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.TRIAGE_APP_ID }}
@@ -179,12 +181,16 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-issues: read
 
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage app token; this run uses GITHUB_TOKEN."
+
       - name: Plan with pi
         id: pi
         timeout-minutes: 8
         uses: ./.github/actions/pi-agent
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
         with:
           model: ${{ needs.prepare.outputs.model }}
           thinking: medium

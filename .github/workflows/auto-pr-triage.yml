@@ -79,8 +79,10 @@ jobs:
         run: python3 -m pip install pyyaml==6.0.2
 
       # A dedicated app keeps analysis reads off the shared GITHUB_TOKEN rate limit.
+      # GITHUB_TOKEN reads if minting fails.
       - name: Mint read-only triage app token
         id: app-token
+        continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.TRIAGE_APP_ID }}
@@ -90,11 +92,15 @@ jobs:
           permission-issues: read
           permission-pull-requests: read
 
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage app token; this run uses GITHUB_TOKEN."
+
       - name: Analyze PR ownership
         id: auto-pr-triage
         uses: ./.github/actions/auto-pr-triage
         with:
-          github-token: ${{ steps.app-token.outputs.token }}
+          github-token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           output-dir: ${{ steps.paths.outputs.output-dir }}
           pr-number: ${{ github.event.pull_request.number }}
           repository: ${{ github.repository }}
