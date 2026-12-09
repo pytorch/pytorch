@@ -96,6 +96,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TemporaryFileName,
     TEST_ACCELERATOR,
+    TEST_PRIVATEUSE1_DEVICE_TYPE,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
     TEST_WITH_TORCHDYNAMO,
@@ -209,6 +210,50 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertTrue(is_fake_tensor(z))
             self.assertIs(maybe_get_fake_mode(z), mode)
 
+    @parametrize("op_name", ["addcdiv", "addcmul"])
+    @parametrize("inplace", [False, True])
+    @parametrize(
+        "input_devices,scalar_device",
+        [
+            (
+                (f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+            ),
+            (
+                (f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:1",
+            ),
+            (
+                (
+                    f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+                    f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:1",
+                ),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+            ),
+            (("cpu",), f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0"),
+            (("cpu",), "meta"),
+            (("cuda:0",), "cuda:0"),
+            (("meta",), "meta"),
+        ],
+    )
+    def test_foreach_pointwise_tensor_scalar_device_mismatch(
+        self,
+        op_name: str,
+        inplace: bool,
+        input_devices: tuple[str, ...],
+        scalar_device: str,
+    ) -> None:
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors requires real accelerator tensors")
+        with FakeTensorMode():
+            inputs = [torch.empty(2, 3, device=device) for device in input_devices]
+            scalars = torch.empty(len(inputs), device=scalar_device)
+            message = f"Expected scalars to be on CPU, got {scalar_device} instead."
+            with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                getattr(aten, f"_foreach_{op_name}{'_' if inplace else ''}").Tensor(
+                    self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
+                )
+
     def test_sparse_compressed_tensor_creation(self):
         def csr():
             crow = torch.tensor([0, 2, 4])
@@ -244,6 +289,53 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 self.assertTrue(is_fake_tensor(d))
                 self.assertEqual(d.shape, ref.shape)
                 self.assertEqual(d.layout, torch.strided)
+
+    def test_sparse_mask_sparse_compressed(self):
+        def masks(index_dtype):
+            idx = torch.tensor([0, 1, 2], dtype=index_dtype)
+            plain = torch.tensor([0, 1], dtype=index_dtype)
+            blocks = torch.ones(2, 2, 2)
+            return [
+                torch.sparse_csr_tensor(idx, plain, torch.ones(2), (2, 2)),
+                torch.sparse_csc_tensor(idx, plain, torch.ones(2), (2, 2)),
+                torch.sparse_bsr_tensor(idx, plain, blocks, (4, 4)),
+                torch.sparse_bsc_tensor(idx, plain, blocks, (4, 4)),
+                torch.sparse_csr_tensor(
+                    idx.repeat(2, 1), plain.repeat(2, 1), torch.ones(2, 2), (2, 2, 2)
+                ),
+            ]
+
+        def meta(t):
+            if t.layout in (torch.sparse_csr, torch.sparse_bsr):
+                compressed, plain = t.crow_indices(), t.col_indices()
+            else:
+                compressed, plain = t.ccol_indices(), t.row_indices()
+            index_meta = [
+                (i.shape, i.stride(), i.storage_offset(), i.dtype)
+                for i in (compressed, plain)
+            ]
+            t_meta = (t.layout, t.shape, t.dtype, t.device, t._nnz())
+            return t_meta, t.values().shape, index_meta
+
+        for index_dtype in (torch.int64, torch.int32):
+            refs = [
+                meta(torch.ones(m.shape, dtype=torch.float64).sparse_mask(m))
+                for m in masks(index_dtype)
+            ]
+            with FakeTensorMode():
+                for ref, mask in zip(refs, masks(index_dtype)):
+                    out = torch.ones(mask.shape, dtype=torch.float64).sparse_mask(mask)
+                    self.assertTrue(is_fake_tensor(out))
+                    self.assertEqual(meta(out), ref)
+
+    def test_sparse_mask_sparse_compressed_device_mismatch(self):
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("real cuda tensors need an accelerator")
+        with FakeTensorMode():
+            mask = torch.sparse_csr_tensor([0, 1, 2], [0, 1], torch.ones(2), (2, 2))
+            self_cuda = torch.ones(2, 2, device="cuda")
+            with self.assertRaisesRegex(RuntimeError, "same device"):
+                self_cuda.sparse_mask(mask)
 
     def test_sparse_compressed_tensor_creation_pin_memory(self):
         if torch._functorch.config.fake_tensor_propagate_real_tensors:
