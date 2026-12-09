@@ -1706,24 +1706,34 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return OpsWrapper._unwrap((mean, m2, rnumel))
 
     def prepare_softmax_twopass_fallback(self, dtype, value):
-        # fmax skips max's NaN and signed-zero rules. A NaN input still reaches the
-        # sum through exp(x - max), but a max that leaves the kernel would hide it.
+        # fmax skips max's NaN and signed-zero rules. A NaN input still makes the sum
+        # NaN through exp(x - max), so fmax is safe only if every user of the max is
+        # in this kernel and also reads that softmax's sum, as softmax does.
         nodes = OrderedSet(self.features.scheduler_nodes())
-        max_is_kernel_output = any(
-            isinstance(node.node, ir.ComputedBuffer)
+        softmax_nodes = [
+            node
+            for node in self.features.reduction_nodes()
+            if isinstance(node.node, ir.ComputedBuffer)
             and isinstance(node.node.data, ir.MultiOutputReduction)
             and node.node.get_reduction_type() == "online_softmax_reduce"
-            and node.node.data.output_index == 0
-            and any(
-                user.node not in nodes
-                for buf in node.get_outputs()
-                for user in buf.users
+        ]
+        # One softmax's max (output 0) and sum (output 1) share their inner_fn.
+        sum_users = {
+            node.node.data.inner_fn: OrderedSet(
+                user.node for buf in node.get_outputs() for user in buf.users
             )
-            for node in self.features.reduction_nodes()
+            for node in softmax_nodes
+            if node.node.data.output_index == 1
+        }
+        max_may_hide_nan = any(
+            user.node not in nodes
+            or user.node not in sum_users.get(node.node.data.inner_fn, OrderedSet())
+            for node in softmax_nodes
+            if node.node.data.output_index == 0
+            for buf in node.get_outputs()
+            for user in buf.users
         )
-        max_type = (
-            "max" if max_is_kernel_output or config.strict_signed_zero else "fmax"
-        )
+        max_type = "max" if max_may_hide_nan or config.strict_signed_zero else "fmax"
         vmax = ops.reduction(dtype, dtype, max_type, value)
         sub = ops.sub(value, vmax)
         exp = ops.exp(sub)

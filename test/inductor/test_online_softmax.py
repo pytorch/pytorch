@@ -559,17 +559,23 @@ class TestOnlineSoftmax(TestCase):
         torch.testing.assert_close(ref[3], act[3])
 
     @parametrize("dtype", [torch.bfloat16, torch.float32])
-    def test_persistent_stored_max_propagates_nan(self, dtype):
+    @parametrize("stored", ["max", "scaled_max"])
+    def test_persistent_stored_max_propagates_nan(self, dtype, stored):
         """
-        A persistent kernel that stores the softmax max returns NaN for a row
-        with a NaN, as amax does.
+        A persistent kernel that stores the softmax max, or a fused op of the max
+        that does not read the sum, returns NaN for a row with a NaN, as amax does.
         """
+
+        def f(x):
+            xmax, xsum = _prepare_softmax(x, -1)
+            return (xmax if stored == "max" else xmax * 2.0), xsum
+
         x = torch.randn(4, 1024, device=GPU_TYPE, dtype=dtype)
         x[0, 0] = float("nan")
         x[1, 1023] = float("nan")
 
-        ref = _prepare_softmax(x, -1)
-        act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, -1)
+        ref = f(x)
+        act, (code,) = run_and_get_code(torch.compile(f), x)
 
         self.assertEqual(code.count("for r0_offset in"), 0)
         self.assertEqual(ref[0], act[0], equal_nan=True)
