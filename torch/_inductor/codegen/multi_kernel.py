@@ -675,10 +675,9 @@ class ConditionalMultiKernel(MultiKernelBase):
         choices: list[tuple[sympy.Basic, Any]],
         version_buffers: list[OrderedSet[str]] | None = None,
     ):
-        """version_buffers: for each choice, the buffers that it writes but that
-        another choice keeps in registers (SIMDScheduling._version_only_buffers). The
-        graph does not allocate them; the choice's branch allocates them right before
-        its launch and frees them right after it."""
+        """version_buffers: for each choice, buffers it writes that are not allocated
+        before the `if`: its branch allocates them right before its launch and frees
+        them right after it."""
         if len(choices) < 2:
             raise AssertionError(f"expected at least 2 choices, got {choices}")
         if choices[-1][0] is not sympy.true:
@@ -706,7 +705,7 @@ class ConditionalMultiKernel(MultiKernelBase):
     @property
     def removed_buffers(self):
         # A buffer that some choice removes is only used inside the kernel: the
-        # choices that write it allocate it themselves (version_buffers).
+        # choices that write it allocate it in their branch.
         return OrderedSet[str]().union(*(k.removed_buffers for k in self.kernels))
 
     @property
