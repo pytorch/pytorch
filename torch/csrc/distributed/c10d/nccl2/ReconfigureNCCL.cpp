@@ -357,6 +357,16 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   TORCH_CHECK(
       init_state_ != InitializationState::FINALIZED,
       "ProcessGroupNCCL has been finalized");
+  // Before any teardown or rendezvous, so the old communicator stays usable.
+  const auto registrationState = registration_state_.load();
+  TORCH_CHECK(
+      registrationState != RegistrationState::REGISTRATION_PENDING,
+      "Cannot reconfigure process group ",
+      name_,
+      " while an NCCL symmetric window registration is in progress");
+  TORCH_CHECK(
+      registrationState != RegistrationState::ABORT_FAILED,
+      "Cannot reuse a process group after NCCL registration abort failed");
   auto handles = getOrderedReconfigureHandles(opts);
   auto localHandle = get_reconfigure_handle();
   auto localIt = std::ranges::find(handles, localHandle);
@@ -466,6 +476,31 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
                           << e.what();
     }
   });
+  {
+    // stopWatchdog() cancels a symmetric registration that started after the
+    // check above, and the cancelled registration aborts the communicator.
+    // Later registrations raise before they reach NCCL.
+    std::lock_guard lock(memory_registration_mutex_);
+    // The cancelled registration's abort can fail, and READY cannot replace
+    // ABORT_FAILED on the new communicator.
+    if (registration_state_ == RegistrationState::ABORT_FAILED) {
+      comm_state_ = CommState::ERROR;
+      TORCH_CHECK(
+          false,
+          "Cannot reuse a process group after NCCL registration abort failed");
+    }
+    if (inQuorum && nccl_comm_ == nullptr) {
+      // The cancelled registration left comm_state_ unchanged.
+      comm_state_ = CommState::ERROR;
+      TORCH_CHECK(
+          false,
+          "Cannot reconfigure process group ",
+          name_,
+          ": a concurrent NCCL symmetric registration was cancelled and "
+          "aborted its communicator; gather new reconfigure handles on every "
+          "rank and call reconfigure() with a new uuid");
+    }
+  }
   std::unique_lock revokeLock(revoke_mutex_);
   ncclComm_t oldComm = nullptr;
   if (init_state_ == InitializationState::INITIALIZED) {

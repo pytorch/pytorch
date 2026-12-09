@@ -2805,6 +2805,116 @@ class ProcessGroupNCCL2MemPoolNoWindowTest(MultiProcContinuousTest):
             backend.deregister_mem_pool(pool)
 
 
+class ProcessGroupNCCL2PendingWindowTest(_ProcessGroupNCCL2SubgroupTest):
+    """Rank 0 gives a pool's segments symmetric windows while rank 1 does not,
+    so the registration waits for a peer that never joins. Only a nonblocking
+    communicator can stop it."""
+
+    world_size = 2
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file) -> None:
+        # MemPool binds to the current device, and setUp does not run in the
+        # worker processes.
+        torch.cuda.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    def _skip_unless_symmetric(self) -> None:
+        # Without a transport that supports symmetric memory (e.g. PCIe-only
+        # GPUs), every rank fails this allocation together, so all skip. It
+        # uses the blocking default group: on a nonblocking one, a registration
+        # that returned before its job finished would also look unsupported.
+        dist.all_reduce(torch.zeros(1, device=self.device))
+        backend = dist.get_backend_impl(device=self.device)
+        pool = torch.cuda.MemPool(backend.mem_allocator)
+        backend.register_mem_pool(pool, symm=True)
+        try:
+            with torch.cuda.use_mem_pool(pool):
+                torch.ones(1024 * 1024, device=self.device)
+        except RuntimeError as e:
+            if "does not support symmetric" not in str(e):
+                raise
+            self.skipTest(f"symmetric memory unsupported: {e}")
+        finally:
+            backend.deregister_mem_pool(pool)
+
+    def _register_without_peer(
+        self, abort: bool
+    ) -> tuple[list[Exception], list[int], int]:
+        """Returns rank 0's registration errors, abort hook calls and
+        communicator pointer afterwards."""
+        self._skip_unless_symmetric()
+        opts = dist.ProcessGroupNCCL.Options()
+        opts.config.blocking = 0
+        group = dist.new_group(pg_options=opts, device_id=self.device)
+        try:
+            backend = dist.get_backend_impl(group, self.device)
+            hooks = []
+            group.register_abort_hook(0, lambda: hooks.append(1))
+            pool = torch.cuda.MemPool(backend.mem_allocator)
+            with torch.cuda.use_mem_pool(pool):
+                tensor = torch.ones(1024 * 1024, device=self.device)
+            dist.all_reduce(tensor, group=group)
+            torch.cuda.synchronize()
+            errors = []
+            if self.rank == 0:
+                if not abort:
+                    dist.set_timeout(timedelta(seconds=3), group=group)
+
+                def register(pool: torch.cuda.MemPool) -> None:
+                    try:
+                        backend.register_mem_pool(pool, symm=True)
+                    except Exception as e:
+                        errors.append(e)
+
+                thread = threading.Thread(target=register, args=(pool,))
+                thread.start()
+                try:
+                    if abort:
+                        # Nothing observable marks the registration as
+                        # pending, so give it time to start.
+                        time.sleep(2)
+                        self.assertTrue(thread.is_alive())
+                        backend.abort()
+                    thread.join(timeout=60)
+                    self.assertFalse(thread.is_alive())
+                finally:
+                    # Rank 1 keeps its communicator until rank 0 is done;
+                    # aborting it earlier fails rank 0's registration instead.
+                    self._wait_for_rank_zero(group)
+            else:
+                self._wait_for_rank_zero(group)
+            comm_ptr = backend.comm_ptr
+            del tensor, pool
+            return errors, hooks, comm_ptr
+        finally:
+            self._abort_timed_out_group(group)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_abort_cancels_pending_window_registration(self) -> None:
+        errors, hooks, _ = self._register_without_peer(abort=True)
+        if self.rank == 0:
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], dist.DistBackendError)
+            message = str(errors[0])
+            self.assertIn("NCCL symmetric window registration cancelled", message)
+            # A requested abort runs its own teardown.
+            self.assertEqual(hooks, [])
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_pending_window_registration_times_out(self) -> None:
+        errors, hooks, comm_ptr = self._register_without_peer(abort=False)
+        if self.rank == 0:
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], dist.DistBackendError)
+            self.assertIn("timed out", str(errors[0]))
+            self.assertEqual(hooks, [])
+            # The registration aborted the communicator itself.
+            self.assertEqual(comm_ptr, 0)
+
+
 class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
     @classmethod
     def backend_str(cls, device) -> str:

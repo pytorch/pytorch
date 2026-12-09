@@ -656,6 +656,15 @@ With `nccl` and `nccl-lazy`:
   {func}`~torch.distributed.distributed_c10d.destroy_process_group`. Deregistering the pool
   tears down its segment windows immediately, so windows backed by it must not
   be used afterwards.
+- **Registration failures.** A symmetric window registration
+  (`register_mem_pool(symm=True)`, `_new_window`, or an allocation from a pool
+  registered with `symm=True`) waits for every rank. On a nonblocking process
+  group (`pg_options.config.blocking = 0` or `TORCH_NCCL_USE_COMM_NONBLOCKING=1`),
+  `backend.abort()` from another thread or the process-group timeout stops it,
+  and a registration that is stopped or fails while it waits aborts the
+  communicator without running the abort hooks. Create a new process group
+  afterwards, or call `reconfigure()` on a reconfigurable one. On a blocking
+  process group, the registration cannot be stopped.
 - **Limitations.** {meth}`~torch.distributed.distributed_c10d.Window.map_remote_tensor` only supports the local
   rank and requires the default `owning=True` registration, and
   {meth}`~torch.distributed.distributed_c10d.Window.get_attr` always reports `SEPARATE`.

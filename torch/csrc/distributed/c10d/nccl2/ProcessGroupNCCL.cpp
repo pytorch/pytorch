@@ -66,9 +66,12 @@ void waitForNcclCompletion(
     ncclComm_t comm,
     ncclResult_t status,
     std::chrono::milliseconds timeout,
-    std::string_view operation) {
+    std::string_view operation,
+    const std::function<bool()>& cancelled) {
   const auto start = std::chrono::steady_clock::now();
   while (status == ncclInProgress) {
+    TORCH_CHECK_WITH(
+        DistBackendError, !cancelled || !cancelled(), operation, " cancelled");
     TORCH_CHECK_WITH(
         DistBackendError,
         std::chrono::steady_clock::now() - start < timeout,
@@ -308,6 +311,7 @@ ncclConfig_t ProcessGroupNCCL::commConfig() {
 
 void ProcessGroupNCCL::initNcclResources() {
   c10::cuda::CUDAGuard gpuGuard(device_);
+  setRegistrationState(RegistrationState::READY);
 
   is_high_priority_stream_ = options_c10d_->is_high_priority_stream ||
       getCvarBool(::c10d::TORCH_NCCL_HIGH_PRIORITY, false);
@@ -679,6 +683,7 @@ void ProcessGroupNCCL::abortNcclComm() {
 }
 
 void ProcessGroupNCCL::stopWatchdog() {
+  setRegistrationState(RegistrationState::ABORTED);
   shutdown_ = true;
   {
     std::lock_guard<std::mutex> lock(timeout_mutex_);
@@ -759,6 +764,7 @@ void ProcessGroupNCCL::handleBlockingWaitFailure(
 }
 
 void ProcessGroupNCCL::revokeNcclComm() {
+  setRegistrationState(RegistrationState::ABORTED);
   // Idempotent: the timeout watchdog and a synchronous collective may both
   // observe the same timeout and attempt a revoke. Run the teardown (abort
   // hooks, memory hook detach, commRevoke) at most once per communicator
