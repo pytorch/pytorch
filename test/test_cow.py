@@ -61,15 +61,13 @@ def _capture(stream, enabled=True):
         return
     # torch.accelerator.Graph does not yet have a CUDA implementation.
     if stream.device.type == "cuda":
-        graph, graph_ctx = torch.cuda.CUDAGraph(), torch.cuda.graph
-    elif stream.device.type == "xpu":
-        graph, graph_ctx = torch.xpu.XPUGraph(), torch.xpu.graph
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            yield graph
     else:
-        raise unittest.SkipTest(
-            f"graph capture is not supported on {stream.device.type}"
-        )
-    with graph_ctx(graph, stream=stream):
-        yield graph
+        graph = torch.accelerator.Graph()
+        with stream, graph:
+            yield graph
 
 
 def _replays(graph, captured, inp):

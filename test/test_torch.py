@@ -592,11 +592,13 @@ class TestTorchDeviceType(TestCase):
         cow = torch._lazy_clone(torch.arange(4.0, device=device))
         self.assertTrue(torch._C._is_cow_tensor(cow))
         out = torch.zeros(4, device=device)
-        if self.device_type == "xpu":
-            g, graph = torch.xpu.XPUGraph(), torch.xpu.graph
-        else:
-            g, graph = torch.cuda.CUDAGraph(), torch.cuda.graph
-        with graph(g):
+        # torch.accelerator.Graph does not yet have a CUDA implementation.
+        capture = (
+            torch.cuda.graph(torch.cuda.CUDAGraph())
+            if self.device_type == "cuda"
+            else torch.accelerator.Graph()
+        )
+        with capture:
             with self.assertRaisesRegex(RuntimeError, "Materialize COW graph inputs"):
                 cow.const_data_ptr()
             self.assertTrue(torch._C._has_storage_data(cow))
