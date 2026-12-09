@@ -153,6 +153,16 @@ def _outer_config_opt(
     x = size_hints["x"]
     num_warps = None
 
+    if inductor_meta.get("batch_invariant"):
+        # Pin the mid-batch outer tile (XBLOCK=16, R0_BLOCK=min(rnumel, 32), 4 warps,
+        # matching the 1024 < x <= 36864 branch below) across all batch sizes.
+        return make_config(
+            16,
+            min(rnumel, 32),
+            num_warps=4,
+            register_intensive=register_intensive,
+        )
+
     if x <= 1024:
         x_block = max(min(x // 128, 8), 2)
         outer_r_block = min(rnumel, 64)
@@ -228,6 +238,15 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_native_mm_configs,
         )
 
+        batch_invariant = inductor_meta.get("batch_invariant")
+        # Lift the batch-dim hint to >= 4096 (matching get_persistent_configs) so
+        # downstream x-based thresholds pick the same config across batch sizes.
+        # Skip no_x_dim kernels (split scans, split-as-grid), which fix XBLOCK=1.
+        if batch_invariant and not inductor_meta.get("no_x_dim"):
+            size_hints = dict(size_hints)
+            if "x" in size_hints:
+                size_hints["x"] = max(size_hints["x"], 4096)
+
         reduction_hint = inductor_meta.get("reduction_hint")
         rnumel = get_total_reduction_numel(size_hints)
 
@@ -246,7 +265,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             "autotune_hints", ()
         )
         MAX_R0_BLOCK = self._max_r0_block(device_major)
-        if size_hints["x"] >= 1024 and loads_and_red >= 10:
+        # Under batch_invariant, the load count must not pick configs: a batch-1
+        # graph can fuse more loads into the same per-row kernel than a batch-N one.
+        if size_hints["x"] >= 1024 and loads_and_red >= 10 and not batch_invariant:
             MAX_R0_BLOCK = 1024
             register_intensive = True
 
@@ -366,7 +387,13 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
         configs: list[Config] = []
 
-        if inductor_meta.get("add_persistent_rblock") and loads_and_red <= 8:
+        # Skipped under batch_invariant: the flag and the load count both depend on
+        # what the kernel fuses.
+        if (
+            inductor_meta.get("add_persistent_rblock")
+            and loads_and_red <= 8
+            and not batch_invariant
+        ):
             xnumel = max(4096 // rnumel, 1)
             c = make_config(
                 xnumel,
@@ -390,6 +417,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             and device_major is not None
             and device_major >= 10
             and size_hints["x"] >= 2048
+            and not batch_invariant  # this config is picked by num_load / num_reduction
         )
         blackwell_inner_config = None
         if (
@@ -914,6 +942,10 @@ class ROCmReductionHeuristic(ReductionHeuristic):
         num_dynamic,
         register_intensive,
     ):
+        if inductor_meta.get("batch_invariant"):
+            # The tile below depends on num_load, which depends on what the kernel fuses.
+            return make_config(64, 8, register_intensive=register_intensive)
+
         # Column reductions are bandwidth bound. Shrink XBLOCK until the grid has at
         # least one program per CU.
         x = size_hints["x"]

@@ -5839,6 +5839,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self._reject_if_template_host_tma(var)
                 self._host_tma_non_materializable.add(var)
                 self._discard_host_tma_descriptor(var)
+                # TODO: under batch_invariant, a 1-row graph folds x out of this
+                # index, so tl.load returns [1, R0_BLOCK] broadcast to
+                # [XBLOCK, R0_BLOCK] and rows can differ in bits from an N-row
+                # graph (e.g. x.t().sum(-1)). Loading the full tile needs
+                # keeping x0 unfolded in prepare_indexing without breaking guards.
                 if run_load is not None:
                     index_str, shape = run_load.index_str, run_load.load_shape
                 else:
@@ -5946,6 +5951,28 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and not graph.get_dtype(name).is_floating_point
         )
 
+    @staticmethod
+    def _non_scalar_value_shape(value: CSEVariable) -> str | None:
+        if value.shape is None or all(str(dim) == "1" for dim in value.shape):
+            return None
+        return ", ".join(map(str, value.shape))
+
+    @staticmethod
+    def _is_constant_store_index(index: sympy.Expr, indexing: IndexingOptions) -> bool:
+        """Whether a store writes one address, so its pointer needs the value's shape.
+
+        Under batch_invariant, a 1-element x axis can run XBLOCK > 1 lanes, and
+        `prepare_indexing` folds that axis's index to a constant:
+
+            index x0, numels {"x": s0}, guard Eq(s0, 1)  ->  indexing.index 0  ->  True
+
+        Outside batch_invariant such an axis runs XBLOCK = 1, where the raw index is
+        enough: a [1, 1] pointer matches the [1, 1] value.
+        """
+        if config.batch_invariant:
+            return is_sympy_integer_like(indexing.index)
+        return is_sympy_integer_like(index)
+
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
@@ -5970,12 +5997,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 buffer_name=name,
                 arg_name=var,
             )
+        # Under batch_invariant, mask constant-index non-scalar stores so
+        # XBLOCK > 1 padding lanes never overwrite lane 0.
         indexing = self.indexing(
             index,
             dense_indexing=True,
             block_ptr=mode is None,
             tma_compatibility_checker=tma_compatibility_checker,
-            mask_constant_index=mode == "atomic_add",
+            mask_constant_index=(
+                mode == "atomic_add"
+                or (
+                    config.batch_invariant
+                    and self._non_scalar_value_shape(value) is not None
+                )
+            ),
         )
 
         if isinstance(indexing, IndexingOptions):
@@ -6009,14 +6044,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # With broadcast:
             # tl.store(out_ptr0 + (tl.full([1, 1], 0, tl.int32).broadcast_to((XBLOCK,1)), tmp4, xmask)
             indexing_str = indexing.index_str
-            if is_sympy_integer_like(index):
+            if self._is_constant_store_index(index, indexing):
                 if self.is_combo_kernel:
                     # In combo kernels, broadcast pointer to match mask shape
                     indexing_str += f".broadcast_to({self.dense_size_str()})"
-                elif value.shape is not None and not all(
-                    str(x) == "1" for x in value.shape
-                ):
-                    value_shape = ", ".join(map(str, value.shape))
+                elif (value_shape := self._non_scalar_value_shape(value)) is not None:
                     indexing_str += f".broadcast_to({value_shape})"
             self._reject_if_template_host_tma(var)
             self._host_tma_non_materializable.add(var)
@@ -6026,11 +6058,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.atomic_add_found = True
             indexing_str = indexing.index_str
             if (
-                is_sympy_integer_like(index)
-                and value.shape is not None
-                and not all(str(x) == "1" for x in value.shape)
+                self._is_constant_store_index(index, indexing)
+                and (value_shape := self._non_scalar_value_shape(value)) is not None
             ):
-                value_shape = ", ".join(map(str, value.shape))
                 indexing_str += f".broadcast_to({value_shape})"
             # PyTorch bool accumulation has OR semantics.
             atomic_op = "atomic_or" if dtype == torch.bool else "atomic_add"
@@ -6227,6 +6257,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # The sweep covered kernels with one or two online softmaxes.
         if online_softmax_nodes not in (1, 2):
             return False
+
+        # Under batch_invariant, skip the load-count and full-size-output sweep
+        # heuristics: a batch-1 graph can fuse extra loads or [V] outputs and
+        # otherwise flip between scalar and vector reduction orders.
+        if config.batch_invariant:
+            return True
+
         nodes = OrderedSet(features.scheduler_nodes())
         produced = OrderedSet(
             buf.get_name() for node in nodes for buf in node.get_outputs()
@@ -7303,6 +7340,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         indexing = self.indexing(
             index,
             block_ptr=True,
+            mask_constant_index=config.batch_invariant,
             tma_compatibility_checker=self.tma_compatibility_checker_cls(
                 kernel=self,
                 dtype=dtype,
@@ -7342,11 +7380,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
             indexing_str = indexing.index_str
             if (
-                is_sympy_integer_like(index)
-                and value.shape is not None
-                and not all(str(x) == "1" for x in value.shape)
+                self._is_constant_store_index(index, indexing)
+                and (value_shape := self._non_scalar_value_shape(value)) is not None
             ):
-                value_shape = ", ".join(map(str, value.shape))
                 indexing_str += f".broadcast_to({value_shape})"
 
             self.post_loop_store.writeline(
@@ -9162,6 +9198,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 V.graph.sizevars.statically_known_equals(tree.numel, 1)
                 and not (tree.is_reduction and self.persistent_reduction)
                 and not (self.mix_order_reduction and tree.prefix == "x")
+                # Under batch_invariant, XBLOCK can exceed a 1-element pointwise axis
+                # (e.g. a reduction's lifted x hint), so keep xmask for stores and atomics.
+                and not (config.batch_invariant and not tree.is_reduction)
             ):
                 return True
 
