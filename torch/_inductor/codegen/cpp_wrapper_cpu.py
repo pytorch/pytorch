@@ -20,6 +20,7 @@ import torch._inductor.async_compile
 import torch._ops
 from torch import dtype as torch_dtype
 from torch._inductor.runtime.runtime_utils import dynamo_timed
+from torch._utils_internal import get_file_path
 from torch.fx.experimental.symbolic_shapes import ConvertIntKey, DivideByKey, SymTypes
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import CleanDiv, FloorDiv, Mod, ModularIndexing
@@ -178,7 +179,7 @@ class DeferredCpuTritonCallWrapper:
             "const std::optional<std::string>& cubin_dir_ = std::nullopt"
         )
 
-        prefix.writeline(f"static __attribute__((noinline)) void {self.wrapper_name}(")
+        prefix.writeline(f"static AOTI_NOINLINE void {self.wrapper_name}(")
         with prefix.indent():
             for i, param in enumerate(param_lines):
                 comma = "," if i < len(param_lines) - 1 else ""
@@ -192,18 +193,23 @@ class DeferredCpuTritonCallWrapper:
         launcher_so: str,
         kernel_symbol: str,
     ) -> None:
-        # `std::call_once` keeps init thread-safe under concurrent first calls.
+        # Check the per-instance `kernels_` members rather than a function-static
+        # `std::once_flag`: an `AOTInductorModelContainer` with `num_runtimes > 1`
+        # (such as `FbAOTInductorModel` on CPU) holds multiple `AOTInductorModel`
+        # instances, each with its own `kernels_` struct, and a static `once_flag`
+        # leaves every instance after the first with null function pointers.
         kernel_member = f"kernels_.{self.kernel_name}_kernel_fn"
         launcher_member = f"kernels_.{self.kernel_name}_launcher_fn"
         prefix.splice(f"""
             using namespace torch::aot_inductor;
-            static std::once_flag {self.kernel_name}_init_flag;
-            std::call_once({self.kernel_name}_init_flag, [&]() {{
+            if ({kernel_member} == nullptr) {{
                 {kernel_member} = loadCpuTritonKernel(
                     "{kernel_so}", "{kernel_symbol}", cubin_dir_);
+            }}
+            if ({launcher_member} == nullptr) {{
                 {launcher_member} = loadCpuTritonLauncher(
                     "{launcher_so}", cubin_dir_);
-            }});
+            }}
             """)
 
     def _generate_launch(
@@ -633,9 +639,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             f"torch/csrc/inductor/aoti_torch/generated/extend/c_shim_{self.device}.h"
         )
         extend_aoti_c_shim_path = os.path.join(
-            os.path.dirname(torch.__file__),
-            "include",
-            extend_aoti_c_shim_include,
+            get_file_path("torch"), "include", extend_aoti_c_shim_include
         )
         if os.path.exists(extend_aoti_c_shim_path):
             self.header.splice(f"#include <{extend_aoti_c_shim_include}>")
@@ -1646,6 +1650,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
         prefix.writeline("#endif")
         prefix.writeline("#include <mutex>")
+        prefix.writeline("#include <torch/csrc/inductor/aoti_runtime/utils.h>")
         prefix.writeline(
             "#include <torch/csrc/inductor/aoti_runtime/cpu_triton_runtime_wrappers.h>"
         )

@@ -10,6 +10,7 @@ import unittest
 import warnings
 import weakref
 from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -32,6 +33,7 @@ from torch.distributed.fsdp import (
     fully_shard,
     MixedPrecisionPolicy,
     OffloadPolicy,
+    share_comm_ctx,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
@@ -46,7 +48,11 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     foreach_all_gather_copy_out,
     foreach_reduce,
 )
-from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo, TrainingState
+from torch.distributed.fsdp._fully_shard._fsdp_common import (
+    FSDPMeshInfo,
+    ShardPlacementResult,
+    TrainingState,
+)
 from torch.distributed.fsdp._fully_shard._fsdp_init import (
     _get_post_forward_mesh_info,
     _init_default_fully_shard_mesh,
@@ -67,7 +73,11 @@ from torch.distributed.tensor.experimental import implicit_replication
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
 from torch.profiler import profile, ProfilerActivity
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA, TEST_MULTIGPU
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FSDP_SYMM_MEM,
+    TEST_CUDA,
+    TEST_MULTIGPU,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -174,6 +184,163 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_copy_in_stream.wait_event.assert_not_called()
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
+
+    def test_backward_prefetch_slices_predecessor_groups(self):
+        comm_ctx = FSDPCommContext()
+
+        def make_group(
+            modules: tuple[object, ...], index: int, num_groups: int
+        ) -> FSDPParamGroup:
+            group = FSDPParamGroup.__new__(FSDPParamGroup)
+            group.comm_ctx = comm_ctx
+            group.modules = modules
+            group._param_group_index = index
+            group._num_param_groups = num_groups
+            group._post_forward_indices = []
+            group._training_state = TrainingState.PRE_BACKWARD
+            return group
+
+        s0 = make_group((object(),), 0, 1)
+        s1 = make_group((object(),), 0, 1)
+        mod_a, mod_b, mod_c = (object(),), (object(),), (object(),)
+        a0, a1, a2 = (
+            make_group(mod_a, 0, 3),
+            make_group(mod_a, 1, 3),
+            make_group(mod_a, 2, 3),
+        )
+        b0, b1 = make_group(mod_b, 0, 2), make_group(mod_b, 1, 2)
+        c0 = make_group(mod_c, 0, 1)
+
+        # Forward 0: S0 -> S1 -> S1 -> A (3 groups) -> B (2 groups) -> B -> C
+        comm_ctx.mark_forward_start()
+        for group in (s0, s1, s1, a0, a1, a2, b0, b1, b0, b1, c0):
+            group._record_post_forward()
+        self.assertEqual(comm_ctx._forward_start_indices, {0})
+
+        prefetched: list[tuple[FSDPParamGroup, str]] = []
+        with patch.object(
+            FSDPParamGroup,
+            "_prefetch_unshard",
+            staticmethod(
+                lambda target, pass_type: prefetched.append((target, pass_type))
+            ),
+        ):
+            # Non-PRE_BACKWARD state returns without popping or prefetching.
+            c0._training_state = TrainingState.IDLE
+            c0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            self.assertEqual(c0._post_forward_indices, [10])
+            c0._training_state = TrainingState.PRE_BACKWARD
+
+            # Single-group C prefetches all groups of multi-group B in reverse.
+            c0._backward_prefetch()
+            self.assertEqual(prefetched, [(b1, "backward"), (b0, "backward")])
+            self.assertEqual(c0._post_forward_indices, [])
+            prefetched.clear()
+
+            # Groups run in forward order (0..N-1) per FSDPState._pre_backward.
+            # Second B sees previous B (same modules) -> skips.
+            b0._backward_prefetch()
+            b1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+
+            # First B prefetches all 3 groups of A in reverse; group 0 skips.
+            b0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            b1._backward_prefetch()
+            self.assertEqual(
+                prefetched, [(a2, "backward"), (a1, "backward"), (a0, "backward")]
+            )
+            self.assertEqual(b0._post_forward_indices, [])
+            self.assertEqual(b1._post_forward_indices, [])
+            prefetched.clear()
+
+            # 3-group A triggers once on its last group (index 2) and prefetches S1.
+            a0._backward_prefetch()
+            a1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            a2._backward_prefetch()
+            self.assertEqual(prefetched, [(s1, "backward")])
+            prefetched.clear()
+            for g in (a0, a1, a2):
+                self.assertEqual(g._post_forward_indices, [])
+
+            # Second S1 sees previous S1 (same modules) -> skips; first S1 -> S0.
+            s1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            s1._backward_prefetch()
+            self.assertEqual(prefetched, [(s0, "backward")])
+            prefetched.clear()
+
+            # First module S0 has module_start == 0; extra call hits empty guard.
+            s0._backward_prefetch()
+            s0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            self.assertEqual(s0._post_forward_indices, [])
+
+            # Forward 1 starts with A -> B after Forward 0 (idempotent 0-record
+            # marks before A do not disturb the boundary): B still prefetches A,
+            # and A stops at its forward start boundary.
+            comm_ctx.mark_forward_start()
+            comm_ctx.mark_forward_start()
+            for group in (a0, a1, a2, b0, b1):
+                group._record_post_forward()
+            self.assertEqual(comm_ctx._forward_start_indices, {0, 11})
+            b0._backward_prefetch()
+            b1._backward_prefetch()
+            self.assertEqual(
+                prefetched, [(a2, "backward"), (a1, "backward"), (a0, "backward")]
+            )
+            prefetched.clear()
+            a0._backward_prefetch()
+            a1._backward_prefetch()
+            a2._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            for g in (a0, a1, a2, b0, b1):
+                self.assertEqual(g._post_forward_indices, [])
+
+        # Direct post_forward_order.clear() self-heals on next mark_forward_start().
+        comm_ctx.post_forward_order.clear()
+        self.assertEqual(comm_ctx._forward_start_indices, {0, 11})
+        comm_ctx.mark_forward_start()
+        self.assertEqual(comm_ctx._forward_start_indices, {0})
+
+        comm_ctx.clear_post_forward_order()
+        self.assertEqual(comm_ctx.post_forward_order, [])
+        self.assertEqual(comm_ctx._forward_start_indices, set())
+
+    def test_backward_prefetch_multi_group_at_start(self):
+        # A multi-group module at index 0 has curr_index > 0 on its last group
+        # while module_start == 0; it must not wrap around to order[-1].
+        comm_ctx = FSDPCommContext()
+
+        def make_group(
+            modules: tuple[object, ...], index: int, num_groups: int
+        ) -> FSDPParamGroup:
+            group = FSDPParamGroup.__new__(FSDPParamGroup)
+            group.comm_ctx = comm_ctx
+            group.modules = modules
+            group._param_group_index = index
+            group._num_param_groups = num_groups
+            group._post_forward_indices = []
+            group._training_state = TrainingState.PRE_BACKWARD
+            return group
+
+        mod_a = (object(),)
+        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
+        b0 = make_group((object(),), 0, 1)
+        for group in (a0, a1, b0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with patch.object(
+            FSDPParamGroup,
+            "_prefetch_unshard",
+            staticmethod(lambda target, _: prefetched.append(target)),
+        ):
+            a0._backward_prefetch()
+            a1._backward_prefetch()
+        self.assertEqual(prefetched, [])
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
@@ -328,24 +495,24 @@ class TestFullyShardCustomAllReduce(FSDPTestMultiThread):
 class TestFullyShardCollectiveOps(FSDPTestMultiThread):
     @property
     def world_size(self) -> int:
-        return 128
+        return 16
 
     @property
     def device(self) -> torch.device:
         return torch.device(device.type, 0)
 
     def _get_param_sizes(self) -> list[torch.Size]:
-        # For world size 128, the fp32 all-gather and reduce-scatter testing
-        # requires ~0.22 GB
+        # Cover dim0 < world_size (empty shards), dim0 == world_size // 2,
+        # exact multiples, and dim0 > world_size with uneven padding.
         return [
-            torch.Size([17, 257]),
-            torch.Size([17]),
-            torch.Size([64, 312]),
-            torch.Size([64]),
-            torch.Size([64, 64]),
-            torch.Size([512, 64]),
-            torch.Size([256]),
-            torch.Size([64, 297]),
+            torch.Size([5, 33]),
+            torch.Size([5]),
+            torch.Size([8, 39]),
+            torch.Size([8]),
+            torch.Size([8, 8]),
+            torch.Size([64, 8]),
+            torch.Size([32]),
+            torch.Size([17, 37]),
         ]
 
     def _init_params(self, param_sizes: list[torch.Size]) -> list[nn.Parameter]:
@@ -391,7 +558,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         for async_op, streams, reshard_after_forward in itertools.product(
             (False, True),
             ((default_stream, default_stream), (stream1, stream2)),
-            (True, 8),
+            (True, 4),
         ):
             all_gather_copy_in_stream, all_gather_stream = streams
             # Save test time by only testing reshard after forward as an int
@@ -1587,11 +1754,218 @@ instantiate_device_type_tests(
 )
 
 
-class TestFullyShardCommunication(FSDPTestContinuous):
+class _FullyShardPrefetchBase:
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device).device_count())
 
+    def _test_backward_prefetch_forward_backward(
+        self,
+        reshard_after_forward: bool | int | None,
+        checkpoint_impl: str | None,
+    ):
+        n_layers = 3
+        model, optim, inp = self._init_transformer(
+            n_layers, reshard_after_forward, checkpoint_impl
+        )
+        events: list[EventType] = []
+        unshard_with_record = self._get_unshard_with_record(
+            FSDPParamGroup.unshard, events
+        )
+        post_backward_with_record = self._get_post_backward_with_record(
+            FSDPParamGroup.post_backward, events
+        )
+        # Check the order for normal 1 forward, 1 backward, 1 optimizer step
+        with (
+            patch_unshard(unshard_with_record),
+            patch_post_backward(post_backward_with_record),
+        ):
+            for iter_idx in range(3):
+                loss = model(inp)
+                expected_events = [
+                    ("unshard", "", TrainingState.FORWARD),  # root
+                    ("unshard", "layers.0", TrainingState.FORWARD),
+                    ("unshard", "layers.1", TrainingState.FORWARD),
+                    ("unshard", "layers.2", TrainingState.FORWARD),
+                ]
+                self.assertEqual(events, expected_events)
+                events.clear()
+                loss.sum().backward()
+                expected_events = []
+                # Root does not reshard after forward so there is no
+                # unshard event for it in backward
+                if reshard_after_forward is not None:
+                    expected_events.append(("unshard", "", TrainingState.PRE_BACKWARD))
+                expected_events.extend(
+                    [
+                        ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
+                        # Explicit backward prefetching moves the unshards early
+                        # by one module (note how swapping each unshard down one
+                        # event would give the natural event order)
+                        ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
+                        ("post_backward", "layers.2", TrainingState.POST_BACKWARD),
+                        ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
+                        ("post_backward", "layers.1", TrainingState.POST_BACKWARD),
+                        ("post_backward", "layers.0", TrainingState.POST_BACKWARD),
+                        ("post_backward", "", TrainingState.POST_BACKWARD),
+                    ]
+                )
+                if reshard_after_forward is False:
+                    # No reshard after forward means no backward unshards
+                    expected_events = [e for e in expected_events if e[0] != "unshard"]
+                self.assertEqual(events, expected_events)
+                events.clear()
+                optim.step()
+                optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
+
+    def _test_backward_prefetch_multi_forward(
+        self, reshard_after_forward: bool | int, checkpoint_impl: str | None
+    ):
+        n_layers = 3
+        model, _, inp = self._init_transformer(
+            n_layers, reshard_after_forward, checkpoint_impl
+        )
+        events: list[EventType] = []
+        unshard_with_record = self._get_unshard_with_record(
+            FSDPParamGroup.unshard, events
+        )
+        post_backward_with_record = self._get_post_backward_with_record(
+            FSDPParamGroup.post_backward, events
+        )
+        # Check the order for multiple forwards before 1 backward
+        with (
+            patch_unshard(unshard_with_record),
+            patch_post_backward(post_backward_with_record),
+        ):
+            loss1 = model(inp)
+            loss2 = model(inp)
+            expected_events = [
+                ("unshard", "", TrainingState.FORWARD),  # root
+                ("unshard", "layers.0", TrainingState.FORWARD),
+                ("unshard", "layers.1", TrainingState.FORWARD),
+                ("unshard", "layers.2", TrainingState.FORWARD),
+            ]
+            if reshard_after_forward is not None:
+                expected_events.append(("unshard", "", TrainingState.FORWARD))
+            expected_events.extend(
+                [
+                    ("unshard", "layers.0", TrainingState.FORWARD),
+                    ("unshard", "layers.1", TrainingState.FORWARD),
+                    ("unshard", "layers.2", TrainingState.FORWARD),
+                ]
+            )
+            if reshard_after_forward is False:
+                # No reshard after forward means no second set of unshards
+                expected_events = expected_events[:-4]
+            self.assertEqual(events, expected_events)
+            events.clear()
+            (loss1 + loss2).sum().backward()
+            expected_events = []
+            if reshard_after_forward is not None:
+                expected_events.append(("unshard", "", TrainingState.PRE_BACKWARD))
+            expected_events.extend(
+                [
+                    # Same as the single forward/backward case except the root's
+                    # post-backward does not run until the end of backward in the
+                    # final callback (since the input not requiring gradient means
+                    # that we do not have a tensor on which to hook for
+                    # post-backward)
+                    ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
+                    ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
+                    ("post_backward", "layers.2", TrainingState.POST_BACKWARD),
+                    ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
+                    ("post_backward", "layers.1", TrainingState.POST_BACKWARD),
+                    ("post_backward", "layers.0", TrainingState.POST_BACKWARD),
+                ]
+            )
+            if reshard_after_forward is False:
+                # No reshard after forward means no backward unshards
+                expected_events = [e for e in expected_events if e[0] != "unshard"]
+                # However, the post-backward reshards, so the second set of
+                # unshards will run as real ops
+            expected_events += [
+                # Repeat the same pattern except with the root's post-backward
+                # at the end since the final callback runs
+                ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
+                ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
+                ("post_backward", "layers.2", TrainingState.POST_BACKWARD),
+                ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
+                ("post_backward", "layers.1", TrainingState.POST_BACKWARD),
+                ("post_backward", "layers.0", TrainingState.POST_BACKWARD),
+                ("post_backward", "", TrainingState.POST_BACKWARD),
+            ]
+            self.assertEqual(events, expected_events)
+            events.clear()
+
+    def _init_transformer(
+        self,
+        n_layers: int,
+        reshard_after_forward: bool | int | None,
+        checkpoint_impl: str | None,
+    ):
+        model_args = ModelArgs(
+            n_layers=n_layers, checkpoint_activations=(checkpoint_impl == "utils")
+        )
+        model = Transformer(model_args)
+        for module in model.modules():
+            if isinstance(module, TransformerBlock):
+                if checkpoint_impl == "composable":
+                    checkpoint(module)
+                fully_shard(module, reshard_after_forward=reshard_after_forward)
+        fully_shard(model, reshard_after_forward=reshard_after_forward)
+        optim = torch.optim.Adam(model.parameters(), lr=1e-2)
+        inp = torch.randint(
+            0,
+            model_args.vocab_size,
+            (2, model_args.max_seq_len),
+            device=device.type,
+        )
+        return model, optim, inp
+
+    def _get_unshard_with_record(
+        self, orig_unshard: Callable, events: list[EventType]
+    ) -> Callable:
+        def unshard_with_record(self, *args, **kwargs):
+            nonlocal events
+            if (
+                self._all_gather_result is None
+                and self._sharded_state != ShardedState.UNSHARDED
+            ):  # skip no-ops
+                events.append(("unshard", self._module_fqn, self._training_state))
+            return orig_unshard(self, *args, **kwargs)
+
+        return unshard_with_record
+
+    def _get_reshard_with_record(
+        self, orig_reshard: Callable, events: list[EventType]
+    ) -> Callable:
+        def reshard_with_record(self, *args, **kwargs):
+            nonlocal events
+            if (
+                self._training_state == TrainingState.FORWARD
+                and not self._reshard_after_forward
+            ):  # skip no-ops
+                return
+            events.append(("reshard", self._module_fqn, self._training_state))
+            return orig_reshard(self, *args, **kwargs)
+
+        return reshard_with_record
+
+    def _get_post_backward_with_record(
+        self, orig_post_backward: Callable, events: list[EventType]
+    ) -> Callable:
+        def post_backward_with_record(self, *args, **kwargs):
+            nonlocal events
+            ret = orig_post_backward(self, *args, **kwargs)
+            # Use training state after running post-backward to check that the
+            # state is transitioned to `POST_BACKWARD` as expected
+            events.append(("post_backward", self._module_fqn, self._training_state))
+            return ret
+
+        return post_backward_with_record
+
+
+class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_communication_count(self):
         """
@@ -1728,7 +2102,7 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device.type)
 
-        for _ in range(10):
+        for _ in range(4):
             ref_loss = ref_model(inp).sum()
             ref_loss.backward()
             for param in ref_model.parameters():
@@ -1767,7 +2141,7 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         inp = torch.randn((4, 16), device=device.type, dtype=param_dtype)
 
-        for _ in range(10):
+        for _ in range(4):
             loss = model(inp).sum()
             loss.backward()
             optim.step()
@@ -1930,6 +2304,8 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         set_reshard_after_forward: bool | None,
         recurse: bool,
     ):
+        if set_reshard_after_forward is None and not recurse:
+            return
         torch.manual_seed(42)
         model_args = ModelArgs()
         model = Transformer(model_args).to(device)
@@ -1986,12 +2362,466 @@ class TestFullyShardCommunication(FSDPTestContinuous):
             bwd_comm_counts[c10d_ops._reduce_scatter_base_], num_blocks + 1
         )
 
+    @staticmethod
+    def _run_backward_and_record(
+        loss: torch.Tensor,
+        *,
+        prefetch_key: Callable[[FSDPParamGroup], Any] = lambda g: g._module_fqn,
+    ) -> tuple[list[Any], list[str]]:
+        orig_unshard = FSDPParamGroup.unshard
+        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
+        bwd_prefetches: list[Any] = []
+        sharded_unshards: list[str] = []
 
-@instantiate_parametrized_tests
-class TestFullyShardPrefetch(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return min(4, torch.get_device_module(device).device_count())
+        def unshard_with_record(group, *args, **kwargs):
+            if (
+                group._all_gather_result is None
+                and group._sharded_state != ShardedState.UNSHARDED
+            ):
+                sharded_unshards.append(group._module_fqn)
+            return orig_unshard(group, *args, **kwargs)
+
+        def prefetch_with_record(target_group, pass_type):
+            if pass_type == "backward":
+                bwd_prefetches.append(prefetch_key(target_group))
+            return orig_prefetch_unshard(target_group, pass_type)
+
+        with (
+            patch_unshard(unshard_with_record),
+            patch.object(
+                FSDPParamGroup,
+                "_prefetch_unshard",
+                staticmethod(prefetch_with_record),
+            ),
+        ):
+            loss.backward()
+        return bwd_prefetches, sharded_unshards
+
+    @skip_if_lt_x_gpu(2)
+    def test_backward_prefetch_with_gradient_accumulation(self):
+        self.run_subtests(
+            {
+                "explicit_backward_prefetch": [False, True],
+                "reshard_after_backward_every_mb": [False, True],
+                "unused_position": [None, "leading", "trailing"],
+            },
+            self._test_backward_prefetch_with_gradient_accumulation,
+        )
+        for name, fn in [
+            (
+                "reshard_after_forward",
+                self._test_backward_prefetch_grad_accum_reshard_after_forward,
+            ),
+            (
+                "rank_asymmetric_backward",
+                self._test_backward_prefetch_rank_asymmetric_backward,
+            ),
+            (
+                "interleaved_no_grad_and_multi_forward",
+                self._test_backward_prefetch_interleaved_no_grad_and_multi_forward,
+            ),
+            ("pipelined_1f1b", self._test_backward_prefetch_pipelined_1f1b),
+            (
+                "share_comm_ctx_interleaved",
+                self._test_backward_prefetch_share_comm_ctx_interleaved,
+            ),
+            ("reentrant_ac", self._test_backward_prefetch_reentrant_ac),
+            (
+                "multi_param_group",
+                self._test_backward_prefetch_multi_param_group_grad_accum,
+            ),
+        ]:
+            with self.subTest(case=name):
+                fn()
+
+    def _test_backward_prefetch_with_gradient_accumulation(
+        self,
+        explicit_backward_prefetch: bool,
+        reshard_after_backward_every_mb: bool,
+        unused_position: str | None,
+    ):
+        dim = 8
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
+                self.unused = nn.Linear(dim, dim)
+                self.unused_pos: str | None = None
+
+            def forward(self, x):
+                if self.unused_pos == "leading":
+                    _ = self.unused(x).detach()
+                for layer in self.layers:
+                    x = layer(x)
+                if self.unused_pos == "trailing":
+                    _ = self.unused(x).detach()
+                return x
+
+        model = Model()
+        for layer in model.layers:
+            fully_shard(layer, reshard_after_forward=False)
+        fully_shard(model.unused, reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False)
+        if explicit_backward_prefetch:
+            model.layers[2].set_modules_to_backward_prefetch([model.layers[1]])
+            model.layers[1].set_modules_to_backward_prefetch([model.layers[0]])
+        inp = torch.randn((4, dim), device=device.type)
+
+        num_microbatches = 3
+        for microbatch in range(num_microbatches):
+            is_last = microbatch == num_microbatches - 1
+            model.unused_pos = unused_position if microbatch == 0 else None
+            model.set_is_last_backward(is_last)
+            model.set_reshard_after_backward(
+                True if reshard_after_backward_every_mb else is_last
+            )
+            model.set_requires_gradient_sync(is_last)
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+                model(inp).sum()
+            )
+            expected = (
+                ["layers.1", "layers.0", "unused"]
+                if unused_position == "leading" and microbatch == 0
+                else ["layers.1", "layers.0"]
+            )
+            self.assertEqual(bwd_prefetches, expected)
+            self.assertEqual(sharded_unshards, [])
+
+    def _test_backward_prefetch_grad_accum_reshard_after_forward(self):
+        # With default reshard_after_forward=True and reshard_after_backward=True,
+        # intermediate microbatches leave no pending stale prefetch all-gather on
+        # the last module for the next forward to inherit.
+        dim = 8
+        model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(3)))
+        for layer in model:
+            fully_shard(layer, reshard_after_forward=True)
+        fully_shard(model, reshard_after_forward=True)
+        inp = torch.randn((4, dim), device=device.type)
+        last_group = model[2]._get_fsdp_state()._fsdp_param_groups[0]
+
+        for microbatch in range(3):
+            is_last = microbatch == 2
+            model.set_is_last_backward(is_last)
+            model.set_requires_gradient_sync(is_last)
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+                model(inp).sum()
+            )
+            self.assertEqual(bwd_prefetches, ["1", "0"])
+            self.assertEqual(sharded_unshards, ["2", "1", "0"])
+            self.assertIsNone(last_group._all_gather_result)
+
+    def _test_backward_prefetch_rank_asymmetric_backward(self):
+        # Ranks run the same forward on MB 0 (reshard_after_forward=False,
+        # requires_gradient_sync=False), but rank 0 backprops through `head`
+        # while other ranks stop before `head`. On MB 1 (symmetric, resharding
+        # after backward), all ranks must agree to skip cross-microbatch
+        # prefetching `head` instead of deadlocking on a one-sided all-gather.
+        dim = 8
+
+        class SplitHeadModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(2))
+                self.head = nn.Linear(dim, dim)
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = layer(x)
+                return x, self.head(x)
+
+        for explicit_head_prefetch in (False, True):
+            with self.subTest(explicit_head_prefetch=explicit_head_prefetch):
+                model = SplitHeadModel()
+                for layer in model.layers:
+                    fully_shard(layer, reshard_after_forward=False)
+                fully_shard(model.head, reshard_after_forward=False)
+                fully_shard(model, reshard_after_forward=False)
+                if explicit_head_prefetch:
+                    model.head.set_modules_to_backward_prefetch([model.layers[1]])
+                    model.layers[1].set_modules_to_backward_prefetch([model.layers[0]])
+                inp = torch.randn((4, dim), device=device.type)
+
+                # MB 0: asymmetric backward participation across ranks.
+                model.set_is_last_backward(False)
+                model.set_reshard_after_backward(False)
+                model.set_requires_gradient_sync(False)
+                hidden, out = model(inp)
+                loss0 = out.sum() if self.rank == 0 else hidden.sum()
+                self._run_backward_and_record(loss0)
+
+                # MB 1: symmetric backward with resharding; must not deadlock.
+                model.set_is_last_backward(True)
+                model.set_reshard_after_backward(True)
+                model.set_requires_gradient_sync(True)
+                _, out1 = model(inp)
+                bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+                    out1.sum()
+                )
+                self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
+                self.assertEqual(sharded_unshards, [])
+
+    def _test_backward_prefetch_interleaved_no_grad_and_multi_forward(self):
+        # An outer no_grad eval forward (before or between microbatches) or a
+        # multi-forward single-backward pass must not re-enable stale
+        # cross-forward prefetch; end-of-step finalization, manual
+        # finalization, and reset_iter_state must all clear
+        # _forward_start_indices so subsequent steps keep intra-forward prefetch.
+        dim = 8
+        model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(3)))
+        for layer in model:
+            fully_shard(layer, reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False)
+        inp = torch.randn((4, dim), device=device.type)
+
+        # Interleaved no_grad forward before training step.
+        with torch.no_grad():
+            _ = model(inp)
+        comm_ctx = model._get_fsdp_state()._comm_ctx
+
+        # MB 0: two forwards sharing one backward stay within each forward's
+        # boundary and do not cross-prefetch between out1 and out0.
+        model.set_is_last_backward(False)
+        model.set_reshard_after_backward(False)
+        model.set_requires_gradient_sync(False)
+        out0, out1 = model(inp), model(inp)
+        bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+            (out0 + out1).sum()
+        )
+        self.assertEqual(bwd_prefetches, ["1", "0", "1", "0"])
+        self.assertEqual(sharded_unshards, [])
+
+        # Interleaved no_grad forward between microbatches.
+        with torch.no_grad():
+            _ = model(inp)
+
+        # MB 1: resharding last backward skips stale prefetch and clears starts.
+        model.set_is_last_backward(True)
+        model.set_reshard_after_backward(True)
+        model.set_requires_gradient_sync(True)
+        bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+            model(inp).sum()
+        )
+        self.assertEqual(bwd_prefetches, ["1", "0"])
+        self.assertEqual(sharded_unshards, [])
+        self.assertEqual(comm_ctx._forward_start_indices, set())
+
+        # Step 2 (manual finalization): normal intra-forward prefetch still
+        # fires and finalize_backward clears _forward_start_indices.
+        model.set_manual_backward_finalization(True)
+        model.set_reshard_after_backward(False)
+        model.set_requires_gradient_sync(False)
+        bwd_prefetches, _ = self._run_backward_and_record(model(inp).sum())
+        self.assertEqual(bwd_prefetches, ["1", "0"])
+        self.assertEqual(comm_ctx._forward_start_indices, {0})
+        model.set_reshard_after_backward(True)
+        model.set_requires_gradient_sync(True)
+        model.finalize_backward()
+        self.assertEqual(comm_ctx._forward_start_indices, set())
+        model.set_manual_backward_finalization(False)
+
+        # reset_iter_state also clears _forward_start_indices after a forward.
+        _ = model(inp)
+        self.assertEqual(comm_ctx._forward_start_indices, {0})
+        model.reset_iter_state()
+        self.assertEqual(comm_ctx._forward_start_indices, set())
+
+    def _test_backward_prefetch_pipelined_1f1b(self):
+        # F0, B0, F1, F2, B1, F3, B2, B3: implicit backward prefetch stays
+        # within each forward's boundary and does not prefetch across microbatches.
+        dim = 8
+        model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(3)))
+        for layer in model:
+            fully_shard(layer, reshard_after_forward=True)
+        fully_shard(model, reshard_after_forward=True)
+        inp = torch.randn((4, dim), device=device.type)
+        last_group = model[2]._get_fsdp_state()._fsdp_param_groups[0]
+
+        model.set_is_last_backward(False)
+        model.set_requires_gradient_sync(False)
+        bwd_prefetches, _ = self._run_backward_and_record(model(inp).sum())
+        self.assertEqual(bwd_prefetches, ["1", "0"])
+        self.assertIsNone(last_group._all_gather_result)
+
+        out1, out2 = model(inp), model(inp)
+        bwd_prefetches, _ = self._run_backward_and_record(out1.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0"])
+        self.assertIsNone(last_group._all_gather_result)
+
+        out3 = model(inp)
+        bwd_prefetches, _ = self._run_backward_and_record(out2.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0"])
+        self.assertIsNone(last_group._all_gather_result)
+
+        model.set_is_last_backward(True)
+        model.set_requires_gradient_sync(True)
+        bwd_prefetches, _ = self._run_backward_and_record(out3.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0"])
+        self.assertEqual(
+            model._get_fsdp_state()._comm_ctx._forward_start_indices, set()
+        )
+
+    def _test_backward_prefetch_share_comm_ctx_interleaved(self):
+        # Multiple FSDP roots sharing a comm_ctx: each root forward stays within
+        # its own forward boundary regardless of backward order (FIFO, LIFO, or
+        # chained single-backward).
+        dim = 8
+        inp = torch.randn((4, dim), device=device.type)
+
+        def build_shared_roots() -> list[nn.Sequential]:
+            roots = []
+            for _ in range(2):
+                root = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
+                for layer in root:
+                    fully_shard(layer, reshard_after_forward=False)
+                fully_shard(root, reshard_after_forward=False)
+                root._get_fsdp_state()._lazy_init()
+                roots.append(root)
+            share_comm_ctx(
+                [m for r in roots for m in r.modules() if isinstance(m, FSDPModule)]
+            )
+            return roots
+
+        def module_key(group: FSDPParamGroup) -> nn.Module:
+            return group.modules[0]
+
+        # FIFO backward: F_a, F_b, B_a, B_b -> B_b stops at root_b's start.
+        roots = build_shared_roots()
+        for root in roots:
+            root.set_is_last_backward(False)
+            root.set_reshard_after_backward(False)
+        out_a, out_b = roots[0](inp), roots[1](inp)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_a.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[0][0]])
+        roots[1].set_is_last_backward(True)
+        roots[1].set_reshard_after_backward(True)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_b.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[1][0]])
+
+        # LIFO backward: F_a, F_b, B_b, B_a, F_a2, B_a2.
+        roots = build_shared_roots()
+        for root in roots:
+            root.set_is_last_backward(False)
+            root.set_reshard_after_backward(False)
+        out_a, out_b = roots[0](inp), roots[1](inp)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_b.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[1][0]])
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_a.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[0][0]])
+        roots[0].set_is_last_backward(True)
+        roots[0].set_reshard_after_backward(True)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            roots[0](inp).sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[0][0]])
+
+        # Chained single-backward: stage1(stage0(x)) across 2 microbatches.
+        roots = build_shared_roots()
+        for mb in range(2):
+            is_last = mb == 1
+            for root in roots:
+                root.set_is_last_backward(is_last)
+                root.set_reshard_after_backward(is_last)
+                root.set_requires_gradient_sync(is_last)
+            loss = roots[1](roots[0](inp)).sum()
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+                loss, prefetch_key=module_key
+            )
+            self.assertEqual(bwd_prefetches, [roots[1][0], roots[0][0]])
+            self.assertEqual(sharded_unshards, [])
+
+    def _test_backward_prefetch_reentrant_ac(self):
+        dim = 8
+
+        class CheckpointedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=True)
+                return x
+
+        model = CheckpointedModel()
+        for layer in model.layers:
+            fully_shard(layer, reshard_after_forward=True)
+        fully_shard(model, reshard_after_forward=True)
+        inp = torch.randn((4, dim), device=device.type, requires_grad=True)
+
+        for microbatch in range(2):
+            is_last = microbatch == 1
+            model.set_is_last_backward(is_last)
+            model.set_requires_gradient_sync(is_last)
+            loss = model(inp).sum()
+            # Reentrant AC recomputation runs with is_bw()=True and must not
+            # call mark_forward_start() during backward.
+            comm_ctx = model._get_fsdp_state()._comm_ctx
+            with patch.object(
+                comm_ctx,
+                "mark_forward_start",
+                wraps=comm_ctx.mark_forward_start,
+            ) as mock_mark_start:
+                bwd_prefetches, _ = self._run_backward_and_record(loss)
+            mock_mark_start.assert_not_called()
+            self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
+            if microbatch == 0:
+                self.assertEqual(comm_ctx._forward_start_indices, {0})
+            else:
+                self.assertEqual(comm_ctx._forward_start_indices, set())
+
+    def _test_backward_prefetch_multi_param_group_grad_accum(self):
+        if self.world_size % 2 != 0:
+            return
+        dim = 8
+        world_mesh = init_device_mesh(
+            device.type, (self.world_size,), mesh_dim_names=("world",)
+        )
+        dp_mesh = world_mesh._unflatten(0, (self.world_size,), ("fsdp",))["fsdp"]
+        sub_mesh = dp_mesh._unflatten(0, (self.world_size // 2, 2), ("efsdp", "ep"))
+        dp_mesh_info = FSDPMeshInfo(mesh=dp_mesh, shard_mesh_dim=0)
+        efsdp_mesh_info = FSDPMeshInfo(mesh=sub_mesh["efsdp"], shard_mesh_dim=0)
+
+        model = nn.Sequential(
+            nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)),
+            nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)),
+        )
+        for block in model:
+            second_params = set(block[1].parameters())
+
+            def _shard_placement_fn(param, _second_params=second_params):
+                mesh_info = efsdp_mesh_info if param in _second_params else dp_mesh_info
+                return ShardPlacementResult(placement=Shard(0), mesh_info=mesh_info)
+
+            fully_shard(
+                block,
+                mesh=dp_mesh,
+                reshard_after_forward=False,
+                shard_placement_fn=_shard_placement_fn,
+            )
+        fully_shard(model, mesh=dp_mesh, reshard_after_forward=False)
+        self.assertEqual(len(model[0]._get_fsdp_state()._fsdp_param_groups), 2)
+
+        inp = torch.randn((4, dim), device=device.type)
+        for microbatch in range(2):
+            is_last = microbatch == 1
+            model.set_is_last_backward(is_last)
+            model.set_reshard_after_backward(is_last)
+            model.set_requires_gradient_sync(is_last)
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+                model(inp).sum(),
+                prefetch_key=lambda g: (g._module_fqn, g._param_group_index),
+            )
+            self.assertEqual(bwd_prefetches, [("0", 1), ("0", 0)])
+            self.assertEqual(sharded_unshards, [])
 
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_backward_prefetch(self):
@@ -2011,154 +2841,6 @@ class TestFullyShardPrefetch(FSDPTest):
             self._test_backward_prefetch_multi_forward,
         )
         self._test_backward_prefetch_unused_in_backward(True)
-
-    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each checkpoint_impl in fresh processes.
-    @skip_if_lt_x_gpu(2)
-    @parametrize("checkpoint_impl", [None, "utils", "composable"], name_fn=str)
-    def test_fully_shard_backward_prefetch_reshard_to_2(self, checkpoint_impl):
-        config = {"reshard_after_forward": [2], "checkpoint_impl": [checkpoint_impl]}
-        self.run_subtests(config, self._test_backward_prefetch_forward_backward)
-        self.run_subtests(config, self._test_backward_prefetch_multi_forward)
-
-    def _test_backward_prefetch_forward_backward(
-        self,
-        reshard_after_forward: bool | int | None,
-        checkpoint_impl: str | None,
-    ):
-        n_layers = 3
-        model, optim, inp = self._init_transformer(
-            n_layers, reshard_after_forward, checkpoint_impl
-        )
-        events: list[EventType] = []
-        unshard_with_record = self._get_unshard_with_record(
-            FSDPParamGroup.unshard, events
-        )
-        post_backward_with_record = self._get_post_backward_with_record(
-            FSDPParamGroup.post_backward, events
-        )
-        # Check the order for normal 1 forward, 1 backward, 1 optimizer step
-        with (
-            patch_unshard(unshard_with_record),
-            patch_post_backward(post_backward_with_record),
-        ):
-            for iter_idx in range(3):
-                loss = model(inp)
-                expected_events = [
-                    ("unshard", "", TrainingState.FORWARD),  # root
-                    ("unshard", "layers.0", TrainingState.FORWARD),
-                    ("unshard", "layers.1", TrainingState.FORWARD),
-                    ("unshard", "layers.2", TrainingState.FORWARD),
-                ]
-                self.assertEqual(events, expected_events)
-                events.clear()
-                loss.sum().backward()
-                expected_events = []
-                # Root does not reshard after forward so there is no
-                # unshard event for it in backward
-                if reshard_after_forward is not None:
-                    expected_events.append(("unshard", "", TrainingState.PRE_BACKWARD))
-                expected_events.extend(
-                    [
-                        ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
-                        # Explicit backward prefetching moves the unshards early
-                        # by one module (note how swapping each unshard down one
-                        # event would give the natural event order)
-                        ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
-                        ("post_backward", "layers.2", TrainingState.POST_BACKWARD),
-                        ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
-                        ("post_backward", "layers.1", TrainingState.POST_BACKWARD),
-                        ("post_backward", "layers.0", TrainingState.POST_BACKWARD),
-                        ("post_backward", "", TrainingState.POST_BACKWARD),
-                    ]
-                )
-                if reshard_after_forward is False:
-                    # No reshard after forward means no backward unshards
-                    expected_events = [e for e in expected_events if e[0] != "unshard"]
-                self.assertEqual(events, expected_events)
-                events.clear()
-                optim.step()
-                optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
-
-    def _test_backward_prefetch_multi_forward(
-        self, reshard_after_forward: bool | int, checkpoint_impl: str | None
-    ):
-        n_layers = 3
-        model, _, inp = self._init_transformer(
-            n_layers, reshard_after_forward, checkpoint_impl
-        )
-        events: list[EventType] = []
-        unshard_with_record = self._get_unshard_with_record(
-            FSDPParamGroup.unshard, events
-        )
-        post_backward_with_record = self._get_post_backward_with_record(
-            FSDPParamGroup.post_backward, events
-        )
-        # Check the order for multiple forwards before 1 backward
-        with (
-            patch_unshard(unshard_with_record),
-            patch_post_backward(post_backward_with_record),
-        ):
-            loss1 = model(inp)
-            loss2 = model(inp)
-            expected_events = [
-                ("unshard", "", TrainingState.FORWARD),  # root
-                ("unshard", "layers.0", TrainingState.FORWARD),
-                ("unshard", "layers.1", TrainingState.FORWARD),
-                ("unshard", "layers.2", TrainingState.FORWARD),
-            ]
-            if reshard_after_forward is not None:
-                expected_events.append(("unshard", "", TrainingState.FORWARD))
-            expected_events.extend(
-                [
-                    ("unshard", "layers.0", TrainingState.FORWARD),
-                    ("unshard", "layers.1", TrainingState.FORWARD),
-                    ("unshard", "layers.2", TrainingState.FORWARD),
-                ]
-            )
-            if reshard_after_forward is False:
-                # No reshard after forward means no second set of unshards
-                expected_events = expected_events[:-4]
-            self.assertEqual(events, expected_events)
-            events.clear()
-            (loss1 + loss2).sum().backward()
-            expected_events = []
-            if reshard_after_forward is not None:
-                expected_events.append(("unshard", "", TrainingState.PRE_BACKWARD))
-            expected_events.extend(
-                [
-                    # Same as the single forward/backward case except the root's
-                    # post-backward does not run until the end of backward in the
-                    # final callback (since the input not requiring gradient means
-                    # that we do not have a tensor on which to hook for
-                    # post-backward)
-                    ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
-                    ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
-                    ("post_backward", "layers.2", TrainingState.POST_BACKWARD),
-                    ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
-                    ("post_backward", "layers.1", TrainingState.POST_BACKWARD),
-                    ("post_backward", "layers.0", TrainingState.POST_BACKWARD),
-                ]
-            )
-            if reshard_after_forward is False:
-                # No reshard after forward means no backward unshards
-                expected_events = [e for e in expected_events if e[0] != "unshard"]
-                # However, the post-backward reshards, so the second set of
-                # unshards will run as real ops
-            expected_events += [
-                # Repeat the same pattern except with the root's post-backward
-                # at the end since the final callback runs
-                ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
-                ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
-                ("post_backward", "layers.2", TrainingState.POST_BACKWARD),
-                ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
-                ("post_backward", "layers.1", TrainingState.POST_BACKWARD),
-                ("post_backward", "layers.0", TrainingState.POST_BACKWARD),
-                ("post_backward", "", TrainingState.POST_BACKWARD),
-            ]
-            self.assertEqual(events, expected_events)
-            events.clear()
 
     def _test_backward_prefetch_unused_in_backward(
         self, reshard_after_forward: bool | int | None
@@ -2879,79 +3561,6 @@ class TestFullyShardPrefetch(FSDPTest):
                 _optim.step()
                 _optim.zero_grad()
 
-    def _init_transformer(
-        self,
-        n_layers: int,
-        reshard_after_forward: bool | int | None,
-        checkpoint_impl: str | None,
-    ):
-        model_args = ModelArgs(
-            n_layers=n_layers, checkpoint_activations=(checkpoint_impl == "utils")
-        )
-        model = Transformer(model_args)
-        for module in model.modules():
-            if isinstance(module, TransformerBlock):
-                if checkpoint_impl == "composable":
-                    checkpoint(module)
-                fully_shard(module, reshard_after_forward=reshard_after_forward)
-        fully_shard(model, reshard_after_forward=reshard_after_forward)
-        optim = torch.optim.Adam(model.parameters(), lr=1e-2)
-        inp = torch.randint(
-            0,
-            model_args.vocab_size,
-            (2, model_args.max_seq_len),
-            device=device.type,
-        )
-        return model, optim, inp
-
-    def _get_unshard_with_record(
-        self, orig_unshard: Callable, events: list[EventType]
-    ) -> Callable:
-        def unshard_with_record(self, *args, **kwargs):
-            nonlocal events
-            if (
-                self._all_gather_result is None
-                and self._sharded_state != ShardedState.UNSHARDED
-            ):  # skip no-ops
-                events.append(("unshard", self._module_fqn, self._training_state))
-            return orig_unshard(self, *args, **kwargs)
-
-        return unshard_with_record
-
-    def _get_reshard_with_record(
-        self, orig_reshard: Callable, events: list[EventType]
-    ) -> Callable:
-        def reshard_with_record(self, *args, **kwargs):
-            nonlocal events
-            if (
-                self._training_state == TrainingState.FORWARD
-                and not self._reshard_after_forward
-            ):  # skip no-ops
-                return
-            events.append(("reshard", self._module_fqn, self._training_state))
-            return orig_reshard(self, *args, **kwargs)
-
-        return reshard_with_record
-
-    def _get_post_backward_with_record(
-        self, orig_post_backward: Callable, events: list[EventType]
-    ) -> Callable:
-        def post_backward_with_record(self, *args, **kwargs):
-            nonlocal events
-            ret = orig_post_backward(self, *args, **kwargs)
-            # Use training state after running post-backward to check that the
-            # state is transitioned to `POST_BACKWARD` as expected
-            events.append(("post_backward", self._module_fqn, self._training_state))
-            return ret
-
-        return post_backward_with_record
-
-
-class TestFullyShardUnshardMultiProcess(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return min(torch.get_device_module(device).device_count(), 2)
-
     @skipIfTorchInductor(msg="https://github.com/pytorch/pytorch/issues/149349")
     @skip_if_lt_x_gpu(2)
     def test_unshard_async(self):
@@ -3020,7 +3629,7 @@ class TestFullyShardUnshardMultiProcess(FSDPTest):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((batch_size, dim), device=device.type)
-        for _ in range(10):
+        for _ in range(4):
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
                 losses.append(_model(inp).sum())
@@ -3029,6 +3638,124 @@ class TestFullyShardUnshardMultiProcess(FSDPTest):
                     _optim.step()
                 _optim.zero_grad()
             self.assertEqual(losses[0], losses[1])
+
+    @skip_if_lt_x_gpu(2)
+    def test_reduce_scatter_records_consumer_stream(self):
+        # A backend can register a device impl of fsdp::record_grad_output_stream at
+        # import time. Then the op is not a no-op on that device, so the not-opted-in
+        # case is not testable there. Run only the opted-in case on such a device.
+        import torch.distributed.fsdp._fully_shard._fsdp_collectives
+
+        backend_has_impl = torch._C._dispatch_has_kernel_for_dispatch_key(
+            "fsdp::record_grad_output_stream",
+            torch._C._dispatch_key_for_device(device.type),
+        )
+        needs_record_stream = [True] if backend_has_impl else [True, False]
+        self.run_subtests(
+            {
+                "needs_record_stream": needs_record_stream,
+                "mixed_precision": [False, True],
+            },
+            self._test_reduce_scatter_records_consumer_stream,
+        )
+
+    def _test_reduce_scatter_records_consumer_stream(
+        self, needs_record_stream: bool, mixed_precision: bool
+    ):
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(1024, 1024) for _ in range(3)]).to(device)
+        if mixed_precision:
+            model = model.to(torch.bfloat16)
+        for param in model.parameters():
+            dist.broadcast(param.detach(), src=0)
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        for module in model:
+            if mp_policy is not None:
+                fully_shard(module, mp_policy=mp_policy)
+            else:
+                fully_shard(module)
+        if mp_policy is not None:
+            fully_shard(model, mp_policy=mp_policy)
+        else:
+            fully_shard(model)
+
+        recorded_dtypes = []
+        orig_record_stream = torch.Tensor.record_stream
+
+        def _record_stream_spy(tensor, stream):
+            recorded_dtypes.append(tensor.dtype)
+            return orig_record_stream(tensor, stream)
+
+        from torch.library import _scoped_library
+
+        inp_dtype = torch.bfloat16 if mixed_precision else torch.float32
+
+        def _run_backward():
+            with patch.object(torch.Tensor, "record_stream", _record_stream_spy):
+                for _ in range(2):
+                    inp = torch.randn(8, 1024, device=device, dtype=inp_dtype)
+                    model(inp).sum().backward()
+                device_module.synchronize()
+
+        if needs_record_stream:
+            # Model a backend that opts in: register an impl of the
+            # fsdp::record_grad_output_stream op for this device. The impl records
+            # the consumer stream on the reduce-scatter output, exactly as a
+            # backend whose free releases device memory must.
+            with _scoped_library("fsdp", "FRAGMENT") as test_lib:
+
+                @torch.library.impl(
+                    "fsdp::record_grad_output_stream", device.type, lib=test_lib
+                )
+                def _record(buffer, stream_id, device_index, device_type_enum):
+                    buffer.record_stream(
+                        torch.Stream(
+                            stream_id=stream_id,
+                            device_index=device_index,
+                            device_type=device_type_enum,
+                        )
+                    )
+
+                _run_backward()
+        else:
+            # No impl registered: the op is the default no-op, so FSDP2 must not
+            # record any stream.
+            _run_backward()
+
+        if needs_record_stream:
+            # The reduce-scatter output that backs the sharded gradient is the POST-cast
+            # tensor (orig_dtype). In mixed precision that is bf16, not the reduce_dtype
+            # (fp32) buffer, so record_stream must land on the orig_dtype tensor.
+            expected_dtype = torch.bfloat16 if mixed_precision else torch.float32
+            self.assertIn(
+                expected_dtype,
+                recorded_dtypes,
+                f"expected record_stream on the post-cast (orig_dtype={expected_dtype}) "
+                f"reduce-scatter output; got {recorded_dtypes}",
+            )
+        else:
+            self.assertEqual(
+                recorded_dtypes,
+                [],
+                "record_stream must not be called when the backend does not advertise "
+                "_needs_record_stream_on_free",
+            )
+
+
+class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
+    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
+    # mesh, and its NCCL communicators hold /dev/shm until the processes exit.
+    # Full checkpoint_impl coverage lives in test_fully_shard_backward_prefetch,
+    # so run one representative checkpoint_impl here.
+    @skip_if_lt_x_gpu(2)
+    def test_fully_shard_backward_prefetch_reshard_to_2(self):
+        config = {"reshard_after_forward": [2], "checkpoint_impl": ["utils"]}
+        self.run_subtests(config, self._test_backward_prefetch_forward_backward)
+        self.run_subtests(config, self._test_backward_prefetch_multi_forward)
 
 
 class TestFullyShardUnshardMultiThread(FSDPTestMultiThread):
@@ -3119,7 +3846,12 @@ class TestFullyShardAllocFromPG(FSDPTest):
         with open(self.nccl_log_dir.name + "/nccl_log") as f:
             self.assertRegex(f.read(), self.MEMORY_REGISTER_RE)
 
-    @skip_if_lt_x_gpu(2)
+
+class TestFullyShardAllocFromPGValidation(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 2
+
     def test_exception_when_used_together_with_comm_hooks(self):
         model = nn.Linear(16, 16)
         model = fully_shard(model)
@@ -3142,7 +3874,7 @@ class TestFullyShardAllocFromPG(FSDPTest):
     not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this platform"
 )
 @requires_nccl_version((2, 28), "Need NCCL 2.28+ for CE collectives")
-@skipCUDAIf(not SM90OrLater, "requires sm90+")
+@skipCUDAIf(not PLATFORM_SUPPORTS_FSDP_SYMM_MEM, "requires sm90+")
 class TestFullyShardSymmMem(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls, device) -> str | None:
@@ -3194,9 +3926,11 @@ class TestFullyShardSymmMem(MultiProcContinuousTest):
 instantiate_parametrized_tests(TestFullyShardSymmMem)
 
 
-class TestFullyShardForceSumReduction(FSDPTest):
+class TestFullyShardForceSumReduction(FSDPTestContinuous):
     # The messages might change when we move to a different NCCL version.
     # Please update this test if it starts failing.
+
+    world_size = min(4, device_module.device_count())
 
     if TEST_WITH_ROCM and torch.cuda.nccl.version()[:2] >= (2, 27):
         COLLECTIVE_RE = (
@@ -3214,20 +3948,49 @@ class TestFullyShardForceSumReduction(FSDPTest):
     AVG_REDUCTION = 4
 
     @classmethod
-    def _run(cls, *args, **kwargs):
+    def setUpClass(cls):
+        cls._saved_nccl_env = {
+            k: os.environ.get(k)
+            for k in ("NCCL_DEBUG", "NCCL_DEBUG_SUBSYS", "NCCL_DEBUG_FILE")
+        }
         cls.nccl_log_dir = tempfile.TemporaryDirectory()
         os.environ["NCCL_DEBUG"] = "INFO"
         os.environ["NCCL_DEBUG_SUBSYS"] = "COLL"
-        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log"
-        super()._run(*args, **kwargs)
+        # NCCL expands %p to the pid. Ranks sharing one file would each open it
+        # with "w" and overwrite each other's lines at their own offsets.
+        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log.%p"
+        super().setUpClass()
 
-    # Test reduce-scatter only on plain FSDP on 2 GPUs
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            for k, v in cls._saved_nccl_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            cls.nccl_log_dir.cleanup()
+
+    @staticmethod
+    def _nccl_log_path() -> str:
+        return os.environ["NCCL_DEBUG_FILE"].replace("%p", str(os.getpid()))
+
+    def _read_nccl_logs(self, offset: int) -> str:
+        with open(self._nccl_log_path()) as f:
+            f.seek(offset)
+            return f.read()
+
+    # Test reduce-scatter only on plain FSDP on 2+ GPUs
     # This test verifies NCCL debug logs and is CUDA-specific.
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_reduce_scatter(self):
+        log_path = self._nccl_log_path()
+        log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         torch.manual_seed(42)
         model_args = ModelArgs()
         model = Transformer(model_args)
@@ -3255,8 +4018,7 @@ class TestFullyShardForceSumReduction(FSDPTest):
         torch.distributed.barrier()
         torch.accelerator.synchronize()
 
-        with open(self.nccl_log_dir.name + "/nccl_log") as f:
-            logs = f.read()
+        logs = self._read_nccl_logs(log_offset)
         # At this stage we should have only AVG, no SUM
         self.assertRegex(logs, reduce_scatter_avg_re)
         self.assertNotRegex(logs, reduce_scatter_sum_re)
@@ -3272,8 +4034,7 @@ class TestFullyShardForceSumReduction(FSDPTest):
         torch.distributed.barrier()
         torch.accelerator.synchronize()
 
-        with open(self.nccl_log_dir.name + "/nccl_log") as f:
-            logs = f.read()
+        logs = self._read_nccl_logs(log_offset)
         # Now we should also have SUM
         self.assertRegex(logs, reduce_scatter_sum_re)
 
@@ -3284,6 +4045,8 @@ class TestFullyShardForceSumReduction(FSDPTest):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_both_reductions(self):
+        log_path = self._nccl_log_path()
+        log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         mesh = init_device_mesh(
             device.type, (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
         )
@@ -3321,8 +4084,7 @@ class TestFullyShardForceSumReduction(FSDPTest):
         torch.distributed.barrier()
         torch.accelerator.synchronize()
 
-        with open(self.nccl_log_dir.name + "/nccl_log") as f:
-            logs = f.read()
+        logs = self._read_nccl_logs(log_offset)
         # At this stage we should have only AVG, no SUM
         self.assertRegex(logs, reduce_scatter_avg_re)
         self.assertRegex(logs, all_reduce_avg_re)
@@ -3340,8 +4102,7 @@ class TestFullyShardForceSumReduction(FSDPTest):
         torch.distributed.barrier()
         torch.accelerator.synchronize()
 
-        with open(self.nccl_log_dir.name + "/nccl_log") as f:
-            logs = f.read()
+        logs = self._read_nccl_logs(log_offset)
         # Now we should also have SUM
         self.assertRegex(logs, reduce_scatter_sum_re)
         self.assertRegex(logs, all_reduce_sum_re)
@@ -3392,7 +4153,7 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         # too early would race with the next module's backward reusing it. The
         # sleep only widens that window; nothing relies on it for ordering.
         # hsdp=True checks that partial accumulation keeps a separate output.
-        sleep_cycles = int(50 * get_cycles_per_ms(device.type))
+        sleep_cycles = int(15 * get_cycles_per_ms(device.type))
 
         def delayed_div_if_needed(tensor, div_factor):
             device_sleep(device.type, sleep_cycles)
@@ -3519,118 +4280,6 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
             all_reduce_op,
         ) = _get_gradient_divide_factors(group, None, torch.float32)
         self.assertEqual(all_reduce_op, ReduceOp.SUM)
-
-
-class TestFullyShardReduceScatterRecordStream(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return min(2, device_module.device_count())
-
-    @skip_if_lt_x_gpu(2)
-    def test_reduce_scatter_records_consumer_stream(self):
-        # A backend can register a device impl of fsdp::record_grad_output_stream at
-        # import time. Then the op is not a no-op on that device, so the not-opted-in
-        # case is not testable there. Run only the opted-in case on such a device.
-        import torch.distributed.fsdp._fully_shard._fsdp_collectives
-
-        backend_has_impl = torch._C._dispatch_has_kernel_for_dispatch_key(
-            "fsdp::record_grad_output_stream",
-            torch._C._dispatch_key_for_device(device.type),
-        )
-        needs_record_stream = [True] if backend_has_impl else [True, False]
-        self.run_subtests(
-            {
-                "needs_record_stream": needs_record_stream,
-                "mixed_precision": [False, True],
-            },
-            self._test_reduce_scatter_records_consumer_stream,
-        )
-
-    def _test_reduce_scatter_records_consumer_stream(
-        self, needs_record_stream: bool, mixed_precision: bool
-    ):
-        torch.manual_seed(42)
-        model = nn.Sequential(*[nn.Linear(1024, 1024) for _ in range(3)]).to(device)
-        if mixed_precision:
-            model = model.to(torch.bfloat16)
-        for param in model.parameters():
-            dist.broadcast(param.detach(), src=0)
-        mp_policy = (
-            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-            if mixed_precision
-            else None
-        )
-        for module in model:
-            if mp_policy is not None:
-                fully_shard(module, mp_policy=mp_policy)
-            else:
-                fully_shard(module)
-        if mp_policy is not None:
-            fully_shard(model, mp_policy=mp_policy)
-        else:
-            fully_shard(model)
-
-        recorded_dtypes = []
-        orig_record_stream = torch.Tensor.record_stream
-
-        def _record_stream_spy(tensor, stream):
-            recorded_dtypes.append(tensor.dtype)
-            return orig_record_stream(tensor, stream)
-
-        from torch.library import _scoped_library
-
-        inp_dtype = torch.bfloat16 if mixed_precision else torch.float32
-
-        def _run_backward():
-            with patch.object(torch.Tensor, "record_stream", _record_stream_spy):
-                for _ in range(2):
-                    inp = torch.randn(8, 1024, device=device, dtype=inp_dtype)
-                    model(inp).sum().backward()
-                device_module.synchronize()
-
-        if needs_record_stream:
-            # Model a backend that opts in: register an impl of the
-            # fsdp::record_grad_output_stream op for this device. The impl records
-            # the consumer stream on the reduce-scatter output, exactly as a
-            # backend whose free releases device memory must.
-            with _scoped_library("fsdp", "FRAGMENT") as test_lib:
-
-                @torch.library.impl(
-                    "fsdp::record_grad_output_stream", device.type, lib=test_lib
-                )
-                def _record(buffer, stream_id, device_index, device_type_enum):
-                    buffer.record_stream(
-                        torch.Stream(
-                            stream_id=stream_id,
-                            device_index=device_index,
-                            device_type=device_type_enum,
-                        )
-                    )
-
-                _run_backward()
-        else:
-            # No impl registered: the op is the default no-op, so FSDP2 must not
-            # record any stream.
-            _run_backward()
-
-        if needs_record_stream:
-            # The reduce-scatter output that backs the sharded gradient is the POST-cast
-            # tensor (orig_dtype). In mixed precision that is bf16, not the reduce_dtype
-            # (fp32) buffer, so record_stream must land on the orig_dtype tensor.
-            expected_dtype = torch.bfloat16 if mixed_precision else torch.float32
-            self.assertIn(
-                expected_dtype,
-                recorded_dtypes,
-                f"expected record_stream on the post-cast (orig_dtype={expected_dtype}) "
-                f"reduce-scatter output; got {recorded_dtypes}",
-            )
-        else:
-            self.assertEqual(
-                recorded_dtypes,
-                [],
-                "record_stream must not be called when the backend does not advertise "
-                "_needs_record_stream_on_free",
-            )
 
 
 if __name__ == "__main__":

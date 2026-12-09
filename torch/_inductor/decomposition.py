@@ -413,6 +413,11 @@ def _embedding_dense_backward(
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
         return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
+        return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
         grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
@@ -638,6 +643,9 @@ def addmm(
     # The rewrites below compute in the input dtype, so leave aten.addmm.dtype
     # to the tuned_addmm lowering.
     if out_dtype is not None:
+        return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
         return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
@@ -1000,16 +1008,16 @@ def _restride_like(
 ) -> torch.Tensor:
     """Give ``result``, created with the shape from ``_get_shape_permutation_like``,
     the strides eager gives ``*_like(self, memory_format=torch.preserve_format)``."""
-    result = result.permute(permutation)
+    permuted = permutation != list(range(len(permutation)))
+    if permuted:
+        result = result.permute(permutation)
     # Eager copies a dense input's strides exactly, but the permutation ignores
     # size-1 dims. Skip the copy when the strides already match, so the result
     # can still be fused into its consumers.
     dense = utils.is_non_overlapping_and_dense_or_false(self)
     if dense and not statically_known_true(sym_eq(result.stride(), self.stride())):
         return prims.copy_strided(result, self.stride())
-    if permutation != list(range(len(permutation))):
-        result = result.clone()
-    return result
+    return result.clone() if permuted else result
 
 
 @register_decomposition(aten.full_like)
