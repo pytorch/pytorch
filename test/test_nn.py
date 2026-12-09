@@ -8184,9 +8184,19 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(len(fused_calls), 1)
             self.assertIsNone(fused_calls[0][3])
 
-        if dev_type == "mps":
-            y_direct, _ = torch.ops.aten._fused_rms_norm(x_small, [128], w.detach().float(), None)
-            self.assertEqual(y_direct.cpu(), y_small64.float(), rtol=1e-4, atol=1e-4)
+        # Forward-mode AD on a leaf (requires_grad=False) must work on every backend, including MPS.
+        x_primal = make_tensor((8, 128), device=device, dtype=torch.float32)
+        x_tangent = make_tensor((8, 128), device=device, dtype=torch.float32)
+        w_leaf = make_tensor((128,), device=device, dtype=w.dtype)
+        with torch.autograd.forward_ad.dual_level():
+            dual_x = torch.autograd.forward_ad.make_dual(x_primal, x_tangent)
+            dual_y = F.rms_norm(dual_x, [128], w_leaf, 1e-6)
+            primal_y, tangent_y = torch.autograd.forward_ad.unpack_dual(dual_y)
+            ref_dual_x = torch.autograd.forward_ad.make_dual(x_primal.cpu().double(), x_tangent.cpu().double())
+            ref_dual_y = F.rms_norm(ref_dual_x, [128], w_leaf.cpu().double(), 1e-6)
+            ref_py, ref_ty = torch.autograd.forward_ad.unpack_dual(ref_dual_y)
+        self.assertEqual(primal_y.cpu(), ref_py.float(), rtol=1e-4, atol=1e-4)
+        self.assertEqual(tangent_y.cpu(), ref_ty.float(), rtol=1e-4, atol=1e-4)
 
     @onlyAccelerator
     def test_rms_norm_mixed_dtype_composite_fallback(self, device):
@@ -8203,7 +8213,7 @@ class TestNNDeviceType(NNTestCase):
         # Narrowing weights and fp64 inputs keep the composite fallback on fused backends.
         dev_type = torch.device(device).type
         if dev_type not in ("cuda", "xpu", "mps"):
-            return
+            self.skipTest(f"fused rms_norm allowlist does not include {dev_type}")
 
         x_lo = make_tensor((8, 64), device=device, dtype=torch.bfloat16)
         w_hi = make_tensor((64,), device=device, dtype=torch.float32)

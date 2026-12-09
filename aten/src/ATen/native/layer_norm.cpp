@@ -335,9 +335,8 @@ Tensor rms_norm_symint(
   c10::MaybeOwned<Tensor> weight_maybe_owned = at::borrow_from_optional_tensor(weight_opt);
   const Tensor& weight = *weight_maybe_owned;
   _check_rms_norm_inputs_symint(input, normalized_shape, weight);
-  const IntArrayRef normalized_shape_ref(
-      reinterpret_cast<const int64_t*>(normalized_shape.data()),
-      normalized_shape.size());
+  const IntArrayRef normalized_shape_ref =
+      c10::asIntArrayRefUnchecked(normalized_shape);
 
   // composite fallback for channels last
   if(input.suggest_memory_format() == c10::MemoryFormat::ChannelsLast || input.suggest_memory_format() == c10::MemoryFormat::ChannelsLast3d){
@@ -353,10 +352,12 @@ Tensor rms_norm_symint(
   if (input.device().type() == DeviceType::MPS &&
       (!weight.defined() ||
        (GradMode::is_enabled() &&
-        (input.requires_grad() || weight.requires_grad())))) {
+        (input.requires_grad() || weight.requires_grad())) ||
+       input._fw_grad(/*level=*/0).defined() ||
+       weight._fw_grad(/*level=*/0).defined())) {
     return std::get<0>(rms_norm_composite(input, normalized_shape_ref, weight_opt, eps));
   }
-  #endif
+#endif
 
   std::optional<Tensor> widened_weight;
   if (weight.defined() && weight.dtype() != input.dtype()) {
@@ -364,14 +365,14 @@ Tensor rms_norm_symint(
     auto w_dtype = weight.scalar_type();
     // Widening fp16/bf16 weights to fp32 is lossless, matches composite
     // semantics, and dispatches to the vectorized fused kernel on backends
-    // with a fused kernel (CUDA, XPU, MPS); nested tensors and CPU keep composite.
-    bool is_lossless_fp32_widening =
+    // with a fused kernel (CUDA, XPU, and MPS no-grad); nested tensors and CPU
+    // keep composite.
+    bool can_widen_weight_for_fused =
         (input.is_cuda() || input.is_xpu() || input.is_mps()) &&
-        weight.device() == input.device() &&
-        !input.is_nested() && !weight.is_nested() &&
-        in_dtype == ScalarType::Float &&
+        weight.device() == input.device() && !input.is_nested() &&
+        !weight.is_nested() && in_dtype == ScalarType::Float &&
         (w_dtype == ScalarType::Half || w_dtype == ScalarType::BFloat16);
-    if (is_lossless_fp32_widening) {
+    if (can_widen_weight_for_fused) {
       widened_weight = weight.to(in_dtype);
     } else {
       TORCH_WARN_ONCE(
