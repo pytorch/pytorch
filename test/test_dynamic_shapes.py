@@ -5500,6 +5500,65 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
         self.test_slice_with_tensor_indices()
 
     @fresh_cache()
+    def test_multidim_unbacked_slice_tensor_indices(self):
+        def f(x):
+            v = torch.nn.functional.avg_pool2d(x, 2, stride=1)
+            _, idx = torch.max(v.view(1, -1), 1)
+            my = (idx // 8) * 2
+            mx = (idx % 8) * 2
+            return x[:, :, my : (my + 7), mx : (mx + 7)]
+
+        x_ok = torch.zeros(4, 64, 4, 5)
+        x_ok[0, 0, 2:4, 1:3] = 10.0  # idx=9 -> my=2, mx=2
+        x_empty = torch.zeros(4, 64, 4, 5)
+        x_empty[3, 0, :2, :2] = 10.0  # my >= 4 -> empty slice
+        for dynamic in (False, True):
+            fn = torch.compile(f, backend="inductor", dynamic=dynamic, fullgraph=True)
+            self.assertEqual(fn(x_ok), f(x_ok))
+            self.assertEqual(fn(x_empty), f(x_empty))
+        s1 = slice(torch.tensor([2]), torch.tensor([9]))
+        s2 = slice(torch.tensor([2]), torch.tensor([9]))
+        idx_t = (slice(None), slice(None), s1, s2)
+        fn = torch.compile(lambda t, a, b, c: (t[:, :, a, b], t[c]), fullgraph=True)
+        self.assertEqual(fn(x_ok, s1, s2, idx_t), (x_ok[:, :, s1, s2], x_ok[idx_t]))
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_compound_unbacked_getitem(self):
+        x = torch.arange(840, dtype=torch.float32).reshape(4, 5, 6, 7)
+        idx = torch.tensor([0, 2, 1, 3])
+        m = torch.eye(4, 5, dtype=torch.bool)
+
+        def f(t, idx, m):
+            i = (t.argmax() % 3).item()
+            return (
+                t.__getitem__((slice(None), slice(None), i, i)),
+                t[:, :, i : i + 2, idx[i : i + 2]],
+                t[idx, :, i : i + 2, i : i + 2],
+                t[None, ..., i : i + 2, -1],
+                t[m, i : i + 2, 1:3],
+                t[[0, 2], :, i : i + 2, 1:3],
+            )
+
+        self.assertEqual(torch.compile(f, fullgraph=True)(x, idx, m), f(x, idx, m))
+
+        def g(t, k, step):
+            u = (t.argmax() % 2 + 1).item()
+            return (t[k:, 1:3], t[k, 1:3], t[u : u + 4 : step, 1:3], t[1:3:u, 1:3])
+
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            fn = torch.compile(g, backend="inductor", dynamic=True, fullgraph=True)
+            for k in (1, -2):
+                self.assertEqual(fn(x[0, 0], k, 2), g(x[0, 0], k, 2))
+
+        fn = torch.compile(lambda t, idx: t[0, (idx + 0).item(), 1], fullgraph=True)
+        for v in (0, 4, -1, -5):
+            self.assertEqual(fn(x, torch.tensor(v)), x[0, v, 1])
+        for v in (5, -6):
+            with self.assertRaises(RuntimeError):
+                fn(x, torch.tensor(v))
+
+    @fresh_cache()
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     def test_tensor_split(self):
         def f1(x, xs):

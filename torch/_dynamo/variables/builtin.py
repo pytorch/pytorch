@@ -1930,6 +1930,10 @@ class BuiltinVariable(TypeVariable):
             if fn is operator.getitem:
                 no_keywords(tx, "_operator.getitem", kwargs)
                 check_positional(tx, "getitem", len(args), 2, 2)
+                if isinstance(args[0], variables.TensorVariable):
+                    decomposed = args[0]._decompose_unbacked_tuple_getitem(tx, args[1])
+                    if decomposed is not None:
+                        return decomposed
                 if isinstance(args[1], SymNodeVariable):
                     # Standard indexing will force specialization due to
                     # __index__.  Rewrite as a regular torch op which will
