@@ -27,9 +27,12 @@ from torch.testing._internal.common_distributed import (
     _dynamo_dist_per_rank_init,
     at_least_x_gpu,
     DynamoDistributedMultiProcTestCase,
-    requires_accelerator_dist_backend,
 )
-from torch.testing._internal.common_utils import HardwareClassification, parametrize
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    parametrize,
+    TestCase,
+)
 from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
@@ -81,7 +84,6 @@ def create_grouped_node_for_allreduce_and_its_deps(snodes):
     return new_snode_order
 
 
-@requires_accelerator_dist_backend()
 @unittest.skipIf(
     torch._inductor.config.triton.native_matmul,
     "native matmul is fused with surrounding ops",
@@ -504,7 +506,7 @@ graph():
             fn(g1, g2, g3)
 
 
-class TestCommAnalysisHeuristics(DynamoDistributedMultiProcTestCase):
+class TestCommAnalysisHeuristics(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_nccl_heuristics(self):
@@ -537,7 +539,7 @@ class TestCommAnalysisHeuristics(DynamoDistributedMultiProcTestCase):
 
 
 instantiate_device_type_tests(
-    TestComputeCommReorderingMultiProc, globals(), except_for="cpu", allow_xpu=True
+    TestComputeCommReorderingMultiProc, globals(), except_for=["cpu"], allow_xpu=True
 )
 
 if __name__ == "__main__":
