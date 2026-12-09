@@ -626,4 +626,86 @@ return (%cloned)
   std::vector<c10::IValue> args_neg{x, int64_t{-1}, int64_t{-1}, int64_t{1}};
   testStaticKernelEquality(graph, args_neg, true);
 }
+TEST(StaticKernelTest, SubTensorReusedOutputPromotion) {
+  const std::string graph = R"(graph(%self, %other, %alpha):
+    %out = torch.ops.aten.sub.Tensor(self=%self, other=%other, alpha=%alpha)
+    return (%out)
+  )";
+  ExecutorConfig config;
+  config.enableStaticCPUKernels = true;
+  config.tryFreeUnmanagedValuesAfterUse = false;
+  SimpleTestModelRunner runner(graph, config);
+  const std::vector<std::pair<at::Tensor, at::Tensor>> cases = {
+      {at::tensor({5, 7}, at::kLong), at::tensor({1, 2}, at::kLong)},
+      {at::tensor({5.5, 7.5}, at::kFloat), at::tensor({1, 2}, at::kLong)},
+      {at::tensor({5, 7}, at::kLong), at::tensor({1.5, 2.5}, at::kFloat)},
+      {at::tensor({5, 7}, at::kLong), at::scalar_tensor(1.5, at::kDouble)},
+      {at::scalar_tensor(5, at::kLong), at::tensor({1.5, 2.5}, at::kFloat)},
+      {at::tensor({5, 7}, at::kLong), at::tensor({1, 2}, at::kLong)}};
+  for (const auto& [self, other] : cases) {
+    const auto expected = at::sub(self, other, 2);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      const auto output =
+          runner.run({self, other, c10::IValue(2)}).at(0).toTensor();
+      EXPECT_EQ(output.scalar_type(), expected.scalar_type());
+      EXPECT_EQ(output.sizes(), expected.sizes());
+      EXPECT_TRUE(output.equal(expected));
+    }
+  }
+}
+
+TEST(StaticKernelTest, SubScalarReusedOutputWrappedPromotion) {
+  const std::string graph = R"(graph(%self, %other, %alpha):
+    %out = torch.ops.aten.sub.Scalar(self=%self, other=%other, alpha=%alpha)
+    return (%out)
+  )";
+  ExecutorConfig config;
+  config.enableStaticCPUKernels = true;
+  config.tryFreeUnmanagedValuesAfterUse = false;
+  SimpleTestModelRunner runner(graph, config);
+  const std::vector<std::pair<at::Tensor, c10::Scalar>> cases = {
+      {at::tensor({5, 7}, at::kLong), c10::Scalar(1)},
+      {at::tensor({5, 7}, at::kLong), c10::Scalar(1.5)},
+      {at::tensor({5.5, 7.5}, at::kFloat), c10::Scalar(1.5)},
+      {at::scalar_tensor(5, at::kLong), c10::Scalar(1.5)},
+      {at::tensor({5, 7}, at::kLong), c10::Scalar(1)}};
+  for (const auto& [self, other] : cases) {
+    const auto expected = at::sub(self, other, 2);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      const auto output = runner.run({self, c10::IValue(other), c10::IValue(2)})
+                              .at(0)
+                              .toTensor();
+      EXPECT_EQ(output.scalar_type(), expected.scalar_type());
+      EXPECT_EQ(output.sizes(), expected.sizes());
+      EXPECT_TRUE(output.equal(expected));
+    }
+  }
+}
+
+TEST(StaticKernelTest, SubReusedOutputRetainsNativeValidation) {
+  for (const auto overload : {"Tensor", "Scalar"}) {
+    const auto graph = fmt::format(
+        R"(graph(%self, %other, %alpha):
+      %out = torch.ops.aten.sub.{}(self=%self, other=%other, alpha=%alpha)
+      return (%out)
+    )",
+        overload);
+    ExecutorConfig config;
+    config.enableStaticCPUKernels = true;
+    config.tryFreeUnmanagedValuesAfterUse = false;
+    SimpleTestModelRunner runner(graph, config);
+    const auto self = at::tensor({5, 7}, at::kLong);
+    const auto other = std::string(overload) == "Tensor"
+        ? c10::IValue(at::tensor({1, 2}, at::kLong))
+        : c10::IValue(1);
+    runner.run({self, other, c10::IValue(1)});
+    EXPECT_THROW(runner.run({self, other, c10::IValue(0.5)}), c10::Error);
+    const auto boolSelf = at::tensor({1, 0}, at::kLong).to(at::kBool);
+    const auto boolOther = std::string(overload) == "Tensor"
+        ? c10::IValue(at::tensor({0, 1}, at::kLong).to(at::kBool))
+        : c10::IValue(true);
+    EXPECT_THROW(runner.run({boolSelf, boolOther, c10::IValue(1)}), c10::Error);
+  }
+}
+
 } // namespace torch::nativert
