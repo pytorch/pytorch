@@ -5191,9 +5191,11 @@ class SIMDScheduling(BaseScheduling):
            turn each leaf into its complete Triton source (decorator with size_hints,
            signature, setup lines, body) and write its definition
            (`name = async_compile.triton(...)`) into the output module, which sets its
-           kernel_name. This runs once, after every leaf exists and the leaves that
-           one launch can run share their workspaces (merge_launch_workspaces),
-           because the workspace size is part of each source.
+           kernel_name. Each source includes the size of the leaf's workspace, so
+           this runs once, after step 1 has built every leaf and
+           merge_launch_workspaces has set every workspace size: the leaves of a
+           BenchmarkedMultiKernel share one workspace, and each choice of a
+           ConditionalMultiKernel has its own.
         3. Emit: allocate the nodes' output buffers in the wrapper (mark_run) and
            write the launch of the kernel from step 1.
         """
@@ -5347,8 +5349,9 @@ class SIMDScheduling(BaseScheduling):
         (`name = async_compile.triton(...)`) into the output module, setting its
         kernel_name and code_hash.
 
-        Runs once, after all the leaves exist and their workspaces are merged
-        (merge_launch_workspaces): the workspace size is part of each source.
+        Each source includes the size of the leaf's workspace, so this runs once,
+        after all the leaves are built and merge_launch_workspaces has set every
+        workspace size.
         """
         num_choices = len(kernels)
 
