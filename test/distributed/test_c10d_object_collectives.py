@@ -145,6 +145,21 @@ class TestObjectCollectives(DistributedTestBase):
         self.assertEqual(rank, out_list[0])
 
     @with_comms()
+    def test_subpg_scatter_object_group_src(self):
+        # Companion to test_subpg_scatter_object, covering the group-local
+        # `group_src` argument on a subgroup whose ranks' global and group
+        # ranks differ (e.g. [2, 3]) -- see issue #74602.
+        rank, ranks, my_pg = self.setup_sub_pg()
+        my_group_rank = dist.get_rank(my_pg)
+        for group_src in range(len(ranks)):
+            out_list = [None]
+            scatter_list = ["a", "b"] if rank == ranks[group_src] else None
+            dist.scatter_object_list(
+                out_list, scatter_list, group_src=group_src, group=my_pg
+            )
+            self.assertEqual("ab"[my_group_rank], out_list[0])
+
+    @with_comms()
     def test_subpg_all_gather_object(self):
         rank, ranks, my_pg = self.setup_sub_pg()
         out_list = [None] * len(ranks)
