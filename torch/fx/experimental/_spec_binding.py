@@ -173,12 +173,7 @@ def _bind_spec_to_call(
     params_spec: ParamsSpec,
     *,
     respect_keyword_parameter_kinds: bool = False,
-) -> tuple[
-    list[tuple[str | int, IntermediateSpec]],
-    dict[str, IntermediateSpec],
-    set[str],
-    set[str],
-]:
+) -> tuple[list[tuple[str | int, IntermediateSpec]], dict[str, IntermediateSpec]]:
     r"""Find the spec for each argument of one call, without flattening.
 
     Args:
@@ -194,23 +189,19 @@ def _bind_spec_to_call(
           export keeps the default ``False`` to preserve its behavior.
 
     Returns:
-        A tuple of four values:
+        A ``(positional, keyword)`` pair:
 
         - ``positional``: one ``(label, spec)`` pair per entry of ``args``, in
           order. ``label`` is the parameter name for arguments bound to named
           parameters, or the index within ``*args`` for extra arguments.
         - ``keyword``: a dict from each key in ``kwargs`` to its spec.
-        - ``matched_named``: names in ``params_spec`` that matched an argument.
-        - ``matched_varkw``: ``**kwargs`` keys in ``params_spec`` that matched
-          an argument.
 
         A spec is ``None`` when the user gave none, meaning the argument is
         static. Nested specs such as ``SeqSpec`` are returned as written;
-        the caller decides whether to walk them. Export uses the two matched
-        sets to report spec entries that match no argument.
+        the caller decides whether to walk them.
 
     Example: for ``f(x, *rest, mask=None, **kw)`` called as
-    ``f(a, b, mask=m, other=o)``, the first two results are::
+    ``f(a, b, mask=m, other=o)``, the result is::
 
         positional = [
             ("x", named spec for x),  # for a, bound to parameter x
@@ -253,12 +244,8 @@ def _bind_spec_to_call(
         ),
         len(pos_params),
     )
-    matched_named: set[str] = set()
-    matched_varkw: set[str] = set()
     positional: list[tuple[str | int, IntermediateSpec]] = []
     for param in pos_params[: min(len(args), varargs_idx)]:
-        if param.name in named:
-            matched_named.add(param.name)
         positional.append((param.name, named.get(param.name)))
     for i in range(len(args) - len(positional)):
         positional.append((i, varargs[i] if i < len(varargs) else None))
@@ -279,14 +266,12 @@ def _bind_spec_to_call(
     keyword: dict[str, IntermediateSpec] = {}
     for name in kwargs:
         if name in named and (keyword_names is None or name in keyword_names):
-            matched_named.add(name)
             keyword[name] = named[name]
         elif name in varkw:
-            matched_varkw.add(name)
             keyword[name] = varkw[name]
         else:
             keyword[name] = None
-    return positional, keyword, matched_named, matched_varkw
+    return positional, keyword
 
 
 def _bind_spec_to_args(
@@ -320,9 +305,7 @@ def _bind_spec_to_args(
         return [None] * in_spec.num_leaves, flat_args, in_spec
 
     sig = inspect.signature(f.forward if isinstance(f, torch.nn.Module) else f)
-    positional, keyword, matched_named, matched_varkw = _bind_spec_to_call(
-        sig, args, kwargs, params_spec
-    )
+    positional, keyword = _bind_spec_to_call(sig, args, kwargs, params_spec)
     total_leaves = in_spec.num_leaves
     out_leaf_specs: list[LeafSpec] = []
     for (slot, user_spec), arg_value in zip(positional, args):
@@ -339,13 +322,13 @@ def _bind_spec_to_args(
 
     # Every named / **kwargs spec entry must bind to a passed argument; a
     # leftover is almost always a typo or a spec for an omitted default.
-    unmatched = set(params_spec._named_args) - matched_named
+    # A keyword argument uses the named spec when one exists, else **kwargs.
+    named = params_spec._named_args
+    passed = [slot for slot, _ in positional if isinstance(slot, str)] + list(kwargs)
+    unmatched = set(named) - set(passed)
     if params_spec._varkw is not None:
-        unmatched |= set(params_spec._varkw) - matched_varkw
+        unmatched |= set(params_spec._varkw) - (set(kwargs) - set(named))
     if unmatched:
-        passed = [slot for slot, _ in positional if isinstance(slot, str)] + list(
-            kwargs
-        )
         raise ValueError(
             f"ParamsSpec has entries {sorted(unmatched)!r} that do not match "
             f"any argument passed to export(). Spec keys must be forward "

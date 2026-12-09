@@ -466,7 +466,7 @@ def _shapes_spec_for_frame(
         sig.bind(*args, **kwargs)
     except (TypeError, ValueError):
         return None
-    positional, keyword, _, _ = _bind_spec_to_call(
+    positional, keyword = _bind_spec_to_call(
         sig, args, kwargs, spec._params, respect_keyword_parameter_kinds=True
     )
     return ShapesSpec(
