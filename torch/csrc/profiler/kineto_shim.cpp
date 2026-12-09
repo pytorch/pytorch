@@ -132,7 +132,8 @@ std::unordered_set<libkineto::ActivityType> filterCpuActivities(
         "Requesting XPU_RUNTIME or XPU_DRIVER through ProfilerActivity.CPU "
         "is deprecated since PyTorch 2.17 and will raise an error from 2.19. "
         "Request them through ProfilerActivity.XPU instead, e.g. "
-        "{ProfilerActivity.XPU: [\"CONCURRENT_KERNEL\", \"XPU_RUNTIME\"]}.");
+        "{ProfilerActivity.XPU: [\"CONCURRENT_KERNEL\", \"XPU_RUNTIME\"]}. "
+        "See https://github.com/pytorch/pytorch/issues/208769.");
   }
   result.merge(filterActivities(kCpuTypes, requested));
   return result;
