@@ -6,6 +6,7 @@ from .._core import ComplexTensor
 from .common import (
     _get_func_name,
     complex_to_real_dtype,
+    REAL_TO_COMPLEX_OPS,
     register_complex,
     register_force_test,
     register_inductor,
@@ -21,8 +22,14 @@ aten = torch.ops.aten
 # TODO (hameerabbasi): Not being tested
 @register_force_test(prims.convert_element_type)
 def convert_element_type_impl(
-    x: ComplexTensor, dtype: torch.dtype
+    x: ComplexTensor | torch.Tensor, dtype: torch.dtype
 ) -> ComplexTensor | torch.Tensor:
+    if not isinstance(x, ComplexTensor):
+        if not dtype.is_complex:
+            return prims.convert_element_type(x, dtype)
+        re = prims.convert_element_type(x, complex_to_real_dtype(dtype))
+        return ComplexTensor(re, torch.zeros_like(re))
+
     u, v = split_complex_tensor(x)
     if dtype == torch.bool:
         return u.to(torch.bool) | v.to(torch.bool)
@@ -37,6 +44,9 @@ def convert_element_type_impl(
     v_out = prims.convert_element_type(v, dtype)
 
     return ComplexTensor(u_out, v_out)
+
+
+REAL_TO_COMPLEX_OPS.add(prims.convert_element_type.default)
 
 
 @register_complex(prims.conj_physical)
