@@ -104,7 +104,7 @@ except ImportError:
     has_pytest = False
 
 SEED = 1234
-MI450_ARCH = ("gfx1250",)
+MI450_ARCH = ("gfx1250", "gfx1250-strict")
 MI350_ARCH = ("gfx950",)
 MI300_ARCH = ("gfx942",)
 MI200_ARCH = ("gfx90a",)
@@ -1770,10 +1770,10 @@ def run_tests(argv=None):
 
 
 IS_LINUX = sys.platform == "linux"
-IS_WINDOWS = sys.platform == "win32"
+from torch._utils import IS_WINDOWS
 IS_MACOS = sys.platform == "darwin"
 IS_PPC = platform.machine() == "ppc64le"
-IS_X86 = platform.machine() in ('x86_64', 'i386')
+IS_X86 = platform.machine() in ('x86_64', 'i386', 'AMD64')
 IS_ARM64 = platform.machine() in ('arm64', 'aarch64', 'ARM64')
 IS_S390X = platform.machine() == "s390x"
 IS_AVX512_VNNI_SUPPORTED = torch.cpu.get_capabilities().get("avx512_vnni", False)
@@ -2860,6 +2860,12 @@ def skipIfWindowsXPU(func=None, *, msg="test doesn't currently work on the Windo
     )
     return decorator(func) if func is not None else decorator
 
+def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Windows ROCm stack"):
+    decorator = lazy_skip_if(
+        lambda: IS_WINDOWS and torch.version.hip, f"skipIfRocmWindows: {msg}"
+    )
+    return decorator(func) if func is not None else decorator
+
 requires_cuda_python_bindings = unittest.skipUnless(TEST_CUDA_PYTHON_BINDINGS, "requires cuda-python (cuda.bindings)")
 
 def requires_cuda_p2p_access():
@@ -2946,9 +2952,13 @@ class DeterministicGuard:
 
     @classmethod
     def _current_state(cls):
+        # Snapshot the process-wide default, which _update sets, rather than
+        # the resolved setting: restoring an active torch.deterministic_policy
+        # scope's setting would leak it into the process default.
+        deterministic, warn_only = torch._C._get_deterministic_algorithms_default()
         return cls(
-            torch.are_deterministic_algorithms_enabled(),
-            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+            deterministic,
+            warn_only=warn_only,
             fill_uninitialized_memory=torch.utils.deterministic.fill_uninitialized_memory,  # type: ignore[attr-defined]
         )
 
@@ -3444,41 +3454,65 @@ class CudaNonDefaultStream:
                                      device_type=self.beforeStreams[d].device_type)
         torch._C._cuda_setDevice(beforeDevice)
 
+# Checks the current accelerator (CUDA, XPU, ...) for leaks. The "Cuda" in
+# this name, in `TestCase.assertLeaksNoCudaTensors` and in
+# `TestCase.wrap_with_cuda_memory_check` predates accelerator-agnostic testing
+# and is kept for the existing call sites.
+# The automatic leak check is still CUDA-only: `wrap_with_cuda_policy` gates
+# on `TEST_CUDA`, so on other accelerators the check runs only through
+# explicit `assertLeaksNoCudaTensors()`, `wrap_with_cuda_memory_check()` or
+# `CudaMemoryLeakCheck` calls.
 class CudaMemoryLeakCheck:
+    # Guards the one-time context & RNG initialization below.
+    _ctx_rng_initialized = False
+
     def __init__(self, testcase, name=None):
         self.name = testcase.id() if name is None else name
         self.testcase = testcase
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        if acc is None:
+            raise AssertionError('an accelerator must be available when checking for memory leaks')
+        self.device_type = acc.type
+        self.device_label = self.device_type.upper()
 
         # initialize context & RNG to prevent false positive detections
         # when the test is the first to initialize those
-        from torch.testing._internal.common_cuda import initialize_cuda_context_rng
-        initialize_cuda_context_rng()
+        if not CudaMemoryLeakCheck._ctx_rng_initialized:
+            for i in range(torch.accelerator.device_count()):
+                torch.randn(1, device=torch.device(self.device_type, i))
+            CudaMemoryLeakCheck._ctx_rng_initialized = True
 
-    # Stores CUDA memory data provided by PyTorch's caching allocator and
-    #   the CUDA driver.
+    # cuBLAS workspaces are a CUDA-only allocation that must not be counted as
+    #   a leak; no other accelerator has an equivalent.
+    def _clear_workspaces(self):
+        if self.device_type == "cuda":
+            torch._C._cuda_clearCublasWorkspaces()
+
+    # Stores accelerator memory data provided by PyTorch's caching allocator
+    #   and the device driver.
     #
-    # NOTE: The undocumented torch.cuda.mem_get_info() returns
-    #   (#free bytes, #total bytes available) on the GPU
+    # NOTE: torch.accelerator.get_memory_info() returns
+    #   (free, total) bytes on the device
     def __enter__(self):
         self.caching_allocator_befores = []
         self.driver_befores = []
 
-        # Performs a gc if required (required if any CUDA memory is held)
-        num_devices = torch.cuda.device_count()
+        # Performs a gc if required (required if any accelerator memory is held)
+        num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
-            caching_allocator_mem_allocated = torch.cuda.memory_allocated(i)
+            caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
             # NOTE: gc is based exclusively on caching allocator memory
             #   because the driver will always have some bytes in use (context size?)
             if caching_allocator_mem_allocated > 0:
                 gc.collect()
-                torch._C._cuda_clearCublasWorkspaces()
-                torch.cuda.empty_cache()
+                self._clear_workspaces()
+                torch.accelerator.empty_cache()
                 break
 
         # Acquires caching allocator and driver statistics before the test is run
         for i in range(num_devices):
-            self.caching_allocator_befores.append(torch.cuda.memory_allocated(i))
-            bytes_free, bytes_total = torch.cuda.mem_get_info(i)
+            self.caching_allocator_befores.append(torch.accelerator.memory_allocated(i))
+            bytes_free, bytes_total = torch.accelerator.get_memory_info(i)
             driver_mem_allocated = bytes_total - bytes_free
             self.driver_befores.append(driver_mem_allocated)
 
@@ -3489,18 +3523,18 @@ class CudaMemoryLeakCheck:
 
         self.testcase.before_cuda_memory_leak_check()
         gc.collect()
-        torch._C._cuda_clearCublasWorkspaces()
-        torch.cuda.empty_cache()
+        self._clear_workspaces()
+        torch.accelerator.empty_cache()
 
         # Compares caching allocator before/after statistics
         # An increase in allocated memory is a discrepancy indicating a possible
         #   memory leak
         discrepancy_detected = False
-        num_devices = torch.cuda.device_count()
+        num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
             # avoid counting cublasWorkspace allocations
-            torch._C._cuda_clearCublasWorkspaces()
-            caching_allocator_mem_allocated = torch.cuda.memory_allocated(i)
+            self._clear_workspaces()
+            caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
 
             if caching_allocator_mem_allocated > self.caching_allocator_befores[i]:
                 discrepancy_detected = True
@@ -3519,7 +3553,7 @@ class CudaMemoryLeakCheck:
 
         # GCs and clears the cache
         gc.collect()
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
 
         for i in range(num_devices):
 
@@ -3527,8 +3561,8 @@ class CudaMemoryLeakCheck:
 
             # Query memory multiple items to ensure leak was not transient
             for _ in range(3):
-                caching_allocator_mem_allocated = torch.cuda.memory_allocated(i)
-                bytes_free, bytes_total = torch.cuda.mem_get_info(i)
+                caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
+                bytes_free, bytes_total = torch.accelerator.get_memory_info(i)
                 driver_mem_allocated = bytes_total - bytes_free
 
                 caching_allocator_discrepancy = False
@@ -3553,22 +3587,22 @@ class CudaMemoryLeakCheck:
                 #   driver API
                 # NOTE: this may be a problem with how the caching allocator collects its
                 #   statistics or a leak too small to trigger the allocation of an
-                #   additional block of memory by the CUDA driver
-                msg = ("CUDA caching allocator reports a memory leak not "  # type: ignore[possibly-undefined]
+                #   additional block of memory by the device driver
+                msg = (f"{self.device_label} caching allocator reports a memory leak not "  # type: ignore[possibly-undefined]
                        f"verified by the driver API in {self.name}! "
                        f"Caching allocator allocated memory was {self.caching_allocator_befores[i]} "
                        f"and is now reported as {caching_allocator_mem_allocated} "  # type: ignore[possibly-undefined]
                        f"on device {i}. "
-                       f"CUDA driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
+                       f"{self.device_label} driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
                 warnings.warn(msg, stacklevel=2)
             elif caching_allocator_discrepancy and driver_discrepancy:  # type: ignore[possibly-undefined]
                 # A caching allocator discrepancy validated by the driver API is a
                 #   failure (except on ROCm, see below)
-                msg = (f"CUDA driver API confirmed a leak in {self.name}! "  # type: ignore[possibly-undefined]
+                msg = (f"{self.device_label} driver API confirmed a leak in {self.name}! "  # type: ignore[possibly-undefined]
                        f"Caching allocator allocated memory was {self.caching_allocator_befores[i]} "
                        f"and is now reported as {caching_allocator_mem_allocated} "  # type: ignore[possibly-undefined]
                        f"on device {i}. "
-                       f"CUDA driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
+                       f"{self.device_label} driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
 
                 raise RuntimeError(msg)
 
@@ -4662,17 +4696,21 @@ class TestCase(expecttest.TestCase):
             hasattr(self, '_prev_fp32_precision')
             and os.environ.get('PYTORCH_DISABLE_FP32_PRECISION_LEAK_CHECK') != '1'
         ):
+            prev = self._prev_fp32_precision
             current = _snapshot_fp32_precision()
-            if current != self._prev_fp32_precision:
-                _restore_fp32_precision(self._prev_fp32_precision)
-                specs = _fp32_precision_flag_specs()
+            if current != prev:
+                _restore_fp32_precision(prev)
+                labels = torch.backends._FP32_PRECISION_KEYS
                 mismatches = [
-                    f"  {label}: was {prev!r}, became {cur!r}"
-                    for (label, _, _), prev, cur in zip(specs, self._prev_fp32_precision, current)
-                    if prev != cur
+                    f"  {labels.get(key, key)}: was {prev[key]!r}, became {current[key]!r}"
+                    for key in prev
+                    if prev[key] != current[key]
                 ]
                 raise AssertionError(
-                    "fp32 precision flag leak detected:\n" + "\n".join(mismatches)
+                    "fp32 precision flag leak detected:\n" + "\n".join(mismatches) + "\n"
+                    "'none' and 'default' mean the setting inherits from its parent ('default' "
+                    "falls back to tf32). Assigning back a value read from a getter does not "
+                    "restore inheritance; use recover_orig_fp32_precision or a flags() context manager."
                 )
 
     @staticmethod
@@ -6468,12 +6506,12 @@ def disable_gc():
 def find_library_location(lib_name: str) -> Path:
     # return the shared library file in the installed folder if it exists,
     # otherwise the file in the build folder
-    torch_root = Path(torch.__file__).resolve().parent
-    path = torch_root / 'lib' / lib_name
+    path = Path(torch._utils_internal.get_file_path("torch", "lib", lib_name))
     if os.path.exists(path):
         return path
     torch_root = Path(__file__).resolve().parents[2]
-    path = torch_root.parent / 'build' / 'lib' / lib_name
+    # CMake puts DLLs in build/bin on Windows.
+    path = torch_root.parent / 'build' / ('bin' if IS_WINDOWS else 'lib') / lib_name
     if os.path.exists(path):
         return path
     raise FileNotFoundError(f"Could not find library '{lib_name}' in installed or build paths")
@@ -7105,74 +7143,16 @@ def scoped_load_inline(func):
         return func(*args, load_inline=load_inline, **kwargs)
     return wrapper
 
-# The legacy getter cross-checks the Float32MatmulPrecision enum against the
-# new backend-specific values and raises when they disagree, so a snapshot
-# taken while a test has them out of sync would throw from setUp/tearDown
-# instead of reporting the leak. Report a sentinel instead; restoring the
-# backend-specific values is what puts the pair back in sync.
-_INCONSISTENT_MATMUL_PRECISION = "<inconsistent legacy/new matmul precision>"
 
-
-def _get_legacy_float32_matmul_precision():
-    try:
-        return torch.get_float32_matmul_precision()
-    except RuntimeError:
-        return _INCONSISTENT_MATMUL_PRECISION
-
-
-def _set_legacy_float32_matmul_precision(value):
-    if value != _INCONSISTENT_MATMUL_PRECISION:
-        torch.set_float32_matmul_precision(value)
-
-
-# Single source of truth for which globals count as "fp32 precision state".
-# Add a new flag here and both recover_orig_fp32_precision and the TestCase
-# leak detector pick it up automatically.
-def _fp32_precision_flag_specs():
-    return (
-        # Must stay first: set_float32_matmul_precision also writes the cuda
-        # and mkldnn matmul entries, so it has to be restored before them.
-        ("torch.get_float32_matmul_precision()",
-            _get_legacy_float32_matmul_precision,
-            _set_legacy_float32_matmul_precision),
-        ("torch.backends.cuda.matmul.fp32_precision",
-            lambda: torch.backends.cuda.matmul.fp32_precision,
-            lambda v: setattr(torch.backends.cuda.matmul, "fp32_precision", v)),
-        ("torch.backends.cudnn.conv.fp32_precision",
-            lambda: torch.backends.cudnn.conv.fp32_precision,  # type: ignore[attr-defined]
-            lambda v: setattr(torch.backends.cudnn.conv, "fp32_precision", v)),
-        ("torch.backends.cudnn.rnn.fp32_precision",
-            lambda: torch.backends.cudnn.rnn.fp32_precision,  # type: ignore[attr-defined]
-            lambda v: setattr(torch.backends.cudnn.rnn, "fp32_precision", v)),
-        ("torch.backends.mkldnn.matmul.fp32_precision",
-            lambda: torch.backends.mkldnn.matmul.fp32_precision,  # type: ignore[attr-defined]
-            lambda v: setattr(torch.backends.mkldnn.matmul, "fp32_precision", v)),
-        ("torch.backends.mkldnn.conv.fp32_precision",
-            lambda: torch.backends.mkldnn.conv.fp32_precision,  # type: ignore[attr-defined]
-            lambda v: setattr(torch.backends.mkldnn.conv, "fp32_precision", v)),
-        ("torch.backends.mkldnn.rnn.fp32_precision",
-            lambda: torch.backends.mkldnn.rnn.fp32_precision,  # type: ignore[attr-defined]
-            lambda v: setattr(torch.backends.mkldnn.rnn, "fp32_precision", v)),
-    )
-
-
-def _snapshot_fp32_precision():
-    return tuple(get() for _, get, _ in _fp32_precision_flag_specs())
+# The snapshot is the stored state, not the values the getters resolve to:
+# writing a resolved value back through a setter pins a setting that was
+# inheriting from its parent, a leak that only shows once the parent changes.
+def _snapshot_fp32_precision(*keys):
+    return torch.backends._get_fp32_precision_state(*keys)
 
 
 def _restore_fp32_precision(snapshot):
-    specs = _fp32_precision_flag_specs()
-    if not isinstance(snapshot, tuple) or len(snapshot) != len(specs):
-        # Catches accidental shadowing of self._prev_fp32_precision by a
-        # subclass (e.g. assigning a scalar); without this check zip() would
-        # silently iterate over the wrong sequence.
-        raise TypeError(
-            f"fp32 precision snapshot must be a {len(specs)}-tuple, "
-            f"got {type(snapshot).__name__} of length "
-            f"{len(snapshot) if hasattr(snapshot, '__len__') else 'unknown'}"
-        )
-    for (_, _, set_), value in zip(specs, snapshot):
-        set_(value)
+    torch.backends._set_fp32_precision_state(snapshot)
 
 
 def recover_orig_fp32_precision(fn):

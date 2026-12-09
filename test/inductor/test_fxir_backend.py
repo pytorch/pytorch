@@ -876,7 +876,7 @@ class FxirTestCase(InductorTestCase):
 
     @parametrize(
         "const",
-        (1, 1.5),
+        (1, 1.5, True, False),
     )
     def test_export_const_placeholder(self, const):
         """
@@ -885,7 +885,7 @@ class FxirTestCase(InductorTestCase):
 
         class TestModule(torch.nn.Module):
             def forward(self, x, y):
-                return x - y
+                return x + y + 1
 
         args = (torch.randn(8, device=self.device), const)
         mod = TestModule()
@@ -1263,6 +1263,22 @@ class AOTFxirTestCase(InductorTestCase):
                     self.assertTrue(node.meta.get("val", None) is not None)
 
             return gm
+
+    @parametrize("flag", (True, False))
+    def test_bool_placeholder(self, flag):
+        class M(torch.nn.Module):
+            def forward(self, x, flag, y):
+                return x + y if flag else x - y
+
+        args = (
+            torch.randn(8, device=self.device),
+            flag,
+            torch.randn(8, device=self.device),
+        )
+        gm = self.check(M(), args)
+        placeholders = list(gm.graph.find_nodes(op="placeholder"))
+        self.assertEqual(len(placeholders), len(args))
+        self.assertIs(placeholders[1].meta["val"], flag)
 
     def test_size_assert_rejects_invalid_metadata(self):
         class M(torch.nn.Module):
