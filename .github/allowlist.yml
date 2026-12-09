@@ -39,7 +39,6 @@
 L1:
   - riseproject-dev/pytorch-ci
   - NVIDIA-dev/pytorch-oot-internal
-  - RBLN-SW/torch-rbln
   - ROCm/pytorch-windows-ci
   - versi379/pytorch-tccl-ci:
       events:
@@ -68,6 +67,9 @@ L2:
         - pull_request
         - nightly
   - aws-neuron/private-torch-neuronx:
+      events:
+        - nightly
+  - RBLN-SW/torch-rbln:
       events:
         - nightly
 
