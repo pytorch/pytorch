@@ -26,7 +26,7 @@ a COW context may operate concurrently. Each holds its reference through copying
 reference can steal the allocation safely. Concurrent CPU materializations may both copy.
 
 Accelerator streams and graph capture
---------------------------------
+-------------------------------------
 A lazy clone can share memory in eager execution or within one graph capture (such as CUDA or XPU
 Graph) when created on the allocation stream, where its input must already be
 ready. The allocation stream remains the stream on which the allocator can reuse
