@@ -20,17 +20,17 @@ import operator
 import types
 from collections.abc import Iterable, Iterator
 from typing import Any, TYPE_CHECKING
-from typing_extensions import TypeIs
 
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..exc import raise_observed_exception, raise_type_error
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import is_constant_source, is_from_local_source
 from ..utils import (
     _item_debug_repr,
+    check_positional,
     cmp_name_to_op_mapping,
     istype,
     lazily_unpack,
@@ -43,7 +43,7 @@ from ..utils import (
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import HashableTracker, is_hashable
-from .object_protocol import repr_guard
+from .object_protocol import pyanyset_check, pyset_check, repr_guard
 
 
 if TYPE_CHECKING:
@@ -53,20 +53,6 @@ if TYPE_CHECKING:
 
 # [Adding a new supported class within the keys of SetVariable]
 # see steps outlined for ConstDictVariable
-
-
-def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    return issubclass(obj.python_type(), (set, frozenset))
-
-
-def pyanyset_checkexact(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L28-L29
-    return obj.python_type() in (set, frozenset)
-
-
-def pyset_check(obj: VariableTracker) -> TypeIs["SetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L36-L38
-    return issubclass(obj.python_type(), set)
 
 
 def set_copy(obj: VariableTracker) -> VariableTracker:
@@ -268,7 +254,16 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys to `set.isdisjoint()`; "
+                    "to match python, dynamo must trace until the first key match. "
+                    "To match potential generator side effects, the key order replay "
+                    "must exactly match. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             yield from other.items.keys()
             return
@@ -284,7 +279,17 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys as a set-operation operand "
+                    "during tracing. Reloading the old elements cannot discover a "
+                    "new key, so the operand must be rebuilt when the key set "
+                    "changes. The order check is conservative for a mathematical "
+                    "set result. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             return list(other.items.keys())
         return [HashableTracker(x) for x in unpack_iterable(tx, other)]
@@ -611,14 +616,14 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # set.__new__(cls, iterable=()); `self` is the BuiltinVariable(set)
+        # set.__new__(cls, iterable=()); `self` is the SetBuiltinVariable
         # __new__ was found on, `args[0]` is the actual (possibly subclassed)
         # cls. set.__new__ (tp_new) ignores extra args *and* kwargs --
         # population happens later via __init__, called separately after
         # __new__ returns.
         if not args:
             return VariableTracker.tp_new_impl(self, tx, args, kwargs)
-        if isinstance(args[0], variables.BuiltinVariable) and args[0].fn is set:
+        if args[0].as_python_constant() is set:
             return SetVariable([], mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], [], tx=tx
@@ -774,9 +779,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder
+        from .builtin import SetBuiltinVariable
 
-        temp_set_vt = SourcelessBuilder.create(tx, set).call_set(tx, *args, **kwargs)
+        temp_set_vt = SetBuiltinVariable().call_function(tx, args, kwargs)  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         self.items.clear()
         self.items.update(temp_set_vt.items)  # type: ignore[attr-defined]
@@ -831,6 +836,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         return self
 
     tp_methods = {
+        "__contains__": Method.from_slot(BaseSetVariable.sq_contains_impl),
         "intersection": Method(BaseSetVariable.intersection),
         "union": Method(BaseSetVariable.union),
         "difference": Method(BaseSetVariable.difference),
@@ -1201,7 +1207,7 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         # frozenset.__new__(cls, iterable=()); `self` is the
-        # BuiltinVariable(frozenset) __new__ was found on, `args[0]` is the
+        # FrozenSetBuiltinVariable __new__ was found on, `args[0]` is the
         # actual (possibly subclassed) cls. frozenset is immutable:
         # frozenset.__new__ (tp_new) populates contents directly from the
         # iterable, since frozenset.__init__ is a no-op, and (unlike set)
@@ -1212,11 +1218,8 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         cls = args[0].as_python_constant()
         if cls is frozenset or cls.__init__ is frozenset.__init__:
             no_keywords(tx, "frozenset", kwargs)
-        if len(args) > 2:
-            raise_type_error(
-                tx, f"{cls.__name__} expected at most 1 argument, got {len(args) - 1}"
-            )
-        if isinstance(args[0], variables.BuiltinVariable) and args[0].fn is frozenset:
+        check_positional(tx, cls.__name__, len(args) - 1, 0, 1)
+        if cls is frozenset:
             init_args = unpack_iterable(tx, args[1]) if len(args) > 1 else []
             return FrozensetVariable(init_args, mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
@@ -1277,6 +1280,7 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         return FrozensetVariable(r.items)  # type: ignore[attr-defined]
 
     tp_methods = {
+        "__contains__": Method.from_slot(BaseSetVariable.sq_contains_impl),
         "copy": Method(copy),
         "difference": Method(difference),
         "intersection": Method(intersection),
