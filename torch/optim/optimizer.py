@@ -501,6 +501,8 @@ class Optimizer:
         accelerator = torch.accelerator.current_accelerator(check_available=True)
 
         if accelerator is not None:
+            # If the accelerator doesn't have an is_initialized method (like MPS),
+            # assume True and check is_capturing().
             capturing = (
                 getattr(
                     torch.get_device_module(accelerator), "is_initialized", lambda: True
