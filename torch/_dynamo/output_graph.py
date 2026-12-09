@@ -90,12 +90,14 @@ from torch.fx.experimental.symbolic_shapes import (
     is_symbolic,
     ShapeEnv,
     Specialization,
+    SYMPY_INTERP,
     uninteresting_files,
 )
 from torch.fx.node import Target
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+from torch.utils._sympy.printers import PythonPrinter
 
 from . import config, exc, logging as torchdynamo_logging, variables
 from ._source_range_format import get_instruction_source_311
@@ -280,6 +282,27 @@ def _wrap_with_inductor_config(
     wrapped.__name__ = getattr(compiler_fn, "__name__", "<wrapped>")
     wrapped.__wrapped__ = compiler_fn  # type: ignore[attr-defined]
     return wrapped
+
+
+def _compile_size_expr(
+    size_expr: sympy.Expr,
+    size_input_index: dict[sympy.Expr, int],
+) -> Callable[[Sequence[Any]], int]:
+    """Compile a SymPy size expression into a Python callable reading `args`.
+
+    Example:
+
+        size_expr = 2 * s0 + s1
+        size_input_index = {s0: 0, s1: 2}
+        _compile_size_expr(size_expr, size_input_index)([4, tensor, 1])  # -> 9
+    """
+
+    class _ArgsPythonPrinter(PythonPrinter):
+        def _print_Symbol(self, expr: sympy.Symbol) -> str:
+            return f"args[{size_input_index[expr]}]"
+
+    expr_code = _ArgsPythonPrinter().doprint(size_expr)
+    return eval(f"lambda args: {expr_code}", {**SYMPY_INTERP})
 
 
 @dataclass(frozen=True)
@@ -3410,10 +3433,14 @@ class OutputGraph(OutputGraphCommon):
             counters["stats"]["unique_graphs"] += 1
             if old_fake_mode.shape_env is None:
                 raise AssertionError("old_fake_mode.shape_env must not be None")
+            installed_fn = compiled_fn
             if specializations := old_fake_mode.shape_env.specializations:
-                specialization_guards = []
+                specialization_guards: list[
+                    tuple[Callable[[Sequence[Any]], Any], Any, Specialization]
+                ] = []
                 specialization_cache: dict[Specialization, Callable[[Any], Any]] = {}
                 shape_env = old_fake_mode.shape_env
+
                 # Each size input of the graph, keyed by its size after replacements.
                 # Equal sizes are guarded equal at runtime, so the first input is kept.
                 size_input_index: dict[sympy.Expr, int] = {}
@@ -3422,13 +3449,23 @@ class OutputGraph(OutputGraphCommon):
                         size_input_index.setdefault(
                             shape_env.replace(arg.example.node.expr), i
                         )
+
                 for specialization in specializations:
                     marked_symbol = shape_env.source_to_var.get(
                         specialization.source.name
                     )
                     if marked_symbol is None:
-                        # No backed symbol for this size (e.g. mark_unbacked):
-                        # nothing to dispatch on, so only the generic graph runs.
+                        # TODO: support specialize_on for mark_unbacked dims via unbacked
+                        # input lookup and patch_source_specialization. Deferred because
+                        # unbacked symbols are not registered in source_to_var and need
+                        # axiom handling across ShapeEnv and downstream backends.
+                        torch._logging.warning_once(
+                            log,
+                            "specialize_on for %s is skipped: no backed symbol found "
+                            "(e.g. mark_unbacked or 0/1 specialization). Only the "
+                            "generic graph runs.",
+                            specialization.source.name,
+                        )
                         continue
 
                     # Find the size by its expression, not by its source: a guard can
@@ -3444,27 +3481,14 @@ class OutputGraph(OutputGraphCommon):
                     if size_expr in size_input_index:
                         read_size = operator.itemgetter(size_input_index[size_expr])
                     elif size_expr.free_symbols <= size_input_index.keys():
-                        # Evaluate the expression from the inputs that carry its sizes.
-                        read_size = functools.partial(
-                            lambda size_expr, input_indices, args: int(
-                                size_expr.xreplace(
-                                    {
-                                        symbol: sympy.Integer(args[i])
-                                        for symbol, i in input_indices.items()
-                                    }
-                                )
-                            ),
-                            size_expr,
-                            {
-                                symbol: size_input_index[symbol]
-                                for symbol in size_expr.free_symbols
-                            },
-                        )
+                        # Compile once so dispatch runs plain Python integer math.
+                        read_size = _compile_size_expr(size_expr, size_input_index)
                     else:
-                        log.warning(
-                            "specialize_on for %s is skipped: guards rewrote its size as "
-                            "%s, which uses sizes that are not graph inputs. Only the "
-                            "generic graph runs.",
+                        # No graph input carries these symbols, so this graph does not
+                        # depend on this size.
+                        log.debug(
+                            "Skipping specialize_on for %s (%s): not all symbols are "
+                            "graph inputs",
                             specialization.source.name,
                             size_expr,
                         )
@@ -3485,46 +3509,43 @@ class OutputGraph(OutputGraphCommon):
                         check_fn_source,
                     )
 
-                    specialization_guards.append(
-                        (
-                            functools.partial(
-                                lambda read_size, args, check_fn=check_fn: check_fn(
-                                    read_size(args)
-                                ),
-                                read_size,
-                            ),
-                            specialization,
-                        )
-                    )
+                    specialization_guards.append((read_size, check_fn, specialization))
 
-                @torch._dynamo.disable(reason="do not trace Dynamo-compiled graph")  # type: ignore[misc]
-                def specialized_dispatch(*args: Any, **kwargs: Any) -> Any:
-                    for check_fn, specialization in specialization_guards:
-                        if check_fn(args):
-                            if specialization in specialization_cache:
+                if specialization_guards:
+
+                    @torch._dynamo.disable(reason="do not trace Dynamo-compiled graph")  # type: ignore[misc]
+                    def specialized_dispatch(*args: Any, **kwargs: Any) -> Any:
+                        for (
+                            read_size,
+                            check_fn,
+                            specialization,
+                        ) in specialization_guards:
+                            if check_fn(read_size(args)):
+                                if specialization in specialization_cache:
+                                    return specialization_cache[specialization](
+                                        *args, **kwargs
+                                    )
+
+                                with self.shape_env.patch_source_specialization(
+                                    specialization.source, specialization.check_fn
+                                ):
+                                    # Modify gm so AOTAutogradCache key changes per specialization
+                                    gm.meta["specialization"] = specialization
+                                    example_inputs: list[Tensor] = list(args)
+                                    with tracing(self.tracing_context):
+                                        specialization_cache[specialization] = (
+                                            self.call_user_compiler(gm, example_inputs)
+                                        )
+
                                 return specialization_cache[specialization](
                                     *args, **kwargs
                                 )
+                        return compiled_fn(*args, **kwargs)
 
-                            with self.shape_env.patch_source_specialization(
-                                specialization.source, specialization.check_fn
-                            ):
-                                # Modify gm so AOTAutogradCache key changes per specialization
-                                gm.meta["specialization"] = specialization
-                                example_inputs: list[Tensor] = list(args)
-                                with tracing(self.tracing_context):
-                                    specialization_cache[specialization] = (
-                                        self.call_user_compiler(gm, example_inputs)
-                                    )
+                    installed_fn = specialized_dispatch
 
-                            return specialization_cache[specialization](*args, **kwargs)
-                    return compiled_fn(*args, **kwargs)
-
-                # This is safe because we pre-process name to be unique
-                self.install_global_unsafe(name, specialized_dispatch)
-            else:
-                # This is safe because we pre-process name to be unique
-                self.install_global_unsafe(name, compiled_fn)
+            # This is safe because we pre-process name to be unique
+            self.install_global_unsafe(name, installed_fn)
 
             if self.root_tx is None:
                 raise AssertionError("root_tx must not be None")
