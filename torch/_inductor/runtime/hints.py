@@ -27,6 +27,7 @@ TRITON_MAX_BLOCK = {
     "R2_": 2048 * 16,  # * 16 is multi-kernel only
 }
 TRITON_MAX_MIX_ORDER_XBLOCK = 16
+# Cap XBLOCK * R0_BLOCK in mix-order reductions to avoid register spills on wide rows.
 TRITON_MAX_MIX_ORDER_BLOCK_NUMEL = 16384
 TRITON_MAX_RSPLIT = 64
 TRITON_MAX_TENSOR_NUMEL = 1 << 20
