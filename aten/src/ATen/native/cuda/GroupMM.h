@@ -10,6 +10,7 @@ TORCH_API void bf16bf16_grouped_mm(
     std::optional<at::Tensor> bias, // BF16
     at::Tensor& out);
 
-// Whether GroupMM.cu was compiled with kernels for the current device.
+// Whether GroupMM.cu was compiled for some arch in the current device's
+// family (9.x, or 10.x/11.x).
 TORCH_API bool bf16bf16_grouped_mm_built_for_device();
 } // namespace at::cuda::detail

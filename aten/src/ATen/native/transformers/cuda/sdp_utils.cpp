@@ -28,6 +28,7 @@
 #include <c10/core/SymBool.h>
 #include <c10/core/SymInt.h>
 #include <cstdint>
+#include <limits>
 
 #if USE_ROCM
 #if defined(USE_FLASH_ATTENTION) || defined(USE_MEM_EFF_ATTENTION)
@@ -603,6 +604,17 @@ bool check_mem_efficient_hardware_support(sdp_params const& params, bool debug) 
     }
     return false;
   }
+  if (!mem_eff_attention_built_for_cc(dprops->major * 10 + dprops->minor)) {
+    if (debug) {
+      TORCH_WARN(
+          "Mem Efficient attention was not built for compute capability ",
+          dprops->major,
+          '.',
+          dprops->minor,
+          '.');
+    }
+    return false;
+  }
 #endif
   return true;
 }
@@ -699,10 +711,16 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
   return true;
 }
 
-#ifndef USE_ROCM
 bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
+#ifdef USE_ROCM
+  if (!is_gfx12_or_later()) {
+    return true;
+  }
+  constexpr int64_t max_grid_size = kGfx12MaxGridYZ;
+#else
   constexpr int64_t max_grid_size = 65535;
+#endif
   const auto batch_size = params.query.sym_size(0);
   const auto num_heads = params.query.sym_size(1);
   if (!(TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_grid_size)) &&
@@ -717,7 +735,6 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   }
   return true;
 }
-#endif
 
 bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
   constexpr int64_t max_cudnn_dim_size = 65535;
@@ -798,6 +815,27 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
         TORCH_GUARD_OR_FALSE(d_v.sym_le(head_dim_limit)))) {
     if (debug) {
       TORCH_WARN("head_dim should be no more than ", head_dim_limit);
+    }
+    return false;
+  }
+  // cuDNN can produce NaNs in the query gradient for masked SDPA on SM100/103
+  // with both head dimensions 256 and fewer than 128 keys. Treat unknown
+  // symbolic sizes as potentially affected. See #206817.
+  const auto* query_dprops =
+      at::cuda::getDeviceProperties(params.query.get_device());
+  if (head_dim_limit == 256 && (query_dprops->major == 10 &&
+      (query_dprops->minor == 0 ||
+       query_dprops->minor == 3)) &&
+      params.attn_mask.has_value() &&
+      params.query.requires_grad() && at::GradMode::is_enabled() &&
+      TORCH_GUARD_OR_TRUE(d_qk.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(d_v.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_ge(2)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_lt(128))) {
+    if (debug) {
+      TORCH_WARN(
+          "cuDNN SDPA on SM100/103 can produce NaNs in the query gradient with "
+          "an attention mask, head dimensions of 256, and fewer than 128 keys.");
     }
     return false;
   }
@@ -1090,6 +1128,17 @@ bool check_cudnn_deterministic(const sdp_params& params, bool debug) {
 
 } // namespace
 
+#ifdef USE_ROCM
+bool is_gfx12_or_later() {
+  // On ROCm, major is the gfx major version, e.g. 9 for gfx942, 12 for gfx1201.
+  return at::cuda::getCurrentDeviceProperties()->major >= 12;
+}
+
+int64_t rocm_max_grid_yz() {
+  return is_gfx12_or_later() ? kGfx12MaxGridYZ : std::numeric_limits<int64_t>::max();
+}
+#endif
+
 // See #193893 and #194927 for reasoning
 // TODO: Remove this and all associated calls/imports when fixed
 bool is_cudnn_attention_decode_disabled() {
@@ -1233,9 +1282,7 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   if (has_only_dense_inputs(params)) {
     constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_batch_size_and_num_heads_dense<backend_supports_grouped_query_attention, true, true /*supports_mqa*/>,
-#ifndef USE_ROCM
         check_flash_attention_grid_size,
-#endif
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim=*/>});
     for (auto& constraint : dense_constraints) {

@@ -366,3 +366,12 @@ void dispatch_cutlassF(T cb, int cc = 0) {
         }
     }
 }
+
+// Whether dispatch_cutlassF has kernels for compute capability cc, as opposed
+// to raising cutlass_arch_not_built.
+static constexpr bool cutlassF_built_for_cc(int cc) {
+    return (80 <= cc && cc <= 121 && at::cuda::detail::cuda_arch_list_has(800, 1220))
+        || (50 <= cc && cc <= 69 && at::cuda::detail::cuda_arch_list_has(500, 700))
+        || (70 <= cc && cc <= 74 && at::cuda::detail::cuda_arch_list_has(700, 750))
+        || (75 <= cc && cc <= 79 && at::cuda::detail::cuda_arch_list_has(750, 800));
+}
