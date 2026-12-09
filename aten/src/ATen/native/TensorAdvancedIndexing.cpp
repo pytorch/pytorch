@@ -592,6 +592,8 @@ DEFINE_DISPATCH(scatter_add_stub);
 DEFINE_DISPATCH(scatter_reduce_stub);
 DEFINE_DISPATCH(scatter_scalar_reduce_stub);
 DEFINE_DISPATCH(scatter_reduce_two_stub);
+DEFINE_DISPATCH(scatter_deterministic_slice_stub);
+REGISTER_NO_CPU_DISPATCH(scatter_deterministic_slice_stub)
 
 DEFINE_DISPATCH(scatter_add_expanded_index_stub);
 DEFINE_DISPATCH(scatter_reduce_expanded_index_stub);
@@ -2306,16 +2308,16 @@ static bool can_use_deterministic_slice_scatter(
     return false;
   }
   const auto st = mut_out.scalar_type();
-  const bool supported_fp_or_complex =
-      st == ScalarType::Float || st == ScalarType::Double ||
-      st == ScalarType::Half || st == ScalarType::BFloat16 ||
-      st == ScalarType::ComplexFloat || st == ScalarType::ComplexDouble;
-  const bool supported_int_or_bool =
-      st == ScalarType::Byte || st == ScalarType::Char ||
-      st == ScalarType::Short || st == ScalarType::Int ||
-      st == ScalarType::Long || st == ScalarType::Bool;
-  const bool supported_dtype =
-      accumulate ? supported_fp_or_complex : (supported_fp_or_complex || supported_int_or_bool);
+  const bool supported_fp_or_complex = st == ScalarType::Float ||
+      st == ScalarType::Double || st == ScalarType::Half ||
+      st == ScalarType::BFloat16 || st == ScalarType::ComplexFloat ||
+      st == ScalarType::ComplexDouble;
+  const bool supported_int_or_bool = st == ScalarType::Byte ||
+      st == ScalarType::Char || st == ScalarType::Short ||
+      st == ScalarType::Int || st == ScalarType::Long || st == ScalarType::Bool;
+  const bool supported_dtype = accumulate
+      ? supported_fp_or_complex
+      : (supported_fp_or_complex || supported_int_or_bool);
   if (!supported_dtype || src.scalar_type() != st ||
       index.scalar_type() != ScalarType::Long) {
     return false;
@@ -2325,7 +2327,21 @@ static bool can_use_deterministic_slice_scatter(
     return false;
   }
   const int64_t k = index.size(dim);
-  if (k <= 0 || k > 256) {
+  if (k <= 0) {
+    return false;
+  }
+  // Largest K where one thread per slice beats _scatter_via_index_put (GB300).
+  // Adds above K = 128 need >= 4096 slices; only dim == 0 checks this, as other
+  // dims' slice count includes the batch size, which must not pick the path.
+  // Half/BFloat16 adds sum duplicates in fp32 in an O(K^2) scan: K <= 32.
+  const int64_t num_slices = index.numel() / k;
+  int64_t max_k = 256;
+  if (accumulate && at::isReducedFloatingType(st)) {
+    max_k = 32;
+  } else if (accumulate && (dim != 0 || num_slices < 4096)) {
+    max_k = 128;
+  }
+  if (k > max_k) {
     return false;
   }
   if (at::has_internal_overlap(mut_out) != MemOverlap::No) {
@@ -2398,11 +2414,8 @@ static void scatter_impl(
       bool accumulate = reduce.has_value();
       if (can_use_deterministic_slice_scatter(
               mut_out, dim, index, src, accumulate)) {
-        if (accumulate) {
-          scatter_add_stub(self.device().type(), mut_out, dim, index, src);
-        } else {
-          fill_stub(self.device().type(), mut_out, dim, index, src);
-        }
+        scatter_deterministic_slice_stub(
+            self.device().type(), mut_out, dim, index, src, accumulate);
         return;
       }
       _scatter_via_index_put(self, dim, index, src, mut_out, accumulate);
@@ -2498,9 +2511,11 @@ TORCH_IMPL_FUNC(scatter_add)
       !at::isIntegralType(self.scalar_type(), /*includeBool=*/true)) {
     if (can_use_deterministic_slice_scatter(
             mut_out, dim, index, src, /*accumulate=*/true)) {
-      scatter_add_stub(self.device().type(), mut_out, dim, index, src);
+      scatter_deterministic_slice_stub(
+          self.device().type(), mut_out, dim, index, src, /*accumulate=*/true);
     } else {
-      _scatter_via_index_put(self, dim, index, src, mut_out, /*accumulate*/ true);
+      _scatter_via_index_put(
+          self, dim, index, src, mut_out, /*accumulate*/ true);
     }
   } else {
     if (can_use_expanded_index_path(

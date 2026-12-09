@@ -948,10 +948,10 @@ class TestScatterGatherCUDA(TestCase):
 
     @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.complex64)
     def test_scatter_and_scatter_add_deterministic_slice_parallel(self, device, dtype):
-        # Covers slice-parallel deterministic CUDA scatter_add and scatter_.src
-        # (2D last-dim MoE router/topk backward, 2D dim=0, in-place transposed
-        # 3D with broadcast index, duplicate indices, B=1..512 batch invariance,
-        # scatter_reduce, self==src overlap, and uint16/K>256/1D fallbacks).
+        # Deterministic CUDA scatter_add, scatter_.src and scatter_reduce(sum, mean)
+        # on the slice-parallel path: 2D last dim, 2D dim=0, in-place transposed 3D
+        # with a broadcast index, duplicate indices, B=1/B=32 batch invariance.
+        # Fallbacks: K above the cap, int32 index, 1D tensors.
         tol = {
             torch.float64: 1e-12,
             torch.float32: 1e-5,
@@ -979,7 +979,31 @@ class TestScatterGatherCUDA(TestCase):
             self.assertEqual(y_src1.cpu(), out.cpu().scatter(-1, idx.cpu(), src.cpu()), rtol=0, atol=0)
             self.assertTrue(torch.equal(y_src1[:1], out[:1].scatter(-1, idx[:1], src[:1])))
 
-            # Out-of-place self == src works cleanly
+            # Duplicates of an index add in opmath (fp32 for Half/BFloat16) and
+            # round once, in CPU's order: bitwise equal to CPU. K = 33 Half/BFloat16
+            # adds fall back to _scatter_via_index_put, which also sums in fp32.
+            for k in (32, 33):
+                out_dup = torch.ones(4, 16, device=device, dtype=dtype)
+                idx_dup = torch.randint(0, 2, (4, k), device=device)
+                src_dup = torch.full((4, k), 0.003, device=device, dtype=dtype)
+                expected_dup = out_dup.cpu().scatter_add(-1, idx_dup.cpu(), src_dup.cpu())
+                actual_dup = out_dup.scatter_add(-1, idx_dup, src_dup).cpu()
+                if k == 32:
+                    self.assertEqual(actual_dup, expected_dup, rtol=0, atol=0)
+                else:
+                    self.assertEqual(actual_dup, expected_dup, rtol=tol, atol=tol)
+
+            # scatter_reduce sums on the same path; mean then divides by the count.
+            if not dtype.is_complex:
+                for reduce, include_self in itertools.product(("sum", "mean"), (True, False)):
+                    self.assertEqual(
+                        out.scatter_reduce(-1, idx, src, reduce, include_self=include_self).cpu(),
+                        out.cpu().scatter_reduce(-1, idx.cpu(), src.cpu(), reduce, include_self=include_self),
+                        rtol=tol,
+                        atol=tol,
+                    )
+
+            # Out-of-place scatter_add with src == self (mut_out is a fresh copy)
             idx_same = torch.randint(0, 128, (512, 128), device=device)
             self.assertEqual(
                 out.scatter_add(-1, idx_same, out).cpu(),
@@ -1014,8 +1038,14 @@ class TestScatterGatherCUDA(TestCase):
             out3_src_ref.scatter_(1, idx3.cpu(), src3.cpu())
             self.assertEqual(out3_src.cpu(), out3_src_ref, rtol=0, atol=0)
 
-            # Fallback checks: K > 256 and 1D tensors stay correct
+            # Fallback checks: K above the cap, int32 index and 1D tensors stay correct
             if dtype == torch.float32:
+                self.assertEqual(
+                    out.scatter_add(-1, idx.int(), src).cpu(),
+                    out.cpu().scatter_add(-1, idx.cpu(), src.cpu()),
+                    rtol=tol,
+                    atol=tol,
+                )
                 out_bigk = torch.randn(8, 32, device=device, dtype=dtype)
                 idx_bigk = torch.randint(0, 32, (8, 300), device=device)
                 src_bigk = torch.randn(8, 300, device=device, dtype=dtype)
