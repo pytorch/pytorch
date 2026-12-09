@@ -2758,18 +2758,21 @@ class TestBlackwellTMALoadFusion(TestCase):
             ),
             mock.patch.object(CachingAutotuner, "_make_launchers", record_launchers),
         ):
-            kernels, _ = self._run_reduction(
-                fn,
-                1024,
-                128,
-                n,
-                config,
-                **{
-                    "triton.template_reduction_epilogue": True,
-                    "triton.enable_template_tma_store": True,
-                },
-            )
+            patches = {
+                "triton.template_reduction_epilogue": True,
+                "triton.enable_template_tma_store": True,
+            }
+            if case == "column":
+                # A generic split can leave only the pointwise epilogue fused.
+                patches["split_reductions"] = False
+            kernels, code = self._run_reduction(fn, 1024, 128, n, config, **patches)
         self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        if case == "column":
+            template_src = re.search(
+                rf"^def {kernels[0]}\(.*?(?=^\S|\Z)", code, re.DOTALL | re.MULTILINE
+            )
+            self.assertIsNotNone(template_src, code)
+            self.assertIn("tl.sum", template_src.group(0))
         self.assertNotIn(kernels[0], fell_back)
         for stages, shared in allocated[kernels[0]]:
             self.assertLessEqual(shared, charged[stages])
@@ -2820,15 +2823,13 @@ class TestBlackwellTMALoadFusion(TestCase):
             x = c.float()
             return c, x * 2, x.sum(-1)
 
-        def benchmark(mod, device):
+        def benchmark(_scheduler, mod, device):
             # Only the variant with just the template's own TMA store fits.
             with open(mod.__file__) as f:
                 stores = len(re.findall(r"tma_descriptor\d+\.store\(", f.read()))
             return (0.0 if stores == 1 else float("inf")), ""
 
-        with mock.patch.object(
-            Scheduler, "benchmark_codegened_module", side_effect=benchmark
-        ):
+        with mock.patch.object(Scheduler, "benchmark_codegened_module", benchmark):
             kernels, code = self._run_reduction(
                 fn,
                 1024,
