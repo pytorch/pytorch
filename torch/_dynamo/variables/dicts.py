@@ -26,6 +26,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from typing import Any, cast, TYPE_CHECKING, Union
 
+from torch._guards import ReconstructionStatus
 from torch.utils._pytree import MappingKey
 
 from .. import graph_break_hints, polyfills, variables
@@ -487,6 +488,25 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 codegen(value)
                 num_args += 1
         codegen.append_output(create_instruction("BUILD_MAP", arg=num_args))
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not ConstDictVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        children: list[VariableTracker] = []
+        for key, item in self.items.items():
+            original = self.original_items.get(key.vt)
+            if not self.should_reconstruct_all:
+                if original is item:
+                    continue
+                if (
+                    type.__instancecheck__(variables.LazyVariableTracker, original)
+                    and cast(variables.LazyVariableTracker, original)._cache.vt is item
+                ):
+                    continue
+            children.extend((key.vt, item))
+        return codegen.can_reconstruct_values(children, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         if self._contains_self_reference() and self.source is None:
