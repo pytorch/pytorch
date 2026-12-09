@@ -1456,7 +1456,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_metadata(self, device):
         device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
@@ -1530,7 +1529,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_grid_sharding(self, device):
         device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
@@ -1605,7 +1603,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
 
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_create_sharded_tensor_with_ones(self, device):
         """Test sharded_tensor.ones(...)"""
         device_type = torch.device(device).type
@@ -1648,7 +1645,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         self.assertEqual(local_shard.tensor, torch.ones(5, 5))
 
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_gather_even(self, device) -> None:
         """Test _sharded_tensor.gather(...) with evenly distributed._shards"""
         device_type = torch.device(device).type
@@ -1693,7 +1689,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertIsNone(full_tensor)
 
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_gather_uneven(self, device) -> None:
         """Test _sharded_tensor.gather(...) with unevenly distributed._shards"""
         device_type = torch.device(device).type
@@ -1738,7 +1733,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertIsNone(full_tensor)
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_to_cpu(self, device):
         device_type = torch.device(device).type
         cpu_spec = ChunkShardingSpec(
@@ -1825,7 +1819,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(str(meta.placement.device()), "cpu")
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_to_accelerator(self, device):
         device_type = torch.device(device).type
         cpu_spec = ChunkShardingSpec(
@@ -1889,7 +1882,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             self.assertEqual(str(meta.placement.device().type), device_type)
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_to_test(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -1962,7 +1954,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         self.assertEqual(st_gloo._process_group, gloo_pg)
 
     @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_device(self, device):
         device_type = torch.device(device).type
         spec = ChunkShardingSpec(
@@ -2067,7 +2058,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_partial_world_size(self, device):
         device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
@@ -2136,7 +2126,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_new_group(self, device):
         device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
@@ -2204,7 +2193,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_multiple_local_shards(self, device):
         device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
@@ -2287,7 +2275,6 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
 
     @skipIfRocm
     @with_comms
-    @skip_if_lt_x_gpu(4)
     def test_with_rpc_names(self, device):
         device_type = torch.device(device).type
         spec = EnumerableShardingSpec(
