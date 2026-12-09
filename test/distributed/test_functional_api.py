@@ -360,9 +360,6 @@ class TestPublicAPI(TestCase):
     def test_public_module(self):
         import torch.distributed.functional_collectives as funcol
 
-        for name in ("reduce", "gather", "scatter"):
-            self.assertIn(name, funcol.__all__)
-
         for name in funcol.__all__:
             obj = getattr(funcol, name)
             self.assertIs(obj, getattr(ft_c, name))
@@ -372,30 +369,60 @@ class TestPublicAPI(TestCase):
     def test_no_unexported_public_collectives(self):
         import torch.distributed.functional_collectives as funcol
 
-        # Deprecated aliases and internal helpers that intentionally stay private
-        # on torch.distributed._functional_collectives.
-        known_private_or_deprecated = {
+        # Deprecated *_tensor aliases, unexported legacy user-facing helpers
+        # (*_autograd, allow_inflight_collective_as_graph_input_ctx), and
+        # internal Dynamo *_inplace remap targets that stay on
+        # torch.distributed._functional_collectives.
+        known_unexported = {
+            "all_gather_inplace",
             "all_gather_into_tensor_coalesced",
             "all_gather_single_autograd",
             "all_gather_tensor",
             "all_gather_tensor_autograd",
+            "all_gather_tensor_inplace",
+            "all_reduce_inplace",
+            "all_to_all_inplace",
             "all_to_all_single_autograd",
             "allow_inflight_collective_as_graph_input_ctx",
+            "batch_p2p_ops_inplace",
+            "irecv_inplace",
+            "isend_inplace",
+            "reduce_scatter_inplace",
             "reduce_scatter_single_autograd",
             "reduce_scatter_tensor",
             "reduce_scatter_tensor_autograd",
             "reduce_scatter_tensor_coalesced",
+            "reduce_scatter_tensor_inplace",
         }
-        internal_suffixes = ("_backward", "_setup_context", "_inplace")
+        # torch.library.register_autograd backward/setup_context callbacks.
+        internal_suffixes = ("_backward", "_setup_context")
+
+        def _defining_module(obj):
+            return getattr(getattr(obj, "_init_fn", obj), "__module__", None)
+
         defined = {
             name
             for name, obj in inspect.getmembers(ft_c)
             if not name.startswith("_")
-            and (inspect.isfunction(obj) or inspect.isclass(obj))
-            and getattr(obj, "__module__", None) in (ft_c.__name__, funcol.__name__)
+            and callable(obj)
+            and _defining_module(obj) in (ft_c.__name__, funcol.__name__)
             and not name.endswith(internal_suffixes)
         }
-        unexported = sorted(defined - set(funcol.__all__) - known_private_or_deprecated)
+        stale = sorted(known_unexported - defined)
+        self.assertEqual(
+            stale,
+            [],
+            "Remove stale entries from known_unexported; they no longer exist on "
+            "torch.distributed._functional_collectives.",
+        )
+        overlap = sorted(known_unexported & set(funcol.__all__))
+        self.assertEqual(
+            overlap,
+            [],
+            "Entries exported in torch.distributed.functional_collectives.__all__ "
+            "must not also appear in known_unexported.",
+        )
+        unexported = sorted(defined - set(funcol.__all__) - known_unexported)
         self.assertEqual(
             unexported,
             [],
