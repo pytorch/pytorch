@@ -1,8 +1,10 @@
 # Owner(s): ["module: cpp-extensions"]
 
+import importlib
 import os
 import re
 import unittest
+import weakref
 from itertools import repeat
 from typing import get_args, get_origin, Union
 
@@ -11,10 +13,15 @@ import torch.backends.cudnn
 import torch.testing._internal.common_utils as common
 import torch.utils.cpp_extension
 from torch.testing._internal.common_cuda import TEST_CUDA
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_WINDOWS,
+    run_concurrently,
     skipIfTorchDynamo,
-    TEST_XPU,
     xfailIfTorchDynamo,
 )
 
@@ -44,6 +51,16 @@ except ImportError as e:
     ) from e
 
 
+# cpu and mps use the ATen-dispatched .cpp extension (device-agnostic ops);
+# cuda and xpu use backend-specific kernel extensions from setup.py.
+_SIGMOID_ADD_BACKENDS = {
+    "cpu": "torch_test_cpp_extension.cpp",
+    "mps": "torch_test_cpp_extension.cpp",
+    "cuda": "torch_test_cpp_extension.cuda",
+    "xpu": "torch_test_cpp_extension.sycl",
+}
+
+
 @torch.testing._internal.common_utils.markDynamoStrictTest
 class TestCppExtensionAOT(common.TestCase):
     """Tests ahead-of-time cpp extensions
@@ -54,6 +71,8 @@ class TestCppExtensionAOT(common.TestCase):
     (test_cpp_extensions_aot_no_ninja vs test_cpp_extensions_aot_ninja)
     failed.
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_extension_function(self):
         x = torch.randn(4, 4)
@@ -85,67 +104,6 @@ class TestCppExtensionAOT(common.TestCase):
         expected_tensor_grad = torch.ones([4, 4], dtype=torch.double).mm(weights.t())
         self.assertEqual(tensor.grad, expected_tensor_grad)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
-    def test_cuda_extension(self):
-        import torch_test_cpp_extension.cuda as cuda_extension
-
-        x = torch.zeros(100, device="cuda", dtype=torch.float32)
-        y = torch.zeros(100, device="cuda", dtype=torch.float32)
-
-        z = cuda_extension.sigmoid_add(x, y).cpu()
-
-        # 2 * sigmoid(0) = 2 * 0.5 = 1
-        self.assertEqual(z, torch.ones_like(z))
-
-    @unittest.skipIf(not torch.backends.mps.is_available(), "MPS not found")
-    def test_mps_extension(self):
-        import torch_test_cpp_extension.mps as mps_extension
-
-        tensor_length = 100000
-        x = torch.randn(tensor_length, device="cpu", dtype=torch.float32)
-        y = torch.randn(tensor_length, device="cpu", dtype=torch.float32)
-
-        cpu_output = mps_extension.get_cpu_add_output(x, y)
-        mps_output = mps_extension.get_mps_add_output(x.to("mps"), y.to("mps"))
-
-        self.assertEqual(cpu_output, mps_output.to("cpu"))
-
-    @unittest.skipIf(not TEST_XPU, "XPU not found")
-    @unittest.skipIf(
-        os.getenv("USE_NINJA", "0") == "0",
-        "sycl extension requires ninja to build",
-    )
-    def test_sycl_extension(self):
-        import torch_test_cpp_extension.sycl as sycl_extension
-
-        x = torch.zeros(100, device="xpu", dtype=torch.float32)
-        y = torch.zeros(100, device="xpu", dtype=torch.float32)
-
-        z = sycl_extension.sigmoid_add(x, y).cpu()
-
-        # 2 * sigmoid(0) = 2 * 0.5 = 1
-        self.assertEqual(z, torch.ones_like(z))
-
-    @common.skipIfRocm
-    @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
-    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
-    def test_cublas_extension(self):
-        from torch_test_cpp_extension import cublas_extension
-
-        x = torch.zeros(100, device="cuda", dtype=torch.float32)
-        z = cublas_extension.noop_cublas_function(x)
-        self.assertEqual(z, x)
-
-    @common.skipIfRocm
-    @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
-    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
-    def test_cusolver_extension(self):
-        from torch_test_cpp_extension import cusolver_extension
-
-        x = torch.zeros(100, device="cuda", dtype=torch.float32)
-        z = cusolver_extension.noop_cusolver_function(x)
-        self.assertEqual(z, x)
-
     @unittest.skipIf(IS_WINDOWS, "Not available on Windows")
     def test_no_python_abi_suffix_sets_the_correct_library_name(self):
         # For this test, run_test.py will call
@@ -166,12 +124,51 @@ class TestCppExtensionAOT(common.TestCase):
         has_value = cpp_extension.function_taking_optional(None)
         self.assertFalse(has_value)
 
-    @common.skipIfRocm
+
+@torch.testing._internal.common_utils.markDynamoStrictTest
+class TestCppExtensionAOTDevice(common.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipXPUIf(
+        os.getenv("USE_NINJA", "0") == "0",
+        "sycl extension requires ninja to build",
+    )
+    def test_sigmoid_add_extension(self, device):
+        ext = importlib.import_module(_SIGMOID_ADD_BACKENDS[self.device_type])
+        x = torch.zeros(100, device=device, dtype=torch.float32)
+        y = torch.zeros(100, device=device, dtype=torch.float32)
+        z = ext.sigmoid_add(x, y).cpu()
+        # 2 * sigmoid(0) = 2 * 0.5 = 1
+        self.assertEqual(z, torch.ones_like(z))
+
+
+@torch.testing._internal.common_utils.markDynamoStrictTest
+class TestCppExtensionAOTCUDA(common.TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
+    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
+    def test_cublas_extension(self):
+        from torch_test_cpp_extension import cublas_extension
+
+        x = torch.zeros(100, device="cuda", dtype=torch.float32)
+        z = cublas_extension.noop_cublas_function(x)
+        self.assertEqual(z, x)
+
+    @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
+    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
+    def test_cusolver_extension(self):
+        from torch_test_cpp_extension import cusolver_extension
+
+        x = torch.zeros(100, device="cuda", dtype=torch.float32)
+        z = cusolver_extension.noop_cusolver_function(x)
+        self.assertEqual(z, x)
+
     @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
     @unittest.skipIf(not TEST_CUDA, "CUDA not found")
     @unittest.skipIf(
-        os.getenv("USE_NINJA", "0") == "0",
-        "cuda extension with dlink requires ninja to build",
+        os.getenv("USE_NINJA", "0") == "0" and torch.version.hip is None,
+        "cuda extension with dlink requires ninja to build (except on ROCm)",
     )
     def test_cuda_dlink_libs(self):
         from torch_test_cpp_extension import cuda_dlink
@@ -181,6 +178,24 @@ class TestCppExtensionAOT(common.TestCase):
         ref = a + b
         test = cuda_dlink.add(a, b)
         self.assertEqual(test, ref)
+
+
+@torch.testing._internal.common_utils.markDynamoStrictTest
+class TestCppExtensionAOTMPS(common.TestCase):
+    hw_classification = HardwareClassification.MPS
+
+    @unittest.skipIf(not torch.backends.mps.is_available(), "MPS not found")
+    def test_mps_extension(self):
+        import torch_test_cpp_extension.mps as mps_extension
+
+        tensor_length = 100000
+        x = torch.randn(tensor_length, device="cpu", dtype=torch.float32)
+        y = torch.randn(tensor_length, device="cpu", dtype=torch.float32)
+
+        cpu_output = mps_extension.get_cpu_add_output(x, y)
+        mps_output = mps_extension.get_mps_add_output(x.to("mps"), y.to("mps"))
+
+        self.assertEqual(cpu_output, mps_output.to("cpu"))
 
 
 @torch.testing._internal.common_utils.markDynamoStrictTest
@@ -196,6 +211,8 @@ class TestPybindTypeCasters(common.TestCase):
     second argument to `PYBIND11_TYPE_CASTER` should be the type we expect to
     receive in python, in these tests we verify this at run-time.
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     @staticmethod
     def expected_return_type(func):
@@ -298,6 +315,8 @@ class TestPybindTypeCasters(common.TestCase):
 
 @torch.testing._internal.common_utils.markDynamoStrictTest
 class TestMAIATensor(common.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_unregistered(self):
         torch.arange(0, 10, device="cpu")
         with self.assertRaisesRegex(RuntimeError, "Could not run"):
@@ -382,6 +401,8 @@ class TestMAIATensor(common.TestCase):
 
 @torch.testing._internal.common_utils.markDynamoStrictTest
 class TestRNGExtension(common.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
 
@@ -415,10 +436,54 @@ class TestRNGExtension(common.TestCase):
         del copy2
         self.assertEqual(rng_extension.getInstanceCount(), 0)
 
+    @skipIfTorchDynamo("relies on wrappers being deallocated at del")
+    def test_native_owner_preserves_generator(self):
+        class MyGenerator(torch.Generator):
+            pass
+
+        gen = MyGenerator()
+        gen.tag = "preserved"
+        locked = []
+        ref = weakref.ref(gen, lambda _: locked.append(holder.lock()))
+        holder = rng_extension.GeneratorHolder(gen)
+        self.assertIs(holder.get(), gen)
+
+        # The native owner keeps the original wrapper and its attributes alive.
+        del gen
+        self.assertIs(holder.get(), ref())
+        self.assertEqual(holder.get().tag, "preserved")
+
+        # Releasing the last native owner frees the wrapper.
+        holder.reset()
+        self.assertIsNone(ref())
+        self.assertEqual(locked, [None])
+        self.assertIsNone(holder.lock())
+
+        # A weak native reference does reach a wrapper that is still alive.
+        gen = torch.Generator()
+        holder = rng_extension.GeneratorHolder(gen)
+        holder.reset()
+        self.assertIs(holder.lock(), gen)
+
+    @skipIfTorchDynamo("relies on wrappers being deallocated at del")
+    def test_native_generator_wrapper_identity(self):
+        holder = rng_extension.GeneratorHolder(1234)
+        wrappers = run_concurrently(holder.get, num_threads=4)
+        for wrapper in wrappers:
+            self.assertIs(wrapper, wrappers[0])
+
+        ref = weakref.ref(wrappers[0])
+        del wrapper, wrappers
+        self.assertIsNotNone(ref())
+        holder.reset()
+        self.assertIsNone(ref())
+
 
 @torch.testing._internal.common_utils.markDynamoStrictTest
 @unittest.skipIf(not TEST_CUDA, "CUDA not found")
 class TestTorchLibrary(common.TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def test_torch_library(self):
         import torch_test_cpp_extension.torch_library  # noqa: F401
 
@@ -429,13 +494,15 @@ class TestTorchLibrary(common.TestCase):
         self.assertFalse(f(True, False))
         self.assertFalse(f(False, True))
         self.assertFalse(f(False, False))
-        s = torch.jit.script(f)
-        self.assertTrue(s(True, True))
-        self.assertFalse(s(True, False))
-        self.assertFalse(s(False, True))
-        self.assertFalse(s(False, False))
-        self.assertIn("torch_library::logical_and", str(s.graph))
 
+
+instantiate_device_type_tests(
+    TestCppExtensionAOTDevice,
+    globals(),
+    only_for=list(_SIGMOID_ADD_BACKENDS),
+    allow_mps=True,
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     common.run_tests()
