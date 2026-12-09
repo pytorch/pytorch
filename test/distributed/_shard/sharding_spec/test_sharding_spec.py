@@ -640,18 +640,6 @@ class GridShardingSpec(ShardingSpec):
 class TestCustomShardingSpec(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self):
-        # Skip before spawning workers when the selected device's default
-        # process-group backend is not built into this binary (e.g. a CUDA
-        # build without NCCL). Otherwise the workers start RPC and fail inside
-        # init_process_group instead of skipping.
-        device_type = getattr(self, "device_type", None)
-        if device_type is not None:
-            backend = torch.distributed.get_default_backend_for_device(device_type)
-            if not torch.distributed.is_backend_available(backend):
-                self.skipTest(f"Backend {backend} is not available")
-        super().setUp()
-
     @with_comms
     @skip_if_lt_x_gpu(4)
     def test_custom_sharding_spec_tensor_ctor(self, device):
