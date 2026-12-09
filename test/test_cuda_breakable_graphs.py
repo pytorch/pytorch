@@ -24,7 +24,6 @@ from torch.cuda import (
     no_graph,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.two_tensor import TwoTensor
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -33,6 +32,7 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA_GRAPH,
     TestCase,
 )
+from torch.testing._internal.two_tensor import TwoTensor
 
 
 class TestBreakableGraphAPI(TestCase):
