@@ -925,12 +925,12 @@ def make_pointwise(
 
         # Scalars that skip the emulated input cast: all of them on backends with
         # OPMATH_SCALAR_CASTING, and cpu_fp32_scalar_index on CPU.
-        fp32_scalar_indices = {
+        fp32_scalar_indices = OrderedSet(
             index
             for index in scalar_inputs
             if V.graph.has_feature(device, BackendFeature.OPMATH_SCALAR_CASTING)
             or (device.type == "cpu" and index == cpu_fp32_scalar_index)
-        }
+        )
 
         loaders = [x.make_loader() for x in inputs]
         ranges = inputs[0].get_size()
