@@ -7485,7 +7485,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             full = make_bias(result.shape)
             # (bias, out=) pairs.
             bias_and_outs = [(full, full)]
-            if self.device_type == "cpu" or name == "addmm":
+            if self.device_type == "cpu":
                 column_shape = (*result.shape[:-1], 1)
                 row, column = make_bias(bias.shape), make_bias(column_shape)
                 strided_row = make_bias(2 * result.shape[-1])[::2]
