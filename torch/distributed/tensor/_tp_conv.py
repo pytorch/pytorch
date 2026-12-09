@@ -260,26 +260,6 @@ def _propagate(op_info: OpInfo) -> OutputSharding:
     return op_info.output_sharding
 
 
-def _redistribute_inputs(op_info: OpInfo, output_sharding: OutputSharding) -> None:
-    # output_spec is only valid for inputs placed as in redistribute_schema
-    if output_sharding.needs_redistribute:
-        if output_sharding.redistribute_schema is None:
-            raise AssertionError("redistribute schema should not be None")
-        # _dispatch imports this module, so import it here to avoid a cycle
-        from torch.distributed.tensor._dispatch import (
-            _ignore_fresh_unbacked_symbols_for_dtensor_tracing,
-        )
-
-        with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
-            output_sharding.output_spec
-        ):
-            dtensor.DTensor._op_dispatcher.redistribute_local_args(
-                op_info,
-                output_sharding.redistribute_schema,
-                output_sharding.use_val_from_redistribute_schema,
-            )
-
-
 def convolution_handler(
     op_call: torch._ops.OpOverload,
     args: tuple[object, ...],
@@ -288,7 +268,9 @@ def convolution_handler(
     # extract local tensor and sharding infos to an OpInfo
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
     output_sharding = _propagate(op_info)
-    _redistribute_inputs(op_info, output_sharding)
+    dtensor.DTensor._op_dispatcher.redistribute_local_args_if_needed(
+        op_info, output_sharding
+    )
     output_spec = output_sharding.output_spec
     if not isinstance(output_spec, dtensor.DTensorSpec):
         raise AssertionError
@@ -340,7 +322,9 @@ def convolution_backward_handler(
     # extract local tensor and sharding infos to an OpInfo
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
     output_sharding = _propagate(op_info)
-    _redistribute_inputs(op_info, output_sharding)
+    dtensor.DTensor._op_dispatcher.redistribute_local_args_if_needed(
+        op_info, output_sharding
+    )
     schema = output_sharding.redistribute_schema or op_info.schema
     if schema is None:
         raise AssertionError("op schema should not be None")

@@ -114,6 +114,7 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
+    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -4426,15 +4427,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 have_dense = False
             dense_mask_vars.add(tree.mask_name())
 
+        # Rows of a mix-order row group are G apart, so they do not form blocks.
+        contiguous_x = self.mix_order_row_groups == 1
         can_use_block_ptr = (
             block_ptr
+            and contiguous_x
             and self.allow_block_ptr
             and use_block_ptr_enabled()
             # workaround https://github.com/triton-lang/triton/issues/2821
             and self.index_dtype == "tl.int32"
         )
         can_use_tma = (
-            tma_compatibility_checker is not None
+            contiguous_x
+            and tma_compatibility_checker is not None
             and tma_compatibility_checker.can_use_tma()
             and tma_compatibility_checker.can_use_32bit_indexing()
         )
@@ -6336,15 +6341,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # tmp0 in the triton code is either a scalar, or single-element tensor
         # so if we emit tl.sum directly, it will only give 1 instead of RBLOCK * 1
         # To avoid this, we broadcast to the expected shape first.
-        value = self._map_tuple_or_scalar(
-            lambda v: self.cse.generate(
+        def broadcast_value(v: CSEVariable) -> CSEVariable:
+            if v.shape is not None and tuple(str(s) for s in v.shape) == value_shape:
+                return v
+            return self.cse.generate(
                 self.compute,
                 f"tl.broadcast_to({v}, {dense_size_str})",
                 dtype=v.dtype,
                 shape=value_shape,
-            ),
-            value,
-        )
+            )
+
+        value = self._map_tuple_or_scalar(broadcast_value, value)
 
         arg_index_reduction_types = ("argmax", "argmin")
         arg_value_reduction_types = ("argmax_value", "argmin_value")
@@ -6494,7 +6501,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
-            self.features.select_index_dtype()
+            self.get_index_dtype_as_torch_dtype()
             if reduction_type in arg_reduction_types
             else None
         )
@@ -6653,6 +6660,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         dim,
                         dtype,
                     )
+                elif self.cooperative_reduction:
+                    saved_cse = self.cse
+                    self.cse = self.cse.scoped_copy()
+                    try:
+                        result_var = self.prepare_softmax_twopass_fallback(dtype, value)
+                    finally:
+                        self.cse = saved_cse
                 else:
                     # All data is loaded to register anyway, no need to do
                     # online softmax
@@ -6971,7 +6985,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peer_val = self.codegen_cooperative_reduction_peer_combine(
                     block_value_name, src_dtype, default
                 )
-                index_dtype = self.features.select_index_dtype()
+                index_dtype = self.get_index_dtype_as_torch_dtype()
                 peer_idx_input = f"{result_prefix}_bidx"
                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
@@ -7857,6 +7871,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 raise AssertionError(
                     "Mix order reduction requires persistent reduction"
                 )
+            # Each program visits the rows of one row group, which are G apart.
+            row_groups = self.mix_order_row_groups
+            step, split_rows = "XBLOCK", "RSPLIT_SIZE"
+            if row_groups > 1:
+                step += f" * {row_groups}"
+                split_rows += f" * {row_groups}"
             accumulators = []
             for idx, partial_accum in enumerate(self.saved_partial_accumulate):
                 reduction_type = partial_accum.reduction_type
@@ -7879,9 +7899,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
                 )
             has_constant_xmask = self._has_constant_xmask()
-            self.body.writeline("split_size = min(RSPLIT_SIZE, xnumel - xoffset)")
+            self.body.writeline(f"split_size = min({split_rows}, xnumel - xoffset)")
             self.body.writeline(
-                "for _ in tl.range(0, split_size, XBLOCK, num_stages=NUM_STAGES):"
+                f"for _ in tl.range(0, split_size, {step}, num_stages=NUM_STAGES):"
             )
             with self.body.indent(offset=1):
                 # generate xmask if it's not constant
@@ -7889,11 +7909,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     entry = self.range_trees[0]
                     self.body.writeline(f"xmask = {entry.name} < xnumel")
                 self.body.splice(self.indexing_code)
-                self.body.writelines(
-                    [
-                        "xindex += XBLOCK",
-                    ]
-                )
+                self.body.writeline(f"xindex += {step}")
                 self.body.splice(self.loads)
                 self.body.splice(self.compute)
                 self.body.splice(self.stores)
@@ -8211,11 +8227,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             )
 
-        nsplit = hint((self.numels["x"] + self.rsplit_size - 1) // self.rsplit_size)
+        nsplit = hint(self.mix_order_splits())
         for buffer_name, reduced in self.mix_order_partial_finishes(
             f"args[{idx}]",
             nsplit,
-            hint(self.numels["r0_"]),
+            hint(self.mix_order_row_groups * self.numels["r0_"]),
             self.mix_order_benchmark_rename,
         ):
             # Time the dtype cast. Layout handling is independent of split size.
@@ -8302,9 +8318,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": (
-                config.triton.enable_fp_fusion and not config.emulate_precision_casts
-            ),
+            "enable_fp_fusion": triton_fp_fusion_enabled(),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
@@ -8387,6 +8401,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
         if self.mix_order_reduction:
             out["RSPLIT_SIZE"] = self.rsplit_size
+            if self.mix_order_row_groups > 1:
+                out["mix_order_row_groups"] = self.mix_order_row_groups
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"
@@ -9169,6 +9185,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if tree.is_reduction and self.cooperative_reduction:
             max_block = max_block * self.max_rsplit()
+        if tree.prefix == "x" and self.mix_order_row_groups > 1:
+            # A step of XBLOCK rows, G apart, stays in bounds only if XBLOCK divides B.
+            # Unless fixed, XBLOCK is a power of 2 at most TRITON_MAX_MIX_ORDER_XBLOCK.
+            xblock = max_block if self.fixed_config else TRITON_MAX_MIX_ORDER_XBLOCK
+            max_block = xblock * self.mix_order_row_groups
 
         # [Note: Constant mask optimisation]
         # Optional optimization: if block divides numel exactly, we will
@@ -9319,17 +9340,29 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             code.writeline(f"{entry.name} = {self.iteration_ranges_ranges_code(entry)}")
             code.writeline(f"{x}offset = 0")
         else:
+            row_groups = self.mix_order_row_groups if x == "x" else 1
             if entry.tensor_dim is not None:
-                line = f"{x}offset + {self.iteration_ranges_ranges_code(entry)}"
+                # The rows of a mix-order row group are G apart.
+                row_stride = f"{row_groups} * " if row_groups > 1 else ""
+                ranges = self.iteration_ranges_ranges_code(entry)
+                line = f"{x}offset + {row_stride}{ranges}"
             else:
                 line = self.iteration_ranges_scalar_code(entry, f"{x}offset")
 
+            pid = self.iteration_ranges_get_pid(entry)
             block_size = (
                 f"{x.upper()}BLOCK" if not self.mix_order_reduction else "RSPLIT_SIZE"
             )
+            offset = f"{pid} * {block_size}"
+            if row_groups > 1:
+                # Program pid visits row group pid % G in split pid // G.
+                offset = (
+                    f"(({pid}) // {row_groups}) * RSPLIT_SIZE * {row_groups}"
+                    f" + ({pid}) % {row_groups}"
+                )
             code.writelines(
                 [
-                    f"{x}offset = {self.iteration_ranges_get_pid(entry)} * {block_size}",
+                    f"{x}offset = {offset}",
                     f"{entry.name} = {line}",
                 ]
             )
