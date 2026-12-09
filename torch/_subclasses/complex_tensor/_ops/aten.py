@@ -5,6 +5,7 @@ import warnings
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._prims_common import type_to_dtype
 
 from .._core import ComplexTensor, InterleavedComplexTensor
 from .common import (
@@ -420,6 +421,26 @@ def complex_impl(re: torch.Tensor, im: torch.Tensor) -> ComplexTensor:
     if re.shape != im.shape:
         re, im = torch.broadcast_tensors(re, im)
     return ComplexTensor(re.clone(), im.clone())
+
+
+@register_real_to_complex(aten.full.default)
+def full_impl(
+    size: Sequence[int],
+    fill_value: complex,
+    *,
+    dtype: torch.dtype | None = None,
+    **kwargs: Any,
+) -> torch.Tensor | ComplexTensor:
+    if dtype is None:
+        dtype = type_to_dtype(type(fill_value))
+    if not dtype.is_complex:
+        return aten.full.default(size, fill_value, dtype=dtype, **kwargs)
+    real_dtype = COMPLEX_TO_REAL[dtype]
+    fv_r, fv_i = split_complex_arg(fill_value)
+    return ComplexTensor(
+        aten.full.default(size, fv_r, dtype=real_dtype, **kwargs),
+        aten.full.default(size, fv_i, dtype=real_dtype, **kwargs),
+    )
 
 
 @register_real_to_complex(aten.polar.default)

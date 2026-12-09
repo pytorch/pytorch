@@ -2556,6 +2556,17 @@ def _aot_stage2b_bw_compile(
                     ph_size = ph_arg.size()
 
                     placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
+
+            if (
+                config.enable_complex_wrapper
+                and not aot_config.disable_functionalization
+            ):
+                from .complex_decomposition import decompose_complex_in_graph
+
+                bw_module = decompose_complex_in_graph(
+                    bw_module, placeholder_list, aot_config.decompositions
+                )
+
             compiled_bw_func = None
             graph_name = get_aot_graph_name()
             if (

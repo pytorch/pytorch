@@ -335,6 +335,55 @@ class ComplexTests(ComplexDynamoTestCase):
         ref.abs().sum().backward()
         self.assertEqual(a.grad, a_ref.grad)
 
+    @parametrize(
+        "case", ["mul_literal", "div_literal", "mul", "sin", "abs", "mm", "exp_conj"]
+    )
+    def test_backward_decomposed(self, case):
+        fn, nargs = {
+            "mul_literal": (lambda x: x * (2 + 1j), 1),
+            "div_literal": (lambda x: x / (1 + 1j), 1),
+            "mul": (lambda x, y: x * y, 2),
+            "sin": (torch.sin, 1),
+            "abs": (torch.abs, 1),
+            "mm": (lambda x, y: x.view(2, 2) @ y.view(2, 2), 2),
+            "exp_conj": (lambda x: x.exp().conj() * x, 1),
+        }[case]
+        bwd_complex_ops = []
+
+        def record(graph):
+            if any("tangents" in n.name for n in graph.find_nodes(op="placeholder")):
+                bwd_complex_ops.extend(
+                    n.target
+                    for n in graph.nodes
+                    if n.op == "call_function"
+                    and isinstance(val := n.meta.get("val"), torch.Tensor)
+                    and val.dtype.is_complex
+                )
+
+        xs = [
+            torch.randn(4, dtype=torch.complex64, requires_grad=True)
+            for _ in range(nargs)
+        ]
+        xs_ref = [x.detach().clone().requires_grad_() for x in xs]
+
+        def loss(out):
+            return out.abs().sum() if out.is_complex() else out.sum()
+
+        with torch._inductor.config.patch(
+            post_grad_custom_post_pass=record, force_disable_caches=True
+        ):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            loss(compiled(*xs)).backward()
+        loss(fn(*xs_ref)).backward()
+
+        for x, x_ref in zip(xs, xs_ref):
+            self.assertEqual(x.grad, x_ref.grad)
+        # Only repacking of the gradients and views of saved tensors stay complex.
+        aten = torch.ops.aten
+        allowed = {aten.complex.default, aten._conj.default, aten.view.dtype}
+        self.assertTrue(bwd_complex_ops)
+        self.assertLessEqual(set(bwd_complex_ops), allowed)
+
     def test_aliasing_semantics(self):
         def mutate():
             a = torch.ones(2, 2, dtype=torch.complex64)
