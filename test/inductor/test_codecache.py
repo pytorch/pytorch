@@ -2299,58 +2299,33 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
-    def test_custom_op_opaque_output_metadata_is_hashable(self):
-        """Opaque non-tensor values in a custom op's output meta must not fail pickling."""
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_tags_change_misses(self):
+        """Adding a layout-constraint tag to a custom op must miss FxGraphCache."""
 
-        class _Unpicklable:
-            def __reduce__(self):
-                raise TypeError("unpicklable")
-
-        @torch.library.custom_op("mylib::opaque_meta_test", mutates_args=())
+        @torch.library.custom_op("mylib::tags_change_fx", mutates_args=())
         def op(x: torch.Tensor) -> torch.Tensor:
             return x.clone()
 
-        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.opaque_meta_test(x))
-        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
-        call_node.meta["val"] = (_Unpicklable(),)
+        @op.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
 
-        details = FxGraphHashDetails(gm, [], {}, [])
-        self.assertEqual(
-            details.custom_op_output_metadata,
-            [(str(torch.ops.mylib.opaque_meta_test), (_Unpicklable.__qualname__,))],
-        )
-        # Must hash end-to-end without raising BypassFxGraphCache.
-        FxGraphCachePickler(gm).get_hash(details)
+        def fn(x):
+            return op(x * 2) + 1
 
-    def test_custom_op_output_metadata_hashes_tensor_metadata_only(self):
-        """Non-fake tensors in a custom op's output meta key on metadata only."""
+        x = torch.randn(64, 32).t()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
 
-        @torch.library.custom_op("mylib::non_fake_meta_test", mutates_args=())
-        def op(x: torch.Tensor) -> torch.Tensor:
-            return x.clone()
-
-        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.non_fake_meta_test(x))
-        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
-
-        def get_hash(val):
-            call_node.meta["val"] = val
-            return FxGraphCachePickler(gm).get_hash(FxGraphHashDetails(gm, [], {}, []))
-
-        # Meta tensors have no data; real tensors and subclasses differ only in data.
-        for make in (
-            lambda fill: torch.full((4, 8), fill, device="meta"),
-            lambda fill: torch.full((4, 8), fill),
-            lambda fill: TwoTensor(torch.full((4, 8), fill), torch.full((4, 8), fill)),
-        ):
-            self.assertEqual(get_hash(make(0.0)), get_hash(make(1.0)))
-        self.assertNotEqual(
-            get_hash(torch.zeros(4, 8)), get_hash(torch.zeros(8, 4).t())
-        )
-
-        # A graph without custom ops adds nothing to the key.
-        aten_gm = torch.fx.symbolic_trace(lambda x: torch.ops.aten.add(x, 1))
-        details = FxGraphHashDetails(aten_gm, [], {}, [])
-        self.assertFalse(hasattr(details, "custom_op_output_metadata"))
+        # Adding a layout constraint tag changes generated strides, so it must miss.
+        self.reset()
+        op._opoverload.tags.append(torch.Tag.needs_exact_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_exact_strides)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
 
     @requires_gpu_and_triton
     @config.patch({"fx_graph_cache": True})
@@ -5472,6 +5447,169 @@ class TestFxGraphCacheHashing(TestCase):
 
         with self.assertRaises(BypassFxGraphCache):
             pickler.dumps(TotallyOpaque())
+
+    def test_custom_op_opaque_output_metadata_is_hashable(self):
+        """Opaque non-tensor values in a custom op's output meta must not fail pickling."""
+
+        class _Unpicklable:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        class _OtherUnpicklable:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        @torch.library.custom_op("mylib::opaque_meta_test", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.opaque_meta_test(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val):
+            call_node.meta["val"] = val
+            return FxGraphCachePickler(gm).get_hash(FxGraphHashDetails(gm, [], {}, []))
+
+        # Two instances of the same opaque type hash equal; a different type differs.
+        self.assertEqual(get_hash((_Unpicklable(),)), get_hash((_Unpicklable(),)))
+        self.assertNotEqual(
+            get_hash((_Unpicklable(),)), get_hash((_OtherUnpicklable(),))
+        )
+
+    def test_custom_op_output_metadata_hashes_tensor_metadata_only(self):
+        """Non-fake tensors and subclasses key on metadata and honor pickler hooks."""
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCachePickler,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        class _UnpicklableAttr:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        class _FakeWrappingSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, tag):
+                out = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    inner.shape,
+                    strides=inner.stride(),
+                    dtype=inner.dtype,
+                    device=inner.device,
+                )
+                out.inner = inner
+                out.tag = tag
+                return out
+
+            def __tensor_flatten__(self):
+                return ["inner"], self.tag
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls, inner_tensors, meta, outer_size, outer_stride
+            ):
+                return cls(inner_tensors["inner"], meta)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        class _StableHashSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, cache_key):
+                out = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    inner.shape,
+                    strides=inner.stride(),
+                    dtype=inner.dtype,
+                    device=inner.device,
+                )
+                out.inner = inner
+                out.cache_key = cache_key
+                return out
+
+            def _stable_hash_for_caching(self) -> str:
+                return f"stable:{self.cache_key}"
+
+            def __tensor_flatten__(self):
+                return ["inner"], self.cache_key
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls, inner_tensors, meta, outer_size, outer_stride
+            ):
+                return cls(inner_tensors["inner"], meta)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        class _DeviceSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, device):
+                return torch.Tensor._make_wrapper_subclass(
+                    cls, (4, 8), strides=(8, 1), dtype=torch.float32, device=device
+                )
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        @torch.library.custom_op("mylib::non_fake_meta_test", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.non_fake_meta_test(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val, *, device_id_agnostic=False, pickler_cls=FxGraphCachePickler):
+            call_node.meta["val"] = val
+            details = FxGraphHashDetails(gm, [], {}, [])
+            if pickler_cls is FxGraphCachePickler:
+                pickler = pickler_cls(gm, device_id_agnostic=device_id_agnostic)
+            else:
+                pickler = pickler_cls(gm)
+            return pickler.get_hash(details)
+
+        # Meta tensors have no data; real tensors and subclasses differ only in data.
+        for make in (
+            lambda fill: torch.full((4, 8), fill, device="meta"),
+            lambda fill: torch.full((4, 8), fill),
+            lambda fill: TwoTensor(torch.full((4, 8), fill), torch.full((4, 8), fill)),
+        ):
+            self.assertEqual(get_hash(make(0.0)), get_hash(make(1.0)))
+        self.assertNotEqual(
+            get_hash(torch.zeros(4, 8)), get_hash(torch.zeros(8, 4).t())
+        )
+
+        # FakeTensor-wrapped subclasses with unpicklable attrs must hash via metadata.
+        with FakeTensorMode():
+            fake = torch.empty((4, 8))
+            sub = _FakeWrappingSub(fake, _UnpicklableAttr())
+        self.assertEqual(get_hash(sub), get_hash(sub))
+
+        # Non-fake tensors must honor device_id_agnostic normalization.
+        self.assertEqual(
+            get_hash(_DeviceSub("cuda:0"), device_id_agnostic=True),
+            get_hash(_DeviceSub("cuda:1"), device_id_agnostic=True),
+        )
+
+        # AOTAutogradCachePickler must preserve subclass _stable_hash_for_caching.
+        self.assertNotEqual(
+            get_hash(
+                _StableHashSub(torch.empty((4, 8)), "a"),
+                pickler_cls=AOTAutogradCachePickler,
+            ),
+            get_hash(
+                _StableHashSub(torch.empty((4, 8)), "b"),
+                pickler_cls=AOTAutogradCachePickler,
+            ),
+        )
+
+        # A graph without custom ops adds nothing to the key.
+        aten_gm = torch.fx.symbolic_trace(lambda x: torch.ops.aten.add(x, 1))
+        details = FxGraphHashDetails(aten_gm, [], {}, [])
+        self.assertFalse(hasattr(details, "custom_op_output_metadata"))
 
 
 class TestCudaCompileCommand(TestCase):

@@ -1453,6 +1453,14 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
+        # Adding a layout-constraint tag misses for both packet and overload calls.
+        self._clear_dynamo_and_codecache()
+        op._opoverload.tags.append(torch.Tag.needs_exact_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_exact_strides)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
     @requires_gpu_and_triton
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
