@@ -20701,6 +20701,16 @@ A.last
         x = torch.tensor(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_type_prepare(self):
+        def fn(x):
+            ns = type.__prepare__("C", ())
+            ns["a"] = 1
+            meta, ns2, kwds = types.prepare_class("D", (int,), {"metaclass": type})
+            return x + 1, ns, meta, ns2, kwds, int.__prepare__("E", (), k=1)
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_builtin_constant_fold_str_conversions(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
