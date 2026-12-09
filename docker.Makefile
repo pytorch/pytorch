@@ -70,6 +70,10 @@ endif
 # Only set platforms flags if using buildx
 ifeq ("$(WITH_PUSH)","true")
 PUSH_FLAG                 = --push
+# Published builds share the BuildKit pods with PR builds, so they build
+# without any cache a PR build could have written; --cache-to still refreshes
+# CACHE_REF for later builds.
+EXTRA_DOCKER_BUILD_FLAGS += --no-cache
 endif
 ifneq ("$(CACHE_REF)","")
 EXTRA_DOCKER_BUILD_FLAGS += --cache-from=type=registry,ref=$(CACHE_REF)
