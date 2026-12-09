@@ -35,7 +35,6 @@ from .builtin import (
     SetBuiltinVariable,
     StrBuiltinVariable,
     TupleBuiltinVariable,
-    TypeVariable,
 )
 from .constant import ConstantVariable
 from .ctx_manager import (
@@ -212,6 +211,7 @@ from .tensor import (
 )
 from .torch import TorchCtxManagerClassVariable, TorchInGraphFunctionVariable
 from .torch_function import TensorWithTFOverrideVariable
+from .typeobject import TypeVariable
 from .user_defined import (
     DefaultDictVariable,
     FrozenDataClassVariable,
