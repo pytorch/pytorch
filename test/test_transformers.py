@@ -58,6 +58,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TORCHDYNAMO,
     TEST_XPU,
     requires_cuda,
+    requires_xpu,
     xfailIfNoAcceleratorTriton,
     xfailIf,
     setSdpaBackendsToDefaultFinally,
@@ -3203,6 +3204,7 @@ class TestSDPAGeneric(NNTestCase):
                     )
 
 
+@instantiate_parametrized_tests
 class TestSDPACPU(NNTestCase):
     """ Used to test CPU only functionality of scaled_dot_product_attention """
     hw_classification = HardwareClassification.CPU
@@ -3215,9 +3217,9 @@ class TestSDPACPU(NNTestCase):
     @parametrize("dropout", [0.0, 0.7])
     @parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16, torch.half])
     @skipIfTorchDynamo()
-    def test_fused_sdp_choice_cpu(self, device, type: str, dropout: float, dtype: torch.dtype):
+    def test_fused_sdp_choice_cpu(self, type: str, dropout: float, dtype: torch.dtype):
         # Test that cpu and nestedtensor cpu return MATH backend
-        make_tensor = partial(rand_sdpa_tensor, type=type, device=device, dtype=dtype)
+        make_tensor = partial(rand_sdpa_tensor, type=type, device="cpu", dtype=dtype)
         size = SdpaShape(2, 8, 128, 64)
         q, k, v = make_tensor(size), make_tensor(size), make_tensor(size)
         if type == "nested" \
@@ -3229,15 +3231,15 @@ class TestSDPACPU(NNTestCase):
             if torch._fused_sdp_choice(q, k, v, dropout_p=dropout) != SDPBackend.FLASH_ATTENTION.value:
                 raise AssertionError("expected FLASH_ATTENTION backend")
 
-    def test_fused_inputs_dim_3_cpu(self, device):
+    def test_fused_inputs_dim_3_cpu(self):
         size = (2, 3, 8)
-        q = torch.randn(size, device=device)
-        k = torch.randn(size, device=device)
-        v = torch.randn(size, device=device)
+        q = torch.randn(size, device="cpu")
+        k = torch.randn(size, device="cpu")
+        v = torch.randn(size, device="cpu")
         masks = (
             None,
-            torch.randn(3, 3, device=device),
-            torch.randn(2, 3, 3, device=device),
+            torch.randn(3, 3, device="cpu"),
+            torch.randn(2, 3, 3, device="cpu"),
         )
 
         for attn_mask in masks:
@@ -3261,7 +3263,6 @@ class TestSDPACPU(NNTestCase):
 
     def _generate_fixed_qkv_helper(
         self,
-        device,
         dtype,
         batch_size,
         q_n_head,
@@ -3271,7 +3272,7 @@ class TestSDPACPU(NNTestCase):
         head_dim
     ):
         torch.manual_seed(777)
-        make_tensor = partial(rand_sdpa_tensor, type="dense", device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(rand_sdpa_tensor, type="dense", device="cpu", dtype=dtype, requires_grad=False)
         q_shape = SdpaShape(batch_size, q_n_head, q_seq_len, head_dim)
         kv_shape = SdpaShape(batch_size, kv_n_head, kv_seq_len, head_dim)
         q = make_tensor(q_shape).transpose(1, 2)
@@ -3293,7 +3294,6 @@ class TestSDPACPU(NNTestCase):
     @parametrize("set_attn_mask", [True, False])
     def test_scaled_dot_product_fused_attention_mask_vs_math_cpu(
         self,
-        device,
         fused_kernel,
         dtype,
         batch_size,
@@ -3325,9 +3325,9 @@ class TestSDPACPU(NNTestCase):
             [batch_size, 1], [n_head, 1], [q_seq_len, 1], [kv_seq_len, 1]
         ):
             q, k, v = self._generate_fixed_qkv_helper(
-                device, dtype, batch_size, n_head, n_head, q_seq_len, kv_seq_len, head_dim)
+                dtype, batch_size, n_head, n_head, q_seq_len, kv_seq_len, head_dim)
             q2, k2, v2 = self._generate_fixed_qkv_helper(
-                device, dtype, batch_size, n_head, n_head, q_seq_len, kv_seq_len, head_dim)
+                dtype, batch_size, n_head, n_head, q_seq_len, kv_seq_len, head_dim)
             if train:
                 q.requires_grad_(True)
                 k.requires_grad_(True)
@@ -3338,9 +3338,9 @@ class TestSDPACPU(NNTestCase):
 
             if set_attn_mask and not casual:
                 if bool_mask:
-                    attn_mask = torch.randint(0, 2, size=mask_shape, dtype=torch.bool, device=device)
+                    attn_mask = torch.randint(0, 2, size=mask_shape, dtype=torch.bool, device="cpu")
                 else:
-                    attn_mask = torch.randn(mask_shape, dtype=dtype, device=device)
+                    attn_mask = torch.randn(mask_shape, dtype=dtype, device="cpu")
             else:
                 attn_mask = None
 
@@ -3373,11 +3373,11 @@ class TestSDPACPU(NNTestCase):
                 self.assertEqual(grad_k_actual, grad_k_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
                 self.assertEqual(grad_v_actual, grad_v_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
 
-    def test_mqa_singleton_head_broadcast(self, device):
+    def test_mqa_singleton_head_broadcast(self):
         """Singleton KV heads should select CPU flash attention without GQA."""
-        query = torch.randn(2, 8, 16, 32, device=device)
-        key = torch.randn(2, 1, 32, 32, device=device)
-        value = torch.randn(2, 1, 32, 32, device=device)
+        query = torch.randn(2, 8, 16, 32, device="cpu")
+        key = torch.randn(2, 1, 32, 32, device="cpu")
+        value = torch.randn(2, 1, 32, 32, device="cpu")
 
         with sdpa_kernel(backends=[SDPBackend.MATH]):
             expected = scaled_dot_product_attention(query, key, value)
@@ -3392,7 +3392,6 @@ class TestSDPACPU(NNTestCase):
     @parametrize("train", [False, True])
     def test_scaled_dot_product_fused_attention_gqa_vs_math_cpu(
         self,
-        device,
         fused_kernel,
         dtype,
         n_heads,
@@ -3412,9 +3411,9 @@ class TestSDPACPU(NNTestCase):
         batch_size, q_seq_len, kv_seq_len, head_dim = 12, 17, 100, 8
 
         q, k, v = self._generate_fixed_qkv_helper(
-            device, dtype, batch_size, q_n_head, kv_n_head, q_seq_len, kv_seq_len, head_dim)
+            dtype, batch_size, q_n_head, kv_n_head, q_seq_len, kv_seq_len, head_dim)
         q2, k2, v2 = self._generate_fixed_qkv_helper(
-            device, dtype, batch_size, q_n_head, kv_n_head, q_seq_len, kv_seq_len, head_dim)
+            dtype, batch_size, q_n_head, kv_n_head, q_seq_len, kv_seq_len, head_dim)
         if train:
             q.requires_grad_(True)
             k.requires_grad_(True)
@@ -3424,7 +3423,7 @@ class TestSDPACPU(NNTestCase):
             v2.requires_grad_(True)
 
         mask_shape = [batch_size, q_n_head, q_seq_len, kv_seq_len]
-        attn_mask = torch.randn(mask_shape, dtype=dtype, device=device)
+        attn_mask = torch.randn(mask_shape, dtype=dtype, device="cpu")
 
         with sdpa_kernel(backends=[fused_kernel]):
             actual = torch.nn.functional.scaled_dot_product_attention(
@@ -3452,11 +3451,11 @@ class TestSDPACPU(NNTestCase):
             self.assertEqual(grad_k_actual, grad_k_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
             self.assertEqual(grad_v_actual, grad_v_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
 
-    def test_sdpa_with_inf(self, device):
+    def test_sdpa_with_inf(self):
         # https://github.com/pytorch/pytorch/issues/127055.
-        full = torch.full((600, 600), float("-inf"), device=device)
+        full = torch.full((600, 600), float("-inf"), device="cpu")
         mask = torch.triu(full, diagonal=1) + torch.tril(full, diagonal=-10)
-        make_tensor = partial(rand_sdpa_tensor, type="dense", device=device, dtype=torch.float32, requires_grad=False)
+        make_tensor = partial(rand_sdpa_tensor, type="dense", device="cpu", dtype=torch.float32, requires_grad=False)
         input_shape = SdpaShape(1, 600, 2, 8)
         q = make_tensor(input_shape)
         k = make_tensor(input_shape)
@@ -3467,22 +3466,22 @@ class TestSDPACPU(NNTestCase):
             actual = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         self.assertEqual(math_ref, actual)
 
-    def test_sdpa_backward_with_gradient(self, device):
+    def test_sdpa_backward_with_gradient(self):
         # https://github.com/pytorch/pytorch/issues/133671.
         def sdpa_helper():
             torch.manual_seed(777)
             query = (
-                torch.empty(size=[2, 2, 49, 32], dtype=torch.float32, device=device)
+                torch.empty(size=[2, 2, 49, 32], dtype=torch.float32, device="cpu")
                 .uniform_(-1, 1)
                 .requires_grad_(True)
             )
             key = (
-                torch.empty(size=[2, 2, 49, 32], dtype=torch.float32, device=device)
+                torch.empty(size=[2, 2, 49, 32], dtype=torch.float32, device="cpu")
                 .uniform_(-1, 1)
                 .requires_grad_(True)
             )
             value = (
-                torch.empty(size=[2, 2, 49, 32], dtype=torch.float32, device=device)
+                torch.empty(size=[2, 2, 49, 32], dtype=torch.float32, device="cpu")
                 .uniform_(-1, 1)
                 .requires_grad_(True)
             )
@@ -3490,7 +3489,7 @@ class TestSDPACPU(NNTestCase):
                 query, key, value, None, 0.0, False
             )
             res_grad = (
-                torch.empty_like(res, device=device)
+                torch.empty_like(res, device="cpu")
                 .uniform_(-1, 1)
             )
             res.backward(res_grad, retain_graph=True)
@@ -3510,27 +3509,23 @@ class TestSDPACPU(NNTestCase):
     @parametrize("head_dim", [16, 32])
     @parametrize("dtype", [torch.float32, torch.float16])
     @decorateIf(
-        unittest.skip('FlashAttention does not support masks on cuda'),
-        lambda p: p['backend'] == SDPBackend.FLASH_ATTENTION and 'cuda' in str(p['device']),
-    )
-    @decorateIf(
         unittest.skip('EfficientAttention does not support masks on cpu'),
-        lambda p: p['backend'] == SDPBackend.EFFICIENT_ATTENTION and 'cpu' in str(p['device']),
+        lambda p: p['backend'] == SDPBackend.EFFICIENT_ATTENTION,
     )
-    def test_fully_masked_out_rows(self, backend, device, seq_len, head_dim, dtype):
-        def attention_inputs(seq_len, head_dim, device, dtype, mask_every_n_rows=4):
-            query = torch.rand(1, 1, seq_len, head_dim, requires_grad=True, device=device, dtype=dtype)
-            key = torch.rand(1, 1, seq_len, head_dim, requires_grad=True, device=device, dtype=dtype)
-            value = torch.rand(1, 1, seq_len, head_dim, requires_grad=True, device=device, dtype=dtype)
+    def test_fully_masked_out_rows(self, backend, seq_len, head_dim, dtype):
+        def attention_inputs(seq_len, head_dim, dtype, mask_every_n_rows=4):
+            query = torch.rand(1, 1, seq_len, head_dim, requires_grad=True, device="cpu", dtype=dtype)
+            key = torch.rand(1, 1, seq_len, head_dim, requires_grad=True, device="cpu", dtype=dtype)
+            value = torch.rand(1, 1, seq_len, head_dim, requires_grad=True, device="cpu", dtype=dtype)
 
             # Create a mask with deterministic row masking
-            mask = torch.ones(1, 1, seq_len, seq_len, dtype=torch.bool, device=device)
+            mask = torch.ones(1, 1, seq_len, seq_len, dtype=torch.bool, device="cpu")
 
             # Mask every nth row
             mask[0, 0, ::mask_every_n_rows, :] = False
 
             # Create a fixed pattern for element-wise masking
-            element_mask = torch.zeros(seq_len, seq_len, dtype=torch.bool, device=device)
+            element_mask = torch.zeros(seq_len, seq_len, dtype=torch.bool, device="cpu")
             element_mask[torch.arange(seq_len)[:, None] % 5 == torch.arange(seq_len) % 5] = True
 
             # Combine row masking and element-wise masking
@@ -3545,11 +3540,9 @@ class TestSDPACPU(NNTestCase):
             grads = torch.autograd.grad(loss, [query, key, value])
             return masked_out, grads
 
-        if backend == SDPBackend.FLASH_ATTENTION and "cuda" in str(device):
-            self.skipTest("FlashAttention does not support masks on cuda")
-        if backend == SDPBackend.EFFICIENT_ATTENTION and "cpu" in str(device):
+        if backend == SDPBackend.EFFICIENT_ATTENTION:
             self.skipTest("EfficientAttention does not support masks on cpu")
-        query, key, value, mask = attention_inputs(seq_len, head_dim, device, dtype)
+        query, key, value, mask = attention_inputs(seq_len, head_dim, dtype)
 
         # Compute results for the tested backend
         backend_out, backend_grads = compute_output_and_grads(query, key, value, mask, backend)
@@ -3581,13 +3574,13 @@ class TestSDPACPU(NNTestCase):
 
     @parametrize("dtype", [torch.float32, torch.float16])
     @parametrize("fill_val", [float("inf")])
-    def test_non_masked_rows_nan_props(self, device, dtype, fill_val):
-        query = torch.randn(1, 2, 4, 16, device=device, dtype=dtype)
+    def test_non_masked_rows_nan_props(self, dtype, fill_val):
+        query = torch.randn(1, 2, 4, 16, device="cpu", dtype=dtype)
         # a single NaN in the query input
         query[0, 1, 2, 3] = fill_val
         query = query.detach().requires_grad_(True)
-        key = torch.randn(1, 2, 4, 16, device=device, dtype=dtype, requires_grad=True)
-        value = torch.randn(1, 2, 4, 16, device=device, dtype=dtype, requires_grad=True)
+        key = torch.randn(1, 2, 4, 16, device="cpu", dtype=dtype, requires_grad=True)
+        value = torch.randn(1, 2, 4, 16, device="cpu", dtype=dtype, requires_grad=True)
 
         out = torch.nn.functional.scaled_dot_product_attention(query, key, value)
         self.assertTrue(torch.isnan(out).any())
@@ -3613,7 +3606,7 @@ class TestSDPACPU(NNTestCase):
             self.assertTrue(torch.isnan(out).all())
 
     @parametrize("kernel", [SDPBackend.MATH])
-    def test_scaled_dot_product_attention_math_with_negative_scale(self, device, kernel: SDPBackend):
+    def test_scaled_dot_product_attention_math_with_negative_scale(self, kernel: SDPBackend):
         # https://github.com/pytorch/pytorch/issues/105190.
         def ref(x):
             v1 = torch.matmul(x, x.transpose(-1, -2))
@@ -3622,7 +3615,7 @@ class TestSDPACPU(NNTestCase):
             v4 = torch.matmul(v3, x)
             return v4
 
-        x = torch.randn(1, 3, 64, 64, device=device)
+        x = torch.randn(1, 3, 64, 64, device="cpu")
         ref_result = ref(x)
         with sdpa_kernel(backends=[kernel]):
             sdp_math = torch.nn.functional.scaled_dot_product_attention(x, x, x, scale=-1.0 / 0.0001)
@@ -7475,6 +7468,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             }
         )
 
+@requires_xpu
+@instantiate_parametrized_tests
 class TestSDPAXpuOnly(NNTestCase):
     """ Used to test XPU only functionality of scaled_dot_product_attention
     Mostly migrate from TestSDPAAccelerator in test/test_transformers.py
@@ -7485,9 +7480,9 @@ class TestSDPAXpuOnly(NNTestCase):
     @parametrize("dropout", [0.0, 0.7])
     @parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16, torch.half])
     @skipIfTorchDynamo()
-    def test_fused_sdp_choice_xpu(self, device, type: str, dropout: float, dtype: torch.dtype):
+    def test_fused_sdp_choice_xpu(self, type: str, dropout: float, dtype: torch.dtype):
         # Migrate from test_fused_sdp_choice_cpu
-        make_tensor = partial(rand_sdpa_tensor, type=type, device=device, dtype=dtype)
+        make_tensor = partial(rand_sdpa_tensor, type=type, device="xpu", dtype=dtype)
         size = SdpaShape(2, 8, 128, 64)
         q, k, v = make_tensor(size), make_tensor(size), make_tensor(size)
         if dtype not in [torch.float32, torch.bfloat16, torch.float16]:
@@ -7506,15 +7501,15 @@ class TestSDPAXpuOnly(NNTestCase):
             f"expected {expected.name} backend",
         )
 
-    def test_fused_inputs_dim_3_xpu(self, device):
+    def test_fused_inputs_dim_3_xpu(self):
         size = (2, 3, 8)
-        q = torch.randn(size, device=device)
-        k = torch.randn(size, device=device)
-        v = torch.randn(size, device=device)
+        q = torch.randn(size, device="xpu")
+        k = torch.randn(size, device="xpu")
+        v = torch.randn(size, device="xpu")
         masks = (
             None,
-            torch.randn(3, 3, device=device),
-            torch.randn(2, 3, 3, device=device),
+            torch.randn(3, 3, device="xpu"),
+            torch.randn(2, 3, 3, device="xpu"),
         )
 
         for attn_mask in masks:
@@ -7536,24 +7531,24 @@ class TestSDPAXpuOnly(NNTestCase):
 
             self.assertEqual(actual, expected)
 
-    def test_backends_set_to_math(self, device):
+    def test_backends_set_to_math(self):
         dtype = torch.bfloat16
         q_shape = SdpaShape(1, 1, 8, 16)
         kv_shape = SdpaShape(1, 1, 12, 16)
-        make_q = partial(torch.rand, q_shape, device=device, dtype=dtype)
-        make_kv = partial(torch.rand, kv_shape, device=device, dtype=dtype)
+        make_q = partial(torch.rand, q_shape, device="xpu", dtype=dtype)
+        make_kv = partial(torch.rand, kv_shape, device="xpu", dtype=dtype)
         q, k, v = make_q(), make_kv(), make_kv()
         with sdpa_kernel(backends=[SDPBackend.MATH]):
             self.assertTrue(torch._C._get_math_sdp_enabled())
             self.assertFalse(torch._C._get_overrideable_sdp_enabled())
             _ = F.scaled_dot_product_attention(q, k, v)
 
-    def test_default_priority_order(self, device):
+    def test_default_priority_order(self):
         # The default priority order of xpu is overridable, math, flash, efficient, cudnn
         # For xpu backend, we need to make sure that overridable > flash > math
         dtype = torch.bfloat16
         shape = SdpaShape(1, 1, 1, 1)
-        make_tensor = partial(torch.rand, shape, device=device, dtype=dtype)
+        make_tensor = partial(torch.rand, shape, device="xpu", dtype=dtype)
         t = make_tensor()
         # run sdp_choice to make sure priority_order is set by XPU default priority_order
         torch._fused_sdp_choice(t, t, t)
@@ -7565,9 +7560,9 @@ class TestSDPAXpuOnly(NNTestCase):
         self.assertTrue(overrideable_index < flash_index < math_index,
                         lambda msg: f"{msg}\nExpected overrideable < flash < math, got {overrideable_index}, {flash_index}, {math_index}")
 
-    def test_onednn_attention_different_dk_dv(self, device):
+    def test_onednn_attention_different_dk_dv(self):
         dtype = torch.bfloat16
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(torch.rand, device="xpu", dtype=dtype, requires_grad=False)
         batch, num_heads, head_dim_k, head_dim_v = 32, 16, 128, 64
         q_shape = SdpaShape(batch, num_heads, 1, head_dim_k)
         k_shape = SdpaShape(batch, num_heads, 2, head_dim_k)
@@ -7584,23 +7579,23 @@ class TestSDPAXpuOnly(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1e-3, rtol=1e-2)
 
-    def test_onednn_attention_fail_d576(self, device):
+    def test_onednn_attention_fail_d576(self):
         # Test that onednn graph attention dispatching correctly bails out on d > 576
         b, h = 1, 2
         s_q, s_kv = 128, 128
         d_qk, d_v = 1024, 1024
 
-        q = torch.randn(b, h, s_q, d_qk, device=device, dtype=torch.bfloat16)
-        k = torch.randn(b, h, s_kv, d_qk, device=device, dtype=torch.bfloat16)
-        v = torch.randn(b, h, s_kv, d_v, device=device, dtype=torch.bfloat16)
+        q = torch.randn(b, h, s_q, d_qk, device="xpu", dtype=torch.bfloat16)
+        k = torch.randn(b, h, s_kv, d_qk, device="xpu", dtype=torch.bfloat16)
+        v = torch.randn(b, h, s_kv, d_v, device="xpu", dtype=torch.bfloat16)
 
         with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE]):
             with self.assertRaisesRegex(RuntimeError, "No available kernel."):
                 _ = F.scaled_dot_product_attention(q, k, v)
 
-    def test_onednn_attention_broadcasted_input(self, device):
+    def test_onednn_attention_broadcasted_input(self):
         dtype = torch.bfloat16
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(torch.rand, device="xpu", dtype=dtype, requires_grad=False)
         batch, num_heads, seqlen, head_dim = 32, 16, 128, 32
         q_shape = SdpaShape(batch, num_heads, seqlen, head_dim)
         k_shape = SdpaShape(batch, num_heads, seqlen, head_dim)
@@ -7622,7 +7617,7 @@ class TestSDPAXpuOnly(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1e-3, rtol=1e-2)
 
-    def test_onednn_attention_preserves_query_layout(self, device):
+    def test_onednn_attention_preserves_query_layout(self):
 
         def test_attention(permute_order: list[list[int]]):
             BHSqD = [4, 16, 256, 64]
@@ -7631,9 +7626,9 @@ class TestSDPAXpuOnly(NNTestCase):
             shape_q = [BHSqD[idx] for idx in permute_order]
             shape_kv = [BHSkvD[idx] for idx in permute_order]
             reverse = [permute_order.index(idx) for idx in range(4)]
-            q = torch.randn(*shape_q, dtype=torch.bfloat16, device=device, requires_grad=False).permute(reverse)
-            k = torch.randn(*shape_kv, dtype=torch.bfloat16, device=device, requires_grad=False).permute(reverse)
-            v = torch.randn(*shape_kv, dtype=torch.bfloat16, device=device, requires_grad=False).permute(reverse)
+            q = torch.randn(*shape_q, dtype=torch.bfloat16, device="xpu", requires_grad=False).permute(reverse)
+            k = torch.randn(*shape_kv, dtype=torch.bfloat16, device="xpu", requires_grad=False).permute(reverse)
+            v = torch.randn(*shape_kv, dtype=torch.bfloat16, device="xpu", requires_grad=False).permute(reverse)
             self.assertEqual(q.shape, BHSqD)
             self.assertEqual(k.shape, BHSkvD)
             self.assertEqual(v.shape, BHSkvD)
@@ -7648,16 +7643,16 @@ class TestSDPAXpuOnly(NNTestCase):
         for permute_order in permute_orders:
             test_attention(list(permute_order) + [3])
 
-    def test_onednn_attention_fused_kernels_safe_softmax(self, device):
+    def test_onednn_attention_fused_kernels_safe_softmax(self):
         dtype = torch.bfloat16
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(torch.rand, device="xpu", dtype=dtype, requires_grad=False)
         batch, num_heads, seqlen, head_dim = 32, 16, 32, 64
         q_shape = SdpaShape(batch, num_heads, seqlen, head_dim)
         k_shape = SdpaShape(batch, num_heads, seqlen, head_dim)
         v_shape = SdpaShape(batch, num_heads, seqlen, head_dim)
         query, key, value = make_tensor(q_shape), make_tensor(k_shape), make_tensor(v_shape)
 
-        attn_mask = torch.full((seqlen, seqlen), float('-inf'), device=device, dtype=torch.bfloat16)
+        attn_mask = torch.full((seqlen, seqlen), float('-inf'), device="xpu", dtype=torch.bfloat16)
 
         with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE]):
             actual = F.scaled_dot_product_attention(
@@ -7670,8 +7665,8 @@ class TestSDPAXpuOnly(NNTestCase):
 
     @parametrize("type", ["dense"])
     @parametrize("is_contiguous", [True, False])
-    def test_onednn_attention_fused_kernels_packed(self, device, type: str, is_contiguous: bool):
-        make_tensor = partial(rand_sdpa_tensor, type=type, device=device, dtype=torch.float16, packed=True)
+    def test_onednn_attention_fused_kernels_packed(self, type: str, is_contiguous: bool):
+        make_tensor = partial(rand_sdpa_tensor, type=type, device="xpu", dtype=torch.float16, packed=True)
 
         batch_size, seq_len, num_heads, head_dim = 32, 64, 16, 64
         shape = SdpaShape(batch_size, num_heads, seq_len, head_dim)
@@ -7712,7 +7707,6 @@ class TestSDPAXpuOnly(NNTestCase):
     @parametrize("enable_gqa", [True, False])
     def test_onednn_attention_vs_math(
         self,
-        device,
         fused_kernel,
         dtype,
         batch_size,
@@ -7731,7 +7725,7 @@ class TestSDPAXpuOnly(NNTestCase):
         if dtype is torch.float16:
             tol = Tolerances(1e-2, 1e-2)
 
-        make_tensor = partial(rand_sdpa_tensor, type="dense", device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(rand_sdpa_tensor, type="dense", device="xpu", dtype=dtype, requires_grad=False)
 
         if enable_gqa:
             n_head_q, n_head_kv = n_head[0], n_head[1]
@@ -7759,9 +7753,9 @@ class TestSDPAXpuOnly(NNTestCase):
         attn_mask = None
         is_causal = False
         if mask_type == "bool":
-            attn_mask = torch.randint(0, 2, size=mask_shape, dtype=torch.bool, device=device)
+            attn_mask = torch.randint(0, 2, size=mask_shape, dtype=torch.bool, device="xpu")
         elif mask_type == "float":
-            attn_mask = torch.randn(mask_shape, dtype=dtype, device=device)
+            attn_mask = torch.randn(mask_shape, dtype=dtype, device="xpu")
         elif mask_type == "causal":
             is_causal = True
 
@@ -7790,7 +7784,7 @@ class TestSDPAXpuOnly(NNTestCase):
 
         if train:
             grad_out = torch.randn(
-                batch_size, q_size, n_head_q, head_dim, device=device, dtype=dtype).transpose(1, 2)
+                batch_size, q_size, n_head_q, head_dim, device="xpu", dtype=dtype).transpose(1, 2)
             if layout == "bhsd":
                 grad_out = grad_out.contiguous()
             actual.backward(grad_out)
@@ -7816,7 +7810,7 @@ class TestSDPAXpuOnly(NNTestCase):
     @parametrize("dtype", [torch.half, torch.bfloat16, torch.float32])
     @parametrize("enable_gqa", [True, False])
     @parametrize("grad_out_type", ["sum", "head_broadcast"])
-    def test_onednn_attention_backward_expanded_grad_out(self, device, dtype, enable_gqa, grad_out_type):
+    def test_onednn_attention_backward_expanded_grad_out(self, dtype, enable_gqa, grad_out_type):
         tol = Tolerances(1.5e-5, 5e-6)
         if dtype is torch.bfloat16:
             tol = Tolerances(5e-2, 5e-2)
@@ -7825,7 +7819,7 @@ class TestSDPAXpuOnly(NNTestCase):
 
         batch_size, n_head_q, seq_len, head_dim = 2, 4, 32, 64
         n_head_kv = 2 if enable_gqa else n_head_q
-        make_tensor = partial(torch.randn, device=device, dtype=dtype)
+        make_tensor = partial(torch.randn, device="xpu", dtype=dtype)
         q = make_tensor(batch_size, n_head_q, seq_len, head_dim).requires_grad_(True)
         k = make_tensor(batch_size, n_head_kv, seq_len, head_dim).requires_grad_(True)
         v = make_tensor(batch_size, n_head_kv, seq_len, head_dim).requires_grad_(True)
@@ -7847,10 +7841,10 @@ class TestSDPAXpuOnly(NNTestCase):
         for grad, grad_ref in zip((q.grad, k.grad, v.grad), (q2.grad, k2.grad, v2.grad)):
             self.assertEqual(grad, grad_ref.to(dtype), atol=tol.atol, rtol=tol.rtol)
 
-    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @parametrize("dtype", [torch.float32, torch.float64])
-    def test_flash_attention_unsupport_dtypes(self, device, dtype):
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
+    def test_flash_attention_unsupport_dtypes(self, dtype):
+        make_tensor = partial(torch.rand, device="xpu", dtype=dtype, requires_grad=False)
         batch, num_heads, seqlen, head_dim = 32, 16, 32, 64
         q_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
         k_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
@@ -7865,10 +7859,10 @@ class TestSDPAXpuOnly(NNTestCase):
             with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v)
 
-    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    def test_flash_attention_headdim_size(self, device):
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
+    def test_flash_attention_headdim_size(self):
         dtype = torch.bfloat16
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(torch.rand, device="xpu", dtype=dtype, requires_grad=False)
         batch, num_heads, seqlen = 32, 2, 32
 
         max_supported_head_dim = 256
@@ -7889,7 +7883,7 @@ class TestSDPAXpuOnly(NNTestCase):
             with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v)
 
-    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION])
     @parametrize("dtype", [torch.half, torch.bfloat16])
     @parametrize("batch_size", [1, 4])
@@ -7908,7 +7902,6 @@ class TestSDPAXpuOnly(NNTestCase):
     )
     def test_flash_attention_vs_math(
         self,
-        device,
         fused_kernel,
         dtype,
         batch_size,
@@ -7930,7 +7923,7 @@ class TestSDPAXpuOnly(NNTestCase):
             tol = Tolerances(5e-2, 5e-2)
         if dtype is torch.float16:
             tol = Tolerances(1e-2, 1e-2)
-        make_tensor = partial(rand_sdpa_tensor, type="dense", device=device, dtype=dtype, requires_grad=False)
+        make_tensor = partial(rand_sdpa_tensor, type="dense", device="xpu", dtype=dtype, requires_grad=False)
 
         if enable_gqa:
             n_head_q, n_head_kv = n_head[0], n_head[1]
@@ -8052,15 +8045,15 @@ class TestSDPAXpuOnly(NNTestCase):
     @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
     @parametrize("backend", [SDPBackend.OVERRIDEABLE, SDPBackend.MATH], name_fn=lambda b: b.name.lower())
     @parametrize("batch", [4, 64, 512, 18432])
-    def test_sdpa_single_kv_token(self, device, batch, backend, dtype):
+    def test_sdpa_single_kv_token(self, batch, backend, dtype):
         # https://github.com/pytorch/pytorch/issues/203509: with a single key/value token,
         # SDPA returned NaN/Inf from finite fp16/bf16 inputs at large batch sizes.
         # The softmax over one key is exactly 1, so the output must equal v broadcast over the queries.
         torch.manual_seed(0)
         heads, seq_q, head_dim = 5, 14, 64
-        q = torch.randn(batch, heads, seq_q, head_dim, device=device, dtype=dtype)
-        k = torch.randn(batch, heads, 1, head_dim, device=device, dtype=dtype)
-        v = torch.randn(batch, heads, 1, head_dim, device=device, dtype=dtype)
+        q = torch.randn(batch, heads, seq_q, head_dim, device="xpu", dtype=dtype)
+        k = torch.randn(batch, heads, 1, head_dim, device="xpu", dtype=dtype)
+        v = torch.randn(batch, heads, 1, head_dim, device="xpu", dtype=dtype)
         with sdpa_kernel(backends=[backend]):
             out = F.scaled_dot_product_attention(q, k, v)
         self.assertTrue(torch.isfinite(out).all())
@@ -8245,9 +8238,7 @@ instantiate_device_type_tests(TestTransformersAccelerator, globals(), only_for=d
 instantiate_device_type_tests(TestSDPAFailureModes, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestSDPAGeneric, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestSDPAAccelerator, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
-instantiate_device_type_tests(TestSDPACPU, globals(), only_for=("cpu"))
 instantiate_device_type_tests(TestAttnBias, globals(), only_for=device_types, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAXpuOnly, globals(), only_for="xpu", allow_xpu=True)
 
 if __name__ == '__main__':
     run_tests()
