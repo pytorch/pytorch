@@ -18,7 +18,7 @@ from ..codecache import code_hash, CodeCacheFuture, get_path, write_atomic
 from ..runtime.benchmarking import benchmarker, gpu_benchmark_lock
 from ..utils import cache_on_self, IndentedBuffer
 from ..virtualized import V
-from .common import TensorArg, WorkspaceArg
+from .common import TensorArg, WorkspaceArg, WorkspaceZeroMode
 
 
 log = logging.getLogger(__name__)
@@ -658,6 +658,17 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
         buf.writeline("}, arg_index=arg_index)")
 
 
+def merge_launch_workspaces(kernel: Any) -> None:
+    """Make the leaf kernels of kernel that one launch can run share one workspace:
+    all of its leaves, except that each choice of a ConditionalMultiKernel keeps its
+    own, which its branch allocates."""
+    if isinstance(kernel, ConditionalMultiKernel):
+        for choice in kernel.kernels:
+            merge_launch_workspaces(choice)
+    else:
+        MultiKernelBase.merge_workspaces_inplace(leaf_kernels(kernel))
+
+
 def _removed_buffers_of(kernel: Any) -> OrderedSet[str]:
     """The buffers that kernel does not store to memory: its removed_buffers or, for
     a combo kernel, those of its sub-kernels."""
@@ -722,41 +733,55 @@ class ConditionalMultiKernel(MultiKernelBase):
 
         Each sub-kernel's call_kernel runs under capture_lines(), which collects the
         lines it writes (numel arguments and the launch) for its branch instead of
-        adding them to the wrapper. capture_lines() also leaves out the workspace
-        allocation, so the shared workspaces are allocated before the dispatch line
-        and freed after it, here.
+        adding them to the wrapper. capture_lines() leaves out workspace allocations,
+        so they are written here: each branch allocates its sub-kernel's workspaces
+        right before its launch and frees them right after, except the ones allocated
+        once per graph and kept zeroed (ZERO_PER_GRAPH, e.g. the semaphores of
+        cooperative reductions), which are allocated before the `if`: in a branch they
+        would be zeroed on every call.
         """
         from .wrapper import ConditionalKernelDispatchLine
 
         if kernel_name != self.kernel_name:
             raise AssertionError(f"expected {self.kernel_name}, got {kernel_name}")
         wrapper = V.graph.wrapper_code
-        leaves = self.leaf_kernels()
-        workspaces = leaves[0].args.workspace_args
-        if any(k.args.workspace_args != workspaces for k in leaves):
-            raise AssertionError("expected the sub-kernels to share merged workspaces")
-        for ws in workspaces:
-            wrapper.generate_workspace_allocation(ws)
+        per_graph: list[WorkspaceArg] = []
         branches = []
         for (cond, kernel), buffers in zip(
             self.choices, self.branch_buffers, strict=True
         ):
+            leaves = leaf_kernels(kernel)
+            workspaces = leaves[0].args.workspace_args
+            if any(k.args.workspace_args != workspaces for k in leaves):
+                raise AssertionError(
+                    "expected the leaves of a choice to share workspaces"
+                )
+            per_call = []
+            for ws in workspaces:
+                if ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH:
+                    per_graph.append(ws)
+                else:
+                    per_call.append(ws)
             with wrapper.capture_lines() as lines:
                 for name in buffers:
                     buffer = V.graph.get_buffer(name)
                     if not isinstance(buffer, Buffer):
                         raise AssertionError(f"expected a Buffer, got {buffer}")
                     wrapper.writeline(wrapper.make_buffer_allocation(buffer))
+                for ws in per_call:
+                    wrapper.writeline(wrapper.make_buffer_allocation(ws))
+                    if ws.zero_mode == WorkspaceZeroMode.ZERO_ON_CALL:
+                        wrapper.writeline(wrapper.make_zero_buffer(ws.get_name()))
                 kernel.call_kernel(kernel.kernel_name)
-                if buffers:
-                    wrapper.writeline(wrapper.make_free_by_names(list(buffers)))
+                if names := [*buffers, *(ws.get_name() for ws in per_call)]:
+                    wrapper.writeline(wrapper.make_free_by_names(names))
             cond_str = (
                 None if cond is sympy.true else wrapper.codegen_python_sizevar(cond)
             )
             branches.append((cond_str, lines))
+        for ws in per_graph:
+            wrapper.generate_workspace_allocation(ws)
         wrapper.writeline(ConditionalKernelDispatchLine(wrapper, branches))
-        for ws in reversed(workspaces):
-            wrapper.generate_workspace_deallocation(ws)
 
 
 class SizeHintMultiKernelCall(MultiKernelCall):
