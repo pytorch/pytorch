@@ -1,18 +1,28 @@
 # Owner(s): ["module: inductor"]
 
+import unittest
+from unittest import mock
+
 import sympy
 
 import torch
+from torch._inductor import config
 from torch._inductor.codegen.block_analysis import BlockPatternMatcher
+from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.utils import sympy_dot
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import dummy_graph
+from torch.testing._internal.inductor_utils import (
+    dummy_graph,
+    HAS_CUDA_AND_TRITON,
+    TRITON_HAS_CPU,
+)
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 
 
@@ -22,6 +32,8 @@ x, y = sympy.symbols("x y")
 
 @instantiate_parametrized_tests
 class BlockAnalysisTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -34,7 +46,7 @@ class BlockAnalysisTest(TestCase):
         [
             (5, x, Identity(5 * x)),
             (4, y, 4 * Identity(y)),
-            (3, x, Identity(3) * x),
+            (3, x, Identity(3, evaluate=False) * x),
         ],
     )
     def test_affine_identity(self, stride: int, symbol: sympy.Symbol, expr: sympy.Expr):
@@ -139,6 +151,55 @@ class BlockAnalysisTest(TestCase):
                             sizevars.remove_precomputed_replacements(actual_expr),
                         )
                     )
+
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or TRITON_HAS_CPU, "requires CUDA or CPU Triton"
+    )
+    @parametrize("constant_padding", [False, True])
+    @config.patch(
+        {
+            "cpu_backend": "triton",
+            "force_disable_caches": True,
+            "triton.max_tiles": 3,
+            "triton.prefer_nd_tiling": True,
+            "triton.use_block_ptr": False,
+            "triton.use_tensor_descriptor": False,
+        }
+    )
+    def test_nd_tilings_dynamic_padded_affine_indices(self, constant_padding: bool):
+        def fn(base, storage):
+            _, depth, height, width = base.shape
+            row_stride = width + 2 if constant_padding else 32 * ((width + 31) // 32)
+            padded = torch.as_strided(
+                storage,
+                base.shape,
+                (depth * height * row_stride, height * row_stride, row_stride, 1),
+            )
+            # Center-window load pattern from max_pool3d(kernel_size=(3, 2, 3)).
+            return padded[:, ::3, ::2, ::3] * 2
+
+        device = "cuda" if HAS_CUDA_AND_TRITON else "cpu"
+        base = torch.empty(2, 10, 9, 11, device=device)
+        storage = torch.randn(
+            2 * 10 * 9 * (13 if constant_padding else 32), device=device
+        )
+        with (
+            mock.patch.object(
+                TritonScheduling,
+                "get_nd_tilings",
+                wraps=TritonScheduling.get_nd_tilings,
+            ) as get_nd_tilings,
+            mock.patch.object(
+                BlockPatternMatcher,
+                "match_mod_div_block_expr",
+                wraps=BlockPatternMatcher.match_mod_div_block_expr,
+            ) as match_mod_div,
+        ):
+            actual = torch.compile(fn, fullgraph=True, dynamic=True)(base, storage)
+
+        get_nd_tilings.assert_called()
+        match_mod_div.assert_not_called()
+        self.assertEqual(actual, fn(base, storage))
 
 
 if __name__ == "__main__":

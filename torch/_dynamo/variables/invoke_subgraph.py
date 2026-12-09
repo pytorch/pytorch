@@ -15,16 +15,16 @@ from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeGuard
 import torch
 import torch._higher_order_ops
 from torch._dynamo import graph_break_hints
-from torch._dynamo.exc import unimplemented
-from torch._dynamo.guards import (
+from torch._dynamo._guard_check_specs import (
     extract_tensor_metadata,
-    GUARD_VALUE_DISPATCH,
     GuardCheckSpec,
     SKIP_GUARD,
     UnsupportedGuardCheckSpec,
 )
+from torch._dynamo.exc import unimplemented
+from torch._dynamo.guards import GUARD_VALUE_DISPATCH
 from torch._dynamo.source import SyntheticLocalSource
-from torch._dynamo.utils import _make_inlined, unpack_iterable
+from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import ConstantVariable
 from torch._dynamo.variables.functions import UserFunctionVariable
@@ -40,6 +40,7 @@ from torch._guards import (
     Source,
 )
 from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.graph_module import GraphModule
 from torch.fx.proxy import Proxy
 from torch.utils import _pytree as pytree
@@ -644,6 +645,20 @@ def build_source_replacement(
     }
 
 
+def _treespecs_identical(a: pytree.TreeSpec, b: pytree.TreeSpec, /) -> bool:
+    if a is b:
+        return True
+    return (
+        a.__class__ is b.__class__
+        and str(a.type) == str(b.type)
+        and constants_identical(a.context, b.context)
+        and a.num_children == b.num_children
+        and all(
+            _treespecs_identical(a.child(i), b.child(i)) for i in range(a.num_children)
+        )
+    )
+
+
 def is_reusable(
     tx: "InstructionTranslatorBase",
     condition: "InvokeSubgraphReuseCondition",
@@ -663,7 +678,10 @@ def is_reusable(
         re-evaluate the snapshotted guards under the new sources.
     """
     # Structural check: treespec must match first.
-    if condition.treespec is not None and fingerprint.treespec != condition.treespec:
+    if condition.treespec is not None and (
+        fingerprint.treespec is None
+        or not _treespecs_identical(fingerprint.treespec, condition.treespec)
+    ):
         hc_log.debug(
             "subgraph_reuse: reuse failed -- treespec mismatch",
         )
@@ -742,7 +760,7 @@ def is_reusable(
                     type(cur_vt.value),
                 )
                 return False
-            if cur_vt.value != cached_value:
+            if not constants_identical(cur_vt.value, cached_value):
                 # If both the cached and current arg have sources, source
                 # replacement in stamp_out will resolve the correct value.
                 cached_src = (
@@ -861,7 +879,10 @@ def has_reuse_entries(
     if not isinstance(invoke_subgraph_cache, InvokeSubgraphCache):
         return False
     fn_code = get_fn_code(fn_var)
-    return fn_code is not None and fn_code in invoke_subgraph_cache.subgraph_reuse_cache
+    return (
+        fn_code is not None
+        and (fn_code, _autocast_state()) in invoke_subgraph_cache.subgraph_reuse_cache
+    )
 
 
 def find_reuse_match(
@@ -888,7 +909,7 @@ def find_reuse_match(
     ) -> bool:
         return is_reusable(tx, cond, fingerprint, entry)
 
-    return invoke_subgraph_cache.find_reuse_entry(fn_code, evaluator)
+    return invoke_subgraph_cache.find_reuse_entry(fn_code, _autocast_state(), evaluator)
 
 
 def save_reuse_entry(
@@ -975,13 +996,13 @@ def save_reuse_entry(
     )
     if condition is not None:
         invoke_subgraph_cache.add_reuse_entry(
-            fn_code, condition, entry, max_reuse_entries
+            fn_code, _autocast_state(), condition, entry, max_reuse_entries
         )
     else:
         if hash_key is None:
             raise AssertionError("hash_key must not be None when condition is None")
         invoke_subgraph_cache.add_reuse_entry_by_key(
-            fn_code, hash_key, entry, max_reuse_entries
+            fn_code, hash_key, _autocast_state(), entry, max_reuse_entries
         )
 
 
@@ -1029,7 +1050,9 @@ def find_reuse_entry_by_key(
     fn_code = get_fn_code(fn_var)
     if fn_code is None:
         return None
-    return invoke_subgraph_cache.find_reuse_entry_by_key(fn_code, hash_key)
+    return invoke_subgraph_cache.find_reuse_entry_by_key(
+        fn_code, hash_key, _autocast_state()
+    )
 
 
 def stamp_out_subgraph(
@@ -1226,7 +1249,6 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
     _HOP_NAME = "torch.ops.higher_order.invoke_subgraph"
     _ALLOW_FALLBACK_TO_EAGER = False
     supports_input_mutation = True
-    supports_aliasing = False
     allow_side_effects = True
     # invoke_subgraph is NOT desugared in AOTAutograd, so the HOP input/output
     # shouldn't alias. For checkpoint HOP, we inline it so we don't need
@@ -1272,11 +1294,14 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 )
             fn_code = fn_vt.value.forward.__func__.__code__  # type: ignore[attr-defined]
             fn_name = fn_vt.value.forward.__name__  # type: ignore[attr-defined]
+        autocast_state = _autocast_state()
         # pyrefly: ignore [implicit-any]
         previously_installed_submodules = []
         if invoke_subgraph_cache:
             previously_installed_submodules = (
-                invoke_subgraph_cache.get_dynamo_installed_submodules(fn_code)
+                invoke_subgraph_cache.get_dynamo_installed_submodules(
+                    fn_code, autocast_state
+                )
             )
             current_mod = body_gmod
             # NB - reverse is more likely to cause a hit sooner because first
@@ -1311,7 +1336,9 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
             len(previously_installed_submodules) + 1,
         )
         if invoke_subgraph_cache:
-            invoke_subgraph_cache.add_dynamo_installed_submodule(fn_code, body_name)
+            invoke_subgraph_cache.add_dynamo_installed_submodule(
+                fn_code, autocast_state, body_name
+            )
 
         return body_name
 

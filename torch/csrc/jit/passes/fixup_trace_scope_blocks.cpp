@@ -166,8 +166,8 @@ struct ConvertTracedAttrReferences {
 
         // Short circuit: if we've already emitted a new Value for this
         // attribute, just use that.
-        if (local_remaps.contains(inp)) {
-          n->replaceInput(inp_idx, local_remaps[inp]);
+        if (auto it = local_remaps.find(inp); it != local_remaps.end()) {
+          n->replaceInput(inp_idx, it->second);
           continue;
         }
 
@@ -256,9 +256,9 @@ struct MakeDefsDominateUses {
       // Already lifted to this level by a previously processed Use, switch to
       // remapped value
       Value* inp_remapped = inp;
-      if (remap.contains(inp_remapped)) {
-        n->replaceInput(i, remap[inp_remapped]);
-        inp_remapped = remap[inp_remapped];
+      if (auto it = remap.find(inp_remapped); it != remap.end()) {
+        n->replaceInput(i, it->second);
+        inp_remapped = it->second;
       }
 
       // This conditional isn't strictly necessary, but saves a lot of
@@ -332,12 +332,12 @@ void convertReturnsToTuples(Block* b) {
 
         // Make node outputs a single tuple;
         std::vector<TypePtr> types;
-        for (size_t i = 0; i < n->outputs().size(); ++i) {
+        for (const auto i : c10::irange(n->outputs().size())) {
           types.push_back(n->output(i)->type());
         }
         Value* tup_output = n->addOutput()->setType(TupleType::create(types));
         Node* tup_unpack = g->createTupleUnpack(tup_output)->insertAfter(n);
-        for (size_t i = 0; i < tup_unpack->outputs().size(); ++i) {
+        for (const auto i : c10::irange(tup_unpack->outputs().size())) {
           auto rev_idx = tup_unpack->outputs().size() - i - 1;
           n->output(rev_idx)->replaceAllUsesWith(tup_unpack->output(rev_idx));
           n->eraseOutput(rev_idx);

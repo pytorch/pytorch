@@ -15,7 +15,7 @@ from abc import abstractmethod
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Generic, NamedTuple, overload, TYPE_CHECKING, TypeVar
+from typing import Any, Generic, NamedTuple, overload, Self, TYPE_CHECKING, TypeVar
 from typing_extensions import dataclass_transform
 
 import torch
@@ -36,13 +36,14 @@ if TYPE_CHECKING:
 
     import sympy
 
+    from torch._dynamo._guard_check_specs import GuardCheckSpec
     from torch._dynamo.backends.distributed import DDPOptimizerContext
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.guards import GuardCheckSpec
     from torch._dynamo.output_graph import CodeOptions
     from torch._functorch._aot_autograd.schemas import ViewAndMutationMeta
     from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
+    from torch.types import IntLikeType
 
 
 """
@@ -243,10 +244,20 @@ class SLoc:
             return f"({floc})"
 
 
-class ShapeGuard(NamedTuple):
+class _ShapeGuardFields(NamedTuple):
     expr: sympy.logic.boolalg.Boolean
     sloc: SLoc
-    size_oblivious: bool
+
+
+class ShapeGuard(_ShapeGuardFields):
+    __slots__ = ()
+
+    # Pickles from older versions carry extra trailing fields (e.g. the removed
+    # size_oblivious); accept and drop them so saved ShapeEnvs still load.
+    def __new__(
+        cls, expr: sympy.logic.boolalg.Boolean, sloc: SLoc, *_legacy: object
+    ) -> Self:
+        return super().__new__(cls, expr, sloc)
 
 
 @dataclasses.dataclass(slots=True)
@@ -280,8 +291,11 @@ class Guard:
     stack: CapturedTraceback | None = None
     user_stack: traceback.StackSummary | None = None
     _hash: int | None = None
-    _unserializable: bool = False
+    # The local-scope type a TYPE_MATCH or FAKE_SCRIPT_TYPE_MATCH found, if any;
+    # serialize_guards refuses it.
+    _unserializable: type | None = None
     _force_dict_keys_match: bool = False
+    recompile_hint: str | None = dataclasses.field(default=None, compare=False)
 
     def __hash__(self) -> int:
         if self._hash is None:
@@ -469,24 +483,49 @@ class DuplicateInputs(GuardEnvExpr):
             )
 
 
-"""
-A class representing storage overlap relations among inputs that aliases the same storage.
+@dataclasses.dataclass(frozen=True)
+class StorageOverlap(GuardEnvExpr):
+    """
+    A class representing storage overlap relations among inputs that aliases the same storage.
 
-Given that a set of tensors alias the same storage, this guard checks whether they actually
-have overlapping storages.
+    Given that a set of tensors alias the same storage, this guard checks whether they actually
+    have overlapping storages, and that they all still share one storage.
 
-While non_overlapping_sources represent input tensors that definitely don't have any storage
-overlapping with any other input, overlapping_sources represent tensors that either:
+    While non_overlapping_sources represent input tensors that definitely don't have any storage
+    overlapping with any other input, overlapping_sources represent tensors that either:
 
-1. Do overlap some other input tensor
-2. Might not overlap some other input tensor, but we are not sure
-"""
+    1. Do overlap some other input tensor
+    2. Might not overlap some other input tensor, but we are not sure
+
+    Only installed when the StorageOverlapPartition guard is turned off (see
+    _use_storage_overlap_partition_guard).
+    """
+
+    overlapping_sources: list[Source]
+    non_overlapping_sources: list[Source]
 
 
 @dataclasses.dataclass(frozen=True)
-class StorageOverlap(GuardEnvExpr):
-    overlapping_sources: list[Source]
-    non_overlapping_sources: list[Source]
+class StorageOverlapPartition(GuardEnvExpr):
+    """
+    Guard that the storage overlap partition of the input tensors at
+    input_sources is unchanged. overlapping_indices lists the groups of
+    overlapping inputs in the form the C++ checker produces and compares with
+    ==: indices into input_sources, singleton groups omitted, each group
+    ascending, groups ordered by their smallest index. storage_groups, in the
+    same form, lists the inputs that shared a storage, which must still each
+    share one.
+    """
+
+    input_sources: list[Source]
+    overlapping_indices: tuple[tuple[int, ...], ...]
+    storage_groups: tuple[tuple[int, ...], ...]
+
+    def __post_init__(self) -> None:
+        if len(set(self.input_sources)) != len(self.input_sources):
+            raise AssertionError(
+                f"input_sources must be unique, got {self.input_sources}"
+            )
 
 
 """
@@ -699,7 +738,7 @@ class GuardsSet:
         return list(self.source_to_guards[source])
 
     def remove_guards_with_source(self, source: Source) -> None:
-        """Delete all guards that contains a given source"""
+        """Delete all guards that contain a given source"""
         from ._dynamo.source import is_from_source
 
         self.inner = OrderedSet(
@@ -748,11 +787,13 @@ class GuardsContext(Checkpointable[GuardsCheckpointState]):
 class HopSubgraphCache:
     @abstractmethod
     def add_dynamo_installed_submodule(
-        self, fn_code: CodeType, identifier: str
+        self, fn_code: CodeType, autocast_state: object, identifier: str
     ) -> None: ...
 
     @abstractmethod
-    def get_dynamo_installed_submodules(self, fn_code: CodeType) -> list[str]: ...
+    def get_dynamo_installed_submodules(
+        self, fn_code: CodeType, autocast_state: object
+    ) -> list[str]: ...
 
     @abstractmethod
     def add_autograd_key_entry(self, identifier: str, key: Callable) -> None: ...
@@ -761,10 +802,14 @@ class HopSubgraphCache:
     def get_autograd_key_entry(self, identifier: str) -> Callable | None: ...
 
     @abstractmethod
-    def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None: ...
+    def add_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object, key: Callable
+    ) -> None: ...
 
     @abstractmethod
-    def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None: ...
+    def get_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object
+    ) -> Callable | None: ...
 
     @abstractmethod
     def add_functionalize_schema_entry(
@@ -846,34 +891,40 @@ class InvokeSubgraphReuseCondition:
 class InvokeSubgraphCache(HopSubgraphCache):
     def __init__(self) -> None:
         self.autograd_cache: dict[str, Callable] = {}
-        self.proxy_dispatch_cache: dict[str, Callable] = {}
+        self.proxy_dispatch_cache: dict[tuple[str, object], Callable] = {}
         self.functionalize_schema_cache: dict[object, torch._C.FunctionSchema] = {}
-        self.dynamo_installed_submodules: dict[CodeType, list[str]] = defaultdict(list)
+        # The traced subgraph and its output dtypes depend on the autocast
+        # state, so these and the reuse caches are kept per autocast state.
+        self.dynamo_installed_submodules: dict[tuple[CodeType, object], list[str]] = (
+            defaultdict(list)
+        )
         self.lazy_bwd_cache: dict[
             str, dict[tuple[object], tuple[torch.fx.GraphModule, int]]
         ] = defaultdict(dict)
         self.effects_cache: dict[
             str, set
         ] = {}  # Maps identifier -> set of effect types
-        # fn.__code__ → list of (condition, cache_entry) pairs. Walked linearly
-        # on lookup; first matching condition wins.
+        # (fn.__code__, autocast state) → list of (condition, cache_entry)
+        # pairs. Walked linearly on lookup; first matching condition wins.
         self.subgraph_reuse_cache: dict[
-            CodeType,
+            tuple[CodeType, object],
             list[tuple[InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry]],
         ] = defaultdict(list)
-        # fn_code → {hash_key → cache_entry}. Used by user-provided
-        # reuse_hash_fn for O(1) subgraph reuse lookup.
+        # (fn_code, autocast state) → {hash_key → cache_entry}. Used by
+        # user-provided reuse_hash_fn for O(1) subgraph reuse lookup.
         self.subgraph_reuse_key_cache: dict[
-            CodeType, dict[int, InvokeSubgraphReuseEntry]
+            tuple[CodeType, object], dict[int, InvokeSubgraphReuseEntry]
         ] = defaultdict(dict)
 
     def add_dynamo_installed_submodule(
-        self, fn_code: CodeType, identifier: str
+        self, fn_code: CodeType, autocast_state: object, identifier: str
     ) -> None:
-        self.dynamo_installed_submodules[fn_code].append(identifier)
+        self.dynamo_installed_submodules[(fn_code, autocast_state)].append(identifier)
 
-    def get_dynamo_installed_submodules(self, fn_code: CodeType) -> list[str]:
-        return self.dynamo_installed_submodules.get(fn_code, [])
+    def get_dynamo_installed_submodules(
+        self, fn_code: CodeType, autocast_state: object
+    ) -> list[str]:
+        return self.dynamo_installed_submodules.get((fn_code, autocast_state), [])
 
     def add_autograd_key_entry(self, identifier: str, key: Callable) -> None:
         self.autograd_cache[identifier] = key
@@ -881,11 +932,15 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def get_autograd_key_entry(self, identifier: str) -> Callable | None:
         return self.autograd_cache.get(identifier, None)
 
-    def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None:
-        self.proxy_dispatch_cache[identifier] = key
+    def add_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object, key: Callable
+    ) -> None:
+        self.proxy_dispatch_cache[(identifier, autocast_state)] = key
 
-    def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None:
-        return self.proxy_dispatch_cache.get(identifier, None)
+    def get_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object
+    ) -> Callable | None:
+        return self.proxy_dispatch_cache.get((identifier, autocast_state), None)
 
     def add_functionalize_schema_entry(
         self, key: object, schema: torch._C.FunctionSchema
@@ -935,11 +990,12 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def add_reuse_entry(
         self,
         fn_code: CodeType,
+        autocast_state: object,
         condition: InvokeSubgraphReuseCondition,
         entry: InvokeSubgraphReuseEntry,
         max_reuse_entries: int = 8,
     ) -> None:
-        entries = self.subgraph_reuse_cache[fn_code]
+        entries = self.subgraph_reuse_cache[(fn_code, autocast_state)]
         if len(entries) >= max_reuse_entries:
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
@@ -956,11 +1012,12 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def find_reuse_entry(
         self,
         fn_code: CodeType,
+        autocast_state: object,
         evaluator: Callable[
             [InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry], bool
         ],
     ) -> InvokeSubgraphReuseEntry | None:
-        entries = self.subgraph_reuse_cache.get(fn_code, [])
+        entries = self.subgraph_reuse_cache.get((fn_code, autocast_state), [])
         for i, (condition, entry) in enumerate(entries):
             if evaluator(condition, entry):
                 # MRU: move the hit entry to the front for faster future lookups
@@ -970,18 +1027,21 @@ class InvokeSubgraphCache(HopSubgraphCache):
         return None
 
     def find_reuse_entry_by_key(
-        self, fn_code: CodeType, hash_key: int
+        self, fn_code: CodeType, hash_key: int, autocast_state: object
     ) -> InvokeSubgraphReuseEntry | None:
-        return self.subgraph_reuse_key_cache.get(fn_code, {}).get(hash_key)
+        return self.subgraph_reuse_key_cache.get((fn_code, autocast_state), {}).get(
+            hash_key
+        )
 
     def add_reuse_entry_by_key(
         self,
         fn_code: CodeType,
         hash_key: int,
+        autocast_state: object,
         entry: InvokeSubgraphReuseEntry,
         max_reuse_entries: int = 8,
     ) -> None:
-        key_cache = self.subgraph_reuse_key_cache[fn_code]
+        key_cache = self.subgraph_reuse_key_cache[(fn_code, autocast_state)]
         if len(key_cache) >= max_reuse_entries and hash_key not in key_cache:
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
@@ -1085,6 +1145,35 @@ class InlinedCodeCache:
     code_options: CodeOptions
 
 
+class _CurrentFrame:
+    """Context manager behind TracingContext.current_frame. Hand-written
+    rather than @contextmanager because it is entered on every inlined call
+    and generator resume."""
+
+    __slots__ = ("frame_summary", "old", "old_positions", "tc")
+
+    def __init__(self, frame_summary: traceback.FrameSummary | None) -> None:
+        self.frame_summary = frame_summary
+
+    def __enter__(self) -> None:
+        tc = self.tc = TracingContext.get()
+        if self.frame_summary is not None:
+            tc.frame_summary_stack.append(self.frame_summary)
+        self.old = tc.loc_in_frame
+        self.old_positions = tc.loc_in_frame_positions
+        tc.loc_in_frame = None
+        tc.loc_in_frame_positions = None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        tc = self.tc
+        if isinstance(exc, Exception) and not hasattr(exc, "real_stack"):
+            exc.real_stack = tc.extract_stack()  # pyrefly: ignore [missing-attribute]
+        if self.frame_summary is not None:
+            tc.frame_summary_stack.pop()
+        tc.loc_in_frame = self.old
+        tc.loc_in_frame_positions = self.old_positions
+
+
 class TracingContext:
     """
     Provides the currently installed TracingContext, or None.
@@ -1105,7 +1194,7 @@ class TracingContext:
             "TracingContext.get() must be called within an ongoing trace."
         )
 
-    def __init__(self, fake_mode: FakeTensorMode | None) -> None:
+    def __init__(self, fake_mode: FakeTensorMode | CppFakeTensorMode | None) -> None:
         self.guards_context = GuardsContext()
         self.module_context = ModuleContext()
         self.global_context = GlobalContext()
@@ -1113,7 +1202,7 @@ class TracingContext:
         self.previously_cleaned_instructions: dict[Any, Any] = dict()
         # Combined cache for inlined code data (instructions, indexof, code_options)
         self.inlined_code_cache: dict[Any, InlinedCodeCache] = dict()
-        self.fake_mode: FakeTensorMode | None = fake_mode
+        self.fake_mode: FakeTensorMode | CppFakeTensorMode | None = fake_mode
         self.frame_summary_stack: list[traceback.FrameSummary] = []
         # This is morally part of frame_summary_stack, but it is kept separate
         # for clarity.  As we process a frame, this variable gets updated
@@ -1135,13 +1224,12 @@ class TracingContext:
         # this is for extended return calling convention from backend
         # compiler to aot_autograd
         # Per output, what the compiler specified stride of the output is,
-        # or None if no stride is known.  This is always the HINT, it
-        # is never a SymInt (it would be better if it was a SymInt, but
-        # I can't conveniently get this from Inductor atm.  Also, be
-        # careful not to accidentally induce guards on the SymInt if
-        # you ever do change this in aot_autograd.py; you should check
-        # on permutations preferentially.)
-        self.output_strides: list[tuple[int, ...] | None] | None = None
+        # or None if no stride is known.  An entry may be a SymInt: under
+        # dynamic shapes inductor reports strides symbolically, see
+        # set_tracing_context_output_strides.  Be careful not to induce
+        # guards on those SymInts when consuming this in aot_autograd.py;
+        # you should check on permutations preferentially.
+        self.output_strides: list[tuple[IntLikeType, ...] | None] | None = None
         # When this is True, whenever we encounter an int in Dynamo tracing,
         # we will (1) force unspec it and (2) force it as a size-like unbacked
         # integer.  This is currently used when processing certain lists of
@@ -1202,6 +1290,7 @@ class TracingContext:
         # colno/end_colno kwargs were added to FrameSummary in 3.11
         kwargs: dict[str, Any] = {}
         if sys.version_info >= (3, 11) and self.loc_in_frame_positions is not None:
+            kwargs["end_lineno"] = self.loc_in_frame_positions.end_lineno
             kwargs["colno"] = self.loc_in_frame_positions.col_offset
             kwargs["end_colno"] = self.loc_in_frame_positions.end_col_offset
         return traceback.FrameSummary(
@@ -1228,7 +1317,7 @@ class TracingContext:
             except Exception as e:
                 # Prevent real_stack from getting attached
                 #
-                # The invariant is that if an Exception as real_stack, we've
+                # The invariant is that if an Exception has real_stack, we've
                 # appropriately attached a user stack and we no longer need to
                 # attach anything. Because we cannot conveniently interpose
                 # when an exception is thrown, we instead interpose everywhere
@@ -1248,35 +1337,17 @@ class TracingContext:
                 raise
 
     @staticmethod
-    @contextlib.contextmanager
     def current_frame(
         frame_summary: traceback.FrameSummary | None,
-    ) -> Generator[None, None, None]:
+    ) -> _CurrentFrame:
         # frame_summary can be None to solely take advantage of real_stack
         # attachment to thrown exceptions
-        tc = TracingContext.get()
-        if frame_summary is not None:
-            tc.frame_summary_stack.append(frame_summary)
-        old = tc.loc_in_frame
-        old_positions = tc.loc_in_frame_positions
-        tc.loc_in_frame = None
-        tc.loc_in_frame_positions = None
-        try:
-            yield
-        except Exception as e:
-            if not hasattr(e, "real_stack"):
-                e.real_stack = tc.extract_stack()  # type: ignore[attr-defined]
-            raise
-        finally:
-            if frame_summary is not None:
-                tc.frame_summary_stack.pop()
-            tc.loc_in_frame = old
-            tc.loc_in_frame_positions = old_positions
+        return _CurrentFrame(frame_summary)
 
     @staticmethod
     @contextlib.contextmanager
     def report_output_strides() -> Generator[
-        list[tuple[int, ...] | None] | None, None, None
+        list[tuple[IntLikeType, ...] | None] | None, None, None
     ]:
         tc = TracingContext.try_get()
         if tc is None:
@@ -1440,10 +1511,18 @@ class Source:
         globals: dict[str, Any],
         locals: dict[str, Any],
         cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
     ) -> Any:
+        """Resolve this source, reporting only errors raised by this source's operation."""
         if self in cache:
             return cache[self]
-        value = eval(self._name_template, globals, locals)
+        try:
+            value = eval(self._name_template, globals, locals)
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, None, error)
+            raise
         cache[self] = value
         return value
 
@@ -1498,6 +1577,8 @@ class ChainedSource(Source):
         globals: dict[str, Any],
         locals: dict[str, Any],
         cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
     ) -> Any:
         if self in cache:
             return cache[self]
@@ -1506,9 +1587,18 @@ class ChainedSource(Source):
         while tmpvar in locals:
             tmpvar = f"tmp{counter}"
             counter += 1
-        locals[tmpvar] = self.base.get_value(globals, locals, cache)
-        value = eval(self._name_template.format(tmpvar), globals, locals)
-        del locals[tmpvar]
+        # Resolve dependencies outside the try so on_error sees the exact
+        # Source operation that failed, rather than an enclosing source.
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        locals[tmpvar] = base_value
+        try:
+            value = eval(self._name_template.format(tmpvar), globals, locals)
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
+        finally:
+            del locals[tmpvar]
         cache[self] = value
         return value
 
@@ -1526,20 +1616,21 @@ class ChainedSource(Source):
         return result
 
 
-def detect_fake_mode(inputs: Any = None) -> FakeTensorMode | None:
+def detect_fake_mode(inputs: Any = None) -> FakeTensorMode | CppFakeTensorMode | None:
     """
     Attempts to "detect" what the current fake mode is.  If there is one ambiently
     available from TracingContext, we preferentially use that.  Otherwise, we
     heuristically detect the fake mode via the following sources, in order of
     priority:
 
-        - Currently active fake mode on stack
+        - Currently active fake mode, Python or C++
         - Fake mode associated with passed in tensors (inputs does not
           have to be flattened)
+
+    The result can be a CppFakeTensorMode; see Note [Fake mode lookups and
+    CppFakeTensorMode] in torch/_subclasses/fake_tensor.py.
     """
     from torch._subclasses.fake_tensor import (
-        FakeTensor,
-        FakeTensorMode,
         get_plain_tensors,
         is_fake_tensor,
         maybe_get_fake_mode,
@@ -1555,11 +1646,8 @@ def detect_fake_mode(inputs: Any = None) -> FakeTensorMode | None:
 
     fake_modes = []
 
-    from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
-
-    for i, m in enumerate(reversed(_get_current_dispatch_mode_stack())):
-        if isinstance(m, FakeTensorMode):
-            fake_modes.append((m, "active fake mode", i))
+    if (m := active_fake_mode()) is not None:
+        fake_modes.append((m, "active fake mode", 0))
 
     flat_inputs = pytree.tree_leaves(inputs)
     for i, flat_input in enumerate(flat_inputs):
@@ -1568,11 +1656,7 @@ def detect_fake_mode(inputs: Any = None) -> FakeTensorMode | None:
         if is_traceable_wrapper_subclass(flat_input):
             out: list[torch.Tensor | int | torch.SymInt] = []
             get_plain_tensors(flat_input, out=out)  # type: ignore[arg-type]
-            fake_tensors: list[FakeTensor] = [
-                x
-                for x in out
-                if isinstance(x, FakeTensor)  # noqa: ISINSTANCE_FAKE_TENSOR
-            ]
+            fake_tensors = [x for x in out if is_fake_tensor(x)]
             fake_modes.extend(
                 [
                     (maybe_get_fake_mode(tensor), f"subclass input {i}", ix)
@@ -1595,16 +1679,13 @@ def detect_fake_mode(inputs: Any = None) -> FakeTensorMode | None:
         return None
 
 
-def active_fake_mode() -> FakeTensorMode | None:
+def active_fake_mode() -> FakeTensorMode | CppFakeTensorMode | None:
     """
-    Inspects the dispatch mode stack for an active fake mode and returns it.
-    Returns None if no fake mode is active.
+    Returns the active fake mode, or None if no fake mode is active. It can be
+    a CppFakeTensorMode; see Note [Fake mode lookups and CppFakeTensorMode] in
+    torch/_subclasses/fake_tensor.py.
     """
-    from torch._subclasses.fake_tensor import FakeTensorMode
-    from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
-
-    for _, m in enumerate(reversed(_get_current_dispatch_mode_stack())):
-        if isinstance(m, FakeTensorMode):
-            return m
-
-    return None
+    # A FakeTensorMode is an infra mode, so it can only be in the FAKE slot;
+    # _get_dispatch_mode(FAKE) falls back to an installed C++ mode's
+    # CppFakeTensorMode when that slot is empty.
+    return torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE)

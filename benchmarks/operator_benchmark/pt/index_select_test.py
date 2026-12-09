@@ -58,5 +58,32 @@ op_bench.generate_pt_test(
 )
 
 
+# 1-D index_select on CUDA at a fleet shape; it runs as a gather.
+index_select_configs_1d = op_bench.config_list(
+    attr_names=["numel", "num_indices"],
+    attrs=[
+        [3456001, 3456000],
+    ],
+    cross_product_configs={"device": ["cuda"], "dtype": [torch.long]},
+    tags=["element_gather"],
+)
+
+
+class IndexSelect1DBenchmark(op_bench.TorchBenchmarkBase):
+    def init(self, numel, num_indices, device, dtype):
+        self.inputs = {
+            "input_one": torch.randint(1000, (numel,), device=device, dtype=dtype),
+            "dim": 0,
+            "index": torch.randint(numel, (num_indices,), device=device),
+        }
+        self.set_module_name("index_select")
+
+    def forward(self, input_one, dim: int, index):
+        return torch.index_select(input_one, dim, index)
+
+
+op_bench.generate_pt_test(index_select_configs_1d, IndexSelect1DBenchmark)
+
+
 if __name__ == "__main__":
     op_bench.benchmark_runner.main()
