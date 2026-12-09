@@ -1583,7 +1583,8 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
         raise AssertionError("expected: isinstance(x, TensorBox)")
     if not (isinstance(sizes, (list, tuple))):
         raise AssertionError("expected: isinstance(sizes, (list, tuple))")
-    sizes = ExpandView._normalize_size(x, tuple(sizes))
+    # Normalize -1 sizes first so mark_reuse computes the real expanded numel.
+    sizes = ExpandView.normalize_size(x, tuple(sizes))
     if tuple(x.get_size()) == tuple(sizes):
         return x
 
@@ -1595,7 +1596,7 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
         # are unbacked, because typically the size will be non-zero.  However,
         # this cannot be done directly as below as we'll choke on the size_hint
         # here
-        #
+
         # batch_invariant skips broadcast reuse: the reuse count grows with a
         # broadcast batch dim, and a realized bf16 producer is rounded while a
         # fused one stays fp32.
@@ -1610,8 +1611,8 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
             # load out of their loop: a reduction over the broadcast dim can, but
             # a pointwise or scatter loop over the expanded size folds that dim
             # into its own index space and so reloads x at every position.
-            # In deterministic modes, preserve the old materialization boundary
-            # since fusing through expanded inputs can change reduction numerics.
+            # Under deterministic mode (without batch_invariant), treat broadcast
+            # reuse as graph fanout because fusing can change reduction numerics.
             expanded_numel = int(
                 V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes))
             )
