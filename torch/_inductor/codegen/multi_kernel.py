@@ -658,9 +658,9 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
         buf.writeline("}, arg_index=arg_index)")
 
 
-def _kept_in_registers(kernel: Any) -> OrderedSet[str]:
-    """The buffers kernel keeps in registers instead of writing them: its
-    removed_buffers or, for a combo kernel, those of its sub-kernels."""
+def _removed_buffers_of(kernel: Any) -> OrderedSet[str]:
+    """The buffers that kernel does not store to memory: its removed_buffers or, for
+    a combo kernel, those of its sub-kernels."""
     from .triton_combo_kernel import ComboKernel
 
     if isinstance(kernel, ComboKernel):
@@ -697,13 +697,13 @@ class ConditionalMultiKernel(MultiKernelBase):
         # allocated before the `if`. A choice that does store one of them allocates it
         # in its branch, right before its launch, and frees it right after.
         removed = self.removed_buffers
-        self.branch_buffers = [removed - _kept_in_registers(k) for k in self.kernels]
+        self.branch_buffers = [removed - _removed_buffers_of(k) for k in self.kernels]
 
     @property
     def removed_buffers(self):
         # Buffers not allocated before the `if`: those that some choice does not store
         # to memory.
-        return OrderedSet[str]().union(*(_kept_in_registers(k) for k in self.kernels))
+        return OrderedSet[str]().union(*(_removed_buffers_of(k) for k in self.kernels))
 
     @property
     def kernel_name(self) -> str:
