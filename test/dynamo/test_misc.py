@@ -12739,7 +12739,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             a = ("🔥🔥🔥" +
                 + "🔥🔥") + b
 
-        from torch._dynamo.utils import get_instruction_source_311
+        from torch._dynamo._source_range_format import get_instruction_source_311
 
         if sys.version_info >= (3, 12):
             # Offsets changed in 3.12, e.g. due to removal of PRECALL inst

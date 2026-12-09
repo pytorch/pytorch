@@ -7,8 +7,10 @@ import struct
 import unittest
 
 import torch
+from torch._inductor.utils import run_and_get_code
 from torch._prims_common import _packed_shell_float_dtypes, _uncastable_shell_dtypes
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
@@ -1003,7 +1005,8 @@ tensor([[[ 0,  1,  2],
         b = self._random(3, 132, 264, device=device)
         check(b)
         check(b[:, :128, 4:260])
-        check(b, 2, 0, 1)
+        # the row slice keeps TensorIterator from merging the 3 and 128 dims
+        check(b[:, :128], 2, 0, 1)
         check(self._random(132, 3, 264, device=device).transpose(0, 1))
         check(self._random(2, 2, 136, 400, device=device)[:, 1])
         # a transposed destination
@@ -1015,6 +1018,9 @@ tensor([[[ 0,  1,  2],
         # large enough to skip the CPU memset fast path
         for shape in ((4, 8), (1024, 1024)):
             x = torch.zeros(shape, dtype=self.dtype, device=device)
+            self.assertEqual(x.view(torch.uint8).count_nonzero().item(), 0)
+            # zero_ on nonzero data, since fresh memory is often already zero
+            x = self._random(*shape, device=device).zero_()
             self.assertEqual(x.view(torch.uint8).count_nonzero().item(), 0)
         x = self._random(64, 32, device=device)
         x_ref = _as_bytes(x).clone()
@@ -1064,6 +1070,32 @@ tensor([[[ 0,  1,  2],
             fullgraph=True,
         )
         self.assertEqual(fn(x), x[:, 8:].contiguous().view(torch.uint8))
+
+    @unittest.skipIf(IS_WINDOWS, "torch.compile not supported on Windows yet")
+    def test_compile_inductor_falls_back(self, device):
+        # Inductor has no type for the 3-byte element: views stay in the graph
+        # and every other op runs as an ATen fallback instead of failing codegen.
+        x = self._random(8, 16, device=device)
+
+        def fn(t):
+            return (
+                t.clone(),
+                torch.cat([t, t]),
+                t.t().contiguous(),
+                t[:, 4:12],
+                t.unfold(1, 4, 4),
+                t[:, :8].reshape(16, 4),
+            )
+
+        for dynamic in (False, True):
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+            out, (code,) = run_and_get_code(compiled, x)
+            for got, want in zip(out, fn(x), strict=True):
+                self.assertEqual(_as_bytes(got), _as_bytes(want))
+            # views run in ATen too, since some lower to copy kernels
+            FileCheck().check("aten.unfold.default").run(code)
+            FileCheck().check_not("@triton.jit").check_not("cpp_fused").run(code)
 
     def test_save_load(self, device):
         x = self._random(4, 8, device=device)[:, 2:6]
@@ -1375,31 +1407,59 @@ torch.cuda.synchronize(x.device)
         error = stderr.decode(errors="replace")
         self.assertTrue(has_device_side_assert(error), error)
 
-    @onlyCPU
+    @unittest.skipIf(IS_WINDOWS, "torch.compile not supported on Windows yet")
     @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
     def test_compile_movement(self, device, dtype):
-        # gather lowers to an ATen fallback; flip, roll and index_select skip
-        # Inductor's decompositions for these dtypes.
-        x = self._random(dtype, 3, device=device)
+        x = self._random(dtype, 4, 8, device=device)
+        y = self._random(dtype, 4, 8, device=device)
         index = torch.tensor([1, 0], device=device)
+        cond = torch.tensor([[True], [False], [True], [False]], device=device)
 
-        @torch.compile(fullgraph=True)
-        def move(x, index):
+        def move(x, y, index, cond):
+            z = x.clone()
+            z[1:3] = y[:2]  # slice_scatter
+            z[0] = y[2]  # select_scatter
             return (
-                x.gather(0, index),
+                z,
+                x.gather(0, index.unsqueeze(1).expand(2, 8)),
                 x.flip(0),
-                x.roll(1),
+                x.roll(1, 0),
                 x.index_select(0, index),
+                x[index],
+                x.repeat(2, 1),
+                torch.cat([x, y]),
+                x.t().contiguous(),
+                torch.where(cond, x, y),
+                x == y,
             )
 
-        gathered, flipped, rolled, selected = move(x, index)
-        x_bytes = _as_bytes(x)
-        self.assertEqual(_as_bytes(gathered), x_bytes[index])
-        self.assertEqual(_as_bytes(flipped), x_bytes.flip(0))
-        self.assertEqual(_as_bytes(rolled), x_bytes.roll(1, 0))
-        self.assertEqual(_as_bytes(selected), x_bytes[index])
+        torch._dynamo.reset()
+        compiled = torch.compile(move, fullgraph=True)
+        out, codes = run_and_get_code(compiled, x, y, index, cond)
+        for got, want in zip(out, move(x, y, index, cond), strict=True):
+            if want.dtype == torch.bool:
+                self.assertEqual(got, want)
+            else:
+                self.assertEqual(_as_bytes(got), _as_bytes(want))
+        code = "\n".join(codes)
+        if dtype == torch.float4_e2m1fn_x2 and torch.device(device).type != "cpu":
+            # generated kernels store fp4x2 as uint8, so its data movement fuses
+            FileCheck().check_not("aten.cat.default").run(code)
+        else:
+            # no generated-kernel type: every op on the data runs in ATen (roll
+            # may still generate an int64 index kernel)
+            FileCheck().check("aten.cat.default").run(code)
 
-    @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
+        def write(x, y):
+            x[1:3] = y[:2]
+
+        expected = x.clone()
+        write(expected, y)
+        torch.compile(write, fullgraph=True)(x, y)
+        self.assertEqual(_as_bytes(x), _as_bytes(expected))
+
+    # fp4x2 has 1-byte elements, so it has no bytes to mix
+    @dtypes(torch.float6_e2m3fn_x4)
     def test_duplicate_indices_write_whole_elements(self, device, dtype):
         # Colliding writes pick one source element; they must not mix its bytes.
         # The CPU index_put_ kernel writes in parallel without ordering, so its

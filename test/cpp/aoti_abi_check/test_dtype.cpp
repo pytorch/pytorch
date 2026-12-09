@@ -135,6 +135,7 @@ TEST(TestDtype, TestFloat6) {
   static_assert(sizeof(torch::headeronly::Float6_e2m3fn_x4) == 3);
   torch::headeronly::Float6_e2m3fn_x4 a(0x81, 0x30, 0x10);
   ASSERT_EQ(a, torch::headeronly::Float6_e2m3fn_x4(0x81, 0x30, 0x10));
+  ASSERT_NE(a, torch::headeronly::Float6_e2m3fn_x4(0x81, 0x30, 0x11));
 }
 
 TEST(TestDtype, TestHalf) {
