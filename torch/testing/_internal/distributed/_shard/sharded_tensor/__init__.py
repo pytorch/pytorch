@@ -24,7 +24,22 @@ class ShardedTensorTestBase(MultiProcessTestCase):
     def backend(self, device) -> str:
         return dist.get_default_backend_for_device(device)
 
-    def init_pg(self, backend="nccl"):
+    def init_pg(self, backend=None):
+        # Resolve the backend from the instantiated device type unless the caller
+        # passed one explicitly. Callers without a device_type (legacy tests used
+        # to call self.init_pg() directly) keep the historical nccl default.
+        if backend is None:
+            device_type = getattr(self, "device_type", None)
+            if device_type is None:
+                backend = "nccl"
+            else:
+                try:
+                    backend = self.backend(device_type)
+                except ValueError:
+                    raise RuntimeError(
+                        f"No default backend for device {device_type}!"
+                    ) from None
+
         # Ask the distributed framework rather than matching a fixed list, so a
         # backend registered by an out-of-tree device is accepted the same way
         # the built-in ones are.
@@ -71,7 +86,7 @@ class ShardedTensorTestBase(MultiProcessTestCase):
             rpc_backend_options=rpc_backend_options,
         )
 
-    def init_comms(self, init_rpc=True, backend="nccl"):
+    def init_comms(self, init_rpc=True, backend=None):
         if init_rpc:
             self.init_rpc()
         self.init_pg(backend=backend)
@@ -105,7 +120,7 @@ class ShardedTensorTestBase(MultiProcessTestCase):
 
 
 # wrapper to initialize comms (processgroup + rpc)
-def with_comms(func=None, init_rpc=True, backend="nccl"):
+def with_comms(func=None, init_rpc=True, backend=None):
     if func is None:
         return partial(
             with_comms,
@@ -116,18 +131,18 @@ def with_comms(func=None, init_rpc=True, backend="nccl"):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         device_type = getattr(self, "device_type", None)
-        # Avoid shadowing the outer backend parameter used by legacy callers.
         backend_name = backend
-        # A device can be registered without a default c10d backend; skip the
-        # variant instead of failing while resolving the backend in init_pg.
+        # For a per-device variant an explicit backend wins; otherwise resolve the
+        # variant's default backend. Callers without a device_type keep the
+        # backend they passed, which is their admission contract.
         if device_type is not None:
-            try:
-                backend_name = self.backend(device_type)
-            except ValueError:
-                sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
+            if backend_name is None:
+                try:
+                    backend_name = self.backend(device_type)
+                except ValueError:
+                    sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
             # The mapped backend may also be missing from this build. Check it here
-            # rather than in init_pg so the variant is skipped; callers without a
-            # device_type keep init_pg's error, which is their admission contract.
+            # rather than in init_pg so the variant is skipped.
             if not dist.is_backend_available(backend_name):
                 sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
         if backend_name != dist.Backend.GLOO:
