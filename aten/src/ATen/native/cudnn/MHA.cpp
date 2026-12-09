@@ -232,22 +232,40 @@ void check_cudnn_sdpa_decode(int64_t s_q) {
       "cuDNN SDPA decode is disabled for cuDNN versions 9.19-9.25.0 (except 9.24.1) on SM 10.x and 11.x.");
 }
 
-// Whether we will use ragged offsets in the dense (non-nested) path
-// to avoid recompilation
-bool use_ragged_in_dense(
+bool forced_cudnn_sdpa_bucketing_enabled(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const std::optional<Tensor>& attn_bias,
+    bool is_backward) {
+  static const bool enabled =
+      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
+  if (!enabled || q.numel() == 0) {
+    return false;
+  }
+  TORCH_WARN_ONCE(
+      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
+      "Please report any issues to https://github.com/pytorch/pytorch/issues.");
+  static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  const auto major = at::cuda::getCurrentDeviceProperties()->major;
+  // SM8x and SM12x backward cannot consume packed LSE.
+  if ((is_backward && (major == 8 || major == 12)) ||
+      (major == 8 && version < 91801) ||
+      (version < 90600 && (q.size(1) != k.size(1) || q.size(1) != v.size(1)))) {
+    return false;
+  }
+  // Ragged FP32 bias can fault at execution on SM10x and SM11x.
+  return !(
+      (major == 10 || major == 11) && attn_bias &&
+      attn_bias->scalar_type() == kFloat);
+}
+
+bool can_force_cudnn_sdpa_bucketing(
     const Tensor& q,
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
     double dropout_probability) {
-  static bool flag =
-      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
-  if (!flag) {
-    return flag;
-  }
-  TORCH_WARN_ONCE(
-      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
-      "Please report any issues to https://github.com/pytorch/pytorch/issues.");
   if (dropout_probability != 0.0) {
     TORCH_WARN_ONCE(
         "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 does not support dropout. "
@@ -1769,7 +1787,10 @@ void run_cudnn_SDP_fprop(
     // q is passed to us in BHSD dim order
     alloc_with_matching_layout(q, o, {b, h, s_q, d_v});
   }
-  bool use_ragged = use_ragged_in_dense(q, k, v, o, dropout_probability);
+  const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
+      q, k, v, attn_bias_input, /*is_backward=*/false);
+  bool use_ragged = force_bucket &&
+      can_force_cudnn_sdpa_bucketing(q, k, v, o, dropout_probability);
   std::optional<CudnnSDPABiasLayout> bias_layout;
   if (use_ragged) {
     bias_layout.emplace(attn_bias_input, q, k, return_softmaxstats);
@@ -2173,7 +2194,10 @@ void run_cudnn_SDP_bprop(
     _dropoutoffset = dropoutoffset.to(kLong);
   }
 
-  bool use_ragged = use_ragged_in_dense(q, k, v, o, dropout_probability);
+  const bool force_bucket = forced_cudnn_sdpa_bucketing_enabled(
+      q, k, v, attn_bias_input, /*is_backward=*/true);
+  bool use_ragged = force_bucket &&
+      can_force_cudnn_sdpa_bucketing(q, k, v, o, dropout_probability);
   std::optional<CudnnSDPABiasLayout> bias_layout;
   if (use_ragged) {
     bias_layout.emplace(attn_bias_input, q, k, true);

@@ -13,7 +13,10 @@ import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn.attention import sdpa_kernel, SDPBackend
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_CUDNN_ATTENTION
+from torch.testing._internal.common_cuda import (
+    IS_SM90,
+    PLATFORM_SUPPORTS_CUDNN_ATTENTION,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -34,9 +37,20 @@ def _child_env(**overrides):
     return env
 
 
+RAGGED_TESTS_SUPPORTED = (
+    PLATFORM_SUPPORTS_CUDNN_ATTENTION
+    and IS_SM90
+    and torch.backends.cudnn.version() >= 92500
+)
+RAGGED_TESTS_SKIP_REASON = (
+    "cuDNN SDPA ragged plan coverage requires SM90 and cuDNN 9.25+"
+)
+
+
 def force_ragged_in_subprocess(fn=None, *, cache_debug=False):
     if fn is None:
         return functools.partial(force_ragged_in_subprocess, cache_debug=cache_debug)
+
     @functools.wraps(fn)
     def wrapped(self, *args, **kwargs):
         if os.environ.get("PYTORCH_CUDNN_SDPA_TEST_CHILD") == "1":
@@ -84,6 +98,13 @@ class TestCudnnSDPA(TestCase):
     @parametrize("sq", [1, 129])
     @force_ragged_in_subprocess(cache_debug=True)
     def test_packed_forward_backward(self, device, dtype, training, gqa, sq):
+        major, _ = torch.cuda.get_device_capability(device)
+        cudnn_version = torch.backends.cudnn.version()
+        dense_backward = training and major in (8, 12)
+        if cudnn_version < 91801:
+            self.skipTest("packed cuDNN SDPA coverage requires cuDNN 9.18.1+")
+        if training and not dense_backward and not RAGGED_TESTS_SUPPORTED:
+            self.skipTest(RAGGED_TESTS_SKIP_REASON)
         if sq == 1:
             self.check_decode_support(device)
 
@@ -97,7 +118,7 @@ class TestCudnnSDPA(TestCase):
             lengths = ((1, 257), (2, 258), (1, 259))
         else:
             lengths = ((1, 300), (1, 301)) if decode else ((sq, 257), (sq, 258))
-        value_dims = (64, 128) if decode else (128,)
+        value_dims = (64, 128) if decode else (64,) if dense_backward else (128,)
         with warnings.catch_warnings(record=True) as recorded:
             warnings.simplefilter("always")
             for value_dim in value_dims:
@@ -138,20 +159,26 @@ class TestCudnnSDPA(TestCase):
                                 atol=backward_tol,
                                 rtol=backward_tol,
                             )
+        messages = [
+            str(w.message) for w in recorded if "cuDNN SDPA cache:" in str(w.message)
+        ]
+        if dense_backward:
+            backward_messages = [m for m in messages if "direction=backward" in m]
+            self.assertTrue(backward_messages, messages)
+            self.assertTrue(all("mode=dense" in m for m in backward_messages), messages)
+            return
         expected_counts = (
             "size=2 hits=2 misses=2"
             if decode
             else "size=2 hits=1 misses=2"
-            if gqa and sq == 1 and training and torch.backends.cudnn.version() >= 92700
+            if gqa and sq == 1 and training and cudnn_version >= 92700
             else f"size=1 hits={len(lengths) - 1} misses=1"
         )
-        messages = [str(w.message) for w in recorded]
         for direction in ("forward", "backward") if training else ("forward",):
             self.assertTrue(
                 any(
                     expected_counts in message
-                    and f"direction={direction}" in message
-                    and "mode=ragged" in message
+                    and f"direction={direction} mode=ragged" in message
                     for message in messages
                 ),
                 messages,
@@ -183,6 +210,7 @@ class TestCudnnSDPA(TestCase):
 
     @parametrize("heads", [1, 4])
     @parametrize("sq", [1, 129])
+    @unittest.skipUnless(RAGGED_TESTS_SUPPORTED, RAGGED_TESTS_SKIP_REASON)
     @force_ragged_in_subprocess(cache_debug=True)
     def test_lse_meta_layout(self, device, heads, sq):
         if sq == 1:
@@ -233,6 +261,7 @@ class TestCudnnSDPA(TestCase):
             self.assertEqual(tensor.grad.float().cpu(), ref.grad, atol=0.01, rtol=0.01)
 
     @unittest.skipUnless(HAS_CUDA_AND_TRITON, "CUDA Triton required")
+    @unittest.skipUnless(RAGGED_TESTS_SUPPORTED, RAGGED_TESTS_SKIP_REASON)
     @force_ragged_in_subprocess(cache_debug=True)
     def test_compiled_training(self, device):
         import torch.nn.functional as F
@@ -280,6 +309,7 @@ class TestCudnnSDPA(TestCase):
 
     @parametrize("gqa", [False, True])
     @parametrize("training", [False, True])
+    @unittest.skipUnless(RAGGED_TESTS_SUPPORTED, RAGGED_TESTS_SKIP_REASON)
     @force_ragged_in_subprocess(cache_debug=True)
     def test_bucket_cache_reuse(self, device, training, gqa):
         import torch.nn.functional as F
@@ -371,6 +401,7 @@ class TestCudnnSDPA(TestCase):
                 )
 
     @parametrize("kind", ["bias", "key_padding"])
+    @unittest.skipUnless(RAGGED_TESTS_SUPPORTED, RAGGED_TESTS_SKIP_REASON)
     @force_ragged_in_subprocess(cache_debug=True)
     def test_mask_layout_cache_reuse(self, device, kind):
         import torch.nn.functional as F
