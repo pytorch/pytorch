@@ -12,6 +12,7 @@
 #include <c10/util/accumulate.h>
 #include <c10/util/Exception.h>
 #include <ATen/native/cuda/Loops.cuh>
+#include <ATen/ops/from_blob.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -35,25 +36,41 @@
 namespace at::native {
 
 Tensor& zero_cuda_(Tensor& self) {
+  const bool capturing =
+      at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None;
 #if defined(USE_ROCM) && ROCM_VERSION >= 70000 && ROCM_VERSION < 70100
   // hipMemsetAsync recorded into a HIP graph leaves stale bytes on ROCm
   // [7.0.0, 7.1.0) (runtime bug, fixed in ROCm/clr 3038c4c3). The bug needs
   // an active stream capture, so the memset fast path stays sound whenever
   // no capture is underway; only a captured zero_ must take the fill_
   // kernel.
-  const bool memset_safe =
-      at::cuda::currentStreamCaptureStatus() == at::cuda::CaptureStatus::None;
+  const bool memset_safe = !capturing;
+  constexpr int64_t kCapturedMemsetMinBytes = 0;
 #else
-  constexpr bool memset_safe = true;
+  const bool memset_safe = true;
+  // Inside a CUDA graph, a small memset becomes a memset node, which replays
+  // slower than a small kernel node and breaks the launch pipelining of the
+  // kernels around it (GB300, Linux: ~4.5-6.4 us vs ~0.8-3.2 us per node up
+  // to 4 KiB). From ~5 KiB to 64 KiB both cost about the same, and for large
+  // buffers the memset node is much faster, so it is kept from 8 KiB up; this
+  // matches the default threshold of torch.cuda.graphs.rewrite_small_memsets.
+  constexpr int64_t kCapturedMemsetMinBytes = 8192;
 #endif
   if (memset_safe) {
     void* const ptr = self.mutable_data_ptr();
     if (ptr != nullptr && self.is_non_overlapping_and_dense()) {
+      const int64_t nbytes =
+          self.numel() * static_cast<int64_t>(self.dtype().itemsize());
+      if (capturing && nbytes < kCapturedMemsetMinBytes) {
+        // Zero the same bytes the memset would, with the fill_ kernel on a
+        // uint8 view of the tensor's memory. A byte fill exists for every
+        // dtype, including those without a fill_ kernel of their own (bits*,
+        // float4_e2m1fn_x2, int1-int7, uint1-uint7).
+        at::from_blob(ptr, {nbytes}, self.options().dtype(kByte)).fill_(0);
+        return self;
+      }
       AT_CUDA_CHECK(cudaMemsetAsync(
-          ptr,
-          0,
-          self.numel() * self.dtype().itemsize(),
-          at::cuda::getCurrentCUDAStream(self.device().index())));
+          ptr, 0, nbytes, at::cuda::getCurrentCUDAStream(self.device().index())));
       return self;
     }
   }

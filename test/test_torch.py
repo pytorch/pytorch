@@ -8398,6 +8398,59 @@ class TestTorchCUDA(TestCase):
             self.assertEqual(base.count_nonzero().item(), 0)
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @unittest.skipIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
+    @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
+    def test_zero_captured_small_uses_fill_kernel(self, device):
+        # Inside a CUDA graph, small dense zero_ records a byte fill kernel instead of
+        # a memset node, for every dtype (also those without a fill_ kernel of their
+        # own); buffers of 8 KiB and more keep the memset.
+        small = torch.ones(152, device=device)  # 608 B
+        large = torch.ones(1 << 18, device=device)  # 1 MiB
+        raw_packed = torch.ones(4096, dtype=torch.uint8, device=device)
+        packed = raw_packed.view(torch.float4_e2m1fn_x2)  # no fill_ kernel
+        raw_sub = torch.ones(4096, dtype=torch.uint8, device=device)
+        sub = raw_sub.view(torch.uint4)  # no fill_ kernel
+        raw_big = torch.ones(1 << 20, dtype=torch.uint8, device=device)
+        big_packed = raw_big.view(torch.float4_e2m1fn_x2)
+        # 1 KiB slice at a 3-byte offset of a larger buffer: only the slice is zeroed
+        backing = torch.ones(1030, dtype=torch.uint8, device=device)
+        sliced = backing[3:1027]
+
+        def capture(t):
+            graph = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                t.zero_()
+                with torch.cuda.graph(graph):
+                    t.zero_()
+            torch.cuda.current_stream().wait_stream(stream)
+            return graph
+
+        cases = (
+            (small, small, False),
+            (large, large, True),
+            (packed, raw_packed, False),
+            (sub, raw_sub, False),
+            (big_packed, raw_big, True),
+            (sliced, sliced, False),
+        )
+        for t, storage, expect_memset in cases:
+            graph = capture(t)
+            backing.fill_(1)
+            storage.fill_(1)
+            torch.cuda.synchronize()
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                graph.replay()
+                torch.cuda.synchronize()
+            self.assertEqual(storage.count_nonzero().item(), 0)
+            names = [e.name for e in prof.events()]
+            self.assertEqual(any("Memset" in n for n in names), expect_memset, names)
+        # the bytes around the slice are untouched
+        self.assertEqual(backing[:3], torch.ones_like(backing[:3]))
+        self.assertEqual(backing[1027:], torch.ones_like(backing[1027:]))
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
     @dtypes(torch.bfloat16, torch.half)
     def test_reduced_type_float_copy_emits_vectorized_kernel(self, device, dtype):
         src = make_tensor((1024, 1024), dtype=dtype, device=device)
