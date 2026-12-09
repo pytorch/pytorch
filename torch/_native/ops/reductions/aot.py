@@ -83,20 +83,19 @@ def _ti_geometry(self, dim, style):
     return (N, M, rows.stride(0) if M > 1 else N)
 
 
-def _geometry_cpp(style):
-    """The reduced-axis mask, then _naot_reduction_ti's row view."""
+def _geometry_cpp(style, output):
+    """The reduced-axis mask, then the row view of TensorIterator's reduction."""
     if style == "int":
-        return """
+        mask = """
       if (self.dim() < 1 || self.dim() > 64) return false;
       const uint64_t red_mask = uint64_t{1} << c10::maybe_wrap_dim(dim, self.dim());
-      int64_t N = 0, M = 0, pitch = 0;
-      if (!_naot_reduction_ti(self, red_mask, N, M, pitch)) return false;
     """
-    dims = "dim" if style == "list" else "*dim"
-    reduce_all = (
-        "dim.empty()" if style == "list" else "!dim.has_value() || dim->empty()"
-    )
-    return f"""
+    else:
+        dims = "dim" if style == "list" else "*dim"
+        reduce_all = (
+            "dim.empty()" if style == "list" else "!dim.has_value() || dim->empty()"
+        )
+        mask = f"""
       if (self.dim() < 1 || self.dim() > 64) return false;
       uint64_t red_mask = 0;
       if ({reduce_all}) {{
@@ -108,9 +107,24 @@ def _geometry_cpp(style):
           red_mask |= bit;
         }}
       }}
-      int64_t N = 0, M = 0, pitch = 0;
-      if (!_naot_reduction_ti(self, red_mask, N, M, pitch)) return false;
     """
+    # The iterator's output has the reduced dims set to one: the (contiguous) out viewed
+    # that way, or, in covers_<op> before outputs exist, a probe like kernel_general._probe.
+    if output:
+        probe = "out.view(keep)"
+    else:
+        probe = "out.has_value() ? out->view(keep) : at::empty(keep, self.options())"
+    return (
+        mask
+        + f"""
+      at::DimVector keep(self.sizes().begin(), self.sizes().end());
+      for (int64_t i = 0; i < self.dim(); ++i) {{
+        if ((red_mask >> i) & 1) keep[i] = 1;
+      }}
+      int64_t N = 0, M = 0, pitch = 0;
+      if (!_naot_reduction_ti(self, {probe}, N, M, pitch)) return false;
+    """
+    )
 
 
 def _classifier_cpp(output):
@@ -345,7 +359,7 @@ inline bool _naot_reduction_env_enabled(const char* name) {
       if (self.dim() < 1) return false;
       if (reinterpret_cast<uintptr_t>(self.const_data_ptr()) % 16 != 0) return false;
       {out}
-      {_geometry_cpp(self._dim_style)}
+      {_geometry_cpp(self._dim_style, output)}
       {_classifier_cpp(output)}
     """
 
@@ -403,53 +417,39 @@ inline bool _naot_reduction_env_enabled(const char* name) {
     """
 
 
-# TensorIterator's coalescing for one input and a contiguous output, without building an
-# iterator (covers runs before outputs exist): reduced dims merge into one run in stride
-# order and kept dims in logical (= output) order, at a pitch of at least N. Python's covered_axes
-# uses the real iterator (kernel_general._ti_rows); the AOT traits have no indices, so
-# reduced axes may merge in any order.
+# The row view of TensorIterator's reduction, as kernel_general._ti_pairs and _ti_rows
+# read it in Python: one unit-stride reduced run and at most one kept run at a pitch of
+# at least N. The AOT traits have no indices, so the reduced axes may merge in any order.
 _TI_HELPER_CPP = """
-inline bool _naot_reduction_ti(const at::Tensor& self, uint64_t red_mask,
+inline bool _naot_reduction_ti(const at::Tensor& self, const at::Tensor& out,
                                int64_t& N, int64_t& M, int64_t& pitch) {
-  const int64_t nd = self.dim();
-  const auto sizes = self.sizes();
-  const auto strides = self.strides();
-  int64_t rs[64], rt[64];
-  int nr = 0;
-  for (int64_t i = 0; i < nd; ++i) {
-    if (((red_mask >> i) & 1) && sizes[i] != 1) {
-      rs[nr] = sizes[i];
-      rt[nr] = strides[i];
-      ++nr;
-    }
-  }
-  for (int i = 1; i < nr; ++i) {
-    for (int j = i; j > 0 && rt[j] < rt[j - 1]; --j) {
-      std::swap(rs[j], rs[j - 1]);
-      std::swap(rt[j], rt[j - 1]);
-    }
-  }
-  N = 1;
-  for (int i = 0; i < nr; ++i) {
-    if (rt[i] != N) return false;
-    N *= rs[i];
-  }
-  M = 1;
-  pitch = 0;
-  bool kept = false;
-  for (int64_t i = nd - 1; i >= 0; --i) {
-    if (((red_mask >> i) & 1) || sizes[i] == 1) continue;
-    if (!kept) {
-      M = sizes[i];
-      pitch = strides[i];
-      kept = true;
-    } else if (strides[i] == M * pitch) {
-      M *= sizes[i];
+  auto iter = at::TensorIteratorConfig()
+                  .set_check_mem_overlap(false)
+                  .check_all_same_dtype(false)
+                  .add_output(out)
+                  .add_const_input(self)
+                  .resize_outputs(false)
+                  .is_reduction(true)
+                  .build();
+  const int64_t itemsize = self.element_size();
+  const auto out_strides = iter.strides(0);
+  const auto in_strides = iter.strides(1);
+  int reduced = 0, kept = 0;
+  for (int d = 0; d < iter.ndim(); ++d) {
+    if (out_strides[d] == 0) {
+      if (++reduced > 1 || in_strides[d] != itemsize) return false;
+      N = iter.shape()[d];
     } else {
-      return false;
+      if (++kept > 1) return false;
+      M = iter.shape()[d];
+      pitch = in_strides[d] / itemsize;
     }
   }
-  if (!kept) pitch = N;
+  if (reduced != 1) return false;
+  if (kept == 0) {
+    M = 1;
+    pitch = N;
+  }
   return pitch >= N;  // overlapping (e.g. expanded) rows decline, as in _ti_rows
 }
 """
