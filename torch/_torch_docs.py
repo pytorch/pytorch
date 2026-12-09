@@ -5358,7 +5358,7 @@ be of type ``torch.uint64``. The elements of ``input`` are upcasted to their
 64 bit float / integer equivalent and bitcasted to ``torch.uint64`` before
 reduction via xor.
 
-For sparse COO tensors on CPU, CUDA, and XPU, the operation reduces all
+For sparse COO tensors on CPU and CUDA, the operation reduces all
 dimensions by hashing the coalesced stored values without densifying. Duplicate
 coordinates are summed before hashing. Implicit zeros and coordinate positions
 do not contribute to the XOR digest. Densifying can change the hash if a

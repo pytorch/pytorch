@@ -101,7 +101,7 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
     return result
 
 class TestReductionsDevice(TestCase):
-    @onlyOn(["cpu", "cuda", "xpu"])
+    @onlyOn(["cpu", "cuda"])
     def test_hash_tensor_sparse_coo(self, device):
         indices = torch.tensor([[3, 1, 3]], device=device)
         values = torch.tensor([[2.0, 3.0], [4.0, 7.0], [1.0, -1.0]], device=device)
@@ -122,7 +122,7 @@ class TestReductionsDevice(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Expected out dtype to be uint64"):
             torch.hash_tensor(sparse, out=out.to(torch.int64))
 
-    @onlyOn(["cpu", "cuda", "xpu"])
+    @onlyOn(["cpu", "cuda"])
     def test_hash_tensor_sparse_coo_large_shape(self, device):
         indices = torch.tensor([[0, (1 << 40) - 1]], device=device)
         values = torch.tensor([1.5, -2.0], device=device)
@@ -135,7 +135,15 @@ class TestReductionsDevice(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unknown hash_tensor mode"):
             torch.hash_tensor(empty, mode=1)
 
-    @onlyOn(["cpu", "cuda", "xpu"])
+    @onlyOn(["cpu", "cuda"])
+    @dtypes(torch.float16, torch.bfloat16, torch.int32, torch.bool)
+    def test_hash_tensor_sparse_coo_dtypes(self, device, dtype):
+        dense = torch.tensor([1, 0, 2], device=device, dtype=dtype)
+        self.assertEqual(
+            torch.hash_tensor(dense.to_sparse()), torch.hash_tensor(dense)
+        )
+
+    @onlyOn(["cpu", "cuda"])
     def test_hash_tensor_sparse_coo_scalar(self, device):
         dense = torch.tensor(3.0, device=device)
         sparse = dense.to_sparse()
