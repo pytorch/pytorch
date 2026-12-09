@@ -2764,43 +2764,43 @@ class CachingAutotuner(KernelInterface):
             )
 
         from torch._inductor.async_compile import AsyncCompile, get_compile_threads
+        from torch.compiler._no_compile import is_compilation_forbidden
 
         # Compile the candidates in the subprocess workers, which load the kernel's own
         # module (self.filename). Their binary matches ours only if this def is in that
         # file: Triton's cache key has the def's line, and a wrapper run as a script
         # defines its own copy of the kernel. Otherwise coordesc compiles in this process.
         kernel_path = self.fn.fn.__code__.co_filename
-        precompile_configs: Callable[[list[Config]], None] | None = None
-        precompile_batch_size = None
+        compile_ahead: Callable[[list[Config]], None] | None = None
+        compile_ahead_batch_size = None
         if (
             kernel_path == self.filename
-            # With thread workers, compile here. Check it before use_process_pool(),
-            # which starts the process pool.
+            and not is_compilation_forbidden()
             and not AsyncCompile.should_use_thread_workers()
-            and AsyncCompile.use_process_pool()
+            and AsyncCompile.is_process_pool_ready()
         ):
             # After the pool breaks, the rest of this tuning compiles in this process.
             workers_usable = True
 
-            def precompile_in_workers(configs: list[Config]) -> None:
+            def compile_ahead_in_workers(configs: list[Config]) -> None:
                 nonlocal workers_usable
                 if workers_usable:
-                    workers_usable = self._precompile_configs_in_workers(
+                    workers_usable = self._compile_ahead_in_workers(
                         kernel_path, configs
                     )
 
-            precompile_configs = precompile_in_workers
+            compile_ahead = compile_ahead_in_workers
             # One round of the workers: a larger batch makes this field wait longer
             # for configs that the next fields may never try.
-            precompile_batch_size = get_compile_threads()
+            compile_ahead_batch_size = get_compile_threads()
 
         start_time = time.time_ns()
         best_config = self.coordesc_tuner.autotune(
             benchmark_one_config,
             launcher.config,
             None,
-            precompile_configs=precompile_configs,
-            precompile_batch_size=precompile_batch_size,
+            compile_ahead=compile_ahead,
+            compile_ahead_batch_size=compile_ahead_batch_size,
         )
         coordesc_time_taken_ns = time.time_ns() - start_time
         best_config.found_by_coordesc = True
@@ -2829,7 +2829,7 @@ class CachingAutotuner(KernelInterface):
         log.debug("Function hash %s has best config %s", fn_hash, best_config)
         return winner
 
-    def _precompile_configs_in_workers(
+    def _compile_ahead_in_workers(
         self, kernel_path: str, configs: list[Config]
     ) -> bool:
         """Compile `configs` in parallel in the compile workers, and wait for all.
@@ -2850,6 +2850,7 @@ class CachingAutotuner(KernelInterface):
         pool = AsyncCompile.process_pool()
         futures: list[concurrent.futures.Future[None]] = []
         pool_usable = True
+
         try:
             for config in configs:
                 futures.append(
@@ -2870,6 +2871,7 @@ class CachingAutotuner(KernelInterface):
                 repr(e),
             )
             pool_usable = False
+
         counters["inductor"]["coordesc_tuning_precompile"] += len(futures)
 
         # Wait for every submitted job, so no worker compile overlaps a benchmark.
@@ -2887,7 +2889,9 @@ class CachingAutotuner(KernelInterface):
             except Exception as error:
                 # A failed job only loses its speedup: this process compiles the
                 # config again.
+                counters["inductor"]["coordesc_tuning_precompile_failed"] += 1
                 log.debug("Coordesc compile worker failed on %s: %r", config, error)
+
         return pool_usable
 
     def get_profiler_kwargs(self, stream, launcher):

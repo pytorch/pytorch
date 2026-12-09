@@ -114,6 +114,7 @@ def _prepare_triton_compile_env() -> dict[str, str | None]:
     """
     _set_triton_libdevice_path()
     _set_triton_ptxas_path()
+
     # We want to support changing these env vars after (and while) the
     # process pool is running, so pass them to the subprocess to reset.
     env_vars = [
@@ -496,6 +497,21 @@ class AsyncCompile:
         if not cls._ready_future:
             cls._ready_future = cls.process_pool().submit(cls._get_ready)
         return cls._ready_future.done()
+
+    @classmethod
+    def is_process_pool_ready(cls) -> bool:
+        """Return True if a compile-worker process pool is already running and ready.
+
+        Unlike `use_process_pool()`, never starts a new pool (safe at kernel runtime
+        and after `shutdown_compile_workers()`).
+        """
+        if get_compile_threads() <= 1 or not _process_pool_allowed():
+            return False
+
+        if config.triton.proton_profiling:
+            return False
+
+        return cls._ready_future is not None and cls._ready_future.done()
 
     @classmethod
     def wait_process_pool_ready(cls, timeout: float = 120) -> bool:

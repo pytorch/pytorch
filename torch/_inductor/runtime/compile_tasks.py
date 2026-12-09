@@ -256,6 +256,7 @@ def _worker_compile_triton_config(
     at `kernel_path`. The parent's compile of the same config then loads the binary
     from Triton's disk cache."""
     _apply_triton_worker_env(extra_env)
+
     from torch._inductor import config
     from torch._inductor.compile_worker import watchdog
     from torch._inductor.runtime import triton_helpers, triton_heuristics
@@ -270,7 +271,9 @@ def _worker_compile_triton_config(
             module = _reload_python_module(
                 Path(kernel_path).stem, kernel_path, set_sys_modules=False
             )
+
             watchdog.report_phase(watchdog.Phase.COMPILING)
+
             # Only the binary is kept: the parent's compile of this config runs the
             # post-compile hook and the static launcher check.
             with config.patch(
