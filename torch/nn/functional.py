@@ -7528,6 +7528,9 @@ def quantize_tensor_dual(
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
+          With square scaling, ``qdata`` and ``qdata_reverse`` contain identical
+          values with different strides; the scale tensors retain their respective
+          swizzled layouts.
           For example, for input of shape ``(M, K)`` and the
           ``mxfp8`` format, both quantized tensors have shape ``(M, K)``.
           When ``dim=(0, 1)``, the dim-K result is contiguous; the dim-M result has strides
