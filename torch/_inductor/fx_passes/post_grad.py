@@ -464,7 +464,7 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             GraphTransformObserver(gm, f"pass_pattern_{i}").apply_graph_pass(
                 patterns.apply
             )
-        if config.partitioned_scatter_enabled:
+        if config.partitioned_scatter_enabled or config.partitioned_scatter_hot_row:
             GraphTransformObserver(
                 gm, "partitioned_scatter_optimization"
             ).apply_graph_pass(partitioned_scatter_optimization_pass)

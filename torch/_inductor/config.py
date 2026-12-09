@@ -1616,6 +1616,17 @@ partitioned_scatter_force: bool = (
     os.environ.get("TORCHINDUCTOR_PARTITIONED_SCATTER_FORCE", "0") == "1"
 )
 
+# Apply runtime hot-row pre-aggregation (kernel/hot_row_scatter.py) to 2-D row
+# scatter-adds that partitioned_scatter leaves unrewritten (for example outputs
+# exceeding the memory budget, scatters below partitioned_scatter_min_contention_ratio,
+# or devices where replication is off by default). Probes a small strided sample
+# at runtime with no autotuning or host sync, falling back to flat atomics when
+# skew is low.
+partitioned_scatter_hot_row: bool = (
+    os.environ.get("TORCHINDUCTOR_PARTITIONED_SCATTER_HOT_ROW", "0") == "1"
+)
+partitioned_scatter_hot_row_min_index_size: int = 1 << 16
+
 
 class _collective:
     auto_select: bool = False
