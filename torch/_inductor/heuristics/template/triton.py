@@ -39,6 +39,7 @@ from ...kernel.mm import (
 from ...kernel.mm_plus_mm import mm_plus_mm_template
 from ...kernel_inputs import KernelInputs, MMKernelInputs
 from ...runtime.hints import DeviceProperties
+from ...runtime.runtime_utils import next_power_of_2
 from ...utils import (
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
@@ -49,9 +50,11 @@ from ...utils import (
     get_default_kpack,
     get_num_sms,
     get_tma_workspace_arg,
+    has_free_symbols,
     is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
+    mfma_supported,
     rocm_gfx_arch,
     tdm_descriptor_row_major,
     TMA_DESCRIPTOR_SIZE,
@@ -63,6 +66,7 @@ from ...utils import (
 )
 from ...virtualized import V
 from .gemm import GemmMaxAutotuneTemplateConfigHeuristics
+from .params import DictKernelTemplateParams
 from .triton_addmm import AddMMConfigMixin
 
 
@@ -73,6 +77,7 @@ if TYPE_CHECKING:
 
     from ...ir import IRNode
     from ...utils import _IntLike
+    from .params import KernelTemplateParams
 
 else:
     from torch._inductor.runtime.triton_compat import Config as TritonConfig
@@ -1978,6 +1983,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         self.default_num_stages = get_backend_num_stages()
 
         kpack_choices = [1, 2] if kpack_supported() else [1]
+        nonkdim_choices = [0, 16] if mfma_supported() else [0]
 
         self.mm_configs: list[BaseConfig] = [
             ROCmGemmConfig(
@@ -2056,7 +2062,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             )
             for num_warps in [4, 8]
             for group_m in [4, 8, 16]
-            for matrix_instr_nonkdim in [0, 16]
+            for matrix_instr_nonkdim in nonkdim_choices
             for waves_per_eu in [0, 2]
             for kpack in kpack_choices
         ]
@@ -2157,7 +2163,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK1 in [16, 32, 64]
             for BLOCK2 in [32, 64, 128]
             for w in ([4, 8] if BLOCK1 >= 128 or BLOCK2 >= 128 else [4])
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             if BLOCK2 % BLOCK1 == 0
         ]
 
@@ -2176,7 +2182,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N in [32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
         ]
@@ -2200,7 +2206,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N2 in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
             if BLOCK_N1 % BLOCK_M1 == 0
@@ -2214,9 +2220,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for block_n in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
-            for kpack in [1, 2]
+            for kpack in kpack_choices
         ]
 
     def preprocess_mm_configs(
@@ -3921,6 +3927,13 @@ class ScaledBlackwellTMAConfigMixin(
         return super()._filter_configs(configs)
 
 
+# Size bounds for the small-matrix bmm config, measured on B200 (see PR #207890).
+# Each batch entry moves at most 12 KiB. Below 1 MiB in total, benchmarking cannot
+# reliably tell the template and cuBLAS apart.
+_SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
+_SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
+
+
 # Template-specific heuristic classes using multiple inheritance
 
 
@@ -3936,6 +3949,86 @@ class ScaledBlackwellTMAConfigMixin(
 )
 class CUDAMMTemplateConfigHeuristic(MMTemplateConfigMixin, CUDAConfigHeuristic):
     """Standard MM template heuristic for CUDA"""
+
+    def get_template_configs(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+    ) -> Generator[KernelTemplateParams, None, None]:
+        """
+        Outside max-autotune, with config.bmm_small_template, bmm gets one config
+        sized to small matrices such as [B, 128, 16] @ [B, 16, 8], where cuBLAS
+        reaches only a fraction of memory bandwidth. Default-mode autotuning
+        benchmarks it against aten.
+        """
+        # This overrides get_template_configs because should_run is False outside
+        # max-autotune. Max-autotune, or a subclass whose should_run enables the
+        # stock configs, keeps the stock path.
+        if (
+            op_name != "bmm"
+            or not config.bmm_small_template
+            or config.max_autotune
+            or config.max_autotune_gemm
+            or self.should_run(kernel_inputs)
+        ):
+            yield from super().get_template_configs(kernel_inputs, op_name)
+            return
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
+        # Deterministic mode does not benchmark, and batch invariance forbids picks
+        # that depend on the batch size.
+        if config.deterministic or config.batch_invariant:
+            return
+        cc = DeviceProperties.create(kernel_inputs.device()).cc
+        if cc != 100:
+            log.debug(
+                "bmm_small_template skipped, compute capability %s is not 10.0", cc
+            )
+            return
+        mat1, _ = kernel_inputs.mat1mat2()
+        dtype = mat1.get_dtype()
+        if (
+            dtype not in (torch.float16, torch.bfloat16)
+            or kernel_inputs.out_dtype() != dtype
+        ):
+            return
+        # M, N and K size the tile, so they must be static. The batch may be dynamic.
+        mnk = kernel_inputs.mnk_symbolic()
+        if has_free_symbols(mnk):
+            return
+        m, n, k = map(int, mnk)
+        if m == 0 or n == 0:
+            return
+        # K up to 64 when M <= 32 and N <= 64, else up to 32. With a wider tile
+        # (N > 64) or several tiles along M (M > 32), the template often measured
+        # slower than cuBLAS above K = 32.
+        entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
+        if (
+            k > (64 if m <= 32 and n <= 64 else 32)
+            or entry_bytes > _SMALL_BMM_MAX_ENTRY_BYTES
+        ):
+            return
+        # A dynamic batch is offered unless it is known to be small, because its
+        # size hint need not match the batches it runs at.
+        total_bytes = mat1.get_size()[0] * entry_bytes
+        if V.graph.sizevars.statically_known_lt(
+            total_bytes, _SMALL_BMM_MIN_TOTAL_BYTES
+        ):
+            return
+        # Tiles sized to the matrices, with one K block.
+        block_m = min(max(next_power_of_2(m), 16), 32)
+        block_n = min(max(next_power_of_2(n), 16), 128)
+        block_k = max(next_power_of_2(k), 16)
+        tile = self.triton_config(
+            num_stages=2,
+            num_warps=2 if block_m * block_n <= 512 else 4,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+        )
+        yield DictKernelTemplateParams(
+            self._convert_config_to_template_kwargs(tile, m, n, k, dtype)
+        )
 
 
 @register_template_heuristic(
