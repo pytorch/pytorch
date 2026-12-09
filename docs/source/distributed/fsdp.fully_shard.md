@@ -137,10 +137,11 @@ the recommended pattern is to apply ``fully_shard`` bottom-up to each layer
 before applying it to the root.
 
 The reduce-scatter outputs and the sharded gradients are allocated on the
-current stream, so they can reuse memory freed there, e.g. by activations. The
-reduce-scatters still run on the RS stream.
-``set_reduce_buffers_in_current_stream(False)`` allocates them on the RS stream
-instead.
+current stream where it is safe, so they can reuse memory freed there, e.g. by
+activations. The ``set_reduce_buffers_in_current_stream`` docstring lists the
+exceptions. The collectives still run on their own streams.
+``set_reduce_buffers_in_current_stream(False)`` allocates them on FSDP's
+communication streams instead.
 
 To control the size of each communication group, choose which modules to wrap:
 wrapping more fine-grained modules produces smaller, more overlappable groups

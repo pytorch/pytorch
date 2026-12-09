@@ -1107,11 +1107,7 @@ class FSDPParamGroup:
     def _release_all_reduce_state(self, post_reduce_event: torch.Event | None):
         # The held buffers return to the pool of the stream that allocated them,
         # which may differ from the current stream
-        if (
-            self.reduce_buffers_in_current_stream
-            and self._all_reduce_state is not None
-            and post_reduce_event is not None
-        ):
+        if self._all_reduce_state is not None and post_reduce_event is not None:
             self._all_reduce_state.allocation_stream.wait_event(post_reduce_event)
         self._all_reduce_state = None
 
