@@ -51,6 +51,10 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import config, inductor_prims, ir, pattern_matcher  # noqa: F401
 from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_feature
+from ..constant_folding import (
+    fold_constructor_subgraphs,
+    should_fold_constructor_subgraphs,
+)
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
@@ -384,10 +388,13 @@ def respecialize_current_device_nodes(graph: torch.fx.Graph) -> None:
         graph.erase_node(node)
 
 
-def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
+def post_grad_passes(
+    gm: torch.fx.GraphModule, is_inference: bool, *, is_subgraph: bool = False
+):
     """
     Passes that run on after grad.  This is called once on the forwards
-    graph and once on the backwards graph.
+    graph and once on the backwards graph, and on each HOP subgraph they hold
+    (is_subgraph=True).
 
     The IR here has been normalized and functionalized.
     """
@@ -535,6 +542,20 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     )
 
     fake_tensor_updater.incremental_update()
+
+    # See constant_folding.should_fold_constructor_subgraphs for the full gate.
+    if should_fold_constructor_subgraphs(is_subgraph=is_subgraph):
+        changed_graph = GraphTransformObserver(
+            gm, "constant_fold_constructor_subgraphs"
+        ).apply_gm_pass(
+            functools.partial(
+                fold_constructor_subgraphs,
+                max_bytes=config.constant_fold_constructor_subgraphs_max_bytes,
+            )
+        )
+        # A clone of a returned constant needs its own fake storage, and its views with it.
+        if changed_graph:
+            fake_tensor_updater.incremental_update()
 
     for device, custom_backend_pass in custom_backend_passes.items():
         if custom_backend_pass is not None:

@@ -64,6 +64,7 @@ from torch._prims_common import (
     make_channels_last_strides_for,
     StrideType,
 )
+from torch._subclasses.fake_tensor import allow_non_fake_inputs_temporarily
 from torch.fx.experimental.symbolic_shapes import (
     _remove_effect_token_unbacked_bindings,
     compute_unbacked_bindings,
@@ -8448,11 +8449,13 @@ class ExternKernel(InputsKernel):
             isinstance(kernel, torch._higher_order_ops.torchbind.CallTorchBind)
             or V.current_node.target is torch._higher_order_ops.effects.with_effects
         )
+        has_real_constant = False
         for x in tensor_args:
             # if x is a view of a constant, we need to realize the view
             # (we can't pass the constant into the kernel directly)
             if not isinstance(x, BaseView) and x.get_name() in V.graph.constants:
                 example_args.append(V.graph.constants[x.get_name()])
+                has_real_constant = True
             elif (
                 not isinstance(x, BaseView)
                 and x.get_name() in V.graph.torchbind_constants
@@ -8489,6 +8492,10 @@ class ExternKernel(InputsKernel):
         with (
             enable_python_dispatcher(),
             _fallback_kernel_symbol_tracking_context(shape_env),
+            # The fake mode rejects the real tensors of graph constants unless told to take them.
+            allow_non_fake_inputs_temporarily(V.fake_mode)
+            if has_real_constant
+            else nullcontext(),
         ):
             example_output = kernel(*new_args, **new_kwargs)
 

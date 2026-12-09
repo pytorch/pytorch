@@ -1458,6 +1458,15 @@ combo_kernel_max_distance: int = 64
 # constant folding on the joint graph
 joint_graph_constant_folding = True
 
+# Compute, at compile time, small post-grad subgraphs that read no graph input (e.g. arange ->
+# cumsum -> scatter), and replace them with constants. See fold_constructor_subgraphs.
+constant_fold_constructor_subgraphs = True
+
+# Most bytes of constants that constant_fold_constructor_subgraphs keeps per graph, and the
+# largest tensor it computes in eager at compile time. 64 KiB holds position tables such as
+# cu_seqlens and RoPE frequencies, and keeps the copy in each FX graph cache entry small.
+constant_fold_constructor_subgraphs_max_bytes = 64 * 1024
+
 # Enable indirect_indexing asserts for decompositions and lowerings
 debug_index_asserts = False
 

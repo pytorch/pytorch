@@ -441,6 +441,19 @@ class TestInductorCompileToPythonContract(TestCase):
         with torch.no_grad():
             self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
+    def test_constructor_subgraph_runs_without_folding(self):
+        # constant_fold_constructor_subgraphs would turn the cumsum into a tensor constant,
+        # which the emitted source declares as None: the pin keeps it computed in the graph.
+        class AddCumsum(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.arange(16.0).cumsum(0)
+
+        m = AddCumsum()
+        x = torch.randn(16)
+        src, _cache = compile_to_python(_capture(m, x), _flat_inputs(m, x))
+        with torch.no_grad():
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
+
     def test_load_from_python_standalone_and_warm(self):
         # load_from_python(python_code, cache) is the inverse of compile_to_python. The
         # python_code is self-contained: it loads and runs with cache=None (JIT path). The

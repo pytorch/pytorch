@@ -5026,6 +5026,8 @@ for dtype in (torch.int32, torch.int64):
         lambda device: getattr(device, "type", device) != "cpu",
         "C++ CPU codegen regression test",
     )
+    # The buckets read no graph input: folding would precompute the log this test checks.
+    @config.patch(constant_fold_constructor_subgraphs=False)
     def test_softmax_reused_expensive_pointwise_cpu(self):
         if not is_cpp_backend(self.device):
             raise unittest.SkipTest("C++ CPU codegen regression test")
