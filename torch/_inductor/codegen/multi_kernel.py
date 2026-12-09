@@ -694,11 +694,14 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
-        # The first choice is the common path (the int32 version), so the wrapper
-        # plans its memory as for a single kernel, buffer reuse included: before the
-        # `if`, it allocates every buffer the first choice stores, and not the ones it
-        # does not store (removed). A later choice that stores one of those allocates
-        # it in its branch, right before its launch, and frees it right after.
+        # The first choice is the int32 version, built for the example's sizes, which
+        # fit int32 in the common case. The wrapper plans its memory as for a single
+        # kernel, buffer reuse included, so int32 inputs keep the performance they have
+        # with the flag off; inputs past int32 may pay instead, e.g. for an allocation
+        # only the int32 version uses. Before the `if`, the wrapper allocates every
+        # buffer the first choice stores, and not the ones it does not store
+        # (removed). A later choice that stores one of those allocates it in its
+        # branch, right before its launch, and frees it right after.
         removed = self.removed_buffers
         self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
 
