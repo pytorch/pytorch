@@ -3937,6 +3937,54 @@ class TestMaxAutotune(TestCase):
         config.triton.native_matmul,
         "native matmul takes different tuning configs",
     )
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @unittest.skipIf(GPU_TYPE != "cuda", "CUDA graphs are CUDA only")
+    @parametrize("cudagraphs", (False, True))
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="ATEN,TRITON",
+        autotune_fallback_to_aten=False,
+    )
+    def test_decompose_k_benchmarks_in_cuda_graph_under_cudagraphs(self, cudagraphs):
+        # A selection with a multi-kernel subgraph choice (decompose-K) is timed in
+        # CUDA graphs when the graph will run under cudagraphs.
+        from torch._inductor.runtime.benchmarking import Benchmarker
+
+        a = torch.randn(32, 32768, device=GPU_TYPE).div(32).half()
+        b = torch.randn(32768, 32, device=GPU_TYPE).div(32).half()
+        graph_benchmarks = 0
+        original = Benchmarker.benchmark_gpu_with_cuda_graph
+
+        def counting(self, *args, **kwargs):
+            nonlocal graph_benchmarks
+            graph_benchmarks += 1
+            return original(self, *args, **kwargs)
+
+        torch._dynamo.reset()
+        get_k_splits.cache_clear()
+        use_decompose_k_choice.cache_clear()
+        with (
+            config.patch(
+                {
+                    "triton.cudagraphs": cudagraphs,
+                    "triton.num_decompose_k_splits": 2,
+                    "fx_graph_cache": False,
+                }
+            ),
+            patch.object(Benchmarker, "benchmark_gpu_with_cuda_graph", counting),
+        ):
+            out = torch.compile(lambda x, y: x @ y)(a, b)
+        torch.testing.assert_close(
+            out.float(), a.float() @ b.float(), atol=1e-2, rtol=1e-2
+        )
+        self.assertEqual(graph_benchmarks > 0, cudagraphs)
+
     @config.patch(
         max_autotune=True,
         max_autotune_gemm_backends="TRITON",
@@ -9046,6 +9094,7 @@ class TestMaxAutotuneAsyncPipelined(TestMaxAutotune, TestEpilogueFusionStaticAna
     """Tests for AsyncPipelinedAutotuning path."""
 
     SKIP_TESTS = {
+        "test_decompose_k_benchmarks_in_cuda_graph_under_cudagraphs": "Choices are benchmarked in the pipelined autotune worker, outside the patched benchmarker",
         "test_inf_timing": "Logs not consistent with async pipelined autotuning",
         "test_non_contiguous_input_mm_plus_mm": "Flaky on trunk",
         "test_autotune_device_guard": "Flaky on trunk",
