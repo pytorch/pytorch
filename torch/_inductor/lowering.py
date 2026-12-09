@@ -1272,7 +1272,7 @@ _SIGNED_INT_BY_BITWIDTH = {
 }
 
 # Dtypes a Triton pointwise kernel can load, store, and bitcast. Excludes bool
-# and unsupported float8 variants (float8_e5m3fnu, float8_e4m3fnuz, float8_e5m2fnuz).
+# and untested float8 variants (float8_e5m3fnu, float8_e4m3fnuz, float8_e5m2fnuz).
 _DIFFERING_BITWIDTH_BITCAST_DTYPES = (
     torch.int8,
     torch.uint8,
@@ -1292,8 +1292,9 @@ _DIFFERING_BITWIDTH_BITCAST_DTYPES = (
     torch.float4_e2m1fn_x2,
 )
 
-# Cheap pointwise ops safe to recompute once per narrow lane when unpacking.
-# Heavy ops (e.g. sin, cos, exp, pow) stay realized so they do not run factor x.
+# Cheap register-ALU ops safe to recompute factor x when unpacking narrow lanes.
+# Unpack uses an allowlist (unlike pack's has_large_inner_fn) because every wide
+# producer runs factor x per output lane, so transcendentals, div, or RNG ops stay realized.
 _UNPACK_INLINE_OPS = (
     "load",
     "constant",
@@ -1339,10 +1340,13 @@ def _maybe_lower_differing_bitwidth_bitcast(
 
     Returns None (keeping the eager aten.view.dtype metadata view) when:
     - host is big-endian or device is not a Triton GPU backend,
-    - either dtype is unsupported by Triton (bool, unsupported fp8, fp64 on non-fp64 GPU),
-    - x is already a contiguous realized buffer (metadata view is free),
+    - either dtype is outside the allowlist or unsupported on `device` (fp8, fp64),
+    - `x` is already a contiguous realized buffer (metadata view is free),
     - any user is non-pointwise (graph output, reduction, mm) or storage is mutated,
-    - pack has non-multiple last dim or high read fanout, or unpack has heavy producer ops.
+    - pack has non-multiple last dim, large producer, 2+ reads for 8-bit inputs,
+      read fanout above the GPU limit, or a multi-user unrealized producer,
+    - unpack reads a realized non-contiguous slice into 8-bit lanes, has producer
+      ops outside `_UNPACK_INLINE_OPS`, or `mark_reuse` realizes `x`.
     """
     src_dtype = x.get_dtype()
     if (
@@ -1408,9 +1412,12 @@ def _maybe_lower_differing_bitwidth_bitcast(
         factor = dst_bits // src_bits
         if not V.graph.sizevars.statically_known_multiple_of(x_size[-1], factor):
             return None
+
         # Skip heavy producers. A multi-input 8-bit lane pack runs no faster fused.
         if producer.has_large_inner_fn() or (src_bits == 8 and x.num_reads() > 1):
             return None
+
+        # Match StorageBox.has_exceeded_max_reads's GPU read limit.
         read_limit = (
             config.realize_acc_reads_threshold
             if config.realize_acc_reads_threshold is not None
@@ -1419,9 +1426,24 @@ def _maybe_lower_differing_bitwidth_bitcast(
         if x.num_reads() * factor > read_limit:
             return None
 
-        # TODO: a producer with other users is computed a second time here. On GB300 that
-        # ranged from 1.32x faster to 1.18x slower than the copy path, by dtype and shape.
-        # Add a gate once more shapes are measured.
+        # Skip packs whose unrealized producer has other users: recomputing it ran
+        # up to 1.18x slower on GB300.
+        # TODO: re-enable multi-user packs with a cost model once more shapes are measured.
+        if not ir.is_storage_and_layout(x.data):
+            cur = node.args[0]
+            while isinstance(cur, torch.fx.Node):
+                if len(cur.users) > 1:
+                    return None
+                if (
+                    cur.op == "call_function"
+                    and isinstance(cur.target, torch._ops.OpOverload)
+                    and is_view(cur.target)
+                    and cur.args
+                ):
+                    cur = cur.args[0]
+                else:
+                    break
+
         out_size = [*x_size[:-1], FloorDiv(x_size[-1], factor)]
         loader = x.make_loader()
         lane_mask = (1 << src_bits) - 1
@@ -1457,10 +1479,9 @@ def _maybe_lower_differing_bitwidth_bitcast(
             ranges=out_size,
         )
 
-    # A fused 8-bit unpack of a realized non-contiguous slice (e.g. q[:, 4:]) runs up to
-    # 1.4x slower than the copy path when the output's last dim is not a multiple of 1024.
-    # TODO: fuse when it is a multiple of 1024 (1.03-1.23x faster on GB300) once other
-    # GPUs are measured.
+    # Fusing an 8-bit unpack of a realized non-contiguous slice (e.g. q[:, 4:]) forces
+    # per-byte modular indexing and ran up to 1.4x slower on non-1024-multiple widths.
+    # TODO: fuse 1024-multiple widths (1.03-1.23x faster on GB300) once other GPUs are measured.
     if dst_bits == 8 and ir.is_storage_and_layout(x.data):
         return None
 
@@ -1476,6 +1497,7 @@ def _maybe_lower_differing_bitwidth_bitcast(
     x.mark_reuse(factor, graph_reuse=False)
     if ir.is_contiguous_storage_and_layout(x.data):
         return None
+
     out_size = [*x_size[:-1], x_size[-1] * factor]
     loader = x.make_loader()
 
