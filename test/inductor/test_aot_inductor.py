@@ -12086,6 +12086,42 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         with self.assertRaisesRegex(RuntimeError, msg):
             runner.swap_constant_buffer()
 
+    def test_run_on_thread_without_cuda_context(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sin().cos() + 1
+
+        model = Model()
+        x = torch.randn(4, 16, device=self.device)
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 2, self.device)
+        # The constant fold at construction gives one instance a completion
+        # event without running it, and these runs use the other instance. That
+        # leaves the first one available with none of its kernels loaded, so
+        # the thread below makes no CUDA runtime call before them.
+        for _ in range(2):
+            runner.run([x])
+            torch.cuda.synchronize()
+
+        result = {}
+
+        def work():
+            try:
+                (result["out"],) = runner.run([x])
+                torch.cuda.synchronize()
+            except Exception as e:
+                result["error"] = e
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+        if "error" in result:
+            raise result["error"]
+        self.assertEqual(result["out"], model(x))
+
     @xfailIfROCm
     def test_aot_cudagraphs_run_on_several_instances(self):
         if self.device != "cuda":
