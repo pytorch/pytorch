@@ -12336,6 +12336,47 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             (torch.randn(1), torch.randn(3), torch.tensor(2)),
         )
 
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_nll_loss_backward_no_classes(self):
+        # Zero classes give an empty weight, which has no element to gather.
+        def fn(grad_output, input, target, weight):
+            nll_loss_backward = (
+                aten.nll_loss2d_backward if input.dim() == 4 else aten.nll_loss_backward
+            )
+            total_weight = torch.tensor(4.0, device=self.device)
+            return nll_loss_backward(
+                grad_output, input, target, weight, 1, -100, total_weight
+            )
+
+        for input_shape, target_shape in (((4, 0), (4,)), ((2, 0, 2, 2), (2, 2, 2))):
+            self.common(
+                fn,
+                (
+                    torch.randn(()),
+                    torch.randn(input_shape),
+                    torch.full(target_shape, -100),
+                    torch.empty(0),
+                ),
+            )
+
+        # A data-dependent class count: the empty-weight check must not guard on it.
+        def first_classes(grad_output, input, target, weight, num_classes):
+            num_classes = num_classes.item()
+            torch._check(num_classes >= 0)
+            torch._check(num_classes <= input.size(1))
+            return fn(grad_output, input[:, :num_classes], target, weight[:num_classes])
+
+        self.common(
+            first_classes,
+            (
+                torch.randn(()),
+                torch.randn(4, 8),
+                torch.full((4,), -100),
+                torch.rand(8),
+                torch.tensor(0),
+            ),
+        )
+
     def test_isinf(self):
         def fn(x):
             return x.isinf(), x.isnan()

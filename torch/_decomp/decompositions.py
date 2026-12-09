@@ -533,6 +533,14 @@ def _class_index_dtype(num_classes: int) -> torch.dtype:
     return torch.int64
 
 
+@torch.jit.unused
+def _is_statically_empty(tensor: Tensor) -> bool:
+    """True if `tensor` provably has no elements, without adding a dynamic guard."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    return statically_known_true(tensor.numel() == 0)
+
+
 def _nll_loss_backward(
     grad_output: Tensor,
     self: Tensor,
@@ -569,7 +577,14 @@ def _nll_loss_backward(
         grad_output = grad_output.unsqueeze(channel_dim)
 
     if weight is not None:
-        grad_output = grad_output * weight[torch.where(in_range, target, 0)]
+        # With no classes, weight is empty and has no element to gather.
+        if torch.jit.is_scripting():
+            weight_is_empty = weight.numel() == 0
+        else:
+            weight_is_empty = _is_statically_empty(weight)
+
+        if not weight_is_empty:
+            grad_output = grad_output * weight[torch.where(in_range, target, 0)]
 
     # TorchScript compiles this decomposition for jvp; keep int64 there.
     if torch.jit.is_scripting():
