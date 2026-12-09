@@ -47,7 +47,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, xfailIfSM89
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, xfailIfSM89
 from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -172,7 +172,7 @@ class TestPatternMatcher(TestCase):
                 ref[indices], test[indices]
             )  # also checks that dtype is correct
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -271,7 +271,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(f(inp), f_replaced(inp))
         self.assertEqual(count, 2)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -318,7 +318,7 @@ class TestPatternMatcher(TestCase):
             self._test_fused_int_mm_mul_impl(fn1, args, True)
             self._test_fused_int_mm_mul_impl(fn2, args, True)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -365,7 +365,7 @@ class TestPatternMatcher(TestCase):
                 "triton_tem" if not extern_mm else "extern_kernels.mm"
             ).run(code)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -401,7 +401,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -425,7 +425,7 @@ class TestPatternMatcher(TestCase):
         )
         self._test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -457,7 +457,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -495,7 +495,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
     def test_mixed_mm_gating(self):
         def fn(a, b):
