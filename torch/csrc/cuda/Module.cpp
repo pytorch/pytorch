@@ -10,6 +10,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
+#include <c10/util/ScopeExit.h>
 #include <c10/util/UniqueVoidPtr.h>
 #include <pybind11/pytypes.h>
 #include <torch/csrc/Dtype.h>
@@ -232,15 +233,14 @@ PyObject* THCPModule_getDefaultStream_wrap(
 
 namespace {
 // This thread's borrow scope (torch._inductor.cudagraph_trees._begin_borrow):
-// while active, this thread's allocations on the scope's stream made while
-// borrowing is on (borrow_depth > 0) are routed to the tree's pool, which
-// lends them its free blocks. Everything else allocates normally.
+// while active, this thread's allocations on the tree's stream made while
+// borrowing is on (borrow_depth > 0) are routed to the tree's pool without
+// growing it (beginAllocateToPoolNoGrow). Everything else allocates normally.
 struct BorrowScope {
   bool active = false;
   c10::DeviceIndex device = 0;
   at::cuda::MempoolId_t pool{0, 0};
   cudaStream_t stream = nullptr;
-  cudaStream_t tree_stream = nullptr;
 };
 thread_local BorrowScope borrow_scope;
 thread_local int borrow_depth = 0;
@@ -1764,15 +1764,25 @@ static void registerCudaPluggableAllocator(PyObject* module) {
 
   m.def(
       "_cuda_beginAllocateCurrentThreadToPool",
-      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t mempool_id,
+         bool no_grow) {
         auto tid = std::this_thread::get_id();
-
-        c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-            device, mempool_id, [=](cudaStream_t) {
-              auto current_tid = std::this_thread::get_id();
-              return current_tid == tid;
-            });
-      });
+        auto filter = [=](cudaStream_t) {
+          auto current_tid = std::this_thread::get_id();
+          return current_tid == tid;
+        };
+        if (no_grow) {
+          c10::cuda::CUDACachingAllocator::beginAllocateToPoolNoGrow(
+              device, mempool_id, filter);
+        } else {
+          c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+              device, mempool_id, filter);
+        }
+      },
+      py::arg("device"),
+      py::arg("mempool_id"),
+      py::arg("no_grow") = false);
 
   m.def(
       "_cuda_endAllocateToPool",
@@ -1784,28 +1794,6 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       "_cuda_releasePool",
       [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
         c10::cuda::CUDACachingAllocator::releasePool(device, mempool_id);
-      });
-
-  // Borrows the pool for allocations on the current stream.
-  m.def(
-      "_cuda_beginBorrowFromPool",
-      [](c10::DeviceIndex device,
-         at::cuda::MempoolId_t mempool_id,
-         uintptr_t pool_stream) {
-        const cudaStream_t stream =
-            at::cuda::getCurrentCUDAStream(device).stream();
-        c10::cuda::CUDACachingAllocator::beginBorrowFromPool(
-            device,
-            mempool_id,
-            // NOLINTNEXTLINE(performance-no-int-to-ptr)
-            reinterpret_cast<cudaStream_t>(pool_stream),
-            [stream](cudaStream_t target) { return target == stream; });
-      });
-
-  m.def(
-      "_cuda_endBorrowFromPool",
-      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
-        c10::cuda::CUDACachingAllocator::endBorrowFromPool(device, mempool_id);
       });
 
   m.def(
@@ -1999,10 +1987,12 @@ static void registerCudaPluggableAllocator(PyObject* module) {
   });
 
   // Starts this thread's borrow scope: while borrowing is on, its allocations
-  // on the current stream borrow the tree's pool (beginBorrowFromPool): they
-  // take its free blocks, tagged with the tree's stream, and the pool doesn't
-  // grow. The caller orders the two streams. Returns false, doing nothing, if
-  // a scope is already active.
+  // on the tree's stream take the tree's pool's free blocks, and one that finds
+  // none is allocated normally (beginAllocateToPoolNoGrow). The pool's blocks
+  // were allocated on the tree's stream, so only regions running on it can
+  // borrow. Returns false, doing nothing, if a scope is already active, the
+  // current stream isn't the tree's, or allocations are already routed to the
+  // pool.
   m.def(
       "_cuda_borrowBegin",
       [](c10::DeviceIndex device,
@@ -2015,18 +2005,21 @@ static void registerCudaPluggableAllocator(PyObject* module) {
         const cudaStream_t stream =
             at::cuda::getCurrentCUDAStream(device).stream();
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
-        const auto tree_stream =
-            reinterpret_cast<cudaStream_t>(tree_stream_ptr);
+        if (stream != reinterpret_cast<cudaStream_t>(tree_stream_ptr)) {
+          return false;
+        }
         const auto tid = std::this_thread::get_id();
-        c10::cuda::CUDACachingAllocator::beginBorrowFromPool(
-            device,
-            pool,
-            tree_stream,
-            [tid, stream](cudaStream_t alloc_stream) {
-              return borrow_depth > 0 && alloc_stream == stream &&
-                  std::this_thread::get_id() == tid;
-            });
-        s = BorrowScope{true, device, pool, stream, tree_stream};
+        try {
+          c10::cuda::CUDACachingAllocator::beginAllocateToPoolNoGrow(
+              device, pool, [stream, tid](cudaStream_t target) {
+                return target == stream && borrow_depth > 0 &&
+                    std::this_thread::get_id() == tid;
+              });
+        } catch (const c10::Error&) {
+          // Allocations are already routed to the pool: don't borrow.
+          return false;
+        }
+        s = BorrowScope{true, device, pool, stream};
         return true;
       });
 
@@ -2035,7 +2028,10 @@ static void registerCudaPluggableAllocator(PyObject* module) {
     auto& s = borrow_scope;
     TORCH_CHECK(s.active, "no borrow scope is active on this thread");
     s.active = false;
-    c10::cuda::CUDACachingAllocator::endBorrowFromPool(s.device, s.pool);
+    auto release = c10::make_scope_exit([&s]() {
+      c10::cuda::CUDACachingAllocator::releasePool(s.device, s.pool);
+    });
+    c10::cuda::CUDACachingAllocator::endAllocateToPool(s.device, s.pool);
   });
 }
 
