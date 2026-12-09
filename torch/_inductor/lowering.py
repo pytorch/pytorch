@@ -9326,6 +9326,46 @@ maximum = register_pointwise(aten.maximum)
 minimum = register_pointwise(aten.minimum)
 register_lowering(aten.clamp_min)(maximum)
 register_lowering(aten.clamp_max)(minimum)
+
+
+def _lower_min_max(a, b, op, default_lowering):
+    device = _get_pointwise_device([a, b])
+    dtype = a.get_dtype()
+    if not is_strict_cuda_triton(device) or not (
+        is_strict_float_dtype(dtype) or is_strict_float_dtype(b.get_dtype())
+    ):
+        return default_lowering(a, b)
+
+    # Eager promotes mixed dtypes and gives a CPU scalar priority for NaN selection.
+    if a.get_device() != b.get_device() or dtype != b.get_dtype():
+        return fallback_handler(op, add_to_fallback_set=False)(a, b)
+
+    a, b = broadcast_tensors(a, b)
+    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
+    min_max = ops_wrapper(op.overloadpacket.__name__)
+
+    def select(a_bits, b_bits):
+        a = ops.to_dtype_bitcast(a_bits, dtype, int_dtype)
+        b = ops.to_dtype_bitcast(b_bits, dtype, int_dtype)
+        result = ops.to_dtype_bitcast(min_max(a, b), int_dtype, dtype)
+        return ops.where(ops.isnan(a), a_bits, ops.where(ops.isnan(b), b_bits, result))
+
+    result = make_pointwise(select)(
+        to_dtype_bitcast(a, int_dtype), to_dtype_bitcast(b, int_dtype)
+    )
+    return to_dtype_bitcast(result, dtype)
+
+
+@register_lowering(aten.maximum.default, type_promotion_kind=None)
+def _maximum(a, b):
+    return _lower_min_max(a, b, aten.maximum.default, maximum)
+
+
+@register_lowering(aten.minimum.default, type_promotion_kind=None)
+def _minimum(a, b):
+    return _lower_min_max(a, b, aten.minimum.default, minimum)
+
+
 register_op_dtype_propagation_rules(
     "fmaximum",
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
