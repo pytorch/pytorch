@@ -198,8 +198,8 @@ def _on_gfx1250(triton_meta: dict[str, Any] | None) -> bool:
 
 def _with_num_warps(config: Config, num_warps: int) -> Config:
     config = copy.copy(config)
-    config.kwargs = dict(config.kwargs)
-    config.num_warps = num_warps
+    config.kwargs = dict(config.kwargs)  # type: ignore[union-attr]
+    config.num_warps = num_warps  # type: ignore[union-attr]
     return config
 
 
@@ -881,7 +881,7 @@ class ROCmReductionHeuristic(ReductionHeuristic):
                 _with_num_warps(c, num_warps)
                 for c in configs
                 for num_warps in (1, 2)
-                if num_warps < c.num_warps
+                if num_warps < c.num_warps  # type: ignore[union-attr]
             ]
             configs = unique_configs(configs + narrow)
         return configs

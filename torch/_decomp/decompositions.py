@@ -4059,7 +4059,7 @@ def mkldnn_one_layer_lstm(inp, hidden, params, has_biases, reverse=False):
     cx = hidden[1].unsqueeze(0)
 
     batch_sizes: list[int] = []
-    mode = 2  # aten/src/ATen/native/mkldnn/detail/IdeepUtils.h: rnn_kind::LSTM = 2
+    mode = 2  # third_party/ideep/include/ideep/abstract_types.hpp: ideep::rnn_kind::LSTM = 2
     hidden_size = hx.size(2)
     num_layers = 1
 
@@ -5976,6 +5976,8 @@ def multilabel_margin_loss_forward(
         z = z.sum()
     else:
         z = z.sum(dim=(0, -1))
+        if len(orig_input_shape) < 2:
+            z = z.squeeze(0)
     # result
     is_target = is_target.to(input.dtype).reshape(orig_target_shape)
     return z, is_target
