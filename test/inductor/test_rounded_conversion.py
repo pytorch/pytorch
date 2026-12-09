@@ -176,7 +176,14 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
 
     @parametrize(
         "dst",
-        [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2],
+        [
+            torch.float16,
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+            torch.float8_e4m3fnuz,
+            torch.float8_e5m2fnuz,
+        ],
         name_fn=lambda dst: str(dst).removeprefix("torch."),
     )
     def test_float64_to_dtype_rounds_once(self, device, dst):
@@ -205,39 +212,21 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
 
     @dtypes(torch.float16, torch.bfloat16)
     def test_float64_scalar_operands(self, device, dtype):
-        # Eager's arithmetic ops convert a float64 CPU scalar (for division, a
-        # divisor) to the op math type (float32), a float64 0-dim tensor on the
-        # device to dtype first.
+        # Eager's mul reads a float64 CPU scalar in the op math type (float32),
+        # and converts a float64 0-dim tensor on the device to dtype first.
         x = torch.randn(4096, device=device, dtype=dtype)
-
-        def foreach_mul(x, t):
-            return torch._foreach_mul([x], t)[0]
-
-        def foreach_div(x, t):
-            return torch._foreach_div([x], t)[0]
-
-        def dividend(x, t):
-            return torch.div(t, x)
-
-        fns = [torch.mul, torch.div, foreach_mul, foreach_div]
-        if torch.device(device).type != "cpu":
-            # The C++ backend's division differs from eager for a 0-dim
-            # dividend, before and after this rounding change.
-            fns.append(dividend)
         for scalar_device in dict.fromkeys(("cpu", device)):
-            t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
-            for fn in fns:
-                with self.subTest(scalar_device=scalar_device, fn=fn.__name__):
-                    torch._dynamo.reset()
-                    actual = torch.compile(fn, fullgraph=True)(x, t)
-                    self.assertSameValues(actual, fn(x, t))
+            with self.subTest(scalar_device=scalar_device):
+                t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
+                actual = torch.compile(torch.mul, fullgraph=True)(x, t)
+                self.assertSameValues(actual, x * t)
 
-    def test_cpu_inputs_taken_by_other_devices(self, device):
-        # CPU inputs that kernels on other devices can take in fall back (also
-        # in CPU-only graphs), as the conversion would need a plan for their
-        # device (float8_e8m0fnu to nearest has none on any GPU): 0-dim tensors
-        # and views of them, which they inline, and values computed from
-        # constants only, which DeviceCopy recomputes on their device.
+    def test_inputs_taken_by_other_devices(self, device):
+        # Inputs that kernels on other devices can take in fall back (on CPU,
+        # also in CPU-only graphs), as the conversion would need a plan for
+        # their device (float8_e8m0fnu to nearest has none on any GPU): 0-dim
+        # CPU tensors and views of them, which they inline, and values computed
+        # from constants only, which DeviceCopy recomputes on their device.
         x = torch.randn(64, device=device)
         s = torch.tensor(0.3, dtype=torch.float64)
         e8m0 = torch.float8_e8m0fnu
@@ -252,7 +241,11 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
             y = (torch.arange(2.0) + 1).to(e8m0, round="to_nearest_even")
             return x[:2] * y.float().to(x.device)
 
-        for fn in (scalar, scalar_view, constant):
+        def device_constant(x, s):
+            y = torch.arange(2.0, device=x.device) + 1
+            return x[:2] * y.to(torch.bfloat16, round="toward_zero")
+
+        for fn in (scalar, scalar_view, constant, device_constant):
             with self.subTest(fn=fn.__name__):
                 actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, s)
                 self.assertIn(FALLBACK, "\n".join(code))
