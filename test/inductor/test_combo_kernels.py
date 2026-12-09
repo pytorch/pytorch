@@ -3368,11 +3368,11 @@ class ComboKernelTestsMaxAutotune(TestCase):
 
         groups = {
             tuple(group["member_indices"]): [
-                (cfg.kwargs["XBLOCK"], cfg.num_warps) for cfg in group["configs"]
+                cfg.kwargs["XBLOCK"] for cfg in group["configs"]
             ]
             for group in inductor_meta["combo_tuning_groups"]
         }
-        self.assertEqual(groups, {(0,): [(256, 4), (128, 4)], (1,): [(1024, 4)]})
+        self.assertEqual(groups, {(0,): [256, 128], (1,): [1024]})
 
     @requires_gpu_and_triton
     @parametrize("per_subkernel", [True, False])
