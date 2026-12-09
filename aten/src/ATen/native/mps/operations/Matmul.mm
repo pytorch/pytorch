@@ -33,6 +33,7 @@
 #include <c10/util/env.h>
 #include <c10/util/safe_conv.h>
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -96,7 +97,16 @@ struct GemvLaunch {
   MTLComputePipelineState_t pso;
   NSUInteger threads_per_tg;
   int64_t num_groups;
+
+  // Metal wraps a dispatch's thread count at 32 bits and silently drops the rest.
+  bool fits_grid() const {
+    return static_cast<uint64_t>(num_groups) * threads_per_tg <= std::numeric_limits<uint32_t>::max();
+  }
 };
+
+bool wide_load_aligned(c10::ScalarType dt, int64_t align) {
+  return align % static_cast<int64_t>(kGemvWideLoadBytes / c10::elementSize(dt)) == 0;
+}
 
 GemvConfig normalize_gemv_config(GemvConfig config,
                                  c10::ScalarType dt,
@@ -105,15 +115,14 @@ GemvConfig normalize_gemv_config(GemvConfig config,
                                  int64_t align,
                                  int64_t vec_xs,
                                  int64_t vec_offset) {
-  const int vec16 = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
-  const bool matrix_16byte_aligned = matrix_contiguous && (align & (vec16 - 1)) == 0;
+  const bool matrix_16byte_aligned = matrix_contiguous && wide_load_aligned(dt, align);
   if (config.kernel == GemvKernel::T2D) {
     // T2D loads a full 16 bytes per lane; a misaligned matrix falls back to the scalar-column (vec 1)
     // standard kernel, and a strided one, which loads per element, to vec 2.
     return use_t && matrix_16byte_aligned ? config : GemvConfig{config.nsimd, matrix_contiguous ? 1 : 2};
   }
   if (config.kernel == GemvKernel::NtSk) {
-    if (!use_t && matrix_16byte_aligned && vec_xs == 1 && (vec_offset % vec16) == 0) {
+    if (!use_t && matrix_16byte_aligned && vec_xs == 1 && wide_load_aligned(dt, vec_offset)) {
       return config;
     }
     const GemvTuning t = gemv_tuning(dt, true);
@@ -175,26 +184,32 @@ GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
           at::ceil_div(outlen, rows_per_tg)};
 }
 
-void encode_gemv_launch(at::mps::MPSStream* stream,
-                        const GemvLaunch& launch,
+void encode_gemv_launch(const GemvLaunch& launch,
                         const Tensor& mat,
                         const Tensor& vec,
                         const Tensor& out,
                         const GemvDims& dims,
                         const Tensor& bias,
-                        const std::array<float, 2>& alpha_beta) {
-  getMPSProfiler().beginProfileKernel(launch.pso, "gemm_gemv/" + launch.kernel, {mat, vec}, stream);
-  auto enc = stream->commandEncoder();
-  [enc setComputePipelineState:launch.pso];
-  mtl_setArgs(enc, mat, vec, out, dims, bias, alpha_beta);
-  [enc dispatchThreadgroups:MTLSizeMake(launch.num_groups, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(launch.threads_per_tg, 1, 1)];
-  getMPSProfiler().endProfileKernel(launch.pso, stream);
+                        const Scalar& alpha,
+                        const Scalar& beta) {
+  const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      getMPSProfiler().beginProfileKernel(launch.pso, "gemm_gemv/" + launch.kernel, {mat, vec}, stream);
+      auto enc = stream->commandEncoder();
+      [enc setComputePipelineState:launch.pso];
+      mtl_setArgs(enc, mat, vec, out, dims, bias, alpha_beta);
+      [enc dispatchThreadgroups:MTLSizeMake(launch.num_groups, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(launch.threads_per_tg, 1, 1)];
+      getMPSProfiler().endProfileKernel(launch.pso, stream);
+    }
+  });
 }
 
 // Rank-1 GEMV launch. Matrix orientation selects gemv_t vs gemv_nt; one
 // GemvDims packing handles all four mat/vec layouts.
-void dispatch_gemv(const Tensor& A,
+bool dispatch_gemv(const Tensor& A,
                    const Tensor& B,
                    const Tensor& out,
                    const std::optional<Tensor>& bias,
@@ -229,15 +244,13 @@ void dispatch_gemv(const Tensor& A,
   }
 
   // gemv_t indexes bias at (0,n); gemv_nt indexes it at (row,0).
-  GemvDims dims;
-  dims.n = outlen;
-  dims.K = K;
-  dims.ld = matrix.ld;
-  dims.ms = matrix.stride;
-  dims.xs = vec_xs;
-  dims.bias_r = gemv_use_t ? 0 : out_stride;
-  dims.bias_c = gemv_use_t ? out_stride : 0;
-  const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
+  const GemvDims dims{.n = outlen,
+                      .K = K,
+                      .ld = matrix.ld,
+                      .ms = matrix.stride,
+                      .xs = vec_xs,
+                      .bias_r = gemv_use_t ? 0 : out_stride,
+                      .bias_c = gemv_use_t ? out_stride : 0};
 
   GemvConfig config;
   if (idx64) {
@@ -249,60 +262,58 @@ void dispatch_gemv(const Tensor& A,
   }
   config = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align, vec_xs, vec_offset);
 
-  auto stream = getCurrentMPSStream();
   const auto launch =
       prepare_gemv_launch(dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset);
-  dispatch_sync_with_rethrow(stream->queue(), ^() {
-    @autoreleasepool {
-      encode_gemv_launch(stream, launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha_beta);
-    }
-  });
+  if (!launch.fits_grid()) {
+    return false;
+  }
+  encode_gemv_launch(launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha, beta);
+  return true;
 }
 
-constexpr int64_t kGemvRowsMax = 4;
-
-void dispatch_gemv_rows(const Tensor& A,
+bool dispatch_gemv_rows(const Tensor& A,
                         const Tensor& out,
                         const std::optional<Tensor>& bias,
                         const ResolvedMatrix& matrix,
                         const Scalar& alpha,
                         const Scalar& beta,
                         GemmEpilogue epi) {
+  using namespace std::string_view_literals;
+
   const bool has_bias = epi == GemmEpilogue::Bias;
+  TORCH_INTERNAL_ASSERT(!has_bias || bias.has_value());
   const auto dt = out.scalar_type();
-  const int64_t rows = A.size(0), K = A.size(1), N = out.size(1);
+  const auto rows = A.size(0), K = A.size(1), N = out.size(1);
   const int nsimd = K >= gemv_tuning(dt, true).rows_sk_min_k ? kGemvRowsSimdgroups : 1;
-  const Tensor expanded_bias = has_bias ? bias->expand_as(out) : matrix.tensor;
-  const GemvDims dims{.n = N,
-                      .K = K,
-                      .ld = matrix.ld,
-                      .ms = 1,
-                      .xs = 1,
-                      .bias_r = has_bias ? expanded_bias.stride(1) : 0,
-                      .bias_c = 0,
-                      .rows = rows,
-                      .xr = A.stride(0),
-                      .yr = out.stride(0),
-                      .bias_t = has_bias ? expanded_bias.stride(0) : 0};
-  const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
-  auto kernel = fmt::format(
-      "gemv_rows_{}_{}_{}_{}", scalarToMetalTypeString(dt), nsimd, rows > 2 ? 4 : 2, has_bias ? "ab" : "none");
+  auto kernel = fmt::format("gemv_rows_{}_{}_{}_{}",
+                            scalarToMetalTypeString(dt),
+                            nsimd,
+                            std::bit_ceil(static_cast<uint64_t>(rows)),
+                            has_bias ? "ab"sv : "none"sv);
   const auto pso = lib.getPipelineStateForFunc(kernel);
   const GemvLaunch launch{std::move(kernel),
                           pso,
                           static_cast<NSUInteger>(nsimd * c10::metal::simdgroup_size),
                           at::ceil_div(N, int64_t{kGemvRowsCols})};
-  auto stream = getCurrentMPSStream();
-  dispatch_sync_with_rethrow(stream->queue(), ^() {
-    @autoreleasepool {
-      encode_gemv_launch(stream, launch, matrix.tensor, A, out, dims, expanded_bias, alpha_beta);
-    }
-  });
+  if (!launch.fits_grid()) {
+    return false;
+  }
+  const auto expanded_bias = has_bias ? bias->expand_as(out) : matrix.tensor;
+  const GemvDims dims{.n = N,
+                      .K = K,
+                      .ld = matrix.ld,
+                      .bias_r = has_bias ? expanded_bias.stride(0) : 0,
+                      .bias_c = has_bias ? expanded_bias.stride(1) : 0,
+                      .rows = rows,
+                      .x_ld = A.stride(0),
+                      .y_ld = out.stride(0)};
+  encode_gemv_launch(launch, matrix.tensor, A, out, dims, expanded_bias, alpha, beta);
+  return true;
 }
 
 // GEMV gate for mm/addmm: dispatch when out is rank-1 (M==1 xor N==1) and
-// unit-stride along its length, or when 2 to 4 rows multiply W.t(), otherwise
-// return false to fall back to MPSGraph. A=(M,K), B=(K,N).
+// unit-stride along its length, or when 2 to kGemvRowsMax rows multiply a
+// column-major B, otherwise return false to fall back. A=(M,K), B=(K,N).
 bool try_mps_gemv(const Tensor& A,
                   const Tensor& B,
                   const Tensor& out,
@@ -321,33 +332,27 @@ bool try_mps_gemv(const Tensor& A,
   if (M != 1 && N != 1 && !few_rows) {
     return false;
   }
-  const auto m_is_one = M == 1 || few_rows;
-  const auto outlen = m_is_one ? N : M;
+  const auto m_is_one = (M == 1);
+  const bool b_is_matrix = m_is_one || few_rows;
+  const auto outlen = b_is_matrix ? N : M;
   // Output must be unit-stride along its length for the flat store.
-  const auto out_unit = m_is_one ? (out.stride(1) == 1) : (out.stride(0) == 1);
+  const auto out_unit = b_is_matrix ? (out.stride(1) == 1) : (out.stride(0) == 1);
   if (!out_unit) {
     return false;
   }
-  const auto matrix = resolve_matrix(m_is_one ? B : A);
+  const auto matrix = resolve_matrix(b_is_matrix ? B : A);
   // Dispatch 64-bit-index variants when numel or storage offsets exceed int32,
   // or K is close enough to INT32_MAX for a 32-bit K loop to step past it.
   const bool k_fits = K <= std::numeric_limits<int32_t>::max() - kGemvMaxKOvershoot;
   const bool bias_fits = !bias.has_value() || offsetsFitIn<int32_t>(*bias);
   const bool idx64 = !(k_fits && bias_fits && offsetsFitIn<int32_t>(A, B, out));
   if (few_rows) {
-    const int64_t vec = kGemvWideLoadBytes / c10::elementSize(dtype);
-    const bool w_fits =
-        matrix.transposed && matrix.stride == 1 && (matrix.ld | matrix.tensor.storage_offset()) % vec == 0;
-    const bool x_fits = A.stride(1) == 1 && (A.stride(0) | A.storage_offset()) % vec == 0;
-    if (!w_fits || !x_fits || idx64) {
-      return false;
-    }
-    dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
-    return true;
+    const bool b_aligned = matrix.transposed && wide_load_aligned(dtype, matrix.ld | matrix.tensor.storage_offset());
+    const bool a_aligned = A.stride(1) == 1 && wide_load_aligned(dtype, A.stride(0) | A.storage_offset());
+    return b_aligned && a_aligned && !idx64 && dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
   }
   const GemvPolicy policy = GemvPolicy::current();
-  dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
-  return true;
+  return dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
 }
 
 Tensor& do_metal_mm(const Tensor& self, const Tensor& other, Tensor& output) {
@@ -782,7 +787,7 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
   }
   check_matmul_dtype(self.scalar_type(), "mm");
 
-  // Rank-1 (M==1 xor N==1): route mm/mv to the metal GEMV kernels.
+  // Rank-1 (M==1 xor N==1) and few-row shapes: route mm/mv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
     return output;
   }
@@ -1028,7 +1033,7 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
   }
   check_matmul_dtype(self.scalar_type(), "addmm");
 
-  // Rank-1 (M==1 xor N==1): route addmm/addmv to the metal GEMV kernels.
+  // Rank-1 (M==1 xor N==1) and few-row shapes: route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
     return output;
   }

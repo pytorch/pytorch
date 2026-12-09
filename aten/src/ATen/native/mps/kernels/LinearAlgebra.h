@@ -57,21 +57,23 @@ enum class GemmEpilogue : int { None = 0, Bias = 1 };
 // ms - matrix stride along the reduction/output dimension
 // xs - vector stride
 // bias_r/bias_c - row/col strides of the bias (for addmm)
-// rows, xr/yr/bias_t - gemv_rows: rows of x, x/y/bias strides between rows
+// rows, x_ld/y_ld - gemv_rows: rows of x, row strides of x and y
 // 64-bit so huge operands fit; kernels narrow to their IDX template width.
 struct GemvDims {
   int64_t n, K, ld, ms, xs;
   int64_t bias_r, bias_c;
-  int64_t rows, xr, yr, bias_t;
+  int64_t rows, x_ld, y_ld;
 };
 
-// Rank-1 GEMV kernel shapes shared by Gemv.h, GemmHeuristics.cpp, and
+// GEMV kernel shapes shared by Gemv.h, GemmHeuristics.cpp, and
 // Matmul.mm; the tunable dispatch thresholds live in mps_tuning.json.
 C10_METAL_CONSTEXPR int kGemvWideLoadBytes = 16; // 128-bit vector loads
 C10_METAL_CONSTEXPR int kGemvT2dSimdgroups = 16; // simdgroups/TG for t2d
 C10_METAL_CONSTEXPR int kGemvNtSkSimdgroups = 4; // K-split simdgroups/row
 C10_METAL_CONSTEXPR int kGemvRowsSimdgroups = 4; // gemv_rows simdgroups/TG
 C10_METAL_CONSTEXPR int kGemvRowsCols = 2; // gemv_rows output columns/TG
+C10_METAL_CONSTEXPR int kGemvRowsMax = 4; // most rows of x gemv_rows takes
+C10_METAL_CONSTEXPR int kGemvRowsSplitBytes = 1 << 18; // longest row split by K
 C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
 // A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
 // unroll, at most one element per load byte); closer than that to INT32_MAX
