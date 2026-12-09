@@ -1723,6 +1723,43 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("split", (False, True))
+    @parametrize("case", ("transposed", "cat"))
+    def test_blackwell_mm_col_reduction_epilogue_output_layout(
+        self, case: str, split: bool
+    ):
+        """The template stores column partials at the index of the reduction's
+        output, and the wrapper finishes them in row-major order. A reduction
+        whose output is transposed in memory, or is a region of a cat, must not
+        fuse: its partials would land out of order or past their slots. A split
+        reduction stores with its second stage's layout."""
+        fn = {
+            "transposed": lambda a, b: (
+                (a @ b).float().view(-1, 20, 10).transpose(1, 2).sum(0) + 1
+            ),
+            "cat": lambda a, b: torch.cat(
+                [(a @ b).float().view(-1, 10, 20).sum(0), b[:10, :20].float()], dim=1
+            ),
+        }[case]
+        self._run_reduction(
+            fn,
+            1000,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.template_reduction_epilogue": True,
+                "split_reductions": split,
+                # Otherwise the reduction's loops may be reordered to its
+                # output's memory order, which hides the layout.
+                "loop_ordering_after_fusion": False,
+            },
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize(
         "case", ("disabled", "argmax", "fp64", "dynamic", "subtile", "data_partition")
     )
