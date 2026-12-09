@@ -1183,6 +1183,32 @@ class TestFxGraphCache(TestCase):
 
     @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
     @functorch_config.patch({"enable_autograd_cache": False})
+    def test_specialize_on_with_hint_override_hits_cache_on_new_matching_size(self):
+        # hint_override applies to the generic graph only, so the specialized cache key
+        # must not embed whichever matching size first triggered compilation.
+        def fn(x):
+            return x.cos().sum(0)
+
+        def compile_and_run(rows_list):
+            compiled_fn = torch.compile(fn, backend="inductor")
+            for rows in rows_list:
+                x = torch.randn(rows, 3)
+                torch._dynamo.mark_dynamic(
+                    x, 0, hint_override=8, specialize_on=[lambda s: s > 16]
+                )
+                self.assertEqual(compiled_fn(x), fn(x))
+
+        compile_and_run((4, 32))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
+
+        self.reset()
+        compile_and_run((4, 40))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 2)
+
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @functorch_config.patch({"enable_autograd_cache": False})
     def test_default_dtype_affects_factory_cache_key(self):
         old_dtype = torch.get_default_dtype()
         FxGraphCache.clear()

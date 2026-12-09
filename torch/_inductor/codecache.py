@@ -1887,6 +1887,7 @@ class FxGraphHashDetails:
                     shape_env.var_to_hint_override.items(), key=lambda x: str(x[0])
                 )
             }
+
         # A specialize_on graph compiles with the generic graph's symbols, so only its
         # axioms (ShapeEnv.patch_source_specialization) keep the two entries apart.
         self.specialization_axioms: list[str] = []

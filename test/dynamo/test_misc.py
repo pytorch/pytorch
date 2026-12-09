@@ -13440,14 +13440,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         # Dim 1 is static in the traced graph, so it stays an int.
         self.assertIs(type(compiled_shapes[1][0][1]), int)
 
-    def test_specialize_on_later_call_view_and_size_inputs(self):
-        from torch._dynamo.backends.common import aot_autograd
-        from torch._functorch.aot_autograd import make_boxed_func
+    def test_specialize_on_later_call_view_inputs(self):
         from torch.testing._internal.two_tensor import TwoTensor
-
-        def mark(x):
-            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
-            return x
 
         # View inputs whose `_base` grows between calls: Dynamo does not guard `_base`.
         def gated(gate, up, w):
@@ -13455,8 +13449,9 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         def make_views(rows, make_w):
             gate, up = torch.randn(rows, 6).chunk(2, dim=-1)
+            torch._dynamo.mark_dynamic(gate, 0, specialize_on=[lambda s: s > 16])
             torch._dynamo.mark_dynamic(up, 0)
-            return mark(gate), up, make_w(rows + 3)
+            return gate, up, make_w(rows + 3)
 
         make_ws = [
             lambda base_rows: torch.randn(base_rows, 3)[:3],
@@ -13474,6 +13469,10 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             # The generic graph and the `s > 16` graph.
             self.assertEqual(counter.frame_count, 2)
 
+    def test_specialize_on_later_call_size_inputs(self):
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._functorch.aot_autograd import make_boxed_func
+
         # A size input keeps the symbol of the tensor dim it is read from.
         size_and_dim_symbols = []
 
@@ -13486,26 +13485,112 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def tail(x, y):
             return y[x.shape[0] :].cos() + x.sum()
 
-        torch._dynamo.reset()
         opt_tail = torch.compile(tail, backend=aot_autograd(fw_compiler=fw_compiler))
         for rows in (4, 32):
-            x, y = mark(torch.randn(rows, 3)), torch.randn(2 * rows + 1, 3)
+            x = torch.randn(rows, 3)
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            y = torch.randn(2 * rows + 1, 3)
             torch._dynamo.mark_dynamic(y, 0)
             self.assertEqual(opt_tail(x, y), tail(x, y))
         self.assertEqual(len(size_and_dim_symbols), 2)
         size_symbols, dim_symbol = size_and_dim_symbols[1]
         self.assertIn(dim_symbol, size_symbols)
 
+    def test_specialize_on_later_call_clears_weakrefs_for_swap_tensors(self):
         # The specialized compile leaves no weak refs that block swap_tensors.
-        torch._dynamo.reset()
         linear = torch.nn.Linear(3, 3)
         opt_linear = torch.compile(linear, backend="aot_eager")
         for rows in (4, 32):
-            x = mark(torch.randn(rows, 3))
+            x = torch.randn(rows, 3)
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
             opt_linear(x)
         torch.utils.swap_tensors(x, torch.randn_like(x))
         new_weight = torch.nn.Parameter(torch.randn_like(linear.weight))
         torch.utils.swap_tensors(linear.weight, new_weight)
+
+    def test_specialize_on_with_jagged_nested_tensor(self):
+        # Jagged NestedTensor symbols carry SingletonInt values in backed_var_to_val
+        # and must not be coerced to int when hinting a specialization compile.
+        def fn(x, nt):
+            return x.cos().sum() + nt.cos().values().sum()
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_fn = torch.compile(fn, backend=counter)
+        for rows in (4, 32):
+            x = torch.randn(rows, 3)
+            torch._dynamo.mark_dynamic(x, 0, specialize_on=[lambda s: s > 16])
+            nt = torch.nested.nested_tensor(
+                [torch.randn(2, 3), torch.randn(4, 3)], layout=torch.jagged
+            )
+            self.assertEqual(opt_fn(x, nt), fn(x, nt))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_specialize_on_concurrent_compilation(self):
+        import threading
+        import time
+
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._functorch.aot_autograd import make_boxed_func
+
+        seen_shape_envs = []
+        active_compiles = 0
+        max_concurrent = 0
+        state_lock = threading.Lock()
+
+        def fw_compiler(gm, example_inputs):
+            nonlocal active_compiles, max_concurrent
+            with state_lock:
+                active_compiles += 1
+                max_concurrent = max(max_concurrent, active_compiles)
+            try:
+                time.sleep(0.02)
+                tensor = next(t for t in example_inputs if isinstance(t, torch.Tensor))
+                seen_shape_envs.append(tensor.shape[0].node.shape_env)
+                return make_boxed_func(gm.forward)
+            finally:
+                with state_lock:
+                    active_compiles -= 1
+
+        def fn(x):
+            return x.cos()
+
+        opt_fn = torch.compile(fn, backend=aot_autograd(fw_compiler=fw_compiler))
+        init = torch.randn(12, 3)
+        torch._dynamo.mark_dynamic(
+            init, 0, specialize_on=[lambda s: s > 16, lambda s: s < 10]
+        )
+        self.assertEqual(opt_fn(init), fn(init))
+
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker(rows):
+            try:
+                x = torch.randn(rows, 3)
+                torch._dynamo.mark_dynamic(
+                    x, 0, specialize_on=[lambda s: s > 16, lambda s: s < 10]
+                )
+                barrier.wait()
+                self.assertEqual(opt_fn(x), fn(x))
+            except Exception as err:
+                errors.append(err)
+
+        threads = [
+            threading.Thread(target=worker, args=(32,)),
+            threading.Thread(target=worker, args=(8,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(len(seen_shape_envs), 3)
+        shape_env = seen_shape_envs[0]
+        self.assertFalse(shape_env.specialization_axioms)
+        rows_symbol = shape_env.source_to_var["L['x'].size()[0]"]
+        self.assertEqual(shape_env.backed_var_to_val[rows_symbol], 12)
 
     def test_specialize_on_compiles_with_the_selecting_size_as_hint(self):
         from torch._dynamo.backends.common import aot_autograd
@@ -13553,7 +13638,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(opt_fn(x, w), fn(x, w))
         # The generic graph uses the hint override 8 and the first call's 10 columns.
         # The `s > 16` graph uses all the sizes of the call that selected it.
-        self.assertEqual(seen, [(8, 10, 8, 8), (32, 80, 32, 32)])
+        self.assertEqual(seen, [(8, 10, 8, 8), (32, 80, 32, None)])
         # After the specialization compiles, the hints are restored.
         shape_env, rows, cols = symbols[1]
         self.assertEqual(shape_env.backed_var_to_val[rows], 8)
@@ -13690,7 +13775,9 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 with mock.patch.object(
                     sympy.Expr,
                     "xreplace",
-                    side_effect=AssertionError("sympy.Expr.xreplace called at dispatch"),
+                    side_effect=AssertionError(
+                        "sympy.Expr.xreplace called at dispatch"
+                    ),
                 ):
                     self.assertEqual(opt_fn(*cached_inputs), fn(*cached_inputs))
 
