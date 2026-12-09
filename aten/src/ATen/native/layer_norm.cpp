@@ -335,15 +335,18 @@ Tensor rms_norm_symint(
   c10::MaybeOwned<Tensor> weight_maybe_owned = at::borrow_from_optional_tensor(weight_opt);
   const Tensor& weight = *weight_maybe_owned;
   _check_rms_norm_inputs_symint(input, normalized_shape, weight);
+  const IntArrayRef normalized_shape_ref(
+      reinterpret_cast<const int64_t*>(normalized_shape.data()),
+      normalized_shape.size());
 
   // composite fallback for channels last
   if(input.suggest_memory_format() == c10::MemoryFormat::ChannelsLast || input.suggest_memory_format() == c10::MemoryFormat::ChannelsLast3d){
-    return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
+    return std::get<0>(rms_norm_composite(input, normalized_shape_ref, weight_opt, eps));
   }
 
   // composite fallback for complex datatypes
   if(input.is_complex()){
-    return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
+    return std::get<0>(rms_norm_composite(input, normalized_shape_ref, weight_opt, eps));
   }
 
   #ifdef USE_MPS
@@ -351,24 +354,17 @@ Tensor rms_norm_symint(
       (!weight.defined() ||
        (GradMode::is_enabled() &&
         (input.requires_grad() || weight.requires_grad())))) {
-    return std::get<0>(rms_norm_composite(
-        input,
-        IntArrayRef(
-            reinterpret_cast<const int64_t*>(normalized_shape.data()),
-            normalized_shape.size()),
-        weight_opt,
-        eps));
+    return std::get<0>(rms_norm_composite(input, normalized_shape_ref, weight_opt, eps));
   }
   #endif
 
-  std::optional<Tensor> casted_weight;
-  const std::optional<Tensor>* weight_for_fused = &weight_opt;
+  std::optional<Tensor> widened_weight;
   if (weight.defined() && weight.dtype() != input.dtype()) {
     auto in_dtype = input.scalar_type();
     auto w_dtype = weight.scalar_type();
     // Widening fp16/bf16 weights to fp32 is lossless, matches composite
     // semantics, and dispatches to the vectorized fused kernel on backends
-    // that register _fused_rms_norm (nested tensors and CPU keep composite).
+    // with a fused kernel (CUDA, XPU, MPS); nested tensors and CPU keep composite.
     bool is_lossless_fp32_widening =
         (input.is_cuda() || input.is_xpu() || input.is_mps()) &&
         weight.device() == input.device() &&
@@ -376,42 +372,27 @@ Tensor rms_norm_symint(
         in_dtype == ScalarType::Float &&
         (w_dtype == ScalarType::Half || w_dtype == ScalarType::BFloat16);
     if (is_lossless_fp32_widening) {
-      casted_weight = weight.to(in_dtype);
-      weight_for_fused = &casted_weight;
+      widened_weight = weight.to(in_dtype);
     } else {
       TORCH_WARN_ONCE(
         "Mismatch dtype between input and weight: input dtype = ", input.dtype(),
         ", weight dtype = ", weight.dtype(), ", Cannot dispatch to fused implementation."
       );
-      return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
+      return std::get<0>(rms_norm_composite(input, normalized_shape_ref, weight_opt, eps));
     }
   }
 
-  // Fused kernels pick their own default eps (MPS uses double epsilon), so
-  // pass composite's default: float epsilon unless the input is fp64.
-  const double fused_eps = eps.value_or(
-      toOpMathType(input.scalar_type()) == ScalarType::Double
-          ? std::numeric_limits<double>::epsilon()
-          : std::numeric_limits<float>::epsilon());
+  const std::optional<Tensor>& weight_for_fused =
+      widened_weight.has_value() ? widened_weight : weight_opt;
 
   #ifdef USE_MPS
   if (input.device().type() == DeviceType::MPS) {
     return std::get<0>(at::_fused_rms_norm(
-        input.contiguous(),
-        IntArrayRef(
-            reinterpret_cast<const int64_t*>(normalized_shape.data()),
-            normalized_shape.size()),
-        *weight_for_fused,
-        fused_eps));
+        input.contiguous(), normalized_shape_ref, weight_for_fused, eps));
   }
   #endif
   return std::get<0>(at::_fused_rms_norm(
-      input,
-      IntArrayRef(
-          reinterpret_cast<const int64_t*>(normalized_shape.data()),
-          normalized_shape.size()),
-      *weight_for_fused,
-      fused_eps));
+      input, normalized_shape_ref, weight_for_fused, eps));
 }
 
 } // namespace at::native
