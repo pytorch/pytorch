@@ -26,7 +26,14 @@ from ...ir import (
     is_dense_contiguous_storage_and_layout,
     TensorBox,
 )
-from ...lowering import empty, empty_strided, lowerings, register_lowering, to_dtype
+from ...lowering import (
+    empty,
+    empty_strided,
+    full_like,
+    lowerings,
+    register_lowering,
+    to_dtype,
+)
 from ...runtime.hints import DeviceProperties, get_warp_size
 from ...runtime.runtime_utils import is_power_of_2
 from ...select_algorithm import (
@@ -990,6 +997,10 @@ def flex_attention_backward(*args, **kwargs):
         SPARSE_KV_BLOCK_SIZE,
         mask_graph,
     ) = block_mask
+
+    if grad_out is None:
+        # Only the logsumexp was differentiated (e.g. return_aux=AuxRequest(lse=True)).
+        grad_out = full_like(out, 0, dtype=query.get_dtype())
 
     (
         query,
