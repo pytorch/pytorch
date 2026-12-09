@@ -696,12 +696,14 @@ class TritonKernelSource:
 class UserDefinedTritonKernelEpilogue:
     """An epilogue fused into a user-defined Triton kernel."""
 
-    # The epilogue's output buffer
+    # The replacement output, written through the kernel's fusible_store.
     node: ir.ComputedBuffer
     # New kernel parameter -> buffer pairings the kernel reads.
     inputs: dict[str, str]
-    # The fused kernel source, set after codegen.
-    src: str = ""
+    # New kernel parameter -> buffer pairings the kernel writes, other than the replacement output.
+    outputs: dict[str, str]
+    # The fused kernel source.
+    src: str
 
 
 def user_defined_triton_kernel_transitive_closure(
@@ -5141,10 +5143,12 @@ class PythonWrapperCodegen(CodeGen):
                     )
                     add_arg(idx, SizeArg(key, arg), equals_1=equals_1)
 
-        # A fused epilogue's inputs are appended after the kernel's parameters.
-        epilogue_params = list(epilogue_fusion.inputs) if epilogue_fusion else []
-        for idx, param in enumerate(epilogue_params, start=len(arg_names)):
-            buf = epilogue_fusion.inputs[param]
+        # A fused epilogue's inputs and outputs are appended after the kernel's parameters.
+        epilogue_args: dict[str, str] = {}
+        if epilogue_fusion:
+            epilogue_args = {**epilogue_fusion.inputs, **epilogue_fusion.outputs}
+        for idx, param in enumerate(epilogue_args, start=len(arg_names)):
+            buf = epilogue_args[param]
             add_to_signature(
                 idx, TensorArg(name=param, buffer=buf, dtype=V.graph.get_dtype(buf))
             )
@@ -5153,7 +5157,7 @@ class PythonWrapperCodegen(CodeGen):
             signature,
             size_dtype=None,  # try to infer based on symints
             indices=arg_indices,
-            argdefs=[ArgName(x) for x in [*kernel.arg_names, *epilogue_params]],
+            argdefs=[ArgName(x) for x in [*kernel.arg_names, *epilogue_args]],
             use_fp64_for_python_float=False,
             equal_to_1_exclusions=do_not_specialize,
         )

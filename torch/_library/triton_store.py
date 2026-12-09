@@ -4,10 +4,7 @@ import triton.language as tl
 
 @triton.jit
 def fusible_store(base, value, shape, strides, offsets, block_shape):
-    """Store a tile of an output tensor, allowing torch.compile to fuse consumers of that output into the kernel.
-
-    
-    """
+    """Store a tile of an output tensor, allowing torch.compile to fuse consumers of that output into the kernel."""
     tl.static_assert(len(shape) == len(block_shape))
     tl.static_assert(len(strides) == len(block_shape))
     tl.static_assert(len(offsets) == len(block_shape))

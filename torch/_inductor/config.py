@@ -340,7 +340,7 @@ prologue_fusion_allow_upcast: bool = False
 # do epilogue fusions before other fusions
 epilogue_fusion_first = False
 
-# fuse epilogues into user defined triton kernels that store their output 
+# fuse epilogues into user defined triton kernels that store their output
 # through torch.library.fusible_store.
 user_defined_triton_kernel_fusible_store = True
 

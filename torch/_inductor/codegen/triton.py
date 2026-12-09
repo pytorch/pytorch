@@ -9350,9 +9350,14 @@ class FusedUserDefinedTritonKernel(TritonKernel):
         tiling: dict[str, sympy.Expr],
         features: SIMDKernelFeatures,
         scheduler_node: FusedExternTritonKernelSchedulerNode,
-        epilogue_inputs: dict[str, str],
+        input_names: OrderedSet[str],
     ) -> None:
-        fusible_args = scheduler_node.kernel_node.node.kernel_stores.stores[0].fusible_args
+        ir_node = scheduler_node.kernel_node.node
+        if not isinstance(ir_node, ir.UserDefinedTritonKernel):
+            raise AssertionError(
+                f"expected UserDefinedTritonKernel, got {type(ir_node)}"
+            )
+        fusible_args = ir_node.kernel_stores.stores[0].fusible_args
         if fusible_args is None:
             raise AssertionError("expected a fusible_store")
         # Set before super().__init__, which generates the range tree headers.
@@ -9361,7 +9366,7 @@ class FusedUserDefinedTritonKernel(TritonKernel):
         self.header = IndentedBuffer()
 
         # A reduction tiling with more range trees than stored dims splits the tile's last dim
-        # into reduction ranges. 
+        # into reduction ranges.
         # The stored value is reshaped to the range trees' blocks for the epilogue, and back for the store.
         self.reshape_tile = features.is_reduction() and len(tiling) > len(
             fusible_args.offsets
@@ -9381,13 +9386,7 @@ class FusedUserDefinedTritonKernel(TritonKernel):
             is_combo_kernel=False,
         )
         self.scheduler_node = scheduler_node
-        if not isinstance(
-            self.scheduler_node.kernel_node.node, ir.UserDefinedTritonKernel
-        ):
-            raise AssertionError(
-                f"expected UserDefinedTritonKernel, got {type(self.scheduler_node.kernel_node.node)}"
-            )
-        self.ir_node: ir.UserDefinedTritonKernel = self.scheduler_node.kernel_node.node
+        self.ir_node = ir_node
         if not self.ir_node.can_fuse_epilogue():
             raise AssertionError("ir_node epilogue must be fusable")
 
@@ -9400,11 +9399,20 @@ class FusedUserDefinedTritonKernel(TritonKernel):
             self.ir_node.kernel_stores.stores[0].store_value_node
         )
         self.original_stored_expr = self.original_stored_expr.replace("\n", "")
-        # New kernel parameter -> buffer, for every buffer the epilogue reads other than the kernel output.
-        self.epilogue_inputs = epilogue_inputs
-        # Rename kernel parameters to avoid clashing with user's parameters.
+        # Name the new kernel parameters so they cannot clash with the user's.
+        # The epilogue may store every buffer other than the replacement output,
+        # and remove_kernel_local_buffers later removes the intermediate ones.
+        output_names = [
+            name
+            for node in scheduler_node.epilogue_nodes
+            if node is not scheduler_node.writing_node
+            for name in node.get_buffer_names()
+        ]
         self.args.input_buffers.update(
-            {buf: param for param, buf in epilogue_inputs.items()}
+            {name: f"_fused_in_ptr{i}" for i, name in enumerate(input_names)}
+        )
+        self.args.output_buffers.update(
+            {name: f"_fused_out_ptr{i}" for i, name in enumerate(output_names)}
         )
 
     def _header_aliases(self, prefix: str) -> tuple[str, str, str]:
@@ -9430,7 +9438,11 @@ class FusedUserDefinedTritonKernel(TritonKernel):
         elif prefix == "y":
             return block[0], shape[0], offsets[0]
         else:
-            return f"({block[-1]}) // {g}", f"({shape[-1]}) // {g}", f"({offsets[-1]}) // {g}"
+            return (
+                f"({block[-1]}) // {g}",
+                f"({shape[-1]}) // {g}",
+                f"({offsets[-1]}) // {g}",
+            )
 
     def iteration_ranges_codegen_header(
         self, entry: IterationRangesRoot, code: IndentedBuffer
@@ -9478,11 +9490,9 @@ class FusedUserDefinedTritonKernel(TritonKernel):
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
-        stored_buffer = self.scheduler_node.stored_node.node
+        stored_buffer = self.scheduler_node.writing_node.node
         if not isinstance(stored_buffer, ir.ComputedBuffer):
-            raise AssertionError(
-                f"expected ComputedBuffer, got {type(stored_buffer)}"
-            )
+            raise AssertionError(f"expected ComputedBuffer, got {type(stored_buffer)}")
         if name == stored_buffer.get_name():
             # when the fused epilogue nodes tries to store to its destination buffer
             # we remember this expr and then later replace it into the `tl.store` call of the original kernel
@@ -9499,21 +9509,49 @@ class FusedUserDefinedTritonKernel(TritonKernel):
             self.new_store_cse_var = self.cse.generate(
                 self.compute, stored_expr, dtype=store_dtype, shape=shape
             )
-        elif name not in self.scheduler_node.get_buffer_names():
-            raise AssertionError(f"Epilogue attempted to store to '{name}'")
-        # Intermediate buffers stay local via CSEProxy's store cache.
+        else:
+            super().store(name, index, value, mode)
 
-    def store_reduction(
-        self, name: str, index: sympy.Expr, value: CSEVariable
-    ) -> None:
-        # A persistent reduction's result is stored like any other value.
-        self.store(name, index, value)
+    def epilogue_inputs(self) -> dict[str, str]:
+        """New kernel parameter -> buffer, for every buffer the epilogue reads."""
+        return {param: name for name, param in self.args.input_buffers.items()}
+
+    def epilogue_outputs(self) -> dict[str, str]:
+        """New kernel parameter -> buffer, for every buffer the epilogue stores other than the replacement output."""
+        return {
+            param: name
+            for name, param in self.args.output_buffers.items()
+            if not isinstance(param, RemovedArg)
+        }
 
     def codegen(self) -> str:
         """Returns the source of the user kernel with the epilogue fused in."""
         with self:
             for node in self.scheduler_node.epilogue_nodes:
-                node.codegen(self.split_and_set_ranges(node.get_ranges()))
+                # As in SIMDScheduling.generate_node_schedule.
+                _, (node_numel, node_rnumel) = node.group
+                fits_outside_reduction = (
+                    self.features.is_reduction()
+                    and node_rnumel == 1
+                    and node_numel == self.features.numel
+                )
+                if fits_outside_reduction:
+                    with self.disable_reduction():
+                        node.codegen(self.split_and_set_ranges(node.get_ranges()))
+                else:
+                    node.codegen(self.split_and_set_ranges(node.get_ranges()))
+            self.remove_kernel_local_buffers()
+            epilogue_code: list[str] = []
+            for buf in (
+                self.header,
+                self.body,
+                self.indexing_code,
+                self.loads,
+                self.compute,
+                self.stores,
+                self.post_loop_store,
+            ):
+                epilogue_code.extend(buf.getvalue().splitlines())
 
         # Generate a new AST where the store value expr is replaced with the new value
         new_ast = copy.deepcopy(self.ir_node.kernel_ast)
@@ -9547,9 +9585,9 @@ class FusedUserDefinedTritonKernel(TritonKernel):
             kernel_stores.stores[0].store_node, "value", 1, new_store_value_node
         )
 
-        # Append the epilogue's inputs as new parameters.
+        # Append the epilogue's inputs and outputs as new parameters.
         func_def = next(n for n in new_ast.body if isinstance(n, ast.FunctionDef))
-        for param in self.epilogue_inputs:
+        for param in [*self.epilogue_inputs(), *self.epilogue_outputs()]:
             func_def.args.args.append(ast.arg(arg=param))
             # A None default keeps the def valid Python after user parameters
             # with defaults.
@@ -9568,22 +9606,10 @@ class FusedUserDefinedTritonKernel(TritonKernel):
 
         indentations = " " * kernel_stores.stores[0].store_node.col_offset
 
-        epilogue_lines = [
-            indentations + line
-            for buf in (
-                self.header,
-                self.body,
-                self.indexing_code,
-                self.loads,
-                self.compute,
-            )
-            for line in buf.getvalue().splitlines()
-        ]
+        epilogue_lines = [indentations + line for line in epilogue_code]
 
         new_src_lines = (
-            src_lines[:store_line_index]
-            + epilogue_lines
-            + src_lines[store_line_index:]
+            src_lines[:store_line_index] + epilogue_lines + src_lines[store_line_index:]
         )
         return "\n".join(new_src_lines)
 

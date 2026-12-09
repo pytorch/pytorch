@@ -9627,7 +9627,10 @@ class UserDefinedTritonKernel(ExternKernel):
 
         # The kernel must store its output through a single fusible_store call
         # whose shape, strides, offsets and block_shape are tuple literals.
-        if len(self.kernel_stores.stores) != 1 or self.kernel_stores.stores[0].fusible_args is None:
+        if (
+            len(self.kernel_stores.stores) != 1
+            or self.kernel_stores.stores[0].fusible_args is None
+        ):
             return False
 
         # Only fuse if the mutated arg is originally an "empty" tensor.
@@ -9682,17 +9685,20 @@ class UserDefinedTritonKernel(ExternKernel):
         # epilogue's output so that the compiled signature uses the correct dtype.
         kernel_kwargs = self.kwargs
         epilogue_out_override: dict[str, Any] = {}
-        # Buffers the epilogue reads, passed as new trailing kernel parameters.
-        epilogue_inputs: dict[str, Any] = {}
+        # Buffers the epilogue reads and stores, passed as new trailing kernel parameters.
+        epilogue_args: dict[str, Any] = {}
         if epilogue_fusion:
             if len(self.arg_accesses.read_writes.writes) != 1:
                 raise AssertionError(
                     f"expected one write, got {len(self.arg_accesses.read_writes.writes)}"
                 )
             mutable_arg_name = next(iter(self.arg_accesses.read_writes.writes)).name
-            epilogue_inputs = {
+            epilogue_args = {
                 param: V.graph.get_buffer(buf)
-                for param, buf in epilogue_fusion.inputs.items()
+                for param, buf in {
+                    **epilogue_fusion.inputs,
+                    **epilogue_fusion.outputs,
+                }.items()
             }
             kernel_kwargs = {**self.kwargs, mutable_arg_name: epilogue_fusion.node}
             epilogue_out_override = {mutable_arg_name: epilogue_fusion.node}
@@ -9716,7 +9722,7 @@ class UserDefinedTritonKernel(ExternKernel):
             k: self.get_kwargs_value(k) for k in self.ordered_kwargs_for_cpp_kernel
         }
         named_args.update(epilogue_out_override)
-        named_args.update(epilogue_inputs)
+        named_args.update(epilogue_args)
 
         arg_names = [p.name for p in kernel.params]  # type: ignore[attr-defined]
         constexprs = [p.num for p in kernel.params if p.is_constexpr]  # type: ignore[attr-defined]
