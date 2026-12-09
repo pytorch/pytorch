@@ -1705,9 +1705,9 @@ class CppFlexAttentionTemplate(CppTemplate):
         # fp32 with fewer rows per head is measured slower with large blocking
         q_len = sympy.sympify(self.q_seq_len)
         small_q = q_len.is_number and int(q_len) < 16
-        qk_blocked = not (self.input_dtype == torch.float32 and small_q)
-        qk_blocking = GemmBlocking(1, 16, 1)
-        if qk_blocked:
+        if self.input_dtype == torch.float32 and small_q:
+            qk_blocking = GemmBlocking(1, 16, 1)
+        else:
             qk_blocking = self.gemm_blocking(self.kv_block_size)
         micro_gemm_trans = CppMicroGemmFP32Vec(
             kernel_name + "_kernel_micro_gemm_transpose_b",
@@ -1719,7 +1719,7 @@ class CppFlexAttentionTemplate(CppTemplate):
             1,
             True,
             True,
-            pow2_m_tails=qk_blocked,
+            pow2_m_tails=True,
         )
 
         micro_gemm = CppMicroGemmFP32Vec(

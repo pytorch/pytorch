@@ -453,6 +453,31 @@ class CppMicroGemmFP32Vec(CppMicroGemm):
     """
 
     TEMPLATE_ENTRY = r"""
+{%- macro pow2_m_tail_calls(rows, is_ntail) %}
+    {%- set suffix = ("_ntail" if is_ntail else "") ~ ("_transpose_b" if trans_b else "") ~ "_kernel" %}
+                int64_t m_offset = 0;
+    {%- for b in rows %}
+                if (block_m - m_offset >= {{b}}) {
+                    {{kernel_name}}{{suffix}}<{{b}}, {{block_n}}, accum, prefetch>(
+                        A + (m + m_offset) * lda,
+    {%- if not trans_b %}
+                        B + n,
+    {%- else %}
+                        B + n * ldb,
+    {%- endif %}
+                        C + (m + m_offset) * ldc + n,
+    {%- if is_ntail %}
+                        block_n,
+    {%- endif %}
+                        K,
+                        lda,
+                        ldb,
+                        ldc
+                    );
+                    m_offset += {{b}};
+                }
+    {%- endfor %}
+{%- endmacro %}
 {{declare_kernel}} {
     using Vectorized = at::vec::Vectorized<{{compute_t}}>;
     constexpr auto VLEN = Vectorized::size();
@@ -487,29 +512,7 @@ class CppMicroGemmFP32Vec(CppMicroGemm):
             } else {
 {%- endif %}
 {%- if pow2_m_tails %}
-                int64_t m_offset = 0;
-    {%- for b in pow2_tail_rows %}
-                if (block_m - m_offset >= {{b}}) {
-        {%- if not trans_b %}
-                    {{kernel_name}}_kernel<{{b}}, {{block_n}}, accum, prefetch>(
-        {%- else %}
-                    {{kernel_name}}_transpose_b_kernel<{{b}}, {{block_n}}, accum, prefetch>(
-        {%- endif %}
-                        A + (m + m_offset) * lda,
-        {%- if not trans_b %}
-                        B + n,
-        {%- else %}
-                        B + n * ldb,
-        {%- endif %}
-                        C + (m + m_offset) * ldc + n,
-                        K,
-                        lda,
-                        ldb,
-                        ldc
-                    );
-                    m_offset += {{b}};
-                }
-    {%- endfor %}
+{{- pow2_m_tail_calls(pow2_tail_rows, False) }}
 {%- else %}
                 switch (block_m) {
 {%- for b in range(block_m - 1, 0, -1) %}
@@ -541,30 +544,7 @@ class CppMicroGemmFP32Vec(CppMicroGemm):
 {%- if tail_n %}
             } else {
     {%- if pow2_m_tails %}
-                int64_t m_offset = 0;
-        {%- for b in [block_m] + pow2_tail_rows %}
-                if (block_m - m_offset >= {{b}}) {
-            {%- if not trans_b %}
-                    {{kernel_name}}_ntail_kernel<{{b}}, {{block_n}}, accum, prefetch>(
-            {%- else %}
-                    {{kernel_name}}_ntail_transpose_b_kernel<{{b}}, {{block_n}}, accum, prefetch>(
-            {%- endif %}
-                        A + (m + m_offset) * lda,
-            {%- if not trans_b %}
-                        B + n,
-            {%- else %}
-                        B + n * ldb,
-            {%- endif %}
-                        C + (m + m_offset) * ldc + n,
-                        block_n,
-                        K,
-                        lda,
-                        ldb,
-                        ldc
-                    );
-                    m_offset += {{b}};
-                }
-        {%- endfor %}
+{{- pow2_m_tail_calls([block_m] + pow2_tail_rows, True) }}
     {%- else %}
                 switch (block_m) {
     {%- for b in range(block_m, 0, -1) %}
@@ -998,7 +978,7 @@ inline void {{kernel_name}}_transpose_b_kernel(
             "block_k": self.register_blocking.block_k,
             "trans_b": False,
             "tail_n": False,
-            "pow2_m_tails": self.pow2_m_tails,
+            "pow2_m_tails": self.pow2_m_tails and block_m > 1,
             "pow2_tail_rows": [1 << i for i in reversed(range(tail_bits))],
             "restrict_keyword": get_restrict_keyword(),
             **self.get_common_options(),
