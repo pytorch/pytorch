@@ -161,6 +161,13 @@ function install_ubuntu_omix() {
     # Install OMIX (includes GPU driver + oneAPI DLE components)
     apt-get install -y intel-omix-dev
 
+    # OMIX no longer ships Intel MPI, which provided the libfabric oneCCL needs
+    # to create communicators. Pinned to match generate_binary_build_matrix.py.
+    if [[ -n "${ANACONDA_PYTHON_VERSION}" ]]; then
+        source "$(dirname "${BASH_SOURCE[0]}")/common_utils.sh"
+        pip_install modified-libfabric==2.6.13
+    fi
+
     # Cleanup
     apt-get autoclean && apt-get clean
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
