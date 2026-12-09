@@ -536,7 +536,7 @@ class Vectorized<ComplexDbl> {
   }
 
   DEFINE_MEMBER_OP(operator==, ComplexDbl, vec_cmpeq)
-  DEFINE_MEMBER_OP(operator!=, ComplexDbl, vec_cmpne)
+  DEFINE_MEMBER_OP(operator!=, ComplexDbl, vec_cmpne_fp)
 
   DEFINE_MEMBER_OP(operator+, ComplexDbl, vec_add)
   DEFINE_MEMBER_OP(operator-, ComplexDbl, vec_sub)
