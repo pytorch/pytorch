@@ -109,6 +109,18 @@ int64_t plane_kernel_min_pixels_per_sm() {
 #endif
 }
 
+// Fewest channels for which a channels_last input with a non-channels_last
+// output takes the NHWC kernel into a channels_last temp, then copies it into
+// the output. 0 disables that path.
+int64_t channels_last_copy_min_channels() {
+#ifdef USE_ROCM
+  // Not measured on ROCm.
+  return 0;
+#else
+  return 128;
+#endif
+}
+
 // One thread per output element, w2 fastest so neighbouring lanes store
 // neighbouring addresses. Handles any input/output strides.
 template <typename scalar_t, typename accscalar_t, typename index_t>
@@ -815,20 +827,22 @@ static void upsample_bilinear2d_out_cuda_template(
   // Batch-1 permuted views (e.g. pos_embed.permute(2,0,1).unsqueeze(0)) have
   // suggest_memory_format() == Contiguous because stride[0] < C*H*W, yet are
   // channels_last contiguous in memory. Detect them so they take the coalesced
-  // NHWC kernel instead of stride-C reads in the plane kernel. When output is
-  // not channels_last (needs an extra copy back), require channels >= 128 so
-  // the coalescing win outweighs the copy.
-  const bool batch1_cl_view =
-      memory_format != at::MemoryFormat::ChannelsLast &&
-      !input.is_contiguous() &&
+  // NHWC kernel instead of stride-C reads in the plane kernel.
+  const bool input_cl_contiguous = !input.is_contiguous() &&
       input.is_contiguous(at::MemoryFormat::ChannelsLast);
   const bool input_is_cl =
-      memory_format == at::MemoryFormat::ChannelsLast || batch1_cl_view;
+      memory_format == at::MemoryFormat::ChannelsLast || input_cl_contiguous;
   const bool output_is_cl =
       output.is_contiguous(at::MemoryFormat::ChannelsLast);
+  // A non-channels_last output needs a channels_last temp and a copy back.
+  // That pays off with many channels and up to 4x upsampling by area. Past
+  // that, the strided kernels read a small, cached input and skip the
+  // output-sized temp.
+  const int64_t copy_min_channels = channels_last_copy_min_channels();
   const bool channels_last_path =
       (input_is_cl && output_is_cl && channels >= 16) ||
-      (batch1_cl_view && !output_is_cl && channels >= 128);
+      (input_cl_contiguous && !output_is_cl && copy_min_channels > 0 &&
+       channels >= copy_min_channels && output.numel() <= 4 * input.numel());
 
   if (input.sizes() == output.sizes()) {
     output.copy_(input);

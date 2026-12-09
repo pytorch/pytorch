@@ -1754,7 +1754,8 @@ class TestTorchDeviceType(TestCase):
                 x_nchw = x_perm.contiguous()
                 x_nhwc = pos.unsqueeze(0).permute(0, 3, 1, 2)
                 for align_corners in (False, True):
-                    for out_size in ((12, 12), (24, 24), (13, 19)):
+                    # (40, 40) is over 4x the input area: the strided kernels run.
+                    for out_size in ((12, 12), (24, 24), (13, 19), (40, 40)):
                         for x in (x_perm, x_nchw, x_nhwc):
                             ref = torch.nn.functional.interpolate(
                                 x.cpu(),
@@ -1771,20 +1772,24 @@ class TestTorchDeviceType(TestCase):
                             self.assertEqual(out.stride(), ref.stride())
                             self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
 
-        # Non-contiguous out= buffers with both batch-1 permuted NHWC (C=128) and NCHW inputs.
+        # Non-channels_last out= buffers (strided and NCHW) with batch-1 permuted NHWC
+        # (C=128), NCHW, and batch-2 channels_last inputs.
         pos = torch.randn(16, 16, 128, device=device, dtype=torch.float32)
         x_perm = pos.permute(2, 0, 1).unsqueeze(0)
-        for x in (x_perm, x_perm.contiguous()):
-            out_buf = torch.empty(1, 128, 12, 24, device=device, dtype=torch.float32)[
-                :, :, :, ::2
-            ]
-            torch.ops.aten.upsample_bilinear2d.out(
-                x, (12, 12), False, None, None, out=out_buf
-            )
-            ref = torch.nn.functional.interpolate(
-                x.cpu(), size=(12, 12), mode="bilinear", align_corners=False
-            )
-            self.assertEqual(out_buf.cpu(), ref, atol=1e-5, rtol=1e-5)
+        x_cl = torch.randn(2, 16, 16, 128, device=device).permute(0, 3, 1, 2)
+        for x in (x_perm, x_perm.contiguous(), x_cl):
+            n = x.size(0)
+            for out_buf in (
+                torch.empty(n, 128, 12, 24, device=device)[:, :, :, ::2],
+                torch.empty(n, 128, 12, 12, device=device),
+            ):
+                torch.ops.aten.upsample_bilinear2d.out(
+                    x, (12, 12), False, None, None, out=out_buf
+                )
+                ref = torch.nn.functional.interpolate(
+                    x.cpu(), size=(12, 12), mode="bilinear", align_corners=False
+                )
+                self.assertEqual(out_buf.cpu(), ref, atol=1e-5, rtol=1e-5)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):
