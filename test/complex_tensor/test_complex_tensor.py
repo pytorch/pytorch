@@ -746,6 +746,16 @@ class TestComplexBwdGradients(TestCase):
     ) -> None:
         self.check_grad(device, dtype, op, Variant.OpInterleaved)
 
+    @ops(
+        implemented_op_db,
+        dtypes=OpDTypes.supported_backward,
+        allowed_dtypes=[torch.complex128],
+    )
+    def test_fn_grad_compiled(
+        self, device: str, dtype: torch.dtype, op: OpInfo
+    ) -> None:
+        self.check_grad_compiled(device, dtype, op)
+
 
 instantiate_parametrized_tests(TestComplexTensorGeneric)
 instantiate_device_type_tests(TestComplexTensor, globals(), allow_xpu=True)

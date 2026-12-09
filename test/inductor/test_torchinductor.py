@@ -2055,7 +2055,7 @@ class CommonTemplate:
             ]
             code = "\n".join(filtered_lines)
             self.assertGreaterEqual(
-                code.count("view_dtype" if config.cpp_wrapper else "aten.view"), 3
+                code.count("view_as_real" if config.cpp_wrapper else "aten.view"), 3
             )
 
     def test_add_complex_strided_fallback(self):

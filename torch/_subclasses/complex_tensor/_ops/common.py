@@ -90,10 +90,22 @@ def promote_tensors(
         *tensors, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
     prom_dt = PROMOTE_TYPES.get(out_dt, out_dt)
-    return out_dt, tuple(
-        t.to(prom_dt) if isinstance(t, Tensor) else torch.asarray(t, dtype=prom_dt)
-        for t in tensors
-    )
+
+    def promote(t: Tensor | ComplexTensor | Number) -> Tensor | ComplexTensor:
+        if not prom_dt.is_complex or (isinstance(t, Tensor) and t.dtype.is_complex):
+            if isinstance(t, Tensor):
+                return t.to(prom_dt)
+            return torch.asarray(t, dtype=prom_dt)
+        # Avoid complex copies of real operands, which would need complex kernels.
+        real_dt = complex_to_real_dtype(prom_dt)
+        re, im = split_complex_arg(t)
+        re, im = (
+            x.to(real_dt) if isinstance(x, Tensor) else torch.asarray(x, dtype=real_dt)
+            for x in (re, im)
+        )
+        return ComplexTensor(re, im)
+
+    return out_dt, tuple(promote(t) for t in tensors)
 
 
 def register_complex(
