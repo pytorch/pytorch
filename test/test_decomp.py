@@ -20,7 +20,11 @@ from torch._export.utils import _is_cia_op
 from torch._ops import DispatchKey
 from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM70OrLater, TEST_CUDA, tf32_off
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_TRITON,
+    TEST_CUDA,
+    tf32_off,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -38,6 +42,7 @@ from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
     is_iterable_of_tensors,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     skipIfCrossRef,
@@ -1348,11 +1353,31 @@ def forward(self, scores_1, mask_1, value_1):
         torch.testing.assert_close(ref, res, check_dtype=True)
 
 
-instantiate_device_type_tests(TestDecomp, globals())
+instantiate_device_type_tests(TestDecomp, globals(), allow_xpu=True)
 
 
 class DecompOneOffTests(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyNativeDeviceTypes
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last_3d])
+    @parametrize("resize_out", [False, True])
+    @parametrize("align_corners", [False, True])
+    def test_upsample_trilinear3d_out_layout(
+        self, device, memory_format, resize_out, align_corners
+    ):
+        op = aten.upsample_trilinear3d.out
+        ref = decomposition_table[op]
+        x = torch.randn(2, 3, 2, 3, 4, device=device).contiguous(
+            memory_format=memory_format
+        )
+        output_size = [4, 6, 8]
+        shape = (0,) if resize_out else (2, 3, *output_size)
+        expected = x.new_empty(shape)
+        actual = x.new_empty(shape)
+        self.assertIs(op(x, output_size, align_corners, out=expected), expected)
+        self.assertIs(ref(x, output_size, align_corners, out=actual), actual)
+        self.assertEqual(actual, expected, exact_stride=True)
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
@@ -1638,6 +1663,46 @@ class DecompOneOffTests(TestCase):
             self.assertEqual(a.stride(), b.stride())
             self.assertEqual(a.dtype, b.dtype)
 
+    @parametrize("train", [True, False])
+    def test_batch_norm_backward_output_mask(self, device, train):
+        # Masked-out outputs are undefined (None) in the native eager kernels;
+        # the decomposition, which is also the meta kernel, must match so that
+        # tracing (e.g. a frozen input with trainable affine params) sees the
+        # same outputs.
+        grad_out = torch.randn(2, 3, 4, 4, device=device)
+        x = torch.randn(2, 3, 4, 4, device=device)
+        weight = torch.randn(3, device=device)
+        rmean = torch.randn(3, device=device)
+        rvar = torch.rand(3, device=device) + 0.5
+        if train:
+            smean = torch.randn(3, device=device)
+            sinvstd = torch.rand(3, device=device) + 0.5
+        else:
+            # Eval mode uses the running stats; pass empty saved stats, since
+            # some backends use non-empty saved stats even in eval mode.
+            smean = sinvstd = torch.empty(0, device=device)
+        args = (grad_out, x, weight, rmean, rvar, smean, sinvstd, train, 1e-5)
+        meta_args = tuple(
+            a.to("meta") if isinstance(a, torch.Tensor) else a for a in args
+        )
+        for output_mask in itertools.product([False, True], repeat=3):
+            mask = list(output_mask)
+            ref = torch.ops.aten.native_batch_norm_backward(*args, mask)
+            res = torch._decomp.decompositions.native_batch_norm_backward(*args, mask)
+            meta = torch.ops.aten.native_batch_norm_backward(*meta_args, mask)
+            for enabled, r, d, m in zip(output_mask, ref, res, meta):
+                if enabled:
+                    self.assertEqual(d, r, atol=1e-5, rtol=1e-5)
+                    self.assertEqual(m.shape, r.shape)
+                    self.assertEqual(m.dtype, r.dtype)
+                    self.assertEqual(m.stride(), r.stride())
+                else:
+                    if torch.device(device).type in ("cpu", "cuda"):
+                        # The native CPU/CUDA kernels honor the mask.
+                        self.assertIsNone(r)
+                    self.assertIsNone(d)
+                    self.assertIsNone(m)
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_elu_backward(self, device):
@@ -1838,7 +1903,9 @@ class DecompOneOffTests(TestCase):
             self.assertEqual(o_ref.dtype, o.dtype)
 
     @onlyAccelerator
-    @unittest.skipIf(TEST_CUDA and not SM70OrLater, "triton requires CUDA with SM>=7.0")
+    @unittest.skipIf(
+        TEST_CUDA and not PLATFORM_SUPPORTS_TRITON, "triton requires CUDA with SM>=7.0"
+    )
     def test_rms_norm_decomp_cuda(self, device):
         @torch.compile
         def rms_norm_sinh(a, b, c):
@@ -1858,10 +1925,11 @@ class DecompOneOffTests(TestCase):
 
         # check RMSNorm was fused with sinh
         self.assertTrue("triton_per_fused__fused_rms_norm_sinh" in generated_codes[0])
-        self.assertTrue(
-            "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
-            in generated_codes[1]
-        )
+        bw_name = "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
+        if IS_WINDOWS:
+            # Inductor caps long fused kernel names on Windows (MAX_PATH).
+            bw_name = bw_name[: len("triton_per_") + 41]
+        self.assertTrue(bw_name in generated_codes[1])
 
     @onlyAccelerator
     @skipIfCrossRef

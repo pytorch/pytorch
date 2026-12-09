@@ -47,7 +47,6 @@ import unittest
 import weakref
 from collections import defaultdict, deque
 from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeAlias, TypeVar
-from typing_extensions import TypeIs
 
 import torch
 import torch._logging
@@ -60,6 +59,7 @@ from torch._dynamo.exc import (
 )
 from torch._guards import InlinedCodeCache, tracing, TracingContext
 from torch._logging.structured import dump_file
+from torch._utils import normalize_path_separator
 from torch.fx.experimental.symbolic_shapes import guard_bool
 from torch.utils._functools import cache_method
 from torch.utils._pytree import tree_leaves
@@ -72,6 +72,8 @@ from . import (
     trace_rules,
     variables,
 )
+from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
+from ._source_range_format import get_instruction_source_311
 from .bytecode_analysis import (
     get_indexof,
     JUMP_OPNAMES,
@@ -117,19 +119,14 @@ from .exc import (
     UserError,
 )
 from .funcname_cache import get_funcname
-from .guards import GuardBuilder, install_guard
+from .guards import GuardBuilder, install_guard, strip_local_scope
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
     OutputGraph,
     StackLocalsMetadata,
 )
-from .polyfills import (
-    impl_IS_MAPPING,
-    impl_MATCH_CLASS,
-    impl_MATCH_KEYS,
-    impl_MATCH_SEQUENCE,
-)
+from .polyfills import impl_MATCH_CLASS, impl_MATCH_KEYS
 from .replay_record import ExecutionRecorder
 from .resume_execution import (
     ContinueExecutionCache,
@@ -157,7 +154,6 @@ from .utils import (
     counters,
     FrameState,
     get_fake_value,
-    get_instruction_source_311,
     get_metrics_context,
     get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
@@ -168,6 +164,7 @@ from .utils import (
 )
 from .variables.base import (
     AttributeMutationNew,
+    maybe_get_python_type,
     SourceLocation,
     typestr,
     ValueMutationNew,
@@ -226,7 +223,12 @@ from .variables.object_protocol import (
     generic_setitem,
     mro_attr_source,
     mro_lookup,
+    Py_TPFLAGS_MAPPING,
+    Py_TPFLAGS_SEQUENCE,
+    pyexception_class_check,
+    pyexception_instance_check,
     pyiter_send,
+    pyobject_format,
     pysequence_contains,
     type_is_immutable,
 )
@@ -1351,200 +1353,6 @@ class BytecodeDispatchTableMeta(type):
             for opname, op in dis.opmap.items()
         }
         cls.dispatch_table = [dispatch_table.get(i) for i in range(2**8)]
-
-
-def pyexception_class_check(val: VariableTracker) -> TypeIs[ExceptionTypes]:
-    # Mirror's CPython PyExceptionClass_Check
-    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L60-L62
-    if isinstance(val, variables.BuiltinVariable):
-        return issubclass(val.fn, BaseException)
-    return isinstance(val, UserDefinedExceptionClassVariable)
-
-
-def pyexception_instance_check(val: VariableTracker) -> TypeIs[ExceptionVals]:
-    # Mirror's CPython PyExceptionInstance_Check
-    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L64-L65
-    return isinstance(
-        val, (variables.ExceptionVariable, UserDefinedExceptionObjectVariable)
-    )
-
-
-def pyerr_given_exception_match(err: VariableTracker, exc: type[BaseException]) -> bool:
-    # Mirror's PyErr_GivenExceptionMatch
-    if pyexception_class_check(err):
-        return issubclass(err.fn, exc)
-    if pyexception_instance_check(err):
-        return issubclass(err.exc_type, exc)
-    return False
-
-
-def pygen_fetch_stopiteration_value(val: ExceptionVals) -> VariableTracker:
-    # Mirror's CPython PyGen_FetchStopIterationValue
-    if issubclass(val.exc_type, StopIteration):
-        return val.args[0] if val.args else ConstantVariable.create(None)
-    return ConstantVariable.create(None)
-
-
-@dataclasses.dataclass
-class Segment:
-    """
-    One frame's slice of the exception stack, mirroring CPython's
-    `_PyErr_StackItem` (`gi_exc_state`).
-
-    CPython represents the exc_state as a linked list of `_PyErr_StackItem`s,
-    where each item contains the exception type, value, and traceback for the
-    frame. We simulate this with a linked list of `Segment`s, where each
-    `Segment` is a list of `ExceptionVals`
-    """
-
-    items: list[ExceptionVals] = dataclasses.field(default_factory=list)
-    prev: Segment | None = dataclasses.field(default=None)
-
-
-@dataclasses.dataclass
-class ExceptionStack:
-    """
-    Exception stack that it is shared among all InstructionTranslator instances
-    """
-
-    # Exception handling in CPython is a bit confusing and some of the bytecode
-    # have a slightly different behavior than what is documented. While reading
-    # the documentation, is important to notice that the terms "current exception"
-    # and "stack" sometimes refers to a C variable with the same name and the
-    # exception stack, respectively.
-    #
-    # The lifetime of an exception is (Python 3.11+):
-    #  + tx._raise_exception_variable(...) := sets the current_exception variable
-    #  + PUSH_EXC_INFO := pushes the current_exception to the *exception stack*
-    #  + POP_EXCEPT := pops TOS from the *exception stack*
-
-    _exc_stack: Segment = dataclasses.field(default_factory=Segment)
-    _current_exception: ExceptionVals | None = dataclasses.field(default=None)
-
-    def push_segment(self, segment: Segment) -> None:
-        """Make `segment` the head, linking it to the current head (resume)."""
-        segment.prev = self._exc_stack
-        self._exc_stack = segment
-
-    def pop_segment(self) -> Segment:
-        """Restore the head to the segment below (suspend)."""
-        segment = self._exc_stack
-        if segment.prev is None:
-            raise AssertionError("cannot pop the base exception segment")
-        self._exc_stack = segment.prev
-        segment.prev = None
-        return segment
-
-    def clear_current_exception(self) -> None:
-        self._current_exception = None
-
-    def set_raised_exception(self, val: ExceptionVals) -> None:
-        # Mirrors CPython's PyErr_SetRaisedException
-        self._current_exception = val
-
-    def get_topmost_exception(self) -> ExceptionVals:
-        if not len(self):
-            raise AssertionError("expected len(self.exn_vt_stack) to be true")
-        return self.__getitem__(-1)
-
-    def move_current_exception_to_stack(self) -> None:
-        if self._current_exception is None:
-            raise AssertionError(
-                "expected self._current_exception is not None to be true"
-            )
-        self.append(self._current_exception)
-        self.clear_current_exception()
-
-    def get_raised_exception(self) -> ExceptionVals:
-        # Mirrors CPython's PyErr_GetRaisedException()
-        if self._current_exception is None:
-            raise AssertionError(
-                "expected self._current_exception is not None to be true"
-            )
-        return self._current_exception
-
-    def _set_context_recursive(
-        self, val: ExceptionVals, prev_idx: int
-    ) -> ExceptionVals:
-        if (ctx := val.__context__) and not ctx.is_constant_none():  # type: ignore[union-attr]
-            return val
-        if len(self) + prev_idx > 0:
-            prev = self[prev_idx]
-            self._set_context_recursive(prev, prev_idx - 1)
-            if prev is not val:
-                val.set_context(prev)  # type: ignore[union-attr, arg-type]
-        return val
-
-    def _break_context_reference_cycle(self, val: ExceptionVals) -> None:
-        # See test_exceptions::test_raise_does_not_create_context_chain_cycle
-        # Based on https://github.com/python/cpython/blob/e635bf2e49797ecb976ce45a67fce2201a25ca68/Python/errors.c#L207-L228
-        # As noted on CPython, this is O(chain length) but the context chains
-        # are usually very small
-        o = slow_o = val
-        slow_update_toggle = False  # floyd's algorithm for detecting cycle
-        while True:
-            context = o.__context__  # type: ignore[union-attr]
-            if context.is_constant_none():
-                break
-
-            if context is val:
-                o.set_context(ConstantVariable.create(None))  # type: ignore[union-attr, arg-type]
-                break
-
-            o = context  # type: ignore[assignment]
-            if o is slow_o:
-                # pre-existing cycle - all exceptions on the path were
-                # visited and checked
-                break
-
-            if slow_update_toggle:
-                # visited all exceptions
-                slow_o = slow_o.__context__  # type: ignore[union-attr, assignment]
-            slow_update_toggle = not slow_update_toggle
-
-    def _set_context_and_break_context_reference_cycle(
-        self, val: ExceptionVals
-    ) -> None:
-        # set Exception.__context__
-        self._set_context_recursive(val, len(self) - 1)
-        self._break_context_reference_cycle(val)
-
-    def pop(self) -> ExceptionVals:
-        return self._exc_stack.items.pop()
-
-    def append(self, val: ExceptionVals) -> None:
-        self._exc_stack.items.append(val)
-
-    def __len__(self) -> int:
-        n = 0
-        segment: Segment | None = self._exc_stack
-        while segment is not None:
-            n += len(segment.items)
-            segment = segment.prev
-        return n
-
-    def __getitem__(self, index: int) -> ExceptionVals:
-        # Global indexing over the segment chain: `prev` segments (lower)
-        # concatenated with the head segment (upper), so `[-1]` falls through
-        # to the caller when the head segment is empty.
-        n = len(self)
-        if index < 0:
-            index += n
-        if not 0 <= index < n:
-            raise IndexError("exception stack index out of range")
-        segment = self._exc_stack
-        base = n - len(segment.items)
-        while index < base:
-            if segment.prev is None:
-                raise AssertionError("expected segment.prev to not be None")
-            segment = segment.prev
-            base -= len(segment.items)
-        return segment.items[index - base]
-
-    def __str__(self) -> str:
-        return f"{self._exc_stack=} - {self._current_exception=}"
-
-    __repr__ = __str__
 
 
 class InstructionTranslatorBase(
@@ -2683,9 +2491,9 @@ class InstructionTranslatorBase(
         # module-__dict__ accesses to the name graph-break instead of
         # racing the replayed delete. The entry keeps the dict alive so its
         # id() key cannot be reused.
-        entry = self.output.deleted_globals_by_dict.get(id(self.f_globals))
+        entry = side_effects.deleted_globals_by_dict.get(id(self.f_globals))
         if entry is None:
-            self.output.deleted_globals_by_dict[id(self.f_globals)] = (
+            side_effects.deleted_globals_by_dict[id(self.f_globals)] = (
                 self.f_globals,
                 {name},
             )
@@ -2979,7 +2787,7 @@ class InstructionTranslatorBase(
         if (
             value
             and pyexception_instance_check(value)
-            and issubclass(value.exc_type, exception.fn)
+            and issubclass(value.python_type(), exception.as_python_constant())
         ):
             instance = value
         else:
@@ -3151,9 +2959,7 @@ class InstructionTranslatorBase(
         val = self.stack[-1]
         if not pyexception_instance_check(val):
             raise AssertionError("expected _exception_instance_check(val) to be true")
-        typ = SourcelessBuilder.create_internal_builtin(
-            val.exc_type  # type: ignore[attr-defined, union-attr]
-        )
+        typ = SourcelessBuilder.create_internal_builtin(val.python_type())
         tb = val.tp_getattro_impl(
             # pyrefly: ignore[bad-argument-type]
             self,
@@ -3360,7 +3166,7 @@ class InstructionTranslatorBase(
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
             if pyexception_instance_check(exc_instance) and issubclass(
-                exc_instance.exc_type,  # type: ignore[union-attr]
+                exc_instance.python_type(),
                 expected_type.fn,  # type: ignore[attr-defined]
             ):
                 return True
@@ -3505,8 +3311,9 @@ class InstructionTranslatorBase(
 
     def _load_attr(self, attr: Any) -> None:
         obj = self.pop().realize()
+        deleted_globals = self.output.side_effects.deleted_globals_by_dict
         if (
-            self.output.deleted_globals_by_dict
+            deleted_globals
             and isinstance(obj, variables.PythonModuleVariable)
             and attr == "__dict__"
         ):
@@ -3515,7 +3322,7 @@ class InstructionTranslatorBase(
             # view derived from the dict model is stale after a delete.
             self.output.check_deleted_global_access(obj.value.__dict__, None)
         elif (
-            self.output.deleted_globals_by_dict
+            deleted_globals
             and isinstance(obj, variables.PythonModuleVariable)
             and not self.output.side_effects.has_pending_mutation_of_attr(obj, attr)
         ):
@@ -3526,6 +3333,9 @@ class InstructionTranslatorBase(
                 self.push(result)
                 return
         except Unsupported:
+            # A constant partial is a fresh object, so its dict read loses the effect.
+            if isinstance(obj, FunctoolsPartialVariable) and attr == "__dict__":
+                raise
             if not obj.is_python_constant():
                 raise
             if isinstance(
@@ -4176,7 +3986,7 @@ class InstructionTranslatorBase(
         ):
             return False
         return (
-            all(b.can_restore() for b in self.block_stack)
+            (not self.block_stack or all(b.can_restore() for b in self.block_stack))
             and not self.one_graph
             # Only the leaf tracer's error_on_graph_break should be used
             and (self.is_child_tracer_active or not self.error_on_graph_break)
@@ -4487,41 +4297,13 @@ class InstructionTranslatorBase(
             return
 
         value = self._convert_value(value, flags & 0x03)
-
-        # For plain f"{obj}" (no conversion, empty format spec, default
-        # __format__), eagerly evaluate str() via generic_str to capture
-        # the current symbolic state.  This avoids deferring to
-        # StringFormatVariable whose reconstruct runs before mutations
-        # are replayed in the epilogue.
-        # Skip when __format__ is overridden since format(obj, "") may
-        # differ from str(obj) in that case.
-        if (
-            (flags & 0x03) == 0
-            and fmt_spec.is_python_constant()
-            and fmt_spec.as_python_constant() == ""
-        ):
-            realized = value.realize()
-            try:
-                py_type = realized.python_type()
-            except NotImplementedError:
-                py_type = None
-            if py_type is not None and py_type.__format__ is object.__format__:
-                try:
-                    from .variables.object_protocol import generic_str
-
-                    str_result = generic_str(self, realized)
-                    self.push(str_result)
-                    return
-                except Unsupported:
-                    if self.output.should_exit:
-                        raise
-
-        fmt_var = VariableTracker.build(
-            self, "{:" + fmt_spec.as_python_constant() + "}"
-        )
-
-        format_fn = VariableTracker.build(self, str.format)
-        self.call_function(format_fn, [fmt_var, value], {})
+        try:
+            self.push(pyobject_format(self, value, fmt_spec))
+        except Unsupported:
+            if self.output.should_exit:
+                raise
+            fmt = "{:" + fmt_spec.as_python_constant() + "}"
+            self.push(variables.StringFormatVariable.create(self, fmt, [value], {}))
 
     @break_graph_if_unsupported(
         push=True,
@@ -4619,7 +4401,7 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 f"expected _exception_instance_check(val) to be true, got {val}"
             )
-        if val.exc_type is StopIteration:  # type: ignore[union-attr]
+        if val.python_type() is StopIteration:
             new_val = VariableTracker.build(self, RuntimeError).call_function(
                 self,  # type: ignore[arg-type]
                 [VariableTracker.build(self, "generator raised StopIteration")],
@@ -4687,9 +4469,33 @@ class InstructionTranslatorBase(
                     except NotImplementedError:
                         pass
                 if observes_order:
-                    v.install_dict_order_guard(self)
+                    name = strip_local_scope(v.source.name) if v.source else "mapping"
+                    v.install_dict_order_guard(
+                        self,
+                        recompile_hint=(
+                            f"`{name}` was expanded into keyword arguments for a "
+                            "receiver that can observe **kwargs order or the order "
+                            "of argument errors. Reordering the same names changes "
+                            "that observed sequence, even though valid ordinary "
+                            "named parameters still bind by name. If possible, "
+                            "pass the arguments explicitly, such as "
+                            '`target(x, a=d["a"])` instead of expanding `**d`; '
+                            "otherwise preserve the mapping's key order."
+                        ),
+                    )
                 else:
-                    v.install_dict_keys_match_guard()
+                    name = strip_local_scope(v.source.name) if v.source else "mapping"
+                    v.install_dict_keys_match_guard(
+                        recompile_hint=(
+                            f"`{name}` was expanded into keyword arguments for this "
+                            "call. An added or removed name can change argument "
+                            "binding or its errors, so the old call cannot be "
+                            "reused. This receiver binds ordinary named parameters "
+                            "by name and does not observe keyword order; if "
+                            "possible, pass the arguments explicitly, such as "
+                            '`target(x, a=d["a"])` instead of expanding `**d`.'
+                        )
+                    )
                 side_effects = self.output.side_effects
                 if any(
                     cls in side_effects
@@ -4748,29 +4554,15 @@ class InstructionTranslatorBase(
         else:
             self.push(tos.call_method(self, "__len__", [], {}))
 
+    # CPython tests these tp_flags bits, not isinstance. A type inherits only
+    # one of them, from the first base in its MRO that has one.
     def MATCH_MAPPING(self, inst: Instruction) -> None:
-        """
-        If STACK[-1] is an instance of collections.abc.Mapping, push True.
-        Otherwise, push False
-        """
-        tos = self.stack[-1]
-        self.push(
-            self.inline_user_function_return(
-                VariableTracker.build(self, impl_IS_MAPPING),
-                [tos],
-                {},
-            )
-        )
+        flags = maybe_get_python_type(self.stack[-1]).__flags__
+        self.push(VariableTracker.build(self, bool(flags & Py_TPFLAGS_MAPPING)))
 
     def MATCH_SEQUENCE(self, inst: Instruction) -> None:
-        tos = self.stack[-1]
-        self.push(
-            self.inline_user_function_return(
-                VariableTracker.build(self, impl_MATCH_SEQUENCE),
-                [tos],
-                {},
-            )
-        )
+        flags = maybe_get_python_type(self.stack[-1]).__flags__
+        self.push(VariableTracker.build(self, bool(flags & Py_TPFLAGS_SEQUENCE)))
 
     def MATCH_CLASS(self, inst: Instruction) -> None:
         subject, cls, names = self.popn(3)
@@ -5387,7 +5179,7 @@ class InstructionTranslatorBase(
     def is_co_filename_from_nn_modules(self) -> bool:
         filename = getattr(self.f_code, "co_filename", "<unknown>")
         nn_modules_pattern = re.compile(r".*torch/nn/modules.*")
-        return nn_modules_pattern.match(filename) is not None
+        return nn_modules_pattern.match(normalize_path_separator(filename)) is not None
 
     def store_global_weakref_by_id(self, prefix: str, value: object) -> str:
         global_name = self.output.install_global_by_id(prefix, weakref.ref(value))

@@ -685,7 +685,6 @@ meta_function_expected_failures = {
     torch.bincount : {i32, i64, u8, i16, i8},
     torch.functional.unique : {f64, i32, i64, u8, i16, f16, bf16, b8, i8, f32, u16, u32, u64},
     torch.functional.unique_consecutive : {f64, i32, i64, u8, i16, f16, bf16, b8, i8, f32, u16, u32, u64},
-    torch.histogram : {f64, f32},
     torch.nn.functional.ctc_loss : {f64, f32},
     torch.nn.functional.gaussian_nll_loss : {f16, f64, bf16, f32},
     torch.linalg.lstsq : {f64, f32, c128, c64},
@@ -854,8 +853,6 @@ meta_dispatch_expected_failures = {
     aten._unique2.default : {i8, f64, i64, f16, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
     aten.bincount.default : {i64, i8, i32, i16, u8},
     aten.equal.default : {c64, f16, i8, f64, c128, i64, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
-    aten.histogram.bin_ct : {f32, f64},
-    aten.histogram.bins_tensor : {f32, f64},
     aten.unique_consecutive.default : {i8, f64, i64, f16, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
     aten.unique_dim.default : {i8, f64, i64, f16, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
     aten.upsample_nearest3d.vec : {bf16, f32, f64, u8},
@@ -1225,6 +1222,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_add'),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1327,6 +1325,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1375,6 +1374,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sign', dtypes=complex_types()),
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1430,6 +1430,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1463,6 +1464,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sign', dtypes=complex_types()),
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1520,6 +1522,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1610,7 +1613,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('view_as_complex'),
         skip('sparse.sampled_addmm'),
         xfail('nn.functional.binary_cross_entropy'),
-        xfail('narrow_copy'),
+        xfail('narrow_copy', device_type='cuda'),
         xfail('view_copy'),
         xfail('view'),
         xfail('view_as'),
@@ -1620,6 +1623,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('kron'),
         xfail('nn.functional.channel_shuffle'),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1643,6 +1647,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -2789,6 +2794,38 @@ class TestMetaKernelRegistrations(TestCase):
             )
 
     @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize("dtype", (torch.int32, torch.int64, torch.float8_e4m3fn, torch.float8_e5m2))
+    def test_adaptive_avg_pool2d_backward_unsupported_dtype(self, dtype):
+        x = torch.empty(1, 1, 5, 5, dtype=dtype)
+        grad_output = torch.empty(1, 1, 3, 3, dtype=dtype)
+        with self.assertRaisesRegex(NotImplementedError, "not implemented"):
+            torch.ops.aten._adaptive_avg_pool2d_backward(grad_output, x)
+        with self.assertRaisesRegex(NotImplementedError, "not implemented"):
+            torch.ops.aten._adaptive_avg_pool2d_backward(grad_output.to("meta"), x.to("meta"))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize(
+        "input_size,grad_size",
+        [
+            ((3, 7, 9), (2, 3, 3, 4)),
+            ((2, 3, 7, 9), (3, 3, 4)),
+            ((1, 2, 3, 7, 9), (2, 3, 3, 4)),
+        ],
+    )
+    def test_adaptive_avg_pool2d_backward_mismatched_ranks(self, input_size, grad_size):
+        x = torch.empty(input_size)
+        grad_output = torch.empty(grad_size)
+        error = (
+            f"Expected dimensions {len(input_size)}"
+            if len(input_size) in (3, 4)
+            else "Expected 3D or 4D tensor"
+        )
+        with self.assertRaisesRegex(ValueError, error):
+            torch.ops.aten._adaptive_avg_pool2d_backward(grad_output, x)
+        with self.assertRaisesRegex(ValueError, error):
+            torch.ops.aten._adaptive_avg_pool2d_backward(grad_output.to("meta"), x.to("meta"))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     def test_fill_tensor_dim_check(self):
         x_cpu = torch.randn(3, 4)
         value_cpu = torch.randn(2, 3)
@@ -3010,8 +3047,8 @@ class TestMetaKernelRegistrations(TestCase):
         self.assertEqual(diff_b2.shape, expected_bias_shape)
 
 
-instantiate_device_type_tests(TestMeta, globals())
-instantiate_device_type_tests(TestMetaCudaRef, globals(), only_for="cuda")
+instantiate_device_type_tests(TestMeta, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestMetaCudaRef, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
 
 
 def print_op_str_if_not_supported(op_str):
