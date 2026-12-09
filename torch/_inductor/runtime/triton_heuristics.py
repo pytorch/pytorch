@@ -518,6 +518,10 @@ def check_autotune_cache(
         and os.environ.get("TRITON_INTERPRET", "0") != "1"
     ):
         configs_hash = hash_configs(configs)
+        if _strict_reduction_order(inductor_meta):
+            configs_hash = hashlib.sha256(
+                f"{configs_hash}:strict_reduction_order".encode()
+            ).hexdigest()
 
         from torch._inductor.compile_worker import watchdog
 
@@ -1677,6 +1681,8 @@ class CachingAutotuner(KernelInterface):
         # Backend options are consumed by Triton out-of-band from the kernel
         # signature. They are intentionally *not* present in `constants`.
         options.update(compile_meta.get("backend_options", {}))
+        if _strict_reduction_order(self.inductor_meta):
+            options["enable_fp_fusion"] = False
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
@@ -5680,6 +5686,76 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+def _strict_reduction_order(inductor_meta) -> bool:
+    """A reduction kernel a plugin made strict (``per_kernel_reduction_order``):
+    its reductions run in INNER_TREE order, and FMA contraction is off so that
+    the add order alone fixes the bits. Keyed on the tag alone, so a strict
+    kernel built under another heuristic type (e.g. FIXED, from a pinned config
+    table) still compiles without FMA contraction."""
+    return bool(inductor_meta.get("reduction_order_strict"))
+
+
+_SELECT_REDUCTION_ORDER: list[Callable[..., bool] | None] = []
+
+
+def _select_reduction_order_hook() -> Callable[..., bool] | None:
+    """The incremental-autotune plugin's reduction-order hook, or None where the
+    plugin is absent; looked up once per process."""
+    if not _SELECT_REDUCTION_ORDER:
+        try:
+            from .fb.incremental import select_reduction_order
+        except ImportError:
+            select_reduction_order = None
+        _SELECT_REDUCTION_ORDER.append(select_reduction_order)
+    return _SELECT_REDUCTION_ORDER[0]
+
+
+def _reduction_order_autotune(
+    size_hints, configs, triton_meta, inductor_meta, heuristic_type, filename
+):
+    """``cached_autotune``, after the incremental-autotune plugin, if present,
+    chooses the kernel's reduction order (``per_kernel_reduction_order``). It
+    sets the kernel module's REDUCTION_ORDER, so it runs where the kernel is
+    defined, before any config compiles."""
+    compiled = compiled_kernels_for_load.get()
+    name = inductor_meta.get("kernel_name")
+    if compiled is not None and (thunk := compiled.pop(name, None)) is not None:
+        kernel = thunk()
+        return lambda fn: kernel
+    if (
+        size_hints is not None
+        and heuristic_type
+        in (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+        and not triton_meta.get("native_matmul")
+    ):
+        configs = _enforce_reduction_config_block_minimums(
+            configs, size_hints, inductor_meta
+        )
+    configs = unique_configs(configs)
+    select_reduction_order = _select_reduction_order_hook()
+
+    def decorator(fn):
+        meta = inductor_meta
+        if select_reduction_order is not None and select_reduction_order(
+            fn,
+            inductor_meta,
+            heuristic_type,
+            configs,
+            device=triton_meta.get("device"),
+        ):
+            meta = {**inductor_meta, "reduction_order_strict": True}
+        return cached_autotune(
+            size_hints,
+            configs=configs,
+            triton_meta=triton_meta,
+            inductor_meta=meta,
+            heuristic_type=heuristic_type,
+            filename=filename,
+        )(fn)
+
+    return decorator
+
+
 # A launcher outside the rule's R0_BLOCK group replaces the best one inside it
 # only when it is faster by more than this fraction.
 _RULE_GROUP_MARGIN = 0.1
@@ -5795,7 +5871,7 @@ def reduction(
     inductor_meta: InductorMeta | None = None,
     return_configs=False,
 ):
-    """args to @triton.heuristics()"""
+    """args to @triton.heuristics() for looped (non-persistent) reductions"""
     inductor_meta = {} if inductor_meta is None else inductor_meta
     inductor_meta["reduction_hint"] = reduction_hint
     if inductor_meta.get("no_x_dim"):
@@ -5855,6 +5931,15 @@ def reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5987,6 +6072,15 @@ def persistent_reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.PERSISTENT_REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs,

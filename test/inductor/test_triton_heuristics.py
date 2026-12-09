@@ -950,6 +950,72 @@ class TestTritonHeuristics(TestCase):
         for helper in ("max_with_index", "min_with_index", "welford"):
             self.assertIn(f"triton_helpers.{helper}", tcg._ORDERED_COMBINE)
 
+    def test_strict_reduction_order_tag(self):
+        from torch._inductor.runtime.triton_compat import Config
+        from torch._inductor.runtime.triton_heuristics import _strict_reduction_order
+
+        self.assertTrue(_strict_reduction_order({"reduction_order_strict": True}))
+        self.assertFalse(_strict_reduction_order({}))
+        # A strict kernel built from a pinned config table is FIXED, and still
+        # compiles without FMA contraction even if backend_options sets it True.
+        compile_meta = {
+            "num_warps": 4,
+            "num_stages": 1,
+            "debug": False,
+            "backend_options": {"enable_fp_fusion": True},
+        }
+        for meta, fusion in (({"reduction_order_strict": True}, False), ({}, True)):
+            tuner = types.SimpleNamespace(
+                inductor_meta=meta,
+                heuristic_type=HeuristicType.FIXED,
+                device_props=types.SimpleNamespace(type="cpu"),
+            )
+            options = CachingAutotuner._create_compile_options(
+                tuner, Config({}, num_warps=4, num_stages=1), compile_meta
+            )
+            self.assertEqual(options.get("enable_fp_fusion"), fusion)
+
+        # Strict reductions use a distinct AutotuneCache configs_hash so strict
+        # and non-strict runs do not collide in cache.
+        seen_hashes = []
+        cfgs = [Config({"XBLOCK": 16}, num_warps=4), Config({"XBLOCK": 32}, num_warps=4)]
+        with patch.object(
+            triton_heuristics.AutotuneCache,
+            "create",
+            side_effect=lambda meta, fn, h: seen_hashes.append(h) or None,
+        ):
+            triton_heuristics.check_autotune_cache(cfgs, "k.py", {})
+            triton_heuristics.check_autotune_cache(
+                cfgs, "k.py", {"reduction_order_strict": True}
+            )
+        self.assertEqual(len(seen_hashes), 2)
+        self.assertNotEqual(seen_hashes[0], seen_hashes[1])
+
+        # compiled_kernels_for_load short-circuits before select_reduction_order.
+        called = []
+        sentinel = object()
+        tok = triton_heuristics.compiled_kernels_for_load.set(
+            {"k0": lambda: sentinel}
+        )
+        try:
+            with patch.object(
+                triton_heuristics,
+                "_select_reduction_order_hook",
+                return_value=lambda *a, **kw: called.append(a) or True,
+            ):
+                got = triton_heuristics._reduction_order_autotune(
+                    {"x": 64, "r0_": 64},
+                    cfgs,
+                    {},
+                    {"kernel_name": "k0"},
+                    HeuristicType.REDUCTION,
+                    None,
+                )(lambda: None)
+        finally:
+            triton_heuristics.compiled_kernels_for_load.reset(tok)
+        self.assertIs(got, sentinel)
+        self.assertEqual(called, [])
+
     def test_reduction_order_reaches_triton(self):
         import runpy
         import textwrap
