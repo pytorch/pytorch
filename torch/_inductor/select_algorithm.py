@@ -67,6 +67,7 @@ from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
+    reduction_order_module_default,
     texpr,
     TMACompatibilityChecker,
     TritonKernel,
@@ -1207,6 +1208,7 @@ class TritonTemplateKernel(TritonKernel):
             arg_defs, *_ = self.args.python_argdefs()
             code = IndentedBuffer()
             code.splice(self.gen_common_triton_imports())
+            reduction_order_module_default(code)
             code.splice(self.jit_lines())
             code.writeline(
                 f"def {self.kernel_name}({', '.join(x.full_name() for x in arg_defs)}):"
