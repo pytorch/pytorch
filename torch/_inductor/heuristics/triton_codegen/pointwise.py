@@ -15,6 +15,7 @@ from torch._inductor.heuristics.registry import (
     register_codegen_heuristic,
 )
 from torch._inductor.runtime.hints import TileHint, TRITON_MAX_BLOCK
+from torch._inductor.utils import is_gfx1250_arch
 
 
 if TYPE_CHECKING:
@@ -42,6 +43,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         hinted_configs: list[Any],
         tile_hint: TileHint | None = None,
         inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
@@ -135,6 +137,50 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
 
     Inherits _configs_3d from PointwiseHeuristic (same configs).
     """
+
+    def get_configs(
+        self,
+        size_hints: dict[str, int],
+        bs: int,
+        triton_config_fn: Callable[..., Any],
+        hinted_configs: list[Any],
+        tile_hint: TileHint | None = None,
+        inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        configs = super().get_configs(
+            size_hints,
+            bs,
+            triton_config_fn,
+            hinted_configs,
+            tile_hint=tile_hint,
+            inductor_meta=inductor_meta,
+        )
+        device = (triton_meta or {}).get("device")
+        if (
+            len(size_hints) == 1
+            and len(configs) > 1
+            and device is not None
+            and is_gfx1250_arch(str(device.cc))
+            # A combo kernel's size hint is not its sub-kernels' sizes.
+            and "combo_grid_meta" not in (inductor_meta or {})
+        ):
+            # On wave32 gfx1250, one-wave work-groups win in two cases the list
+            # above misses: a block that covers a whole row of the common
+            # `x0 = xindex % K` index pattern keeps the row index uniform per
+            # program (per-row loads and math once per wave, not per element),
+            # and a single wave with 16 elements per lane keeps more bytes in
+            # flight without barriers. Autotuning picks them only where they win.
+            from torch._inductor.runtime.triton_heuristics import unique_configs
+
+            configs = unique_configs(
+                configs
+                + [
+                    triton_config_fn(size_hints, block, num_warps=num_warps)
+                    for block, num_warps in ((128, 1), (256, 1), (512, 1), (512, 2))
+                ]
+            )
+        return configs
 
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
