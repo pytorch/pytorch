@@ -1294,13 +1294,22 @@ def _is_low_precision_upcast(node: torch.fx.Node) -> bool:
     """True if `node` is a bf16/fp16 -> fp32/fp64 cast, seen through views and scatters.
 
     Example:
-        permute(convert_element_type(mm_bf16, float32))   -> True  (AMP matmul gradient)
-        index_put(convert_element_type(y_fp16, float32))  -> True  (an earlier fold into it)
-        y_fp32                                            -> False
+        permute(convert_element_type(mm_bf16, float32))       -> True  (AMP matmul gradient)
+        index_put(convert_element_type(y_fp16, float32))      -> True  (an earlier fold into it)
+        y_fp32                                                -> False
+        view(convert_element_type(y_bf16, float32), float16)  -> False (a bitcast, not a cast)
     """
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return False
+
+    # Walk only through nodes of val's dtype: view(x, dtype) reinterprets x's bits.
     while node.op == "call_function" and (
         _is_view_op(node.target) or _is_accumulating_scatter(node)
     ):
+        input_val = node.args[0].meta.get("val")
+        if not (isinstance(input_val, torch.Tensor) and input_val.dtype == val.dtype):
+            return False
         node = node.args[0]
 
     if (

@@ -268,6 +268,10 @@ class TestScatterOpt(TestCase):
         def upcast_chained_scatters(y_low, idx0, v0, idx1, v1):
             return chained_scatters(y_low.float(), idx0, v0, idx1, v1)
 
+        def bitcast_tied_grad(y_low, idx, v, up_dtype):
+            # view(dtype) reinterprets the upcast's bits as v's dtype: not an upcast.
+            return tied_grad(y_low.to(up_dtype).view(v.dtype), idx, v)
+
         def parallel_scatters_on_zeros(idx0, idx1, v0, v1):
             z = torch.zeros(32, 64, dtype=v0.dtype)
             return z.index_put((idx0,), v0, accumulate=True) + z.index_put(
@@ -323,6 +327,14 @@ class TestScatterOpt(TestCase):
         y_swamp = torch.full((4, 8), 1000.0)
         idx_swamp = torch.zeros(4096, dtype=torch.long)
         v_swamp = torch.full((4096, 8), 1e-3)
+
+        # bf16 0x6400 cast to fp32 reads [0.0, 1024.0] as fp16. 1024 hits of 0.125 sum
+        # exactly in fp16, but folding rounds each hit against 1024 and drops it.
+        y_bits_fp16 = torch.full((4, 4), 0x6400, dtype=torch.int16).view(torch.bfloat16)
+        idx_1024 = torch.zeros(1024, dtype=torch.long)
+        v_fp16 = torch.full((1024, 8), 0.125, dtype=torch.float16)
+        # bf16 1.625 * 2**72 cast to fp64 reads [0.0, 1000.0] as fp32.
+        y_bits_fp32 = torch.full((4, 4), 1.625 * 2**72, dtype=torch.bfloat16)
 
         def run_case(fn, args, expected_folds, patch):
             with fresh_cache():
@@ -383,6 +395,20 @@ class TestScatterOpt(TestCase):
                 "fp64_skips",
                 tied_grad,
                 (y_swamp.double(), idx_swamp, v_swamp.double()),
+                0,
+                {},
+            ),
+            (
+                "fp32_upcast_viewed_as_fp16_skips",
+                bitcast_tied_grad,
+                (y_bits_fp16, idx_1024, v_fp16, torch.float32),
+                0,
+                {},
+            ),
+            (
+                "fp64_upcast_viewed_as_fp32_skips",
+                bitcast_tied_grad,
+                (y_bits_fp32, idx_swamp, v_swamp, torch.float64),
                 0,
                 {},
             ),
