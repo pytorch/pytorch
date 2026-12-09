@@ -10,15 +10,15 @@ name: In Progress PR Review Run
 #            fetch the PR conversation (reads with the PR review App's token,
 #            GITHUB_TOKEN if it cannot be minted)
 #   announce marks the newest automated review in progress, or says the PR is
-#            too large to review (GITHUB_TOKEN with pull-requests: write only;
-#            no AWS, no environment, no PR code)
+#            too large to review (the PR review App's token, GITHUB_TOKEN if
+#            it cannot be minted; no AWS, no PR code)
 #   review   reads UNTRUSTED code; Bedrock + PutObject on the trace prefix only
 #   publish  verdict JSON -> S3, then posts it as a PR review (the too-large
 #            notice when `review` found the diff over MAX_DIFF_BYTES), or puts
 #            back the review `announce` marked; never runs PR code
 #   withdraw runs instead of the others when `no automated review` was added:
 #            dismisses the automated change requests still standing
-#            (GITHUB_TOKEN with pull-requests: write only, like `announce`)
+#            (token like `announce`)
 #
 # Nothing here changes a label. Dr. CI reads the verdict row and decides
 # `ready for review` from it together with CI status.
@@ -386,9 +386,11 @@ jobs:
           # PR carrying it and the re-review guard never fired.
           HAS_LABEL=$(jq -r --arg l "$REVIEW_LABEL" \
                         'if any(.labels[]?.name; ascii_downcase == ($l | ascii_downcase)) then "true" else "false" end' <<<"$PR_JSON")
-          # The terminal marker, also from the API. Mirrors Stage 1's exclusion,
-          # including its asymmetry: a `labeled` trigger is a maintainer asking
-          # for another review and overrides the marker, anything else does not.
+          # The terminal marker, also from the API. Mirrors Stage 1's exclusion:
+          # `ready for review` stops review on every trigger, including `labeled`
+          # (when prStatusBot adds `in progress` before removing `ready for review`
+          # after a maintainer requests changes). `@pytorchbot review` only runs
+          # once `ready for review` has been removed.
           IS_DONE=$(jq -r --arg l "$DONE_LABEL" \
                         'if any(.labels[]?.name; ascii_downcase == ($l | ascii_downcase)) then "true" else "false" end' <<<"$PR_JSON")
           # The opt-out, read now rather than trusted from Stage 1, so a label
@@ -399,7 +401,7 @@ jobs:
                         'if any(.labels[]?.name; ascii_downcase == ($l | ascii_downcase)) then "true" else "false" end' <<<"$PR_JSON")
           if [ "$IS_DRAFT" != "false" ] || [ "$HAS_LABEL" != "true" ] \
              || [ "$OPTED_OUT" != "false" ] || [ "$TRIGGER_LABEL" != "$REVIEW_LABEL" ] \
-             || { [ "$IS_DONE" = "true" ] && [ "$TRIGGER_EVENT" != "labeled" ]; }; then
+             || [ "$IS_DONE" = "true" ]; then
             echo "::notice::PR #${PR_NUMBER} is not eligible (draft=${IS_DRAFT}, labelled=${HAS_LABEL}, opted_out=${OPTED_OUT}, done=${IS_DONE}, trigger=${TRIGGER_EVENT}, trigger_label=${TRIGGER_LABEL}); no review, no rows"
             echo "eligible=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -610,10 +612,11 @@ jobs:
     # newest automated review in progress, so its verdict is not read as
     # current; `publish` replaces it or puts it back. On a PR over the file
     # cap, posts the too-large notice, since `review` and `publish` stand down.
-    # GITHUB_TOKEN only: no environment, no AWS role, no pull-request code.
+    # `bedrock` only for the App's key: no AWS role, no pull-request code.
     if: needs.prepare.outputs.fresh == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: bedrock
     permissions:
       contents: read
       pull-requests: write
@@ -624,10 +627,29 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # Same App as `prepare`, with write access to pull requests, so reviews
+      # are posted on the App's own API budget rather than GITHUB_TOKEN's
+      # shared one. GITHUB_TOKEN posts if minting fails.
+      - name: Mint the PR review app token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.PR_REVIEW_APP_ID }}
+          private-key: ${{ secrets.PR_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the PR review app token; this job posts with GITHUB_TOKEN."
+
       - name: Mark the previous automated review in progress
         if: needs.prepare.outputs.too_large != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -640,7 +662,7 @@ jobs:
       - name: Say the PR is too large to review
         if: needs.prepare.outputs.too_large == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -1354,6 +1376,23 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # As in `announce`. First, so the always() put-back below has it too.
+      - name: Mint the PR review app token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.PR_REVIEW_APP_ID }}
+          private-key: ${{ secrets.PR_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the PR review app token; this job posts with GITHUB_TOKEN."
+
       - name: Download the sanitized verdict
         id: fetch
         continue-on-error: true
@@ -1425,7 +1464,7 @@ jobs:
         # Runs after the terminal row is in S3, so a posting failure cannot cost telemetry.
         # See the docstring of post_review.py.
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -1436,7 +1475,7 @@ jobs:
         # `always()`: a failed step above must not leave the mark standing.
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           RUN_ID: ${{ github.run_id }}
@@ -1446,11 +1485,12 @@ jobs:
     needs: prepare
     # Only for a run that adding the opt-out label triggered. post_review.py
     # reads the label again before dismissing anything. Like `announce`:
-    # GITHUB_TOKEN only, no environment, no AWS role, no pull-request code.
+    # `bedrock` only for the App's key, no AWS role, no pull-request code.
     # No row is written; the opt-out path never writes one.
     if: needs.prepare.outputs.trigger_label == 'no automated review'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: bedrock
     permissions:
       contents: read
       pull-requests: write
@@ -1461,9 +1501,26 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # As in `announce`.
+      - name: Mint the PR review app token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.PR_REVIEW_APP_ID }}
+          private-key: ${{ secrets.PR_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the PR review app token; this job posts with GITHUB_TOKEN."
+
       - name: Withdraw the automated change requests
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           OPT_OUT_LABEL: ${{ env.OPT_OUT_LABEL }}
