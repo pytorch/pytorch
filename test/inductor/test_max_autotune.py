@@ -4722,9 +4722,7 @@ class TestMaxAutotune(TestCase):
             }
         ):
             self.assertEqual(get_k_splits(M, N, K), [])
-            self.assertEqual(
-                get_ragged_k_splits(M, N, K), [4, 8, 16, 32, 64, 128, 256]
-            )
+            self.assertEqual(get_ragged_k_splits(M, N, K), [4, 8, 16, 32, 64, 128, 256])
         torch.manual_seed(0)
         a = torch.randn(M, K, device=GPU_TYPE).to(torch.bfloat16)
         b = torch.randn(K, N, device=GPU_TYPE).to(torch.bfloat16)
