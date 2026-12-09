@@ -95,6 +95,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
     PLATFORM_SUPPORTS_INT_MM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
+    SM80OrLater,
     SM90OrLater,
     TEST_CUDNN,
     tf32_on_and_off,

@@ -148,6 +148,9 @@ _T = TypeVar("_T")
 _P = ParamSpec("_P")
 _FLATTENED_READ_VAR = sympy.Dummy("flattened_read", integer=True, nonnegative=True)
 _REINDEXING_FUSION_LAUNCH_OVERHEAD_NS = 1_000
+# Max ratio of extra single-user buffer elements to shared read bytes before
+# `can_fusion_increase_peak_memory` refuses a fusion; shared with `lowering.py`.
+FUSION_PEAK_MEMORY_RATIO = 32
 
 
 @dataclasses.dataclass
@@ -10302,7 +10305,9 @@ class Scheduler:
         bw_saving = self.score_fusion_memory(node1, node2)
 
         # The factor 32 here is quite arbitrary.
-        if V.graph.sizevars.statically_known_gt(memory_overhead, 32 * bw_saving):
+        if V.graph.sizevars.statically_known_gt(
+            memory_overhead, FUSION_PEAK_MEMORY_RATIO * bw_saving
+        ):
             return True
         return False
 
