@@ -23,6 +23,7 @@ from torch._inductor.utils import clone_preserve_strides
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
+    IS_WINDOWS,
     parametrize,
     runOnRocm,
     skipIfRocm,
@@ -3713,5 +3714,5 @@ class TestROCmReductionHeuristic(TestCase):
 
 
 if __name__ == "__main__":
-    if IS_LINUX:
+    if IS_LINUX or IS_WINDOWS:
         run_tests()
