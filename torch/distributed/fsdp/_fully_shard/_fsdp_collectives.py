@@ -689,16 +689,23 @@ def foreach_reduce(
     torch.Tensor | list[torch.Tensor] | None,
     torch.Event | None,
     torch.Tensor | None,
+    torch.Stream | None,
 ]:
     """
     ``unsharded_grads`` owns the references to the gradients computed by
     autograd, so clearing the list frees the gradients. The first return value
     holds the buffers that the reduce-scatter state keeps alive until its
-    event: the reduce-scatter input, ``[input, reduce_output, *sharded_grads]``,
-    or ``[input, *held_grads]``. A single-rank group with no all-reduce, no
-    all-reduce hook, the default reduce-scatter input fn, and no CPU offload
-    skips the reduce-scatter buffers. It returns a list of the reduce-dtype
-    copies, the casts on the current stream, and the held gradients instead.
+    event: the reduce-scatter input,
+    ``[reduce_scatter_input, reduce_output, *sharded_grads, *held_grads]``, or,
+    without an all-reduce input, ``[reduce_scatter_input, *held_grads]``. A
+    single-rank group with no all-reduce, no all-reduce hook, the default
+    reduce-scatter input fn, and no CPU offload skips the reduce-scatter
+    buffers. It returns a list of the reduce-dtype copies, the casts on the
+    current stream, and the held gradients instead. The all-reduce input, if
+    any, is the reduce output, ``[reduce_output, *sharded_grads]``, or
+    ``[reduce_output, *held_grads]``. The last value, used only with an
+    all-reduce input, is the current stream when that input holds buffers
+    allocated on it, else None.
     See Note [Reduce buffers on the current stream].
     """
 
@@ -812,10 +819,13 @@ def foreach_reduce(
     #   group's next post_backward costs memory.
     # - A post-accumulate-grad hook of this or a later group can free an
     #   existing sharded gradient that an earlier backward allocated on the
-    #   current stream while the post-reduce stream still adds into it. The
-    #   state that holds the reduce output above also holds these gradients.
-    #   Otherwise the ReduceScatterState holds them and its event becomes the
-    #   post-reduce event.
+    #   current stream while the post-reduce stream still adds into it. An
+    #   AllReduceState, if any, holds these gradients. Otherwise the
+    #   ReduceScatterState holds them and its event becomes the post-reduce
+    #   event.
+    # An AllReduceState that holds current-stream buffers, including a reduce
+    # output that is the single-rank packed input, is released only after
+    # the current stream waits on the post-reduce event.
     # CPU offload keeps all of them on the comm streams.
     on_current_stream = reduce_buffers_in_current_stream and not any(
         fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
@@ -896,6 +906,7 @@ def foreach_reduce(
                     all_reduce_input,
                     all_reduce_event,
                     partial_reduce_output,
+                    None,
                 )
             if partial_reduce_output is not None:
                 reduce_output += partial_reduce_output
@@ -1039,14 +1050,14 @@ def foreach_reduce(
             *held_grads,
         ]
         reduce_scatter_event = post_reduce_event
-    elif held_grads and not held_by_all_reduce_state:
+    elif held_grads and all_reduce_input is None:
         held_buffers = [reduce_scatter_input, *held_grads]
         reduce_scatter_event = post_reduce_event
     elif reduce_output is reduce_scatter_input and all_reduce_input is None:
         reduce_scatter_event = post_reduce_event
     if held_by_all_reduce_state and copies_on_current_stream:
         all_reduce_input = [reduce_output, *sharded_grads]
-    elif held_by_all_reduce_state and held_grads:
+    elif all_reduce_input is not None and held_grads:
         all_reduce_input = [reduce_output, *held_grads]
     return (
         held_buffers,
@@ -1056,6 +1067,7 @@ def foreach_reduce(
         all_reduce_input,
         all_reduce_event,
         None,
+        current_stream if reduce_output_on_current_stream or held_grads else None,
     )
 
 
@@ -1069,7 +1081,7 @@ def _reduce_single_rank(
     casts_on_current_stream: bool,
     held_grads: list[torch.Tensor],
 ) -> tuple[
-    list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
+    list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None, None
 ]:
     """
     Accumulates the gradients of a single-rank group into the sharded gradients
@@ -1135,6 +1147,7 @@ def _reduce_single_rank(
         post_reduce_event,
         reduce_scatter_stream,
         post_reduce_event,
+        None,
         None,
         None,
         None,
