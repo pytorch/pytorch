@@ -683,16 +683,16 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
+        # removed: buffers that some choice does not store to memory, so they are not
+        # allocated before the `if`. A choice that does store one of them allocates it
+        # in its branch, right before its launch, and frees it right after.
         removed = self.removed_buffers
-        # For each choice, the buffers it writes that are not allocated before the
-        # `if`: its branch allocates them right before its launch and frees them right
-        # after it.
         self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
 
     @property
     def removed_buffers(self):
-        # Buffers not allocated before the `if`: those that some choice keeps in
-        # registers.
+        # Buffers not allocated before the `if`: those that some choice does not store
+        # to memory.
         return OrderedSet[str]().union(*(k.removed_buffers for k in self.kernels))
 
     @property
