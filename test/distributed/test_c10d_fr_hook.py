@@ -1457,6 +1457,8 @@ class FlightRecorderHookDumpSignalTest(MultiProcessTestCase):
         backend.fire_abort_hooks()
         self.assertTrue(self._dumped())
         self.assertEqual(self._signals(store), 1)
+        # And the key that wakes the processes waiting for signal 1.
+        self.assertTrue(store.check([_DUMP_SIGNAL_KEY + "/1"]))
         # Stock ProcessGroupNCCL terminates the process on its own key.
         self.assertFalse(store.check(["exception_dump"]))
         # One broadcast per arming, however many failures follow.
@@ -1516,6 +1518,62 @@ class FlightRecorderHookDumpSignalTest(MultiProcessTestCase):
             file_store.wait(["fired"], timedelta(seconds=60))
             store.settle()
             self.assertTrue(self._dumped())
+        hook.remove()
+
+    def _tcp_store(self, file_store):
+        # Rank 0 serves; every rank, rank 0 included, is a client.
+        if self.rank == 0:
+            self._server = dist.TCPStore(
+                "127.0.0.1", 0, self.world_size, True, wait_for_workers=False
+            )
+            file_store.set("port", str(self._server.port))
+        return dist.TCPStore(
+            "127.0.0.1",
+            int(file_store.get("port")),
+            self.world_size,
+            False,
+            timeout=timedelta(seconds=30),
+        )
+
+    def test_tcp_store_waits_for_the_signal(self):
+        # On a TCPStore the signal is waited for, not polled: it is seen long
+        # before the next poll, a minute away, would read it.
+        file_store = dist.FileStore(self.file_name, self.world_size)
+        store = self._tcp_store(file_store)
+        with mock.patch.dict(os.environ, {"TORCH_FR_COORD_CHECK_MILSEC": "60000"}):
+            backend, hook = self._attach(store)
+        file_store.set(f"attached{self.rank}", b"1")
+        file_store.wait([f"attached{r}" for r in range(self.world_size)])
+        # A poller has taken its first read by now.
+        time.sleep(2)
+        if self.rank == 0:
+            backend.fire_abort_hooks()
+            self.assertTrue(self._dumped())
+            self.assertTrue(store.check([_DUMP_SIGNAL_KEY + "/1"]))
+            file_store.wait(["peer_dumped"], timedelta(seconds=60))
+            file_store.set("done", b"1")
+        else:
+            deadline = time.monotonic() + 20
+            while not self._dumped():
+                self.assertLess(time.monotonic(), deadline, "signal not seen")
+                time.sleep(0.01)
+            file_store.set("peer_dumped", b"1")
+            file_store.wait(["done"], timedelta(seconds=60))
+        hook.remove()
+
+    def test_tcp_store_usable_while_waiting(self):
+        # The wait runs on a connection of its own: one on the group's would
+        # hold up its every call until the wait timed out.
+        server = dist.TCPStore("127.0.0.1", 0, 1, True, wait_for_workers=False)
+        store = dist.TCPStore(
+            "127.0.0.1", server.port, 1, False, timeout=timedelta(seconds=30)
+        )
+        _, hook = self._attach(store)
+        time.sleep(1)  # the poller is waiting by now
+        start = time.monotonic()
+        store.set("key", "value")
+        self.assertEqual(store.get("key"), b"value")
+        self.assertLess(time.monotonic() - start, 5)
         hook.remove()
 
     def test_signal_before_attach_is_ignored(self):
@@ -1609,8 +1667,10 @@ class FlightRecorderHookDumpSignalTest(MultiProcessTestCase):
         self.addCleanup(os.close, reader)
         hook.remove()
 
-    def test_failed_result_dumps_without_abort_hooks(self):
-        # gloo-like: no abort hooks, so a failed op result is the failure.
+    def test_failed_result_does_not_dump(self):
+        # gloo-like: no abort hooks. A failed op is left un-retired, but neither
+        # dumps nor signals: the caller may catch the error and carry on. One
+        # that ends the process goes through @record (onFatalError).
         futs = []
 
         class ResultWork(_NoResultWork):
@@ -1621,88 +1681,119 @@ class FlightRecorderHookDumpSignalTest(MultiProcessTestCase):
         rank, world_size = self.rank, self.world_size
 
         class RankedBackend(_NoResultBackend):
-            # The dump file is named after the backend's rank.
             def __init__(self):
                 dist.BackendBase.__init__(self, rank, world_size)
                 self._new_work, self._name = ResultWork, "noabort"
 
         store = _SignalStore(dist.HashStore())
-        backend = RankedBackend()
         pg = dist.ProcessGroup(store, self.rank, self.world_size)
         pg._register_backend(
-            torch.device("cpu"), dist.ProcessGroup.BackendType.CUSTOM, backend
+            torch.device("cpu"), dist.ProcessGroup.BackendType.CUSTOM, RankedBackend()
         )
         pg._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
         pg._set_group_name("noabort")
         hook = FlightRecorderHook.attach(pg, list(range(self.world_size)))
         pg.allreduce(torch.ones(8))
-        pg.allreduce(torch.ones(8))
-        futs[0].set_result(int(WorkResult.SUCCESS))
+        futs[0].set_exception(RuntimeError("Connection closed by peer"))
         self.assertFalse(self._dumped())
-        futs[1].set_exception(RuntimeError("Connection closed by peer"))
-        self.assertTrue(self._dumped())
-        # This process only: the caller may catch the error and carry on, and
-        # signalling would use up every peer's dump.
         self.assertEqual(self._signals(store), 0)
-        # Within the window, the same failure: no second dump, and a peer's
-        # signal is answered with the dump already on disk.
-        os.remove(self._dump_file_name())
-        pg.allreduce(torch.ones(8))
-        futs[2].set_exception(RuntimeError("Connection closed by peer"))
-        self.assertFalse(self._dumped())
-        store.add(_DUMP_SIGNAL_KEY, 1)
-        store.settle()
-        self.assertFalse(self._dumped())
-        # After it, the caller carried on: a later failure dumps afresh, as
-        # the arming was not used up. The window closed at once rather than
-        # in 10 s.
-        FlightRecorderHook._set_local_dump_window_for_testing(0)
-        self.addCleanup(
-            FlightRecorderHook._set_local_dump_window_for_testing, 10 * 1000
+        trace = json.loads(
+            torch._C._distributed_c10d._dump_fr_trace_json(backend="noabort")
         )
-        store.add(_DUMP_SIGNAL_KEY, 1)
-        store.settle()
-        self.assertTrue(self._dumped())
+        (entry,) = trace["entries"]
+        self.assertNotEqual(entry["state"], "completed")
         hook.remove()
 
-    def test_failed_result_in_a_mixed_group(self):
-        # "cpu:gloo,cuda:nccl2": abort hooks are registered on the default
-        # backend only, so a failed op of the other one is reported by its
-        # result alone, and its own recorder is what holds the op.
-        futs = []
+    def test_fatal_error_dumps_signals_and_waits(self):
+        # The rank whose error ends the process dumps, signals, and is held
+        # until the others dumped too, within TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
+        file_store = dist.FileStore(self.file_name, self.world_size)
+        with mock.patch.dict(os.environ, {"TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC": "5000"}):
+            backend, hook = self._attach(_SignalStore(file_store))
+        file_store.set(f"attached{self.rank}", b"1")
+        if self.rank == 0:
+            file_store.wait([f"attached{r}" for r in range(self.world_size)])
+            start = time.monotonic()
+            self.assertTrue(hook._on_fatal_error("fatal ValueError"))
+            elapsed = time.monotonic() - start
+            self.assertTrue(self._dumped())
+            self.assertEqual(int(file_store.get(_DUMP_SIGNAL_KEY)), 1)
+            self.assertTrue(file_store.check(["peer_dumped"]))
+            self.assertGreaterEqual(elapsed, 4.5)
+            self.assertLess(elapsed, 30)
+            # Once per arming: nothing left to dump, signal or wait for.
+            os.remove(self._dump_file_name())
+            start = time.monotonic()
+            self.assertTrue(hook._on_fatal_error("fatal ValueError"))
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertFalse(self._dumped())
+            self.assertEqual(int(file_store.get(_DUMP_SIGNAL_KEY)), 1)
+            file_store.set("done", b"1")
+        else:
+            deadline = time.monotonic() + 60
+            while not self._dumped():
+                self.assertLess(time.monotonic(), deadline, "no dump on the signal")
+                time.sleep(0.01)
+            file_store.set("peer_dumped", b"1")
+            file_store.wait(["done"], timedelta(seconds=60))
+        hook.remove()
 
-        class ResultWork(_NoResultWork):
-            def get_future_result(self):
-                futs.append(torch.futures.Future())
-                return futs[-1]
-
-        rank, world_size = self.rank, self.world_size
-
-        class CpuBackend(_NoResultBackend):
-            def __init__(self):
-                dist.BackendBase.__init__(self, rank, world_size)
-                self._new_work, self._name = ResultWork, "mixed_cpu"
-
-        store = _SignalStore(dist.HashStore())
-        device_backend = _AbortableBackend(rank, world_size)
-        pg = dist.ProcessGroup(store, rank, world_size)
-        pg._register_backend(
-            torch.device("cpu"), dist.ProcessGroup.BackendType.GLOO, CpuBackend()
-        )
-        pg._register_backend(
-            torch.device("cuda"), dist.ProcessGroup.BackendType.CUSTOM, device_backend
-        )
-        pg._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
-        pg._set_group_name("mixed")
-        hook = FlightRecorderHook.attach(pg, list(range(world_size)))
-        self.assertTrue(device_backend.abort_hooks)
-        pg.allreduce(torch.ones(8))
-        futs[0].set_exception(RuntimeError("Connection closed by peer"))
+    def test_fatal_error_after_abort_hook_waits_the_rest(self):
+        # nccl2's blocking wait runs the abort hooks and then throws, so the
+        # error reaches @record once the failure was dumped and signalled.
+        with mock.patch.dict(os.environ, {"TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC": "3000"}):
+            store = _SignalStore(dist.HashStore())
+            backend, hook = self._attach(store)
+        start = time.monotonic()
+        backend.fire_abort_hooks()
         self.assertTrue(self._dumped())
-        with open(self._dump_file_name(), "rb") as f:
-            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
-        self.assertIn("mixed_cpu:all_reduce", names)
-        self.assertEqual(self._signals(store), 0)
+        os.remove(self._dump_file_name())
+        time.sleep(1)
+        self.assertTrue(hook._on_fatal_error("fatal RuntimeError"))
+        self.assertGreaterEqual(time.monotonic() - start, 2.9)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertFalse(self._dumped())
+        self.assertEqual(self._signals(store), 1)
+        hook.remove()
+
+    def test_fatal_error_after_peer_signal_does_not_wait(self):
+        # Another rank signalled first and waits for the others itself.
+        with mock.patch.dict(
+            os.environ, {"TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC": "30000"}
+        ):
+            store = _SignalStore(dist.HashStore())
+            _, hook = self._attach(store)
+        store.add(_DUMP_SIGNAL_KEY, 1)
+        store.settle()
+        self.assertTrue(self._dumped())
+        start = time.monotonic()
+        self.assertTrue(hook._on_fatal_error("fatal RuntimeError"))
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(self._signals(store), 1)
+        hook.remove()
+
+    def test_fatal_error_with_dump_on_timeout_off(self):
+        with mock.patch.dict(os.environ, {"TORCH_FR_DUMP_ON_TIMEOUT": "0"}):
+            store = _SignalStore(dist.HashStore())
+            _, hook = self._attach(store)
+        self.assertFalse(hook._on_fatal_error("fatal RuntimeError"))
+        self.assertFalse(self._dumped())
+        self.assertFalse(store.check([_DUMP_SIGNAL_KEY]))
+        hook.remove()
+
+    def test_fatal_error_does_not_wait_without_a_store_signal(self):
+        # The broadcast failed: no peer was signalled, so none is waited for.
+        with mock.patch.dict(
+            os.environ, {"TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC": "30000"}
+        ):
+            store = _SignalStore(dist.HashStore())
+            _, hook = self._attach(store)
+        store.fail = True
+        start = time.monotonic()
+        self.assertTrue(hook._on_fatal_error("fatal RuntimeError"))
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertTrue(self._dumped())
+        store.fail = False
         hook.remove()
 
     def test_failed_dump_is_not_reported_as_written(self):
@@ -2350,17 +2441,7 @@ def _sigterm_child(mode, marker, events):
         signal.signal(signal.SIGTERM, lambda signum, frame: survived.set())
     elif mode == "ignored":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if mode == "op_failure":
-        # No abort hooks: a failed op result is the failure (gloo).
-        fut = torch.futures.Future()
-
-        class FailingWork(_NoResultWork):
-            def get_future_result(self):
-                return fut
-
-        backend = _NoResultBackend(FailingWork, name="sigterm")
-    else:
-        backend = _SigtermBackend(0, 1)
+    backend = _SigtermBackend(0, 1)
     store = dist.HashStore()
     pg = dist.ProcessGroup(store, 0, 1)
     pg._register_backend(
@@ -2391,8 +2472,6 @@ def _sigterm_child(mode, marker, events):
         faulthandler.register(signal.SIGTERM, file=sys.stderr, chain=True)
     if mode == "aborted":
         backend.fire_abort_hooks()
-    elif mode == "op_failure":
-        fut.set_exception(RuntimeError("Connection closed by peer"))
     if mode == "fork":
         pid = os.fork()
         if pid == 0:
@@ -2493,6 +2572,86 @@ def _sigterm_child(mode, marker, events):
         time.sleep(1)
 
 
+def _raise_in_record(exc):
+    from torch.distributed.elastic.multiprocessing.errors import record
+
+    @record
+    def main():
+        raise exc
+
+    main()
+
+
+class FlightRecorderHookFatalErrorTest(MultiProcessTestCase):
+    """An error that ends a worker, through torch.distributed.elastic's
+    @record: its trace and its peers' are dumped before it exits."""
+
+    @property
+    def world_size(self):
+        return 2
+
+    def setUp(self):
+        super().setUp()
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "2000"
+        os.environ["TORCH_FR_COORD_CHECK_MILSEC"] = "10"
+        os.environ["TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC"] = "5000"
+        self.tempdir = tempfile.TemporaryDirectory()
+        os.environ["TORCH_FR_DUMP_TEMP_FILE"] = os.path.join(
+            self.tempdir.name, "trace_"
+        )
+        self._spawn_processes()
+
+    def tearDown(self):
+        for var in (
+            "TORCH_FR_DUMP_TEMP_FILE",
+            "TORCH_FR_COORD_CHECK_MILSEC",
+            "TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC",
+        ):
+            os.environ.pop(var, None)
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _dump(self, rank):
+        return os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(rank)
+
+    def test_record_dumps_every_rank(self):
+        store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            "gloo", store=store, rank=self.rank, world_size=self.world_size
+        )
+        dist.all_reduce(torch.ones(4))
+        if self.rank == 0:
+            exc = ValueError("bad batch")
+            with self.assertRaises(ValueError) as raised:
+                _raise_in_record(exc)
+            self.assertIs(raised.exception, exc)
+            # The peer dumped before this rank was let go.
+            self.assertTrue(store.check(["peer_dumped"]))
+            with open(self._dump(0), "rb") as f:
+                names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+            self.assertIn("gloo:all_reduce", names)
+            store.set("done", b"1")
+        else:
+            deadline = time.monotonic() + 60
+            while not os.path.exists(self._dump(1)):
+                self.assertLess(time.monotonic(), deadline, "no dump on the signal")
+                time.sleep(0.01)
+            store.set("peer_dumped", b"1")
+            store.wait(["done"], timedelta(seconds=60))
+        dist.destroy_process_group()
+
+    def test_no_hook_no_wait(self):
+        # Nothing attached: @record behaves as before.
+        start = time.monotonic()
+        with self.assertRaises(ValueError):
+            _raise_in_record(ValueError("bad batch"))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertFalse(os.path.exists(self._dump(self.rank)))
+
+
 @unittest.skipIf(sys.platform == "win32", "SIGTERM dump is POSIX only")
 class FlightRecorderHookSigtermTest(TestCase):
     """The dump on SIGTERM: what a launcher sends the other workers when one
@@ -2514,9 +2673,15 @@ class FlightRecorderHookSigtermTest(TestCase):
             "TORCH_FR_BUFFER_SIZE": "2000",
             "TORCH_FR_DUMP_TEMP_FILE": self.prefix,
             "TORCH_FR_COORD_CHECK_MILSEC": "10",
+            "TORCH_FR_DUMP_ON_SIGTERM": "1",
             **env,
         }
-        with mock.patch.dict(os.environ, env):
+        with mock.patch.dict(os.environ):
+            for var, value in env.items():
+                if value is None:
+                    os.environ.pop(var, None)
+                else:
+                    os.environ[var] = value
             p = ctx.Process(target=_sigterm_child, args=(mode, self.marker, events))
             p.start()
         self.addCleanup(p.kill)
@@ -2568,9 +2733,16 @@ class FlightRecorderHookSigtermTest(TestCase):
         self.assertIn("fr_signal:all_reduce", names)
         self.assertFalse(any(e.get("frames") for e in trace["entries"]))
 
-    @parametrize("var", ["TORCH_FR_DUMP_ON_SIGTERM", "TORCH_FR_DUMP_ON_TIMEOUT"])
-    def test_off(self, var):
-        p, _ = self._start("default", **{var: "0"})
+    @parametrize(
+        "var,value",
+        [
+            ("TORCH_FR_DUMP_ON_SIGTERM", None),  # off by default
+            ("TORCH_FR_DUMP_ON_SIGTERM", "0"),
+            ("TORCH_FR_DUMP_ON_TIMEOUT", "0"),
+        ],
+    )
+    def test_off(self, var, value):
+        p, _ = self._start("default", **{var: value})
         self._terminate(p)
         self.assertEqual(p.exitcode, -signal.SIGTERM)
         self.assertFalse(os.path.exists(self.dump))
@@ -2612,17 +2784,6 @@ class FlightRecorderHookSigtermTest(TestCase):
         # SIGTERM must not overwrite the abort hook's dump. No stack traces:
         # the child fires the abort hook with the GIL held.
         p, _ = self._start("aborted", TORCH_INCLUDE_STACK_TRACE="0")
-        self.assertTrue(os.path.exists(self.dump))
-        os.remove(self.dump)
-        self._terminate(p)
-        self.assertEqual(p.exitcode, -signal.SIGTERM)
-        self.assertFalse(os.path.exists(self.dump))
-
-    def test_recent_failed_op_dump_answers_sigterm(self):
-        # A failed op result dumped without stack traces moments ago; the
-        # process is likely exiting on that error. SIGTERM is answered with
-        # that dump rather than a new one in the interpreter's teardown.
-        p, _ = self._start("op_failure")
         self.assertTrue(os.path.exists(self.dump))
         os.remove(self.dump)
         self._terminate(p)

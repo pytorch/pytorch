@@ -59,13 +59,19 @@
 // The rank that never issued a failed collective, often the culprit of a hang,
 // sees no failure. So, like stock ProcessGroupNCCL, the first abort hook to
 // fire also broadcasts a dump signal through the global store, and one thread
-// per process polls it every TORCH_FR_COORD_CHECK_MILSEC and dumps on a new
-// signal. All groups are assumed to share one root store.
+// per process dumps on a new signal. On a TCPStore it waits for the signal on a
+// connection of its own; on other stores it polls every
+// TORCH_FR_COORD_CHECK_MILSEC. All groups are assumed to share one root store.
 //
-// Launchers SIGTERM the other workers as soon as one fails, so the first
-// attach() that can dump also installs a SIGTERM handler (POSIX only;
-// TORCH_FR_DUMP_ON_SIGTERM=0 turns it off) that dumps, unless already dumped,
-// and then lets the signal take its previous course.
+// An error that ends the process -- one that reaches torch.distributed.
+// elastic's @record, gloo's failed collectives included -- is dumped and
+// signalled the same way, and the process then waits for the other ranks to
+// dump before the launcher stops them; see onFatalError.
+//
+// Launchers SIGTERM the other workers as soon as one fails. With
+// TORCH_FR_DUMP_ON_SIGTERM=1 (off by default; POSIX only) the first attach()
+// that can dump also installs a SIGTERM handler that dumps, unless already
+// dumped, and then lets the signal take its previous course.
 
 #pragma once
 
@@ -123,7 +129,13 @@ class TORCH_API FlightRecorderHook
   // progress; later dumps skip stack traces.
   static void atInterpreterExit();
 
-  static void setLocalDumpWindowForTesting(std::chrono::milliseconds window);
+  // Called by torch.distributed.elastic's @record on an error the process is
+  // about to exit with. Dumps and signals the other ranks as an abort hook
+  // does, then waits until TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC after this
+  // process's signal, as nccl2 does before aborting, so they can dump before
+  // the launcher stops them. Returns false if this hook cannot dump. Call
+  // without the GIL.
+  bool onFatalError(const std::string& reason);
 
  private:
   // The backend serving one device type of the group. A group can mix
@@ -178,8 +190,6 @@ class TORCH_API FlightRecorderHook
   // Dumps the trace to disk, at most once per arming (see rearm()).
   // Deliberately takes no hook lock; see the definition.
   void onAbort();
-  // A failed op of a backend without abort hooks (gloo); see the definition.
-  void onOpFailure(const BackendTarget& target);
   // Null: every backend.
   static void rearm(const Backend* backend);
 
