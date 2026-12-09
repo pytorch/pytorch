@@ -245,6 +245,53 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 self.assertEqual(d.shape, ref.shape)
                 self.assertEqual(d.layout, torch.strided)
 
+    def test_sparse_mask_sparse_compressed(self):
+        def masks(index_dtype):
+            idx = torch.tensor([0, 1, 2], dtype=index_dtype)
+            plain = torch.tensor([0, 1], dtype=index_dtype)
+            blocks = torch.ones(2, 2, 2)
+            return [
+                torch.sparse_csr_tensor(idx, plain, torch.ones(2), (2, 2)),
+                torch.sparse_csc_tensor(idx, plain, torch.ones(2), (2, 2)),
+                torch.sparse_bsr_tensor(idx, plain, blocks, (4, 4)),
+                torch.sparse_bsc_tensor(idx, plain, blocks, (4, 4)),
+                torch.sparse_csr_tensor(
+                    idx.repeat(2, 1), plain.repeat(2, 1), torch.ones(2, 2), (2, 2, 2)
+                ),
+            ]
+
+        def meta(t):
+            if t.layout in (torch.sparse_csr, torch.sparse_bsr):
+                compressed, plain = t.crow_indices(), t.col_indices()
+            else:
+                compressed, plain = t.ccol_indices(), t.row_indices()
+            index_meta = [
+                (i.shape, i.stride(), i.storage_offset(), i.dtype)
+                for i in (compressed, plain)
+            ]
+            t_meta = (t.layout, t.shape, t.dtype, t.device, t._nnz())
+            return t_meta, t.values().shape, index_meta
+
+        for index_dtype in (torch.int64, torch.int32):
+            refs = [
+                meta(torch.ones(m.shape, dtype=torch.float64).sparse_mask(m))
+                for m in masks(index_dtype)
+            ]
+            with FakeTensorMode():
+                for ref, mask in zip(refs, masks(index_dtype)):
+                    out = torch.ones(mask.shape, dtype=torch.float64).sparse_mask(mask)
+                    self.assertTrue(is_fake_tensor(out))
+                    self.assertEqual(meta(out), ref)
+
+    def test_sparse_mask_sparse_compressed_device_mismatch(self):
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("real cuda tensors need an accelerator")
+        with FakeTensorMode():
+            mask = torch.sparse_csr_tensor([0, 1, 2], [0, 1], torch.ones(2), (2, 2))
+            self_cuda = torch.ones(2, 2, device="cuda")
+            with self.assertRaisesRegex(RuntimeError, "same device"):
+                self_cuda.sparse_mask(mask)
+
     def test_sparse_compressed_tensor_creation_pin_memory(self):
         if torch._functorch.config.fake_tensor_propagate_real_tensors:
             self.skipTest("real pin_memory needs an accelerator")
@@ -1268,6 +1315,24 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             out = torch.stack([t, t], dim=1)
             self.assertEqual(out.dim(), 3)
             self.assertEqual(out.size(1), 2)
+
+    def test_to_copy_keeps_symbolic_sizes(self):
+        # bmm's out_dtype meta converts its output with .to(), which runs the
+        # C++ _to_copy kernel; it must not specialize symbolic sizes.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            u0_expr = u0.node.expr
+            u1_expr = u1.node.expr
+            a = torch.empty(4, u0, 8, dtype=torch.float16, device="cpu")
+            b = torch.empty(4, 8, u1, dtype=torch.float16, device="cpu")
+            out = torch.bmm(a, b, torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out.size(1).node.expr, u0_expr)
+        self.assertEqual(out.size(2).node.expr, u1_expr)
+        self.assertNotIn(u0_expr, shape_env.replacements)
+        self.assertNotIn(u1_expr, shape_env.replacements)
 
     def test_batch_tensor(self):
         x = torch.rand((3, 4, 5))
@@ -3007,6 +3072,27 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             self.assertEqual(z.device.type, self.device_type)
             self.assertIs(maybe_get_fake_mode(z), mode)
             self.assertEqual(z.shape, x.shape)
+
+    @parametrize("op_name", ["upsample_bilinear2d", "upsample_trilinear3d"])
+    @parametrize("channels", [3, 15, 16])
+    @parametrize("align_corners", [False, True])
+    def test_upsample_channels_last_small_channels(
+        self, device, op_name, channels, align_corners
+    ):
+        spatial = (4, 5) if op_name == "upsample_bilinear2d" else (4, 5, 6)
+        memory_format = (
+            torch.channels_last if len(spatial) == 2 else torch.channels_last_3d
+        )
+        x = torch.randn(2, channels, *spatial, device=device).contiguous(
+            memory_format=memory_format
+        )
+        op = getattr(torch.ops.aten, op_name).default
+        args = ([3] * len(spatial), align_corners)
+        expected = op(x, *args)
+        with FakeTensorMode() as mode:
+            actual = op(mode.from_tensor(x), *args)
+        self.assertTrue(expected.is_contiguous(memory_format=memory_format))
+        self.checkMetaProps(expected, actual)
 
     def test_upsample_bilinear_small_channels(self, device):
         out = []
