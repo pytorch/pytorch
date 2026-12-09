@@ -320,6 +320,49 @@ class TestCase(PytorchTestCase):
                 )
             )
 
+    def check_grad_compiled(self, device: str, dtype: torch.dtype, op: OpInfo) -> None:
+        desc = Descriptor(
+            op=get_overload_packet_from_name(op.aten_name),
+            device_type=torch.device(device).type,
+            dtype=dtype,
+            variant=Variant.GradCheck | Variant.Op,
+        )
+        self.conditional_skip(desc)
+        tol = self.get_extra_kwargs(desc)
+
+        for sample_input in op.sample_inputs(device, dtype, requires_grad=True):
+            args, kwargs = (sample_input.input, *sample_input.args), sample_input.kwargs
+            out_fn = sample_input.output_process_fn_grad
+            inputs = [
+                t
+                for t in tree_flatten((args, kwargs))[0]
+                if isinstance(t, torch.Tensor) and t.requires_grad
+            ]
+
+            def fn(*args: Any, out_fn=out_fn, **kwargs: Any) -> Any:
+                return out_fn(op.gradcheck_wrapper(op, *args, **kwargs))
+
+            def run(f, args=args, kwargs=kwargs, inputs=inputs) -> Any:
+                outs = [
+                    o
+                    for o in tree_flatten(f(*args, **kwargs))[0]
+                    if isinstance(o, torch.Tensor) and o.requires_grad
+                ]
+                if not outs:
+                    return outs
+                # Same cotangents for eager and compiled.
+                torch.manual_seed(0)
+                grad_outs = [torch.randn_like(o) for o in outs]
+                grads = torch.autograd.grad(outs, inputs, grad_outs, allow_unused=True)
+                return outs, grads
+
+            def actual(fn=fn, run=run) -> Any:
+                # Each sample recompiles; reset so the recompile limit isn't hit.
+                torch._dynamo.reset()
+                return run(torch.compile(fn))
+
+            self.assertSameResult(lambda run=run, fn=fn: run(fn), actual, **tol)
+
 
 aten = torch.ops.aten
 
