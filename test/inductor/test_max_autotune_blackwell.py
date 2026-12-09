@@ -1749,6 +1749,28 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    def test_blackwell_mm_col_reduction_epilogue_split_without_mix_order(self):
+        """A split column reduction fuses whole with mix-order reduction off,
+        since the split is recorded whenever reduction epilogues are on."""
+        kernels, _ = self._run_reduction(
+            self.COL_OPS["sum"],
+            4096,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.template_reduction_epilogue": True,
+                "triton.mix_order_reduction": False,
+                "split_reductions": True,
+            },
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_mm_col_reduction_epilogue_with_pointwise(self):
         """A pointwise node reading the output in place fuses next to a column
         reduction."""
@@ -2027,7 +2049,10 @@ class TestBlackwellTMALoadFusion(TestCase):
                 128, 128, 64, 3, 8, epilogue_subtile=epilogue_subtile
             ),
             tol=1e-5 if op == "mean" else 0,
-            **{"triton.template_reduction_epilogue": True},
+            **{
+                "triton.template_reduction_epilogue": True,
+                "triton.mix_order_reduction": M == 65536,
+            },
         )
         self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
         # mean's column division reads the finished column sum.
@@ -2242,7 +2267,7 @@ class TestBlackwellTMALoadFusion(TestCase):
             return timed[-1]
 
         with mock.patch.object(SIMDScheduling, "benchmark_mix_order_reduction", spy):
-            self._run_reduction(
+            kernels, _ = self._run_reduction(
                 lambda a, b: ((y := (a @ b).float()).sum(0), y.sum(1)),
                 65536,
                 128,
@@ -2251,10 +2276,13 @@ class TestBlackwellTMALoadFusion(TestCase):
                 BlackwellGPUGemmConfig(128, 64, 64, 3, 8),
                 **{
                     "triton.template_reduction_epilogue": True,
+                    "triton.mix_order_reduction": True,
                     "benchmark_template_fusion": True,
                 },
             )
         self.assertTrue(timed and None not in timed, timed)
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -2271,6 +2299,7 @@ class TestBlackwellTMALoadFusion(TestCase):
             BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
             **{
                 "triton.template_reduction_epilogue": True,
+                "triton.mix_order_reduction": True,
                 "split_reductions": False,
             },
         )
