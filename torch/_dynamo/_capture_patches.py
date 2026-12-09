@@ -115,6 +115,15 @@ def _inductor_setting(options: Mapping[str, object], key: str) -> object:
     return options.get(key, getattr(inductor_config, key))
 
 
+def _graph_capture_available() -> bool:
+    # Whether this process has an accelerator Inductor can capture graphs on
+    # (CUDA, or one with a registered Graph Trees backend): without one, no
+    # graph compiled here runs as a CUDA graph.
+    from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+    return torch.accelerator.is_available() and is_graph_tree_backend_available()
+
+
 @contextlib.contextmanager
 def _capture_config(
     *, lowers_kernels: bool, inductor_pins: Mapping[str, bool] | None = None
