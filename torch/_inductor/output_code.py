@@ -648,6 +648,7 @@ class CompiledFxGraph(OutputCode):
     kernel_free_cudagraph: bool
 
     cudagraph_info: CudagraphCachedInfo | None
+    cudagraphs_requested: bool
     partition_maps: list[GraphPartitionMap] | None
     partition_plan: GraphPartitionPlan
     has_uncaptured_partition: bool
@@ -757,6 +758,10 @@ class CompiledFxGraph(OutputCode):
         self.inputs_to_check = ()
 
         cudagraph_info = None
+        # Whether the graph compiled with CUDA graphs asked for. Lowering can
+        # still keep it out of them (disabled_cudagraphs_reason), which leaves
+        # no cudagraph_info, as when they were not asked for.
+        self.cudagraphs_requested = bool(cudagraphs)
         if cudagraphs:
             # check cudagraph disabling reasons from inductor lowering
             if self.disabled_cudagraphs_reason:
@@ -1215,9 +1220,8 @@ class CompiledAOTI(OutputCode):
         if not config.aot_inductor.link_libtorch:
             return
 
-        if (
-            torch._inductor.cpp_builder._IS_MACOS
-            or torch._inductor.cpp_builder._IS_WINDOWS
+        if torch._inductor.cpp_builder._IS_MACOS or (
+            torch._inductor.cpp_builder._IS_WINDOWS and torch.version.hip is None
         ):
             return
 
@@ -1231,8 +1235,11 @@ class CompiledAOTI(OutputCode):
             return
 
         if isinstance(self.filename, list):
+            lib_ext = ".pyd" if torch._inductor.cpp_builder._IS_WINDOWS else ".so"
             current_callable = next(
-                fn for fn in self.filename if isinstance(fn, str) and fn.endswith(".so")
+                fn
+                for fn in self.filename
+                if isinstance(fn, str) and fn.endswith(lib_ext)
             )
         else:
             current_callable = self.filename

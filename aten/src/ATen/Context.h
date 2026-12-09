@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 namespace at {
@@ -41,6 +42,47 @@ class Tensor;
 namespace native::xnnpack::internal {
 TORCH_API void register_backend();
 } // namespace native::xnnpack::internal
+
+// Note [Scoped deterministic algorithms]
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Context::setDeterministicAlgorithms changes the process-wide default, not
+// an active override. Overrides are per OS thread and propagate through
+// ThreadLocalState: autograd engine threads inherit the override of the thread
+// calling backward(), and at::launch tasks inherit the launching thread's
+// override. If a node recorded a forward override, the eager engine runs it
+// under the stricter of that override and the backward caller's effective
+// policy: error takes precedence over warn-only, then disabled. Nodes created
+// without an override, and leaf gradient accumulators (shared across
+// forwards), use the policy of the thread calling backward(). New Python
+// threads and at::parallel_for workers do not inherit overrides; read the
+// setting before entering a parallel region.
+struct DeterministicAlgorithmsSetting {
+  bool enabled;
+  bool warn_only;
+};
+
+// An absent override contributes no constraint; if both are absent, the
+// merged policy must still fall back to the caller's setting.
+inline std::optional<DeterministicAlgorithmsSetting>
+stricterDeterministicOverride(
+    std::optional<DeterministicAlgorithmsSetting> a,
+    std::optional<DeterministicAlgorithmsSetting> b) {
+  if (!b) {
+    return a;
+  }
+  if (!a || !a->enabled) {
+    return b;
+  }
+  if (!b->enabled) {
+    return a;
+  }
+  return DeterministicAlgorithmsSetting{true, a->warn_only && b->warn_only};
+}
+
+TORCH_API std::optional<DeterministicAlgorithmsSetting>
+getDeterministicAlgorithmsOverride();
+TORCH_API void setDeterministicAlgorithmsOverride(
+    std::optional<DeterministicAlgorithmsSetting> setting);
 
 enum class TORCH_API Float32MatmulPrecision { HIGHEST, HIGH, MEDIUM };
 
@@ -350,9 +392,16 @@ class TORCH_API Context {
   //      }
   //    }
 
+  //
+  // deterministicAlgorithms() and deterministicAlgorithmsWarnOnly() return the
+  // current thread's override when one is set (see
+  // Note [Scoped deterministic algorithms]), otherwise the process-wide default
+  // that setDeterministicAlgorithms sets.
   bool deterministicAlgorithms() const;
   bool deterministicAlgorithmsWarnOnly() const;
   void setDeterministicAlgorithms(bool /*b*/, bool /*warn_only*/);
+  bool deterministicAlgorithmsDefault() const;
+  bool deterministicAlgorithmsWarnOnlyDefault() const;
   bool deterministicFillUninitializedMemory() const;
   void setDeterministicFillUninitializedMemory(bool /*b*/);
 
