@@ -46,13 +46,13 @@ class ShardedTensorTestBase(MultiProcessTestCase):
             # Bind on the device type the test was instantiated for:
             # torch.accelerator is the process-wide default accelerator, which is
             # a different type on a host that registers more than one.
-            device_mod = (
-                torch.get_device_module(device_type)
-                if device_type is not None
-                else torch.accelerator
-            )
-            if device_mod.is_available():
-                device_mod.set_device(self.rank)
+            if device_type is None:
+                if torch.accelerator.is_available():
+                    torch.accelerator.set_device_index(self.rank)
+            else:
+                device_mod = torch.get_device_module(device_type)
+                if device_mod.is_available():
+                    device_mod.set_device(self.rank)
 
     def init_rpc(self):
         rpc_backend_options = rpc.TensorPipeRpcBackendOptions(
