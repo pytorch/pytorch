@@ -142,9 +142,11 @@ inline bool isShellType(ScalarType t) {
 // Dtypes whose element size is not a power of two (Float6_e2m3fn_x4 is 3
 // bytes). Typed kernels cannot be instantiated for them (vectorized loads need
 // power-of-two alignment), so ops that Float4_e2m1fn_x2 runs through existing
-// typed or opaque kernels (copy_, zero_, CUDA cat, where, eq/ne) run on a uint8
-// view with a trailing dim of the element size for these dtypes only. (eq/ne
-// also take that view for Float4_e2m1fn_x2 when one operand is a CPU scalar.)
+// typed or opaque kernels run on a uint8 view with a trailing dim of the
+// element size for these dtypes only (see ATen/native/ElementBytes.h).
+// The list is maintained by hand: add any new dtype whose element size is not
+// 1, 2, 4 or 8.
+static_assert(sizeof(c10::Float6_e2m3fn_x4) == 3);
 inline bool hasNonPowerOfTwoElementSize(ScalarType t) {
   return t == ScalarType::Float6_e2m3fn_x4;
 }

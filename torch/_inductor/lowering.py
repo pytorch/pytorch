@@ -3029,30 +3029,6 @@ def _warn_complex_not_supported():
     )
 
 
-# ATen moves packed shell elements as opaque bytes. In particular, FP6 has
-# three bytes per element, which generated pointwise kernels cannot represent.
-_PACKED_SHELL_FLOAT_FALLBACKS = frozenset(
-    (
-        aten.cat.default,
-        aten.clone.default,
-        aten.copy.default,
-        aten.copy_.default,
-        aten.eq.Tensor,
-        aten.flip.default,
-        aten.gather.default,
-        aten.index.Tensor,
-        aten.index_put.default,
-        aten.index_put_.default,
-        aten.index_select.default,
-        aten.ne.Tensor,
-        aten.roll.default,
-        aten.scatter.src,
-        aten.scatter_.src,
-        aten.where.self,
-    )
-)
-
-
 # There are some types (CPU) which we accept as input but not as output.
 def unsupported_input_tensor(
     t: torch.Tensor, node: torch.fx.Node | None = None
@@ -3067,13 +3043,6 @@ def unsupported_input_tensor(
         return True
 
     if t.is_sparse:
-        return True
-
-    if (
-        t.dtype in _packed_shell_float_dtypes
-        and node is not None
-        and node.target in _PACKED_SHELL_FLOAT_FALLBACKS
-    ):
         return True
 
     if not is_triton_fp8_dtype_supported(t.dtype, t.device):
@@ -3104,6 +3073,13 @@ def unsupported_input_tensor(
             )
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
+
+    if t.dtype in _packed_shell_float_dtypes:
+        # Triton and MPS store fp4x2 as uint8 bytes, but C++ has no fp4x2 type
+        # and no backend has a type for fp6x4's 3-byte element. Where there is
+        # no type, every op runs as an ATen fallback. That includes views: some
+        # view lowerings (unfold, dynamic reshapes) can still emit a copy kernel.
+        return t.dtype != torch.float4_e2m1fn_x2 or t.device.type == "cpu"
 
     if t.dtype == torch.float8_e8m0fnu:
         if not node:
@@ -9498,6 +9474,44 @@ register_foreach_pointwise(aten._foreach_maximum.List, maximum)
 register_foreach_pointwise(aten._foreach_maximum.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_minimum.List, minimum)
 register_foreach_pointwise(aten._foreach_minimum.Scalar, minimum)
+
+
+def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
+    args = [x]
+    if min is not None:
+        args.append(min)
+    if max is not None:
+        args.append(max)
+    dtype = get_promoted_dtype(
+        *args, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
+        limits = torch.iinfo(dtype)
+        if type(min) is int and min < limits.min:
+            min = None
+        if type(max) is int and max > limits.max:
+            max = None
+    x = to_dtype(x, dtype)
+    if min is not None:
+        x = maximum(x, min)
+    if max is not None:
+        x = minimum(x, max)
+    if min is None and max is None:
+        x = clone(x)
+    return x
+
+
+def _foreach_clamp_lowering(
+    self: list[TensorBox], min=None, max=None
+) -> list[TensorBox]:
+    return make_foreach_pointwise(
+        functools.partial(_clamp_scalar_lowering, min=min, max=max)
+    )(self)
+
+
+foreach_clamp = _register_foreach_lowering(
+    aten._foreach_clamp.default, _foreach_clamp_lowering
+)
 register_foreach_pointwise(aten._foreach_clamp_min.List, maximum)
 register_foreach_pointwise(aten._foreach_clamp_min.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_clamp_max.List, minimum)
@@ -9543,6 +9557,9 @@ register_foreach_inplace(
 )
 register_foreach_inplace(
     aten._foreach_div_.Scalar, aten._foreach_div.Scalar, foreach_div_scalar
+)
+register_foreach_inplace(
+    aten._foreach_clamp_.default, aten._foreach_clamp.default, foreach_clamp
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy
