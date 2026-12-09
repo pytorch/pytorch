@@ -11,8 +11,8 @@ on:
     tags:
       - ciflow/slow/*
       - ciflow/slow-rocm-mi200/*
-  #schedule:
-    #- cron: 0 */3 * * *
+  schedule:
+    - cron: 0 0,3,6,9,12,15,18,21 * * * # run every 3 hours for regression coverage
   workflow_dispatch:
 
 concurrency:
