@@ -2,47 +2,33 @@
 
 #ifdef USE_C10D_XCCL
 
-#include <mutex>
-#include <set>
-#include <unordered_map>
-
-#include <c10/core/Device.h>
 #include <c10/xpu/XPUCachingAllocator.h>
+#include <torch/csrc/distributed/c10d/CachingAllocatorHook.hpp>
 
 namespace c10d::xccl2 {
 
 class ProcessGroupXCCL;
 
-// Process-wide singleton that mirrors XPU caching-allocator segments into
-// every live ProcessGroupXCCL via onecclCommRegister. Registering a segment
-// once lets oneCCL skip the per-operation buffer setup, so this is purely a
-// performance optimization -- collectives are correct without it.
-class XCCLCachingAllocatorHook {
- public:
-  static XCCLCachingAllocatorHook& getInstance();
-
-  void regDeregMem(const c10::CachingDeviceAllocator::TraceEntry& te);
-  void registerComm(ProcessGroupXCCL* comm);
-  void deregisterComm(ProcessGroupXCCL* comm);
-
- private:
-  XCCLCachingAllocatorHook();
-
-  // Seeds registeredMemMap_ with segments that already exist when the hook is
-  // first constructed, so a comm created later still registers them.
-  void registerMemPreHook();
-  bool shouldTrackSegment(const c10::MempoolId_t& mempool_id) const;
-
-  struct MemInfo {
-    size_t len;
-    c10::DeviceIndex device;
-  };
-
-  std::mutex mutex_;
-  std::unordered_map<void*, MemInfo> registeredMemMap_;
-  std::set<ProcessGroupXCCL*> registeredComms_;
-  bool register_default_pool_segments_;
+struct XPUCachingAllocatorTraits {
+  static constexpr c10::DeviceType kDeviceType = c10::DeviceType::XPU;
+  static c10::xpu::XPUCachingAllocator::SnapshotInfo snapshot() {
+    return c10::xpu::XPUCachingAllocator::snapshot();
+  }
+  static void attachAllocatorTraceTracker(
+      c10::CachingDeviceAllocator::AllocatorTraceTracker tracker) {
+    c10::xpu::XPUCachingAllocator::attachAllocatorTraceTracker(
+        std::move(tracker));
+  }
+  static bool registerDefaultPoolSegments() {
+    return true;
+  }
 };
+
+// Registers every XPU caching allocator segment with every ProcessGroupXCCL
+// (onecclCommRegister), so oneCCL skips per-operation buffer setup. Purely a
+// performance optimization: collectives are correct without it.
+using XCCLCachingAllocatorHook =
+    ::c10d::CachingAllocatorHook<ProcessGroupXCCL, XPUCachingAllocatorTraits>;
 
 } // namespace c10d::xccl2
 
