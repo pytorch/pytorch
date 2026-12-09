@@ -47,7 +47,7 @@ from torch.testing._internal.common_dtype import (
     all_types, all_types_and_complex_and, floating_and_complex_types, integral_types,
     floating_and_complex_types_and, floating_types_and, complex_types,
 )
-from torch.testing._internal.common_cuda import BF16X9_SUPPORTED, CDNA2OrLater, RDNA3OrLater, IS_SM90, PLATFORM_SUPPORTS_BF16, SM80OrLater, SM90OrLater, tf32_enabled, tf32_on_and_off, \
+from torch.testing._internal.common_cuda import BF16X9_SUPPORTED, CDNA2OrLater, RDNA3OrLater, IS_SM90, PLATFORM_SUPPORTS_BF16, SM90OrLater, tf32_enabled, tf32_on_and_off, \
     _get_magma_version, _get_torch_cuda_version, TEST_MULTIGPU, PLATFORM_SUPPORTS_FP8, PLATFORM_SUPPORTS_MX_GEMM, blas_library_context, ROCM_VERSION, \
     PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, gcn_arch_matches
 from torch.testing._internal.common_quantization import _group_quantize_tensor, _dynamically_quantize_per_channel, \
@@ -7420,8 +7420,8 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @parametrize("name", list(_OUT_DTYPE_SHAPES))
     @dtypes(torch.bfloat16, torch.half, torch.float32, torch.complex64)
     def test_out_dtype_matmul_forward(self, device, dtype, name):
-        if dtype == torch.bfloat16 and self.device_type == "cuda" and not SM80OrLater:
-            self.skipTest("bf16 GEMMs need SM80 or later")
+        if dtype == torch.bfloat16 and self.device_type == "cuda" and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bf16 GEMMs need bfloat16 support")
 
         # fp16/bf16 inputs can write fp32; other dtypes only allow out_dtype == dtype.
         out_dtype = torch.float32 if dtype in (torch.bfloat16, torch.half) else dtype
@@ -7485,7 +7485,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             full = make_bias(result.shape)
             # (bias, out=) pairs.
             bias_and_outs = [(full, full)]
-            if self.device_type == "cpu":
+            if self.device_type == "cpu" or name == "addmm":
                 column_shape = (*result.shape[:-1], 1)
                 row, column = make_bias(bias.shape), make_bias(column_shape)
                 strided_row = make_bias(2 * result.shape[-1])[::2]
@@ -7500,7 +7500,10 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                 expected_bias_out = self._call_matmul(name, bias_in, *[t.to(out_dtype) for t in mats])
                 with warnings.catch_warnings():
                     # Resizing a non-empty out= warns.
-                    warnings.simplefilter("ignore")
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="An output with one or more elements was resized",
+                    )
                     self._call_matmul(name, bias_in, *mats, out_dtype=out_dtype, out=bias_out)
                 self.assertEqual(bias_out, expected_bias_out)
 
@@ -7561,8 +7564,8 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @parametrize("name", list(_OUT_DTYPE_SHAPES))
     @dtypes(torch.bfloat16, torch.half)
     def test_out_dtype_matmul_double_backward(self, device, dtype, name):
-        if dtype == torch.bfloat16 and self.device_type == "cuda" and not SM80OrLater:
-            self.skipTest("bf16 GEMMs need SM80 or later")
+        if dtype == torch.bfloat16 and self.device_type == "cuda" and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bf16 GEMMs need bfloat16 support")
 
         # First and second derivatives (create_graph=True) match the regular op on fp32 copies of the inputs.
         inputs = [
@@ -7588,11 +7591,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         self.assertEqual(second, [grad.to(dtype) for grad in expected_second])
 
     @onlyNativeDeviceTypes
+    @skipIfTorchDynamo("grad_dtype not supported in compile")
     @parametrize("name", list(_OUT_DTYPE_SHAPES))
     @dtypes(torch.bfloat16, torch.half)
     def test_out_dtype_matmul_backward_precision(self, device, dtype, name):
-        if dtype == torch.bfloat16 and self.device_type == "cuda" and not SM80OrLater:
-            self.skipTest("bf16 GEMMs need SM80 or later")
+        if dtype == torch.bfloat16 and self.device_type == "cuda" and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bf16 GEMMs need bfloat16 support")
 
         # Backward runs in out_dtype (fp32). The activations share a large mean and the grad sums to
         # zero over tokens, so the weight gradient cancels: rounding the grad to bf16 first would give
@@ -7630,7 +7634,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @onlyNativeDeviceTypes
     @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "requires dynamo")
     @skipIfTorchDynamo("calls torch.compile")
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
     # TODO: add baddbmm once Inductor lowers aten.baddbmm.dtype (pytorch/pytorch#202009).
     @parametrize("name", ["mm", "addmm", "bmm"])
     def test_out_dtype_matmul_compile(self, device, name):
