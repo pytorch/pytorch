@@ -3470,7 +3470,9 @@ Arguments:
               R"(
 Register ``hook``, a callable taking no arguments, to run before the backend
 aborts on a timeout or error, e.g. to capture debug state. Only some backends
-support abort hooks (see ``supports_abort_hooks``); others raise.
+support abort hooks (see ``supports_abort_hooks``); others raise. When an NCCL
+symmetric window registration times out or fails, ``nccl`` aborts the
+communicator first and runs the hook afterwards.
 
 A single failure may run the hook more than once, possibly concurrently from
 different threads, so it must be idempotent. A hook that should only run once
@@ -3704,7 +3706,9 @@ Unsupported backends ignore this call. This API is experimental and subject to c
               R"(
 Register ``hook``, a callable taking no arguments, to run before the backend
 aborts on a timeout or error, e.g. to capture debug state. Only some backends
-support abort hooks (see ``supports_abort_hooks``); others raise.
+support abort hooks (see ``supports_abort_hooks``); others raise. When an NCCL
+symmetric window registration times out or fails, ``nccl`` aborts the
+communicator first and runs the hook afterwards.
 
 A single failure may run the hook more than once, possibly concurrently from
 different threads, so it must be idempotent. A hook that should only run once
@@ -4787,11 +4791,13 @@ Returns:
           &::c10d::nccl2::ProcessGroupNCCL::registerMemPool,
           py::arg("pool"),
           py::arg("symm") = false,
+          py::call_guard<py::gil_scoped_release>(),
           R"(Register ``pool``'s segments with this communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
       .def(
           "deregister_mem_pool",
           &::c10d::nccl2::ProcessGroupNCCL::deregisterMemPool,
           py::arg("pool"),
+          py::call_guard<py::gil_scoped_release>(),
           R"(Deregister ``pool`` from this communicator and tear down its segment windows.)")
       .def(
           "perform_nocolor_split",
@@ -4875,6 +4881,7 @@ Returns:
              bool symm) { self.getPrimary()->registerMemPool(pool, symm); },
           py::arg("pool"),
           py::arg("symm") = false,
+          py::call_guard<py::gil_scoped_release>(),
           R"(Register ``pool``'s segments with the primary communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
       .def(
           "deregister_mem_pool",
@@ -4883,6 +4890,7 @@ Returns:
             self.getPrimary()->deregisterMemPool(pool);
           },
           py::arg("pool"),
+          py::call_guard<py::gil_scoped_release>(),
           R"(Deregister ``pool`` from the primary communicator and tear down its segment windows.)")
       .def(
           "_comm_ptr",

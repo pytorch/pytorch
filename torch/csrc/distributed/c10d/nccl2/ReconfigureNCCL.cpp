@@ -357,6 +357,19 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   TORCH_CHECK(
       init_state_ != InitializationState::FINALIZED,
       "ProcessGroupNCCL has been finalized");
+  // Before any teardown or rendezvous, so the old communicator stays usable.
+  {
+    std::unique_lock lock(memory_registration_mutex_, std::try_to_lock);
+    TORCH_CHECK(
+        lock.owns_lock(),
+        "Cannot reconfigure process group ",
+        name_,
+        " while NCCL memory registration or cleanup is in progress");
+    TORCH_CHECK(
+        !registration_abort_failed_,
+        "Cannot reuse a process group after NCCL registration abort failed");
+  }
+  runPendingAbortHooks();
   auto handles = getOrderedReconfigureHandles(opts);
   auto localHandle = get_reconfigure_handle();
   auto localIt = std::ranges::find(handles, localHandle);
@@ -466,6 +479,18 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
                           << e.what();
     }
   });
+  {
+    // stopWatchdog() cancels a symmetric registration that started after the
+    // check above, and the cancelled registration aborts the communicator.
+    // Later registrations raise before they reach NCCL.
+    std::lock_guard lock(memory_registration_mutex_);
+    TORCH_CHECK(
+        !inQuorum || nccl_comm_ != nullptr,
+        "Cannot reconfigure process group ",
+        name_,
+        ": a concurrent NCCL symmetric registration was cancelled and aborted "
+        "its communicator; call reconfigure() again");
+  }
   std::unique_lock revokeLock(revoke_mutex_);
   ncclComm_t oldComm = nullptr;
   if (init_state_ == InitializationState::INITIALIZED) {

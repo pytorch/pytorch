@@ -61,12 +61,15 @@ constexpr size_t kDefaultMaxEventPoolSize = 1000;
 // destroyed. Copy the string as well so each config owns its own.
 TORCH_API ncclConfig_t cloneNcclConfig(const ncclConfig_t& config);
 
+// Polls a nonblocking operation until it completes. Raises if it fails, times
+// out, or *cancelled is set.
 TORCH_API void waitForNcclCompletion(
     NcclApi& nccl_api,
     ncclComm_t comm,
     ncclResult_t status,
     std::chrono::milliseconds timeout,
-    std::string_view operation);
+    std::string_view operation,
+    const std::atomic<bool>* cancelled = nullptr);
 
 // Aborts comm and logs, rather than throws, on failure.
 TORCH_API void abortCommIgnoringErrors(
@@ -652,6 +655,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void checkTensorDevice(const at::Tensor& tensor) const;
   void checkTensorsDevice(const std::vector<at::Tensor>& tensors) const;
   void runAbortHooks();
+  // Runs the abort hooks of a registration that failed while holding
+  // memory_registration_mutex_ (see registration_abort_hooks_pending_).
+  void runPendingAbortHooks();
 
   void attachMemoryHook();
   // Drops every registration and window. Without a communicator (after an
@@ -723,7 +729,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Identifies the current communicator generation in the reconfigure regime;
   // -1 until the first reconfigure(). Baked into the reconfigure handle so
   // peers can detect membership of the same generation.
-  int64_t reconfigure_uuid_{-1};
+  // Atomic: an aborting registration resets it on an allocator thread.
+  std::atomic<int64_t> reconfigure_uuid_{-1};
   // Keeps handles unique when rank and uuid collide, e.g. a fresh process and
   // a rank that lost its communicator both advertising uuid -1.
   const uint64_t reconfigure_instance_id_{
@@ -745,11 +752,20 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
-  // Guards memoryRegistrationHandles_ and registeredMemPools_:
-  // register/deregister_address run on allocator threads while window ops look
-  // segments up on the main thread. Aborting nccl_comm_ holds it too, so
-  // registration does not call NCCL on a communicator that is being aborted.
+  // Guards memoryRegistrationHandles_, registeredMemPools_ and the plain flags
+  // below: register/deregister_address run on allocator threads while window
+  // ops look segments up on the main thread. Aborting nccl_comm_ holds it too,
+  // so registration does not call NCCL on a communicator that is being aborted.
   std::mutex memory_registration_mutex_;
+  // Set by every teardown (abort, revoke, shutdown); a pending symmetric
+  // registration polls it and stops. Reset when a communicator is created.
+  std::atomic<bool> registration_abort_requested_{false};
+  // Set when a failed registration aborted the communicator; its caller runs
+  // the abort hooks once memory_registration_mutex_ is released.
+  std::atomic<bool> registration_abort_hooks_pending_{false};
+  // Set when aborting the communicator failed. NCCL may still use registered
+  // memory, so the process group cannot be reused.
+  bool registration_abort_failed_{false};
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered
   // (stock does the same via its global ncclCommMemPoolMap); register_address
