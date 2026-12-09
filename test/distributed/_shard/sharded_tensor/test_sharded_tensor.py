@@ -1043,10 +1043,9 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
                 self.assertEqual((2, 20), shard.tensor.size())
                 self.assertEqual(rpc_rank, remote_shard.owner().id)
 
-    @skip_if_lt_x_gpu(4)
+    @with_comms(init_rpc=False)
     def test_sharding_columns(self, device):
         device_type = torch.device(device).type
-        self.init_pg(backend=self.backend(device_type))
 
         for dim in [1, -1]:
             spec = ChunkShardingSpec(
@@ -1171,10 +1170,9 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
         ):
             sharded_tensor.empty(spec, 10, 20, init_rrefs=True)
 
-    @skip_if_lt_x_gpu(4)
+    @with_comms(init_rpc=False)
     def test_insufficient_sharding_dims(self, device):
         device_type = torch.device(device).type
-        self.init_pg(backend=self.backend(device_type))
 
         spec = ChunkShardingSpec(
             dim=0,
