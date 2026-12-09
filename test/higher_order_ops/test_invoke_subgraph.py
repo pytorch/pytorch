@@ -5565,17 +5565,29 @@ class GraphModule(torch.nn.Module):
         def gn_modules(a, b, x):
             return a.lin(x) + b.lin(x)
 
+        class UntrackedBlock(Block):
+            # Dynamo does not track a module with a custom __getattribute__, so it
+            # builds one VariableTracker per source: pair[0] and pair[1] below.
+            def __getattribute__(self, name):
+                return super().__getattribute__(name)
+
         @nested_compile_region
         def gn_tensors(a, b):
             return a * 2 + b
 
         b0, b1, b2 = Block(), Block(), Block()
+        u0, u1, u2 = UntrackedBlock(), UntrackedBlock(), UntrackedBlock()
+        pair = [u0, u0]
         x, y = torch.randn(4, 8), torch.randn(4, 8)
         for name, fn in (
             ("modules", lambda x, y: gn_modules(b0, b0, x) + gn_modules(b1, b2, x)),
             (
                 "modules_reversed",
                 lambda x, y: gn_modules(b1, b2, x) + gn_modules(b0, b0, x),
+            ),
+            (
+                "untracked_modules",
+                lambda x, y: gn_modules(pair[0], pair[1], x) + gn_modules(u1, u2, x),
             ),
             ("tensors", lambda x, y: gn_tensors(x, x) + gn_tensors(x, y)),
             ("tensors_reversed", lambda x, y: gn_tensors(x, y) + gn_tensors(y, y)),
@@ -6700,9 +6712,26 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
             x = gn_pair(blocks[0], blocks[0], x)
             return gn_pair(blocks[1], blocks[2], x)
 
+        class UntrackedBlock(Block):
+            # Dynamo does not track a module with a custom __getattribute__, so it
+            # builds one VariableTracker per source: pair[0] and pair[1] below.
+            def __getattribute__(self, name):
+                return super().__getattribute__(name)
+
+        untracked = [UntrackedBlock(), UntrackedBlock(), UntrackedBlock()]
+        pair = [untracked[0], untracked[0]]
+
+        def fn_repeated_untracked_module(x, box, blocks):
+            x = gn_pair(pair[0], pair[1], x)
+            return gn_pair(untracked[1], untracked[2], x)
+
         blocks = [Block(), Block(), Block()]
         x = torch.randn(4)
-        for fn in (fn_in_frame_object, fn_repeated_module):
+        for fn in (
+            fn_in_frame_object,
+            fn_repeated_module,
+            fn_repeated_untracked_module,
+        ):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
                 compiled = torch.compile(fn, backend="eager", fullgraph=True)

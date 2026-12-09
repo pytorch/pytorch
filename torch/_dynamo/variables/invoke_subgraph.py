@@ -423,11 +423,12 @@ def get_arg_alias_pattern(
             continue
 
         # Tensors and symnodes match by graph node, as in get_flat_proxies.
-        # Objects match by VT: Dynamo builds one VT per Python object.
+        # Objects match by identity: an object that Dynamo does not track (e.g. a
+        # module with a custom __getattribute__) gets one VT per source.
         if tag in (InputTag.TENSOR, InputTag.SYMNODE):
             key: object = vt.as_proxy().node
         else:
-            key = id(vt)
+            key = id(cast(UserDefinedObjectVariable, vt).value)
         pattern.append(first_index.setdefault(key, i))
     return tuple(pattern)
 
