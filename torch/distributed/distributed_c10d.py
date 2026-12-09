@@ -8255,8 +8255,12 @@ def _new_mem_pool(
     allocate new segments at different points.
 
     ``groups`` is fixed for the life of the pool. After group membership
-    changes, joining ranks must create matching pools before any rank allocates
-    from them.
+    changes, joining ranks must create matching pools before any rank
+    allocates from them. With ``nccl`` and ``nccl-lazy``, ``register_mem_pool``
+    only validates the group and symmetric setting: it raises on another group,
+    or for ``symm=True`` on a ``symmetric=False`` pool. ``deregister_mem_pool``
+    is a no-op. A reconfigurable group needs ``device_id`` until
+    ``reconfigure()`` has created its communicator.
 
     Args:
         groups (list[ProcessGroup]): The groups whose backends use the pool.

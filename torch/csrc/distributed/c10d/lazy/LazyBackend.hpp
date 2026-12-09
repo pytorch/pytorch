@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -42,8 +43,9 @@ namespace c10d {
 //
 // Thread safety: user-facing calls follow the Backend contract (the caller
 // serializes them); pair_mu_ additionally protects the pair map so abort()
-// (which may fire from a background thread) can walk it safely. The lock is
-// released around the slow pair-comm construction.
+// (which may fire from a background thread) can walk it safely, and the
+// MemPool segment list, which allocator threads update. The lock is released
+// around the slow pair-comm construction.
 template <typename T>
 class LazyBackend : public Backend {
   static_assert(
@@ -241,15 +243,50 @@ class LazyBackend : public Backend {
   void checkSegmentRegistration(c10::Device device, bool symmetric) override {
     primary_->checkSegmentRegistration(device, symmetric);
   }
+  // Plain segments also go to every pair comm, current and future, since P2P
+  // runs there; symmetric windows stay on the primary. A failed registration
+  // is rolled back through deregisterSegment.
   void registerSegment(
       void* ptr,
       size_t size,
       c10::Device device,
       bool symmetric) override {
     primary_->registerSegment(ptr, size, device, symmetric);
+    if (symmetric) {
+      return;
+    }
+    std::lock_guard<std::mutex> lk(pair_mu_);
+    segments_.push_back({ptr, size, device});
+    for (auto& [_, channel] : pair_comms_) {
+      channel->registerSegment(ptr, size, device, /*symmetric=*/false);
+    }
   }
   void deregisterSegment(void* ptr) override {
-    primary_->deregisterSegment(ptr);
+    std::vector<c10::intrusive_ptr<T>> channels;
+    {
+      std::lock_guard<std::mutex> lk(pair_mu_);
+      std::erase_if(segments_, [&](const Segment& segment) {
+        return segment.ptr == ptr;
+      });
+      for (const auto& [_, channel] : pair_comms_) {
+        channels.push_back(channel);
+      }
+    }
+    channels.push_back(primary_);
+    // Try every comm; the allocator keeps the storage if any of them raises.
+    std::exception_ptr error;
+    for (const auto& backend : channels) {
+      try {
+        backend->deregisterSegment(ptr);
+      } catch (...) {
+        if (!error) {
+          error = std::current_exception();
+        }
+      }
+    }
+    if (error) {
+      std::rethrow_exception(error);
+    }
   }
   at::Tensor allocateTensor(long size, at::TensorOptions options) override {
     return primary_->allocateTensor(size, options);
@@ -392,6 +429,9 @@ class LazyBackend : public Backend {
     std::lock_guard<std::mutex> lk(pair_mu_);
     return pair_comms_.size();
   }
+  std::vector<c10::intrusive_ptr<T>> getPairComms() const {
+    return snapshotPairComms();
+  }
 
  protected:
   // Returns the pair comm for the given peer, creating it on first use.
@@ -442,6 +482,12 @@ class LazyBackend : public Backend {
     }
 
     std::lock_guard<std::mutex> lk(pair_mu_);
+    // Under the lock that registerSegment holds, so each segment reaches the
+    // new channel exactly once.
+    for (const auto& segment : segments_) {
+      sub->registerSegment(
+          segment.ptr, segment.size, segment.device, /*symmetric=*/false);
+    }
     auto [it, inserted] = pair_comms_.emplace(peer, std::move(sub));
     return it->second;
   }
@@ -493,6 +539,13 @@ class LazyBackend : public Backend {
 
   mutable std::mutex pair_mu_;
   std::unordered_map<int, c10::intrusive_ptr<T>> pair_comms_;
+  // Plain MemPool segments, registered with each new pair comm.
+  struct Segment {
+    void* ptr;
+    size_t size;
+    c10::Device device;
+  };
+  std::vector<Segment> segments_;
 
   bool coalescing_active_{false};
   std::unordered_map<int64_t, AbortHook> abort_hooks_;

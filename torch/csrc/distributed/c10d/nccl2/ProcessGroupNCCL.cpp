@@ -463,7 +463,12 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
     // The failed call may have aborted the parent; drop its symmetric-memory
     // registration while nccl_comm_ still names it.
     retireComm();
-    nccl_comm_ = nullptr;
+    {
+      // registerSegment reads both from allocator threads.
+      std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      nccl_comm_ = nullptr;
+      allocator_segments_attached_ = false;
+    }
     throw;
   }
 
