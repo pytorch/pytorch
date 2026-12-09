@@ -1451,6 +1451,153 @@ class TestDynamoTimed(TestCase):
         self.assertEqual(compilation_events[0].param_bytes, 4 * 24)
         self.assertEqual(compilation_events[0].param_count, 3)
 
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    def test_dynamo_timed_nested_same_column_no_double_count(self):
+        from torch._guards import compile_context, CompileContext, CompileId
+
+        now_ns = [1_000_000]
+
+        def advance_us(us: int) -> None:
+            now_ns[0] += us * 1_000
+
+        events = []
+        utils.compilation_time_metrics.clear()
+        utils.cumulative_time_spent_ns.clear()
+
+        with (
+            mock.patch("time.time_ns", side_effect=lambda: now_ns[0]),
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=events.append,
+            ),
+        ):
+            # Compile-time nesting: same column must not double-count, distinct
+            # inner columns must still be recorded, and compilation_time_metrics
+            # still records every invocation.
+            with (
+                compile_context(
+                    CompileContext(CompileId(frame_id=0, frame_compile_id=0))
+                ),
+                utils.get_metrics_context(),
+            ):
+                with utils.dynamo_timed(
+                    "outer_autotune",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                ):
+                    advance_us(2_000)
+                    with utils.dynamo_timed(
+                        "inner_autotune",
+                        dynamo_compile_column_us="compile_time_autotune_time_us",
+                    ):
+                        advance_us(3_000)
+                    advance_us(1_000)
+                    with utils.dynamo_timed(
+                        "inner_triton",
+                        dynamo_compile_column_us="triton_compile_time_us",
+                    ):
+                        advance_us(2_000)
+                    advance_us(2_000)
+
+                with utils.dynamo_timed(
+                    "nested_same_event",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                ):
+                    advance_us(1_000)
+                    with utils.dynamo_timed(
+                        "nested_same_event",
+                        dynamo_compile_column_us="compile_time_autotune_time_us",
+                    ):
+                        advance_us(3_000)
+                    advance_us(2_000)
+
+            # Runtime nesting: same runtime column must not double-count.
+            with utils.dynamo_timed(
+                "outer_rt_autotune",
+                dynamo_compile_column_us="runtime_triton_autotune_time_us",
+            ):
+                advance_us(2_000)
+                with utils.dynamo_timed(
+                    "inner_rt_autotune",
+                    dynamo_compile_column_us="runtime_triton_autotune_time_us",
+                ):
+                    advance_us(3_000)
+                advance_us(3_000)
+            utils.get_runtime_metrics_context().finish()
+
+        self.assertEqual(len(events), 2)
+        compile_event, runtime_event = events
+        self.assertFalse(compile_event.is_runtime)
+        self.assertEqual(compile_event.compile_time_autotune_time_us, 16_000)
+        self.assertEqual(compile_event.triton_compile_time_us, 2_000)
+        self.assertEqual(compile_event.duration_us, 16_000)
+
+        self.assertTrue(runtime_event.is_runtime)
+        self.assertEqual(runtime_event.runtime_triton_autotune_time_us, 8_000)
+        self.assertEqual(runtime_event.duration_us, 8_000)
+
+        self.assertEqual(len(utils.compilation_time_metrics["outer_autotune"]), 1)
+        self.assertEqual(len(utils.compilation_time_metrics["inner_autotune"]), 1)
+        self.assertEqual(len(utils.compilation_time_metrics["inner_triton"]), 1)
+        self.assertEqual(len(utils.compilation_time_metrics["nested_same_event"]), 2)
+        self.assertAlmostEqual(
+            utils.calculate_time_spent()["nested_same_event"], 0.006, places=6
+        )
+
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    def test_dynamo_timed_compile_vs_runtime_context_routing(self):
+        from torch._guards import compile_context, CompileContext, CompileId
+
+        now_ns = [1_000_000]
+
+        def advance_us(us: int) -> None:
+            now_ns[0] += us * 1_000
+
+        events = []
+        with (
+            mock.patch("time.time_ns", side_effect=lambda: now_ns[0]),
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=events.append,
+            ),
+        ):
+            # Active MetricsContext with compile_id=None (e.g. non-strict
+            # torch.export -> compile_fx_aot) must record to compile metrics,
+            # not RuntimeMetricsContext.
+            with (
+                compile_context(CompileContext(None)),
+                utils.get_metrics_context(),
+            ):
+                with utils.dynamo_timed(
+                    "aoti_autotune",
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                ):
+                    advance_us(5_000)
+
+            # Runtime execution outside MetricsContext with a restored
+            # CompileContext (e.g. AutotuneCacheBundler on first graph call)
+            # must still record runtime_* columns to RuntimeMetricsContext.
+            with compile_context(
+                CompileContext(CompileId(frame_id=1, frame_compile_id=0))
+            ):
+                with utils.dynamo_timed(
+                    "rt_autotune",
+                    dynamo_compile_column_us="runtime_triton_autotune_time_us",
+                    compile_id=CompileId(frame_id=1, frame_compile_id=0),
+                    is_backward=False,
+                ):
+                    advance_us(4_000)
+                utils.get_runtime_metrics_context().finish()
+
+        self.assertEqual(len(events), 2)
+        compile_event, runtime_event = events
+        self.assertFalse(compile_event.is_runtime)
+        self.assertEqual(compile_event.compile_time_autotune_time_us, 5_000)
+        self.assertIsNone(compile_event.runtime_triton_autotune_time_us)
+
+        self.assertTrue(runtime_event.is_runtime)
+        self.assertEqual(runtime_event.runtime_triton_autotune_time_us, 4_000)
+        self.assertIsNone(runtime_event.compile_time_autotune_time_us)
+
 
 class TestTimedSync(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR

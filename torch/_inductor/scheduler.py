@@ -8087,7 +8087,11 @@ class Scheduler:
         """
         self.current_device = device
         backend = self.get_backend(device)
-        with dynamo_timed("benchmark_codegened_module"):
+        with dynamo_timed(
+            "benchmark_codegened_module",
+            log_pt2_compile_event=True,
+            dynamo_compile_column_us="compile_time_autotune_time_us",
+        ):
             return backend.benchmark_codegened_module(module)
 
     def _has_layout_conflict_for_template(
@@ -8297,28 +8301,32 @@ class Scheduler:
         hint_override: int | None = None,
         skip_if_perf_cached: bool = False,
     ) -> tuple[LambdaFuture | None, ModuleType]:
-        src_code = self.generate_kernel_code_from_nodes(
-            nodes, benchmark_kernel=True, hint_override=hint_override
-        )
-        mod = PyCodeCache.load(src_code)
+        with dynamo_timed(
+            "compile_benchmark_kernel",
+            dynamo_compile_column_us="compile_time_autotune_time_us",
+        ):
+            src_code = self.generate_kernel_code_from_nodes(
+                nodes, benchmark_kernel=True, hint_override=hint_override
+            )
+            mod = PyCodeCache.load(src_code)
 
-        if not hasattr(mod, "triton_"):
-            return (None, mod)
-
-        if skip_if_perf_cached and mod.__file__ is not None:
-            perf_path = os.path.splitext(mod.__file__)[0] + ".kernel_perf"
-            if os.path.exists(perf_path):
+            if not hasattr(mod, "triton_"):
                 return (None, mod)
 
-        async_compile = torch._inductor.async_compile.AsyncCompile()
-        if not async_compile.use_process_pool():
-            fut = None
-        else:
-            fut = async_compile.triton(kernel_name="triton_", source_code=src_code)
-            if not isinstance(fut, LambdaFuture):
-                raise AssertionError("expected fut to be a LambdaFuture")
+            if skip_if_perf_cached and mod.__file__ is not None:
+                perf_path = os.path.splitext(mod.__file__)[0] + ".kernel_perf"
+                if os.path.exists(perf_path):
+                    return (None, mod)
 
-        return (fut, mod)
+            async_compile = torch._inductor.async_compile.AsyncCompile()
+            if not async_compile.use_process_pool():
+                fut = None
+            else:
+                fut = async_compile.triton(kernel_name="triton_", source_code=src_code)
+                if not isinstance(fut, LambdaFuture):
+                    raise AssertionError("expected fut to be a LambdaFuture")
+
+            return (fut, mod)
 
     def _compile_fused_template(
         self,
@@ -8336,10 +8344,15 @@ class Scheduler:
                 future, mod_fused = self.compile_kernel(
                     node_list_fused, hint_override=choice.hint_override
                 )
-                if future is not None:
-                    future.result()
-                else:
-                    mod_fused.triton_.precompile()
+                with dynamo_timed(
+                    "benchmark_kernel_precompiling",
+                    log_pt2_compile_event=True,
+                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                ):
+                    if future is not None:
+                        future.result()
+                    else:
+                        mod_fused.triton_.precompile()
             except CantSplit:
                 return False
             # Ideally we would more narrowly catch Exceptions here but
@@ -8712,7 +8725,12 @@ class Scheduler:
                     for choice, future, mod_fused in future_choices:
                         try:
                             if future is not None:
-                                future.result()
+                                with dynamo_timed(
+                                    "benchmark_kernel_precompiling",
+                                    log_pt2_compile_event=True,
+                                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                                ):
+                                    future.result()
                         except Exception as e:
                             if fusion_log.isEnabledFor(logging.DEBUG):
                                 fusion_log.debug(
@@ -8923,11 +8941,21 @@ class Scheduler:
                 for choice, future, mod_fused in future_choices:
                     try:
                         if future is not None:
-                            res = future.result()
+                            with dynamo_timed(
+                                "benchmark_kernel_precompiling",
+                                log_pt2_compile_event=True,
+                                dynamo_compile_column_us="compile_time_autotune_time_us",
+                            ):
+                                res = future.result()
                         elif not benchmark_template_fusion:
                             if hasattr(mod_fused, "triton_"):
                                 res = mod_fused.triton_
-                                res.precompile()
+                                with dynamo_timed(
+                                    "benchmark_kernel_precompiling",
+                                    log_pt2_compile_event=True,
+                                    dynamo_compile_column_us="compile_time_autotune_time_us",
+                                ):
+                                    res.precompile()
                             else:
                                 res = None
                         else:
@@ -9051,13 +9079,23 @@ class Scheduler:
 
                 try:
                     # Wait for all compilations to complete
-                    for fut in (
-                        future_and_mod_l1[0],
-                        future_and_mod_l2[0],
-                        future_and_mod_l1_fused[0],
-                    ):
-                        if fut is not None:
-                            fut.result()
+                    futs = [
+                        fut
+                        for fut in (
+                            future_and_mod_l1[0],
+                            future_and_mod_l2[0],
+                            future_and_mod_l1_fused[0],
+                        )
+                        if fut is not None
+                    ]
+                    if futs:
+                        with dynamo_timed(
+                            "benchmark_kernel_precompiling",
+                            log_pt2_compile_event=True,
+                            dynamo_compile_column_us="compile_time_autotune_time_us",
+                        ):
+                            for fut in futs:
+                                fut.result()
 
                     ms1, path1 = self.benchmark_codegened_module(
                         future_and_mod_l1[1],
@@ -14233,7 +14271,12 @@ class Scheduler:
         if device is None:
             raise AssertionError("expected device to be set")
         backend = self.get_backend(device)
-        return backend.benchmark_combo_kernel(node_list, node_benchmark_results)
+        with dynamo_timed(
+            "benchmark_combo_kernel",
+            log_pt2_compile_event=True,
+            dynamo_compile_column_us="compile_time_autotune_time_us",
+        ):
+            return backend.benchmark_combo_kernel(node_list, node_benchmark_results)
 
     def speedup_by_combo_kernel(self, nodes: list[BaseSchedulerNode]) -> bool:
         """
@@ -14274,7 +14317,12 @@ class Scheduler:
 
             if future is not None:
                 try:
-                    future.result()
+                    with dynamo_timed(
+                        "benchmark_kernel_precompiling",
+                        log_pt2_compile_event=True,
+                        dynamo_compile_column_us="compile_time_autotune_time_us",
+                    ):
+                        future.result()
                 except Exception:
                     # The benchmark below recompiles in-process and scores a failure as
                     # inf; deciding here would make the verdict depend on the pool.

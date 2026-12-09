@@ -1,5 +1,11 @@
 # Owner(s): ["module: inductor"]
+import os
+import tempfile
+from unittest import mock
+
 import torch
+import torch._dynamo.config as dynamo_config
+from torch._dynamo import utils as dynamo_utils
 from torch._inductor import config, metrics
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import collect_defined_kernels
@@ -8,7 +14,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
 )
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import HardwareClassification, IS_WINDOWS
 from torch.utils._triton import has_triton
 
 
@@ -128,6 +134,431 @@ class TestMetrics(TestCase):
         kernel_code = kernel_list[0]
         self.assertEqual(
             metrics._parse_kernel_args_num_gb(kernel_code, "pointwise"), 2.0
+        )
+
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "combo_kernels": True,
+            "benchmark_combo_kernel": True,
+            "combo_kernels_autotune": 1,
+            "max_autotune_pointwise": True,
+        }
+    )
+    def test_combo_kernel_benchmark_autotune_telemetry(self, device):
+        class ParallelBranches(torch.nn.Module):
+            def forward(self, a, b, c):
+                return (
+                    torch.relu(a * 2.0 + 1.0),
+                    torch.sin(b) + b * 0.5,
+                    torch.cos(c) - c * 0.25,
+                )
+
+        model = ParallelBranches().to(device)
+        inputs = (
+            torch.randn(2048, 256, device=device),
+            torch.randn(2048, 256, device=device),
+            torch.randn(2048, 256, device=device),
+        )
+        eager_out = model(*inputs)
+
+        torch._dynamo.reset()
+        dynamo_utils.compilation_time_metrics.clear()
+        compilation_events = []
+        compile_time_metrics_snapshot = {}
+        pt2_event_names = []
+
+        def record_compilation_event(event):
+            compilation_events.append(event)
+            if not event.is_runtime:
+                compile_time_metrics_snapshot.update(
+                    {
+                        k: list(v)
+                        for k, v in dynamo_utils.compilation_time_metrics.items()
+                    }
+                )
+
+        def record_pt2_event(event, *args, **kwargs):
+            pt2_event_names.append(event["name"])
+
+        with (
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=record_compilation_event,
+            ),
+            mock.patch(
+                "torch._dynamo.utils.log_chromium_event_internal",
+                side_effect=record_pt2_event,
+            ),
+        ):
+            compiled = torch.compile(model)
+            compiled_out = compiled(*inputs)
+
+        self.assertEqual(compiled_out, eager_out)
+        self.assertIn("benchmark_combo_kernel", compile_time_metrics_snapshot)
+        self.assertIn("benchmark_codegened_module", compile_time_metrics_snapshot)
+        self.assertIn("benchmark_combo_kernel", pt2_event_names)
+        self.assertIn("benchmark_codegened_module", pt2_event_names)
+
+        compile_events = [e for e in compilation_events if not e.is_runtime]
+        self.assertEqual(len(compile_events), 1)
+        compile_event = compile_events[0]
+        self.assertIsNotNone(compile_event.compile_time_autotune_time_us)
+        self.assertGreater(compile_event.compile_time_autotune_time_us, 0)
+        self.assertIsNone(compile_event.runtime_triton_autotune_time_us)
+        self.assertLessEqual(
+            compile_event.compile_time_autotune_time_us,
+            compile_event.inductor_cumulative_compile_time_us,
+        )
+
+        # Verify nested CachingAutotuner scopes did not double-count into
+        # compile_time_autotune_time_us.
+        outer_keys = (
+            "compile_benchmark_kernel",
+            "benchmark_kernel_precompiling",
+            "benchmark_codegened_module",
+            "benchmark_combo_kernel",
+            "benchmark_fused_nodes",
+            "combo_subkernel_compile_time_autotune",
+        )
+        outer_durations = [
+            t for k in outer_keys for t in compile_time_metrics_snapshot.get(k, [])
+        ]
+        outer_us = sum(int(t * 1e6) for t in outer_durations)
+        inner_us = sum(
+            int(t * 1e6)
+            for t in compile_time_metrics_snapshot.get(
+                "CachingAutotuner.benchmark_all_configs", []
+            )
+        )
+        self.assertGreater(inner_us, 0)
+        self.assertLessEqual(
+            abs(compile_event.compile_time_autotune_time_us - outer_us),
+            len(outer_durations) + 10,
+        )
+        self.assertLess(
+            compile_event.compile_time_autotune_time_us, outer_us + inner_us
+        )
+
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "benchmark_fusion": True,
+            "max_autotune_pointwise": True,
+        }
+    )
+    def test_benchmark_fusion_autotune_telemetry(self, device):
+        class FusibleNorm(torch.nn.Module):
+            def forward(self, x):
+                y = x.relu() + 1.0
+                mean = y.mean(dim=-1, keepdim=True)
+                diff = y - mean
+                var = (diff * diff).mean(dim=-1, keepdim=True)
+                return diff * torch.rsqrt(var + 1e-5)
+
+        model = FusibleNorm().to(device)
+        x = torch.randn(512, 1024, device=device)
+        eager_out = model(x)
+
+        torch._dynamo.reset()
+        dynamo_utils.compilation_time_metrics.clear()
+        compilation_events = []
+        compile_time_metrics_snapshot = {}
+        pt2_event_names = []
+
+        def record_compilation_event(event):
+            compilation_events.append(event)
+            if not event.is_runtime:
+                compile_time_metrics_snapshot.update(
+                    {
+                        k: list(v)
+                        for k, v in dynamo_utils.compilation_time_metrics.items()
+                    }
+                )
+
+        def record_pt2_event(event, *args, **kwargs):
+            pt2_event_names.append(event["name"])
+
+        with (
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=record_compilation_event,
+            ),
+            mock.patch(
+                "torch._dynamo.utils.log_chromium_event_internal",
+                side_effect=record_pt2_event,
+            ),
+        ):
+            compiled = torch.compile(model)
+            compiled_out = compiled(x)
+
+        self.assertEqual(compiled_out, eager_out)
+        self.assertIn("benchmark_codegened_module", compile_time_metrics_snapshot)
+        self.assertIn("benchmark_codegened_module", pt2_event_names)
+
+        compile_events = [e for e in compilation_events if not e.is_runtime]
+        self.assertEqual(len(compile_events), 1)
+        compile_event = compile_events[0]
+        self.assertIsNotNone(compile_event.compile_time_autotune_time_us)
+        self.assertGreater(compile_event.compile_time_autotune_time_us, 0)
+        self.assertIsNone(compile_event.runtime_triton_autotune_time_us)
+        self.assertLessEqual(
+            compile_event.compile_time_autotune_time_us,
+            compile_event.inductor_cumulative_compile_time_us,
+        )
+
+        outer_keys = (
+            "compile_benchmark_kernel",
+            "benchmark_kernel_precompiling",
+            "benchmark_codegened_module",
+            "benchmark_fused_nodes",
+        )
+        outer_durations = [
+            t for k in outer_keys for t in compile_time_metrics_snapshot.get(k, [])
+        ]
+        outer_us = sum(int(t * 1e6) for t in outer_durations)
+        inner_us = sum(
+            int(t * 1e6)
+            for t in compile_time_metrics_snapshot.get(
+                "CachingAutotuner.benchmark_all_configs", []
+            )
+        )
+        self.assertGreater(inner_us, 0)
+        self.assertLessEqual(
+            abs(compile_event.compile_time_autotune_time_us - outer_us),
+            len(outer_durations) + 10,
+        )
+        self.assertLess(
+            compile_event.compile_time_autotune_time_us, outer_us + inner_us
+        )
+
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    def test_compile_time_vs_runtime_triton_autotune_telemetry(self, device):
+        class ReductionBlock(torch.nn.Module):
+            def forward(self, x):
+                return (x.sin() * 2.0 + 1.0).sum(dim=-1)
+
+        model = ReductionBlock().to(device)
+        x = torch.randn(1024, 2048, device=device)
+        eager_out = model(x)
+
+        # 1) torch.compile with compile-time Triton autotuning + coordesc.
+        torch._dynamo.reset()
+        dynamo_utils.compilation_time_metrics.clear()
+        events = []
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.dict(os.environ, {"TORCHINDUCTOR_CACHE_DIR": tmpdir}),
+            config.patch(
+                {
+                    "fx_graph_cache": False,
+                    "fx_graph_remote_cache": False,
+                    "autotune_local_cache": True,
+                    "autotune_remote_cache": False,
+                    "max_autotune_pointwise": True,
+                    "coordinate_descent_tuning": True,
+                    "triton.autotune_at_compile_time": True,
+                }
+            ),
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=events.append,
+            ),
+        ):
+            compiled_out = torch.compile(model)(x)
+
+        self.assertEqual(compiled_out, eager_out)
+        self.assertIn(
+            "CachingAutotuner.benchmark_all_configs",
+            dynamo_utils.compilation_time_metrics,
+        )
+        self.assertIn(
+            "CachingAutotuner.coordinate_descent_tuning",
+            dynamo_utils.compilation_time_metrics,
+        )
+        compile_events = [e for e in events if not e.is_runtime]
+        runtime_events = [e for e in events if e.is_runtime]
+        self.assertEqual(len(compile_events), 1)
+        expected_compile_us = sum(
+            int(t * 1e6)
+            for k in (
+                "CachingAutotuner.benchmark_all_configs",
+                "CachingAutotuner.coordinate_descent_tuning",
+            )
+            for t in dynamo_utils.compilation_time_metrics[k]
+        )
+        self.assertIsNotNone(compile_events[0].compile_time_autotune_time_us)
+        self.assertGreater(compile_events[0].compile_time_autotune_time_us, 0)
+        self.assertLessEqual(
+            abs(compile_events[0].compile_time_autotune_time_us - expected_compile_us),
+            10,
+        )
+        self.assertIsNone(compile_events[0].runtime_triton_autotune_time_us)
+        for rt_event in runtime_events:
+            self.assertIsNone(rt_event.runtime_triton_autotune_time_us)
+
+        # 2) AOTInductor compile-time autotuning via default non-strict export.
+        if not IS_WINDOWS:
+            torch._dynamo.reset()
+            dynamo_utils.compilation_time_metrics.clear()
+            aoti_events = []
+            ep = torch.export.export(model, (x,))
+            with (
+                tempfile.TemporaryDirectory() as tmpdir,
+                mock.patch(
+                    "torch._dynamo.utils.log_compilation_event",
+                    side_effect=aoti_events.append,
+                ),
+            ):
+                pkg_path = torch._inductor.aoti_compile_and_package(
+                    ep,
+                    package_path=os.path.join(tmpdir, "model.pt2"),
+                    inductor_configs={
+                        "force_disable_caches": True,
+                        "max_autotune_pointwise": True,
+                        "triton.autotune_at_compile_time": True,
+                    },
+                )
+                aoti_out = torch._inductor.aoti_load_package(pkg_path)(x)
+
+            self.assertEqual(aoti_out, eager_out)
+            aoti_compile_events = [e for e in aoti_events if not e.is_runtime]
+            self.assertEqual(len(aoti_compile_events), 1)
+            self.assertIsNotNone(aoti_compile_events[0].compile_time_autotune_time_us)
+            self.assertGreater(aoti_compile_events[0].compile_time_autotune_time_us, 0)
+            self.assertIsNone(aoti_compile_events[0].runtime_triton_autotune_time_us)
+
+        # 3) Genuine runtime JIT autotuning outside CompileContext/MetricsContext.
+        torch._dynamo.reset()
+        dynamo_utils.compilation_time_metrics.clear()
+        jit_events = []
+        with (
+            config.patch(
+                {
+                    "force_disable_caches": True,
+                    "max_autotune_pointwise": True,
+                    "coordinate_descent_tuning": True,
+                    "triton.autotune_at_compile_time": False,
+                }
+            ),
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=jit_events.append,
+            ),
+        ):
+            jit_out = torch.compile(model)(x)
+
+        self.assertEqual(jit_out, eager_out)
+        jit_compile_events = [e for e in jit_events if not e.is_runtime]
+        jit_runtime_events = [e for e in jit_events if e.is_runtime]
+        self.assertEqual(len(jit_compile_events), 1)
+        self.assertIsNone(jit_compile_events[0].runtime_triton_autotune_time_us)
+        self.assertTrue(
+            any(
+                e.runtime_triton_autotune_time_us is not None
+                and e.runtime_triton_autotune_time_us > 0
+                and e.compile_time_autotune_time_us is None
+                for e in jit_runtime_events
+            ),
+            f"Expected runtime_triton_autotune_time_us > 0 in {jit_runtime_events}",
+        )
+
+    @dynamo_config.patch({"log_compilation_metrics": True})
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "combo_kernels": True,
+            "benchmark_combo_kernel": False,
+            "combo_kernels_autotune": 1,
+            "combo_kernel_per_subkernel_blocks": True,
+            "combo_kernel_compile_time_autotune": True,
+            "max_autotune_pointwise": True,
+        }
+    )
+    def test_combo_subkernel_compile_time_autotune_telemetry(self, device):
+        class ParallelBranches(torch.nn.Module):
+            def forward(self, a, b, c):
+                return (
+                    torch.relu(a * 2.0 + 1.0),
+                    torch.sin(b) + b * 0.5,
+                    torch.cos(c) - c * 0.25,
+                )
+
+        model = ParallelBranches().to(device)
+        inputs = (
+            torch.randn(2048, 256, device=device),
+            torch.randn(2048, 256, device=device),
+            torch.randn(2048, 256, device=device),
+        )
+        eager_out = model(*inputs)
+
+        torch._dynamo.reset()
+        dynamo_utils.compilation_time_metrics.clear()
+        compilation_events = []
+        compile_time_metrics_snapshot = {}
+        pt2_event_names = []
+
+        def record_compilation_event(event):
+            compilation_events.append(event)
+            if not event.is_runtime:
+                compile_time_metrics_snapshot.update(
+                    {
+                        k: list(v)
+                        for k, v in dynamo_utils.compilation_time_metrics.items()
+                    }
+                )
+
+        def record_pt2_event(event, *args, **kwargs):
+            pt2_event_names.append(event["name"])
+
+        with (
+            mock.patch(
+                "torch._dynamo.utils.log_compilation_event",
+                side_effect=record_compilation_event,
+            ),
+            mock.patch(
+                "torch._dynamo.utils.log_chromium_event_internal",
+                side_effect=record_pt2_event,
+            ),
+        ):
+            compiled_out = torch.compile(model)(*inputs)
+
+        self.assertEqual(compiled_out, eager_out)
+        self.assertIn(
+            "combo_subkernel_compile_time_autotune",
+            compile_time_metrics_snapshot,
+        )
+        self.assertIn("combo_subkernel_compile_time_autotune", pt2_event_names)
+        compile_events = [e for e in compilation_events if not e.is_runtime]
+        self.assertEqual(len(compile_events), 1)
+        compile_event = compile_events[0]
+        self.assertIsNotNone(compile_event.compile_time_autotune_time_us)
+        self.assertGreater(compile_event.compile_time_autotune_time_us, 0)
+        self.assertIsNone(compile_event.runtime_triton_autotune_time_us)
+        self.assertLessEqual(
+            compile_event.compile_time_autotune_time_us,
+            compile_event.inductor_cumulative_compile_time_us,
+        )
+
+        outer_durations = compile_time_metrics_snapshot[
+            "combo_subkernel_compile_time_autotune"
+        ]
+        outer_us = sum(int(t * 1e6) for t in outer_durations)
+        inner_us = sum(
+            int(t * 1e6)
+            for t in compile_time_metrics_snapshot.get(
+                "CachingAutotuner.benchmark_all_configs", []
+            )
+        )
+        self.assertGreater(inner_us, 0)
+        self.assertLessEqual(
+            abs(compile_event.compile_time_autotune_time_us - outer_us),
+            len(outer_durations) + 10,
+        )
+        self.assertLess(
+            compile_event.compile_time_autotune_time_us, outer_us + inner_us
         )
 
 
