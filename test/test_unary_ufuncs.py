@@ -23,7 +23,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
-    onlyCUDA,
     ops,
     precisionOverride,
 )
@@ -95,7 +94,6 @@ reference_filtered_ops = list(filter(lambda op: op.ref is not None, unary_ufuncs
 class TestUnaryUfuncs(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyCUDA
     @parametrize(
         "dtype,decimals,values,expected",
         [
