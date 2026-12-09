@@ -168,11 +168,8 @@ class CUDAMemPoolContextVariable(ContextWrappingVariable):
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         stack = ExitStack()
         stack.enter_context(
-            torch.fx.traceback.annotate(
-                {
-                    "mempool": self.mempool.user_object_index,
-                    "mempool_device": self.device_index,
-                }
+            torch.fx.traceback._annotate_mempool(
+                (self.mempool.user_object_index, self.device_index)
             )
         )
         stack.enter_context(torch.fx.traceback.preserve_node_meta())

@@ -340,22 +340,53 @@ def annotate(annotation_dict: dict[str, Any]) -> Iterator[None]:
         ...     pass  # Your computation here
     """
 
-    global current_meta
+    with _replace_custom_annotations(
+        {**current_meta.get("custom", {}), **annotation_dict}
+    ):
+        yield
 
+
+@contextmanager
+def _replace_custom_annotations(annotations: dict[str, Any]) -> Iterator[None]:
     has_custom = "custom" in current_meta
-    old_custom = current_meta.get("custom", {})
-
+    old_custom = current_meta.get("custom")
     try:
-        # Rebind instead of updating in place: a shallow copy of current_meta
-        # (e.g. the one preserve_node_meta restores when Dynamo traces a frame
-        # entered under an ambient annotation) shares the enclosing dict.
-        current_meta["custom"] = {**old_custom, **annotation_dict}
+        # Rebind instead of mutating the dict shared with preserve_node_meta.
+        current_meta["custom"] = annotations
         yield
     finally:
         if has_custom:
             current_meta["custom"] = old_custom
         else:
             del current_meta["custom"]
+
+
+_MEMPOOL_ANNOTATION_KEYS = ("mempool", "mempool_device")
+
+
+def _get_mempool_annotation(meta: dict[str, Any]) -> tuple[int, int] | None:
+    custom = meta.get("custom", {})
+    if "mempool" not in custom:
+        return None
+    return custom["mempool"], custom["mempool_device"]
+
+
+@contextmanager
+def _annotate_mempool(mempool: tuple[int, int] | None) -> Iterator[None]:
+    if mempool is not None:
+        pool, device = mempool
+        with annotate({"mempool": pool, "mempool_device": device}):
+            yield
+    else:
+        custom = current_meta.get("custom", {})
+        with _replace_custom_annotations(
+            {
+                key: value
+                for key, value in custom.items()
+                if key not in _MEMPOOL_ANNOTATION_KEYS
+            }
+        ):
+            yield
 
 
 # Key under node.meta["custom"] used to carry the activation-checkpointing budget

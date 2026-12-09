@@ -1325,6 +1325,11 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 ):
                     return submodule_name
 
+        # See Note [CUDA MemPool inheritance in subgraphs].
+        body_gmod.meta["captured_mempool"] = torch.fx.traceback._get_mempool_annotation(
+            torch.fx.traceback.get_current_meta()
+        )
+
         body_name = super().install_subgraph_in_output_graph(
             tx, fn_vt, fn_args_vt, kwargs, body_gmod, "subgraph"
         )
