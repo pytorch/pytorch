@@ -651,7 +651,8 @@ PyObject* THCPModule_memoryStats(PyObject* _unused, PyObject* arg) {
 PyObject* THCPModule_currentMemoryTotals(PyObject* _unused, PyObject* arg) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(
-      THPUtils_checkLong(arg), "invalid argument to current_memory_totals");
+      THPUtils_checkLong(arg),
+      "invalid argument to memory_allocated/memory_reserved");
   const auto device_index = THPUtils_unpackDeviceIndex(arg);
   const auto [allocated_bytes, reserved_bytes] =
       c10::cuda::CUDACachingAllocator::getCurrentMemoryTotals(device_index);
