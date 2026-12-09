@@ -349,6 +349,11 @@ def reset_cudagraph_trees() -> None:
                 if not container or not container.tree_manager:
                     continue
 
+                # The pool is going away; other threads' trees keep theirs.
+                _release_pool_view(
+                    container.tree_manager.device_index,
+                    container.tree_manager.cuda_graphs_thread_pool,
+                )
                 container.tree_manager.shutdown()
 
         torch._C._set_cached_tensors_enabled(False)
@@ -377,6 +382,28 @@ def get_container(device_index: int) -> TreeManagerContainer:
         return container_dict[device_index]
 
 
+# This thread's tree streams, by device. Kept across reset_cudagraph_trees, so a
+# region told to run on one (get_cudagraph_tree_stream) keeps borrowing.
+_tree_streams = threading.local()
+
+
+def get_cudagraph_tree_stream(device_index: int | None = None) -> torch.Stream:
+    """The stream this thread's cudagraph trees on the device warm up and record
+    on; their pool's blocks are allocated on it. Compiled regions that aren't
+    cudagraphed borrow the pool's dead memory only when they run on it. The same
+    stream across reset_cudagraph_trees."""
+    if device_index is None:
+        device_index = torch.accelerator.current_device_index()
+    streams: dict[int, torch.Stream] | None = getattr(_tree_streams, "by_device", None)
+    if streams is None:
+        streams = _tree_streams.by_device = {}
+    stream = streams.get(device_index)
+    if stream is None:
+        stream = tree_backend.get_graph_interface().create_stream(device_index)
+        streams[device_index] = stream
+    return stream
+
+
 def get_manager(
     device_index: int | None = None, create_if_none_exists: bool = True
 ) -> CUDAGraphTreeManager | None:
@@ -396,6 +423,495 @@ def get_manager(
 
     container = get_obj(local, "tree_manager_containers").get(device_index)
     return None if container is None else container.tree_manager
+
+
+class TreeCallInsideBorrowScope(RuntimeError):
+    """A cudagraph tree function ran inside a scope borrowing its pool."""
+
+
+# Device -> pool of the active borrow scope, on any thread: one per device.
+_borrowing_devices: dict[int, tuple[int, int]] = {}
+_borrowing_devices_lock = threading.Lock()
+# Raw stream of each pool's latest replay. None, and not tracked, until the
+# first borrowing graph is compiled.
+_replay_streams: dict[tuple[int, int], int] | None = None
+# Per pool, the raw stream its latest borrow scope ran on, until the tree's
+# next call, which waits for it if on another stream.
+_borrow_streams: dict[tuple[int, int], int] = {}
+# Per pool, after a scope whose borrowed memory outlived it: (device, the
+# pool's allocated blocks before the scope, the scope's body). The tree can't
+# run while that memory is alive.
+_escaped: dict[
+    tuple[int, int], tuple[int, set[int], Callable[..., Any] | None]  # noqa: set_linter
+] = {}
+# Per pool, the blocks a borrow's restore allocated that no storage owns
+# (outputs carry no deleter): the tree expects none, so they are freed before
+# the tree next touches the allocator (_undo_pool_view).
+_pool_phantoms: dict[tuple[int, int], set[int]] = {}  # noqa: set_linter
+# Per pool with phantoms, a finalizer on its tree's manager that frees them
+# (_release_pool_view) if the manager dies without reset_cudagraph_trees.
+_pool_finalizers: dict[tuple[int, int], weakref.finalize] = {}
+
+
+def track_replay_streams() -> None:
+    """Starts recording replay streams, which borrowing requires."""
+    global _replay_streams
+    if _replay_streams is None:
+        _replay_streams = {}
+        if config.borrow_cudagraph_pool_debug:
+            # Python stacks of live allocations, for _describe_escapes.
+            torch.cuda.memory._record_memory_history(
+                "state", context="alloc", stacks="python"
+            )
+
+
+def _before_replay(device_index: int, pool: tuple[int, int]) -> None:
+    if _replay_streams is not None:
+        _replay_streams[pool] = torch._C._cuda_getCurrentRawStream(device_index)
+        _replay_epochs[pool] += 1
+
+
+def _pool_block_ptrs(
+    device_index: int, pool: tuple[int, int], state: str = "active_allocated"
+) -> set[int]:  # noqa: set_linter
+    """Data ptrs of the pool's blocks in `state`. Slow (an allocator snapshot):
+    only at recordings and when the pool changed unexpectedly."""
+    ptrs: set[int] = set()  # noqa: set_linter
+    snapshot = torch._C._cuda_memorySnapshot((pool[0], pool[1], False))
+    for seg in snapshot["segments"]:
+        if seg["device"] == device_index:
+            for block in seg["blocks"]:
+                if block["state"] == state:
+                    ptrs.add(block["address"])
+    return ptrs
+
+
+def _pool_allocated_ptrs(device_index: int, pool: tuple[int, int]) -> set[int]:  # noqa: set_linter
+    return _pool_block_ptrs(device_index, pool)
+
+
+def _pool_has_pending_blocks(device_index: int, pool: tuple[int, int]) -> bool:
+    """Whether a block of the pool was freed while another stream may still use
+    it (record_stream): the allocator holds it until that stream is done, but a
+    replay writes its memory without asking the allocator."""
+    return bool(_pool_block_ptrs(device_index, pool, "active_pending_free"))
+
+
+class _PoolSync:
+    """What _sync_pool_view last made the allocator's view of a tree's pool."""
+
+    __slots__ = ("node", "epoch", "expected", "freed")
+
+    def __init__(
+        self,
+        node: CUDAGraphNode,
+        epoch: int,
+        expected: set[int],  # noqa: set_linter
+    ) -> None:
+        self.node = weakref.ref(node)
+        # _replay_epochs[pool] when the view was restored.
+        self.epoch = epoch
+        # Data ptrs of the pool's allocated blocks now.
+        self.expected = expected
+        # Dead outputs' ptrs freed since the restore.
+        self.freed: set[int] = set()  # noqa: set_linter
+
+
+# Per device: incremented on every replay while borrowing is tracked.
+_replay_epochs: dict[tuple[int, int], int] = defaultdict(int)
+_pool_syncs: dict[tuple[int, int], _PoolSync] = {}
+# Per node: (outputs_weakrefs, index, data_ptr, cached_tensor_outputs,
+# liveness_check_state) of each output on its path that was live when it
+# finished recording, i.e. allocated in its checkpoint. The lists, not their
+# items: items can be replaced. See torch._C._cuda_cudagraphDeadOutputs.
+_CheckpointOutput = tuple[list[Any], int, int, list[Any], Any]
+_recorded_live_outputs: weakref.WeakKeyDictionary[
+    CUDAGraphNode, list[_CheckpointOutput]
+] = weakref.WeakKeyDictionary()
+
+
+def _checkpoint_outputs(node: CUDAGraphNode) -> list[_CheckpointOutput]:
+    entries = _recorded_live_outputs.get(node)
+    if entries is None:
+        entries = []
+        for depth, path_node in enumerate(node._path_from_root):
+            for i, was_live in enumerate(node.recorded_liveness_after_graph[depth]):
+                if was_live:
+                    meta = path_node.outputs_metadata[i]
+                    if not isinstance(meta, dict):
+                        raise AssertionError(f"expected output metadata, got {meta}")
+                    entries.append(
+                        (
+                            path_node.outputs_weakrefs,
+                            i,
+                            meta["data_ptr"],
+                            path_node.cached_tensor_outputs,
+                            path_node.liveness_check_state,
+                        )
+                    )
+        _recorded_live_outputs[node] = entries
+    return entries
+
+
+def _dead_output_ptrs(node: CUDAGraphNode) -> list[int]:
+    """Data ptrs of outputs live when the node finished recording and dead now
+    (data_ptrs_dead_since_invocation), batched in C++; entries it can't decide,
+    e.g. where the check would detach a stale grad_fn, go through the Python
+    check."""
+    entries = _checkpoint_outputs(node)
+    dead, slow = torch._C._cuda_cudagraphDeadOutputs(entries)
+    for k in slow:
+        weakrefs, i, _, _, _ = entries[k]
+        ref = weakrefs[i]
+        if ref is None or ref.expired():
+            dead.append(k)
+    return [entries[k][2] for k in dead]
+
+
+def _raw_delete_many(ptrs: Iterable[int]) -> None:
+    raw_delete = torch._C._cuda_cudaCachingAllocator_raw_delete
+    for ptr in ptrs:
+        raw_delete(ptr)
+
+
+def _sync_pool_view(
+    manager: CUDAGraphTreeManager, device_index: int
+) -> _PoolSync | None:
+    """Makes the allocator's view of the tree's pool match current liveness.
+
+    The view is the pool's state at the latest recording or checkpoint, and
+    replays bypass the allocator, so it can show live outputs as free. Restore
+    it to the current node's own checkpoint: everything live now was live when
+    that node finished recording (the tree checks before each replay that what
+    should be dead is), so every live output becomes an allocated block. Then
+    free the outputs that have died since. No storage deleters are attached and
+    no cached tensors are dropped, unlike apply_checkpoint_execution_state_in_
+    allocator, so replays and later recordings are unaffected.
+
+    Restores again after any replay, which can bring an output freed here back
+    to life. Returns None, and changes nothing, if the view can't be synced.
+    """
+    node = manager.current_node
+    if not isinstance(node, CUDAGraphNode):
+        raise AssertionError(f"expected a recorded node, got {node}")
+    ckpt = node.checkpoint_allocated
+    if ckpt is None or node.checkpointed_caching_state is None:
+        log.debug(
+            "borrow_graph_pool: node recorded before borrowing was set up "
+            "(track_replay_streams); not borrowing"
+        )
+        return None
+    pool = manager.cuda_graphs_thread_pool
+    epoch = _replay_epochs[pool]
+    sync = _pool_syncs.get(pool)
+    # A replay can revive outputs freed below, so restore after one, unless
+    # none were freed: then the view is the node's checkpoint already. Whatever
+    # else changes the pool drops the sync (the tree: _undo_pool_view; escapes:
+    # _end_borrow), and while there is one no storage owns a block of the pool
+    # (see below), so no deleter frees one behind it.
+    if (
+        sync is not None
+        and sync.node() is node
+        and (sync.epoch == epoch or not sync.freed)
+    ):
+        sync.epoch = epoch
+    else:
+        # The sync, if the view is exactly what it says (the binding takes a
+        # Python set).
+        unchanged = (
+            sync
+            if sync is not None
+            and torch._C._cuda_checkPoolLiveAllocations(
+                device_index,
+                pool,
+                sync.expected,
+            )
+            else None
+        )
+        if unchanged is None and _pool_has_pending_blocks(device_index, pool):
+            # The restore can't place such a block; the allocator frees it once
+            # its stream is done, so borrow next time.
+            log.debug("borrow_graph_pool: pool has blocks in use on another stream")
+            _pool_syncs.pop(pool, None)
+            return None
+        current = (
+            unchanged.expected
+            if unchanged is not None
+            else _pool_allocated_ptrs(device_index, pool)
+        )
+        # The restore frees every allocated block in the pool and re-allocates
+        # the checkpoint's. A block allocated now but not in the checkpoint
+        # would be freed under its owner (and the binding raises only after
+        # restoring), so don't restore then. Except dead outputs of the node the
+        # view was last synced to: e.g. an output that died after that sync and
+        # before this node recorded. Outputs carry no deleter, so the view still
+        # has them allocated; free them first. Only if the view is exactly as
+        # that sync left it, so each such block is still that output's.
+        prev = unchanged.node() if unchanged is not None else None
+        phantoms = _pool_phantoms.setdefault(pool, set())  # noqa: set_linter
+        if current - phantoms:
+            # Storages own blocks of the pool (outputs of a recording or
+            # warmup, or given deleters by a checkpoint): the restore would free
+            # them under their owners (with pending stream uses, corrupting the
+            # allocator), and their frees inside a scope would hide escapes
+            # from _cuda_borrowEnd. The tree strips them at the generation's
+            # end, so this is only reached after a failed recording.
+            log.debug("borrow_graph_pool: storages own blocks of the pool")
+            _pool_syncs.pop(pool, None)
+            return None
+        if not current <= ckpt and unchanged is not None and prev is not None:
+            extra = current - ckpt
+            # Aliased outputs share a ptr: free each block once.
+            to_free = list(
+                dict.fromkeys(ptr for ptr in _dead_output_ptrs(prev) if ptr in extra)
+            )
+            if to_free:
+                _raw_delete_many(to_free)
+                current = current - set(to_free)  # noqa: set_linter
+                phantoms.difference_update(to_free)
+                unchanged.expected.difference_update(to_free)
+        if not current <= ckpt:
+            log.debug("borrow_graph_pool: pool has blocks outside the checkpoint")
+            if prev is None:
+                _pool_syncs.pop(pool, None)
+            # Else keep the sync (its view updated above), so a later call can
+            # still free prev's outputs once they die.
+            return None
+        # No storage owns a block (above), so every block the restore
+        # allocates is a phantom. Recorded first: if the restore raises midway,
+        # _undo_pool_view frees those that are allocated.
+        _pool_phantoms[pool] = set(ckpt)  # noqa: set_linter
+        if pool not in _pool_finalizers:
+            finalizer = weakref.finalize(
+                manager, _release_pool_view, device_index, pool
+            )
+            # pyrefly: ignore [missing-attribute]
+            finalizer.atexit = False
+            _pool_finalizers[pool] = finalizer
+        _pool_syncs.pop(pool, None)
+        tree_backend.get_allocator_interface().set_checkpoint_pool_state(
+            device_index, node.checkpointed_caching_state, [], []
+        )
+        sync = _PoolSync(node, epoch, set(ckpt))  # noqa: set_linter
+        _pool_syncs[pool] = sync
+    expected, freed = sync.expected, sync.freed
+    phantoms = _pool_phantoms.get(pool, set())  # noqa: set_linter
+    to_free = []
+    for ptr in _dead_output_ptrs(node):
+        # Only blocks the restore allocated with no owner: an owned block was
+        # freed by its storage's deleter when the output died.
+        if ptr in phantoms and ptr not in freed:
+            to_free.append(ptr)
+            expected.discard(ptr)
+            freed.add(ptr)
+            phantoms.discard(ptr)
+    if to_free:
+        _raw_delete_many(to_free)
+    return sync
+
+
+def _undo_pool_view(manager: CUDAGraphTreeManager) -> None:
+    """Frees the blocks borrows' restores left allocated with no owner, before
+    the tree checkpoints, records, or warms up: it expects the pool to hold
+    only storages it knows (a checkpoint frees every allocated block and
+    raises on any it can't account for; a recording would keep them forever)."""
+    pool = manager.cuda_graphs_thread_pool
+    # Whatever the tree does next changes the pool.
+    _pool_syncs.pop(pool, None)
+    phantoms = _pool_phantoms.pop(pool, None)
+    if not phantoms:
+        return
+    to_free = phantoms & _pool_allocated_ptrs(manager.device_index, pool)
+    if to_free:
+        _raw_delete_many(sorted(to_free))
+
+
+def _release_pool_view(device_index: int, pool: tuple[int, int]) -> None:
+    """Frees the phantoms of a pool whose tree is going away, and drops its
+    borrow state. Run by reset_cudagraph_trees, or by a finalizer on the tree's
+    manager (which may run on any thread, during gc), so it never raises.
+    Replay outputs still alive afterwards own no memory either way, as without
+    borrowing."""
+    finalizer = _pool_finalizers.pop(pool, None)
+    if finalizer is not None:
+        finalizer.detach()
+    phantoms = _pool_phantoms.pop(pool, None)
+    try:
+        if phantoms:
+            to_free = phantoms & _pool_allocated_ptrs(device_index, pool)
+            if to_free:
+                _raw_delete_many(sorted(to_free))
+    except Exception:
+        log.warning("borrow_graph_pool: freeing borrow view", exc_info=True)
+    for state in (_escaped, _borrow_streams, _pool_syncs, _replay_epochs):
+        state.pop(pool, None)
+    if _replay_streams is not None:
+        _replay_streams.pop(pool, None)
+
+
+_BorrowState = tuple["CUDAGraphTreeManager", _PoolSync]
+
+
+def _begin_borrow(device_index: int) -> _BorrowState | None:
+    """Starts a borrow scope if borrowing is safe now; see borrowing_graph_pool.
+    Returns the tree's manager and its pool's view (see _sync_pool_view)."""
+    if (
+        _replay_streams is None
+        or torch._C._cuda_getDevice() != device_index
+        # Captured, the region would bake in addresses later replays reuse.
+        or torch._C._cuda_isCurrentStreamCapturing()
+    ):
+        return None
+    manager = get_manager(device_index, create_if_none_exists=False)
+    if (
+        manager is None
+        or manager.path_state != ExecutionState.EXECUTION
+        or not isinstance(manager.current_node, CUDAGraphNode)
+    ):
+        return None
+    pool = manager.cuda_graphs_thread_pool
+    # The pool's dead memory was last used by its latest replay.
+    if _replay_streams.get(pool) != torch._C._cuda_getCurrentRawStream(device_index):
+        return None
+    if pool in _escaped:
+        _check_escaped(pool)
+    with _borrowing_devices_lock:
+        if device_index in _borrowing_devices:
+            return None
+        _borrowing_devices[device_index] = pool
+    try:
+        sync = _sync_pool_view(manager, device_index)
+        if sync is not None and torch._C._cuda_borrowBegin(
+            device_index, pool, cast(torch.cuda.Stream, manager.stream).cuda_stream
+        ):
+            return manager, sync
+    except BaseException:
+        _borrowing_devices.pop(device_index, None)
+        raise
+    _borrowing_devices.pop(device_index, None)
+    return None
+
+
+def _end_borrow(
+    state: _BorrowState, completed: bool, fn: Callable[..., Any] | None = None
+) -> None:
+    """Ends a scope from _begin_borrow; raises if borrowed memory outlived it,
+    since the next replay would overwrite it."""
+    manager, sync = state
+    device_index, pool = manager.device_index, manager.cuda_graphs_thread_pool
+    try:
+        clean = torch._C._cuda_borrowEnd()
+    finally:
+        _borrow_streams[pool] = torch._C._cuda_getCurrentRawStream(device_index)
+        _borrowing_devices.pop(device_index, None)
+    if clean:
+        return
+    # The view is no longer what _pool_syncs says.
+    _pool_syncs.pop(pool, None)
+    expected = sync.expected
+    if not _pool_allocated_ptrs(device_index, pool) - expected:
+        return
+    _escaped[pool] = (device_index, expected, fn)
+    if completed:
+        _check_escaped(pool)
+    # Else don't mask the exception in flight: its frames may hold the borrowed
+    # tensors, and handling it usually frees them. The tree checks again
+    # before it next runs.
+
+
+def _check_escaped(pool: tuple[int, int]) -> None:
+    """Raises while memory a scope borrowed from the pool outlives it."""
+    device_index, expected, fn = _escaped[pool]
+    extra = _pool_allocated_ptrs(device_index, pool) - expected
+    if not extra:
+        del _escaped[pool]
+        return
+    raise RuntimeError(
+        f"{len(extra)} allocations borrowed from the cudagraph pool outlived "
+        "the borrow scope; the next replay would overwrite them. Drop them "
+        "(and any exception traceback holding them) before running the "
+        "cudagraphs again\n" + _describe_escapes(device_index, pool, extra, fn)
+    )
+
+
+def _describe_escapes(
+    device_index: int,
+    pool: tuple[int, int],
+    ptrs: set[int],  # noqa: set_linter
+    fn: Callable[..., Any] | None,
+) -> str:
+    """The graph, and each escaped block's size and allocation stack (with
+    config.borrow_cudagraph_pool_debug)."""
+    lines = [f"graph: {getattr(getattr(fn, '__code__', None), 'co_filename', fn)}"]
+    snapshot = torch._C._cuda_memorySnapshot((pool[0], pool[1], False))
+    for seg in snapshot["segments"]:
+        for block in seg["blocks"] if seg["device"] == device_index else []:
+            if block["address"] not in ptrs:
+                continue
+            lines.append(f"block 0x{block['address']:x}: {block['size']} bytes")
+            frames = block.get("frames") or []
+            if not frames:
+                lines.append(
+                    "  (no allocation stack: set "
+                    "TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_DEBUG=1)"
+                )
+            lines.extend(
+                f"  {f['filename']}:{f['line']} {f['name']}" for f in frames[:16]
+            )
+    return "\n".join(lines)
+
+
+def borrowing_graph_pool(
+    fn: Callable[[list[Any]], Any], device_index: int
+) -> Callable[[list[Any]], Any]:
+    """Wraps a compiled graph's `call` to allocate in the dead memory of the
+    cudagraph tree executing on the device, between its replays.
+
+    The allocator's view of the tree's pool is first made to match current
+    liveness (_sync_pool_view), so only dead memory is lent. The graph's
+    intermediate buffers (torch._C._cuda_borrowEmptyStrided) and what the ops
+    whose outputs are intermediates allocate (GRAPH_POOL_BORROW) take the pool's
+    free blocks, or come from the default pool if none fits. A borrowed block overlaps memory later replays write, so
+    nothing allocated inside may outlive the call, and no graph of the tree may
+    run inside it. Borrows only if a tree is executing (not warming up or
+    recording) on the device, its latest replay ran on the current stream, and
+    no other thread is borrowing on the device.
+    """
+    track_replay_streams()
+
+    @functools.wraps(fn)
+    def call(args: list[Any]) -> Any:
+        state = _begin_borrow(device_index)
+        if state is None:
+            return fn(args)
+        completed = False
+        try:
+            result = fn(args)
+            completed = True
+        finally:
+            _end_borrow(state, completed, fn)
+        return result
+
+    return call
+
+
+class _GraphPoolBorrow:
+    """Inside an active borrow scope, makes allocations on its stream borrow,
+    e.g. everything an op whose outputs are intermediates allocates. Generated
+    code enters it around such op calls, so __enter__ and __exit__ are C
+    functions."""
+
+    __slots__ = ()
+    # Absent from builds without CUDA; GRAPH_POOL_BORROW is None there.
+    if hasattr(torch._C, "_cuda_borrowEnter"):
+        __enter__ = staticmethod(torch._C._cuda_borrowEnter)
+        __exit__ = staticmethod(torch._C._cuda_borrowExit)
+
+
+# Entered by Inductor-generated code; see PythonWrapperCodegen.borrow_prefix.
+GRAPH_POOL_BORROW = (
+    _GraphPoolBorrow() if hasattr(torch._C, "_cuda_borrowEnter") else None
+)
 
 
 def is_cudagraph_capture_sizes(int_key: int | tuple[int, ...]) -> bool:
@@ -1205,6 +1721,9 @@ class CUDAGraphNode:
         # initialized below in _record
 
         self.checkpointed_caching_state: tree_backend.AllocatorState | None = None
+        # Data ptrs of the pool's allocated blocks in checkpointed_caching_state;
+        # set only while borrowing is in use. See _sync_pool_view.
+        self.checkpoint_allocated: frozenset[int] | None = None
 
         # Output Storage Alias information, can be:
         # - A new, unaliased storage, or the output is None
@@ -1251,6 +1770,7 @@ class CUDAGraphNode:
                 self.outputs_metadata.append(out)
 
         if self.graph is not None:
+            _before_replay(self.device, self.cuda_graphs_pool)
             self.graph.replay()
 
     @functools.cached_property
@@ -1458,6 +1978,7 @@ class CUDAGraphNode:
             return
         if self.graph is None:
             raise AssertionError("expected graph to not be None")
+        _before_replay(self.device, self.cuda_graphs_pool)
         self.graph.replay()
 
     def all_outputs_are_dead(self) -> bool:
@@ -1678,6 +2199,10 @@ class CUDAGraphNode:
                 self.device, self.cuda_graphs_pool
             )
         )
+        if _replay_streams is not None:
+            self.checkpoint_allocated = frozenset(
+                _pool_allocated_ptrs(self.device, self.cuda_graphs_pool)
+            )
 
         # now, get liveness with outputs added
         for depth in range(len(self.path_weakrefs)):
@@ -2467,7 +2992,7 @@ class CUDAGraphTreeManager:
         graph_interface = tree_backend.get_graph_interface()
         with graph_capture_lock, torch.accelerator.device_index(device_index):
             torch.accelerator.synchronize()
-            self.stream = graph_interface.create_stream(device_index)
+            self.stream = get_cudagraph_tree_stream(device_index)
             self.stream.wait_stream(torch.accelerator.current_stream())
 
             # Keeps Memory Pool Alive
@@ -2572,6 +3097,23 @@ class CUDAGraphTreeManager:
     def run(self, new_inputs: list[InputType], function_id: FunctionID) -> OutputType:
         if self.graph is None:
             raise AssertionError("Running CUDAGraph after shutdown")
+        pool = self.cuda_graphs_thread_pool
+        if _borrowing_devices.get(self.device_index) == pool:
+            # A replay (or warmup or recording) would write pool memory that
+            # the scope's borrowed tensors occupy, whichever thread borrows.
+            raise TreeCallInsideBorrowScope(
+                "cudagraph tree function called inside a graph borrowing its pool"
+            )
+        if pool in _escaped:
+            _check_escaped(pool)
+        borrow_stream = _borrow_streams.pop(pool, None)
+        if borrow_stream is not None and borrow_stream != (
+            torch._C._cuda_getCurrentRawStream(self.device_index)
+        ):
+            # The scope's kernels may still use pool memory this call writes.
+            torch.cuda.current_stream(self.device_index).wait_stream(
+                torch.cuda.ExternalStream(borrow_stream, device=self.device_index)
+            )
         self.mode = self.id_to_mode[function_id]
         self.compile_id = self.id_to_compile_id[function_id]
         out = self._run(new_inputs, function_id)
@@ -2892,6 +3434,7 @@ class CUDAGraphTreeManager:
     def record_function(
         self, new_inputs: list[InputType], function_id: FunctionID
     ) -> OutputType:
+        _undo_pool_view(self)
         if isinstance(self.current_node, CUDAWarmupNode):
             raise AssertionError("expected current_node to not be a CUDAWarmupNode")
         with torch._dynamo.callback_handler.install_callbacks(
@@ -2942,6 +3485,7 @@ class CUDAGraphTreeManager:
     def run_eager(
         self, new_inputs: list[InputType], function_id: FunctionID
     ) -> OutputType:
+        _undo_pool_view(self)
         # this is only stored on current node, because when we start a new path,
         # we will deallocate it
         already_warm = function_id in self.warmed_up_functions
@@ -3432,6 +3976,7 @@ class CUDAGraphTreeManager:
         Checkpoint the current execution state in the caching allocator so that
         additional cudagraph recordings can be made respecting existent live storages.
         """
+        _undo_pool_view(self)
         if not isinstance(self.current_node, CUDAGraphNode):
             raise AssertionError(
                 f"expected current_node to be a CUDAGraphNode, got {type(self.current_node)}"
