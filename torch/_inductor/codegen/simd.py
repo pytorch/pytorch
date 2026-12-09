@@ -670,6 +670,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 "greater than 1 with mix_order_reduction"
             )
         self.mix_order_row_groups: int = mix_order_row_groups
+        # Mix-order outputs whose partials are dense in the buffer's memory
+        # order; only these can take the generated finish. None: not computed.
+        self.mix_order_partials_in_memory_order: OrderedSet[str] | None = None
         self.split_as_grid_reduction = split_as_grid_reduction
         if split_as_grid_reduction is not None:
             if self.cooperative_reduction:
@@ -747,8 +750,19 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         ``(buffer_name, expr)``. The split-size benchmark times these same
         expressions, so the two can't drift.
         """
-        finishes = []
         stride = f"({nsplit}) * ({rnumel})"
+        return [
+            (
+                buffer_name,
+                f"{ws_name}[{idx} * {stride} : ({idx} + 1) * {stride}]"
+                f".view({nsplit}, {rnumel}).{reduction_type}(dim=0)",
+            )
+            for idx, buffer_name, reduction_type in self.mix_order_partials(rename)
+        ]
+
+    def mix_order_partials(self, rename: dict[str, str]) -> list[tuple[int, str, str]]:
+        """``(workspace index, buffer_name, reduction_type)`` of each live partial."""
+        partials = []
         for idx, partial_accum in enumerate(self.saved_partial_accumulate):
             buffer_name = rename.get(
                 partial_accum.buffer_name, partial_accum.buffer_name
@@ -758,14 +772,42 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 or buffer_name in self.removed_buffers
             ):
                 continue
-            finishes.append(
-                (
-                    buffer_name,
-                    f"{ws_name}[{idx} * {stride} : ({idx} + 1) * {stride}]"
-                    f".view({nsplit}, {rnumel}).{partial_accum.reduction_type}(dim=0)",
+            partials.append((idx, buffer_name, partial_accum.reduction_type))
+        return partials
+
+    def mix_order_finish_groups(
+        self, rename: dict[str, str]
+    ) -> list[tuple[str, list[tuple[int, str]]]] | None:
+        """
+        The live partials as ``(reduction_type, [(workspace index, buffer_name)])``
+        for the generated finish kernels, or None to keep the per-output ATen
+        finish: on non-CUDA devices, outside the Python wrapper, or when an output
+        isn't contiguous or its partials aren't in its memory order.
+        """
+        if (
+            not config.triton.mix_order_reduction_triton_finish
+            or V.graph.cpp_wrapper
+            or config.fx_wrapper
+            or V.graph.get_current_device_or_throw().type != "cuda"
+        ):
+            return None
+        in_memory_order = self.mix_order_partials_in_memory_order
+        if in_memory_order is None:
+            return None
+        by_type: dict[str, list[tuple[int, str]]] = {}
+        for idx, buffer_name, reduction_type in self.mix_order_partials(rename):
+            buffer = V.graph.get_buffer(buffer_name)
+            layout = buffer.get_layout() if buffer is not None else None
+            if (
+                not isinstance(
+                    layout, (ir.FixedLayout, ir.FlexibleLayout, ir.NonOwningLayout)
                 )
-            )
-        return finishes
+                or not layout.is_contiguous()
+                or buffer_name not in in_memory_order
+            ):
+                return None
+            by_type.setdefault(reduction_type, []).append((idx, buffer_name))
+        return list(by_type.items())
 
     def get_unfused_epilogues(self) -> list[Any]:
         """Return epilogue nodes that were not fused into the kernel.
@@ -3993,7 +4035,7 @@ class SIMDScheduling(BaseScheduling):
         # rename intermediate reduction output to final reduction
         # output
         is_split_reduction = bool(node2_reductions[0].node._split_size)
-        rename = {}
+        rename: dict[str, str] = {}
         if is_split_reduction:
             for subnode in node2_reductions:
                 bufname = subnode.get_outputs()[0].node.get_name()
@@ -4015,6 +4057,13 @@ class SIMDScheduling(BaseScheduling):
                 # The outer reduction visits the (B * G, F) rows of the row side.
                 converted.group = (converted.group[0], (numel, rnumel))
             converted_nodes.append(converted)
+        # The partials are dense in the loop order of the outer reduction,
+        # which need not be the memory order of its buffer.
+        partials_in_memory_order = OrderedSet(
+            name
+            for name, (sizes, strides, offset) in partial_layouts.items()
+            if offset == 0 and ir.is_contiguous_strides_for_shape(strides, sizes)
+        )
         node_schedule = self.generate_node_schedule(
             node1.get_nodes() + converted_nodes, numel, rnumel
         )
@@ -4022,6 +4071,7 @@ class SIMDScheduling(BaseScheduling):
         kernel = self._create_kernel_for_mix_order_reduction(
             kernel_features, initial_split_size, row_groups=row_groups
         )
+        kernel.mix_order_partials_in_memory_order = partials_in_memory_order
 
         # The autotuning is skipped in deterministic mode
         if (
@@ -4040,6 +4090,9 @@ class SIMDScheduling(BaseScheduling):
                     kernel_features, candidate_split_size, row_groups=row_groups
                 )
                 candidate_kernel.mix_order_benchmark_rename = rename
+                candidate_kernel.mix_order_partials_in_memory_order = (
+                    partials_in_memory_order
+                )
                 _, src_code = self._generate_kernel_code_for_mix_order_reduction(
                     candidate_kernel,
                     for_benchmark=True,
@@ -4100,10 +4153,19 @@ class SIMDScheduling(BaseScheduling):
         def sizevar_list(exprs: Sequence[sympy.Expr]) -> str:
             return f"[{', '.join(map(wrapper.codegen_python_sizevar, exprs))}]"
 
-        nsplit = wrapper.codegen_python_sizevar(kernel.mix_order_splits())
-        for buffer_name, reduced in kernel.mix_order_partial_finishes(
-            ws_name, nsplit, str(row_groups * rnumel), rename
-        ):
+        finishes = []
+        if (finish_groups := kernel.mix_order_finish_groups(rename)) is not None:
+            self._codegen_mix_order_finish(
+                kernel, node_schedule, ws_name, finish_groups, row_groups * rnumel
+            )
+        else:
+            finishes = kernel.mix_order_partial_finishes(
+                ws_name,
+                wrapper.codegen_python_sizevar(kernel.mix_order_splits()),
+                str(row_groups * rnumel),
+                rename,
+            )
+        for buffer_name, reduced in finishes:
             buffer = V.graph.get_buffer(buffer_name)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(type(buffer))
@@ -4119,13 +4181,9 @@ class SIMDScheduling(BaseScheduling):
                     f"{type(spec).__name__} for {buffer_name}"
                 )
 
-            # The partials are dense in the loop order of the outer reduction,
-            # which need not be the memory order of its buffer.
             sizes, strides, offset = partial_layouts[buffer_name]
             layout = buffer.get_layout()
-            in_memory_order = offset == 0 and ir.is_contiguous_strides_for_shape(
-                strides, sizes
-            )
+            in_memory_order = buffer_name in partials_in_memory_order
             if in_memory_order:
                 # The partials are in the buffer's memory order.
                 shape = sizevar_list(layout.size)
@@ -4172,6 +4230,46 @@ class SIMDScheduling(BaseScheduling):
             )
 
         self.free_buffers_in_scheduler()
+
+    def _codegen_mix_order_finish(
+        self,
+        kernel: SIMDKernel[Any],
+        node_schedule: list[NodeScheduleEntry],
+        ws_name: str,
+        finish_groups: list[tuple[str, list[tuple[int, str]]]],
+        columns: sympy.Expr,
+    ) -> None:
+        """Emit the generated kernels that reduce the mix-order partials."""
+        from .triton_mix_order_finish import mix_order_finish_launches
+
+        wrapper = V.graph.wrapper_code
+        for _, outputs in finish_groups:
+            for _, buffer_name in outputs:
+                buffer = V.graph.get_buffer(buffer_name)
+                if not isinstance(buffer, ir.Buffer):
+                    raise AssertionError(type(buffer))
+                wrapper.codegen_allocation(buffer)
+        ws = next(ws for ws in kernel.args.workspace_args if ws.outer_name == ws_name)
+        for launch in mix_order_finish_launches(
+            ws,
+            finish_groups,
+            kernel.mix_order_splits(),
+            columns,
+            V.graph.sizevars.optimization_hint,
+        ):
+            if launch.alloc is not None:
+                wrapper.generate_workspace_allocation(launch.alloc)
+            name = self.define_kernel(launch.src_code, node_schedule, kernel)
+            wrapper.generate_kernel_call(
+                name,
+                launch.call_args,
+                triton=True,
+                arg_types=launch.arg_types,
+                triton_meta=launch.triton_meta,
+                inductor_meta=launch.inductor_meta,
+            )
+            if launch.free is not None:
+                wrapper.generate_workspace_deallocation(launch.free)
 
     def codegen_staged_reduction(self, node):
         """See Note [Sub-parent reduction epilogues]."""

@@ -2891,6 +2891,12 @@ class triton:
         == "1"
     )
     mix_order_reduction_initial_xblock = 1
+    # Reduce mix-order partials with generated Triton kernels (up to four
+    # outputs per launch) instead of an ATen reduction plus cast per output.
+    # Python wrapper on CUDA only.
+    mix_order_reduction_triton_finish = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_TRITON_FINISH", "1") == "1"
+    )
 
     mix_order_reduction_split_size: int | None = None
     mix_order_reduction_autotune_split_size = (

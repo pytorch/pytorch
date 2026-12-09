@@ -8173,7 +8173,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 result.writeline(
                     f"{str(Placeholder.KERNEL_NAME)}.run(*args, stream={stream_name})"
                 )
-                self.codegen_benchmark_post_call(result, call_args, signature)
+                kernel_defs = self.codegen_benchmark_post_call(
+                    result, call_args, signature
+                )
+        for kernel_def in kernel_defs:
+            result.splice(kernel_def)
 
         # benchmark all configs
         result.writelines(["\n", "\n", "def benchmark_all_configs(args):"])
@@ -8210,34 +8214,75 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def codegen_benchmark_post_call(
         self, result: IndentedBuffer, call_args: list[str], signature: list[Any]
-    ) -> None:
-        """Hook to emit code the benchmark times along with the kernel launch."""
+    ) -> list[str]:
+        """
+        Hook to emit code the benchmark times along with the kernel launch.
+        Returns module-level definitions (e.g. kernels) that code refers to.
+        """
         if self.mix_order_benchmark_rename is None:
-            return
+            return []
         # Also time the wrapper's finish of the mix-order partials.
         idx = next(
             i for i, sig in enumerate(signature) if isinstance(sig, WorkspaceArg)
         )
 
-        def hint(expr: sympy.Expr) -> str:
+        def hint(expr: sympy.Expr) -> int:
             # Same hints as get_args, so the slices match the workspace.
-            return str(
-                V.graph.sizevars.optimization_hint_with_override(
-                    expr, hint_override=self.hint_override
-                )
+            return V.graph.sizevars.optimization_hint_with_override(
+                expr, hint_override=self.hint_override
             )
 
-        nsplit = hint(self.mix_order_splits())
+        nsplit = self.mix_order_splits()
+        columns = self.mix_order_row_groups * self.numels["r0_"]
+        finish_groups = self.mix_order_finish_groups(self.mix_order_benchmark_rename)
+        if finish_groups is not None:
+            from .triton_mix_order_finish import mix_order_finish_launches
+
+            ws = dataclasses.replace(signature[idx], outer_name=f"args[{idx}]")
+            for _, outputs in finish_groups:
+                for _, buffer_name in outputs:
+                    numel = hint(V.graph.get_buffer(buffer_name).get_numel())
+                    dtype = V.graph.get_dtype(buffer_name)
+                    result.writeline(
+                        f"{buffer_name} = torch.empty({numel}, dtype={dtype}, device={ws.outer_name}.device)"
+                    )
+            kernel_defs = []
+            for i, launch in enumerate(
+                mix_order_finish_launches(
+                    ws, finish_groups, nsplit, columns, hint, False
+                )
+            ):
+                name = f"mix_order_finish_{i}"
+                kernel_defs.append(
+                    launch.src_code.replace(str(Placeholder.KERNEL_NAME), name).replace(
+                        str(Placeholder.DESCRIPTIVE_NAME), name
+                    )
+                )
+                if launch.alloc is not None:
+                    result.writeline(
+                        f"{launch.alloc.outer_name} = torch.empty({hint(launch.alloc.count)}, "
+                        f"dtype={launch.alloc.dtype}, device={ws.outer_name}.device)"
+                    )
+                args = [
+                    arg if isinstance(arg, str) else str(hint(arg))
+                    for arg in launch.call_args
+                ]
+                stream_name = get_raw_stream_name(
+                    V.graph.get_current_device_or_throw().index
+                )
+                result.writeline(f"{name}.run({', '.join(args)}, stream={stream_name})")
+            return kernel_defs
         for buffer_name, reduced in self.mix_order_partial_finishes(
             f"args[{idx}]",
-            nsplit,
-            hint(self.mix_order_row_groups * self.numels["r0_"]),
+            str(hint(nsplit)),
+            str(hint(columns)),
             self.mix_order_benchmark_rename,
         ):
             # Time the dtype cast. Layout handling is independent of split size.
             if (dtype := V.graph.get_dtype(buffer_name)) != torch.float:
                 reduced += f".to({dtype})"
             result.writeline(reduced)
+        return []
 
     def imports_for_benchmark_kernel(self):
         # Dedent BEFORE substituting get_raw_stream: a multi-line override would

@@ -553,13 +553,16 @@ class MixOrderReductionTest(TestBase):
         self.assertTrue(sources)
         for src in sources:
             call = src.split("def call(args):")[1].split("def benchmark_all_configs")[0]
-            # One finish per column partial, the second offset past the first.
-            check = FileCheck().check(".run(")
-            for i in range(2):
-                check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
-                if dtype != torch.float:
-                    check.check(f".to({dtype})")
-            check.run(call)
+            if GPU_TYPE == "cuda":
+                # The generated finish kernels read the workspace after the kernel.
+                FileCheck().check(".run(").check("mix_order_finish_0.run(args[").run(
+                    call
+                )
+            else:
+                check = FileCheck().check(".run(")
+                for i in range(2):
+                    check.check(f"[{i} * (").check(".sum(dim=0)")
+                check.run(call)
             # The finish must run, not just appear in the source.
             mod = PyCodeCache.load(src)
             mod.call(mod.get_args())
@@ -1159,7 +1162,8 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         # the slice grads alias the shared cat buffer: the final reduction
         # must be written through the view, never bound to a fresh tensor
-        FileCheck().check(".copy_(workspace_").run(wrapper)
+        finish = ".run(workspace_" if GPU_TYPE == "cuda" else ".copy_(workspace_"
+        FileCheck().check(finish).run(wrapper)
         self.assertNotIn("= workspace_", wrapper)
         torch.testing.assert_close(ref_grad, act_grad, atol=1e-4, rtol=1e-4)
 
@@ -1805,7 +1809,12 @@ class MixOrderReductionTest(TestBase):
         act, code = self.compile_with_outer_split(f, args, 512, split)
         self.assertEqual(act, f(*args))
         if not permuted:
-            self.assertIn(".sum(dim=0).view(", code)
+            if GPU_TYPE == "cuda":
+                # The partials are in the output's memory order, so the
+                # generated finish kernel writes the output directly.
+                self.assertNotIn(".sum(dim=0)", code)
+            else:
+                self.assertIn(".sum(dim=0).view(", code)
             self.assertNotIn(".copy_(", code)
 
     @parametrize("split", (False, True))
@@ -2450,7 +2459,13 @@ class MixOrderReductionRowGroupsTest(TestBase):
         for row_groups, src_code in benchmarked:
             self.assertEqual(row_groups, 16)
             # The harness finishes the partials over 16 * 128 outputs.
-            self.assertRegex(src_code, r"\.view\(\d+, 2048\)\.sum\(dim=0\)")
+            if GPU_TYPE == "cuda":
+                # args: workspace, output, splits, columns, row chunks
+                self.assertRegex(
+                    src_code, r"mix_order_finish_0\.run\(args\[\d+\], \w+, \d+, 2048, "
+                )
+            else:
+                self.assertRegex(src_code, r"\.view\(\d+, 2048\)\.sum\(dim=0\)")
 
     def test_row_groups_split_size(self):
         # A row group gets at most 128 splits unless that needs over 128 rows per
@@ -3132,6 +3147,46 @@ class MixOrderReductionNumericTest(TestBase):
         self.assertNotIn("'uses_tma': True", wrapper)
         self.assertNotIn("'tma_min_block_sizes':", wrapper)
         self.assertNotIn("host_tma_descriptor_args", wrapper)
+
+    @parametrize("reduction_type", ("sum", "prod"))
+    @parametrize("shape,split_size", (((32768, 768), 16), ((300000, 130), 128)))
+    def test_mix_order_finish(self, device, reduction_type, shape, split_size):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the generated mix-order finish is CUDA only")
+        red = getattr(torch, reduction_type)
+        # 1 + i * 2**-16 times the bf16 inputs below is exact in fp32, so the
+        # products stay comparable to an fp64 reference over 300000 rows.
+        scale = 2**-16 if reduction_type == "prod" else 1e-2
+
+        def f(x):
+            # Five column partials (bf16 and fp32 outputs) take two finish groups.
+            cols = [red(x * (1 + scale * i), dim=0) for i in range(4)]
+            return red(x, dim=-1), *cols, red(x.float(), dim=0)
+
+        if reduction_type == "prod":
+            # Exact bf16 values 1 and 1 +- 2**-7 keep the column products finite
+            # while every dropped or repeated chunk of rows still changes them.
+            steps = torch.randint(-1, 2, shape, device=device)
+            x = (1 + steps * 2**-7).to(torch.bfloat16)
+        else:
+            x = torch.randn(shape, dtype=torch.bfloat16, device=device)
+        with inductor_config.patch(
+            {
+                "triton.mix_order_reduction": True,
+                "triton.mix_order_reduction_split_size": split_size,
+            }
+        ):
+            actual, (code,) = utils.run_and_get_code(torch.compile(f), x)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        # 2048 splits finish in one launch per group; 2344 splits of 130 columns
+        # first reduce row chunks into a scratch.
+        launches = 2 if shape[1] == 768 else 4
+        self.assertEqual(code.count("r0_end = tl.minimum("), launches)
+        self.assertNotIn(".sum(dim=0)", code)
+        self.assertNotIn(".prod(dim=0)", code)
+        atol = 0 if reduction_type == "prod" else 1e-2 * shape[0] ** 0.5
+        for act, ref in zip(actual, f(x.double())):
+            torch.testing.assert_close(act, ref.to(act.dtype), atol=atol, rtol=1e-2)
 
 
 instantiate_device_type_tests(
