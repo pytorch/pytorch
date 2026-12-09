@@ -640,7 +640,7 @@ class GridShardingSpec(ShardingSpec):
 class TestCustomShardingSpec(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_custom_sharding_spec_tensor_ctor(self, device):
         """Test sharded_tensor.ones(...) with the custom
@@ -666,7 +666,7 @@ class TestCustomShardingSpec(ShardedTensorTestBase):
         self.assertEqual((2, 2), local_shard.size())
         self.assertEqual(local_shard, torch.ones(2, 2))
 
-    @with_comms
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_custom_sharding_spec_shard_tensor(self, device):
         """Test custom spec can be invoked from the
