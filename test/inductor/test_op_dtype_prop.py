@@ -6,7 +6,7 @@ import sys
 
 import torch
 from torch._dynamo.utils import disable_cache_limit
-from torch._inductor import config
+from torch._inductor import config, metrics
 from torch._inductor.codegen.triton import OpDtypeSupport
 from torch._inductor.codegen.triton_utils import use_block_ptr_enabled
 from torch._inductor.test_case import TestCase as InductorTestCase
@@ -553,6 +553,27 @@ class TestCase(InductorTestCase):
         self.assertEqual(out, fn_bounded(x))
         self.assertIn("'ks0': 'i32'", "\n".join(codes))
 
+        # repeat and step slices index with precomputed sizes (ps*), which the
+        # host computes from x.size(1).
+        def fn_repeat(x):
+            torch._check(x.size(1) <= 8)
+            return x.repeat(1, 3)
+
+        def fn_step_slice(x):
+            torch._check(x.size(1) <= 8)
+            return x[:, ::2] * 2
+
+        for fn in (fn_repeat, fn_step_slice):
+            torch._dynamo.reset()
+            x = torch.randn(1024, 6, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 1)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self.assertEqual(out, fn(x))
+            code = "\n".join(codes)
+            self.assertIn("ps0 = ", code)
+            self.assertIn("'ks0': 'i32'", code)
+            self.assertIn("'ks1': 'i32'", code)
+
     @requires_gpu()
     @config.patch("test_configs.runtime_triton_dtype_assert", True)
     @config.patch("test_configs.runtime_triton_shape_assert", True)
@@ -699,6 +720,66 @@ class TestCase(InductorTestCase):
             torch._dynamo.mark_dynamic(x, 0)
             out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
             self.assertEqual(out, fn(x))
+            self.assertIn(expected_sig, "\n".join(codes))
+
+    @requires_gpu()
+    @config.patch("test_configs.runtime_triton_dtype_assert", True)
+    @config.patch("test_configs.runtime_triton_shape_assert", True)
+    def test_bounded_ks_arg_bucketize_size_plus_two(self):
+        """bucketize_binary_search adds 2 to the boundaries size in the ks0 dtype,
+        so ks0 is int32 only if size + 2 fits."""
+
+        # int32 indexing alone bounds the size to 2**31 - 1, where size + 2 overflows.
+        def fn_int32_max(boundaries, values):
+            return torch.searchsorted(boundaries, values)
+
+        def fn_bounded(boundaries, values):
+            torch._check(boundaries.size(0) <= 2**31 - 3)
+            return torch.searchsorted(boundaries, values)
+
+        for fn, expected_sig in (
+            (fn_int32_max, "'ks0': 'i64'"),
+            (fn_bounded, "'ks0': 'i32'"),
+        ):
+            torch._dynamo.reset()
+            boundaries = torch.arange(1000, device=GPU_TYPE)
+            values = torch.tensor([-1, 0, 500, 999, 1000], device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(boundaries, 0)
+            out, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), boundaries, values
+            )
+            self.assertEqual(out, fn(boundaries, values))
+            self.assertIn(expected_sig, "\n".join(codes))
+
+    @requires_gpu()
+    @config.patch({"combo_kernels": True, "benchmark_combo_kernel": False})
+    def test_bounded_ks_arg_combo_kernel(self):
+        """Combo kernels keep ks* args int32 only if every sub-kernel proves it safe."""
+
+        def fn_both_fit(x, y):
+            torch._check(x.size(1) <= 8)
+            torch._check(y.size(1) <= 8)
+            return (x * 2).sum(1), (y * 3).sum(1)
+
+        # 1_000_000_000 * y.size(1) overflows int32 in the second sub-kernel only.
+        def fn_one_overflows(x, y):
+            torch._check(x.size(1) <= 8)
+            torch._check(y.size(1) <= 8)
+            return (x * 2).sum(1), y.sum(1) + (y.size(1) * 1_000_000_000) % 7
+
+        for fn, expected_sig in (
+            (fn_both_fit, "'ks0': 'i32'"),
+            (fn_one_overflows, "'ks0': 'i64'"),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+            x = torch.randn(256, 4, 64, device=GPU_TYPE)
+            y = torch.randn(512, 4, 32, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 1)
+            torch._dynamo.mark_dynamic(y, 1)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, y)
+            self.assertEqual(out, fn(x, y))
+            self.assertEqual(metrics.generated_kernel_count, 1)
             self.assertIn(expected_sig, "\n".join(codes))
 
     @requires_gpu()

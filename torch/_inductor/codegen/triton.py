@@ -3710,9 +3710,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Derived families share constants emitted in the function prologue.
         self._named_constants: dict[str, str] = {}
         self._named_constant_defs: IndentedBuffer = IndentedBuffer()
-        # Simplified symbolic expressions lowered through rename_indexing (still in
-        # s*/u*/ps* symbols, deduped) so _can_use_32bit_ks_args can prove every
-        # sub-expression fits in int32.
+        # Simplified symbolic expressions printed with ks* args, including helper size
+        # arithmetic (still in s*/u*/ps* symbols, deduped), so _can_use_32bit_ks_args
+        # can prove every sub-expression fits in int32.
         self._symbolic_size_exprs: OrderedSet[sympy.Expr] = OrderedSet()
         self.outside_loop_vars = OrderedSet[Any]()
         self.min_elem_per_thread = min_elem_per_thread
@@ -6110,6 +6110,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         boundaries_ptr = self.args.input(boundaries[0])
         boundary_size = self.index_to_str(boundaries[1])
+        # bucketize_binary_search computes BOUNDARIES_SIZE + 2 in that argument's dtype.
+        self._record_symbolic_size_expr(V.graph.sizevars.simplify(boundaries[1] + 2))
         boundaries_underlying_numel = self.index_to_str(boundaries[2])
         boundary_stride = self.index_to_str(boundaries[3])
         sorter_ptr = self.args.input(sorter[0]) if sorter else "None"
@@ -8611,6 +8613,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if isinstance(index, (list, tuple)):
             return [self.rename_indexing(x) for x in index]
         simplified = V.graph.sizevars.simplify(index)
+        self._record_symbolic_size_expr(simplified)
+        return super().rename_indexing(simplified)
+
+    def _record_symbolic_size_expr(self, expr: sympy.Expr) -> None:
+        """Record `expr` for `_can_use_32bit_ks_args` if a symbol in it is a ks* arg."""
         if any(
             symbol_is_type(
                 sym,
@@ -8621,10 +8628,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     SymT.UNBACKED_FLOAT,
                 ),
             )
-            for sym in simplified.free_symbols
+            for sym in expr.free_symbols
         ):
-            self._symbolic_size_exprs.add(simplified)
-        return super().rename_indexing(simplified)
+            self._symbolic_size_exprs.add(expr)
 
     def _can_use_32bit_ks_args(self, signature: list[Any]) -> bool:
         """Return True if symbolic bounds prove every ks* arg and sub-expression fits in int32.
@@ -8633,8 +8639,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         records it in self._symbolic_size_exprs). Bounding every sub-expression (including
         intermediate partial sums/products and integer literals) guarantees int32 arithmetic
         cannot overflow or fail Triton literal range checks when ks* args stay tl.int32.
-        Note: called before codegen_body(); any later rename_indexing calls only print
-        range-tree/block expressions already bounded by range_trees numels.
+        Callers of triton_helpers that do size arithmetic on a ks* arg record it too.
+        Note: codegen_kernel calls this before codegen_body(); any later rename_indexing
+        calls only print range-tree/block expressions already bounded by range_trees numels.
         """
         if (
             self.index_dtype != "tl.int32"
@@ -8652,7 +8659,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if not ks_args:
             return False
 
-        var_to_range = V.graph.sizevars.shape_env.var_to_range
+        var_to_range = dict(V.graph.sizevars.shape_env.var_to_range)
         int32_min = -(2**31)
         int32_max = 2**31 - 1
 
@@ -8661,8 +8668,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if isinstance(expr, int) and int32_min <= expr <= int32_max:
                     return ValueRanges(expr, expr)
                 return None
-            # Reject symbols missing from ranges (e.g. ps*, indirect*, unbacked floats).
-            # TODO: substitute ps* via inv_precomputed_replacements to cover precomputed sizes.
+            # Reject symbols missing from ranges (e.g. indirect tmp*, unbacked floats).
             if any(sym not in ranges for sym in expr.free_symbols):
                 return None
             try:
@@ -8708,6 +8714,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         if _bound_int32(acc, ranges) is None:
                             return False
             return True
+
+        # The host computes each ps* from its expression, so bound ps* by that
+        # expression's range: the kernel only sees the value.
+        for symbol, expr in V.graph.sizevars.inv_precomputed_replacements.items():
+            symbol_range = _bound_int32(expr, var_to_range)
+            if symbol_range is not None:
+                var_to_range[symbol] = symbol_range
 
         for arg in ks_args:
             value_range = _bound_int32(arg.expr, var_to_range)
