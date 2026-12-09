@@ -90,6 +90,7 @@ from torch.testing._internal.common_utils import (
     IS_FBCODE,
     IS_JETSON,
     IS_LINUX,
+    IS_REMOTE_GPU,
     IS_SANDCASTLE,
     IS_WINDOWS,
     IS_X86,
@@ -156,6 +157,12 @@ if TEST_CUDA:
     TEST_LARGE_TENSOR = torch.cuda.get_device_properties(0).total_memory >= 12e9
     TEST_MEDIUM_TENSOR = torch.cuda.get_device_properties(0).total_memory >= 6e9
     TEST_BF16 = torch.cuda.is_bf16_supported()
+
+# The legacy fbcode test_cuda target runs on A100 MIG workers where every kernel
+# launch fails.
+skipIfKernelsCannotLaunch = unittest.skipIf(
+    IS_FBCODE and not IS_REMOTE_GPU, "kernel launches fail on this target's GPUs"
+)
 
 
 def skipIfNonPrimaryRocmPartition(fn):
@@ -2416,6 +2423,534 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
             with torch.cuda.stream(stream):
                 tmp3 = torch.cuda.FloatTensor(t.size())
                 self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
+
+    def _run_recycle_script(self, extra_env):
+        # Blocks are whole 20 MiB pages so the freed ones can be fully unmapped,
+        # and the request fits neither freed block, forcing the pool to grow.
+        script = """
+import gc
+import json
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+blocks = [
+    torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    for _ in range(4)
+]
+blocks[0] = None
+blocks[2] = None
+gc.collect()
+reserved_before = torch.cuda.memory_reserved()
+replacement = torch.empty(60 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+print(json.dumps({"before": reserved_before, "after": torch.cuda.memory_reserved()}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**os.environ, **extra_env},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_budget_avoids_growth_past_allocated_peak(self):
+        # The request keeps allocated under its 160 MiB peak, so a 1 MiB budget
+        # leaves no room to grow.
+        stats = self._run_recycle_script({"PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"})
+        self.assertLessEqual(stats["after"], stats["before"])
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_budget_grows_freely_within_budget(self):
+        stats = self._run_recycle_script({"PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1024"})
+        self.assertGreater(stats["after"], stats["before"])
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_headroom_grows_freely_with_room(self):
+        stats = self._run_recycle_script({"PYTORCH_CUDA_RECYCLE_HEADROOM_MB": "1024"})
+        self.assertGreater(stats["after"], stats["before"])
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_budget_leaves_small_pool_alone(self):
+        # Idle small-pool pages on a side stream can't serve the default
+        # stream, so a small request there needs a new 2 MiB page. Even with a
+        # 1 MiB budget the small pool maps it instead of taking an idle one.
+        script = """
+import gc
+import json
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+side = torch.cuda.Stream()
+with torch.cuda.stream(side):
+    blocks = [torch.empty(1024 * 1024, dtype=torch.uint8, device="cuda") for _ in range(8)]
+blocks = None
+gc.collect()
+torch.cuda.synchronize()
+before = torch.cuda.memory_stats()
+small = torch.empty(1024 * 1024, dtype=torch.uint8, device="cuda")
+after = torch.cuda.memory_stats()
+print(json.dumps({
+    "unmaps": after["num_device_free"] - before["num_device_free"],
+    "grew": after["reserved_bytes.small_pool.current"]
+    > before["reserved_bytes.small_pool.current"],
+}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(stats["grew"])
+        self.assertEqual(stats["unmaps"], 0)
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_moves_only_the_pages_the_target_range_lacks(self):
+        # Pages are 20 MiB. The last block is free and sits right before the
+        # segment's unmapped tail, so a 60 MiB request there lacks one page.
+        # That page should come from the other free block, and none from the
+        # last block, which the request is about to use.
+        script = """
+import gc
+import json
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+blocks = [torch.empty(40 * mib, dtype=torch.uint8, device="cuda") for _ in range(4)]
+blocks[1] = None
+blocks[3] = None
+gc.collect()
+before = torch.cuda.memory_stats()
+replacement = torch.empty(60 * mib, dtype=torch.uint8, device="cuda")
+after = torch.cuda.memory_stats()
+print(json.dumps({
+    "unmaps": after["num_device_free"] - before["num_device_free"],
+    "grew": after["reserved_bytes.all.current"] > before["reserved_bytes.all.current"],
+}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertFalse(stats["grew"])
+        self.assertEqual(stats["unmaps"], 1)
+
+    @skipIfKernelsCannotLaunch
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_alias_orders_other_stream_blocks_on_the_gpu(self):
+        # The freed blocks were last written on a side stream behind a sleep,
+        # so the default stream has to wait for that write on the GPU, not
+        # the host, before reusing their pages.
+        script = """
+import gc
+import json
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+side = torch.cuda.Stream()
+with torch.cuda.stream(side):
+    blocks = [torch.empty(20 * mib, dtype=torch.uint8, device="cuda") for _ in range(12)]
+    for b in blocks:
+        b.fill_(0)
+torch.cuda.synchronize()
+with torch.cuda.stream(side):
+    torch.cuda._sleep(int(2e9))
+    for i in (0, 2, 4, 6):
+        blocks[i].fill_(1)
+for i in (0, 2, 4, 6):
+    blocks[i] = None
+gc.collect()
+reserved_before = torch.cuda.memory_reserved()
+replacement = torch.empty(40 * mib, dtype=torch.uint8, device="cuda")
+host_waited = side.query()
+replacement.fill_(2)
+torch.cuda.synchronize()
+print(json.dumps({
+    "host_waited": host_waited,
+    "grew": torch.cuda.memory_reserved() > reserved_before,
+    "value_ok": bool((replacement == 2).all()),
+}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertFalse(stats["grew"])
+        self.assertFalse(stats["host_waited"])
+        self.assertTrue(stats["value_ok"])
+
+    @skipIfKernelsCannotLaunch
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_alias_frees_physical_pages(self):
+        # Recycles busy pages many times in a tight loop, then checks that the
+        # device holds no more than reserved memory once the GPU catches up:
+        # pages whose old address is still mapped are not counted in reserved.
+        script = """
+import json
+import time
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+
+def overhead():
+    free, total = torch.cuda.mem_get_info()
+    return total - free - torch.cuda.memory_reserved()
+
+blocks = [torch.empty(20 * mib, dtype=torch.uint8, device="cuda") for _ in range(12)]
+for b in blocks:
+    b.fill_(0)
+torch.cuda.synchronize()
+base = overhead()
+for step in range(200):
+    torch.cuda._sleep(int(1e6))
+    for i in range(0, 12, 2):
+        blocks[i].fill_(step % 250)
+        blocks[i] = None
+    for i in range(0, 12, 2):
+        blocks[i] = torch.empty(40 * mib if i % 4 == 0 else 20 * mib, dtype=torch.uint8, device="cuda")
+torch.cuda.synchronize()
+time.sleep(0.5)
+torch.empty(1, device="cuda")
+print(json.dumps({"extra": overhead() - base}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertLessEqual(stats["extra"], 40 * 1024 * 1024)
+
+    @skipIfKernelsCannotLaunch
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_keeps_old_addresses_until_queued_work_finishes(self):
+        # Blocks 0, 2, 4 and 6 still have reads queued behind a sleep when
+        # they are freed and the recycler takes their pages. If anything were
+        # mapped over their old addresses before the GPU got past those reads,
+        # the reads would see another page's value, or fault on an unmapped
+        # address.
+        script = """
+import gc
+import json
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+blocks = [torch.empty(20 * mib, dtype=torch.uint8, device="cuda") for _ in range(12)]
+for i, b in enumerate(blocks):
+    b.fill_(i + 1)
+lo = torch.zeros(4, dtype=torch.uint8, device="cuda")
+hi = torch.zeros(4, dtype=torch.uint8, device="cuda")
+# The first launch of a kernel loads its module, which can wait for the sleep
+# kernel below.
+torch.amin(blocks[11], dim=0, out=lo[0])
+torch.amax(blocks[11], dim=0, out=hi[0])
+torch.cuda.synchronize()
+
+def free(*indices):
+    for i in indices:
+        blocks[i] = None
+    gc.collect()
+
+reserved_before = torch.cuda.memory_reserved()
+torch.cuda._sleep(int(4e9))
+for k, i in enumerate((0, 2, 4, 6)):
+    torch.amin(blocks[i], dim=0, out=lo[k])
+    torch.amax(blocks[i], dim=0, out=hi[k])
+free(0, 2, 4, 6)
+# Fits no free block, so it takes pages from the freed ones.
+first = torch.empty(40 * mib, dtype=torch.uint8, device="cuda")
+grew = torch.cuda.memory_reserved() > reserved_before
+# More requests than free blocks, so the allocator is tempted to map over the
+# addresses whose pages first took.
+free(1, 3, 5, 7)
+later = [torch.empty(20 * mib, dtype=torch.uint8, device="cuda") for _ in range(8)]
+still_busy = not torch.cuda.current_stream().query()
+first.fill_(0)
+for t in later:
+    t.fill_(0)
+torch.cuda.synchronize()
+expected = torch.tensor([1, 3, 5, 7], dtype=torch.uint8, device="cuda")
+reads_ok = bool((lo == expected).all() and (hi == expected).all())
+# Once the GPU is done, the old addresses can be mapped again.
+later = None
+gc.collect()
+again = [torch.empty(20 * mib, dtype=torch.uint8, device="cuda") for _ in range(10)]
+for t in again:
+    t.fill_(4)
+torch.cuda.synchronize()
+again_ok = all(bool((t == 4).all()) for t in again)
+torch.cuda.empty_cache()
+print(json.dumps({
+    "grew": grew,
+    "still_busy": still_busy,
+    "reads_ok": reads_ok,
+    "again_ok": again_ok,
+}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        # first has to come from recycled pages, and the reads have to
+        # still be queued when later is allocated, or nothing is tested.
+        self.assertFalse(stats["grew"])
+        self.assertTrue(stats["still_busy"])
+        self.assertTrue(stats["reads_ok"])
+        self.assertTrue(stats["again_ok"])
+
+    @skipIfKernelsCannotLaunch
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_leaves_graph_capture_on_another_thread_intact(self):
+        # Another thread allocates in the default pool while a graph captures
+        # in global mode. Recycling then would record and wait on events, which
+        # invalidates the capture.
+        script = """
+import gc
+import json
+import threading
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+n = 20 * mib
+blocks = [torch.empty(n, dtype=torch.uint8, device="cuda") for _ in range(12)]
+for b in blocks:
+    b.fill_(1)
+torch.cuda.synchronize()
+
+def free(*indices):
+    for i in indices:
+        blocks[i] = None
+    gc.collect()
+
+# Leaves allocated well under its peak, with every other page free, so each
+# 40 MiB request below lacks a page and, without the capture, would take it
+# from an idle block.
+free(0, 2, 4, 6)
+first = torch.empty(4 * n, dtype=torch.uint8, device="cuda")
+first.fill_(2)
+torch.cuda.synchronize()
+first = None
+free(1, 3, 5, 7)
+
+later = []
+errors = []
+
+# Only allocates: launching on the legacy stream mid-capture is illegal
+# anyway.
+def allocate():
+    try:
+        for _ in range(4):
+            later.append(torch.empty(2 * n, dtype=torch.uint8, device="cuda"))
+    except Exception as e:
+        errors.append(repr(e))
+
+graph = torch.cuda.CUDAGraph()
+side = torch.cuda.Stream()
+x = torch.ones(mib, device="cuda")
+torch.cuda.synchronize()
+with torch.cuda.stream(side):
+    graph.capture_begin()
+    y = x * 2
+    thread = threading.Thread(target=allocate)
+    thread.start()
+    thread.join()
+    z = y + 1
+    graph.capture_end()
+graph.replay()
+for t in later:
+    t.fill_(3)
+torch.cuda.synchronize()
+print(json.dumps({
+    "errors": errors,
+    "replay_ok": bool((z == 3).all()),
+    "later_ok": all(bool((t == 3).all()) for t in later),
+    "count": len(later),
+}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(stats["count"], 4)
+        self.assertTrue(stats["replay_ok"])
+        self.assertTrue(stats["later_ok"])
+
+    @skipIfKernelsCannotLaunch
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_frees_pages_left_by_a_failed_mapping(self):
+        # The recycler takes pages from busy freed blocks, then the mapping
+        # runs out of device memory with those pages left over while their
+        # old addresses are still in use. Nothing may be lost or leaked.
+        script = """
+import gc
+import json
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+n = 20 * mib
+blocks = [torch.empty(n, dtype=torch.uint8, device="cuda") for _ in range(12)]
+for i, b in enumerate(blocks):
+    b.fill_(i + 1)
+torch.cuda.synchronize()
+
+def overhead():
+    free, total = torch.cuda.mem_get_info()
+    return total - free - torch.cuda.memory_reserved()
+
+base = overhead()
+# Fill the device so that only a few pages are left.
+free_bytes, _ = torch.cuda.mem_get_info()
+filler = torch.empty(free_bytes - 3 * n, dtype=torch.uint8, device="cuda")
+torch.cuda.synchronize()
+def free(*indices):
+    for i in indices:
+        blocks[i] = None
+    gc.collect()
+# Busy, freed blocks the recycler can take pages from.
+torch.cuda._sleep(int(2e9))
+for i in (0, 2, 4, 6):
+    blocks[i].fill_(0)
+free(0, 2, 4, 6)
+# Takes their pages, then needs more than the device has left, so the
+# mapping fails with spare pages left over whose old addresses are still in
+# use. The allocator then falls back to a full flush.
+oom = False
+try:
+    big = torch.empty(40 * n, dtype=torch.uint8, device="cuda")
+except torch.OutOfMemoryError:
+    oom = True
+torch.cuda.synchronize()
+survivors_ok = all(bool((blocks[i] == i + 1).all()) for i in (1, 3, 5, 7, 8, 9, 10, 11))
+filler = None
+gc.collect()
+torch.cuda.empty_cache()
+print(json.dumps({
+    "oom": oom,
+    "survivors_ok": survivors_ok,
+    "extra_mib": (overhead() - base) // mib,
+}))
+"""
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, "PYTORCH_CUDA_RECYCLE_BUDGET_MB": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(stats["oom"])
+        self.assertTrue(stats["survivors_ok"])
+        self.assertLessEqual(stats["extra_mib"], 40)
+
+    # Leaves four idle 100 MiB blocks, fills the device until argv[1] MiB is
+    # free, then asks for 300 MiB, which fits no idle block.
+    _RECYCLE_NEAR_FULL_SCRIPT = """
+import gc
+import json
+import sys
+import torch
+
+torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+mib = 1024 * 1024
+blocks = [torch.empty(100 * mib, dtype=torch.uint8, device="cuda") for _ in range(8)]
+for i in (0, 2, 4, 6):
+    blocks[i] = None
+gc.collect()
+free, _ = torch.cuda.mem_get_info()
+filler = torch.empty(free - int(sys.argv[1]) * mib, dtype=torch.uint8, device="cuda")
+request = torch.empty(300 * mib, dtype=torch.uint8, device="cuda")
+print(json.dumps({
+    "free": torch.cuda.mem_get_info()[0],
+    "retries": torch.cuda.memory_stats()["num_alloc_retries"],
+}))
+"""
+
+    def _run_recycle_near_full_script(self, free_mib, extra_env):
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [sys.executable, "-c", self._RECYCLE_NEAR_FULL_SCRIPT, str(free_mib)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**env, **extra_env},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_headroom_keeps_free_memory_near_capacity(self):
+        # Growing by the whole 300 MiB would leave about 200 MiB free, so with
+        # a 400 MiB headroom at least 200 MiB has to come from idle pages.
+        stats = self._run_recycle_near_full_script(
+            500, {"PYTORCH_CUDA_RECYCLE_HEADROOM_MB": "400"}
+        )
+        self.assertGreaterEqual(stats["free"], 360 * 1024 * 1024)
+        self.assertEqual(stats["retries"], 0)
+
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    @serialTest()
+    def test_recycle_empty_cache_lite_replaces_flush_on_oom(self):
+        # A 1 TiB budget never recycles on its own and 200 MiB free cannot hold
+        # the mapping, so it runs out of memory, and empty_cache_lite should
+        # cover it from idle pages without a flush and retry.
+        stats = self._run_recycle_near_full_script(
+            200, {"PYTORCH_CUDA_RECYCLE_BUDGET_MB": str(1 << 20)}
+        )
+        self.assertEqual(stats["retries"], 0)
 
     def test_record_stream_on_shifted_view(self):
         # See issue #27366
