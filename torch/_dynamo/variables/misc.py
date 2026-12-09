@@ -27,6 +27,7 @@ import random
 import re
 import sys
 import types
+import typing
 import weakref
 from collections.abc import Callable, Sequence
 from random import Random
@@ -37,7 +38,7 @@ import torch._C
 import torch._numpy as tnp
 import torch.utils._pytree as pytree
 from torch._dynamo.variables.lists import TupleVariable
-from torch._guards import Source
+from torch._guards import ReconstructionStatus, Source
 
 from .. import config, graph_break_hints, trace_rules, variables
 from ..bytecode_transformation import (
@@ -869,6 +870,33 @@ class AutogradFunctionVariable(VariableTracker):
                 )
         return result
 
+    _inherited_setup_context_guard = staticmethod(
+        functools.partial(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                "This torch.autograd.Function.apply call uses the inherited "
+                "setup_context, so forward receives ctx (a "
+                "torch.autograd.function.FunctionCtx). Dynamo guards the exact "
+                "setup_context method because a custom method would change how "
+                "forward is called. This check also runs under torch.no_grad()."
+            ),
+        ),
+    )
+    _overridden_setup_context_guard = staticmethod(
+        functools.partial(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                "This torch.autograd.Function.apply call uses a custom "
+                "setup_context, so forward receives no ctx. When this call tracks "
+                "gradients, setup_context prepares ctx (a "
+                "torch.autograd.function.FunctionCtx) for backward. Dynamo guards "
+                "the exact setup_context function because replacing it could "
+                "change the forward or backward path. This check also runs under "
+                "torch.no_grad(), even if the replacement is another custom method."
+            ),
+        ),
+    )
+
     def call_apply(
         self,
         tx: "InstructionTranslatorBase",
@@ -884,13 +912,17 @@ class AutogradFunctionVariable(VariableTracker):
             if self.fn_cls_source is not None
             else None
         )
+        setup_context = self.fn_cls.setup_context
+        is_setup_ctx_defined = setup_context is not _SingleLevelFunction.setup_context
         if setup_ctx_src is not None:
             # Function.apply changes calling conventions based on whether
             # setup_context is the exact inherited implementation.
-            install_guard(setup_ctx_src.make_guard(GuardBuilder.ID_MATCH))
-
-        setup_context = self.fn_cls.setup_context
-        is_setup_ctx_defined = setup_context is not _SingleLevelFunction.setup_context
+            guard_fn = (
+                self._overridden_setup_context_guard
+                if is_setup_ctx_defined
+                else self._inherited_setup_context_guard
+            )
+            install_guard(setup_ctx_src.make_guard(guard_fn))
 
         if torch._C._are_functorch_transforms_active():
             from torch._C._functorch import TransformType
@@ -1381,7 +1413,7 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         no_keywords(tx, "mark_dirty", kwargs)
-        if getattr(self, "proxy", None) is None:
+        if not self.inference:
             unimplemented(
                 gb_type="Unsupported autograd.Function context `mark_dirty`",
                 context=f"call_method {self} mark_dirty",
@@ -1624,19 +1656,19 @@ class GetAttrVariable(VariableTracker):  # noqa: RVT001
             raise NotImplementedError
         return inspect.getattr_static(step2, name)
 
-    def can_reconstruct_value(
+    def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         if (
             type(self) is not GetAttrVariable
             or type(self.obj) is not variables.TensorVariable
         ):
-            return None
+            return ReconstructionStatus.UNKNOWN
         if (
             codegen.graph_output_var is None
             and not codegen.reconstruction_graph_outputs
         ):
-            return None
+            return ReconstructionStatus.UNKNOWN
         return codegen.can_reconstruct(self.obj, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -1789,7 +1821,7 @@ class PythonModuleVariable(VariableTracker):
         if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
             return tx.output.side_effects.load_attr(self, name)
 
-        if tx.output.deleted_globals_by_dict:
+        if tx.output.side_effects.deleted_globals_by_dict:
             tx.output.check_deleted_global_access(
                 self.value.__dict__, None if name == "__dict__" else name
             )
@@ -1905,6 +1937,12 @@ class TypingVariable(VariableTracker):
         return self.value
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if isinstance(self.value, typing.TypeVar):
+            # A TypeVar built during tracing. Load the trace-time object so it
+            # stays identical to the one inside any typing constants built
+            # from it (e.g. list[T].__parameters__).
+            codegen.append_output(codegen.create_load_const_unchecked(self.value))
+            return
         if not isinstance(self.value, types.GenericAlias):
             return super().reconstruct(codegen)
         # We're just trying to load the type here. Reconstructing the type from
@@ -2160,12 +2198,12 @@ class NullVariable(VariableTracker):  # noqa: RVT001
     def __repr__(self) -> str:
         return "NullVariable"
 
-    def can_reconstruct_value(
+    def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         if type(self) is not NullVariable:
-            return super().can_reconstruct_value(codegen, visiting=visiting)
-        return True
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return ReconstructionStatus.PROVEN
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(create_instruction("PUSH_NULL"))

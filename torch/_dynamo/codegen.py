@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable
 from typing import Any, TYPE_CHECKING, Union
 
 import torch.nn
+from torch._guards import ReconstructionStatus
 from torch._library.opaque_object import is_opaque_constant_type
 from torch.utils._ordered_set import OrderedSet
 
@@ -181,42 +182,52 @@ class PyCodegen:
         *,
         allow_cache: bool = True,
         visiting: set[int] | None = None,
-    ) -> bool | None:
+    ) -> ReconstructionStatus:
         """Conservatively classify reconstruction without realizing or emitting code."""
         if visiting is None:
             visiting = set()
         value_id = id(value)
         if value_id in visiting:
-            return None
+            return ReconstructionStatus.UNKNOWN
         visiting.add(value_id)
         try:
             if allow_cache and self.top_of_stack is value:
-                return True
+                return ReconstructionStatus.PROVEN
             if isinstance(value, Source):
                 if self.overridden_sources:
                     value = self.overridden_sources.get(value, value)
                 if allow_cache and self.tempvars.get(value) is not None:
-                    return True
+                    return ReconstructionStatus.PROVEN
                 return value.can_reconstruct(self, visiting=visiting)
 
             if allow_cache and self.tempvars.get(value) is not None:
-                return True
-            return value.can_reconstruct(
-                self, allow_cache=allow_cache, visiting=visiting
-            )
+                return ReconstructionStatus.PROVEN
+            if type.__instancecheck__(LocalGeneratorObjectVariable, value.unwrap()):
+                return ReconstructionStatus.UNKNOWN
+
+            if (
+                allow_cache
+                and value.source is not None
+                and (
+                    self.value_from_source
+                    or isinstance(value.mutation_type, ValueMutationExisting)
+                )
+            ):
+                return self.can_reconstruct(value.source, visiting=visiting)
+            return value.can_reconstruct(self, visiting=visiting)
         finally:
             visiting.remove(value_id)
 
     def can_reconstruct_values(
         self, values: Iterable[VariableTracker], *, visiting: set[int]
-    ) -> bool | None:
-        result: bool | None = True
+    ) -> ReconstructionStatus:
+        result = ReconstructionStatus.PROVEN
         for value in values:
             status = self.can_reconstruct(value, visiting=visiting)
-            if status is False:
-                return False
-            if status is None:
-                result = None
+            if status is ReconstructionStatus.IMPOSSIBLE:
+                return ReconstructionStatus.IMPOSSIBLE
+            if status is ReconstructionStatus.UNKNOWN:
+                result = ReconstructionStatus.UNKNOWN
         return result
 
     def graph_output_vars(self) -> list[VariableTracker]:
@@ -777,9 +788,9 @@ class PyCodegen:
         name = re.sub(r"^.*[.]", "", mod.__name__)
         if global_scope.get(name, None) is mod:
             return self.create_load_global(name, add=True)
-        prefix = f"___module_{name}"
-        global_name = self.tx.output.install_global_by_id(prefix, mod)
-        return self.create_load_global(global_name, add=True)
+        # An import alias, which a saved package binds again when it is loaded.
+        alias = self.tx.import_source(mod.__name__, mod).global_name
+        return self.create_load_global(alias, add=True)
 
     def mark_source_temp(self, source: Source) -> None:
         """
