@@ -225,6 +225,45 @@ def deque_length_hints():
 class FunctionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_skipped_builtin_recompile_hint(self):
+        import time
+
+        failures = []
+
+        def fn(x):
+            time.time()
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(time, "time", time.monotonic):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn(".time as a C built-in", failures[0])
+        self.assertIn("call's result is ignored", failures[0])
+
+    def test_pytree_tree_is_leaf_type_guard_hint(self):
+        from torch.utils._pytree import tree_is_leaf
+
+        failures = []
+
+        def fn(value):
+            return tree_is_leaf(value)
+
+        compiled = torch._dynamo.optimize(
+            "eager", nopython=True, guard_fail_fn=lambda f: failures.append(f.reason)
+        )(fn)
+        self.assertTrue(compiled(1))
+        self.assertTrue(compiled(2.0))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_type_id", failures[0])
+        self.assertRegex(failures[0], r"resolved the type of '(value|args\[0\])'")
+        self.assertIn("tracing torch.utils._pytree._get_node_type", failures[0])
+
     @make_test
     def test_inline_jit_annotations(x):
         x = inline_script_if_tracing(x)
@@ -782,7 +821,9 @@ partial_fn = functools.partial(fn, scale=2)
                 p.keywords["native"] == "before",
                 "added" in p.keywords,
             )
-            return p, projections, assumptions, x.sin()
+            # Use the merged values, so they are value-guarded instead of kept
+            # as lazy pass-through constants that never recompile.
+            return p, projections, assumptions, x.sin() + sum(assumptions)
 
         graphs, runs, escaped = [], [], []
 
@@ -830,20 +871,20 @@ partial_fn = functools.partial(fn, scale=2)
         for partial, result in escaped:
             self.assertEqual(partial(), result)
 
-    def test_functools_partial_traced_setattr_graph_breaks(self):
-        # Flattening partials created while tracing relies on setattr on them
-        # graph breaking, so their instance dict is never set.
+    def test_functools_partial_traced_setattr_not_flattened(self):
+        # setattr creates the instance dict of a partial built while tracing,
+        # so like CPython the outer partial must wrap it, not flatten it.
         def fn(x):
             inner = functools.partial(capture_args, "a")
             inner.attr = "spam"
             p = functools.partial(inner, bar=True)
-            return p.func is inner, p(x.sin())
+            return (p.func is inner, p.func.attr, p.args, p.keywords), p(x.sin())
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(
-            Unsupported, r"setattr\(\) is not supported on type partial"
-        ):
-            opt_fn(torch.randn(3))
+        x = torch.randn(3)
+        ref = fn(x)
+        self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
+        self.assertEqual(opt_fn(x), ref)
 
     @make_test
     def test_itertools_product(a, b):
@@ -3096,6 +3137,31 @@ partial_fn = functools.partial(fn, scale=2)
         if consumer == "instancecheck":
             self.assertEqual(counter.frame_count, 1)
 
+    def test_wrapped_skip_function_missing_attr_recompile_hint(self):
+        target = torch.fx.Node.__init__
+        failures = []
+
+        def fn(x):
+            wrapped = torch.no_grad()(target)
+            try:
+                wrapped._dynamo_hint_probe
+            except AttributeError:
+                pass
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(target, "_dynamo_hint_probe", 1, create=True):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not hasattr(", failures[0])
+        self.assertIn("(HINT:", failures[0])
+        self.assertIn("missing '_dynamo_hint_probe' attribute", failures[0])
+        self.assertIn("wrapper is never called", failures[0])
+
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_wrapped_skip_function_metadata_in_helper(self):
         def helper(x, target):
@@ -4001,6 +4067,21 @@ partial_fn = functools.partial(fn, scale=2)
                 return x * param
             case {"b": param}:
                 return x / param
+
+    # nn.GRU is traced as a DelayGraphBreakVariable, which has no python_type()
+    def test_match_mapping_and_sequence_graph_break(self):
+        def fn(m, x):
+            match m:
+                case {"a": _}:
+                    return x + 1
+                case [_, *_]:
+                    return x + 2
+                case _:
+                    return x - 1
+
+        gru = torch.nn.GRU(4, 4)
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
@@ -8186,6 +8267,22 @@ class FunctionTestsCudaOnly(torch._dynamo.test_case.TestCase):
         )
 
 
+class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
+    """Tests XPU-only device properties unavailable on other accelerators."""
+
+    hw_classification = HardwareClassification.XPU
+
+    def test_get_device_properties_tensor_device(self, device):
+        def fn(a):
+            x = a.to(device)
+            prop = torch.xpu.get_device_properties(x.device)
+            return x + prop.gpu_subslice_count
+
+        torch._dynamo.testing.standard_test(
+            self, fn=fn, nargs=1, expected_frame_count=1
+        )
+
+
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -10893,9 +10990,16 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(ctx.exception.gb_type, "Call to a wrapped bound method")
 
 
-_FUNCTION_DEVICE_TEST_BASES = (FunctionTestsCudaOnly, FunctionTestsDevice)
+_FUNCTION_DEVICE_TEST_BASES = (
+    FunctionTestsCudaOnly,
+    FunctionTestsXpuOnly,
+    FunctionTestsDevice,
+)
 
 instantiate_device_type_tests(FunctionTestsCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    FunctionTestsXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     FunctionTestsDevice, globals(), except_for="cpu", allow_xpu=True
 )
