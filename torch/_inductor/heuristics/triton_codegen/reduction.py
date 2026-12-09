@@ -432,12 +432,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             )
             inner_configs = scalar_acc_configs or [contiguous_config]
             if sm103_config is not None:
-                # The determinism filter keeps the smaller R0_BLOCK, so keep sm_103's
-                # 16-elm/thread config alone for low-load kernels (e.g. large-vocab
-                # logsumexp). Skipped under batch_invariant: at batch 1, a sum over the
-                # batch fuses in as pointwise and adds loads.
-                # Skipped when TMA needs XBLOCK > 1: the TMA filter would grow this tile.
-                tma_min_xblock = inductor_meta.get("tma_min_block_sizes", {}).get(
+                # Under the determinism filter, keep sm_103's config alone for
+                # low-load kernels (<= 4 loads + reductions, e.g. large-vocab
+                # logsumexp). Skipped under batch_invariant (batch-1 fusion can
+                # change the load count) and when TMA requires XBLOCK > 1.
+                tma_min_xblock = (inductor_meta.get("tma_min_block_sizes") or {}).get(
                     "XBLOCK", 1
                 )
                 if (

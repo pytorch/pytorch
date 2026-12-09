@@ -1903,6 +1903,7 @@ class TestTritonHeuristics(TestCase):
 
         dev_90 = self._fake_cuda_device_properties()._replace(cc=90, major=9)
         dev_103 = self._fake_cuda_device_properties()._replace(cc=103, major=10)
+        dev_xpu_103 = dev_103._replace(type="xpu")
 
         def picked(meta, configs, device):
             (config,) = filter_reduction_configs_for_determinism(
@@ -1910,8 +1911,9 @@ class TestTritonHeuristics(TestCase):
             )
             return config
 
-        # After num_warps steps down from 8 -> 2, sm_103 keeps XBLOCK=4 of the
-        # {1, 4} tie. Other archs keep the second largest XBLOCK.
+        # After num_warps steps down from 8 -> 2, CUDA sm_103 keeps XBLOCK=4 of
+        # the {1, 4} tie. Other archs, non-CUDA devices with cc=103, and 2-arg
+        # callers (device_props=None) keep the second largest XBLOCK.
         det_meta = {"deterministic": True, "has_loadstore_with_contiguous_rdim": True}
         configs_2d = [
             Config({"XBLOCK": 1, "YBLOCK": 1}, num_warps=2, num_stages=1),
@@ -1924,6 +1926,14 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(
             picked(det_meta, configs_2d, dev_90).kwargs, {"XBLOCK": 1, "YBLOCK": 1}
         )
+        self.assertEqual(
+            picked(det_meta, configs_2d, dev_xpu_103).kwargs,
+            {"XBLOCK": 1, "YBLOCK": 1},
+        )
+        (default_config,) = filter_reduction_configs_for_determinism(
+            det_meta, configs_2d
+        )
+        self.assertEqual(default_config.kwargs, {"XBLOCK": 1, "YBLOCK": 1})
 
         # 3-way XBLOCK tie still picks second-largest to avoid spills on heavy kernels.
         configs_3x = [

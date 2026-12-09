@@ -5434,7 +5434,9 @@ def _reduction_configs(
     return configs
 
 
-def _should_filter_reduction_configs(inductor_meta: InductorMeta) -> bool:
+def _should_filter_reduction_configs(
+    inductor_meta: InductorMeta | dict[str, Any],
+) -> bool:
     """Whether `filter_reduction_configs_for_determinism` keeps a single config."""
     return bool(
         inductor_meta.get("deterministic")
@@ -5447,7 +5449,7 @@ def filter_reduction_configs_for_determinism(
     inductor_meta: InductorMeta,
     configs: list[Config],
     *,
-    device_props: DeviceProperties,
+    device_props: DeviceProperties | None = None,
 ) -> list[Config]:
     """
     Filter configs for reduction so the numerics can be deterministic.
@@ -5458,7 +5460,9 @@ def filter_reduction_configs_for_determinism(
     - if there is a tie, pick the config with second largest RBLOCK
     - if there is still a tie, pick the config with second largest num_warps
     - if there is still a tie, pick the config with second largest XBLOCK; on
-      sm_103, when only two XBLOCK values {1, k} remain, keep k
+      CUDA sm_103, when only two XBLOCK values {1, k} remain, keep k
+    - sm_103 low-load INNER reductions arrive with one config
+      (`ReductionHeuristic.get_configs`)
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
@@ -5534,10 +5538,18 @@ def filter_reduction_configs_for_determinism(
         if len(configs) == 1:
             return configs[0]
 
-        # break tie by XBLOCK. On sm_103 (B300/GB300), a {1, k} tie keeps k: XBLOCK=1
-        # gives each thread too few elements to reach good HBM bandwidth there.
-        x_vals = sorted(OrderedSet(_xblock(c) for c in configs))
-        if device_props.cc == 103 and len(x_vals) == 2 and x_vals[0] == 1:
+        # Break tie by XBLOCK. On CUDA sm_103 (B300/GB300), a {1, k} tie keeps k:
+        # XBLOCK=1 gives each thread too few elements for full HBM bandwidth there.
+        # Other archs keep the default pick (matches sm103_inner in reduction.py).
+        is_cuda_sm103 = (
+            device_props is not None
+            and device_props.type == "cuda"
+            and device_props.cc == 103
+        )
+        x_vals = (
+            sorted(OrderedSet(_xblock(c) for c in configs)) if is_cuda_sm103 else []
+        )
+        if len(x_vals) == 2 and x_vals[0] == 1:
             configs = [c for c in configs if _xblock(c) == x_vals[-1]]
         else:
             configs = _pick_second_largest(_xblock)
