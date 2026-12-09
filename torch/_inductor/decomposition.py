@@ -34,6 +34,7 @@ from torch._prims_common import (
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
+    get_computation_dtype,
     make_contiguous_strides_for,
     NumberType,
     suggest_memory_format,
@@ -379,6 +380,10 @@ def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch
     if fmt != torch.contiguous_format:
         end = end.contiguous(memory_format=fmt)
     diff = end - start
+    if isinstance(weight, float):
+        weight = cast(
+            float, round_scalar_to_dtype(weight, get_computation_dtype(start.dtype))
+        )
     if weight >= 0.5 or weight <= -0.5:
         return torch.add(end, diff, alpha=-(1.0 - weight))
     return torch.add(start, diff, alpha=weight)
