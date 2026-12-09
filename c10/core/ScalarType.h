@@ -142,7 +142,9 @@ inline bool isShellType(ScalarType t) {
 // Dtypes whose element size is not a power of two (Float6_e2m3fn_x4 is 3
 // bytes). Typed kernels cannot be instantiated for them (vectorized loads need
 // power-of-two alignment), so byte-level ops such as copy_, zero_ and cat run
-// on a uint8 view with a trailing dim of the element size instead.
+// on a uint8 view with a trailing dim of the element size instead. The list is
+// maintained by hand: add any new dtype whose element size is not 1, 2, 4 or 8.
+static_assert(sizeof(c10::Float6_e2m3fn_x4) == 3);
 inline bool hasNonPowerOfTwoElementSize(ScalarType t) {
   return t == ScalarType::Float6_e2m3fn_x4;
 }
