@@ -1097,8 +1097,8 @@ class MetaConverter(Generic[_TensorT]):
         symbolic_context: SymbolicContext | None,
     ) -> _TensorT:
         from torch._subclasses.fake_tensor import (
-            FakeTensor,
             is_fake_tensor,
+            is_python_fake_tensor,
             maybe_get_fake_mode,
             maybe_get_real_tensor,
             maybe_set_fake_device,
@@ -2341,7 +2341,7 @@ class MetaConverter(Generic[_TensorT]):
             # See Note: [Creating symbolic nested int]
             if t.nested_int is not None:
                 # pyrefly: ignore [unbound-name]
-                if not isinstance(r, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+                if not is_python_fake_tensor(r):
                     raise RuntimeError(
                         "Symbolic nested ints require a Python FakeTensor"
                     )
