@@ -459,7 +459,8 @@ reorder_for_locality_in_training = (
     os.environ.get("TORCHINDUCTOR_REORDER_LOCALITY_TRAINING", "0") == "1"
 )
 
-# Scale down Rn_BLOCK for better occupancy
+# Scale down Rn_BLOCK (reductions) or scale up num_warps (1-warp persistent
+# reductions) for better occupancy.
 dynamic_scale_rblock = os.environ.get("TORCHINDUCTOR_DYNAMIC_SCALE_RBLOCK", "1") == "1"
 
 # this forces fusion for int_mm with mul. Needed when you want to avoid realizing the int32

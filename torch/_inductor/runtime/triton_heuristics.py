@@ -457,26 +457,80 @@ def _combo_has_reduction_subkernel(inductor_meta: InductorMeta) -> bool:
     )
 
 
+# Max resident blocks per SM from CUDA 13.0 cuda_occupancy.h
+# (cudaOccMaxBlocksPerMultiprocessor).
+_CUDA_MAX_BLOCKS_BY_CC: dict[int, int] = {80: 32, 89: 24, 101: 24, 110: 24}
+_CUDA_MAX_BLOCKS_BY_MAJOR: dict[int, int] = {8: 16, 12: 24}
+
+
+def _cuda_max_blocks_per_sm(cc: int) -> int:
+    """Max resident blocks per SM for CUDA SM80+.
+
+        SM 8.0, 9.x, 10.0/10.3+, 11.1+ -> 32
+        SM 8.9, 10.1, 11.0, 12.x       -> 24
+        other SM 8.x (8.6, 8.7)        -> 16
+        other unknown architectures    -> 32
+
+    TODO: expose cudaDeviceProp::maxBlocksPerMultiProcessor on DeviceProperties
+    (deferred: requires C++ device-property bindings across c10/cuda and
+    DeviceProperties, outside this Python heuristic change).
+    """
+    return _CUDA_MAX_BLOCKS_BY_CC.get(cc, _CUDA_MAX_BLOCKS_BY_MAJOR.get(cc // 10, 32))
+
+
+def _get_spill_threshold(inductor_meta: InductorMeta) -> int:
+    return inductor_meta.get("spill_threshold", 32 if torch.version.hip else 16)
+
+
 def _could_dynamic_scale_rblock(
     *,
-    size_hints: list[int] | None,
+    size_hints: dict[str, int] | list[int] | None,
     heuristic_type: HeuristicType,
     device_prop: DeviceProperties | None,
     inductor_meta: InductorMeta,
+    configs: list[Config] | None = None,
 ) -> bool:
-    return (
-        device_prop is not None
-        and not inductor_meta.get("deterministic", False)
-        and inductor_meta.get("dynamic_scale_rblock", True)
-        and not inductor_meta.get("persistent_reduction")
+    """True if occupancy-driven scaling applies (R*_BLOCK for reductions, or
+    num_warps for 1-warp XBLOCK==1 1D persistent reductions on CUDA SM80+).
+
+    Persistent kernels require ``configs`` containing at least one config with
+    ``num_warps == 1`` and ``XBLOCK == 1`` so multi-warp and XBLOCK > 1 kernels
+    skip AutotuneCache lookups on both cold and warm starts.
+    """
+    is_reduction = (
+        not inductor_meta.get("persistent_reduction")
         and heuristic_type == HeuristicType.REDUCTION
         # Combo kernels with per-subkernel blocks set size_hints=None but
         # carry per-subkernel size hints in combo_grid_meta.
         and (size_hints is not None or _combo_has_reduction_subkernel(inductor_meta))
+    )
+
+    # TODO: measure and enable persistent num_warps scaling on ROCm (hip).
+    # Deferred: ROCm uses 64-thread wavefronts and different occupancy caps,
+    # and has not been benchmarked yet.
+    is_persistent_1d_warp_scalable = (
+        device_prop is not None
+        and device_prop.type == "cuda"
+        and heuristic_type == HeuristicType.PERSISTENT_REDUCTION
+        and isinstance(size_hints, dict)
+        and get_pointwise_prefixes(size_hints) == ("x",)
+        and "combo_grid_meta" not in inductor_meta
+        and not inductor_meta.get("RSPLIT_SIZE")
+        and not inductor_meta.get("no_x_dim")
+        and configs is not None
+        and any(c.num_warps == 1 and c.kwargs.get("XBLOCK") == 1 for c in configs)
+    )
+
+    return (
+        device_prop is not None
+        and not inductor_meta.get("deterministic", False)
+        and "strict_reduction_rblock" not in inductor_meta
+        and inductor_meta.get("dynamic_scale_rblock", True)
+        and (is_reduction or is_persistent_1d_warp_scalable)
         # Disable for Intel as Triton is not ready to return n_regs for a compiled_binary.
         and device_prop.type in ["cuda", "hip"]
         and bool(device_prop.major)
-        and (device_prop.major >= 8 or torch.version.hip)
+        and (device_prop.major >= 8 or bool(torch.version.hip))
         and device_prop.regs_per_multiprocessor is not None
         and device_prop.warp_size is not None
     )
@@ -1053,17 +1107,20 @@ class CachingAutotuner(KernelInterface):
 
     @functools.cached_property
     def _could_rblock_scale(self) -> bool:
-        """Whether ``_dynamic_scale_rblock`` should attempt occupancy-
-        driven rblock halving for this autotuner.
+        """Whether ``_dynamic_scale_rblock`` should attempt occupancy-driven scaling
+        (halving R*_BLOCK for reductions, or raising num_warps for 1-warp XBLOCK==1
+        1D persistent reductions).
         """
-        if "strict_reduction_rblock" in self.inductor_meta:
-            # Strict numerics: don't scale/tune R0_BLOCK for reductions (it shifts the order).
-            return False
         return _could_dynamic_scale_rblock(
             size_hints=self.size_hints,
             heuristic_type=self.heuristic_type,
             device_prop=self.device_props,
             inductor_meta=self.inductor_meta,
+            configs=(
+                self.configs
+                if self.configs is not None
+                else [result.config for result in self.compile_results]
+            ),
         )
 
     @functools.cached_property
@@ -1072,8 +1129,91 @@ class CachingAutotuner(KernelInterface):
         reduction sub-kernel; these carry size_hints=None at the autotuner level."""
         return _combo_has_reduction_subkernel(self.inductor_meta)
 
+    def _iter_persistent_warp_scale_candidates(
+        self,
+        *,
+        regs_per_sm: int,
+        max_threads_per_sm: int,
+        multi_processor_count: int,
+        warp_size: int,
+    ):
+        """Yield higher-num_warps configs for register-limited 1-warp `XBLOCK=1`
+        1D persistent reductions.
+
+            n_spills > spill_threshold                      -> 8 warps
+            n_spills > 0 or n_regs > 2 * reg_limit          -> 4 warps
+            otherwise (or no spills and grid fits one wave) -> skip
+        """
+        size_hints = self.size_hints
+        if not isinstance(size_hints, dict):
+            raise RuntimeError(
+                f"Expected dict size_hints for persistent warp scaling, got {type(size_hints)}"
+            )
+        max_blocks_cap = _cuda_max_blocks_per_sm(self.device_props.cc)
+        max_resident_1warp_blocks = min(
+            max_threads_per_sm // warp_size,
+            max_blocks_cap,
+        )
+        reg_limit = regs_per_sm // (max_resident_1warp_blocks * warp_size)
+        spill_threshold = _get_spill_threshold(self.inductor_meta)
+        xnumel = size_hints["x"]
+        seen_config_hashes: OrderedSet[Hashable] | None = None
+
+        for result in self.compile_results:
+            triton_config = result.config
+            if triton_config.num_warps != 1 or triton_config.kwargs.get("XBLOCK") != 1:
+                continue
+
+            compiled_binary = result.kernel
+            nreg = getattr(compiled_binary, "n_regs", None)
+            if not nreg:
+                continue
+            n_spills = getattr(compiled_binary, "n_spills", 0) or 0
+
+            # Scale up only when spilling or when registers cut 1-warp residency
+            # below half the SM's 1-warp block cap (SM86/87 cap 16 -> 256, so
+            # only spills scale up). Above `spill_threshold`, `bench` skips the
+            # 1-warp config, so the 8-warp candidate is kept directly.
+            if n_spills > spill_threshold:
+                target_num_warps = 8
+            elif nreg > 2 * reg_limit or n_spills > 0:
+                target_num_warps = 4
+            else:
+                continue
+
+            max_blocks_per_sm = max(
+                min(max_blocks_cap, regs_per_sm // (nreg * warp_size)),
+                1,
+            )
+            if n_spills == 0 and xnumel <= max_blocks_per_sm * multi_processor_count:
+                continue
+
+            new_config = copy.deepcopy(triton_config)
+            new_config.num_warps = target_num_warps
+
+            if seen_config_hashes is None:
+                seen_config_hashes = OrderedSet(
+                    [
+                        triton_config_to_hashable(compile_result.config)
+                        for compile_result in self.compile_results
+                    ]
+                )
+            new_config_hash = triton_config_to_hashable(new_config)
+            if new_config_hash in seen_config_hashes:
+                continue
+            seen_config_hashes.add(new_config_hash)
+
+            log.debug(
+                "Dynamically scale up persistent num_warps from TritonConfig(%s) to TritonConfig(%s)",
+                triton_config,
+                new_config,
+            )
+            self._ensure_kernel_loaded()
+            yield new_config
+
     def _iter_rblock_scale_candidates(self):
-        """Yield new configs with halved rblock for occupancy improvement.
+        """Yield configs with a halved R*_BLOCK (reductions) or higher num_warps
+        (1-warp XBLOCK==1 1D persistent reductions) for occupancy improvement.
 
         Caller is responsible for gating on ``self._could_rblock_scale``.
         """
@@ -1090,6 +1230,16 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("device_prop.multi_processor_count is not set")
         if device_prop.warp_size is None:
             raise AssertionError("device_prop.warp_size is not set")
+
+        if self.heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+            yield from self._iter_persistent_warp_scale_candidates(
+                regs_per_sm=device_prop.regs_per_multiprocessor,
+                max_threads_per_sm=device_prop.max_threads_per_multi_processor,
+                multi_processor_count=device_prop.multi_processor_count,
+                warp_size=device_prop.warp_size,
+            )
+            return
+
         seen_config_hashes: OrderedSet[Hashable] | None = None
         warp_size = device_prop.warp_size
         # Combo kernels with per-subkernel blocks pass size_hints=None and carry
@@ -1251,7 +1401,14 @@ class CachingAutotuner(KernelInterface):
         if not self._could_rblock_scale:
             return
         for new_config in self._iter_rblock_scale_candidates():
-            self.compile_results.append(self._precompile_config(new_config))  # noqa: B909
+            try:
+                self.compile_results.append(self._precompile_config(new_config))  # noqa: B909
+            except (OutOfResources, PTXASError, IntelGPUError) as e:
+                log.debug(
+                    "Skip dynamic-scaled config %s due to compile error: %s",
+                    new_config,
+                    e,
+                )
         self._make_launchers()
 
     def compile_by_disabling_pipelining(self, config):
@@ -1785,8 +1942,7 @@ class CachingAutotuner(KernelInterface):
         if (
             not self.custom_kernel
             and launcher.n_spills is not None
-            and launcher.n_spills
-            > self.inductor_meta.get("spill_threshold", 32 if torch.version.hip else 16)
+            and launcher.n_spills > _get_spill_threshold(self.inductor_meta)
         ):
             log.debug(
                 "Skip config %s because of register spilling: %d",
@@ -4190,6 +4346,7 @@ def _cached_autotune(
         heuristic_type=heuristic_type,
         device_prop=device_prop,
         inductor_meta=inductor_meta,
+        configs=configs,
     )
     configs, autotune_cache, autotune_cache_info = check_autotune_cache(
         configs,
