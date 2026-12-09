@@ -366,11 +366,13 @@ __global__ void conv_depthwise2d_grad_weight_kernel(
 // dilation == 1, MIN_KW <= kW <= MAX_KW). Each thread covers VEC outputs:
 //
 //   lane t: loads 16B aligned vector v0 at its offset
-//   v1 = lane (t+1)'s v0, v2 = lane (t+2)'s v0 (lanes 30-31 load their own)
-//   window = values [lead, lead + VEC + kW - 1) of (v0, v1, v2) in registers
+//   v1 = lane (t+1)'s v0 (lane 31 reloads), v2 = lane (t+2)'s v0 (lanes 30-31
+//   reload when need_extra > VEC) window = values [lead, lead + VEC + kW - 1)
+//   of (v0, v1, v2) in registers
 //
 // CUDA only (32-lane warp shuffles). Like the 2D kernels, taps in the zero
-// padding are skipped so 0 * inf never gives NaN; only edge threads check bounds.
+// padding are skipped so 0 * inf never gives NaN; only edge threads check
+// bounds.
 
 template <typename scalar_t>
 struct Depthwise1DVecTraits {
@@ -829,8 +831,9 @@ inline bool can_use_depthwise1d_fast(
     return false;
   }
   // Require enough width so a 256-thread vectorized block is well utilized
-  // (avoids regressing very short decode lengths such as T <= 128 on SM90).
-  if (width_for_tiles < 256) {
+  // (at W=256 only ~13% of threads are active and bf16 fwd+bwd regresses vs 2D;
+  // W >= 512 wins >2x on SM100).
+  if (width_for_tiles < 512) {
     return false;
   }
   const int64_t tiles_w = (static_cast<int64_t>(width_for_tiles) + VEC - 1 + TILE_W - 1) / TILE_W;
