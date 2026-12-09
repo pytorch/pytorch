@@ -207,6 +207,26 @@ def _bind_spec_to_call(
     varargs = params_spec._varargs or []
     varkw = params_spec._varkw or {}
     pos_params = list(sig.parameters.values())
+
+    # The signature has up to four parameter regions. Each argument in the
+    # call is matched to a spec as follows (spec lookup in parentheses):
+    #   1) named positional: parameters before `*args`, from args[i] where
+    #      i < varargs_idx                    (named[name])
+    #   2) `*args`: from args[i] where i >= varargs_idx
+    #                                         (varargs[i - varargs_idx])
+    #   3) named keyword (KEYWORD_ONLY, or POSITIONAL_OR_KEYWORD passed by
+    #      name): from kwargs[name]           (named[name])
+    #   4) `**kwargs`: from kwargs[name]      (varkw[name])
+    # Python puts every positional argument before every keyword argument, so
+    # the code walks args first (regions 1 and 2), then kwargs (regions 3 and 4).
+    #
+    # Example: `def forward(self, x, y, *args, **kwargs)` called as
+    # `mod(T1, T2, T3, T4, foo=T5, bar=T6)` gives varargs_idx=2. args[:2] is
+    # (T1, T2) for x and y, args[2:] is (T3, T4) for *args, and kwargs holds
+    # foo and bar.
+    #
+    # varargs_idx is the number of positional parameters before `*args`, or
+    # len(pos_params) when the signature has no `*args`.
     varargs_idx = next(
         (
             i
