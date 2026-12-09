@@ -30,6 +30,9 @@ SCALAR_ACCUMULATOR_CONFIG = {
     "split_reductions": False,
     "triton.scalar_accumulators": True,
 }
+# Some GPUs run rows of 2048 as persistent reductions, which have no online
+# softmax loop. Tests of the looped path turn persistent reductions off.
+LOOPED_REDUCTION_CONFIG = {"triton.persistent_reductions": False}
 requires_nvidia_cuda = unittest.skipUnless(
     GPU_TYPE == "cuda" and torch.version.hip is None,
     "scalar online-softmax accumulators are CUDA-only",
@@ -100,6 +103,7 @@ class TestOnlineSoftmax(TestCase):
 
     @parametrize("V", [2048, 50304])
     @parametrize("use_log_softmax", [False, True])
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_codegen_online_softmax(self, use_log_softmax, V):
         wrapper_code = self.get_softmax_wrapper(use_log_softmax=use_log_softmax, V=V)
 
@@ -107,6 +111,7 @@ class TestOnlineSoftmax(TestCase):
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @parametrize("use_log_softmax", [False, True])
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_codegen_online_softmax_unbacked_non_reduction_dim(self, use_log_softmax):
         def f(x, n):
             x = x[: n.item(), :]
@@ -124,6 +129,7 @@ class TestOnlineSoftmax(TestCase):
         self.assertTrue("online_softmax_reduce" in wrapper_code)
 
     @inductor_config.patch(force_disable_caches=True)
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_no_online_softmax_without_backend_feature(self):
         features = OrderedSet(TritonScheduling.backend_features)
         features.discard(BackendFeature.ONLINE_SOFTMAX)
@@ -173,6 +179,7 @@ class TestOnlineSoftmax(TestCase):
 
     @parametrize("nrow", [2, 2048])
     @parametrize("dim", [-1, 0, 1])
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_prepare_softmax(self, dim, nrow):
         x = torch.randn(nrow, 2048, dtype=torch.bfloat16, device=GPU_TYPE)
         act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, dim)
@@ -195,7 +202,7 @@ class TestOnlineSoftmax(TestCase):
             self.assertTrue(code.count("def triton") >= num_kernels)
         else:
             if nrow == 2 and dim == 0:
-                # persistent reduction triggered
+                # A 2-element reduction is unrolled
                 expected_num_loop = 0
             else:
                 # A single loop due to online softmax
@@ -203,6 +210,7 @@ class TestOnlineSoftmax(TestCase):
             self.assertEqual(code.count("for r0_offset in"), expected_num_loop)
 
     @inductor_config.patch(strict_signed_zero=True)
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_prepare_softmax_signed_zero(self):
         def reduce_max(x):
             return x.amax(dim=-1, keepdim=True)
@@ -368,6 +376,7 @@ class TestOnlineSoftmax(TestCase):
         self.assertTrue("online_softmax_combine_with_sum" in code)
 
     @parametrize("dtype", [torch.bfloat16, torch.half, torch.float32])
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_prepare_softmax_acc_with_fp64(self, dtype):
         if USE_LARGE_INPUT:
             M, N = 32768, 50257
@@ -403,6 +412,7 @@ class TestOnlineSoftmax(TestCase):
 
     @parametrize("fn", [torch.log_softmax, torch.softmax])
     @parametrize("dtype", [torch.bfloat16, torch.half, torch.float32])
+    @inductor_config.patch(LOOPED_REDUCTION_CONFIG)
     def test_softmax_acc_with_fp64(self, dtype, fn):
         if USE_LARGE_INPUT:
             M, N = 32768, 50257

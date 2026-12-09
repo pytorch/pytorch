@@ -644,7 +644,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     "num_reduction", 0
                 )
                 if (
-                    triton_meta["device"].cc == 103  # B300/GB300
+                    triton_meta["device"].type == "cuda"
+                    and triton_meta["device"].cc == 103  # B300/GB300
                     and 1024 < rnumel <= 2048
                     and loads_and_red < 10
                     and not inductor_meta.get("RSPLIT_SIZE")

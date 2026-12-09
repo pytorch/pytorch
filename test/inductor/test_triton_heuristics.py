@@ -1896,7 +1896,9 @@ class TestTritonHeuristics(TestCase):
             self.assertEqual(len(benchmark_calls), 1)
 
     def test_sm103_persistent_inner_2048_offers_4_warps(self):
-        def configs(cc, major, rnumel=2048, num_load=2, **inductor_meta):
+        def configs(
+            cc, major, rnumel=2048, num_load=2, device_type="cuda", **inductor_meta
+        ):
             return ReductionHeuristic().get_persistent_configs(
                 size_hints={"x": 4096, "r0_": rnumel},
                 reduction_hint=ReductionHint.INNER,
@@ -1907,7 +1909,7 @@ class TestTritonHeuristics(TestCase):
                 },
                 triton_meta={
                     "device": self._fake_cuda_device_properties()._replace(
-                        cc=cc, major=major
+                        type=device_type, cc=cc, major=major
                     )
                 },
             )
@@ -1927,6 +1929,7 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(num_warps(103, 10, RSPLIT_SIZE=16), [8])
         self.assertEqual(num_warps(90, 9), [8])
         self.assertEqual(num_warps(100, 10), [8])
+        self.assertEqual(num_warps(103, 10, device_type="hip"), [8])
         # Deterministic mode keeps one config: the 4-warp one.
         (picked,) = filter_reduction_configs_for_determinism(
             {"deterministic": True}, configs(103, 10)
@@ -1938,7 +1941,7 @@ class TestTritonHeuristics(TestCase):
     def test_sm103_inner_2048_reduction_is_persistent(self):
         from torch._inductor.utils import run_and_get_code
 
-        def softmax_code(cc, batch_invariant=False):
+        def softmax_code(cc, ncol=2048, max_ncol=None, config_patches=None):
             # Fake the compute capability only where the persistent choice reads it.
             fake_device_properties = types.SimpleNamespace(
                 create=lambda dev: DeviceProperties.create(dev)._replace(cc=cc)
@@ -1946,12 +1949,14 @@ class TestTritonHeuristics(TestCase):
             torch._dynamo.reset()
             with (
                 fresh_cache(),
-                config.patch(batch_invariant=batch_invariant),
+                config.patch(config_patches or {}),
                 patch(
                     "torch._inductor.choices.DeviceProperties", fake_device_properties
                 ),
             ):
-                x = torch.randn(512, 2048, device="cuda")
+                x = torch.randn(512, ncol, device="cuda")
+                if max_ncol is not None:
+                    torch._dynamo.mark_dynamic(x, 1, min=64, max=max_ncol)
                 out, (code,) = run_and_get_code(
                     torch.compile(lambda t: torch.softmax(t, dim=-1)), x
                 )
@@ -1960,7 +1965,18 @@ class TestTritonHeuristics(TestCase):
 
         self.assertIn("def triton_per_fused", softmax_code(103))
         self.assertIn("def triton_red_fused", softmax_code(90))
-        self.assertIn("def triton_red_fused", softmax_code(103, batch_invariant=True))
+        for config_patches in (
+            {"batch_invariant": True},
+            {"triton.sm103_persistent_inner_reduction_2048": False},
+        ):
+            code = softmax_code(103, config_patches=config_patches)
+            self.assertIn("def triton_red_fused", code)
+        # A dynamic row of up to 2048 runs persistent only when its hint is above
+        # 1024, so its configs are sized for R0_BLOCK=2048.
+        self.assertIn("def triton_red_fused", softmax_code(103, 512, max_ncol=2048))
+        code = softmax_code(103, 1536, max_ncol=2048)
+        self.assertIn("def triton_per_fused", code)
+        self.assertIn("'r0_': 2048", code)
 
 
 _PLUGIN_FACTORY_PATH = (
