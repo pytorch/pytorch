@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Sequence
 from enum import Enum, IntEnum
-from typing import Any, Literal, NotRequired, overload, TypeAlias, TypedDict, TypeVar
+from typing import Any, Literal, overload, TypeAlias, TypedDict, TypeVar
 
 from torch import Tensor
 from torch.types import _dtype, _int, _size
@@ -829,10 +829,10 @@ __all__ += ["grouped_mm"]
 _T_flex_gemm = TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
 
 class FlexGemmKernelOptions(TypedDict, total=False):
-    backend: NotRequired[Literal["QUACK", "TRITON"]]
-    autotune: NotRequired[bool]
-    fast_math: NotRequired[bool]
-    config: NotRequired[dict[str, Any]]
+    backend: Literal["QUACK", "TRITON"]
+    autotune: bool
+    fast_math: bool
+    config: dict[str, Any]
 
 __all__ += ["FlexGemmKernelOptions"]
 

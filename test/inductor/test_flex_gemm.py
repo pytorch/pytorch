@@ -2434,7 +2434,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         make({**base, "config": {"swap_ab": False, "cluster": 2}})(a, b)
         self.assertEqual(counter.frame_count, 4)
 
-    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @unittest.skipUnless(
+        lowering.has_flex_gemm_quack() and sys.platform != "win32",
+        "requires CuTeDSL on non-Windows",
+    )
     def test_generated_captured_arg_rejects_unsupported_shape(self):
         def fn(a, b, scale):
             return F.flex_mm(
@@ -2551,7 +2554,10 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
             "result_type=cutlass.Int32"
         ).check("result_type=cutlass.Int32").run(code)
 
-    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @unittest.skipUnless(
+        lowering.has_flex_gemm_quack() and sys.platform != "win32",
+        "requires CuTeDSL on non-Windows",
+    )
     def test_generated_captured_arg_rejects_addmm_scope(self):
         def fn(bias, a, b, scale):
             return flex_gemm(
@@ -8209,15 +8215,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a_data,
                 b_data,
-                a_scale,
-                gemm_kwargs["scale_recipe_a"],
-                b_scale,
-                gemm_kwargs["scale_recipe_b"],
-                gemm_kwargs.get("swizzle_a"),
-                gemm_kwargs.get("swizzle_b"),
-                output_dtype=gemm_kwargs.get("output_dtype", torch.bfloat16),
+                scale_a=a_scale,
+                scale_b=b_scale,
                 epilogue_fn=lambda acc: epilogue_fn(acc, row),
                 kernel_options={"backend": "QUACK", "autotune": autotune},
+                **gemm_kwargs,
             )
 
         row = torch.randn(1, n, device=device, dtype=torch.bfloat16)
@@ -8267,15 +8269,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a_data,
                 b_data,
-                [a_scale, g],
-                gemm_kwargs["scale_recipe_a"],
-                [b_scale, b_global],
-                gemm_kwargs["scale_recipe_b"],
-                gemm_kwargs.get("swizzle_a"),
-                gemm_kwargs.get("swizzle_b"),
-                output_dtype=gemm_kwargs.get("output_dtype", torch.bfloat16),
+                scale_a=[a_scale, g],
+                scale_b=[b_scale, b_global],
                 epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "autotune": autotune},
+                **gemm_kwargs,
             )
 
         expected = epilogue_fn(base)
@@ -8336,15 +8334,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a_data,
                 b_data,
-                a_scale,
-                gemm_kwargs["scale_recipe_a"],
-                b_scale,
-                gemm_kwargs["scale_recipe_b"],
-                gemm_kwargs.get("swizzle_a"),
-                gemm_kwargs.get("swizzle_b"),
-                output_dtype=gemm_kwargs.get("output_dtype", torch.bfloat16),
+                scale_a=a_scale,
+                scale_b=b_scale,
                 epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
+                **gemm_kwargs,
             )
 
         actual, (code,) = run_and_get_code(
@@ -8384,15 +8378,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a,
                 b,
-                scale_a,
-                gemm_kwargs["scale_recipe_a"],
-                scale_b,
-                gemm_kwargs["scale_recipe_b"],
-                gemm_kwargs.get("swizzle_a"),
-                gemm_kwargs.get("swizzle_b"),
-                output_dtype=gemm_kwargs.get("output_dtype", torch.bfloat16),
+                scale_a=scale_a,
+                scale_b=scale_b,
                 epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
+                **gemm_kwargs,
             )
 
         with self.assertRaisesRegex(
@@ -8432,15 +8422,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a,
                 b,
-                scale_a,
-                options["scale_recipe_a"],
-                scale_b,
-                options["scale_recipe_b"],
-                options.get("swizzle_a"),
-                options.get("swizzle_b"),
-                output_dtype=options.get("output_dtype", torch.bfloat16),
+                scale_a=scale_a,
+                scale_b=scale_b,
                 epilogue_fn=lambda acc: acc,
                 kernel_options={"backend": "QUACK"},
+                **options,
             )
 
         expected = F.scaled_mm(a, b, scale_a, scale_b=scale_b, **options)
@@ -8473,15 +8459,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a_data,
                 b_data,
-                a_scale,
-                gemm_kwargs["scale_recipe_a"],
-                b_scale,
-                gemm_kwargs["scale_recipe_b"],
-                gemm_kwargs.get("swizzle_a"),
-                gemm_kwargs.get("swizzle_b"),
-                output_dtype=gemm_kwargs.get("output_dtype", torch.bfloat16),
+                scale_a=a_scale,
+                scale_b=b_scale,
                 epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK", "config": config},
+                **gemm_kwargs,
             )
 
         expected, expected_scale = epilogue_fn(base)
@@ -8535,15 +8517,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
             return F.flex_scaled_mm(
                 a_data,
                 b,
-                a_scale,
-                gemm_kwargs["scale_recipe_a"],
-                scale_b,
-                gemm_kwargs["scale_recipe_b"],
-                gemm_kwargs.get("swizzle_a"),
-                gemm_kwargs.get("swizzle_b"),
-                output_dtype=gemm_kwargs.get("output_dtype", torch.bfloat16),
+                scale_a=a_scale,
+                scale_b=scale_b,
                 epilogue_fn=epilogue_fn,
                 kernel_options={"backend": "QUACK"},
+                **gemm_kwargs,
             )
 
         compiled = torch.compile(fn, backend="inductor", fullgraph=True)
@@ -11753,25 +11731,37 @@ class TestFlexGemmPublicAPI(TestCase):
             a = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
             b = torch.empty(16, 12, device="cuda", dtype=torch.bfloat16)
 
-            # Driverless CUDA falls back to TRITON without querying capability.
-            with (
-                mock.patch.object(torch.cuda, "is_available", return_value=False),
-                mock.patch.object(
-                    torch.cuda,
-                    "get_device_capability",
-                    side_effect=AssertionError("unexpected capability query"),
-                ),
-                mock.patch.object(
-                    torch._higher_order_ops,
-                    "flex_gemm",
-                    wraps=torch._higher_order_ops.flex_gemm,
-                ) as spy,
+            # Driverless CUDA falls back to TRITON without querying capability,
+            # and out-of-range fake CUDA ordinals fall back cleanly.
+            for is_avail, dev, cap_err in (
+                (False, "cuda", "unexpected capability query"),
+                (True, "cuda:2", "Invalid device id"),
             ):
-                out = F.flex_mm(a, b, epilogue_fn=torch.relu)
-                self.assertEqual(out.shape, (8, 12))
-                self.assertEqual(
-                    spy.call_args.kwargs["kernel_options"]["backend"], "TRITON"
-                )
+                with self.subTest(is_avail=is_avail, dev=dev):
+                    fa = torch.empty(8, 16, device=dev, dtype=torch.bfloat16)
+                    fb = torch.empty(16, 12, device=dev, dtype=torch.bfloat16)
+                    with (
+                        mock.patch.object(
+                            torch.cuda, "is_available", return_value=is_avail
+                        ),
+                        mock.patch.object(
+                            torch.cuda,
+                            "get_device_capability",
+                            side_effect=AssertionError(cap_err),
+                        ) as cap_mock,
+                        mock.patch.object(
+                            torch._higher_order_ops,
+                            "flex_gemm",
+                            wraps=torch._higher_order_ops.flex_gemm,
+                        ) as spy,
+                    ):
+                        out = F.flex_mm(fa, fb, epilogue_fn=torch.relu)
+                        self.assertEqual(out.shape, (8, 12))
+                        self.assertEqual(
+                            spy.call_args.kwargs["kernel_options"]["backend"], "TRITON"
+                        )
+                        if not is_avail:
+                            cap_mock.assert_not_called()
 
             # Pre-Hopper CUDA, ROCm, and Windows Hopper+ default to TRITON;
             # non-Windows Hopper+ NVIDIA CUDA defaults to QUACK.
@@ -11858,8 +11848,8 @@ class TestFlexGemmPublicAPI(TestCase):
                 )
             self.assertNotIn("TRITON", str(cm.exception))
 
-        # Missing CuTeDSL surfaces install/TRITON guidance for bf16/fp32 even with
-        # config={...} and gemm_config absent, while epilogue-scope errors fire first.
+        # Missing CuTeDSL surfaces install/TRITON guidance even with config={...}
+        # and gemm_config absent, while epilogue-scope errors fire first.
         torch._dynamo.reset()
         with (
             mock.patch.object(lowering, "sys", SimpleNamespace(platform="linux")),
@@ -11867,24 +11857,23 @@ class TestFlexGemmPublicAPI(TestCase):
             mock.patch.dict(sys.modules, {"torch._vendor.quack.gemm_config": None}),
             torch._inductor.config.patch("fx_graph_cache", False),
         ):
-            for dt in (torch.bfloat16, torch.float32):
-                with self.assertRaisesRegex(
-                    InductorError,
-                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
-                ):
-                    torch.compile(
-                        lambda x, y: F.flex_mm(
-                            x,
-                            y,
-                            epilogue_fn=torch.relu,
-                            kernel_options={
-                                "backend": "QUACK",
-                                "config": {"tile_m": 128},
-                            },
-                        ),
-                        backend="inductor",
-                        fullgraph=True,
-                    )(a.to(dt), b.to(dt))
+            with self.assertRaisesRegex(
+                InductorError,
+                r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+            ):
+                torch.compile(
+                    lambda x, y: F.flex_mm(
+                        x,
+                        y,
+                        epilogue_fn=torch.relu,
+                        kernel_options={
+                            "backend": "QUACK",
+                            "config": {"tile_m": 128},
+                        },
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )(a, b)
             with self.assertRaisesRegex(
                 InductorError, r"nvidia-cutlass-dsl.*apache-tvm-ffi"
             ) as cm:
@@ -11909,6 +11898,7 @@ class TestFlexGemmPublicAPI(TestCase):
                 )(ba, bb)
 
     @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @recover_orig_fp32_precision
     def test_flex_mm_cuda_default_quack_and_triton_override(self):
         dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
         a = torch.randn(128, 64, device="cuda", dtype=dtype)
@@ -11961,6 +11951,24 @@ class TestFlexGemmPublicAPI(TestCase):
                 triton_out, epilogue_fn(torch.mm(a, b)), rtol=0.02, atol=0.02
             )
             self.assertNotIn("flex_gemm_epilogue(", triton_code)
+
+            # Default CUDA FP32 with IEEE precision and missing CuTeDSL still
+            # reports install/TRITON guidance before the TF32 precision check.
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+            torch._dynamo.reset()
+            with (
+                mock.patch.object(lowering, "has_flex_gemm_quack", return_value=False),
+                torch._inductor.config.patch("fx_graph_cache", False),
+            ):
+                with self.assertRaisesRegex(
+                    InductorError,
+                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+                ):
+                    torch.compile(
+                        lambda x, y: F.flex_mm(x, y, epilogue_fn=torch.relu),
+                        backend="inductor",
+                        fullgraph=True,
+                    )(a.float(), b.float())
 
 
 if __name__ == "__main__":

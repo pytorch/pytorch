@@ -931,7 +931,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 )
     triton_hint = (
         ""
-        if gemm_op is torch.ops.aten._scaled_mm_v2.default
+        if scaled_mm
         else ", or pass kernel_options={'backend': 'TRITON'} to use the Triton backend"
     )
     if sys.platform == "win32":

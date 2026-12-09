@@ -11,7 +11,6 @@ from collections.abc import Callable
 from typing import (
     Any as _Any,
     cast as _cast,
-    NotRequired as _NotRequired,
     Optional,
     TYPE_CHECKING,
     TypedDict as _TypedDict,
@@ -7885,7 +7884,7 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     a :func:`torch.compile` region.
     """
 
-    backend: _NotRequired[_typing.Literal["QUACK", "TRITON"]]
+    backend: _typing.Literal["QUACK", "TRITON"]
     r"""Execution backend for compiled FlexGEMM lowering.
 
     When omitted, :func:`flex_mm`, :func:`flex_bmm`, and
@@ -7907,13 +7906,13 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     does not silently fall back to ``"TRITON"``).
     """
 
-    autotune: _NotRequired[bool]
+    autotune: bool
     r"""Enable backend kernel autotuning when supported."""
 
-    fast_math: _NotRequired[bool]
+    fast_math: bool
     r"""Enable fast-math approximations for supported epilogue operations."""
 
-    config: _NotRequired[dict[str, _Any]]
+    config: dict[str, _Any]
     r"""Explicit backend kernel configuration overrides forwarded directly to
     the ``"QUACK"`` backend (for example ``tile_m``, ``tile_n``, ``cluster_m``,
     ``cluster_n``).
@@ -7922,6 +7921,21 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
         Backend-specific config keys are experimental and have no backwards
         compatibility guarantees.
     """
+
+
+def _default_flex_gemm_backend(mat_a: Tensor) -> str:
+    if (
+        _sys.platform != "win32"
+        and mat_a.device.type == "cuda"
+        and torch.version.hip is None
+        and torch.cuda.is_available()
+    ):
+        try:
+            if torch.cuda.get_device_capability(mat_a.device)[0] >= 9:
+                return "QUACK"
+        except AssertionError:
+            return "TRITON"
+    return "TRITON"
 
 
 def _resolve_flex_gemm_kernel_options(
@@ -7938,19 +7952,11 @@ def _resolve_flex_gemm_kernel_options(
         dict(kernel_options) if kernel_options is not None else {}
     )
     if "backend" not in resolved:
-        if default_backend is not None:
-            resolved["backend"] = default_backend
-        elif (
-            _sys.platform != "win32"
-            and isinstance(mat_a, Tensor)
-            and mat_a.device.type == "cuda"
-            and torch.version.hip is None
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability(mat_a.device)[0] >= 9
-        ):
-            resolved["backend"] = "QUACK"
-        else:
-            resolved["backend"] = "TRITON"
+        resolved["backend"] = (
+            default_backend
+            if default_backend is not None
+            else _default_flex_gemm_backend(mat_a)
+        )
     return resolved
 
 
@@ -8108,8 +8114,8 @@ def flex_scaled_mm(
     with optional ``ScalingType.TensorWise`` scales using
     ``SwizzleType.NO_SWIZZLE``), with ``SwizzleType.SWIZZLE_32_4_4`` on both
     block scales. Compiled execution requires ``backend="QUACK"`` (the default
-    for this function) on non-Windows Blackwell+ (:math:`SM \ge 100`) NVIDIA
-    GPUs with CuTeDSL installed.
+    for this function) on non-Windows SM100--SM11x NVIDIA GPUs with CuTeDSL
+    installed.
 
     See :func:`flex_mm` for ``epilogue_fn`` capture/multi-output rules and
     autograd behavior.
@@ -8124,9 +8130,11 @@ def flex_scaled_mm(
         scale_recipe_b (ScalingType | list[ScalingType]): Scaling recipe for
             ``mat_b``.
         swizzle_a (SwizzleType | list[SwizzleType], optional): Scale swizzle
-            pattern for ``scale_a``.
+            pattern for ``scale_a`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_mm` parity).
         swizzle_b (SwizzleType | list[SwizzleType], optional): Scale swizzle
-            pattern for ``scale_b``.
+            pattern for ``scale_b`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_mm` parity).
         output_dtype (torch.dtype, optional): Output dtype of the scaled GEMM
             passed to ``epilogue_fn``. Default: ``torch.bfloat16``.
         epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
@@ -8144,12 +8152,10 @@ def flex_scaled_mm(
     gemm_kwargs: dict[str, _Any] = {
         "scale_recipe_a": scale_recipe_a,
         "scale_recipe_b": scale_recipe_b,
+        "swizzle_a": swizzle_a,
+        "swizzle_b": swizzle_b,
         "output_dtype": output_dtype,
     }
-    if swizzle_a is not None:
-        gemm_kwargs["swizzle_a"] = swizzle_a
-    if swizzle_b is not None:
-        gemm_kwargs["swizzle_b"] = swizzle_b
     return _cast(
         _T_flex_gemm,
         torch._higher_order_ops.flex_gemm(
