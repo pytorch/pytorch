@@ -8348,6 +8348,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if config.triton.reduction_rule_group:
             inductor_meta["reduction_rule_group"] = True
+            if config.triton.reduction_rule_group_single_start:
+                inductor_meta["reduction_rule_group_single_start"] = True
 
         if config.write_are_deterministic_algorithms_enabled:
             inductor_meta["are_deterministic_algorithms_enabled"] = (
