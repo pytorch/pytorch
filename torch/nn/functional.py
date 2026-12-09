@@ -5031,6 +5031,16 @@ def _is_integer(x) -> bool:
     return isinstance(x, Tensor) and not x.is_floating_point()
 
 
+def _statically_known_true(condition: bool | torch.SymBool) -> bool:
+    """True only if `condition` is provably true for every symbolic size; adds no guard.
+
+    A wrapper because TorchScript rejects an import statement inside `interpolate`.
+    """
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    return statically_known_true(condition)
+
+
 @_overload
 def interpolate(
     input: Tensor,
@@ -5431,14 +5441,22 @@ def interpolate(  # noqa: F811
             if use_decomposition and input.is_cuda and torch.version.hip is None:
                 # Each CUDA backward thread loops over every output that reads
                 # its input pixel, so past 1024x the input area the
-                # decomposition is faster.
-                if output_size is not None:
+                # decomposition is faster. Both are deterministic, so a ratio
+                # not known at trace time keeps the native one: no guard.
+                if torch._C._get_tracing_state():
+                    # jit.trace records sizes as tensors, so the ratio is unknown too.
+                    use_decomposition = False
+                elif output_size is not None:
                     output_area = output_size[0] * output_size[1]
                     input_area = input.size(-2) * input.size(-1)
-                    use_decomposition = output_area > 1024 * input_area
+                    use_decomposition = _statically_known_true(
+                        output_area > 1024 * input_area
+                    )
                 else:
-                    # pyrefly: ignore [unsupported-operation]
-                    use_decomposition = scale_factors[0] * scale_factors[1] > 1024
+                    use_decomposition = _statically_known_true(
+                        # pyrefly: ignore [unsupported-operation]
+                        scale_factors[0] * scale_factors[1] > 1024
+                    )
             if use_decomposition:
                 # The decomposition accumulates through deterministic index_put.
                 # Import it lazily: a top-level import creates a cycle, while a

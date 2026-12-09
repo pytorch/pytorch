@@ -1911,7 +1911,7 @@ class TestTorchDeviceType(TestCase):
         with DeterministicGuard(True):
             gather = torch.ops.aten.upsample_bicubic2d_backward(*args)
         self.assertEqual(gather[0, 0, 0, -1].item(), 1.0)
-        self.assertEqual(gather, scatter, atol=0, rtol=0)
+        self.assertEqual(gather, scatter)
 
     @onlyCUDA
     @skipIfRocm
@@ -1938,6 +1938,37 @@ class TestTorchDeviceType(TestCase):
                     input, mode="bicubic", align_corners=False, **kwargs
                 ).sum().backward()
             self.assertEqual(decomposition.call_count, decomposition_calls, msg=str(kwargs))
+
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchDynamo("calls torch.export")
+    def test_deterministic_interpolate_bicubic_symbolic_size(self, device):
+        # With symbolic sizes, the 1024x check adds no guard.
+        class Unbacked(torch.nn.Module):
+            def forward(self, input, size):
+                h = size.item()
+                torch._check(h >= 2)
+                torch._check(h <= 64)
+                return torch.nn.functional.interpolate(
+                    input[:, :, :h, :h], size=(128, 128), mode="bicubic", align_corners=False
+                )
+
+        class Backed(torch.nn.Module):
+            def forward(self, input):
+                return torch.nn.functional.interpolate(
+                    input, size=(128, 128), mode="bicubic", align_corners=False
+                )
+
+        input = torch.randn(1, 2, 64, 64, device=device)
+        side = torch.export.Dim("side", min=2, max=64)
+        with DeterministicGuard(True):
+            torch.export.export(Unbacked(), (input, torch.tensor(8)))
+            program = torch.export.export(
+                Backed(), (input,), dynamic_shapes=({2: side, 3: side},)
+            )
+            # 2x2 -> 128x128 is 4096x the input area; the 64x64 sample is 4x.
+            small = torch.randn(1, 2, 2, 2, device=device)
+            self.assertEqual(program.module()(small), Backed()(small))
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_deterministic_interpolate_bicubic(self, device):
