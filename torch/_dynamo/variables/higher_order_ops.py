@@ -5253,6 +5253,8 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
     ) -> VariableTracker:
         from .builder import wrap_fx_proxy
 
+        kwargs = dict(kwargs)
+        out_dtype = kwargs.pop("out_dtype", ConstantVariable.create(None))
         (
             query,
             key,
@@ -5289,7 +5291,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         # Store the invocation as a call
         # Norm_kwargs contains the score_function and we don't want to proxy this because
         # Proxying user defined functions is not supported.
-        inp_args, _ = proxy_args_kwargs(proxied_args, {})
+        inp_args, inp_kwargs = proxy_args_kwargs(proxied_args, {"out_dtype": out_dtype})
 
         # Compose the ordered HOO args:
         # - inp_args: [query, key, value, block_mask, scale, kernel_options]
@@ -5312,7 +5314,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
                         score_mod_lifted_args,
                         mask_fn_lifted_args,
                     ),
-                    kwargs={},
+                    kwargs=inp_kwargs,
                 ),
                 example_value=None,
             )

@@ -5,6 +5,7 @@ from typing import Any
 from typing_extensions import TypeVarTuple
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._dispatch.python import suspend_functionalization
@@ -279,7 +280,10 @@ class MapAutogradOp(torch.autograd.Function):
                 force_enable_grad=True,
             )
 
-        grads = map_impl(fn_bw_gm, fw_mapped_args + flat_grads, pos_args)
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            grads = map_impl(fn_bw_gm, fw_mapped_args + flat_grads, pos_args)
 
         return None, None, *fill_none_with_masks(grads, grads_tensor_masks)
 
