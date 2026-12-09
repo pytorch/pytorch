@@ -6833,7 +6833,8 @@ with contextlib.nullcontext() if training else torch.no_grad():
         torch.testing.assert_close(y, expected)
         if training:
             y.sum().backward()
-            torch.testing.assert_close(model.lin.weight.grad, saved["expected_grad"])
+            grad, want = model.lin.weight.grad, saved["expected_grad"]
+            torch.testing.assert_close(grad, want, msg=lambda m: f"wrong grad: {m}")
 manager = cudagraph_trees.get_manager(0, create_if_none_exists=False)
 served = {
     "recorded": mod.recorded_cudagraphs(),
@@ -7029,12 +7030,13 @@ class TestPrecompileCudagraphs(TestCase):
     # With donated buffers, the first backward of a CUDA graph without trees is
     # wrong, under torch.compile and so in an artifact served as it was captured:
     # https://github.com/pytorch/pytorch/issues/203535
-    @unittest.expectedFailure
-    def test_a_training_artifact_serves_cudagraphs_without_trees_as_captured(self):
+    # Once that is fixed the gradients match: drop the assertRaisesRegex.
+    def test_a_training_artifact_without_cudagraph_trees_gets_wrong_gradients(self):
         step = self.mod.step
         config = {"triton.cudagraphs": True, "triton.cudagraph_trees": False}
         y, _ = self._capture_step(step, grad=True, options=config)
-        self._serve_in_fresh_process(y, expected_grad=self._eager_grad(step))
+        with self.assertRaisesRegex(AssertionError, "wrong grad"):
+            self._serve_in_fresh_process(y, expected_grad=self._eager_grad(step))
 
     @parametrize("how", ["ambient", "options"])
     def test_an_artifact_captured_without_cudagraphs_serves_none(self, how):
