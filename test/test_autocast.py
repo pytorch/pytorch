@@ -279,10 +279,10 @@ class TestAutocastFloat32(TestCase):
 class TestAutocastDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def test_xpu_autocast_float32_mixed_dtype_linear(self, device):
+    def test_autocast_float32_mixed_dtype_linear(self, device):
         linear = torch.nn.Linear(4, 3, device=device, dtype=torch.bfloat16)
         x = torch.randn(2, 4, device=device, dtype=torch.float32)
-        with torch.autocast(device_type="xpu", dtype=torch.float32):
+        with torch.autocast(device_type=device, dtype=torch.float32):
             output = linear(x)
         self.assertEqual(output.dtype, torch.float32)
 
@@ -533,11 +533,7 @@ class TestTorchAutocastDevice(TestCase):
 
 
 instantiate_device_type_tests(
-    TestAutocastFloat32,
-    globals(),
-    only_for=["cpu", "cuda", "mps", "xpu"],
-    allow_mps=True,
-    allow_xpu=True,
+    TestAutocastFloat32, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_device_type_tests(
     TestAutocastDevice, globals(), allow_mps=True, allow_xpu=True
