@@ -4,6 +4,7 @@ from ._memory import (
     IBVerbsMutableMemoryView,
     IBVerbsRemoteBuffer,
 )
+from ._transport import IBVerbsTransport
 
 
 __all__ = [
@@ -11,4 +12,5 @@ __all__ = [
     "IBVerbsMemoryView",
     "IBVerbsMutableMemoryView",
     "IBVerbsRemoteBuffer",
+    "IBVerbsTransport",
 ]
