@@ -9989,10 +9989,8 @@ The return type of output is same as that of input's dtype.
     integers (e.g. `round(2.5)` is 2).
 
     When the :attr:\`decimals\` argument is specified the
-    algorithm used is similar to NumPy's `around`. This
-    algorithm is fast but inexact and it can easily
-    overflow for low precision dtypes.
-    Eg. `round(tensor([10000], dtype=torch.float16), decimals=3)` is `inf`.
+    algorithm used is similar to NumPy's `around`. The intermediate
+    scaling can overflow for sufficiently large magnitudes or decimal counts.
 
 .. seealso::
     :func:`torch.ceil`, which rounds up.

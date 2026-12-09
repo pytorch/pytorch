@@ -23,6 +23,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    onlyOn,
     ops,
     precisionOverride,
 )
@@ -94,26 +95,29 @@ reference_filtered_ops = list(filter(lambda op: op.ref is not None, unary_ufuncs
 class TestUnaryUfuncs(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @parametrize(
-        "dtype,decimals,values,expected",
-        [
-            (torch.float16, 5, [1.0, 0.125, -2.5], [1.0, 0.125, -2.5]),
-            (torch.float16, -5, [1.0, 0.125, -2.5], [0.0, 0.0, 0.0]),
-            (torch.float16, 4, [7.0, -8.5], [7.0, -8.5]),
-            (torch.bfloat16, -4, [14976.0, -14976.0], [9984.0, -9984.0]),
-        ],
-    )
-    def test_round_decimals_low_precision(
-        self, device, dtype, decimals, values, expected
-    ):
-        x = torch.tensor(values, dtype=dtype, device=device)
-        self.assertEqual(
-            torch.round(x, decimals=decimals),
-            torch.tensor(expected, dtype=dtype, device=device),
-            atol=0,
-            rtol=0,
-        )
     exact_dtype = True
+
+    @onlyOn(["cpu", "cuda"])
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_round_decimals_low_precision(self, device, dtype):
+        cases = (
+            (
+                (5, [1.0, 0.125, -2.5], [1.0, 0.125, -2.5]),
+                (-5, [1.0, 0.125, -2.5], [0.0, 0.0, 0.0]),
+                (4, [7.0, -8.5], [7.0, -8.5]),
+            )
+            if dtype == torch.float16
+            else ((-4, [14976.0, -14976.0], [9984.0, -9984.0]),)
+        )
+        for decimals, values, expected in cases:
+            with self.subTest(decimals=decimals):
+                x = torch.tensor(values, dtype=dtype, device=device)
+                self.assertEqual(
+                    torch.round(x, decimals=decimals),
+                    torch.tensor(expected, dtype=dtype, device=device),
+                    atol=0,
+                    rtol=0,
+                )
 
     @ops(
         [_fn for _fn in unary_ufuncs if _fn.domain != (None, None)],

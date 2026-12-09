@@ -18629,7 +18629,10 @@ op_db: list[OpInfo] = [
                    assert_autodiffed=False,
                    supports_sparse_csr=False),
     UnaryUfuncInfo('round',
-                   ref=np.round,
+                   # NumPy scales float16 in float16 and can overflow before rounding.
+                   ref=lambda x, **kwargs: np.round(
+                       x.astype(np.float32) if x.dtype == np.float16 else x, **kwargs
+                   ).astype(x.dtype, copy=False),
                    variant_test_name='decimals_3',
                    aliases=('special.round',),
                    dtypes=floating_types_and(torch.bfloat16),
