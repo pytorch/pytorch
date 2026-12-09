@@ -886,7 +886,7 @@ class BatchLinearLHSFusion(BatchFusion):
     @staticmethod
     def _feeds_single_dim1_cat(batch_nodes: list[torch.fx.Node]) -> bool:
         """True when all nodes only feed one shared dim=1 cat in their current order."""
-        shared_cat = None
+        shared_cat: torch.fx.Node | None = None
         for node in batch_nodes:
             if len(node.users) != 1:
                 return False
@@ -897,8 +897,10 @@ class BatchLinearLHSFusion(BatchFusion):
                 shared_cat = user
             elif user is not shared_cat:
                 return False
+
         if shared_cat is None:
             return False
+
         cat_dim = (
             shared_cat.args[1]
             if len(shared_cat.args) > 1
@@ -906,8 +908,9 @@ class BatchLinearLHSFusion(BatchFusion):
         )
         if cat_dim not in (1, -1):
             return False
+
         cat_inputs = shared_cat.args[0]
-        return isinstance(cat_inputs, (list, tuple)) and list(cat_inputs) == batch_nodes
+        return list(cat_inputs) == batch_nodes  # type: ignore[arg-type]
 
     def fuse(self, graph: torch.fx.Graph, subset: list[torch.fx.Node]):
         """
@@ -942,8 +945,9 @@ class BatchLinearLHSFusion(BatchFusion):
 
         first_weight_val = batch_weights[0].meta["val"]  # type: ignore[union-attr]
         # Group key fixes device, dtype, and bias presence across batch_nodes.
-        # Align only on backends where pad_mm's padding is measured, and skip
-        # when all slices feed a single dim=1 cat so split_with_sizes+cat still cancels.
+        # Only reorder/pad on backends where 16B GEMM padding is measured to help
+        # (supports_pad_mm), and skip when all slices feed one dim=1 cat so
+        # split_with_sizes + cat still cancels.
         align = (
             get_alignment_size_dtype(first_weight_val.dtype)
             if _pad_pass_measured(first_weight_val.device)
@@ -951,6 +955,7 @@ class BatchLinearLHSFusion(BatchFusion):
             and not self._feeds_single_dim1_cat(batch_nodes)
             else 0
         )
+
         # Put aligned slices first so they start at aligned storage offsets.
         if align > 1:
             order = sorted(
@@ -964,11 +969,9 @@ class BatchLinearLHSFusion(BatchFusion):
 
         pad = 0
         if align > 1 and config.shape_padding:
-            total_n = sum(split_sections)
-            cand_pad = (-total_n) % align
             # Avoid bloating tiny unaligned sums (e.g. 1 + 1 -> 8).
-            if cand_pad > 0 and total_n >= align:
-                pad = cand_pad
+            total_n = sum(split_sections)
+            pad = (-total_n) % align if total_n >= align else 0
 
         visible_outputs = self._cached_user_visible_outputs(graph)
         visible_flags = [
@@ -979,18 +982,20 @@ class BatchLinearLHSFusion(BatchFusion):
             "max_fuse_tensor_bytes_batch_linear_lhs"
         )
         if max_bytes is not None:
-            # The fused form pays for the concatenated weights plus one
-            # contiguous copy of every split section that reaches a
-            # user-visible output; count both against the cap.
+            # Count concatenated weights plus one contiguous copy of each
+            # user-visible split section. Under batch_invariant, omit the
+            # batch-dependent copy bytes so neither fusion nor padding flips
+            # with batch size.
             total_bytes = 0
             for node, weight, visible in zip(batch_nodes, batch_weights, visible_flags):
                 weight_val = weight.meta["val"]  # type: ignore[union-attr]
                 total_bytes += weight_val.numel() * weight_val.element_size()
-                if visible:
+                if visible and not config.batch_invariant:
                     input_val = batch_input.meta["val"]  # type: ignore[union-attr]
                     out_dtype = torch.promote_types(input_val.dtype, weight_val.dtype)
                     out_elem = get_dtype_size(out_dtype)
                     total_bytes += input_val.shape[0] * weight_val.shape[1] * out_elem
+
             if not statically_known_true(total_bytes <= max_bytes):
                 counters["inductor"]["batch_linear_lhs_declined"] += 1
                 log.debug(
@@ -999,20 +1004,21 @@ class BatchLinearLHSFusion(BatchFusion):
                     max_bytes,
                 )
                 return False
+
             if pad > 0:
-                # Group key guarantees uniform weight dtype and bias presence.
                 pad_bytes = (
                     first_weight_val.shape[0] * pad * first_weight_val.element_size()
                 )
                 if batch_biases[0] is not None:
                     pad_bytes += pad * batch_biases[0].meta["val"].element_size()  # type: ignore[union-attr]
-                # Copies for returned outputs grow with the batch size. Under
-                # batch_invariant they must not decide the fused GEMM width.
-                cap_varies_with_batch = any(visible_flags)
-                if (
-                    config.batch_invariant and cap_varies_with_batch
-                ) or not statically_known_true(total_bytes + pad_bytes <= max_bytes):
+                if not statically_known_true(total_bytes + pad_bytes <= max_bytes):
                     counters["inductor"]["batch_linear_lhs_pad_declined"] += 1
+                    log.debug(
+                        "batch_linear_lhs pad declined: %s + %s bytes exceed cap %s",
+                        total_bytes,
+                        pad_bytes,
+                        max_bytes,
+                    )
                     pad = 0
 
         custom_context = _common_custom_context(batch_nodes)
@@ -1020,22 +1026,25 @@ class BatchLinearLHSFusion(BatchFusion):
         def _copy_custom(new_node: torch.fx.Node) -> None:
             _merge_custom_context(new_node.meta, custom_context)
 
+        def _pad_last(nodes: list[Any]) -> list[Any]:
+            # Pad only the last (unaligned) slice before cat so we avoid copying
+            # the entire fused tensor a second time.
+            if pad == 0:
+                return nodes
+            last = graph.call_function(  # type: ignore[operator]
+                aten.constant_pad_nd.default,
+                args=(nodes[-1], [0, pad]),
+            )
+            _copy_custom(last)
+            last.meta["val"] = aten.constant_pad_nd(
+                nodes[-1].meta["val"],
+                [0, pad],
+            )
+            return nodes[:-1] + [last]
+
         with graph.inserting_before(max(subset)):  # type: ignore[operator]
-            if pad > 0:
-                # Pad only the last (unaligned) slice before the cat. Padding
-                # the fused weight instead would copy all of it a second time.
-                last_w = graph.call_function(  # type: ignore[operator]
-                    aten.constant_pad_nd.default,
-                    args=(batch_weights[-1], [0, pad]),
-                )
-                _copy_custom(last_w)
-                last_w.meta["val"] = aten.constant_pad_nd(
-                    batch_weights[-1].meta["val"],  # type: ignore[union-attr]
-                    [0, pad],
-                )
-                cat_weight_inputs = batch_weights[:-1] + [last_w]
-            else:
-                cat_weight_inputs = batch_weights
+            cat_weight_inputs = _pad_last(batch_weights)
+
             cat_weights = graph.call_function(  # type: ignore[operator]
                 aten.cat.default, args=(cat_weight_inputs,), kwargs={"dim": 1}
             )
@@ -1043,20 +1052,10 @@ class BatchLinearLHSFusion(BatchFusion):
             cat_weights.meta["val"] = aten.cat(
                 [weight.meta["val"] for weight in cat_weight_inputs], dim=1
             )
+
             if batch_biases[0] is not None:
-                if pad > 0:
-                    last_b = graph.call_function(  # type: ignore[operator]
-                        aten.constant_pad_nd.default,
-                        args=(batch_biases[-1], [0, pad]),
-                    )
-                    _copy_custom(last_b)
-                    last_b.meta["val"] = aten.constant_pad_nd(
-                        batch_biases[-1].meta["val"],  # type: ignore[union-attr]
-                        [0, pad],
-                    )
-                    cat_bias_inputs = batch_biases[:-1] + [last_b]
-                else:
-                    cat_bias_inputs = batch_biases
+                cat_bias_inputs = _pad_last(batch_biases)
+
                 cat_biases = graph.call_function(  # type: ignore[operator]
                     aten.cat.default, args=(cat_bias_inputs,), kwargs={"dim": 0}
                 )
