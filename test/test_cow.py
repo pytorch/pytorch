@@ -650,7 +650,7 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestCOWFallback,
     globals(),
-    except_for=("cpu", "hpu", "privateuse1"),
+    only_for=("cuda", "xpu"),
     allow_xpu=True,
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
