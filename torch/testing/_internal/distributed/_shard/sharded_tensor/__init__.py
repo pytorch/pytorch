@@ -105,14 +105,30 @@ def with_comms(func=None, init_rpc=True, backend="nccl"):
 
     @wraps(func)
     def wrapper(self, *args, **kwargs):
-        # Skip test if backend requires accelerator but not enough devices available
         device_type = getattr(self, "device_type", None)
         # Avoid shadowing the outer backend parameter used by legacy callers.
-        backend_name = self.backend(device_type) if device_type is not None else backend
+        backend_name = backend
+        # A device can be registered without a default c10d backend; skip the
+        # variant instead of failing while resolving the backend in init_pg.
+        if device_type is not None:
+            try:
+                backend_name = self.backend(device_type)
+            except ValueError:
+                sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
         if backend_name != dist.Backend.GLOO:
+            if not dist.is_backend_available(backend_name):
+                sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
+            # Count the devices of the test's own type: torch.accelerator reports
+            # PrivateUse1 whenever it is registered, which is the wrong count for
+            # a CUDA or XPU variant on a host that registers both.
+            device_mod = (
+                torch.get_device_module(device_type)
+                if device_type is not None
+                else torch.accelerator
+            )
             if (
-                not torch.accelerator.is_available()
-                or torch.accelerator.device_count() < self.world_size
+                not device_mod.is_available()
+                or device_mod.device_count() < self.world_size
             ):
                 sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
         self.init_comms(init_rpc=init_rpc, backend=backend_name)
