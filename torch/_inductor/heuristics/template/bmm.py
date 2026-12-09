@@ -16,7 +16,13 @@ from ...kernel.bmm import (
     is_blackwell_bmm_2cta_compatible,
 )
 from ...kernel_inputs import KernelInputs, MMKernelInputs
-from ...utils import can_use_tma, get_num_sms, has_free_symbols, use_host_side_tma
+from ...utils import (
+    can_use_tma,
+    get_num_sms,
+    has_free_symbols,
+    use_host_side_tma,
+    use_template_pdl,
+)
 from .base import TemplateConfigHeuristics
 from .triton import mm_allow_tf32
 
@@ -120,6 +126,7 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
             "OUTPUT_BATCH_ROWS": m,
             "NUM_SMS": get_num_sms(),
             "HOST_SIDE_TMA": host_side_tma,
+            "TEMPLATE_PDL": use_template_pdl(host_side_tma),
             "A_ROW_MAJOR": a_row_major,
             "B_ROW_MAJOR": b_row_major,
             "A_BROADCAST_BATCH": a_broadcast,
