@@ -1965,22 +1965,21 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
     for ([[maybe_unused]] const auto i : c10::irange(dim)) {
       indices.emplace_back();
     }
-    indices.emplace_back(
-        index.scalar_type() == at::kLong ? index : index.to(at::kLong));
+    indices.emplace_back(index.to(at::kLong));
 
-    // Skip materializing `source * alpha` for unit real alpha on dtypes
-    // supported by both mul_cuda and index_put_. Guarding non-aliased storage
-    // adds extra safety for non-dense views that bypass assert_no_overlap.
-    const auto stype = source.scalar_type();
+    // Pass `source` directly when `* alpha` is a no-op. Keep the multiply when
+    // `source` aliases `result` (it snapshots values `index_put_` overwrites),
+    // and for bool/complex/FP8/uint16+ (promotion, Inf*1 NaN, mul_cuda error).
+    const auto source_dtype = source.scalar_type();
     const bool is_real_float =
-        (stype == at::kHalf || stype == at::kBFloat16 || stype == at::kFloat ||
-         stype == at::kDouble);
+        (source_dtype == at::kHalf || source_dtype == at::kBFloat16 ||
+         source_dtype == at::kFloat || source_dtype == at::kDouble);
     const bool is_standard_int =
-        (stype == at::kByte || stype == at::kChar || stype == at::kShort ||
-         stype == at::kInt || stype == at::kLong);
-    const bool alpha_is_one =
-        (alpha.isIntegral(false) ||
-         (is_real_float && alpha.isFloatingPoint())) &&
+        (source_dtype == at::kByte || source_dtype == at::kChar ||
+         source_dtype == at::kShort || source_dtype == at::kInt ||
+         source_dtype == at::kLong);
+    const bool alpha_is_one = (alpha.isIntegral(false) ||
+                               (is_real_float && alpha.isFloatingPoint())) &&
         alpha.equal(1);
     const bool skip_alpha_mul = (is_real_float || is_standard_int) &&
         alpha_is_one && !result.is_alias_of(source);
