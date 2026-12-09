@@ -587,15 +587,15 @@ class AotAutogradFallbackTests(torch._inductor.test_case.TestCase):
     def test_arg_dupe_via_dynamo_recompiles_local_and_global(self):
         # Call 1 dedupes L['x'] and G['DUPE_GLOBAL'] into one graph input, so a
         # later call with another x must recompile.
-        def f(x):
+        def fn(x):
             return x + DUPE_GLOBAL * 2
 
-        cc = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
-        cf = torch.compile(f, backend=cc, fullgraph=True)
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled_fn = torch.compile(fn, backend=counter, fullgraph=True)
         other = torch.randn(3, 3)
-        self.assertEqual(cf(DUPE_GLOBAL), f(DUPE_GLOBAL))
-        self.assertEqual(cf(other), f(other))
-        self.assertEqual(cc.frame_count, 2)
+        self.assertEqual(compiled_fn(DUPE_GLOBAL), fn(DUPE_GLOBAL))
+        self.assertEqual(compiled_fn(other), fn(other))
+        self.assertEqual(counter.frame_count, 2)
 
     @patch("torch._functorch.config.debug_assert", True)
     def test_arg_dupe_via_dynamo_recompiles_many_args_param_non_tensor_arg_list(self):
