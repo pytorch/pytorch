@@ -1500,7 +1500,9 @@ def _one_hot_sum_selector(match):
         # Require an int32/int64 selector wide enough for `length`: a float
         # selector can fall between classes, and narrow integers (e.g. int8 or
         # uint8) wrap `selector < length` when `length` exceeds iinfo.max.
-        selector_val = selector.meta.get("val")
+        selector_val = (
+            selector.meta.get("val") if isinstance(selector, torch.fx.Node) else None
+        )
         if (
             isinstance(selector_val, torch.Tensor)
             and _fits_index_dtype(selector_val.dtype, length)

@@ -114,7 +114,6 @@ class CachedMetricsDeltas:
     cpp_to_dtype_count: int
     num_bytes_accessed: int
     num_matches_for_scatter_upon_const_tensor: int
-    num_matches_for_one_hot_sum: int
 
 
 def get_metric_fields() -> list[str]:

@@ -1469,10 +1469,12 @@ class TestPatternMatcher(TestCase):
         rhs = torch.tensor(1, device=GPU_TYPE)
         scalar_val = torch.tensor(2.0, device=GPU_TYPE)
         torch._dynamo.reset()
+        metrics.reset()
         self.assertEqual(
             torch.compile(scalar_sum)(lhs, rhs, scalar_val),
             scalar_sum(lhs, rhs, scalar_val),
         )
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
 
         # An arange that only broadcasts to the summed dim must not fold.
         def single_class(selector, values):
@@ -1482,10 +1484,44 @@ class TestPatternMatcher(TestCase):
         broadcast_selector = torch.zeros(1, 8, dtype=torch.int64, device=GPU_TYPE)
         broadcast_values = torch.randn(1, 8, device=GPU_TYPE)
         torch._dynamo.reset()
+        metrics.reset()
         self.assertEqual(
             torch.compile(single_class)(broadcast_selector, broadcast_values),
             single_class(broadcast_selector, broadcast_values),
         )
+        self.assertEqual(metrics.num_matches_for_one_hot_sum, 0)
+
+        # aten.eq.Tensor with a raw Python scalar operand must not crash extra_check.
+        from types import SimpleNamespace
+
+        from torch._inductor.fx_passes.joint_graph import _one_hot_sum_selector
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        x_node = gm.graph.placeholder("x")
+        x_node.meta["val"] = torch.empty((4, 8), dtype=torch.int64, device="meta")
+        v_node = gm.graph.placeholder("v")
+        v_node.meta["val"] = torch.empty((4, 1), dtype=torch.float32, device="meta")
+        bg_node = gm.graph.call_function(torch.ops.aten.full.default, ([], 0.0))
+        bg_node.meta["val"] = torch.empty((), dtype=torch.float32, device="meta")
+        wh_node = gm.graph.call_function(
+            torch.ops.aten.where.self, (x_node, v_node, bg_node)
+        )
+        wh_node.meta["val"] = torch.empty((4, 8), dtype=torch.float32, device="meta")
+        sm_node = gm.graph.call_function(
+            torch.ops.aten.sum.dim_IntList, (wh_node, [-1], True)
+        )
+        sm_node.meta["val"] = torch.empty((4, 1), dtype=torch.float32, device="meta")
+        raw_scalar_match = SimpleNamespace(
+            output_node=lambda: sm_node,
+            kwargs={
+                "lhs": x_node,
+                "rhs": 0,
+                "val": v_node,
+                "background": bg_node,
+                "dim": [-1],
+            },
+        )
+        self.assertIsNone(_one_hot_sum_selector(raw_scalar_match))
 
         # config.optimize_one_hot_sum turns the rewrite off.
         with inductor_config.patch(optimize_one_hot_sum=False):

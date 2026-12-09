@@ -166,7 +166,7 @@ test_failures = {
     ),
     # Zero-class inputs generate no kernels, so there is no dynamic loop to inspect.
     "test_nll_loss_backward_no_classes_dynamic_shapes": TestFailure(
-        ("cpu", "cuda", "xpu")
+        ("cpu", "cuda", "xpu"), is_skip=True
     ),
     #
     # Failed to find dynamic for loop variable:
