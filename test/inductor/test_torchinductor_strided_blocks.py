@@ -2405,6 +2405,7 @@ class GridSplitFeatureTest(InductorTestCase):
             node.is_reduction.return_value = True
             node.is_split_scan.return_value = False
             node.is_native_matmul.return_value = False
+            node.is_template.return_value = False
             node.get_nodes.return_value = [node]
             nodes.append(node)
 
