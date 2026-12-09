@@ -535,6 +535,40 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
         self.assertEqual(configs[0].num_warps, 2)
 
+    def test_many_accumulator_reduction_low_warp_candidate(self):
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=148,
+            cc=100,
+            major=10,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+        def low_warp(num_reduction):
+            cfgs = _reduction_configs(
+                size_hints={"x": 16384, "r0_": 4096},
+                inductor_meta={
+                    "reduction_hint": ReductionHint.DEFAULT,
+                    "num_load": 1,
+                    "num_reduction": num_reduction,
+                },
+                triton_meta={"device": device},
+            )
+            return [
+                c
+                for c in cfgs
+                if c.kwargs["XBLOCK"] == 1
+                and c.kwargs["R0_BLOCK"] <= 256
+                and c.num_warps == 4
+            ]
+
+        # A dozen accumulators per row get a 4-warp, small row block candidate.
+        self.assertEqual(len(low_warp(13)), 1)
+        # A handful of accumulators keeps the existing candidates.
+        self.assertEqual(low_warp(4), [])
+
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
             type="cuda",
