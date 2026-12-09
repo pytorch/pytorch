@@ -1,5 +1,6 @@
 #include <ATen/mps/MPSDevice.h>
 #include <ATen/native/mps/MPSTuningJson.h>
+#include <ATen/native/mps/kernels/LinearAlgebra.h>
 #include <ATen/native/mps/operations/GemmHeuristics.h>
 #include <c10/util/env.h>
 #include <nlohmann/json.hpp>
@@ -53,11 +54,17 @@ constexpr auto kGemvFields = std::to_array<GemvField>({
     {"waves", &GemvTuning::waves, 0, 1 << 20},
     {"small_outlen", &GemvTuning::small_outlen, 0, 1 << 30},
     {"t2d_kq", &GemvTuning::t2d_kq, 4, 8},
+    {"t2d_wide_kq", &GemvTuning::t2d_wide_kq, 4, 8},
+    {"t2d_wide_max_k", &GemvTuning::t2d_wide_max_k, 0, 1 << 30},
     {"scalar_cols_k", &GemvTuning::scalar_cols_k, 0, 1 << 30},
-    {"nt_nsimd_lo", &GemvTuning::nt_nsimd_lo, 4, 16, true},
-    {"nt_nsimd_hi", &GemvTuning::nt_nsimd_hi, 4, 16, true},
+    {"scalar_cols_cores", &GemvTuning::scalar_cols_cores, 0, 1 << 20},
+    {"nt_nsimd_lo", &GemvTuning::nt_nsimd_lo, 4, 8, true},
+    {"nt_nsimd_hi", &GemvTuning::nt_nsimd_hi, 4, 8, true},
     {"nt_vec", &GemvTuning::nt_vec, 1, 8, true},
     {"nt_wide_outlen", &GemvTuning::nt_wide_outlen, 0, 1 << 30, true},
+    {"nt_sk_rows_per_core", &GemvTuning::nt_sk_rows_per_core, 0, 1 << 20, true},
+    {"nt_sk_bytes_per_core", &GemvTuning::nt_sk_bytes_per_core, 0, 1 << 30, true},
+    {"nt_sk_min_k", &GemvTuning::nt_sk_min_k, 0, 1 << 30, true},
 });
 
 GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
@@ -70,14 +77,16 @@ GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
     TORCH_CHECK(valid, where, ".", f.key, " must be an integer in [", f.min, ", ", f.max, "]");
     t.*f.member = value->get<int>();
   }
-  // Gemv.h builds fp32 gemv_t from nsimd 4, gemv_nt at nsimd 4 and 16 up to
-  // vec 4 and t2d at kq 4; half and bfloat from 16, at 4 and 8 up to 8, at kq 8.
-  const int t_min = fp32 ? 4 : 16, nt_alt = fp32 ? 16 : 8, nt_vec_max = fp32 ? 4 : 8, kq = fp32 ? 4 : 8;
+  // Gemv.h builds fp32 gemv_t from nsimd 4, gemv_nt at nsimd 4 up to vec 4 and
+  // t2d at kq 8; half and bfloat from 16, at 4 and 8 up to 8, at kq 4 and 8.
+  const int t_min = fp32 ? 4 : 16, nt_alt = fp32 ? 4 : 8, nt_vec_max = fp32 ? 4 : 8, kq_alt = fp32 ? 8 : 4;
   const auto pow2 = [](int v) { return std::has_single_bit(static_cast<unsigned>(v)); };
   const auto nt = [nt_alt](int nsimd) { return nsimd == 4 || nsimd == nt_alt; };
   const bool built_t = pow2(t.nsimd_min) && pow2(t.nsimd_max) && t.nsimd_min >= t_min && t.nsimd_min <= t.nsimd_max;
   const bool built_nt = nt(t.nt_nsimd_lo) && nt(t.nt_nsimd_hi) && pow2(t.nt_vec) && t.nt_vec <= nt_vec_max;
-  TORCH_CHECK(built_t && built_nt && t.t2d_kq == kq, where, " selects a GEMV kernel that is not built");
+  const auto kq = [kq_alt](int v) { return v == 8 || v == kq_alt; };
+  const bool built_t2d = kq(t.t2d_kq) && kq(t.t2d_wide_kq);
+  TORCH_CHECK(built_t && built_nt && built_t2d, where, " selects a GEMV kernel that is not built");
   return t;
 }
 
@@ -190,10 +199,12 @@ LoadedTuning load_tuning() {
 // add reduction overhead while missing ones leave memory latency exposed.
 // apple7 overrides narrow fp16/bf16 gemv_nt to 4-byte loads (nt_vec=2) to keep
 // occupancy up on its static register file and disables long-K fp32 scalar
-// columns with a wider t2d cutoff; apple7 and apple9 use nt_nsimd_lo=4 for
-// fp32 to avoid starving narrow outputs. fp32 moves twice the bytes per
-// element, so it saturates the bus with far fewer waves and rewards backing
-// off the K-split on wide outputs.
+// columns with a wider t2d cutoff. apple10 keeps vec-wide loads on long-K fp32
+// at any core count (scalar_cols_cores=0; elsewhere 60, the smallest multi-die
+// Ultra) and K-splits gemv_nt on matrices past half its ~1 MB/core SLC share
+// (nt_sk_bytes_per_core). fp32 moves twice the bytes per element, so it
+// saturates the bus with far fewer waves and rewards backing off the K-split
+// on wide outputs.
 const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt) {
   static const LoadedTuning loaded = load_tuning();
   const size_t i = dt == at::kFloat ? 0 : dt == at::kHalf ? 1 : 2;
@@ -221,20 +232,28 @@ GemvPolicy GemvPolicy::current() {
 
 GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
   const GemvTuning t = gemv_tuning(dt, false);
+  const int64_t cores = cores_ > 0 ? cores_ : kGemvDefaultCores;
+  const int64_t block_n = int64_t{c10::metal::simdgroup_size} * t.vec;
 
-  // Small matrices sit in cache, so let t2d stream them.
-  if (outlen <= t.small_outlen) {
-    return t2d(16, t.t2d_kq);
+  // Very long fp32 reductions prefer scalar columns unless vec-aligned and wide
+  // enough to fill every core of a scalar_cols_cores+ GPU with 8-byte loads;
+  // those take vec-wide loads at 1/vec the K-split (no lower than nsimd_min,
+  // the smallest built), the same bytes per threadgroup.
+  if (t.scalar_cols_k && K >= t.scalar_cols_k && outlen >= t.small_outlen) {
+    const bool fills_cores = outlen >= int64_t{c10::metal::simdgroup_size} * cores;
+    const bool use_vec2 = cores >= t.scalar_cols_cores && fills_cores && (align & (t.vec - 1)) == 0;
+    const int nsimd_vec = std::max(t.nsimd_min, t.nsimd_max / t.vec);
+    return use_vec2 ? GemvConfig{nsimd_vec, t.vec} : GemvConfig{t.nsimd_max, 1};
   }
-  // Very long fp32 reductions prefer scalar columns.
-  if (t.scalar_cols_k && K >= t.scalar_cols_k) {
-    return {32, 1};
+  // Small outputs stay cache-resident, and outputs below one standard block
+  // per core under-fill gemv_t, so stream them with 16-byte-load t2d.
+  if (outlen <= t.small_outlen || (outlen < block_n * cores && K < t.t2d_wide_max_k)) {
+    return t2d(kGemvT2dSimdgroups, outlen <= t.small_outlen ? t.t2d_kq : t.t2d_wide_kq);
   }
 
   // Aim for about waves simdgroups per core. The output gives blocks of them,
   // the rest comes from splitting K.
-  const int64_t block_n = int64_t{32} * t.vec;
-  const int64_t target = int64_t(cores_ > 0 ? cores_ : 10) * t.waves;
+  const int64_t target = cores * t.waves;
   const int64_t narrow = target * block_n / t.nsimd_max;
   const int64_t wide = target * block_n / t.nsimd_min;
 
@@ -256,11 +275,23 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
   return clamp_vec({chosen, t.vec}, align);
 }
 
-// gemv_nt reduces one whole row per simdgroup, so occupancy is outlen
-// simdgroups no matter what nsimd is; nsimd only sets threadgroup granularity
-// and vec the K-loop load width.
-GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t /*K*/, int64_t align) const {
+// gemv_nt reduces one whole row per simdgroup; from nt_sk_min_k up, split K
+// across 4 simdgroups (NtSk) when output rows under-fill the GPU or the matrix
+// is large per core.
+GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
   const GemvTuning t = gemv_tuning(dt, true);
+  const int64_t cores = cores_ > 0 ? cores_ : kGemvDefaultCores;
+  const int64_t elem_size = c10::elementSize(dt);
+  const int64_t vec16 = kGemvWideLoadBytes / elem_size;
+  // ntsk_stride is one full K-step of gemv_nt_sk; large matrices require
+  // at least one 2x-unrolled main-loop iteration (2 * ntsk_stride).
+  const int64_t ntsk_stride = int64_t{kGemvNtSkSimdgroups} * c10::metal::simdgroup_size * vec16;
+  const bool use_ntsk = (align & (vec16 - 1)) == 0 && K >= t.nt_sk_min_k &&
+      (outlen < t.nt_sk_rows_per_core * cores ||
+       (t.nt_sk_bytes_per_core && K >= 2 * ntsk_stride && outlen * K * elem_size >= t.nt_sk_bytes_per_core * cores));
+  if (use_ntsk) {
+    return {.nsimd = kGemvNtSkSimdgroups, .vec = static_cast<int>(vec16), .kernel = GemvKernel::NtSk};
+  }
   return clamp_vec({outlen >= t.nt_wide_outlen ? t.nt_nsimd_hi : t.nt_nsimd_lo, t.nt_vec}, align);
 }
 
