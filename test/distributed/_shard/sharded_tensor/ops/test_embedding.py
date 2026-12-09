@@ -1,27 +1,25 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
-import unittest
 
 import torch
 import torch.distributed as dist
 from torch.distributed._shard import shard_parameter
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu, TEST_SKIPS
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
 )
-from torch.testing._internal.distributed._shard.sharded_tensor import TEST_GPU_NUM
+from torch.testing._internal.distributed._shard.sharded_tensor import (
+    ShardedTensorTestBase,
+    TEST_GPU_NUM,
+    with_comms,
+)
 from torch.testing._internal.distributed._shard.sharded_tensor._test_ops_common import (
     clone_module_parameter,
     generate_local_weight_sharding_params_for_test,
-)
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorContinuousTestBase,
-    with_comms,
 )
 
 
@@ -49,37 +47,7 @@ def _chunk_sharding_specs(sharding_dim, device_type):
     ]
 
 
-class _DeviceAwareDTensorContinuousTestBase(DTensorContinuousTestBase):
-    @classmethod
-    def _ensure_processes_spawned(cls):
-        device_type = cls.device_type
-        if isinstance(device_type, property):
-            device_type = device_type.fget(cls)
-        try:
-            dist.get_default_backend_for_device(device_type)
-        except ValueError:
-            # An accelerator can be registered without a default process-group
-            # backend. Skip before spawning workers instead of failing setUp.
-            raise unittest.SkipTest(
-                f"No default process group backend for device '{device_type}'"
-            ) from None
-        super()._ensure_processes_spawned()
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        device_type = cls.device_type
-        if isinstance(device_type, property):
-            device_type = device_type.fget(cls)
-        device_mod = torch.get_device_module(device_type)
-        if world_size > device_mod.device_count():
-            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        device_mod.set_device(rank)
-        # Bypass DTensorContinuousTestBase._init_pg, which rebinds ranks to the
-        # process-wide current accelerator instead of the tested backend.
-        super(DTensorContinuousTestBase, cls)._init_pg(rank, world_size, rdvz_file)
-
-
-class TestShardedEmbedding(_DeviceAwareDTensorContinuousTestBase):
+class TestShardedEmbedding(ShardedTensorTestBase):
     world_size = TEST_GPU_NUM
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -172,8 +140,7 @@ class TestShardedEmbedding(_DeviceAwareDTensorContinuousTestBase):
 
         self.assertEqual(local_output, sharded_output)
 
-    @with_comms
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
+    @with_comms(init_rpc=False)
     def test_sharded_embedding_colwise(self, device):
         device_type = torch.device(device).type
         for spec in _chunk_sharding_specs(1, device_type):
@@ -213,8 +180,7 @@ class TestShardedEmbedding(_DeviceAwareDTensorContinuousTestBase):
             )
             self._run_sharded_embedding(spec, [30], 15, 14, device, max_norm=2.0)
 
-    @with_comms
-    @skip_if_lt_x_gpu(TEST_GPU_NUM)
+    @with_comms(init_rpc=False)
     def test_sharded_embedding_rowwise(self, device):
         device_type = torch.device(device).type
         for spec in _chunk_sharding_specs(0, device_type):
