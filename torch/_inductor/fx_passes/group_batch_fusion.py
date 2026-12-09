@@ -32,7 +32,7 @@ from ..pattern_matcher import (
     stable_topological_sort,
 )
 from ..utils import get_dtype_size, is_bf16x9_matmul, OPTIMUS_EXCLUDE_POST_GRAD
-from .pad_mm import get_alignment_size_dtype
+from .pad_mm import _pad_pass_measured, get_alignment_size_dtype
 
 
 try:
@@ -911,9 +911,10 @@ class BatchLinearLHSFusion(BatchFusion):
 
     def fuse(self, graph: torch.fx.Graph, subset: list[torch.fx.Node]):
         """
-        Fuse linear nodes into one wide GEMM and split the result. On CUDA,
-        aligned slices go first and the fused width is padded to 16 bytes when
-        config.shape_padding is set (skipped when all nodes feed one dim=1 cat).
+        Fuse linear nodes into one wide GEMM and split the result. On backends
+        that opt in to pad_mm, aligned slices go first and the fused width is
+        padded to 16 bytes when config.shape_padding is set (skipped when all
+        nodes feed one dim=1 cat).
         Returns False to decline the subset when its fused weights plus the
         copies added for returned outputs exceed the byte cap.
         """
@@ -941,11 +942,11 @@ class BatchLinearLHSFusion(BatchFusion):
 
         first_weight_val = batch_weights[0].meta["val"]  # type: ignore[union-attr]
         # Group key fixes device, dtype, and bias presence across batch_nodes.
-        # Restrict alignment reorder/padding to CUDA (measured) and skip when
-        # all slices feed a single dim=1 cat so split_with_sizes+cat still cancels.
+        # Align only on backends where pad_mm's padding is measured, and skip
+        # when all slices feed a single dim=1 cat so split_with_sizes+cat still cancels.
         align = (
             get_alignment_size_dtype(first_weight_val.dtype)
-            if first_weight_val.device.type == "cuda"
+            if _pad_pass_measured(first_weight_val.device)
             and all(isinstance(s, int) for s in split_sections)
             and not self._feeds_single_dim1_cat(batch_nodes)
             else 0
@@ -1005,7 +1006,12 @@ class BatchLinearLHSFusion(BatchFusion):
                 )
                 if batch_biases[0] is not None:
                     pad_bytes += pad * batch_biases[0].meta["val"].element_size()  # type: ignore[union-attr]
-                if not statically_known_true(total_bytes + pad_bytes <= max_bytes):
+                # Copies for returned outputs grow with the batch size. Under
+                # batch_invariant they must not decide the fused GEMM width.
+                cap_varies_with_batch = any(visible_flags)
+                if (
+                    config.batch_invariant and cap_varies_with_batch
+                ) or not statically_known_true(total_bytes + pad_bytes <= max_bytes):
                     counters["inductor"]["batch_linear_lhs_pad_declined"] += 1
                     pad = 0
 
@@ -1016,8 +1022,8 @@ class BatchLinearLHSFusion(BatchFusion):
 
         with graph.inserting_before(max(subset)):  # type: ignore[operator]
             if pad > 0:
-                # Pad the last (unaligned) slice before cat so the pad lowers
-                # inside the cat kernel up to 8 siblings (no full-weight copy).
+                # Pad only the last (unaligned) slice before the cat. Padding
+                # the fused weight instead would copy all of it a second time.
                 last_w = graph.call_function(  # type: ignore[operator]
                     aten.constant_pad_nd.default,
                     args=(batch_weights[-1], [0, pad]),

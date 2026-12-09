@@ -1807,6 +1807,50 @@ class TestGroupBatchFusion(TestCase):
             "(16, 32), (36, 1), 0)"
         ).run(code_cap[0])
 
+    @requires_gpu()
+    @unittest.skipUnless(GPU_TYPE == "cuda", "CUDA alignment path")
+    @torch._inductor.config.patch(
+        batch_invariant=True,
+        freezing=False,
+        shape_padding=True,
+        post_grad_fusion_options={
+            "batch_linear_lhs": {
+                "min_fuse_set_size": 2,
+                "max_fuse_tensor_bytes_batch_linear_lhs": 6000,
+            }
+        },
+    )
+    def test_batch_linear_lhs_batch_invariant_pad_ignores_batch_size(self):
+        # Weights are 64 * 36 * 2 = 4608 bytes, the pad adds 512, and each
+        # returned row adds a 72-byte copy. Fused bytes with the pad:
+        #   batch 1:  4608 + 72 + 512   = 5192 <= 6000
+        #   batch 16: 4608 + 1152 + 512 = 6272 >  6000
+        # Under batch_invariant both batches must keep the same unpadded width.
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 4, bias=False)
+                self.b = torch.nn.Linear(64, 32, bias=False)
+
+            def forward(self, x):
+                return self.a(x), self.b(x)
+
+        mod = M().to(device=GPU_TYPE, dtype=torch.bfloat16).eval()
+        x = torch.randn(16, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        for batch in (1, 16):
+            torch._dynamo.reset()
+            counters.clear()
+            with torch.no_grad():
+                ref = mod(x[:batch])
+                out, code = run_and_get_code(
+                    torch.compile(mod, fullgraph=True), x[:batch]
+                )
+
+            self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs_pad_declined"], 1)
+            FileCheck().check(f"(({batch}, 36), (36, 1)").run(code[0])
+
     @parametrize("alias", ["self", "transpose", "view"])
     @torch._inductor.config.patch(
         post_grad_fusion_options={
