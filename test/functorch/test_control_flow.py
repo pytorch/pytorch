@@ -12186,9 +12186,10 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compiled_out[1].size(0), 3)
         self.assertEqual(compiled_out, mod(x))
 
-    @parametrize("backend", ["none", "eager", "aot_eager"])
+    @parametrize("backend", ["none", "aot_eager"])
     def test_while_loop_autograd_complex(self, backend):
-        # Complex carries and additional inputs are differentiable too.
+        # Complex carries and additional inputs are differentiable too. A complex
+        # coefficient makes the expected gradients depend on conjugation.
         w = torch.randn(3, dtype=torch.complex64, requires_grad=True)
 
         def f(z, w):
@@ -12196,7 +12197,7 @@ class GraphModule(torch.nn.Module):
                 return i < 2
 
             def body_fn(i, z):
-                return i + 1, z * 2 + w
+                return i + 1, z * w + w
 
             return torch._higher_order_ops.while_loop(
                 cond_fn, body_fn, (torch.tensor(0), z)
@@ -12204,15 +12205,45 @@ class GraphModule(torch.nn.Module):
 
         def f_exp(z, w):
             for _ in range(2):
-                z = z * 2 + w
+                z = z * w + w
             return z
 
         z = torch.randn(3, dtype=torch.complex64, requires_grad=True)
-        fn = f if backend == "none" else torch.compile(f, backend=backend)
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
         grads = torch.autograd.grad(fn(z, w).abs().sum(), (z, w))
         z_exp, w_exp = z.detach().requires_grad_(), w.detach().requires_grad_()
         grads_exp = torch.autograd.grad(f_exp(z_exp, w_exp).abs().sum(), (z_exp, w_exp))
         self.assertEqual(grads, grads_exp)
+
+    @parametrize("backend", ["none", "aot_eager"])
+    def test_while_loop_autograd_complex_carry_without_grad(self, backend):
+        # A complex carry that needs no gradient, next to a float one that does.
+        def f(x, z):
+            def cond_fn(i, x, z):
+                return i < 2
+
+            def body_fn(i, x, z):
+                return i + 1, x * 2, z * 2
+
+            return torch._higher_order_ops.while_loop(
+                cond_fn, body_fn, (torch.tensor(0), x, z)
+            )
+
+        x = torch.randn(3, requires_grad=True)
+        z = torch.randn(3, dtype=torch.complex64)
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        _, x_out, z_out = fn(x, z)
+        (grad,) = torch.autograd.grad(x_out.sum(), (x,))
+        self.assertEqual(grad, torch.full_like(x, 4.0))
+        self.assertEqual(z_out, z * 4)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):

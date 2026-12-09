@@ -27,6 +27,7 @@ from torch._higher_order_ops.utils import (
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
+from torch._prims_common import is_grad_dtype
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
     FakeTensorMode,
@@ -846,17 +847,11 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         # inductor codegen, where we need to do a non-uniform treatment for None and tensors.
         # So we set up masks and filter the None gradients so that only tensors are returned from each step.
         carries_tensor_masks = [
-            bool(
-                isinstance(t, torch.Tensor)
-                and (t.dtype.is_floating_point or t.dtype.is_complex)
-            )
+            bool(isinstance(t, torch.Tensor) and is_grad_dtype(t.dtype))
             for t in ctx.carries
         ]
         additional_inputs_tensor_masks = [
-            bool(
-                isinstance(t, torch.Tensor)
-                and (t.dtype.is_floating_point or t.dtype.is_complex)
-            )
+            bool(isinstance(t, torch.Tensor) and is_grad_dtype(t.dtype))
             for t in ctx.additional_inputs
         ]
 
