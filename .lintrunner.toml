@@ -1086,8 +1086,8 @@ command = [
 [[linter]]
 code = 'CODEOWNERS_GENERATED'
 include_patterns = [
-    'CODEOWNERS',
     'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
     '.github/label_to_label.yml',
     'tools/linter/adapters/pytorch_labels.json',
     'scripts/codeowners/generate_codeowners.py',
@@ -1279,6 +1279,23 @@ command = [
     '3.11',
     '--script',
     'tools/linter/adapters/workflow_consistency_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'WORKFLOWDUP'
+include_patterns = [
+    '.github/workflows/*.yml',
+    '.github/workflows/*.yaml',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/workflow_duplicate_jobs_linter.py',
     '--',
     '@{{PATHSFILE}}'
 ]
