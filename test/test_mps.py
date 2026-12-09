@@ -1,6 +1,7 @@
 # Owner(s): ["module: mps"]
 # ruff: noqa: F841
 import glob
+import json
 import sys
 import math
 import random
@@ -1835,6 +1836,39 @@ class TestMPS(TestCaseMPS):
         self._gemv_check(a, b, **self._gemv_tol(dtype, K))
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("case", ["tail", "strided_x", "offset_x"])
+    def test_gemv_nt_sk(self, dtype, case):
+        # 16 rows under-fill any GPU with 5+ cores, so pick_nt K-splits: K = 1537 in an aligned leading
+        # dim runs every gemv_nt_sk loop; a strided or 16-byte-misaligned x must fall back to gemv_nt.
+        a = torch.randn(16, 2048, device="mps", dtype=dtype)[:, :1537]
+        x = torch.randn(2 * 1537 + 1, 1, device="mps", dtype=dtype)
+        b = x[::2][:1537] if case == "strided_x" else x[1:1538] if case == "offset_x" else x[:1537]
+        tol = self._gemv_tol(dtype, 1537)
+        self._gemv_check(a, b, **tol)
+        bias = torch.randn(16, 1, device="mps", dtype=dtype)
+        out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=0.75)
+        self.assertEqual(out_cpu, torch.addmm(bias, a, b, alpha=0.75).cpu(), **tol)
+
+    def test_gemv_apple10_picks(self):
+        # A tuning override forces the apple10-only picks on any GPU: long-K gemv_t at vec 2 and large-matrix gemv_nt_sk.
+        knobs = dict(scalar_cols_k=2048, scalar_cols_cores=0, nt_sk_rows_per_core=0, nt_sk_bytes_per_core=1)
+        tuning = {f"apple{n}": {"gemv": dict.fromkeys(("float32", "float16", "bfloat16"), knobs)} for n in range(7, 11)}
+        tols = {dtype: self._gemv_tol(dtype, 4099) for dtype in (torch.float32, torch.float16, torch.bfloat16)}
+        script = f"""
+import torch
+for dtype, tol in {tols}.items():
+    for M, K, N in [(1, 2051, 4096), (512, 4099, 1)]:
+        a = torch.randn(M, 4112, device="mps", dtype=dtype)[:, :K]
+        b = torch.randn(K, N, device="mps", dtype=dtype)
+        torch.testing.assert_close((a @ b).cpu(), a.cpu() @ b.cpu(), **tol)
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(tuning, f)
+            f.flush()
+            env = {**os.environ, "PYTORCH_MPS_TUNING_FILE": f.name}
+            subprocess.check_output([sys.executable, "-c", script], env=env, stderr=subprocess.STDOUT)
+
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("transpose", [False, True])
     @parametrize("beta", [0.0, 0.5, 1.0])
     def test_gemv_addmm(self, dtype, transpose, beta):
@@ -2165,12 +2199,12 @@ class TestMPS(TestCaseMPS):
                                        torch.randint(-10, 10, size, dtype=torch.int8, device='mps'))
 
         # Weights on wrong device
-        with self.assertRaisesRegex(RuntimeError, "argument weight is on cpu but expected on mps"):
+        with self.assertRaisesRegex(RuntimeError, "Expected all tensors to be on the same device"):
             torch.nn.functional.linear(torch.rand(size, device='mps'),
                                        torch.rand(size, device='cpu'))
 
         # Input on wrong device
-        with self.assertRaisesRegex(RuntimeError, "argument input is on cpu but expected on mps"):
+        with self.assertRaisesRegex(RuntimeError, "Expected all tensors to be on the same device"):
             torch.nn.functional.linear(torch.rand(size, device='cpu'),
                                        torch.rand(size, device='mps'))
 
@@ -10740,7 +10774,7 @@ class TestLogical(TestCaseMPS):
     def test_isin_asserts(self):
         C = torch.randn(size=[1, 4], device='mps', dtype=torch.float32)
         D = torch.randn(size=[1, 4], device='cpu', dtype=torch.float32)
-        with self.assertRaisesRegex(RuntimeError, 'Expected elements.is_mps()*'):
+        with self.assertRaisesRegex(RuntimeError, 'Expected all tensors to be on the same device'):
             out = torch.isin(C, D)
 
     @parametrize("dtype", [torch.int32, torch.int64, torch.int16, torch.int8, torch.uint8, torch.bool])
