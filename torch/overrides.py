@@ -313,6 +313,7 @@ def get_ignored_functions() -> set[Callable]:
         torch.use_deterministic_algorithms,
         torch.is_deterministic_algorithms_warn_only_enabled,
         torch.set_deterministic_debug_mode,
+        torch.deterministic_policy,
         torch.get_device_module,
         torch.get_deterministic_debug_mode,
         torch.set_float32_matmul_precision,
@@ -983,7 +984,7 @@ def get_testing_overrides() -> dict[Callable, Callable]:
         torch.nn.functional.nll_loss: (
             lambda input, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean": -1
         ),
-        torch.nn.functional.normalize: lambda input, p=2, dim=1, eps=None, out=None: -1,
+        torch.nn.functional.normalize: lambda input, p=2, dim=1, eps=1e-12, out=None: -1,
         torch.nn.functional.one_hot: lambda tensor, num_classes=-1: -1,
         torch.nn.functional.pad: lambda input, pad, mode="constant", value=0: -1,
         torch.nn.functional.pairwise_distance: lambda x1, x2, p=2.0, eps=1e-06, keepdim=False: -1,
@@ -1593,6 +1594,8 @@ def get_testing_overrides() -> dict[Callable, Callable]:
             torch.foreach.atan_: lambda inputs, /: -1,
             torch.foreach.ceil: lambda inputs, /: -1,
             torch.foreach.ceil_: lambda inputs, /: -1,
+            torch.foreach.clamp: lambda inputs, /, *, min=None, max=None: -1,
+            torch.foreach.clamp_: lambda inputs, /, *, min=None, max=None: -1,
             torch.foreach.clamp_max: lambda inputs, max, /: -1,
             torch.foreach.clamp_max_: lambda inputs, max, /: -1,
             torch.foreach.clamp_min: lambda inputs, min, /: -1,

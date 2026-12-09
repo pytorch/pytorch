@@ -136,7 +136,8 @@ def _freeze(
     # same constants; dedup them before constant_fold turns each into its own frozen param.
     aot_autograd_gm.graph = fx_graph_cse(aot_autograd_gm.graph)
 
-    constant_fold(aot_autograd_gm)
+    keep_cheap_widenings = not config.aot_inductor.use_runtime_constant_folding
+    constant_fold(aot_autograd_gm, keep_cheap_widenings=keep_cheap_widenings)
     # invalidate nn Modules
     if config.freezing_discard_parameters:
         invalidate_eager_modules()
