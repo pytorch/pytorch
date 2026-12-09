@@ -2679,10 +2679,9 @@ def cat(inputs, dim=0):
         return count
 
     # TODO: pointwise_cat runs every input's math at each output element; only
-    # stacks whose inputs read the same memory share it. For flux's 3-axis RoPE
-    # cat of cos/sin stacks, ConcatKernel runs each axis once: 2.1x faster at 16k
-    # positions on GB300, but its 3 kernels are 2.4x slower at 64 positions.
-    # Choosing between them needs a size-aware cost model.
+    # stacks whose inputs read the same memory share it. For large multi-axis
+    # concatenations of independent stacks, ConcatKernel avoids redundant compute,
+    # while small tensors prefer one fused kernel; choosing needs a size-aware cost model.
 
     # as inputs increase, possibility for register spilling also increases.
     # Past a certain threshold we only fuse if the input kernels are simple.
