@@ -10,6 +10,7 @@
 #include <ATen/Context.h>
 #include <c10/core/AllocatorConfig.h>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
+#include <torch/csrc/distributed/c10d/cuda/WindowAllocator.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
@@ -28,9 +29,9 @@ void ncclCachingAllocatorHookFn(
 }
 
 // registeredComms_ is ordered by pointer, which differs between ranks. Any NCCL
-// call these hooks make that waits on peers (deregister_address tearing down a
-// symmetric window does so on NCCL builds that barrier there) must be issued in
-// the same order everywhere, so order by the group name instead.
+// call these hooks make that waits on peers (register_address giving a segment
+// of a register_mem_pool(symm=True) pool its window) must be issued in the same
+// order everywhere, so order by the group name instead.
 std::vector<ProcessGroupNCCL*> commsForDevice(
     const std::set<ProcessGroupNCCL*>& comms,
     c10::DeviceIndex device) {
@@ -93,6 +94,9 @@ void NCCLCachingAllocatorHook::registerMemPreHook() {
     }
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(segmentInfo.address);
+    if (WindowAllocator::ownsSegment(addr, segmentInfo.device)) {
+      continue;
+    }
     registeredMemMap_.emplace(
         addr, MemInfo{segmentInfo.total_size, segmentInfo.device});
   }
@@ -100,14 +104,20 @@ void NCCLCachingAllocatorHook::registerMemPreHook() {
 
 void NCCLCachingAllocatorHook::regDeregMem(
     const c10::cuda::CUDACachingAllocator::TraceEntry& te) {
-  if (!shouldTrackSegment(te.mempool_)) {
+  using Action = c10::cuda::CUDACachingAllocator::TraceEntry::Action;
+  if ((te.action_ != Action::SEGMENT_ALLOC &&
+       te.action_ != Action::SEGMENT_FREE) ||
+      !shouldTrackSegment(te.mempool_)) {
+    return;
+  }
+  // Exclude these segments before taking the hook lock under CCA's mutex.
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
+  if (WindowAllocator::ownsSegment(addr, te.device_)) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (te.action_ ==
-      c10::cuda::CUDACachingAllocator::TraceEntry::Action::SEGMENT_ALLOC) {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
+  if (te.action_ == Action::SEGMENT_ALLOC) {
     size_t len = te.size_;
     TORCH_CHECK(
         !registeredMemMap_.count(addr), "Memory already registered with NCCL");
@@ -115,16 +125,12 @@ void NCCLCachingAllocatorHook::regDeregMem(
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
       comm->register_address(addr, len, te.mempool_);
     }
-  } else if (
-      te.action_ ==
-      c10::cuda::CUDACachingAllocator::TraceEntry::Action::SEGMENT_FREE) {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
+  } else {
     TORCH_CHECK(
         registeredMemMap_.count(addr), "Memory not registered with NCCL");
     registeredMemMap_.erase(addr);
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
-      comm->deregister_address(addr, /*from_allocator_hook=*/true);
+      comm->deregister_address(addr);
     }
   }
 }

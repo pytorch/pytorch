@@ -77,6 +77,11 @@ if(USE_CUDA)
       NCCLSymmetricMemoryCftTest.cpp
       LINK_LIBRARIES torch_cpu torch_cuda c10d_cuda_test gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
     target_compile_definitions(NCCLSymmetricMemoryCftTest PRIVATE USE_CUDA USE_NCCL)
+    c10d_add_test(
+      NCCLWindowRegistrationTest.cpp
+      LINK_LIBRARIES torch_cpu torch_cuda gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
+    target_compile_definitions(NCCLWindowRegistrationTest PRIVATE USE_CUDA USE_NCCL USE_C10D_NCCL)
+    set_tests_properties(NCCLWindowRegistrationTest PROPERTIES TIMEOUT 60)
     # .cu because it drives the device-side ncclCft put from a real kernel.
     c10d_add_test(
       NCCLSymmetricMemoryCftDeviceTest.cu

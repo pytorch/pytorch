@@ -256,6 +256,12 @@ ProcessGroupNCCL::~ProcessGroupNCCL() {
 }
 
 void ProcessGroupNCCL::init(at::Device device) {
+  {
+    std::lock_guard lock(memory_registration_mutex_);
+    TORCH_CHECK(
+        !registration_abort_failed_,
+        "Cannot reuse a process group after NCCL registration abort failed");
+  }
   TC_LOG(INFO, this) << "Initializing ProcessGroupNCCL for device: " << device;
   device_ = device;
 
@@ -301,7 +307,7 @@ void ProcessGroupNCCL::init(at::Device device) {
     }
   }
 
-  initNcclResources();
+  initNcclResources(options_c10d_->config.blocking);
 
   init_state_ = InitializationState::INITIALIZED;
   TracingGuard tracingGuard(name_, comm_size_, "init", rank_, sequence_number_);
@@ -323,8 +329,10 @@ ncclConfig_t ProcessGroupNCCL::commConfig() {
   return config;
 }
 
-void ProcessGroupNCCL::initNcclResources() {
+void ProcessGroupNCCL::initNcclResources(int blocking) {
   c10::cuda::CUDAGuard gpuGuard(device_);
+  comm_nonblocking_ = getCvarInt({"NCCL_COMM_BLOCKING"}, blocking) == 0;
+  registration_abort_requested_ = false;
 
   is_high_priority_stream_ = options_c10d_->is_high_priority_stream ||
       getCvarBool(::c10d::TORCH_NCCL_HIGH_PRIORITY, false);
@@ -350,22 +358,35 @@ void ProcessGroupNCCL::initNcclResources() {
       nccl_api_->commCount(nccl_comm_, &comm_size_),
       "NCCL Count failed");
 
+  // Before the watchdog starts, because init() has not set init_state_ yet, so
+  // after a failure the destructor would neither stop the watchdog nor abort
+  // the communicator. Attaching raises if a MemPool segment cannot get its
+  // symmetric window.
+  try {
+    attachMemoryHook();
+  } catch (...) {
+    abortCommAndDetachMemory(
+        options_c10d_->timeout,
+        "NCCL Abort failed after attaching MemPools failed",
+        /*ignoreErrors=*/true);
+    throw;
+  }
+  publishComm();
+
   if (!blocking_wait_ && !shutdown_) {
     timeout_thread_ = std::thread(&ProcessGroupNCCL::timeoutWatchdog, this);
   }
-
-  attachMemoryHook();
-  publishComm();
 }
 
 void ProcessGroupNCCL::initFromComm(
     ncclComm_t comm,
     at::Device device,
-    std::shared_ptr<NcclApi> nccl_api) {
+    std::shared_ptr<NcclApi> nccl_api,
+    int blocking) {
   device_ = device;
   nccl_api_ = std::move(nccl_api);
   nccl_comm_ = comm;
-  initNcclResources();
+  initNcclResources(blocking);
   init_state_ = InitializationState::INITIALIZED;
   TracingGuard tracingGuard(name_, comm_size_, "init", rank_, sequence_number_);
   TC_LOG(INFO, this) << "ProcessGroupNCCL initialized from split for rank: "
@@ -520,11 +541,12 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
         "NCCL abort of split child failed");
     throw;
   }
-  child->initFromComm(new_comm, device_, nccl_api_);
+  child->initFromComm(new_comm, device_, nccl_api_, config.blocking);
   return c10::static_intrusive_pointer_cast<::c10d::Backend>(child);
 }
 
 void ProcessGroupNCCL::abort() {
+  registration_abort_requested_ = true;
   // User-initiated (backend.abort() / _abort_process_group()): tear the
   // communicator down and return. Never terminates the process, whatever
   // TORCH_NCCL_ASYNC_ERROR_HANDLING says -- that gate only covers failures the
@@ -680,20 +702,13 @@ void ProcessGroupNCCL::finalize() {
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
-  detachMemoryHook();
-  retireComm();
-  if (nccl_comm_) {
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commAbort(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Abort failed");
-    nccl_comm_ = nullptr;
-  }
+  registration_abort_requested_ = true;
+  abortCommAndDetachMemory(
+      options_c10d_->timeout, "NCCL Abort failed", /*ignoreErrors=*/false);
 }
 
 void ProcessGroupNCCL::stopWatchdog() {
+  registration_abort_requested_ = true;
   shutdown_ = true;
   {
     std::lock_guard<std::mutex> lock(timeout_mutex_);
@@ -774,6 +789,7 @@ void ProcessGroupNCCL::handleBlockingWaitFailure(
 }
 
 void ProcessGroupNCCL::revokeNcclComm() {
+  registration_abort_requested_ = true;
   // Idempotent: the timeout watchdog and a synchronous collective may both
   // observe the same timeout and attempt a revoke. Run the teardown (abort
   // hooks, memory hook detach, commRevoke) at most once per communicator

@@ -46,6 +46,10 @@
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_devcomm_manager.hpp>
 #endif
 
+#if defined(USE_CUDA) || defined(USE_ROCM)
+#include <torch/csrc/distributed/c10d/cuda/WindowAllocator.hpp>
+#endif
+
 #ifdef USE_C10D_MPI
 #include <torch/csrc/distributed/c10d/ProcessGroupMPI.hpp>
 #endif
@@ -1932,6 +1936,26 @@ instead.)")
       py::arg("device"));
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
 #endif // USE_C10D_NCCL
+
+#if defined(USE_CUDA) || defined(USE_ROCM)
+  module.def(
+      "_new_window_allocator",
+      [](std::vector<c10::intrusive_ptr<::c10d::Backend>> backends,
+         c10::DeviceIndex device,
+         std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
+             allocator,
+         bool symmetric)
+          -> std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> {
+        return ::c10d::WindowAllocator::create(
+            std::move(backends), device, std::move(allocator), symmetric);
+      },
+      py::arg("backends"),
+      py::arg("device"),
+      py::arg("allocator"),
+      py::arg("symmetric"),
+      py::call_guard<py::gil_scoped_release>(),
+      R"(The allocator behind ``torch.distributed._new_mem_pool``.)");
+#endif // USE_CUDA || USE_ROCM
 
   auto store =
       py::class_<::c10d::Store, c10::intrusive_ptr<::c10d::Store>, PythonStore>(
@@ -4787,12 +4811,26 @@ Returns:
           &::c10d::nccl2::ProcessGroupNCCL::registerMemPool,
           py::arg("pool"),
           py::arg("symm") = false,
-          R"(Register ``pool``'s segments with this communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
+          R"(Register ``pool``'s segments with this communicator. With ``symm=True``,
+its segments also get symmetric windows; this and later segment allocations
+are collective. Call :meth:`deregister_mem_pool` before changing ``symm``.
+For pools from ``dist._new_mem_pool``, only the group and symmetric setting
+are validated; requesting ``symm=True`` for a ``symmetric=False`` pool raises.)")
       .def(
           "deregister_mem_pool",
           &::c10d::nccl2::ProcessGroupNCCL::deregisterMemPool,
           py::arg("pool"),
-          R"(Deregister ``pool`` from this communicator and tear down its segment windows.)")
+          R"(Deregister ``pool`` from this communicator and locally tear down its segment
+windows after outstanding work has completed. For pools from
+``dist._new_mem_pool``, this is a no-op; freeing segments removes registrations.)")
+      .def(
+          "_segment_has_window",
+          [](::c10d::nccl2::ProcessGroupNCCL& self, uintptr_t ptr) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            return self.lookupSegmentWindow(reinterpret_cast<void*>(ptr))
+                       .first != nullptr;
+          },
+          py::arg("ptr"))
       .def(
           "perform_nocolor_split",
           &::c10d::nccl2::ProcessGroupNCCL::performNocolorSplit)
@@ -4869,13 +4907,26 @@ Returns:
             self.getPrimary()->performNocolorSplit(device);
           })
       .def(
+          "_segment_has_window",
+          [](::c10d::nccl2::ProcessGroupNCCLLazy& self, uintptr_t ptr) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            return self.getPrimary()
+                       ->lookupSegmentWindow(reinterpret_cast<void*>(ptr))
+                       .first != nullptr;
+          },
+          py::arg("ptr"))
+      .def(
           "register_mem_pool",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self,
              at::cuda::MemPool* pool,
              bool symm) { self.getPrimary()->registerMemPool(pool, symm); },
           py::arg("pool"),
           py::arg("symm") = false,
-          R"(Register ``pool``'s segments with the primary communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
+          R"(Register ``pool``'s segments with the primary communicator. With ``symm=True``,
+its segments also get symmetric windows; this and later segment allocations
+are collective. Call :meth:`deregister_mem_pool` before changing ``symm``.
+For pools from ``dist._new_mem_pool``, only the group and symmetric setting
+are validated; requesting ``symm=True`` for a ``symmetric=False`` pool raises.)")
       .def(
           "deregister_mem_pool",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self,
@@ -4883,7 +4934,9 @@ Returns:
             self.getPrimary()->deregisterMemPool(pool);
           },
           py::arg("pool"),
-          R"(Deregister ``pool`` from the primary communicator and tear down its segment windows.)")
+          R"(Deregister ``pool`` from the primary communicator and locally tear down its
+segment windows after outstanding work has completed. For pools from
+``dist._new_mem_pool``, this is a no-op; freeing segments removes registrations.)")
       .def(
           "_comm_ptr",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self) {

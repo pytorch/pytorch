@@ -193,6 +193,7 @@ if is_available():
         _create_process_group_wrapper,
         _get_process_group_name,
         _get_reconfigure_handle,
+        _new_mem_pool,
         _new_window,
         _rank_not_in_group,
         _reconfigure,

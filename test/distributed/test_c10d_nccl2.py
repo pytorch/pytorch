@@ -2521,6 +2521,39 @@ class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
         self.assertTrue(self._is_registered(private))
         del private, pool
 
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_registration_scope(self) -> None:
+        dist.all_reduce(torch.ones(1, device=self.device))
+        opts = ProcessGroupNCCL2LazyInitTest._lazy_opts()
+        group = dist.new_group(pg_options=opts, device_id=self.device)
+        later = None
+        try:
+            pool = dist._new_mem_pool([group])
+            with open(self.nccl_debug_file) as f:
+                log_start = len(f.read())
+            with torch.cuda.use_mem_pool(pool):
+                tensor = torch.ones(4096, device=self.device)
+            ptr = tensor.data_ptr()
+            (segment,) = (
+                s
+                for s in torch.cuda.memory_snapshot()
+                if s["address"] <= ptr < s["address"] + s["total_size"]
+            )
+            registration = f"buffer {hex(segment['address'])} size"
+            with open(self.nccl_debug_file) as f:
+                self.assertNotIn(registration, f.read()[log_start:])
+            dist.all_reduce(tensor, group=group)
+            self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
+            later = dist.new_group(device_id=self.device)
+            with open(self.nccl_debug_file) as f:
+                self.assertEqual(f.read()[log_start:].count(registration), 1)
+            del tensor, pool
+        finally:
+            if later is not None:
+                dist.destroy_process_group(later)
+            dist.destroy_process_group(group)
+
 
 class ProcessGroupNCCL2DefaultPoolRegistrationOptInTest(
     ProcessGroupNCCL2DefaultPoolRegistrationTest
@@ -2587,6 +2620,7 @@ else:
         )
 
 
+@instantiate_parametrized_tests
 class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
     """register_mem_pool / deregister_mem_pool: the NCCL user-buffer path that
     Megatron's nccl_allocator drives (megatron/core/nccl_allocator.py)."""
@@ -2594,6 +2628,12 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls, device) -> str:
         return "nccl2"
+
+    @classmethod
+    def opts(cls):
+        opts = dist.ProcessGroupNCCL.Options()
+        opts.config.blocking = 0
+        return opts
 
     @property
     def device_type(self) -> str:
@@ -2715,8 +2755,273 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
         finally:
             backend.deregister_mem_pool(pool)
 
+    def _skip_unless_symmetric(self) -> None:
+        # Allocating from a symmetric pool raises without a transport that
+        # supports symmetric memory (e.g. PCIe-only GPUs). Every rank fails
+        # together, so all skip.
+        pool = dist._new_mem_pool([dist.group.WORLD], symmetric=True)
+        try:
+            self._pool_tensor(pool)
+        except RuntimeError as e:
+            if "does not support symmetric" not in str(e):
+                raise
+            self.skipTest(f"symmetric memory unsupported: {e}")
+
+    def _check_all_reduce(self, tensor, group=None) -> None:
+        tensor.fill_(float(self.rank))
+        dist.all_reduce(tensor, group=group)
+        torch.cuda.synchronize()
+        self.assertEqual(tensor, torch.full_like(tensor, self._all_reduced))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool(self) -> None:
+        backend = self._backend()
+        pool = dist._new_mem_pool([dist.group.WORLD])
+        tensor = self._pool_tensor(pool)
+        self.assertFalse(backend._segment_has_window(tensor.data_ptr()))
+        # The pool's groups are fixed when it is created.
+        backend.register_mem_pool(pool)
+        backend.deregister_mem_pool(pool)
+        with self.assertRaisesRegex(RuntimeError, "symmetric=False"):
+            backend.register_mem_pool(pool, symm=True)
+        self._check_all_reduce(tensor)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_symmetric(self) -> None:
+        backend = self._backend()
+        self._skip_unless_symmetric()
+        pool = dist._new_mem_pool([dist.group.WORLD], symmetric=True)
+        pool_id = pool.id
+        tensor = self._pool_tensor(pool)
+        ptr = tensor.data_ptr()
+        self.assertTrue(backend._segment_has_window(ptr))
+        backend.register_mem_pool(pool, symm=True)
+        backend.deregister_mem_pool(pool)
+        self.assertTrue(backend._segment_has_window(ptr))
+        self._check_all_reduce(tensor)
+        # Freeing the pool frees its segments, which removes their windows.
+        del tensor, pool
+        self.assertFalse(backend._segment_has_window(ptr))
+        segments = torch.cuda.memory_snapshot()
+        self.assertFalse(any(s["segment_pool_id"] == pool_id for s in segments))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("symmetric", [False, True])
+    def test_new_mem_pool_graph(self, symmetric) -> None:
+        backend = self._backend()
+        if symmetric:
+            self._skip_unless_symmetric()
+        pool = dist._new_mem_pool([dist.group.WORLD], symmetric=symmetric)
+        source = torch.ones(4096, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, pool=pool.id):
+                tensor = source * 2
+                dist.all_reduce(tensor)
+            ptr = tensor.data_ptr()
+            self.assertEqual(backend._segment_has_window(ptr), symmetric)
+            for value in (2, 5, 9):
+                source.fill_(value)
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertEqual(
+                    tensor, torch.full_like(tensor, value * 2 * self.world_size)
+                )
+        finally:
+            torch.cuda.synchronize()
+            graph.reset()
+        del tensor, graph, pool
+        self.assertFalse(backend._segment_has_window(ptr))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_symmetric_mem_pool_requires_nonblocking(self) -> None:
+        opts = dist.ProcessGroupNCCL.Options()
+        opts.config.blocking = 1
+        group = dist.new_group(pg_options=opts, device_id=self.device)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "requires a nonblocking NCCL"):
+                dist._new_mem_pool([group], symmetric=True)
+            pool = dist._new_mem_pool([group])
+            self._check_all_reduce(self._pool_tensor(pool), group)
+        finally:
+            dist.destroy_process_group(group)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_explicit_allocator(self) -> None:
+        self._backend()
+        allocations = []
+
+        def allocate(size, device, stream):
+            allocations.append(size)
+            return None
+
+        allocator = torch._C._cuda_createPythonAllocator(
+            allocate, lambda ptr, size, device, stream: None
+        )
+        pool = dist._new_mem_pool(
+            [dist.group.WORLD], allocator=allocator, symmetric=True
+        )
+        with torch.cuda.use_mem_pool(pool):
+            with self.assertRaisesRegex(torch.OutOfMemoryError, "out of memory"):
+                torch.empty(1024, device=self.device)
+        self.assertGreater(len(allocations), 0)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_on_groups(self) -> None:
+        backend = self._backend()
+        self._skip_unless_symmetric()
+        group = dist.new_group(pg_options=self.opts(), device_id=self.device)
+        try:
+            other = dist.get_backend_impl(group, self.device)
+            both = dist._new_mem_pool([dist.group.WORLD, group], symmetric=True)
+            only_group = dist._new_mem_pool([group], symmetric=True)
+            backend.register_mem_pool(both, symm=True)
+            other.register_mem_pool(only_group, symm=True)
+            with self.assertRaisesRegex(RuntimeError, "groups are fixed"):
+                backend.register_mem_pool(only_group)
+            tensor = self._pool_tensor(both)
+            only_group_tensor = self._pool_tensor(only_group)
+            self.assertTrue(backend._segment_has_window(tensor.data_ptr()))
+            self.assertTrue(other._segment_has_window(tensor.data_ptr()))
+            ptr = only_group_tensor.data_ptr()
+            self.assertTrue(other._segment_has_window(ptr))
+            self.assertFalse(backend._segment_has_window(ptr))
+            for pg in (None, group):
+                self._check_all_reduce(tensor, pg)
+            self._check_all_reduce(only_group_tensor, group)
+            del tensor, only_group_tensor, both, only_group
+        finally:
+            dist.destroy_process_group(group)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_before_communicator(self) -> None:
+        # Without a communicator a segment gets no window. Creating the
+        # communicator gives the live segments theirs.
+        self._backend()
+        self._skip_unless_symmetric()
+        opts = ProcessGroupNCCL2LazyInitTest._lazy_opts()
+        opts.config.blocking = 0
+        group = dist.new_group(pg_options=opts, device_id=self.device)
+        try:
+            backend = dist.get_backend_impl(group, self.device)
+            pool = dist._new_mem_pool([group], symmetric=True)
+            tensor = self._pool_tensor(pool)
+            self.assertFalse(backend._segment_has_window(tensor.data_ptr()))
+            self._check_all_reduce(tensor, group)
+            self.assertTrue(backend._segment_has_window(tensor.data_ptr()))
+            del tensor, pool
+        finally:
+            dist.destroy_process_group(group)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_other_device_raises(self) -> None:
+        self._backend()
+        other = (self.rank + 1) % self.world_size
+        # Bound to self.device, but without a communicator yet.
+        opts = ProcessGroupNCCL2LazyInitTest._lazy_opts()
+        opts.config.blocking = 0
+        lazy = dist.new_group(pg_options=opts, device_id=self.device)
+        try:
+            for group in (dist.group.WORLD, lazy):
+                for symmetric in (False, True):
+                    with self.assertRaisesRegex(RuntimeError, "bound to"):
+                        dist._new_mem_pool([group], device=other, symmetric=symmetric)
+        finally:
+            dist.destroy_process_group(lazy)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_invalid_groups_raise(self) -> None:
+        self._backend()
+        world = dist.group.WORLD
+        with self.assertRaisesRegex(RuntimeError, "at least one group"):
+            dist._new_mem_pool([])
+        with self.assertRaisesRegex(RuntimeError, "more than once"):
+            dist._new_mem_pool([world, world])
+
+    @requires_nccl()
+    @requires_gloo()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_unsupported_backend_raises(self) -> None:
+        backend = self._backend()
+        world = dist.group.WORLD
+        gloo = dist.new_group(backend="gloo")
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "does not support getMemAllocator"
+            ):
+                dist._new_mem_pool([world, gloo])
+            with self.assertRaisesRegex(RuntimeError, "does not support MemPools"):
+                dist._new_mem_pool([world, gloo], allocator=backend.mem_allocator)
+        finally:
+            dist.destroy_process_group(gloo)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_symmetric_mem_pool_outlives_process_group(self) -> None:
+        self._backend()
+        self._skip_unless_symmetric()
+        group = dist.new_group(pg_options=self.opts(), device_id=self.device)
+        try:
+            backend = dist.get_backend_impl(group, self.device)
+            pool = dist._new_mem_pool([group], symmetric=True)
+            tensor = self._pool_tensor(pool)
+            ptr = tensor.data_ptr()
+            self._check_all_reduce(tensor, group)
+        finally:
+            dist.destroy_process_group(group)
+        self.assertFalse(backend._segment_has_window(ptr))
+        del backend, group
+        gc.collect()
+        del tensor, pool
+        self._check_all_reduce(torch.empty(4, device=self.device))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_abort_with_symmetric_mem_pool(self) -> None:
+        self._backend()
+        self._skip_unless_symmetric()
+        group = dist.new_group(pg_options=self.opts(), device_id=self.device)
+        try:
+            backend = dist.get_backend_impl(group, self.device)
+            pool = dist._new_mem_pool([group], symmetric=True)
+            tensor = self._pool_tensor(pool)
+            self.assertTrue(backend._segment_has_window(tensor.data_ptr()))
+            backend.abort()
+            # The abort dropped the windows; freeing the segment finds none.
+            self.assertFalse(backend._segment_has_window(tensor.data_ptr()))
+            del tensor, pool
+        finally:
+            dist.destroy_process_group(group)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_reconfigure_with_symmetric_mem_pool_raises(self) -> None:
+        backend = self._backend()
+        if not backend.supports_reconfigure:
+            self.skipTest(f"{self.backend_str(None)} does not support reconfigure")
+        self._skip_unless_symmetric()
+        pool = dist._new_mem_pool([dist.group.WORLD], symmetric=True)
+        tensor = self._pool_tensor(pool)
+        with self.assertRaisesRegex(RuntimeError, "free the pool's tensors"):
+            backend.reconfigure(ReconfigureOptions())
+        # It raised before any teardown, so the communicator still works.
+        self._check_all_reduce(tensor)
+        self.assertTrue(backend._segment_has_window(tensor.data_ptr()))
+        del tensor, pool
+
 
 class ProcessGroupNCCLLazyMemPoolTest(ProcessGroupNCCL2MemPoolTest):
+    test_reconfigure_with_symmetric_mem_pool_raises = None
+
     @classmethod
     def backend_str(cls, device) -> str:
         return "nccl-lazy"

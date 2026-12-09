@@ -410,6 +410,41 @@ class PyBackend : public Backend {
         std::shared_ptr<c10::Allocator>, Backend, getMemAllocator);
   }
 
+  // Python callbacks receive the segment pointer as an int.
+  // It has no communicator for the allocator to attach to.
+  void attachWindowAllocator(
+      const std::shared_ptr<WindowAllocator>& allocator) override {
+    pybind11::gil_scoped_acquire gil;
+    if (!pybind11::get_override(
+            static_cast<const Backend*>(this), "register_segment") ||
+        !pybind11::get_override(
+            static_cast<const Backend*>(this), "deregister_segment")) {
+      Backend::attachWindowAllocator(allocator);
+    }
+  }
+
+  void registerSegment(void* ptr, size_t size, bool symmetric) override {
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "register_segment");
+    if (override) {
+      override(reinterpret_cast<uintptr_t>(ptr), size, symmetric);
+      return;
+    }
+    Backend::registerSegment(ptr, size, symmetric);
+  }
+
+  void deregisterSegment(void* ptr) override {
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "deregister_segment");
+    if (override) {
+      override(reinterpret_cast<uintptr_t>(ptr));
+      return;
+    }
+    Backend::deregisterSegment(ptr);
+  }
+
   at::Tensor allocateTensor(long size, at::TensorOptions options = {})
       override {
     pybind11::gil_scoped_acquire gil;

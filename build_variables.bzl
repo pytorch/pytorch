@@ -771,6 +771,7 @@ libtorch_cuda_core_sources = [
 
 # These files are the only ones that are supported on Windows.
 libtorch_cuda_distributed_base_sources = [
+    "torch/csrc/distributed/c10d/cuda/WindowAllocator.cpp",
     "torch/csrc/distributed/c10d/gloo/ProcessGroupGlooCuda.cpp",
     "torch/csrc/distributed/c10d/reducer_cuda.cpp",
 ]
