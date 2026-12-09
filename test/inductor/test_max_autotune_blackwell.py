@@ -20,7 +20,6 @@ from torch._inductor.heuristics.template.triton import (
     CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic,
     CUDABlackwellPersistentTMATemplateConfigHeuristic,
     CUDAScaledBlackwellTMATemplateConfigHeuristic,
-    ScaledBlackwellTMAConfigMixin,
     TMATemplateConfigMixin,
 )
 from torch._inductor.ir import FixedLayout
@@ -1250,50 +1249,33 @@ class TestSM107ScaledWSConfigs(TestCase):
         self.heuristic = CUDAScaledBlackwellTMATemplateConfigHeuristic()
 
     @parametrize("capability", ((10, 0), (10, 3), (10, 7)))
-    def test_sm107_configs(self, capability):
+    @parametrize("tensorwise", (False, True))
+    def test_sm107_configs(self, capability, tensorwise):
+        kernel_inputs = mock.Mock(nodes=lambda: [None] * 4)
         with (
             mock.patch("torch.cuda.is_available", return_value=True),
             mock.patch("torch.cuda.get_device_capability", return_value=capability),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton._is_tensorwise_scale",
+                return_value=tensorwise,
+            ),
         ):
-            configs = self.heuristic.get_mm_configs().keywords["configs"]
+            configs = self.heuristic._get_config_generator(kernel_inputs).keywords[
+                "configs"
+            ]
         shared = self.heuristic.blackwell_scaled_persistent_mm_configs
         self.assertEqual(configs[: len(shared)], shared)
         extra = [
             (c.block_m, c.block_n, c.num_stages, c.disallow_acc_multi_buffer)
             for c in configs[len(shared) :]
         ]
-        expected = [(128, 256, 6, False), (128, 256, 5, False), (256, 256, 4, True)]
-        self.assertEqual(extra, expected if capability == (10, 7) else [])
-
-    @parametrize("tensorwise", (False, True))
-    def test_sm107_tensorwise_only_filter(self, tensorwise):
-        candidates = [
-            {
-                "BLOCK_M": c.block_m,
-                "BLOCK_N": c.block_n,
-                "BLOCK_K": c.block_k,
-                "num_stages": c.num_stages,
-                "num_warps": c.num_warps,
-            }
-            for c in self.heuristic.sm107_mm_configs
-        ]
-        kernel_inputs = mock.Mock(nodes=lambda: [None] * 4)
-        with (
-            mock.patch.object(
-                ScaledBlackwellTMAConfigMixin,
-                "_get_template_configs_impl",
-                return_value=iter(candidates),
-            ),
-            mock.patch(
-                "torch._inductor.heuristics.template.triton._is_tensorwise_scale",
-                return_value=tensorwise,
-            ),
-        ):
-            got = list(
-                self.heuristic._get_template_configs_impl(kernel_inputs, "scaled_mm")
-            )
-        # Only the 6-stage 128x256 config is dropped for rowwise scales.
-        self.assertEqual(got, candidates if tensorwise else candidates[1:])
+        if capability != (10, 7):
+            expected = []
+        elif tensorwise:
+            expected = [(128, 256, 6, False), (128, 256, 5, False), (256, 256, 4, True)]
+        else:
+            expected = [(128, 256, 5, False), (256, 256, 4, True)]
+        self.assertEqual(extra, expected)
 
 
 class TestBlackwellAutoWSConstraints(TestCase):
@@ -1464,13 +1446,23 @@ class TestBlackwellAutoWSConfigs(TestCase):
                         )
                         self.assertEqual(configs, expected)
                     else:
-                        # scaled_mm adds its sm_107 configs to mm_configs
-                        self.assertEqual(
-                            configs,
+                        expected = (
                             heuristic.exhaustive_configs
                             if search_space == "EXHAUSTIVE"
-                            else heuristic.get_mm_configs().keywords["configs"],
+                            else heuristic.mm_configs
                         )
+                        if (
+                            op_name == "scaled_mm"
+                            and search_space == "DEFAULT"
+                            and torch.cuda.is_available()
+                            and torch.cuda.get_device_capability() == (10, 7)
+                        ):
+                            expected = [
+                                *expected,
+                                *heuristic.sm107_tensorwise_mm_configs,
+                                *heuristic.sm107_mm_configs,
+                            ]
+                        self.assertEqual(configs, expected)
                         if op_name == "addmm":
                             self.assertEqual(
                                 heuristic.mm_configs,

@@ -2932,6 +2932,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
 
     def _get_config_generator(
         self,
+        kernel_inputs: KernelInputs | None = None,
     ) -> partial[Generator[TritonConfig, None, None]]:
         """
         Get the appropriate config generator based on search space.
@@ -3071,7 +3072,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # Extract dtype and device_type from kernel_inputs
         dtype = kernel_inputs.dtype()
         # Get the appropriate config generator
-        configs = self._get_config_generator()
+        configs = self._get_config_generator(kernel_inputs)
         # origami is a C++ perf model that requires concrete m, n, k; feeding it
         # sympy symbols (dynamic shapes, e.g. torch.cat with k=s0+s1) yields no
         # usable selection, so restrict origami to fully static problems and let
@@ -3614,7 +3615,10 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 return False
         return True
 
-    def _get_config_generator(self) -> partial[Generator[TritonConfig, None, None]]:
+    def _get_config_generator(
+        self,
+        kernel_inputs: KernelInputs | None = None,
+    ) -> partial[Generator[TritonConfig, None, None]]:
         if _use_template_autows():
             configs = (
                 self._generate_autows_exhaustive_configs()
@@ -3622,7 +3626,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 else self._generate_autows_configs()
             )
             return partial(self.preprocess_mm_configs, configs=configs)
-        return super()._get_config_generator()
+        return super()._get_config_generator(kernel_inputs)
 
     def _generate_autows_configs(self) -> list[BaseConfig]:
         """The Blackwell persistent set crossed with the autoWS-specific knobs."""
@@ -4353,59 +4357,43 @@ class CUDAScaledBlackwellTMATemplateConfigHeuristic(
     def __init__(self) -> None:
         super().__init__()
         self.mm_configs = self.blackwell_scaled_persistent_mm_configs
-
-        def ws_config(
-            block_m: int, block_n: int, num_stages: int, **kwargs: Any
-        ) -> BlackwellGPUGemmConfig:
-            return BlackwellGPUGemmConfig(
-                block_m,
-                block_n,
-                128,
-                num_stages,
-                8,
-                group_m=8,
-                epilogue_subtile=2,
-                warp_specialize=True,
-                flatten=True,
-                **kwargs,
-            )
-
         # These need sm_107's oversized shared memory mode (up to 334,848 B per
         # block). The shared list stops at 3 stages for the 128x256 tile, and a
         # 256x256 fp32 accumulator fits TMEM (512 of 576 columns) only when it
         # is not double-buffered.
         self.sm107_mm_configs: list[BaseConfig] = [
-            ws_config(128, 256, 6),
-            ws_config(128, 256, 5),
-            ws_config(256, 256, 4, disallow_acc_multi_buffer=True),
+            BlackwellGPUGemmConfig(128, 256, 128, 5, 8, epilogue_subtile=2),
+            BlackwellGPUGemmConfig(
+                256, 256, 128, 4, 8, epilogue_subtile=2, disallow_acc_multi_buffer=True
+            ),
         ]
         # With rowwise scales the 6-stage config exceeds even the oversized limit.
-        self.sm107_tensorwise_only_configs = self.sm107_mm_configs[:1]
-
-    def get_mm_configs(self) -> partial[Generator[TritonConfig, None, None]]:
-        configs = self.mm_configs
-        if torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7):
-            configs = [*configs, *self.sm107_mm_configs]
-        return partial(self.preprocess_mm_configs, configs=configs)
-
-    def _get_template_configs_impl(
-        self,
-        kernel_inputs: KernelInputs,
-        op_name: str,
-        **kwargs,
-    ) -> Generator[dict[str, Any], None, None]:
-        rowwise = not all(_is_tensorwise_scale(s) for s in kernel_inputs.nodes()[2:4])
-        skip = [
-            (c.block_m, c.block_n, c.block_k, c.num_stages, c.num_warps)
-            for c in self.sm107_tensorwise_only_configs
-            if rowwise
+        self.sm107_tensorwise_mm_configs: list[BaseConfig] = [
+            BlackwellGPUGemmConfig(128, 256, 128, 6, 8, epilogue_subtile=2),
         ]
-        fields = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_stages", "num_warps")
-        for template_kwargs in super()._get_template_configs_impl(
-            kernel_inputs, op_name, **kwargs
+
+    def _get_config_generator(
+        self,
+        kernel_inputs: KernelInputs | None = None,
+    ) -> partial[Generator[TritonConfig, None, None]]:
+        if (
+            not _use_template_autows()
+            and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (10, 7)
         ):
-            if tuple(template_kwargs[f] for f in fields) not in skip:
-                yield template_kwargs
+            tensorwise = kernel_inputs is None or all(
+                _is_tensorwise_scale(s) for s in kernel_inputs.nodes()[2:4]
+            )
+            extra = (
+                [*self.sm107_tensorwise_mm_configs, *self.sm107_mm_configs]
+                if tensorwise
+                else self.sm107_mm_configs
+            )
+            return partial(
+                self.preprocess_mm_configs, configs=[*self.mm_configs, *extra]
+            )
+        return super()._get_config_generator(kernel_inputs)
 
 
 @register_template_heuristic(
