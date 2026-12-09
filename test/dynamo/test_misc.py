@@ -20711,6 +20711,22 @@ A.last
         x = torch.tensor(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_type_three_args(self):
+        def fn(x):
+            C = type("C", (), {"a": 1})
+            D = type("D", (C,), {"b": 2})
+            E = types.new_class("E", (D,))
+            try:
+                type("F", (1,), {})
+            except TypeError as e:
+                err = str(e)
+            out = (C.__name__, C.__module__, D.__mro__[1] is C, issubclass(E, C), err)
+            return x + D.a + D().b, out
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_builtin_constant_fold_str_conversions(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
