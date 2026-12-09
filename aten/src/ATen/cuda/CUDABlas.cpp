@@ -2224,20 +2224,29 @@ static void int8_gemm_rocblas(
     int64_t mat2_ld,
     int32_t* result_ptr,
     int64_t result_ld) {
-  auto handle = reinterpret_cast<rocblas_handle>(at::cuda::getCurrentCUDABlasHandle());
+  CUDABLAS_NONNEGINT_CHECK(int8_gemm, m);
+  CUDABLAS_NONNEGINT_CHECK(int8_gemm, n);
+  CUDABLAS_NONNEGINT_CHECK(int8_gemm, k);
+  CUDABLAS_POSINT_CHECK(int8_gemm, mat1_ld);
+  CUDABLAS_POSINT_CHECK(int8_gemm, mat2_ld);
+  CUDABLAS_POSINT_CHECK(int8_gemm, result_ld);
+  auto handle = at::cuda::getCurrentCUDABlasHandleWithWorkspace();
+  auto raw_handle = static_cast<cublasHandle_t>(handle);
   int32_t alpha = 1;
   int32_t beta = 0;
   TORCH_CUDABLAS_CHECK(rocBLASStatusToHIPStatus(rocblas_gemm_ex(
-      handle,
+      reinterpret_cast<rocblas_handle>(raw_handle),
       transpose_mat1 ? rocblas_operation_transpose : rocblas_operation_none,
       transpose_mat2 ? rocblas_operation_transpose : rocblas_operation_none,
-      (rocblas_int)m, (rocblas_int)n, (rocblas_int)k,
+      static_cast<rocblas_int>(m),
+      static_cast<rocblas_int>(n),
+      static_cast<rocblas_int>(k),
       &alpha,
-      mat1_ptr, rocblas_datatype_i8_r, (rocblas_int)mat1_ld,
-      mat2_ptr, rocblas_datatype_i8_r, (rocblas_int)mat2_ld,
+      mat1_ptr, rocblas_datatype_i8_r, static_cast<rocblas_int>(mat1_ld),
+      mat2_ptr, rocblas_datatype_i8_r, static_cast<rocblas_int>(mat2_ld),
       &beta,
-      result_ptr, rocblas_datatype_i32_r, (rocblas_int)result_ld,
-      result_ptr, rocblas_datatype_i32_r, (rocblas_int)result_ld,
+      result_ptr, rocblas_datatype_i32_r, static_cast<rocblas_int>(result_ld),
+      result_ptr, rocblas_datatype_i32_r, static_cast<rocblas_int>(result_ld),
       rocblas_datatype_i32_r,
       rocblas_gemm_algo_standard,
       0,
