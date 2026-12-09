@@ -1868,8 +1868,28 @@ class _InProcessFxCompile(FxCompile):
                     get_decomp_fn=get_decomp_fn,
                     partition_plan=partition_plan,
                 )
+                # Graphs that the checks after lowering are known to skip (symbolic
+                # inputs under cudagraph_skip_dynamic_graphs, an incompatible op)
+                # run eagerly, where host-side TMA descriptors cost host time per
+                # launch. The FX wrapper passes kernels raw tensors, not host
+                # descriptors.
                 graph.cudagraphs_enabled = (
-                    bool(cudagraphs) and not aot_mode and not cpp_wrapper
+                    bool(cudagraphs)
+                    and not aot_mode
+                    and not cpp_wrapper
+                    and not fx_wrapper
+                    and (
+                        partition_plan.cudagraphs_per_partition
+                        or not (
+                            (
+                                config.triton.cudagraph_skip_dynamic_graphs
+                                and torch._inductor.utils.any_is_symbolic(
+                                    *example_inputs
+                                )
+                            )
+                            or get_first_incompatible_cudagraph_node(gm)
+                        )
+                    )
                 )
                 metrics_helper = metrics.CachedMetricsHelper()
 
