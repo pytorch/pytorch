@@ -1709,7 +1709,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             self._setup_exception(tx, arg)
             return self.gen_send_ex(tx, ConstantVariable.create(None), True)
 
-        from torch._dynamo.symbolic_convert import pyerr_given_exception_match
+        from torch._dynamo._exception_stack import pyerr_given_exception_match
 
         arg = args[1] if len(args) > 1 else args[0]
         yf = self.pygen_yf()
@@ -3330,7 +3330,16 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a missing {name!r} attribute on a wrapper "
+                    f"around {self.value.__qualname__}. When a context decorator "
+                    "such as torch.no_grad() creates a wrapper, it can copy "
+                    "attributes from the callable being wrapped. Dynamo checks "
+                    "that the callable lacks this attribute because adding it "
+                    "could make the next wrapper expose it. This recompiles "
+                    "even if the wrapper is never called."
+                ),
             )
         msg = f"'{self.python_type_name()}' object has no attribute '{name}'"
         raise_observed_exception(

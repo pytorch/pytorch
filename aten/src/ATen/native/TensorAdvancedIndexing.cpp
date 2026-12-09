@@ -90,6 +90,7 @@
 #include <ATen/ops/arange.h>
 #include <ATen/ops/argwhere_native.h>
 #include <ATen/ops/as_strided.h>
+#include <ATen/ops/atleast_1d.h>
 #include <ATen/ops/broadcast_to.h>
 #include <ATen/ops/count_nonzero.h>
 #include <ATen/ops/count_nonzero_native.h>
@@ -195,7 +196,7 @@ static void scatter_meta_impl(
           (src.has_value() && !reduce.has_value()),
       "scatter with a reduction or a Scalar value is not supported for ",
       self.scalar_type(),
-      ", which has no arithmetic or Scalar conversion");
+      ", which has no arithmetic");
   at::native::scatter_gather_dtype_check("scatter", self, index, src);
   at::native::scatter_shape_check(self, wrapped_dim, index, src);
   auto output = meta.maybe_get_output(0);
@@ -568,6 +569,18 @@ TORCH_PRECOMPUTE_META_FUNC2(index, Tensor)
   }
 
   auto info = at::native::make_info(self, std::move(indices));
+  // expandTensors drops 0-dim bool/byte masks, so a list whose only
+  // defined entries are such masks yields no index tensors, which the
+  // index kernels cannot handle. The Python frontend converts these
+  // masks before reaching aten::index (TensorIndexing.h); mixed lists
+  // that keep another index tensor work as before.
+  const bool has_defined_indices = std::any_of(
+      materialized.cbegin(),
+      materialized.cend(),
+      [](const at::OptionalTensorRef& index) { return index.has_value(); });
+  TORCH_CHECK_INDEX(
+      !has_defined_indices || !info.indices.empty(),
+      "0-dim bool/byte indices are not supported by aten::index");
   build_index_op(*this, info, result);
   return TORCH_PRECOMPUTE_STRUCT2(index, Tensor)()
       .set_sizes(std::move(info.indexed_sizes))
@@ -708,24 +721,38 @@ AdvancedIndex::AdvancedIndex(const Tensor& src, TensorList indices_list) {
   }
 }
 
-static TensorIterator make_index_put_iterator(
-    const AdvancedIndex& info,
-    const Tensor& value) {
+static void check_index_put_device(const Tensor& dst, const Tensor& value) {
   TORCH_CHECK(
-      is_expandable_to(value.sizes(), info.src.sizes()),
+      value.device() == dst.device(),
+      "expected device ",
+      dst.device(),
+      " but got device ",
+      value.device(),
+      " for value tensor");
+}
+
+static void check_index_put_value(const Tensor& dst, const Tensor& value) {
+  TORCH_CHECK(
+      is_expandable_to(value.sizes(), dst.sizes()),
       "shape mismatch: value tensor of shape ",
       value.sizes(),
       " cannot be broadcast to indexing result of shape ",
-      info.src.sizes());
+      dst.sizes());
   TORCH_CHECK(
-      value.scalar_type() == info.src.scalar_type(),
+      value.scalar_type() == dst.scalar_type(),
       "Index put requires the source and destination dtypes match, "
       "got ",
-      info.src.scalar_type(),
+      dst.scalar_type(),
       " for the destination "
       "and ",
       value.scalar_type(),
       " for the source.");
+}
+
+static TensorIterator make_index_put_iterator(
+    const AdvancedIndex& info,
+    const Tensor& value) {
+  check_index_put_value(info.src, value);
   TensorIteratorConfig config;
   // info.src is restrided by restride_src with 0 strided dimensions
   config.set_check_mem_overlap(false);
@@ -741,6 +768,12 @@ static TensorIterator make_index_put_iterator(
 
 TORCH_IMPL_FUNC(index_out)
 (const Tensor& self, DimVector sizes, DimVector strides, const Tensor& result) {
+  if (sizes.empty()) {
+    // No index tensors (all indices are undefined, i.e. full slices),
+    // so the result is a copy of self.
+    result.copy_(self);
+    return;
+  }
   if (isPackedShellFloatType(self.scalar_type())) {
     // index_stub moves elements by byte offsets (sizes and strides are in
     // bytes), so run it on as_element_bytes views of the restrided operands.
@@ -1027,13 +1060,14 @@ Tensor& _index_put_impl_(
     auto self_bytes = as_element_bytes(self);
     const auto device = self.device().type();
     if (hasNonPowerOfTwoElementSize(self.scalar_type()) &&
-        (device == DeviceType::CUDA || device == DeviceType::XPU) &&
+        (device == DeviceType::CUDA || device == DeviceType::XPU ||
+         device == DeviceType::PrivateUse1) &&
         at::has_internal_overlap(self) != MemOverlap::Yes) {
       // The unsorted kernel writes every byte independently, so duplicate
       // indices could leave an element with bytes from different values. The
       // sorted kernel writes each indexed element whole. The device list
-      // matches the scatter path below. CPU writes stay unordered, so
-      // duplicate indices are undefined there as documented.
+      // matches the generic sorted path below and the scatter path. CPU writes
+      // stay unordered, so duplicate indices are undefined there as documented.
       TORCH_CHECK(
           value_bytes.device() == self.device(),
           "expected device ",
@@ -1060,11 +1094,31 @@ Tensor& _index_put_impl_(
         "Please clone() the tensor before performing this operation. "
         "This also applies to advanced indexing e.g. tensor[indices] = tensor");
   }
-  if (!accumulate) {
+  const bool has_defined_indices = std::any_of(
+      indices.begin(), indices.end(), [](const std::optional<Tensor>& index) {
+        return index.has_value() && index->defined();
+      });
+  if (!accumulate && has_defined_indices) {
     auto masked_fill_dispatch = canDispatchToMaskedFill(self, indices, value);
     if (std::get<0>(masked_fill_dispatch)) {
       return self.masked_fill_(std::get<1>(masked_fill_dispatch), value.item());
     }
+  }
+  if (has_defined_indices) {
+    // expandTensors drops 0-dim bool/byte masks, so a list whose only
+    // defined entries are such masks yields no index tensors, which the
+    // index kernels cannot handle. Reject it before every dispatch;
+    // mixed lists that keep another index tensor work as before.
+    const bool has_index_tensors = std::any_of(
+        indices.begin(), indices.end(), [](const std::optional<Tensor>& index) {
+          return index.has_value() && index->defined() &&
+              !(index->dim() == 0 &&
+                (index->scalar_type() == at::kBool ||
+                 index->scalar_type() == at::kByte));
+        });
+    TORCH_CHECK_INDEX(
+        has_index_tensors,
+        "0-dim bool/byte indices are not supported by aten::index_put");
   }
   auto value_ = value;
   if (value.device() != self.device() && value.numel() == 1 &&
@@ -1078,18 +1132,27 @@ Tensor& _index_put_impl_(
       at::assert_no_overlap(self, *index);
     }
   }
+  if (!has_defined_indices) {
+    // An undefined index is a full slice (`:`) placeholder, so indexing
+    // with no defined indices selects the whole tensor. The index kernels
+    // cannot handle an empty index set, so handle it here instead. Unlike
+    // the kernel path, copy_/add_ below reject an internally overlapping
+    // (e.g. expanded) self instead of only warning.
+    check_index_put_value(self, value_);
+    check_index_put_device(self, value_);
+    if (accumulate) {
+      self.add_(value_);
+    } else {
+      self.copy_(value_);
+    }
+    return self;
+  }
   if ((self.device().type() == DeviceType::CUDA ||
        self.device().type() == DeviceType::XPU ||
        self.device().type() == DeviceType::PrivateUse1) &&
       (accumulate ||
        (globalContext().deterministicAlgorithms() && value_.numel() > 1))) {
-    TORCH_CHECK(
-        value_.device() == self.device(),
-        "expected device ",
-        self.device(),
-        " but got device ",
-        value_.device(),
-        " for value tensor");
+    check_index_put_device(self, value_);
     index_put_with_sort_stub(
         self.device().type(), self, indices, value_, accumulate, unsafe);
     return self;
@@ -2009,10 +2072,8 @@ Tensor& index_select_out_as_bytes(
   }
   at::native::resize_output(result, result_size);
   // Select along a size-1 dim for scalars, not the trailing byte dim.
-  auto result_bytes =
-      as_element_bytes(result.dim() == 0 ? result.view({1}) : result);
-  const auto self_bytes =
-      as_element_bytes(self.dim() == 0 ? self.view({1}) : self);
+  auto result_bytes = as_element_bytes(at::atleast_1d(result));
+  const auto self_bytes = as_element_bytes(at::atleast_1d(self));
   at::index_select_out(result_bytes, self_bytes, dim, index);
   return result;
 }
@@ -2228,14 +2289,13 @@ static bool can_use_expanded_index_path(
 // gather and scatter of packed float shell dtypes run on as_element_bytes
 // views. 0-dim tensors become 1-dim first so dim never names the byte dim.
 static Tensor element_bytes_atleast_1d(const Tensor& t) {
-  return as_element_bytes(t.dim() == 0 ? t.view({1}) : t);
+  return as_element_bytes(at::atleast_1d(t));
 }
 
 static Tensor index_bytes_atleast_1d(
     const Tensor& index,
     int64_t element_size) {
-  return expand_index_to_element_bytes(
-      index.dim() == 0 ? index.view({1}) : index, element_size);
+  return expand_index_to_element_bytes(at::atleast_1d(index), element_size);
 }
 
 // gather_out_cpu_cuda
@@ -2452,7 +2512,8 @@ TORCH_IMPL_FUNC(scatter_src_out)
   if (isPackedShellFloatType(self.scalar_type())) {
     const auto device = self.device().type();
     if (hasNonPowerOfTwoElementSize(self.scalar_type()) &&
-        (device == DeviceType::CUDA || device == DeviceType::XPU)) {
+        (device == DeviceType::CUDA || device == DeviceType::XPU ||
+         device == DeviceType::PrivateUse1)) {
       // A byte scatter could combine the bytes of different src elements
       // that collide on one index; index_put_ writes each element whole.
       auto mut_out = const_cast<Tensor&>(out);
@@ -2462,15 +2523,12 @@ TORCH_IMPL_FUNC(scatter_src_out)
       if (index.numel() > 0) {
         // index_put_ checks the upper bound but wraps negative indices.
         at::_assert_async(index.amin().ge(0), "scatter(): index out of bounds");
-        auto atleast_1d = [](const Tensor& t) {
-          return t.dim() == 0 ? t.view({1}) : t;
-        };
         _scatter_via_index_put(
-            atleast_1d(self),
+            at::atleast_1d(self),
             at::maybe_wrap_dim(dim, self.dim()),
-            atleast_1d(index),
-            atleast_1d(src),
-            atleast_1d(mut_out),
+            at::atleast_1d(index),
+            at::atleast_1d(src),
+            at::atleast_1d(mut_out),
             /*accumulate=*/false);
       }
       return;
