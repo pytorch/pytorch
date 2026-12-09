@@ -55,8 +55,8 @@ def _get_total_norm(
 ) -> torch.Tensor:
     r"""Compute the norm of an iterable of tensors.
 
-    The norm is computed over the norms of the individual tensors, as if the norms of
-    the individual tensors were concatenated into a single vector.
+    The result is the norm of all the tensors viewed as a single vector. For
+    ``norm_type=0``, which counts non-zero entries, the per-tensor counts are summed.
 
     Args:
         tensors (Iterable[Tensor] or Tensor): an iterable of Tensors or a
@@ -113,8 +113,13 @@ def _get_total_norm(
                 ]
             )
 
+    # A 0-norm counts non-zero entries, so the per-tensor counts add rather than
+    # compose. Counts are non-negative, so their 1-norm is that sum.
+    reduction_order = 1.0 if norm_type == 0 else norm_type
     total_norm = torch.linalg.vector_norm(
-        torch.stack([norm.to(first_device) for norm in norms]), norm_type, dtype=dtype
+        torch.stack([norm.to(first_device) for norm in norms]),
+        reduction_order,
+        dtype=dtype,
     )
 
     if error_if_nonfinite and torch.logical_or(total_norm.isnan(), total_norm.isinf()):
@@ -202,9 +207,9 @@ def clip_grad_norm_(
 ) -> torch.Tensor:
     r"""Clip the gradient norm of an iterable of parameters.
 
-    The norm is computed over the norms of the individual gradients of all parameters,
-    as if the norms of the individual gradients were concatenated into a single vector.
-    Gradients are modified in-place.
+    The norm is computed over all the parameter gradients viewed as a single vector.
+    Gradients are modified in-place. Scaling does not change how many entries are
+    non-zero, so clipping cannot bring a ``norm_type=0`` total down to ``max_norm``.
 
     This function is equivalent to :func:`torch.nn.utils.get_total_norm` followed by
     :func:`torch.nn.utils.clip_grads_with_norm_` with the ``total_norm`` returned by ``get_total_norm``.

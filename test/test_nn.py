@@ -14710,7 +14710,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(p1.grad, p2.grad)
 
     @parametrize_test('foreach', (None, False))
-    @parametrize_test('norm_type', (1.0, 2.0))
+    @parametrize_test('norm_type', (0.0, 1.0, 2.0))
     def test_get_total_norm_dtype(self, norm_type, foreach, device):
         # foreach=None takes the foreach path on the devices that have it and the per-tensor path elsewhere.
         # By default each per-tensor norm of low-precision inputs is rounded to their dtype
@@ -14721,7 +14721,7 @@ class TestNNDeviceType(NNTestCase):
         g = torch.tensor([255.0, 32.0, 1.0], dtype=torch.bfloat16, device=device)
         whole, split = [g], [g[:2], g[2:]]
 
-        exact = {1.0: 255.0 + 32.0 + 1.0, 2.0: math.sqrt(255.0**2 + 32.0**2 + 1.0**2)}[norm_type]
+        exact = {0.0: 3.0, 1.0: 255.0 + 32.0 + 1.0, 2.0: math.sqrt(255.0**2 + 32.0**2 + 1.0**2)}[norm_type]
         expected = torch.tensor(exact, dtype=torch.float32, device=device)
         for tensors in (whole, split):
             total = get_total_norm(tensors, norm_type=norm_type, foreach=foreach, dtype=torch.float32)
@@ -14731,6 +14731,28 @@ class TestNNDeviceType(NNTestCase):
 
         empty = get_total_norm([], norm_type=norm_type, dtype=torch.float32)
         self.assertEqual(empty.dtype, torch.float32)
+
+    @parametrize_test('foreach', (False, True))
+    @parametrize_test('norm_type', (0, 0.5, 1.0, 2.0, 4.0, 'inf'))
+    def test_get_total_norm_matches_single_vector(self, norm_type, foreach, device):
+        a = torch.tensor([3.0, -4.0, 0.0], device=device)
+        b = torch.tensor([1.0, 0.0], device=device)
+        z = torch.zeros(2, device=device)
+        groups = [[a, b, z], [a], [b, z], [torch.cat((a, b, z))]]
+        if float(norm_type) != inf:
+            groups.append([torch.empty(0, device=device), a, b, z])
+        for group in groups:
+            flat = torch.cat([t.reshape(-1) for t in group])
+            expected = torch.linalg.vector_norm(flat, ord=float(norm_type))
+            total = get_total_norm(group, norm_type=norm_type, foreach=foreach)
+            self.assertEqual(total, expected)
+
+    @parametrize_test('foreach', (False, True))
+    def test_clip_grad_norm_zero_norm_type(self, foreach, device):
+        p = nn.Parameter(torch.zeros(3, device=device))
+        p.grad = torch.tensor([3.0, -4.0, 0.0], device=device)
+        total = clip_grad_norm_([p], max_norm=1.0, norm_type=0, foreach=foreach)
+        self.assertEqual(total, torch.tensor(2.0, device=device))
 
     @parametrize_test('foreach', (False, True))
     @parametrize_test('norm_type', (0.5, 1.5, 2, 4, 'inf'))
