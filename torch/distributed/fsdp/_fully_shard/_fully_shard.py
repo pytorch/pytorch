@@ -1028,6 +1028,9 @@ class FSDPModule:
         the cast and padding copies, which FSDP allocates on the compute
         stream. The entry is then released after the post-reduce ops
         (division, casts, accumulation) finish, not only the reduce-scatter.
+        With post-accumulate-grad hooks and existing sharded gradients on the
+        current stream, each entry also holds those gradients until the
+        post-reduce ops and the hooks finish.
 
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
@@ -1214,21 +1217,26 @@ class FSDPModule:
     ) -> None:
         """
         Sets whether FSDP allocates its gradient reduction buffers on the
-        current stream instead of on its reduce-scatter and all-reduce streams.
-        The current stream is the one that is current when FSDP reduces the
-        gradients, normally the one backward runs on. The reduce-scatter and
-        all-reduce still run on their own streams. Defaults to ``True``.
+        current stream instead of on its reduce-scatter and all-reduce streams
+        (experimental). The current stream is the one that is current when
+        FSDP reduces the gradients, normally the one backward runs on. The
+        reduce-scatter and all-reduce still run on their own streams.
+        Defaults to ``True``.
 
         The CUDA caching allocator does not reuse memory freed on one stream
         for allocations on another. With this set, the reduce-scatter output,
         the dtype cast and padding copies, and the sharded gradients that FSDP
         creates can reuse memory that the current stream freed, e.g.
         activations. FSDP holds these buffers until the current stream waits
-        for the reduction to finish. Some buffers stay on FSDP's streams:
-        all of them with CPU offload, or with post-accumulate-grad hooks (e.g.
-        optimizer in backward) and no all-reduce; the reduce-scatter output of
-        an HSDP backward that skips the all-reduce; and with an all-reduce, the
-        copies unless they become new gradients without such hooks.
+        for the reduction to finish. After a non-last microbatch backward,
+        the current stream waits for the last reductions before the next
+        forward, which can reduce overlap with a separate reduce-scatter group.
+        Some buffers stay on FSDP's streams: all of them with CPU offload, or
+        with post-accumulate-grad hooks (e.g. optimizer in backward) and no
+        all-reduce or all-reduce hook; the reduce-scatter output of an HSDP
+        backward that skips the all-reduce; with an all-reduce or all-reduce
+        hook, the copies unless they become new gradients without such hooks;
+        and the cast buffer of a run where every parameter needs padding.
         The sharded gradients then belong to the current stream: if you free
         them on another stream, make the current stream wait on that stream
         first.

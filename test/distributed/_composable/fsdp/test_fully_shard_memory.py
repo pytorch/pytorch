@@ -471,10 +471,14 @@ class TestFullyShardMemory(FSDPTestContinuous):
             )
         if not reduce_buffers_in_current_stream:
             return
-        # Without an all-reduce, so do the temporaries: nothing is allocated on
-        # the reduce-scatter stream. A cast buffer whose gradients all need
-        # padding stays there.
-        if mesh_name == "fsdp" and not (padded and reduce_dtype == torch.bfloat16):
+        # Without an all-reduce or all-reduce hook, so do the temporaries:
+        # nothing is allocated on the reduce-scatter stream. A cast buffer whose
+        # gradients all need padding stays there.
+        if (
+            mesh_name == "fsdp"
+            and not all_reduce_hook
+            and not (padded and reduce_dtype == torch.bfloat16)
+        ):
             rs_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
             self.assertFalse(
                 any(s["stream"] == rs_stream.cuda_stream for s in segments)

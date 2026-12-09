@@ -1,3 +1,4 @@
+import contextlib
 import math
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -691,10 +692,14 @@ def foreach_reduce(
 ]:
     """
     ``unsharded_grads`` owns the references to the gradients computed by
-    autograd, so clearing the list frees the gradients. A single-rank group
-    with no all-reduce, no all-reduce hook, the default reduce-scatter input fn,
-    and no CPU offload skips the reduce-scatter buffers. It returns a list of
-    reduce-dtype gradients in place of the reduce-scatter input.
+    autograd, so clearing the list frees the gradients. The first return value
+    holds the buffers that the reduce-scatter state keeps alive until its
+    event: the reduce-scatter input, ``[input, reduce_output, *sharded_grads]``,
+    or ``[input, *held_grads]``. A single-rank group with no all-reduce, no
+    all-reduce hook, the default reduce-scatter input fn, and no CPU offload
+    skips the reduce-scatter buffers. It returns a list of the reduce-dtype
+    copies, the casts on the current stream, and the held gradients instead.
+    See Note [Reduce buffers on the current stream].
     """
 
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
@@ -719,13 +724,14 @@ def foreach_reduce(
         if predivide_factor is None and postdivide_factor is None
         else None
     )
-    has_grad_hooks = reduce_buffers_in_current_stream and any(
+    has_grad_hooks = any(
         getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", None)
         for fsdp_param in fsdp_params
     )
     # A hook can free a sharded gradient on the current stream while the comm
-    # stream still adds into it, so the returned state holds those gradients.
-    # See Note [Reduce buffers on the current stream].
+    # stream still adds into it, so the returned state holds those gradients,
+    # whatever the option's current value. See Note [Reduce buffers on the
+    # current stream].
     held_grads = (
         [
             cast(DTensor, fsdp_param.sharded_param.grad)._local_tensor
@@ -848,6 +854,8 @@ def foreach_reduce(
         # Allocate before the wait below, so the comm streams write the block
         # only after its last use on the current stream
         reduce_output = allocate_reduce_output()
+    # Any reduce output that exists here is on the current stream
+    reduce_output_on_current_stream = reduce_output is not None
     reduce_scatter_stream.wait_stream(current_stream)
     all_reduce_input = None
     all_reduce_event = None
@@ -990,13 +998,18 @@ def foreach_reduce(
                     # ensure that the D2H copy finishes before the optimizer
                     fsdp_param.grad_offload_event = post_reduce_stream.record_event()
             if not to_accumulate_grad:
-                # The new gradient views the reduce output or copies it
+                # A gradient that does not view the reduce output is a cast or
+                # padding copy, allocated on allocation_stream
+                views_reduce_output = (
+                    new_sharded_grad.untyped_storage().data_ptr()
+                    == reduce_output.untyped_storage().data_ptr()
+                )
                 fsdp_param.sharded_grad_on_current_stream = (
                     not fsdp_param.offload_to_cpu
                     and (
-                        held_by_reduce_scatter_state
-                        or held_by_all_reduce_state
-                        or reduce_output is reduce_scatter_input
+                        reduce_output_on_current_stream
+                        if views_reduce_output
+                        else copies_on_current_stream
                     )
                 )
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
@@ -1140,7 +1153,11 @@ def _copy_to_new_buffer(
     pool. The caller makes the current stream wait on ``allocation_stream``
     first. See Note [Reduce buffers on the current stream]."""
     device_handle = _get_device_handle(tensor.device.type)
-    with device_handle.stream(allocation_stream):
+    with (
+        contextlib.nullcontext()
+        if allocation_stream == device_handle.current_stream()
+        else device_handle.stream(allocation_stream)
+    ):
         new_tensor = torch.empty(
             tensor.size(), dtype=dtype or tensor.dtype, device=tensor.device
         )
