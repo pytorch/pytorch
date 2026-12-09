@@ -1300,10 +1300,13 @@ def _fits_max_compares(
     return num_indices == 1 or optimization_hint(num_indices * length) <= max_compares
 
 
-def scatter_upon_const_tensor_extra_check(m, max_indices: int = 1):
+def scatter_upon_const_tensor_extra_check(
+    m, max_indices: int = 1, max_compares: int | None = None
+):
     """Shape checks shared by the full + scatter rewrites.
 
     `max_indices` caps the indices per row along dim; aten.scatter.value keeps 1.
+    `max_compares` caps indices x row length (`_fits_max_compares`); None: no cap.
     """
     if not config.optimize_scatter_upon_const_tensor:
         return False
@@ -1320,9 +1323,13 @@ def scatter_upon_const_tensor_extra_check(m, max_indices: int = 1):
     if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
         return False
 
-    # Checked before the sizes below, so a selector this rejects adds no size guard.
+    # Checked before the sizes below, so a selector these reject adds no size guard.
     num_indices = selector_ft.size(dim)
     if not (isinstance(num_indices, int) and 1 <= num_indices <= max_indices):
+        return False
+    if max_compares is not None and not _fits_max_compares(
+        num_indices, full_shape[dim], max_compares
+    ):
         return False
 
     # With no output element along dim, nothing would check the indices: eager raises
@@ -1456,16 +1463,8 @@ def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
     deterministic = config.deterministic_mode_enabled() or config.batch_invariant
     multi_index = deterministic and src_ft.is_floating_point()
     max_indices = _MAX_SCATTER_INDICES if multi_index else 1
-    if not scatter_upon_const_tensor_extra_check(match, max_indices):
-        return False
-
-    # The shared check makes the index count an int.
-    dim = match.kwargs["dim"]
-    length = match.kwargs["shape"][dim]
-    if isinstance(length, torch.fx.Node):
-        length = length.meta["val"]
-    return _fits_max_compares(
-        selector_ft.size(dim), length, max_compares=_MAX_SCATTER_ADD_COMPARES
+    return scatter_upon_const_tensor_extra_check(
+        match, max_indices, max_compares=_MAX_SCATTER_ADD_COMPARES
     )
 
 

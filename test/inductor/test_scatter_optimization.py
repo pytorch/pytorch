@@ -484,6 +484,28 @@ class TestScatterOpt(TestCase):
                     metrics.num_matches_for_scatter_add_upon_zeros, matches
                 )
 
+        # The cap rejects before the row counts are compared, so it adds no guard:
+        # 6 index rows, then 16, reuse one graph. The top-k indices come from the
+        # graph, so k stays static with dynamic=True.
+        def topk_gather_sum(x, scores):
+            return x.gather(-1, scores.topk(8).indices).sum()
+
+        with (
+            self.subTest(case="max_compares_no_guard"),
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            torch._dynamo.reset()
+            counters.clear()
+            metrics.reset()
+            x = torch.randn(16, 2**15 + 1, device=GPU_TYPE, requires_grad=True)
+            scores = torch.randn(16, 2**15 + 1, device=GPU_TYPE)
+            compiled = torch.compile(topk_gather_sum, dynamic=True)
+            for rows in (6, 16):
+                compiled(x, scores[:rows]).backward()
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
     def test_scatter_add_nonzero_background_not_matched(self):
         def f(idx, src):
             return torch.full((64, 128), 1.0).scatter_add(-1, idx, src)
