@@ -3442,15 +3442,15 @@ def use_decompose_k_choice(
     n: _IntLike,
     k: _IntLike,
     threshold_multiple: int = 1,
-    tf32: bool = False,
+    sub_wave: bool = False,
 ) -> bool:
     from torch._inductor.virtualized import V
 
-    # The TF32 threshold only adds the decompose_k choice; dropping Triton mm
+    # The sub-wave threshold only adds the decompose_k choice; dropping Triton mm
     # (threshold_multiple > 1) keeps the regular threshold.
     threshold = config.triton.decompose_k_threshold
-    if tf32 and threshold_multiple == 1:
-        threshold = min(threshold, config.triton.decompose_k_threshold_tf32)
+    if sub_wave and threshold_multiple == 1:
+        threshold = min(threshold, config.triton.decompose_k_threshold_sub_wave)
     decompose_k_threshold = threshold * threshold_multiple
 
     return (
