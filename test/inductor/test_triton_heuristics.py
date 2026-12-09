@@ -2049,13 +2049,16 @@ class TestTritonHeuristics(TestCase):
         for x in (1, 37, 256, 1024, 4096):
             for num_load in (4, 8):
                 self.assertEqual(picked(x, 2048, num_load), (1, 2048, 4))
+
         # 10+ loads + reductions keep the contiguous config.
         self.assertEqual(picked(4096, 2048, num_load=9), (2, 1024, 8))
         self.assertEqual(picked(256, 2048, num_load=9), (2, 1024, 8))
+
         # Without a contiguous load or store, the filter drops XBLOCK=1 configs.
         self.assertEqual(
             picked(4096, 2048, num_load=8, contiguous_rdim=False), (2, 1024, 8)
         )
+
         # The low-load rule (<= 4 loads + reductions) does not need one.
         for x in (1, 4096):
             self.assertEqual(
@@ -2064,6 +2067,7 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(
             picked(4096, 4096, num_load=0, contiguous_rdim=False), (1, 4096, 8)
         )
+
         # batch_invariant and a TMA XBLOCK minimum keep the contiguous config.
         self.assertEqual(
             picked(4096, 2048, num_load=7, batch_invariant=True), (2, 1024, 8)
@@ -2072,6 +2076,7 @@ class TestTritonHeuristics(TestCase):
             picked(4096, 2048, num_load=4, tma_min_block_sizes={"XBLOCK": 4}),
             (2, 1024, 8),
         )
+
         # Longer rows with 5+ loads + reductions keep R0_BLOCK=1024.
         self.assertEqual(picked(4096, 8192, num_load=7), (1, 1024, 8))
 

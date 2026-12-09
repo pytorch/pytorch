@@ -439,21 +439,25 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 tma_min_xblock = (inductor_meta.get("tma_min_block_sizes") or {}).get(
                     "XBLOCK", 1
                 )
-                # Rows of 2048 keep it up to 9 loads + reductions: one block per row,
-                # and below 10, register_intensive is off at every batch size. They need
-                # a load or store contiguous along r, like the filter's XBLOCK=1 rule.
-                full_row = (
+
+                # Rows of 1025-2048 (size hint 2048, one R0_BLOCK=2048 block) keep
+                # sm103_config alone up to 9 loads + reductions (register_intensive stays
+                # off at every batch size). Longer rows are excluded: R0_BLOCK=4096 with
+                # 5-9 loads is up to 2x slower on GB300. Requires a contiguous r-dim so
+                # filter_reduction_configs_for_determinism's _nonpromising_xblock_1 keeps it.
+                row_fits_2048_block = (
                     rnumel == 2048
                     and loads_and_red < 10
                     and inductor_meta.get("has_loadstore_with_contiguous_rdim", True)
                 )
+
                 if (
                     _should_filter_reduction_configs(inductor_meta)
                     and not inductor_meta.get("batch_invariant")
                     and not scalar_acc_configs
                     and not configs
                     and tma_min_xblock == 1
-                    and (loads_and_red <= 4 or full_row)
+                    and (loads_and_red <= 4 or row_fits_2048_block)
                 ):
                     inner_configs = [sm103_config]
                 else:
