@@ -2024,6 +2024,13 @@ _raise_error_for_testing = False
 # to preserve precision. When False, uses fp32 (legacy behavior with precision loss).
 _use_fp64_for_unbacked_floats: bool = not is_fbcode()
 
+# Compute a 0-D CPU scalar expression with an expensive fp64 op (an optimizer's
+# `(1 - beta2 ** step) ** -0.5`) once in a C++ CPU kernel, instead of in every
+# thread of the GPU kernel that reads it. See `lowering.maybe_copy_cpu_scalar`.
+hoist_fp64_cpu_scalar_compute: bool = (
+    os.environ.get("TORCHINDUCTOR_HOIST_FP64_CPU_SCALAR_COMPUTE", "1") == "1"
+)
+
 _profile_var = os.environ.get("TORCHINDUCTOR_PROFILE", "")
 profile_bandwidth = _profile_var != ""
 profile_bandwidth_regex = "" if _profile_var == "1" else _profile_var

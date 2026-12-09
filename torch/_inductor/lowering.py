@@ -415,6 +415,17 @@ _EXPENSIVE_FP64_SCALAR_OPS: frozenset[str] = frozenset(
         "hypot",
         "fmod",
         "remainder",
+        # Special functions that Triton and the C++ backend both implement.
+        "erfcx",
+        "i0",
+        "i1",
+        "modified_bessel_i0",
+        "modified_bessel_i1",
+        "bessel_j0",
+        "bessel_j1",
+        "bessel_y0",
+        "bessel_y1",
+        "ldexp",
     )
 )
 
@@ -482,7 +493,11 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
         runs an expensive fp64 op (s ** -0.5)      -> realized on CPU, computed once
         only cheap ops (1.0 - lr * wd)             -> inlined into the GPU kernel
 
-    The expensive-op case needs the C++ CPU backend, a C++ compiler, and CUDA graphs off.
+    The expensive-op case also needs:
+    (a) `config.hoist_fp64_cpu_scalar_compute` on,
+    (b) the C++ CPU backend and a C++ compiler,
+    (c) CUDA graphs off, and
+    (d) no FX wrapper, which runs only Triton kernels.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -516,9 +531,12 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
             from .graph import GraphLowering
 
             if (
-                is_gpu(device.type)
+                config.hoist_fp64_cpu_scalar_compute
+                and is_gpu(device.type)
                 and not config.disable_cpp_codegen
                 and config.cpu_backend == "cpp"
+                # The FX wrapper (WrapperFxCodegen) launches only Triton kernels.
+                and not config.fx_wrapper
                 and isinstance(V.graph, GraphLowering)
                 # A hoisted CPU kernel passes a CPU buffer into the CUDA graph,
                 # which fails to capture or replays a stale scalar.

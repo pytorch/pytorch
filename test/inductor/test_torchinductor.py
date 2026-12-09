@@ -21137,6 +21137,59 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
         self.assertNotIn("cpp_fused", code)
 
+    @requires_gpu_and_triton
+    @parametrize("setting", ["hoist_off", "fx_wrapper"])
+    @config.patch(force_disable_caches=True)
+    def test_fp64_cpu_scalar_hoist_disabled_stays_inlined(self, setting):
+        if config.cpp_wrapper and setting == "fx_wrapper":
+            self.skipTest("the FX wrapper replaces the cpp wrapper")
+
+        # The config switch and the FX wrapper, which launches only Triton
+        # kernels, keep the fp64 pow in the GPU kernel.
+        def fn(t):
+            return t * torch.full((), t.shape[0], dtype=torch.float64) ** -0.5
+
+        patch = {
+            "hoist_off": {"hoist_fp64_cpu_scalar_compute": False},
+            "fx_wrapper": {"fx_wrapper": True},
+        }[setting]
+        x = torch.randn(64, 64, device=GPU_TYPE, dtype=torch.float32)
+        torch._inductor.metrics.generated_kernel_count = 0
+        with config.patch(patch):
+            cfn = torch.compile(fn, backend="inductor", dynamic=True, fullgraph=True)
+            self.assertEqual(cfn(x), fn(x))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+    @requires_gpu_and_triton
+    @config.patch(force_disable_caches=True)
+    def test_fp64_cpu_scalar_special_functions_hoisted_to_cpu(self):
+        # Each fp64 special function of a CPU scalar runs once in a C++ kernel,
+        # so no Triton kernel calls libdevice.
+        def fn(t, s, n):
+            special_functions = (
+                torch.special.erfcx,
+                torch.special.i0,
+                torch.special.i1,
+                torch.special.modified_bessel_i0,
+                torch.special.modified_bessel_i1,
+                torch.special.bessel_j0,
+                torch.special.bessel_j1,
+                torch.special.bessel_y0,
+                torch.special.bessel_y1,
+                lambda s: torch.ldexp(s, n),
+            )
+            return [t * special_function(s) for special_function in special_functions]
+
+        x = torch.randn(64, 64, device=GPU_TYPE, dtype=torch.float32)
+        s = torch.tensor(0.25, dtype=torch.float64)
+        n = torch.tensor(3)
+        cfn = torch.compile(fn, backend="inductor", fullgraph=True)
+        out, (code,) = run_and_get_code(cfn, x, s, n)
+        self.assertEqual(out, fn(x, s, n))
+        self.assertIn("cpp_fused", code)
+        for triton_def in code.split("def triton_")[1:]:
+            self.assertNotIn("libdevice", triton_def.split("'''", 1)[0])
+
     @requires_cuda_and_triton
     @parametrize("graph_partition", [False, True])
     @parametrize("reads_cpu_buffer", [False, True])
