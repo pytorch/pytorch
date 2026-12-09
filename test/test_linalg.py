@@ -12486,6 +12486,362 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
                       if e.device_type.name == "CUDA" and e.self_device_time_total > 0)
         self.assertGreater(kernels, 1)
 
+    @precisionOverride({torch.float: 1e-4, torch.bfloat16: 5e-2, torch.half: 5e-2})
+    @dtypes(torch.float32, torch.bfloat16, torch.half)
+    @parametrize("beta", [0.0, 1.0, 1.5])
+    @parametrize("alpha", [0.0, 1.0, -1.25])
+    @parametrize(
+        "shape",
+        [
+            (1, 8, 12, 6),
+            (4, 16, 24, 12),
+            (8, 3, 5, 7),
+            (4, 1, 8, 16),
+            (4, 8, 1, 16),
+            (4, 8, 16, 1),
+        ],
+    )
+    @parametrize("transpose_b1", [False, True])
+    @parametrize("transpose_b2", [False, True])
+    @tf32_on_and_off(0.05)
+    def test_baddbmm_out_distinct_c_and_d(
+        self, device, dtype, beta, alpha, shape, transpose_b1, transpose_b2
+    ):
+        b, m, n, k = shape
+        b1 = make_tensor(
+            (b, k, m) if transpose_b1 else (b, m, k),
+            dtype=dtype,
+            device=device,
+            low=-1,
+            high=1,
+        )
+        b2 = make_tensor(
+            (b, n, k) if transpose_b2 else (b, k, n),
+            dtype=dtype,
+            device=device,
+            low=-1,
+            high=1,
+        )
+        if transpose_b1:
+            b1 = b1.transpose(1, 2)
+        if transpose_b2:
+            b2 = b2.transpose(1, 2)
+        inp = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+        inp_before = inp.clone()
+        out = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+
+        res = torch.baddbmm(inp, b1, b2, beta=beta, alpha=alpha, out=out)
+        self.assertIs(res, out)
+        ref = beta * inp.double() + alpha * torch.bmm(b1.double(), b2.double())
+        self.assertEqual(out, ref.to(dtype), exact_dtype=False)
+        self.assertEqual(inp, inp_before)
+
+        # Out-of-place baddbmm also allocates a distinct result tensor.
+        out_oop = torch.baddbmm(inp, b1, b2, beta=beta, alpha=alpha)
+        self.assertEqual(out_oop, ref.to(dtype), exact_dtype=False)
+        self.assertEqual(inp, inp_before)
+
+    @precisionOverride({torch.float32: 1e-4, torch.bfloat16: 5e-2})
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_baddbmm_out_distinct_c_and_d_fallbacks(self, device, dtype):
+        b, m, n, k = 4, 32, 48, 16
+        b1 = make_tensor((b, m, k), dtype=dtype, device=device, low=-1, high=1)
+        b2 = make_tensor((b, k, n), dtype=dtype, device=device, low=-1, high=1)
+        bmm = torch.bmm(b1.double(), b2.double())
+
+        def check(inp, out=None, beta=0.75, alpha=1.0):
+            if out is None:
+                out = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+            res = torch.baddbmm(inp, b1, b2, beta=beta, alpha=alpha, out=out)
+            ref = (
+                alpha * bmm
+                if beta == 0.0
+                else beta * inp.double().expand(b, m, n) + alpha * bmm
+            )
+            self.assertEqual(res, ref.to(dtype), exact_dtype=False)
+
+        # Broadcasted shapes and pre-expanded views fall back safely.
+        check(make_tensor((1, m, n), dtype=dtype, device=device, low=-1, high=1))
+        check(
+            make_tensor((1, m, n), dtype=dtype, device=device, low=-1, high=1).expand(
+                b, m, n
+            )
+        )
+        check(make_tensor((m, n), dtype=dtype, device=device, low=-1, high=1))
+        check(make_tensor((b, 1, n), dtype=dtype, device=device, low=-1, high=1))
+        check(make_tensor((b, m, 1), dtype=dtype, device=device, low=-1, high=1))
+
+        # beta == 0 ignores input entirely (even with NaN/Inf).
+        nan_inp = torch.full((b, m, n), float("nan"), dtype=dtype, device=device)
+        check(nan_inp, beta=0.0)
+
+        # alpha underflowing to 0 in fp32 compute scale falls back safely.
+        check(
+            make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1),
+            beta=1.0,
+            alpha=1e-46,
+        )
+
+        # Fast-path non-default strides (non-16B offset, ::2 batch stride) and fallbacks.
+        wide_inp = make_tensor(
+            (b, m, 2 * n), dtype=dtype, device=device, low=-1, high=1
+        )
+        check(wide_inp[:, :, ::2])
+        check(wide_inp[:, :, 1 : n + 1])
+        strided_batch_inp = make_tensor(
+            (2 * b, m, n), dtype=dtype, device=device, low=-1, high=1
+        )[::2]
+        strided_batch_out = torch.full(
+            (2 * b, m, n), 7.0, dtype=dtype, device=device
+        )
+        check(strided_batch_inp, out=strided_batch_out[::2])
+        check(
+            make_tensor(
+                (b, n, m), dtype=dtype, device=device, low=-1, high=1
+            ).transpose(1, 2)
+        )
+        col_out = torch.full((b, n, m), 7.0, dtype=dtype, device=device).transpose(
+            1, 2
+        )
+        check(
+            make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1),
+            out=col_out,
+        )
+
+        # Interleaved output (stride(0) < m * stride(1)): declined by batch-disjoint guard.
+        interleaved_out = torch.full(
+            (m, b, n), 7.0, dtype=dtype, device=device
+        ).permute(1, 0, 2)
+        check(
+            make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1),
+            out=interleaved_out,
+        )
+
+        # Overlapping batch planes in output still raise via copy_ overlap check.
+        overlap_out = torch.empty((1, m, n), dtype=dtype, device=device).expand(
+            b, m, n
+        )
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            torch.baddbmm(
+                make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1),
+                b1,
+                b2,
+                beta=0.75,
+                out=overlap_out,
+            )
+
+        # In-place aliasing self == out and distinct Tensor view aliasing self.
+        aliased = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+        expected = 0.75 * aliased.double() + bmm
+        torch.baddbmm(aliased, b1, b2, beta=0.75, alpha=1.0, out=aliased)
+        self.assertEqual(aliased, expected.to(dtype), exact_dtype=False)
+
+        aliased_view = make_tensor(
+            (b, m, n), dtype=dtype, device=device, low=-1, high=1
+        )
+        expected_v = 0.75 * aliased_view.double() + bmm
+        torch.baddbmm(
+            aliased_view, b1, b2, beta=0.75, alpha=1.0, out=aliased_view.view_as(aliased_view)
+        )
+        self.assertEqual(aliased_view, expected_v.to(dtype), exact_dtype=False)
+
+        # A self that is a view of out (out[0].t()) is cloned before the copy into out,
+        # for k > 0 and k == 0.
+        for k_alias in (k, 0):
+            lhs = make_tensor((b, m, k_alias), dtype=dtype, device=device, low=-1, high=1)
+            rhs = make_tensor((b, k_alias, m), dtype=dtype, device=device, low=-1, high=1)
+            out_alias = make_tensor((b, m, m), dtype=dtype, device=device, low=-1, high=1)
+            self_alias = out_alias[0].t()
+            ref_alias = 0.75 * self_alias.double() + torch.bmm(lhs.double(), rhs.double())
+            torch.baddbmm(self_alias, lhs, rhs, beta=0.75, out=out_alias)
+            self.assertEqual(out_alias, ref_alias.to(dtype), exact_dtype=False)
+
+        # Broadcastable self resized in place via out=self (both k > 0 and k == 0).
+        for bcast_shape in ((1, m, n), (m, n)):
+            x_rs = make_tensor(bcast_shape, dtype=dtype, device=device, low=-1, high=1)
+            ref_rs = 0.75 * x_rs.double().expand(b, m, n) + bmm
+            torch.baddbmm(x_rs, b1, b2, beta=0.75, alpha=1.0, out=x_rs)
+            self.assertEqual(x_rs.shape, (b, m, n))
+            self.assertEqual(x_rs, ref_rs.to(dtype), exact_dtype=False)
+
+        # self aliasing batch2 (Newton-Schulz pattern: baddbmm(X, A, X, out=out)).
+        sq = make_tensor((b, m, m), dtype=dtype, device=device, low=-1, high=1)
+        x = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+        x_before = x.clone()
+        out_ns = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+        torch.baddbmm(x, sq, x, beta=1.5, alpha=-0.5, out=out_ns)
+        ref_ns = 1.5 * x.double() - 0.5 * torch.bmm(sq.double(), x.double())
+        self.assertEqual(out_ns, ref_ns.to(dtype), exact_dtype=False)
+        self.assertEqual(x, x_before)
+
+        # Empty reduction dimension (k == 0) with beta != 0, beta == 0, and resized out=self.
+        z1 = torch.empty((b, m, 0), dtype=dtype, device=device)
+        z2 = torch.empty((b, 0, n), dtype=dtype, device=device)
+        inp_k0 = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+        out_k0 = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+        torch.baddbmm(inp_k0, z1, z2, beta=0.5, alpha=1.0, out=out_k0)
+        self.assertEqual(out_k0, (0.5 * inp_k0.double()).to(dtype), exact_dtype=False)
+
+        out_k0_b0 = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+        torch.baddbmm(nan_inp, z1, z2, beta=0.0, alpha=1.0, out=out_k0_b0)
+        self.assertEqual(out_k0_b0, torch.zeros_like(out_k0_b0))
+
+        x_k0_rs = make_tensor((1, m, n), dtype=dtype, device=device, low=-1, high=1)
+        ref_k0_rs = (0.5 * x_k0_rs.double().expand(b, m, n)).to(dtype)
+        torch.baddbmm(x_k0_rs, z1, z2, beta=0.5, alpha=1.0, out=x_k0_rs)
+        self.assertEqual(x_k0_rs, ref_k0_rs, exact_dtype=False)
+
+    @skipCUDAIfRocm
+    @dtypes(torch.bfloat16, torch.half)
+    def test_baddbmm_out_distinct_c_and_d_is_selected(self, device, dtype):
+        from torch.profiler import profile, ProfilerActivity
+
+        b, m, n, k = 16, 128, 192, 64
+        b1 = make_tensor((b, m, k), dtype=dtype, device=device, low=-1, high=1)
+        b2 = make_tensor((b, k, n), dtype=dtype, device=device, low=-1, high=1)
+        out = torch.empty((b, m, n), dtype=dtype, device=device)
+
+        def cuda_event_names(inp, lhs=b1, rhs=b2, dst=out):
+            for _ in range(3):
+                torch.baddbmm(inp, lhs, rhs, beta=0.75, out=dst)
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                torch.baddbmm(inp, lhs, rhs, beta=0.75, out=dst)
+                torch.cuda.synchronize()
+            return [
+                e.name
+                for e in prof.events()
+                if e.device_type.name == "CUDA" and e.self_device_time_total > 0
+            ]
+
+        def has_copy_event(names):
+            return any(
+                "memcpy" in name.lower()
+                or "copy" in name.lower()
+                or "elementwise" in name.lower()
+                for name in names
+            )
+
+        contiguous = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+        padded = make_tensor((b, m, 2 * n), dtype=dtype, device=device, low=-1, high=1)[
+            :, :, :n
+        ]
+        strided_b = make_tensor(
+            (2 * b, m, n), dtype=dtype, device=device, low=-1, high=1
+        )[::2]
+        column_major = make_tensor(
+            (b, n, m), dtype=dtype, device=device, low=-1, high=1
+        ).transpose(1, 2)
+        interleaved_out = torch.empty(
+            (m, b, n), dtype=dtype, device=device
+        ).permute(1, 0, 2)
+        expanded_inp = make_tensor(
+            (1, m, n), dtype=dtype, device=device, low=-1, high=1
+        ).expand(b, m, n)
+        sq = make_tensor((b, m, m), dtype=dtype, device=device, low=-1, high=1)
+        x = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+
+        # Match copy/memcpy kernel names instead of exact kernel count so
+        # split-K cuBLASLt algorithms with a separate reduce kernel do not flake.
+        for events in (
+            cuda_event_names(contiguous),
+            cuda_event_names(padded),
+            cuda_event_names(strided_b),
+            cuda_event_names(x, lhs=sq, rhs=x),
+        ):
+            self.assertGreaterEqual(len(events), 1)
+            self.assertFalse(has_copy_event(events), f"unexpected copy kernel: {events}")
+
+        for events in (
+            cuda_event_names(column_major),
+            cuda_event_names(expanded_inp),
+            cuda_event_names(contiguous, dst=interleaved_out),
+        ):
+            self.assertTrue(has_copy_event(events), f"expected copy fallback: {events}")
+
+        # Verify fp16 compute-scale alpha underflow (1e-8 -> 0 in half) stays safe.
+        if dtype == torch.half:
+            orig_fp16_acc = torch.backends.cuda.matmul.allow_fp16_accumulation
+            try:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                out_u = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+                torch.baddbmm(contiguous, b1, b2, beta=1.0, alpha=1e-8, out=out_u)
+                self.assertEqual(out_u, contiguous, atol=5e-2, rtol=5e-2)
+            finally:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_acc
+
+    @precisionOverride({torch.float32: 1e-4, torch.bfloat16: 5e-2})
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_baddbmm_out_padded_leading_dim(self, device, dtype):
+        b, m, n, k = 4, 32, 48, 16
+        b1 = make_tensor((b, m, k), dtype=dtype, device=device, low=-1, high=1)
+        b2 = make_tensor((b, k, n), dtype=dtype, device=device, low=-1, high=1)
+        bmm = torch.bmm(b1.double(), b2.double())
+
+        wide_inp = make_tensor(
+            (b, m, 2 * n), dtype=dtype, device=device, low=-1, high=1
+        )
+        inp = wide_inp[:, :, :n]
+        expected = (0.75 * inp.double() + bmm).to(dtype)
+
+        out = torch.empty((b, m, n), dtype=dtype, device=device)
+        res = torch.baddbmm(inp, b1, b2, beta=0.75, out=out)
+        self.assertEqual(res, expected, exact_dtype=False)
+
+        wide_out = make_tensor(
+            (b, m, 2 * n), dtype=dtype, device=device, low=-1, high=1
+        )
+        untouched = wide_out[:, :, n:].clone()
+        res = torch.baddbmm(inp, b1, b2, beta=0.75, out=wide_out[:, :, :n])
+        self.assertEqual(res, expected, exact_dtype=False)
+        self.assertEqual(wide_out[:, :, n:], untouched)
+
+    @skipCUDAIfRocm
+    @precisionOverride({torch.bfloat16: 5e-2, torch.half: 1e-2})
+    @dtypes(torch.bfloat16, torch.half)
+    @parametrize("shape", [(4, 32, 64, 32), (16, 128, 256, 128)])
+    def test_baddbmm_out_distinct_c_and_d_no_less_accurate(self, device, dtype, shape):
+        b, m, n, k = shape
+        b1 = make_tensor((b, m, k), dtype=dtype, device=device, low=-1, high=1)
+        b2 = make_tensor((b, k, n), dtype=dtype, device=device, low=-1, high=1)
+        inp = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+
+        aliased = inp.clone()
+        torch.baddbmm(aliased, b1, b2, beta=1.0, out=aliased)
+
+        out = torch.full((b, m, n), 7.0, dtype=dtype, device=device)
+        torch.baddbmm(inp, b1, b2, beta=1.0, out=out)
+
+        ref = inp.double() + torch.bmm(b1.double(), b2.double())
+        err_distinct = (out.double() - ref).abs().amax()
+        err_aliased = (aliased.double() - ref).abs().amax()
+        self.assertLessEqual(err_distinct, err_aliased * 2 + 1e-6)
+        self.assertEqual(out, aliased)
+
+    @skipCUDAIfRocm
+    @dtypes(torch.float32, torch.double)
+    def test_baddbmm_out_distinct_c_and_d_not_selected_for_fp32(self, device, dtype):
+        from torch.profiler import profile, ProfilerActivity
+
+        b, m, n, k = 8, 64, 96, 32
+        b1 = make_tensor((b, m, k), dtype=dtype, device=device, low=-1, high=1)
+        b2 = make_tensor((b, k, n), dtype=dtype, device=device, low=-1, high=1)
+        inp = make_tensor((b, m, n), dtype=dtype, device=device, low=-1, high=1)
+        out = torch.empty((b, m, n), dtype=dtype, device=device)
+
+        for _ in range(3):
+            torch.baddbmm(inp, b1, b2, beta=1.0, out=out)
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            torch.baddbmm(inp, b1, b2, beta=1.0, out=out)
+            torch.cuda.synchronize()
+        kernels = sum(
+            1
+            for e in prof.events()
+            if e.device_type.name == "CUDA" and e.self_device_time_total > 0
+        )
+        self.assertGreater(kernels, 1)
+
     @dtypes(torch.half)
     def test_addmm_baddbmm_overflow(self, device, dtype):
         orig = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction

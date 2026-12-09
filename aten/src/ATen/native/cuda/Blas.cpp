@@ -287,7 +287,89 @@ static bool isInputCompliesAddmmCudaLt(
 static bool isRowMajorWithValidLeadingDim(const Tensor& t) {
   return t.dim() == 2 && t.stride(1) == 1 && t.stride(0) >= t.sizes()[1];
 }
+
+// 3D counterpart of isRowMajorWithValidLeadingDim for batched cuBLASLt.
+static bool isRowMajor3DWithValidLeadingDim(const Tensor& t) {
+  return t.dim() == 3 && t.stride(2) == 1 && t.stride(1) >= t.sizes()[2];
+}
 #endif
+
+static bool canUseBaddbmmCudaLtWithDistinctCAndD(
+    const Tensor& result,
+    const Tensor& self,
+    const Tensor& batch1,
+    const Tensor& batch2) {
+#ifdef USE_ROCM
+  // Mirrors canUseAddmmCudaLtWithDistinctCAndD: no ROCm coverage on this path.
+  return false;
+#else
+  // Uses cuBLASLt directly (mirroring addmm's distinct-C/D path), even when
+  // preferred_blas_library() is the default Cublas, because cuBLAS
+  // cublasGemmStridedBatchedEx only supports in-place C == D. Set
+  // DISABLE_ADDMM_CUDA_LT=1 to disable this path and force copy-then-bgemm.
+  if (isGloballyDisabledAddmmCudaLt(self.device())) {
+    return false;
+  }
+  if (at::cuda::tunable::getTuningContext()->IsTunableOpEnabled()) {
+    return false;
+  }
+
+  if (result.is_same(self) || self.dim() != 3 || result.dim() != 3) {
+    return false;
+  }
+  if (self.sizes() != result.sizes()) {
+    return false;
+  }
+  if (!isRowMajor3DWithValidLeadingDim(self) ||
+      !isRowMajor3DWithValidLeadingDim(result)) {
+    return false;
+  }
+
+  // Write target D must have batch-disjoint planes when batch_count > 1, and C
+  // must not use undocumented batch stride 0 (e.g. from (1, M, N).expand(B, M, N)).
+  if (result.sizes()[0] > 1 &&
+      (result.stride(0) < result.sizes()[1] * result.stride(1) ||
+       self.stride(0) == 0)) {
+    return false;
+  }
+  if (self.is_conj() || result.is_conj() || self.is_neg() || result.is_neg()) {
+    return false;
+  }
+  // Conservative: decline any shared storage between write target D and C/A/B.
+  // Note self aliasing batch1 or batch2 is safe because A, B, and C are read-only.
+  if (result.is_alias_of(self) || result.is_alias_of(batch1) ||
+      result.is_alias_of(batch2)) {
+    return false;
+  }
+
+  if (self.scalar_type() != batch1.scalar_type() ||
+      batch2.scalar_type() != batch1.scalar_type() ||
+      result.scalar_type() != batch1.scalar_type()) {
+    return false;
+  }
+  const auto scalar_type = batch1.scalar_type();
+  // Reduced precision only, matching addmm's distinct-C/D policy (see comment in
+  // canUseAddmmCudaLtWithDistinctCAndD).
+  if (scalar_type != at::ScalarType::Half &&
+      scalar_type != at::ScalarType::BFloat16) {
+    return false;
+  }
+
+  // Batch-invariant mode (allow_splitk=False) keeps C == D: there
+  // bgemm_internal_cublaslt gives M == 1 the algorithm of M > 1
+  // (lie_to_cublaslt), which distinct C/D skips.
+  const auto reduction = scalar_type == at::ScalarType::Half
+      ? at::globalContext().allowFP16ReductionCuBLAS()
+      : at::globalContext().allowBF16ReductionCuBLAS();
+  if (reduction ==
+      at::CuBLASReductionOption::DisallowReducedPrecisionDisallowSplitK) {
+    return false;
+  }
+
+  // Match addmm's m > 1, k > 1, n > 1 backstop (see bgemm_with_distinct_c_and_d).
+  return batch1.sizes()[1] > 1 && batch1.sizes()[2] > 1 && batch2.sizes()[2] > 1;
+#endif
+}
 
 static bool canUseAddmmCudaLtWithDistinctCAndD(
     Tensor& result,
@@ -765,6 +847,13 @@ Tensor& addmm_out_cuda_impl(Tensor& result, const Tensor& self, const Tensor& ma
 }
 
 const Tensor& baddbmm_out_cuda_impl(const Tensor& result, const Tensor& self, const Tensor& batch1, const Tensor& batch2, const Scalar& beta, const Scalar& alpha) {
+  auto copy_self_to_result = [&]() {
+    // Clone a self that shares result's memory (e.g. result[0].t()): the copy
+    // would overwrite it while reading it.
+    const Tensor self_safe = result.is_alias_of(self) ? self.clone() : self;
+    result.copy_(*expand_size(self_safe, result.sizes(), "baddbmm"));
+  };
+
   // handle pathological cases that blas may not like
   if (result.numel() == 0) {
     return result;
@@ -772,8 +861,73 @@ const Tensor& baddbmm_out_cuda_impl(const Tensor& result, const Tensor& self, co
     if (beta.to<c10::complex<double>>() == 0.0) {
       return result.zero_();
     } else {
+      if (!result.is_same(self)) {
+        copy_self_to_result();
+      }
       return result.mul_(beta);
     }
+  }
+
+  // Try passing distinct C (`self`) and D (`result`) to cuBLASLt to skip
+  // copying `self` into `result` (alpha == 0 excluded; see bgemm_with_distinct_c_and_d).
+  if (!result.is_same(self) && beta.toComplexDouble() != 0.0) {
+    if (alpha.toComplexDouble() != 0.0 &&
+        canUseBaddbmmCudaLtWithDistinctCAndD(result, self, batch1, batch2)) {
+      // Row-major D (M x N) is computed in column-major BLAS as
+      // D^T = batch2^T @ batch1^T (m=N, n=M, k=K).
+      IntArrayRef result_sizes = result.sizes();
+      const int64_t m = result_sizes[2];
+      const int64_t n = result_sizes[1];
+      const int64_t k = batch2.sizes()[1];
+      int64_t lda = 0, ldb = 0;
+      bool transpose_a = false, transpose_b = false;
+      auto mat_a = prepare_batch_matrix_for_cublas(
+          batch2, transpose_a, lda, /*transpose_result=*/true, m, k);
+      auto mat_b = prepare_batch_matrix_for_cublas(
+          batch1, transpose_b, ldb, /*transpose_result=*/true, k, n);
+      const int64_t num_batches = result_sizes[0];
+      const int64_t ld_c = self.stride(1);
+      const int64_t stride_c = self.stride(0);
+      const int64_t ld_d = result.stride(1);
+      const int64_t stride_d = result.stride(0);
+
+      bool distinct_c_and_d_lt_success = false;
+      AT_DISPATCH_REDUCED_FLOATING_TYPES(
+          batch1.scalar_type(), "baddbmm_cuda_lt_distinct_c_and_d", [&] {
+            using opmath_t = at::opmath_type<scalar_t>;
+            const auto transa =
+                transpose_a ? (mat_a->is_conj() ? 'c' : 't') : 'n';
+            const auto transb =
+                transpose_b ? (mat_b->is_conj() ? 'c' : 't') : 'n';
+            distinct_c_and_d_lt_success =
+                at::cuda::blas::bgemm_with_distinct_c_and_d<scalar_t>(
+                    transa,
+                    transb,
+                    m,
+                    n,
+                    k,
+                    alpha.to<opmath_t>(),
+                    mat_a->const_data_ptr<scalar_t>(),
+                    lda,
+                    mat_a->strides()[0],
+                    mat_b->const_data_ptr<scalar_t>(),
+                    ldb,
+                    mat_b->strides()[0],
+                    beta.to<opmath_t>(),
+                    self.const_data_ptr<scalar_t>(),
+                    ld_c,
+                    stride_c,
+                    result.mutable_data_ptr<scalar_t>(),
+                    ld_d,
+                    stride_d,
+                    num_batches);
+          });
+      if (distinct_c_and_d_lt_success) {
+        return result;
+      }
+    }
+
+    copy_self_to_result();
   }
 
   bool transpose_result = false;
@@ -1233,21 +1387,13 @@ Tensor& _baddbmm_out_dtype_cuda(const Tensor& self, const Tensor& batch1, const 
       self.scalar_type() == out_dtype || self.scalar_type() == batch1.dtype(),
       "self dtype must match either out_dtype or batch1 dtype");
 
-  // Check self's shape for every beta. With beta == 0 the gemm ignores out's values, so self (even NaN) is not copied.
-  auto expanded_self = expand_size(self, out.sizes(), "baddbmm");
-  if (beta.toComplexDouble() != 0.0 && !out.is_same(self)) {
-    // Clone a self that shares out's memory (e.g. out[0].t()): the copy
-    // would overwrite it while reading it.
-    if (out.is_alias_of(self)) {
-      expanded_self =
-          c10::MaybeOwned<Tensor>::owned(self.clone().expand(out.sizes()));
-    }
-    out.copy_(*expanded_self);
-  }
-
-  {
-    baddbmm_out_cuda_impl(out, out, batch1, batch2, beta, alpha);
-  }
+  // Check self's shape for every beta: baddbmm_out_cuda_impl reads self only
+  // when beta != 0.
+  expand_size(self, out.sizes(), "baddbmm");
+  // Pass `self` directly, as _addmm_dtype_out_cuda does: same-dtype fp16/bf16
+  // calls can use the distinct-C/D cuBLASLt path, and mixed-dtype calls copy
+  // self into out inside baddbmm_out_cuda_impl.
+  baddbmm_out_cuda_impl(out, self, batch1, batch2, beta, alpha);
 
   return out;
 }
