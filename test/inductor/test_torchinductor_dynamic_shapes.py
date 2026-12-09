@@ -6,8 +6,8 @@ import inspect
 import math
 import operator
 import os
-import re
 import sys
+import textwrap
 import unittest
 
 import sympy
@@ -500,21 +500,23 @@ def _record_launch_numels():
         yield launched
 
 
-@contextlib.contextmanager
-def _record_tensor_args():
-    """Record the number of tensor args of every Triton kernel launched inside the
-    block."""
-    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-
-    counts: list[int] = []
-    run = CachingAutotuner.run
-
-    def recording_run(self, *args, **kwargs):
-        counts.append(sum(isinstance(arg, torch.Tensor) for arg in args))
-        return run(self, *args, **kwargs)
-
-    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
-        yield counts
+def _dispatch_block(code: str) -> str:
+    """The first int32/int64 dispatch in the wrapper code's call(): its
+    `if ... <= ...:` line and the lines of both branches, dedented."""
+    lines = code[code.index("def call(") :].splitlines()
+    start = next(
+        i
+        for i, line in enumerate(lines)
+        if line.lstrip().startswith("if ") and "<=" in line
+    )
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    end = start + 1
+    while end < len(lines) and (
+        len(lines[end]) - len(lines[end].lstrip()) > indent
+        or lines[end].strip() == "else:"
+    ):
+        end += 1
+    return textwrap.dedent("\n".join(lines[start:end])) + "\n"
 
 
 _INT32_TEST_LIMIT = 64 * 1024
@@ -1339,32 +1341,28 @@ class TestInductorDynamic(DynamicShapesTestCase):
             x = torch.randn(64, 512, device=device)
             torch._dynamo.mark_dynamic(x, 0)
             _, (code, *_) = run_and_get_code(compiled, x)
-            num_tensor_args = {}
-            # Large and small inputs in both orders: y is allocated on every launch of
-            # the int64 kernel and on none of the int32 kernel.
+            # Large and small inputs in both orders.
             for rows in [256, 3, 256, 3]:
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
-                with _record_tensor_args() as counts:
-                    compiled(y)
-                num_tensor_args[rows] = counts
 
-        # The kernels really differ in persistence, and neither was rebuilt to write
-        # the same buffers: the int32 kernel has one tensor argument less (y).
-        self.assertIn("triton_per_", code)
-        self.assertIn("triton_red_", code)
+        # Neither kernel was rebuilt to write the same buffers. The persistent int32
+        # kernel keeps y in registers; the looped int64 kernel writes y, whose buffer
+        # is only allocated in its branch, right before its launch, and freed right
+        # after it.
         self.assertFalse(rebuilt_keeping)
-        self.assertEqual(len(num_tensor_args[3]), 1)
-        self.assertEqual(num_tensor_args[3][0] + 1, num_tensor_args[256][0])
-        # y is allocated and freed inside the int64 branch only.
-        branch = re.search(
-            r"\n( +)else:\n\1 +(buf\d+) = empty_strided_cuda\(.*?\n\1 +del \2\n",
-            code,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(branch, code)
-        self.assertNotIn(
-            f"{branch.group(2)} = empty_strided_cuda", code[: branch.start()]
+        self.assertExpectedInline(
+            _dispatch_block(code),
+            """\
+if 512*s77 <= 65536:
+    raw_stream0 = get_raw_stream(0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+else:
+    buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+    raw_stream0 = get_raw_stream(0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    del buf0
+""",
         )
 
     @onlyAccelerator
