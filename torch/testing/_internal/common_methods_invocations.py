@@ -35,9 +35,9 @@ from torch.testing._internal.common_device_type import (
     skipCPUIfNoMklSparse, toleranceOverride, tol, skipXPU, skipGPUIf, e4m3_type, e5m2_type, E4M3_MAX_POS, E5M2_MAX_POS,
 )
 from torch.testing._internal.common_cuda import (
-    PLATFORM_SUPPORTS_CUBLASLT_MNK4, PLATFORM_SUPPORTS_FLASH_ATTENTION, PLATFORM_SUPPORTS_FP8,
-    PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM53OrLater, SM80OrLater, PLATFORM_SUPPORTS_MXFP8_CAST, with_tf32_off, TEST_CUDNN,
+    PLATFORM_SUPPORTS_BF16, PLATFORM_SUPPORTS_CUBLASLT_MNK4, PLATFORM_SUPPORTS_FLASH_ATTENTION, PLATFORM_SUPPORTS_FP8,
+    PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS,
+    SM80OrLater, PLATFORM_SUPPORTS_MXFP8_CAST, with_tf32_off, TEST_CUDNN,
     _get_torch_cuda_version,
 )
 from torch.testing._internal.common_quantized import (
@@ -11049,17 +11049,98 @@ class foreach_max_sample_func(foreach_inputs_sample_func):
         return False
 
 
+class foreach_clamp_sample_func(foreach_inputs_sample_func):
+    def sample_zero_size_tensor_inputs(
+        self, opinfo, device, dtype, requires_grad, **kwargs
+    ):
+        if "num_input_tensors" in kwargs:
+            raise AssertionError("num_input_tensors should not be in kwargs")
+        _foreach_inputs_kwargs = {
+            k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()
+        }
+        _foreach_inputs_kwargs["requires_grad"] = requires_grad
+        input = sample_inputs_foreach(
+            None,
+            device,
+            dtype,
+            NUM_SIZE0_TENSORS,
+            zero_size=True,
+            **_foreach_inputs_kwargs,
+        )
+        disable_fastpath = dtype not in floating_types_and(torch.half, torch.bfloat16)
+        yield ForeachSampleInput(
+            input, min=-0.5, max=0.5, disable_fastpath=disable_fastpath
+        )
+
+    def __call__(self, opinfo, device, dtype, requires_grad, **kwargs):
+        num_input_tensors = kwargs.pop("num_input_tensors", foreach_num_tensors)
+        if not isinstance(num_input_tensors, list):
+            raise AssertionError(
+                f"Expected num_input_tensors to be a list, got {type(num_input_tensors)}"
+            )
+        _foreach_inputs_kwargs = {
+            k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()
+        }
+        _foreach_inputs_kwargs["requires_grad"] = requires_grad
+        allow_higher_dtype_scalars = kwargs.pop("allow_higher_dtype_scalars", False)
+
+        is_float = dtype in floating_types_and(torch.half, torch.bfloat16)
+        if requires_grad:
+            bounds_list: tuple[tuple[Any, Any], ...] = (
+                (-0.5, 0.5),
+                (None, 0.5),
+                (-0.5, None),
+            )
+        elif is_float:
+            bounds_list = (
+                (0.0, 0.5),
+                (1.0, -1.0),
+                (None, 0.5),
+                (0.0, None),
+                (float("nan"), 0.5),
+            )
+        else:
+            bounds_list = ((-1, 1), (None, 1), (0, None))
+            if allow_higher_dtype_scalars and dtype != torch.bool:
+                bounds_list = bounds_list + ((-0.5, 0.5),)
+
+        for num_tensors, (lo, hi), intersperse_empty_tensors in product(
+            num_input_tensors, bounds_list, (True, False)
+        ):
+            if (
+                intersperse_empty_tensors
+                and device != "cpu"
+                and num_tensors != num_input_tensors[0]
+            ):
+                continue
+            _foreach_inputs_kwargs["intersperse_empty_tensors"] = (
+                intersperse_empty_tensors
+            )
+            input = sample_inputs_foreach(
+                None,
+                device,
+                dtype,
+                num_tensors,
+                zero_size=False,
+                **_foreach_inputs_kwargs,
+            )
+            has_nan = any(isinstance(b, float) and math.isnan(b) for b in (lo, hi))
+            disable_fastpath = (not is_float) or has_nan
+            yield ForeachSampleInput(
+                input, min=lo, max=hi, disable_fastpath=disable_fastpath
+            )
+
+
 class foreach_norm_sample_func(foreach_inputs_sample_func):
     def sample_zero_size_tensor_inputs(self, opinfo, device, dtype, requires_grad, **kwargs):
         if "num_input_tensors" in kwargs:
             raise AssertionError("num_input_tensors should not be in kwargs")
         _foreach_inputs_kwargs = {k: kwargs.pop(k, v) for k, v in _foreach_inputs_default_kwargs.items()}
         _foreach_inputs_kwargs["requires_grad"] = requires_grad
-        for ord in (0, 1, 2, -1, -2, float('inf'), float('-inf')):
+        # Negative and +/-inf norms are undefined on empty tensors (same filter as __call__).
+        for ord in (0, 1, 2):
             input = sample_inputs_foreach(None, device, dtype, NUM_SIZE0_TENSORS, zero_size=True, **_foreach_inputs_kwargs)
-            disable_fastpath = True
-            if ord in (0, 1, 2, float('inf')) and dtype in floating_types_and(torch.half, torch.bfloat16):
-                disable_fastpath = False
+            disable_fastpath = dtype not in floating_types_and(torch.half, torch.bfloat16)
             yield ForeachSampleInput(input, ord=ord, disable_fastpath=disable_fastpath)
 
     def __call__(self, opinfo, device, dtype, requires_grad, **kwargs):
@@ -11889,6 +11970,31 @@ def _sample_inputs_foreach_mm(opinfo, device, dtype, requires_grad, **kwargs):
 
 foreach_other_op_db: list[ForeachFuncInfo] = [
     ForeachFuncInfo(
+        "clamp",
+        sample_inputs_func=foreach_clamp_sample_func(1, False, False),
+        dtypesIfHpu=custom_types(
+            torch.float32,
+            torch.bfloat16,
+            torch.float16,
+            torch.int64,
+            torch.int32,
+            torch.int8,
+            torch.bool,
+        ),
+        supports_autograd=True,
+        supports_inplace_autograd=True,
+        supports_forward_ad=True,
+        decorators=(
+            DecorateInfo(
+                unittest.expectedFailure,
+                "TestForeachDevice",
+                "test_autodiff",
+                device_type=("cuda", "xpu"),
+                dtypes=(torch.complex128,),
+            ),
+        ),
+    ),
+    ForeachFuncInfo(
         "lerp",
         sample_inputs_func=foreach_inputs_sample_func(3, True, True),
         dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
@@ -12378,11 +12484,11 @@ op_db: list[OpInfo] = [
                                     device_type='cuda', dtypes=[torch.cdouble],
                                     active_if=IS_WINDOWS),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestBwdGradients', 'test_fn_grad',
-                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS),
+                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS and not TEST_WITH_ROCM),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestBwdGradients', 'test_method_grad',
-                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS),
+                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS and not TEST_WITH_ROCM),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestBwdGradients', 'test_inplace_grad',
-                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS),
+                                    dtypes=[torch.cdouble], active_if=IS_WINDOWS and not TEST_WITH_ROCM),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestFwdGradients', 'test_forward_mode_AD',
                                     dtypes=[torch.cdouble], active_if=IS_WINDOWS),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestFwdGradients', 'test_inplace_forward_mode_AD',
@@ -12896,7 +13002,7 @@ op_db: list[OpInfo] = [
            dtypes=all_types_and_complex_and(torch.bfloat16, torch.float16),
            dtypesIfCUDA=floating_and_complex_types_and(torch.float16,
                                                        *[torch.bfloat16]
-                                                       if SM53OrLater or TEST_WITH_ROCM else []),
+                                                       if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS else []),
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
            dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.uint8, torch.int8, torch.bfloat16),
            backward_dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.bfloat16),
@@ -12932,7 +13038,7 @@ op_db: list[OpInfo] = [
            skips=(
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes',
-                            device_type='cuda', active_if=not SM53OrLater),
+                            device_type='cuda', active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                # addbmm does not correctly warn when resizing out= inputs
                DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning'),
                # https://github.com/pytorch/pytorch/issues/55907
@@ -12942,7 +13048,8 @@ op_db: list[OpInfo] = [
            dtypesIfCUDA=floating_types_and(torch.float16, torch.complex64, torch.complex128,
                                            torch.bfloat16),
            backward_dtypesIfCUDA=floating_types_and(torch.float16,
-                                                    *[torch.bfloat16] if SM53OrLater or TEST_WITH_ROCM else [],
+                                                    *[torch.bfloat16]
+                                                    if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS else [],
                                                     torch.complex64, torch.complex128),
            # Runs very slowly on slow gradcheck - alternatively reduce input sizes
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
@@ -13025,7 +13132,7 @@ op_db: list[OpInfo] = [
            dtypes=all_types_and_complex_and(torch.float16, torch.bfloat16),
            dtypesIfCUDA=floating_and_complex_types_and(torch.float16,
                                                        *[torch.bfloat16]
-                                                       if SM53OrLater or TEST_WITH_ROCM else []),
+                                                       if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS else []),
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
            dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.uint8, torch.int8, torch.bfloat16),
            backward_dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.bfloat16),
@@ -13036,7 +13143,7 @@ op_db: list[OpInfo] = [
            skips=(
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes',
-                            device_type='cuda', active_if=not SM53OrLater),
+                            device_type='cuda', active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-5, rtol=1e-5)}),
                             "TestCommon", "test_out"),
            ),
@@ -14332,7 +14439,8 @@ op_db: list[OpInfo] = [
            skips=(
                # Reduced-precision sampled_addmm needs CC >= 5.3 (cuSPARSE SDDMM);
                # skip the dtype check on older CUDA arches that have no CI runner.
-               DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes', device_type='cuda', active_if=not SM53OrLater),
+               DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes', device_type='cuda',
+                            active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                # NotImplementedError: Tensors of type SparseCsrTensorImpl do not have is_contiguous
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_noncontiguous_samples'),
                # RuntimeError: Sparse CSR tensors do not have strides.
@@ -14951,7 +15059,7 @@ op_db: list[OpInfo] = [
            dtypes=all_types_and_complex_and(torch.float16, torch.bfloat16),
            dtypesIfCUDA=floating_and_complex_types_and(torch.float16,
                                                        *[torch.bfloat16]
-                                                       if SM53OrLater or TEST_WITH_ROCM or TEST_XPU else []),
+                                                       if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS or TEST_XPU else []),
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
            backward_dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.bfloat16),
            assert_autodiffed=True,
@@ -14965,7 +15073,7 @@ op_db: list[OpInfo] = [
            decorators=[
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes',
-                            device_type=('cuda', 'xpu'), active_if=not SM53OrLater),
+                            device_type=('cuda', 'xpu'), active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                # ROCm intermittently fails the test with standard atol/rtol
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
                             'TestCommon', 'test_noncontiguous_samples', device_type=('cuda', 'xpu'),
@@ -17327,7 +17435,7 @@ op_db: list[OpInfo] = [
            sample_inputs_func=sample_inputs_bilinear,
            dtypes=all_types_and(torch.float16, torch.bfloat16),
            dtypesIfCUDA=floating_types_and(torch.float16,
-                                           *[torch.bfloat16] if SM53OrLater or TEST_WITH_ROCM else []),
+                                           *[torch.bfloat16] if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS else []),
            dtypesIfXPU=floating_types_and(torch.bfloat16, torch.float16, torch.uint8, torch.int8),
            backward_dtypesIfXPU=floating_types_and(torch.float16, torch.bfloat16),
            decorators=(
@@ -17337,7 +17445,7 @@ op_db: list[OpInfo] = [
            skips=(
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes',
-                            device_type=('cuda', 'xpu'), active_if=not SM53OrLater),
+                            device_type=('cuda', 'xpu'), active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                DecorateInfo(unittest.skip("Skipped!"), 'TestNNCOpInfo', 'test_nnc_correctness', dtypes=(torch.bfloat16,)),
                # https://github.com/pytorch/pytorch/issues/159150
                DecorateInfo(unittest.skip, "TestCommon", "test_fake_crossref_backward_amp", device_type="cuda", dtypes=(torch.float32,), active_if=IS_LINUX or TEST_WITH_ROCM or TEST_WITH_TORCHINDUCTOR),
@@ -17644,7 +17752,7 @@ op_db: list[OpInfo] = [
             DecorateInfo(unittest.skip('This is '), 'TestInductorOpInfo', 'test_comprehensive'),
             # skip for sm < 80
             DecorateInfo(unittest.skip("Skipped!"), 'TestSchemaCheckModeOpInfo', 'test_schema_correctness',
-                         device_type='cuda', dtypes=(torch.bfloat16,), active_if=not SM80OrLater),
+                         device_type='cuda', dtypes=(torch.bfloat16,), active_if=not PLATFORM_SUPPORTS_BF16),
             # FIXME
             DecorateInfo(unittest.skip('test_cow_input does not work with efficient attention on ROCM'),
                          'TestCompositeCompliance', 'test_cow_input',
@@ -17663,7 +17771,7 @@ op_db: list[OpInfo] = [
         sample_inputs_func=sample_inputs_flash_attention_forward,
         dtypes=empty_types(),
         dtypesIfCUDA=custom_types(torch.float16)
-        if not SM80OrLater
+        if not PLATFORM_SUPPORTS_BF16
         else custom_types(torch.float16, torch.bfloat16),
         dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
         supports_out=False,
@@ -17707,7 +17815,7 @@ op_db: list[OpInfo] = [
         sample_inputs_func=sample_inputs_efficient_attention_forward,
         dtypes=empty_types(),
         dtypesIfCUDA=custom_types(torch.float16, torch.float32)
-        if not SM80OrLater
+        if not PLATFORM_SUPPORTS_BF16
         else custom_types(torch.float16, torch.float32, torch.bfloat16),
         supports_out=False,
         has_nondeterministic_output=True,
@@ -18916,7 +19024,7 @@ op_db: list[OpInfo] = [
            dtypes=all_types_and_complex_and(torch.bfloat16, torch.float16),
            dtypesIfCUDA=floating_and_complex_types_and(torch.float16,
                                                        *[torch.bfloat16]
-                                                       if SM53OrLater or TEST_WITH_ROCM else []),
+                                                       if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS else []),
            dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.uint8, torch.int8, torch.bfloat16),
            backward_dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.bfloat16),
            assert_autodiffed=True,
@@ -18929,7 +19037,8 @@ op_db: list[OpInfo] = [
            check_batched_forward_grad=False,
            decorators=(
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
-               DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes', device_type='cuda', active_if=not SM53OrLater),
+               DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes', device_type='cuda',
+                            active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                DecorateInfo(toleranceOverride({torch.complex64: tol(atol=1e-05, rtol=1.2e-03)}),
                             'TestMathBits', 'test_conj_view'),
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-05, rtol=1.2e-03)}),
@@ -19839,14 +19948,6 @@ op_db: list[OpInfo] = [
            supports_forward_ad=True,
            supports_fwgrad_bwgrad=True,
            assert_jit_shape_analysis=True,
-           skips=(
-               # AssertionError: RuntimeError not raised : Expected RuntimeError when calling with
-               # input.device=mps:0 and out.device=cpu.
-               DecorateInfo(
-                   unittest.expectedFailure, 'TestCommon', 'test_out',
-                   device_type='mps', dtypes=(torch.float32,)
-               ),
-           ),
            gradcheck_nondet_tol=GRADCHECK_NONDET_TOL),
     OpInfo('index_add',
            dtypes=all_types_and_complex_and(torch.bool, torch.float16, torch.bfloat16, torch.chalf),
@@ -20890,12 +20991,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
            skips=(
                # JIT tests don't work with Tensor keyword arguments
                DecorateInfo(unittest.skip("Expected failure!"), 'TestJit', 'test_variant_consistency_jit'),
-               # AssertionError: RuntimeError not raised : Expected RuntimeError when calling with
-               # input.device=mps:0 and out.device=cpu.
-               DecorateInfo(
-                   unittest.expectedFailure, 'TestCommon', 'test_out',
-                   device_type='mps', dtypes=(torch.float32,)
-               ),
            )),
     OpInfo('searchsorted',
            dtypes=all_types_and(torch.bfloat16, torch.float16),
@@ -20907,9 +21002,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                # JIT tests don't work with Tensor keyword arguments
                # https://github.com/pytorch/pytorch/issues/58507
                DecorateInfo(unittest.skip("Expected failure!"), 'TestJit', 'test_variant_consistency_jit'),
-               # AssertionError: RuntimeError not raised : Expected RuntimeError when calling with
-               # input.device=mps:0 and out.device=cpu.
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', device_type='mps'),
            )),
     OpInfo('cat',
            ref=_cat_np,
@@ -22342,6 +22434,11 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                          "test_noncontiguous_samples", device_type="mps"),
             DecorateInfo(unittest.expectedFailure, "TestCommon",
                          "test_variant_consistency_eager", device_type="mps"),
+            # The clang-cl CPU kernel does not fuse the coordinate unnormalize into an FMA
+            # (GCC and the GPU kernel do), so one coordinate differs by 1 ulp; bicubic on the
+            # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
+            DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-2, rtol=1e-3)}), "TestCommon",
+                         "test_compare_cpu", device_type="cuda", active_if=IS_WINDOWS and TEST_WITH_ROCM),
        )),
     # TODO: delete this OpInfo once we add meta support for grid_sampler_3d
     OpInfo(
