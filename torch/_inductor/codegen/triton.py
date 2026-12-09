@@ -8132,9 +8132,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # divisor, and `factor` such blocks. When no block can meet it (powers
         # of two, multiples of max_tile, small sizes), keep the header
         # unchanged instead of emitting a condition that is never true.
-        # Larger tiles already give each thread several loads per iteration
-        # (more than 4 elements per thread at 8 warps), and unrolling them as
-        # well raised register use and compile time.
+        # Larger tiles already load more data per thread in each iteration;
+        # unrolling them as well tripled the compile time of log_softmax over
+        # large vocabularies without a speedup.
         max_tile = 1024
         lowbit = numel & -numel
         if lowbit >= max_tile or numel < factor * 2 * lowbit:
