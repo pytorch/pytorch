@@ -712,15 +712,20 @@ class ConditionalMultiKernel(MultiKernelBase):
 
     @property
     def removed_buffers(self):
-        # Buffers not allocated before the `if`: those that the first choice does not
-        # store to memory.
+        # The wrapper's memory planning reads this, as for any kernel, to skip
+        # allocating and freeing these buffers outside the launch. It plans as if the
+        # first choice were the only kernel, so these are the buffers the first choice
+        # does not store to memory. A later choice that stores one of them allocates
+        # it in its branch (branch_buffers), so they are the first choice's, not those
+        # every choice removes as in MultiKernelBase.
         return self.kernels[0].removed_buffers
 
     @property
     def inplaced_to_remove(self):
-        # In-place outputs that the first choice does not store to memory. A later
-        # choice can still store one of them: its storage is the input's, which the
-        # wrapper allocates before the `if` either way.
+        # Like removed_buffers, for the planning of in-place outputs: those that the
+        # first choice does not store to memory. A later choice can still store one
+        # of them: its storage is the input's, which the wrapper allocates before the
+        # `if` either way.
         return self.kernels[0].inplaced_to_remove
 
     @property
