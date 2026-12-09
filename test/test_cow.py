@@ -9,6 +9,7 @@ from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     expectedFailureXPU,
     instantiate_device_type_tests,
+    skipCUDAIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -119,6 +120,7 @@ class TestCOWDevice(TestCase):
             self.assertEqual(x, torch.full_like(x, 2))
             self.assertEqual(y, torch.full_like(y, 3))
 
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     def test_readonly_sharing(self, device, captured):
         if captured and not _has_graph_support(device):
@@ -187,6 +189,7 @@ class TestCOWDevice(TestCase):
         self.assertEqual(z, x)
         self.assertEqual(y, torch.full_like(y, 2))
 
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     @parametrize(
         "lazy_read",
@@ -220,6 +223,7 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(out, inp if lazy_read else inp * 2)
                 self.assertEqual(y, inp + 1)
 
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     @parametrize("read_before_clone", [False, True])
     @parametrize(
@@ -296,6 +300,7 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(x, inp + (3 if pointer else 5))
                 self.assertEqual(y, inp + 1)
 
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6411
     @parametrize("captured", [False, True])
     @parametrize("steal", [False, True])
@@ -342,6 +347,7 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(second, inp * 3)
                 self.assertEqual(y, inp + 1 if steal else torch.full_like(inp, 99))
 
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     def test_completed_references_allow_chained_clones(self, device, captured):
         if captured and not _has_graph_support(device):
