@@ -6667,7 +6667,7 @@ def _has_row_reduction(epilogue: ir.ReductionEpilogue) -> bool:
 
 
 def _order_reduction_epilogue_candidates(
-    choice_timings: list[tuple[ir.ChoiceCaller, float]],
+    choice_timings: Sequence[tuple[ir.ChoiceCaller, float]],
     n: sympy.Expr,
     hosts: Callable[[ir.ChoiceCaller], bool],
     tie: float = 0.15,
@@ -6689,7 +6689,7 @@ def _order_reduction_epilogue_candidates(
     if not hosting_any or not isinstance(
         hosting_any[0][0], ir.TritonTemplateCallerBase
     ):
-        return choice_timings, None
+        return list(choice_timings), None
     hosting: list[tuple[ir.TritonTemplateCallerBase, float]] = [
         (choice, ms)
         for choice, ms in hosting_any
@@ -6704,13 +6704,13 @@ def _order_reduction_epilogue_candidates(
 
     best, best_ms = hosting[0]
     if in_tile(best):
-        return choice_timings, None
+        return list(choice_timings), None
     first = next(
         (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
         None,
     )
     if first is None:
-        return choice_timings, None
+        return list(choice_timings), None
     return sorted(choice_timings, key=lambda item: item[0] is not first), first
 
 
