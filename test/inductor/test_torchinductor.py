@@ -19388,6 +19388,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         a[0, 1] = float("nan")
         a[0, 2] = float("-inf")
         a[0, 3] = float("inf")
+        # Signaling, negative and custom-payload NaNs: bit moves must keep them.
+        bf16_nans = torch.tensor([0x7F81, 0xFFC1, 0x7FFF, 0x7FC1], dtype=torch.int32)
+        a.view(torch.int16)[0, 4:8] = bf16_nans.to(torch.int16)
+        h = torch.randn(16, 64, device=self.device, dtype=torch.float16)
+        fp16_nans = torch.tensor([0x7C01, 0xFC01, 0x7FFF, 0x7E01], dtype=torch.int32)
+        h.view(torch.int16)[0, 4:8] = fp16_nans.to(torch.int16)
+        # int32 words that hold a's bf16 NaN payloads.
+        p_nans = a[:, 2:34].contiguous().view(torch.int32)
         b = torch.randn(16, 64, device=self.device, dtype=torch.bfloat16)
         b[0, 0] = -0.0
         p = torch.randint(
@@ -19443,6 +19451,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 "noncontig_slice",
                 lambda x: x[:, 2:].view(torch.int32) ^ 1,
                 (a,),
+            ),
+            (
+                "fp16_noncontig_slice",
+                lambda x: x[:, 2:].view(torch.int32) ^ 1,
+                (h,),
+            ),
+            (
+                "i32_to_bf16_to_i16",
+                lambda q: (q ^ 1).view(torch.bfloat16).view(torch.int16) ^ 1,
+                (p_nans,),
             ),
         ]
         for name, fn, args in cases:

@@ -1408,7 +1408,7 @@ def _maybe_lower_differing_bitwidth_bitcast(
         factor = dst_bits // src_bits
         if not V.graph.sizevars.statically_known_multiple_of(x_size[-1], factor):
             return None
-        # Avoid unrolling heavy producers or multi-input 8-bit lane packs.
+        # Skip heavy producers. A multi-input 8-bit lane pack runs no faster fused.
         if producer.has_large_inner_fn() or (src_bits == 8 and x.num_reads() > 1):
             return None
         read_limit = (
@@ -1418,6 +1418,10 @@ def _maybe_lower_differing_bitwidth_bitcast(
         )
         if x.num_reads() * factor > read_limit:
             return None
+
+        # TODO: a producer with other users is computed a second time here. On GB300 that
+        # ranged from 1.32x faster to 1.18x slower than the copy path, by dtype and shape.
+        # Add a gate once more shapes are measured.
         out_size = [*x_size[:-1], FloorDiv(x_size[-1], factor)]
         loader = x.make_loader()
         lane_mask = (1 << src_bits) - 1
@@ -1453,8 +1457,10 @@ def _maybe_lower_differing_bitwidth_bitcast(
             ranges=out_size,
         )
 
-    # Unpacking to 8-bit lanes over a realized non-contiguous slice forces
-    # per-byte modular division on non-power-of-two widths; keep the copy path.
+    # A fused 8-bit unpack of a realized non-contiguous slice (e.g. q[:, 4:]) runs up to
+    # 1.4x slower than the copy path when the output's last dim is not a multiple of 1024.
+    # TODO: fuse when it is a multiple of 1024 (1.03-1.23x faster on GB300) once other
+    # GPUs are measured.
     if dst_bits == 8 and ir.is_storage_and_layout(x.data):
         return None
 
