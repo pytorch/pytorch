@@ -674,10 +674,10 @@ class ContinueExecutionCache:
                 if target.opcode != original.opcode:
                     raise AssertionError(
                         f"Opcode mismatch: target has {target.opcode}, "
-                        f"new_target has {original.opcode}"
+                        f"original has {original.opcode}"
                     )
                 if original.offset is None:
-                    raise AssertionError("new_target.offset must not be None")
+                    raise AssertionError("original.offset must not be None")
                 return original.offset
             # An offset in the added prefix has no corresponding original instruction.
             return -1
@@ -708,7 +708,7 @@ class ContinueExecutionCache:
                 # pyrefly: ignore [implicit-any]
             ] = {}
 
-            def remap_block_offsets(instructions: list[Instruction]) -> None:
+            def remap_block_offsets() -> None:
                 # NOTE: each prefix block generates exactly one PUSH_EXC_INFO,
                 # so we can tell which block a prefix PUSH_EXC_INFO belongs to,
                 # by counting. Then we can use meta.prefix_block_target_offset_remap
@@ -755,7 +755,7 @@ class ContinueExecutionCache:
                 for orig, cur in zip(orig_targets, targets):
                     block_target_offset_remap[cur.offset] = orig[1].offset
 
-            remap_block_offsets(instructions)
+            remap_block_offsets()
 
         # if offset_key or offset is not in setup_fn_target_offsets, it is an error
         # that needs to be fixed

@@ -67,11 +67,12 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
     def test_resume_offset_lookup_does_not_assemble(self):
         def fn(x):
             with torch.no_grad():
-                x = x + 1
+                a = x + 1
                 torch._dynamo.graph_break()
-                x = x * 2
+                b = x * 2
                 torch._dynamo.graph_break()
-                return x - 3
+                c = x - 3
+            return a, b, c
 
         x = torch.ones(2, requires_grad=True)
         counter = torch._dynamo.testing.CompileCounter()
@@ -83,7 +84,10 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
             actual = torch.compile(fn, backend=counter)(x)
 
         self.assertEqual(actual, fn(x))
-        self.assertFalse(actual.requires_grad)
+        # Each segment uses the grad-enabled input, so a resume function that
+        # loses no_grad would return a tensor that requires grad.
+        self.assertEqual([t.requires_grad for t in actual], [False, False, False])
+        self.assertTrue(torch.is_grad_enabled())
         self.assertEqual(counter.frame_count, 3)
         # Only the two resume functions should need bytecode assembly.
         self.assertEqual(transform.call_count, 2)
