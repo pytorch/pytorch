@@ -90,6 +90,7 @@ from .schemas import (
     FlatFn,
     FxValue,
     MutationType,
+    PlainTensorMeta,
     SubclassMeta,
     ViewAndMutationMeta,
 )
@@ -2181,13 +2182,24 @@ def _categorize_saved_tensors_for_backward(
     fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]
     num_fw_outs_saved_for_bw = len(fw_outs_saved_for_bw)
 
-    # Inputs the backward writes back to with copy_. Their forward graph index
-    # is their index in the runtime args, which don't include effect tokens.
-    num_tokens = len(fw_metadata.tokens)
-    input_idx = {
-        n.name: i - num_tokens
-        for i, n in enumerate(fw_module.graph.find_nodes(op="placeholder"))
-    }
+    # Forward graph inputs mapped to their index in CompiledFunction.forward's
+    # args. The graph's inputs start with the effect tokens, which aren't in
+    # the args. With tensor-subclass inputs the graph's inputs are unwrapped,
+    # and only the plain tensor inputs have an arg of their own.
+    placeholders = fw_module.graph.find_nodes(op="placeholder")
+    placeholders = placeholders[len(fw_metadata.tokens) :]
+    if inner_meta is fw_metadata:
+        input_idx = {n.name: i for i, n in enumerate(placeholders)}
+    else:
+        arg_idx = {
+            m.unwrapped_idx: i
+            for i, m in enumerate(fw_metadata.subclass_inp_meta)
+            if isinstance(m, PlainTensorMeta)
+        }
+        input_idx = {
+            n.name: arg_idx[i] for i, n in enumerate(placeholders) if i in arg_idx
+        }
+    # Inputs the backward writes back to with copy_.
     bw_copy_dsts = {
         n.args[0].name
         for n in bw_module.graph.find_nodes(
@@ -2206,7 +2218,7 @@ def _categorize_saved_tensors_for_backward(
             num_opaque_objects_saved_for_bw += 1
         elif isinstance(node, torch.fx.Node) and "val" in getattr(node, "meta", {}):
             if is_fake_tensor(node.meta["val"]):
-                if node.op == "placeholder" and node.name in bw_copy_dsts:
+                if node.name in bw_copy_dsts and node.name in input_idx:
                     saved_tensor_inputs_mutated_in_bw[
                         len(saved_tensor_is_graph_input)
                     ] = input_idx[node.name]

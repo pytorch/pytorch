@@ -522,9 +522,12 @@ class ViewAndMutationMeta:
 
     # Whether each saved tensor is also a graph input.
     saved_tensor_is_graph_input: list[bool] = field(default_factory=list)
-    # Saved tensors that are graph inputs the backward writes to, mapped to the
-    # index of that input. The forward saves the caller's tensor for these,
-    # because under cudagraphs the compiled forward returns a static copy.
+    # For each saved tensor (by its position among the saved tensors) that is a
+    # graph input the backward writes to, the index of that input in
+    # CompiledFunction.forward's args (deduplicated, without effect tokens, with
+    # tensor subclasses still wrapped). The forward saves the caller's tensor
+    # for these, because under cudagraphs the compiled forward returns a static
+    # copy.
     saved_tensor_inputs_mutated_in_bw: dict[int, int] = field(default_factory=dict)
     # The grad_enabled mutation that will be emitted in the runtime_wrapper epilogue
     # NOTE: AOTAutograd will assume that the ambient `is_grad_enabled` is the grad mode
