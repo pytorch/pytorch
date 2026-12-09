@@ -33,6 +33,12 @@ register_artifact(
     "cudagraphs",
     "Logs information from wrapping inductor generated code with cudagraphs.",
 )
+register_artifact(
+    "breakable_cuda_graphs",
+    "Logs torch.cuda.breakable_graph capture steps. Enables GPU tracing for the "
+    "rest of the process.",
+    off_by_default=True,
+)
 
 register_log("dynamic", DYNAMIC)
 register_log("torch", "torch")

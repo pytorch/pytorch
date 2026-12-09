@@ -1,0 +1,1389 @@
+# Owner(s): ["module: cuda graphs"]
+
+import contextvars
+import functools
+import gc
+import logging
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import unittest
+import warnings
+import weakref
+from unittest.mock import MagicMock, Mock, patch
+
+import torch
+from torch.cuda import (
+    breakable_graph,
+    breakable_graphs,
+    BreakableCUDAGraph,
+    force_no_graph,
+    is_in_breakable_graph,
+    no_graph,
+)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TEST_CUDA_GRAPH,
+    TestCase,
+)
+from torch.testing._internal.two_tensor import TwoTensor
+
+
+class TestBreakableGraphAPI(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_exports(self):
+        for name in breakable_graphs.__all__:
+            self.assertIn(name, torch.cuda.__all__)
+            self.assertIs(getattr(torch.cuda, name), getattr(breakable_graphs, name))
+
+    def test_no_graph_outside_capture(self):
+        @no_graph
+        def double(x):
+            x.mul_(2)
+
+        x = torch.ones(2)
+        self.assertIsNone(double(x))
+        self.assertEqual(x, torch.full_like(x, 2))
+        self.assertEqual(double.__name__, "double")
+        self.assertFalse(is_in_breakable_graph())
+        force_no_graph()
+
+        @no_graph
+        def identity(x):
+            return x
+
+        with self.assertRaisesRegex(TypeError, "identity.*must return None"):
+            identity(x)
+
+    def test_disabled_decorator(self):
+        def fn(x):
+            return x
+
+        self.assertIs(no_graph(enabled=False)(fn), fn)
+
+    @parametrize("inherit", [False, True])
+    def test_capture_state_is_context_local(self, inherit):
+        ctx = breakable_graph(BreakableCUDAGraph())
+        token = breakable_graphs._current_breakable_graph_ctx.set(ctx)
+        ctx._token = token  # Mark active, as __enter__ does.
+        states = []
+        try:
+            active = is_in_breakable_graph
+            context = contextvars.copy_context() if inherit else contextvars.Context()
+            thread = threading.Thread(
+                target=context.run, args=(lambda: states.append(active()),)
+            )
+            thread.start()
+            thread.join()
+            self.assertTrue(is_in_breakable_graph())
+            self.assertEqual(states, [inherit])
+        finally:
+            breakable_graphs._current_breakable_graph_ctx.reset(token)
+
+    def test_invalid_on_capture(self):
+        with self.assertRaisesRegex(TypeError, "on_capture.*must be callable"):
+            no_graph(on_capture=1)
+
+    def test_replay_and_pool_require_capture(self):
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, r"replay\(\) without a preceding"):
+            graph.replay()
+        with self.assertRaisesRegex(RuntimeError, r"pool\(\) without a preceding"):
+            graph.pool()
+        graph.reset()
+
+    @parametrize("unjoined", [False, True])
+    def test_capture_error_attribution(self, unjoined):
+        graph = BreakableCUDAGraph()
+        ctx = breakable_graph(graph)
+        error = torch.AcceleratorError("unrelated failure")
+        error.error_code = 904 if unjoined else 1
+        ctx._graph_ctx = Mock()
+        ctx._graph_ctx.__exit__ = Mock(side_effect=error)
+        ctx._current_graph = Mock()
+        expected = "side stream was not joined" if unjoined else "^unrelated failure$"
+        with self.assertRaisesRegex(RuntimeError, expected):
+            ctx._end_segment()
+        self.assertIsNone(ctx._graph_ctx)
+        # A segment whose capture failed is not added to the sequence.
+        self.assertEqual(graph._segments, [])
+
+    def test_initial_capture_failure(self):
+        graph = BreakableCUDAGraph()
+        stream = Mock(spec=torch.cuda.Stream, device=torch.device("cuda"))
+        ctx = breakable_graph(graph, pool=object(), stream=stream)
+        graph_ctx = Mock()
+        graph_ctx.__enter__ = Mock(side_effect=RuntimeError("failed entry"))
+        stream_ctx = MagicMock()
+        with (
+            patch.object(torch.cuda, "CUDAGraph"),
+            patch.object(torch.cuda, "graph", return_value=graph_ctx),
+            patch.object(torch.cuda, "stream", return_value=stream_ctx),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed entry"):
+                with ctx:
+                    pass
+        self.assertIsNone(ctx._graph_ctx)
+        self.assertFalse(is_in_breakable_graph())
+        # __exit__ does not run when __enter__ raises; entry undoes its own setup.
+        stream_ctx.__enter__.assert_called_once()
+        stream_ctx.__exit__.assert_called_once()
+        self.assertEqual(graph._segments, [])
+        self.assertEqual(breakable_graphs._active_captures, set())
+
+    def test_cleanup_failure_policy(self):
+        ctx = breakable_graph(BreakableCUDAGraph())
+        ctx._graph_ctx = Mock()
+        ctx._graph_ctx.__exit__ = Mock(side_effect=RuntimeError("cleanup"))
+        # An Exception from cleanup becomes a note on the original exception.
+        original = ValueError("original")
+        ctx.__exit__(ValueError, original, None)
+        self.assertEqual(
+            original.__notes__,
+            ["breakable_graph cleanup also failed: RuntimeError('cleanup')"],
+        )
+        ctx._graph_ctx = Mock()
+        ctx._graph_ctx.__exit__ = Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            ctx.__exit__(ValueError, ValueError("original"), None)
+
+    def test_debug_fork_tracking(self):
+        ctx = breakable_graph(BreakableCUDAGraph())
+        ctx._capture_stream_id = 1
+        token = breakable_graphs._current_breakable_graph_ctx.set(ctx)
+        ctx._token = token  # Mark active, as __enter__ does.
+        try:
+            with patch.object(ctx, "_debug_log", Mock()):
+                breakable_graphs._on_event_record(10, 1)
+                breakable_graphs._on_event_wait(10, 2)
+                breakable_graphs._on_event_wait(10, 3)
+                self.assertEqual(ctx._forked_stream_ids, {2, 3})
+                breakable_graphs._on_event_record(11, 2)
+                breakable_graphs._on_event_wait(11, 1)
+                self.assertEqual(ctx._forked_stream_ids, {3})
+                breakable_graphs._on_event_record(12, 1)
+                breakable_graphs._on_event_wait(12, 2)
+                self.assertEqual(ctx._forked_stream_ids, {2, 3})
+        finally:
+            breakable_graphs._current_breakable_graph_ctx.reset(token)
+
+
+@unittest.skipIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs")
+class TestBreakableCUDAGraph(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def assertNotCapturing(self):
+        # A failed capture would leave the capture stream, not the ambient one,
+        # capturing.
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def warmup(self, fn):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                fn()
+        torch.cuda.current_stream().wait_stream(stream)
+
+    def test_no_breaks(self, device):
+        x = torch.ones(8, device=device)
+        out = torch.empty_like(x)
+
+        def fn():
+            out.copy_(x * 2 + 1)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            fn()
+        self.assertEqual(len(graph._segments), 1)
+        self.assertIsInstance(graph._segments[0], torch.cuda.CUDAGraph)
+        x.fill_(3)
+        graph.replay()
+        self.assertEqual(out, x * 2 + 1)
+
+    @parametrize("position", [0, 1, 2])
+    @parametrize("enabled", [False, True])
+    def test_eager_break_placement(self, device, position, enabled):
+        x = torch.ones(8, device=device)
+        out = torch.empty_like(x)
+
+        @no_graph(enabled=enabled)
+        def eager():
+            out.add_(3)
+
+        def fn():
+            out.copy_(x)
+            for i in range(3):
+                if i == position:
+                    eager()
+                else:
+                    out.mul_(2)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            fn()
+        self.assertEqual(len(graph._segments), 3 if enabled else 1)
+        x.fill_(5)
+        graph.replay()
+        expected = torch.full_like(x, 5)
+        for i in range(3):
+            if i == position:
+                expected.add_(3)
+            else:
+                expected.mul_(2)
+        self.assertEqual(out, expected)
+
+    def test_force_no_graph(self, device):
+        x = torch.ones(8, device=device)
+
+        def fn():
+            x.mul_(2)
+            force_no_graph()
+            x.add_(1)
+            force_no_graph()
+            x.mul_(3)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            fn()
+        self.assertEqual(len(graph._segments), 5)
+        x.fill_(2)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 15))
+
+    def test_capture_records_without_running(self, device):
+        x = torch.zeros(8, device=device)
+        scalar = torch.zeros(1, device=device)
+        out = torch.zeros(8, device=device)
+        calls = []
+
+        @no_graph
+        def read_scalar(src, dst):
+            calls.append("eager")
+            dst.copy_(src[:1])
+
+        def fn():
+            x.fill_(2)
+            read_scalar(x, scalar)
+            out.copy_(scalar.expand_as(out))
+
+        self.warmup(fn)
+        for t in (x, scalar, out):
+            t.zero_()
+        calls.clear()
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            fn()
+        torch.cuda.synchronize()
+        # Neither the graph segments nor the eager function ran during capture.
+        self.assertEqual(calls, [])
+        for t in (x, scalar, out):
+            self.assertEqual(t, torch.zeros_like(t))
+        graph.replay()
+        self.assertEqual(calls, ["eager"])
+        self.assertEqual(out, torch.full_like(out, 2))
+
+    def test_on_capture(self, device):
+        x = torch.ones(8, device=device)
+        calls = []
+
+        def on_capture(buf):
+            calls.append(("on_capture", is_in_breakable_graph()))
+
+        @no_graph(on_capture=on_capture)
+        def eager(buf):
+            calls.append(("eager", is_in_breakable_graph()))
+            buf.mul_(3)
+
+        def fn():
+            x.add_(1)
+            eager(x)
+            x.add_(2)
+
+        self.warmup(fn)
+        calls.clear()
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            fn()
+        self.assertEqual(calls, [("on_capture", True)])
+        calls.clear()
+        x.fill_(2)
+        graph.replay()
+        self.assertEqual(calls, [("eager", False)])
+        self.assertEqual(x, torch.full_like(x, 11))
+
+    def test_on_capture_changes_not_recorded(self, device):
+        x = torch.ones(8, device=device)
+        other = torch.ones_like(x)
+
+        def on_capture(bufs):
+            bufs[0] = other
+
+        @no_graph(on_capture=on_capture)
+        def eager(bufs):
+            bufs[0].mul_(3)
+
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            x.add_(1)
+            eager([x])
+        x.fill_(2)
+        other.fill_(2)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 9))
+        self.assertEqual(other, torch.full_like(x, 2))
+
+    @parametrize("value", ["cuda_tensor", "cuda_tuple", "cpu_tensor", "scalar"])
+    def test_non_none_returns_rejected(self, device, value):
+        x = torch.ones(8, device=device)
+        results = {
+            "cuda_tensor": lambda: x * 2,
+            "cuda_tuple": lambda: (x * 2,),
+            "cpu_tensor": lambda: torch.ones(1),
+            "scalar": lambda: 3,
+        }
+
+        @no_graph
+        def eager(buf):
+            return results[value]()
+
+        # Rejected in eager calls, so warmup catches it before capture.
+        with self.assertRaisesRegex(TypeError, "must return None"):
+            eager(x)
+        # The function does not run during capture, so replay rejects it.
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            eager(x)
+        with self.assertRaisesRegex(TypeError, "must return None"):
+            graph.replay()
+        graph.reset()
+
+    def test_on_capture_non_none_return_rejected(self, device):
+        x = torch.ones(8, device=device)
+
+        @no_graph(on_capture=lambda buf: 1)
+        def eager(buf):
+            buf.add_(1)
+
+        self.warmup(lambda: eager(x))
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(TypeError, "<lambda>.*must return None"):
+            with breakable_graph(graph):
+                eager(x)
+        self.assertFalse(is_in_breakable_graph())
+        self.assertNotCapturing()
+        graph.reset()
+
+    def test_nested_args_and_view_metadata(self, device):
+        base = torch.arange(48, device=device, dtype=torch.float32).reshape(6, 8)
+        x = base[1::2, 1::2].t()
+        out = torch.empty_like(x)
+        cpu_arg = torch.ones(1)
+        metadata = []
+
+        @no_graph
+        def eager(args, *, outputs, scale):
+            src = args["input"][0]
+            metadata.append((src.shape, src.stride(), src.storage_offset()))
+            outputs[0].copy_(src * scale)
+            self.assertIs(args["cpu"], cpu_arg)
+
+        def fn():
+            eager({"input": [x], "cpu": cpu_arg}, outputs=(out,), scale=2)
+            out.add_(3)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            fn()
+        base.add_(10)
+        graph.replay()
+        self.assertEqual(out, x * 2 + 3)
+        self.assertEqual(metadata[-1], (x.shape, x.stride(), x.storage_offset()))
+
+    @parametrize("conjugate", [False, True])
+    @parametrize("negative", [False, True])
+    def test_lazy_view_bits(self, device, conjugate, negative):
+        base = torch.tensor([1 + 2j, 3 + 4j], device=device)
+        x = base.conj() if conjugate else base
+        x = x._neg_view() if negative else x
+        out = torch.empty_like(x)
+
+        @no_graph
+        def eager(src, dst):
+            dst.copy_(src)
+
+        self.warmup(lambda: eager(x, out))
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            eager(x, out)
+        base.add_(1 + 1j)
+        graph.replay()
+        self.assertEqual(out, x)
+
+    def test_nested_decorators_and_capture_state(self, device):
+        x = torch.ones(8, device=device)
+        states = []
+
+        @no_graph
+        def inner(buf):
+            states.append(is_in_breakable_graph())
+            buf.mul_(2)
+
+        @no_graph
+        def outer(buf):
+            inner(buf)
+            buf.add_(1)
+
+        self.warmup(lambda: outer(x))
+        states.clear()
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            self.assertTrue(is_in_breakable_graph())
+            outer(x)
+        # Capture records outer without running it, so inner does not run.
+        self.assertEqual(states, [])
+        self.assertEqual(len(graph._segments), 3)
+        self.assertFalse(is_in_breakable_graph())
+        states.clear()
+        x.fill_(3)
+        graph.replay()
+        self.assertEqual(states, [False])
+        self.assertEqual(x, torch.full_like(x, 7))
+
+    def test_reset_recapture_and_pool_sharing(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            x.add_(1)
+            force_no_graph()
+            x.mul_(2)
+        pool = graph.pool()
+        # Not from graph_pool_handle(), which cudaMallocAsync ignores.
+        self.assertNotEqual(pool[0], 0)
+        self.assertEqual(pool[1], 0)
+        segments = [g for g in graph._segments if isinstance(g, torch.cuda.CUDAGraph)]
+        self.assertEqual([g.pool() for g in segments], [pool, pool])
+        # Like CUDAGraph, capturing again requires a reset.
+        with self.assertRaisesRegex(RuntimeError, "already owns a captured sequence"):
+            with breakable_graph(graph):
+                x.add_(5)
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 4))
+        graph.reset()
+        self.assertEqual(graph._segments, [])
+        with self.assertRaisesRegex(RuntimeError, "replay"):
+            graph.replay()
+        with self.assertRaisesRegex(RuntimeError, "pool"):
+            graph.pool()
+        with breakable_graph(graph):
+            x.add_(3)
+        other = BreakableCUDAGraph()
+        with breakable_graph(other, pool=graph.pool()):
+            x.mul_(2)
+        self.assertEqual(other.pool(), graph.pool())
+        x.fill_(1)
+        graph.replay()
+        other.replay()
+        self.assertEqual(x, torch.full_like(x, 8))
+
+    def test_reset_during_capture_rejected(self, device):
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, r"reset\(\) during capture"):
+            with breakable_graph(graph):
+                graph.reset()
+        graph.reset()
+
+    def test_overlapping_captures_rejected(self, device):
+        errors = []
+
+        def capture_in_thread():
+            try:
+                with breakable_graph(BreakableCUDAGraph()):
+                    pass
+            except RuntimeError as e:
+                errors.append(str(e))
+
+        with breakable_graph(BreakableCUDAGraph()):
+            thread = threading.Thread(
+                target=contextvars.Context().run, args=(capture_in_thread,)
+            )
+            thread.start()
+            thread.join()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("cannot overlap", errors[0])
+        self.assertEqual(breakable_graphs._active_captures, set())
+
+    def test_graph_options_forwarded(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        stream = torch.cuda.Stream()
+        with patch.object(torch.cuda, "graph", wraps=torch.cuda.graph) as graph_cls:
+            with breakable_graph(
+                BreakableCUDAGraph(),
+                stream=stream,
+                capture_error_mode="thread_local",
+                check_input_liveness=True,
+            ):
+                x.add_(1)
+                force_no_graph()
+                x.mul_(2)
+        self.assertEqual(graph_cls.call_count, 2)
+        options = {
+            "capture_error_mode": "thread_local",
+            "enable_annotations": False,
+            "annotation_config": None,
+            "check_input_liveness": True,
+        }
+        for call in graph_cls.call_args_list:
+            self.assertEqual({k: call.kwargs[k] for k in options}, options)
+
+    def test_input_liveness_across_breaks(self, device):
+        x = torch.ones(8, device=device)
+        out = torch.empty_like(x)
+        graph = BreakableCUDAGraph()
+
+        def fn():
+            y = x * 2
+            force_no_graph()
+            out.copy_(y + 1)
+            return y.data_ptr()
+
+        with breakable_graph(graph, check_input_liveness=True):
+            y_ptr = fn()
+        segments = [g for g in graph._segments if isinstance(g, torch.cuda.CUDAGraph)]
+        # y comes from the first segment, so the second does not track it as an
+        # input that must stay alive.
+        self.assertIn(x.data_ptr(), segments[0]._tracker._external_inputs)
+        self.assertNotIn(y_ptr, segments[1]._tracker._external_inputs)
+        out.zero_()
+        graph.replay()
+        self.assertEqual(out, torch.full_like(out, 3))
+
+    def test_capture_without_cuda_work(self, device):
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            pass
+        graph.replay()
+
+    def test_mem_pool(self, device):
+        pool = torch.cuda.MemPool()
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, pool=pool):
+            x.add_(1)
+            force_no_graph()
+            x.mul_(2)
+        self.assertEqual(graph.pool(), pool.id)
+        x.fill_(2)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 6))
+
+    @parametrize("explicit", [False, True])
+    def test_capture_stream_is_current(self, device, explicit):
+        stream = torch.cuda.Stream() if explicit else None
+        seen = []
+
+        @no_graph(on_capture=lambda: seen.append(torch.cuda.current_stream()))
+        def eager():
+            pass
+
+        ambient = torch.cuda.current_stream()
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, stream=stream):
+            seen.append(torch.cuda.current_stream())
+            eager()
+            seen.append(torch.cuda.current_stream())
+        expected = stream if explicit else torch.cuda.graph.default_capture_stream
+        self.assertEqual(seen, [expected] * 3)
+        self.assertNotEqual(expected, ambient)
+        self.assertEqual(torch.cuda.current_stream(), ambient)
+
+    @parametrize("eager_failure", [False, True])
+    def test_capture_exception_cleanup(self, device, eager_failure):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        ambient = torch.cuda.current_stream()
+
+        def fail():
+            raise RuntimeError("intentional failure")
+
+        @no_graph(on_capture=fail)
+        def failing():
+            pass
+
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, "intentional failure"):
+            with breakable_graph(graph):
+                x.add_(1)
+                if eager_failure:
+                    failing()
+                else:
+                    raise RuntimeError("intentional failure")
+        self.assertFalse(is_in_breakable_graph())
+        self.assertNotCapturing()
+        self.assertEqual(breakable_graphs._active_captures, set())
+        self.assertEqual(torch.cuda.current_stream(), ambient)
+        with self.assertRaisesRegex(RuntimeError, "replay"):
+            graph.replay()
+        if eager_failure:
+            # The segment before the failed break was kept, so reset first.
+            with self.assertRaisesRegex(RuntimeError, "already owns"):
+                with breakable_graph(graph):
+                    pass
+        graph.reset()
+        with breakable_graph(graph):
+            x.add_(2)
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 2))
+
+    def test_later_segment_start_failure(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        real_graph = torch.cuda.graph
+        failing = Mock()
+        failing.__enter__ = Mock(side_effect=RuntimeError("failed entry"))
+        calls = []
+
+        def make(*args, **kwargs):
+            # The first segment is real; the one after the break fails to start.
+            calls.append(None)
+            return real_graph(*args, **kwargs) if len(calls) == 1 else failing
+
+        graph = BreakableCUDAGraph()
+        stream = torch.cuda.Stream()
+        with patch.object(torch.cuda, "graph", side_effect=make):
+            with self.assertRaisesRegex(RuntimeError, "failed entry"):
+                with breakable_graph(graph, stream=stream):
+                    x.add_(1)
+                    force_no_graph()
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(is_in_breakable_graph())
+        with torch.cuda.stream(stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+        self.assertEqual(breakable_graphs._active_captures, set())
+        with self.assertRaisesRegex(RuntimeError, "replay"):
+            graph.replay()
+        graph.reset()
+        with breakable_graph(graph):
+            x.add_(1)
+            force_no_graph()
+            x.mul_(2)
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 4))
+
+    def test_cleanup_error_does_not_mask_body_exception(self, device):
+        x = torch.ones(8, device=device)
+        graph = BreakableCUDAGraph()
+        with warnings.catch_warnings():
+            # Turns the empty trailing segment's warning into a cleanup error.
+            warnings.simplefilter("error")
+            with self.assertRaisesRegex(ValueError, "body") as cm:
+                with breakable_graph(graph):
+                    x.add_(1)
+                    force_no_graph()
+                    raise ValueError("body")
+        self.assertIn("cleanup also failed", cm.exception.__notes__[0])
+        self.assertFalse(is_in_breakable_graph())
+        self.assertNotCapturing()
+        self.assertEqual(breakable_graphs._active_captures, set())
+        graph.reset()
+        with breakable_graph(graph):
+            x.add_(1)
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.ones_like(x))
+
+    def test_caught_exception_fails_capture(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+
+        def fail():
+            raise ValueError("hook failed")
+
+        @no_graph(on_capture=fail)
+        def failing():
+            pass
+
+        graph = BreakableCUDAGraph()
+        ctx = breakable_graph(graph)
+        with self.assertRaisesRegex(RuntimeError, "caught inside the capture context"):
+            with ctx:
+                x.add_(1)
+                try:
+                    failing()
+                except ValueError:
+                    pass
+                with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                    force_no_graph()
+        self.assertFalse(is_in_breakable_graph())
+        with self.assertRaisesRegex(RuntimeError, "replay"):
+            graph.replay()
+        graph.reset()
+        with ctx:
+            x.add_(2)
+            force_no_graph()
+            x.mul_(3)
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 6))
+
+    def test_nested_captures_rejected(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            x.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "nested breakable_graph"):
+                with breakable_graph(BreakableCUDAGraph()):
+                    pass
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.ones_like(x))
+
+    def test_joined_side_stream(self, device):
+        capture, side = torch.cuda.Stream(), torch.cuda.Stream()
+        self.assertNotEqual(capture.cuda_stream, side.cuda_stream)
+        x = torch.ones(8, device=device)
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(3)
+
+        def fn():
+            x.add_(1)
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                x.add_(2)
+            torch.cuda.current_stream().wait_stream(side)
+            eager(x)
+            x.add_(4)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, stream=capture):
+            fn()
+        x.fill_(2)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 19))
+
+    @parametrize("at_exit", [False, True])
+    def test_unjoined_side_stream(self, device, at_exit):
+        capture, side = torch.cuda.Stream(), torch.cuda.Stream()
+        self.assertNotEqual(capture.cuda_stream, side.cuda_stream)
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        ambient = torch.cuda.current_stream()
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, "side stream was not joined"):
+            with breakable_graph(graph, stream=capture):
+                x.add_(1)
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    x.add_(2)
+                if not at_exit:
+                    force_no_graph()
+        self.assertFalse(is_in_breakable_graph())
+        self.assertEqual(breakable_graphs._active_captures, set())
+        self.assertEqual(torch.cuda.current_stream(), ambient)
+        graph.reset()
+        with breakable_graph(graph, stream=capture):
+            x.add_(3)
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 3))
+
+    @unittest.skipIf("TORCH_LOGS" in os.environ, "TORCH_LOGS overrides set_logs")
+    def test_debug_logging(self, device):
+        x = torch.ones(8, device=device)
+
+        def fn():
+            x.add_(1)
+            force_no_graph()
+            x.mul_(2)
+
+        self.warmup(fn)
+        self.addCleanup(torch._logging.set_logs)
+        name = "torch.cuda.breakable_graphs.__breakable_cuda_graphs"
+        # Patched so the test process does not keep GPU tracing on.
+        with patch.object(breakable_graphs, "_ensure_gpu_trace") as trace:
+            # Not enabled by log levels, only explicitly.
+            torch._logging.set_logs(all=logging.DEBUG)
+            with breakable_graph(BreakableCUDAGraph()):
+                fn()
+            trace.assert_not_called()
+            torch._logging.set_logs(breakable_cuda_graphs=True)
+            with self.assertLogs(name, level="DEBUG") as logs:
+                with breakable_graph(BreakableCUDAGraph()):
+                    fn()
+            trace.assert_called_once()
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["graph break at force_no_graph", "captured 3 segments"],
+        )
+
+    def test_debug_logging_names_unjoined_streams(self, device):
+        # Subprocess, since GPU tracing cannot be turned off again.
+        script = textwrap.dedent(
+            """
+            import torch
+            from torch.cuda import BreakableCUDAGraph, breakable_graph
+
+            x = torch.ones(8, device="cuda")
+            capture, side = torch.cuda.Stream(), torch.cuda.Stream()
+            try:
+                with breakable_graph(BreakableCUDAGraph(), stream=capture):
+                    x.add_(1)
+                    side.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(side):
+                        x.add_(2)
+            except RuntimeError as e:
+                print(side.cuda_stream, e)
+            """
+        )
+        env = {**os.environ, "TORCH_LOGS": "breakable_cuda_graphs"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        lines = proc.stdout.strip().splitlines()
+        self.assertTrue(proc.returncode == 0 and lines, msg=proc.stdout + proc.stderr)
+        stream_id, msg = lines[-1].split(" ", 1)
+        self.assertIn(f"Unjoined side-stream id(s): [{stream_id}]", msg)
+
+    def test_replay_alias_keeps_inference_flag(self, device):
+        x = torch.ones(8, device=device)
+        with torch.inference_mode():
+            alias = breakable_graphs._make_replay_tensor_alias(x)
+        self.assertFalse(alias.is_inference())
+
+    def test_replay_with_dead_original(self, device):
+        base = torch.arange(48, device=device, dtype=torch.complex64).reshape(6, 8)
+        out = torch.empty(4, 3, device=device, dtype=torch.complex64)
+        seen = []
+
+        def view():
+            return base[1::2, 1::2].t().conj()._neg_view()
+
+        def metadata(t):
+            return (
+                t.shape,
+                t.stride(),
+                t.storage_offset(),
+                t.is_conj(),
+                t.is_neg(),
+                t.untyped_storage().nbytes(),
+            )
+
+        @no_graph
+        def eager(src, dst):
+            seen.append(metadata(src))
+            dst.copy_(src)
+
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            eager(view(), out)
+        gc.collect()
+        base.add_(1)
+        graph.replay()
+        # The original view is dead, so replay passes an alias.
+        self.assertEqual(seen, [metadata(view())])
+        self.assertEqual(out, view().resolve_conj().resolve_neg())
+
+    def test_eager_arguments_do_not_retain_storage(self, device):
+        @no_graph
+        def consume(buf):
+            buf.add_(1)
+
+        graph = BreakableCUDAGraph()
+        x = torch.empty(4099, device=device)
+        self.warmup(lambda buf=x: consume(buf))
+        with breakable_graph(graph):
+            consume(x)
+        tensor_ref = weakref.ref(x)
+        storage_ref = weakref.ref(x.untyped_storage())
+        torch.cuda.synchronize()
+        del x
+        gc.collect()
+        self.assertIsNone(tensor_ref())
+        self.assertIsNone(storage_ref())
+
+    def test_forward_backward_with_eager_break(self, device):
+        x = torch.ones(8, device=device, requires_grad=True)
+        grad = torch.ones_like(x)
+        side = torch.empty_like(x)
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(2)
+
+        def fn():
+            x.grad = None
+            out = x * 3
+            side.copy_(out.detach())
+            eager(side)
+            out.backward(grad)
+
+        with torch.autograd.set_multithreading_enabled(False):
+            self.warmup(fn)
+            graph = BreakableCUDAGraph()
+            with breakable_graph(graph):
+                fn()
+            x.data.fill_(2)
+            grad.fill_(2)
+            graph.replay()
+        self.assertEqual(x.grad, torch.full_like(x, 6))
+        self.assertEqual(side, torch.full_like(x, 12))
+
+    def test_break_from_other_thread_rejected(self, device):
+        x = torch.ones(8, device=device)
+        errors = []
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(3)
+
+        def call_in_thread():
+            try:
+                eager(x)
+            except RuntimeError as e:
+                errors.append(str(e))
+
+        def fn():
+            x.add_(1)
+            eager(x)
+            x.add_(2)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            x.add_(1)
+            # The child thread inherits the context but must not touch the capture.
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(call_in_thread,)
+            )
+            thread.start()
+            thread.join()
+            eager(x)
+            x.add_(2)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("thread other than the one that entered", errors[0])
+        self.assertEqual(len(graph._segments), 3)
+        x.fill_(2)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 11))
+
+    def test_break_under_plain_cuda_graph_runs_inline(self, device):
+        x = torch.ones(8, device=device)
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(3)
+
+        def fn():
+            x.add_(1)
+            eager(x)
+
+        self.warmup(fn)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fn()
+        x.fill_(2)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 9))
+
+    def test_break_under_concurrent_plain_cuda_graph_runs_inline(self, device):
+        x = torch.ones(8, device=device)
+        y = torch.ones(8, device=device)
+        errors = []
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(3)
+
+        def plain_capture(graph, stream):
+            # Not torch.cuda.graph, whose entry syncs the device and so would
+            # invalidate the outer capture.
+            try:
+                with torch.cuda.stream(stream):
+                    graph.capture_begin(capture_error_mode="thread_local")
+                    try:
+                        y.add_(1)
+                        eager(y)
+                    finally:
+                        graph.capture_end()
+            except Exception as e:
+                errors.append(e)
+
+        plain = torch.cuda.CUDAGraph()
+        with breakable_graph(BreakableCUDAGraph(), capture_error_mode="thread_local"):
+            x.add_(1)
+            thread = threading.Thread(
+                target=contextvars.Context().run,
+                args=(plain_capture, plain, torch.cuda.Stream()),
+            )
+            thread.start()
+            thread.join()
+        self.assertEqual(errors, [])
+        y.fill_(2)
+        plain.replay()
+        self.assertEqual(y, torch.full_like(y, 9))
+
+    def test_break_in_autograd_worker_rejected(self, device):
+        x = torch.ones(8, device=device, requires_grad=True)
+        grad = torch.ones_like(x)
+        side = torch.zeros_like(x)
+
+        @no_graph
+        def eager(buf):
+            buf.add_(1)
+
+        def fn():
+            x.grad = None
+            out = x * 3
+            out.register_hook(lambda g: eager(side))
+            out.backward(grad)
+
+        self.warmup(fn)
+        graph = BreakableCUDAGraph()
+        # Backward runs CUDA nodes on an autograd worker thread, which does not
+        # see the capture context.
+        with torch.autograd.set_multithreading_enabled(True):
+            with self.assertRaisesRegex(RuntimeError, "from a thread that did not"):
+                with breakable_graph(graph):
+                    fn()
+        self.assertFalse(is_in_breakable_graph())
+        self.assertNotCapturing()
+
+    @parametrize(
+        "kind",
+        [
+            "subclass",
+            "wrapper_subclass",
+            "wrapper_parameter",
+            "sparse",
+            "nested",
+            "zero",
+            "quantized",
+        ],
+    )
+    def test_unsupported_tensor_arguments_rejected(self, device, kind):
+        class Subclass(torch.Tensor):
+            pass
+
+        x = torch.ones(8, device=device)
+        if kind == "subclass":
+            arg = x.as_subclass(Subclass)
+        elif kind == "wrapper_subclass":
+            arg = TwoTensor(x, x.clone())
+        elif kind == "wrapper_parameter":
+            arg = torch.nn.Parameter(TwoTensor(x, x.clone()), requires_grad=False)
+        elif kind == "nested":
+            arg = torch.nested.nested_tensor([x, x], layout=torch.strided)
+        elif kind == "zero":
+            arg = torch._efficientzerotensor(8, device=device)
+        elif kind == "quantized":
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # Quantized tensors are deprecated.
+                arg = torch.quantize_per_tensor(x, 0.1, 0, torch.quint8)
+        else:
+            arg = x.to_sparse()
+
+        @no_graph
+        def eager(buf):
+            pass
+
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(TypeError, "plain strided CUDA tensors"):
+            with breakable_graph(graph):
+                x.add_(1)
+                eager(arg)
+        self.assertFalse(is_in_breakable_graph())
+        self.assertNotCapturing()
+
+    @parametrize("reason", ["type", "grad"])
+    def test_rejected_break_keeps_capture_valid(self, device, reason):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(3)
+
+        if reason == "type":
+            bad, error, msg = x.to_sparse(), TypeError, "unsupported CUDA tensor"
+        else:
+            bad = torch.ones(8, device=device, requires_grad=True)
+            error, msg = RuntimeError, "requires grad"
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            x.add_(1)
+            # Rejected before the segment ends, so the capture continues.
+            with self.assertRaisesRegex(error, msg):
+                eager(bad)
+            eager(x)
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 6))
+
+    def test_parameter_attributes_kept(self, device):
+        class Weight(torch.nn.Parameter):
+            pass
+
+        out = torch.zeros(8, device=device)
+        w = Weight(torch.ones(8, device=device), requires_grad=False)
+        w.scale = 10.0
+
+        @no_graph
+        def eager(weight, dst):
+            dst.copy_(weight * getattr(weight, "scale", 1.0))
+
+        self.warmup(lambda: eager(w, out))
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            eager(w, out)
+        out.zero_()
+        graph.replay()
+        self.assertEqual(out, torch.full_like(out, 10))
+
+    def test_generic_stream(self, device):
+        cuda_stream = torch.cuda.Stream()
+        stream = torch.Stream(
+            stream_id=cuda_stream.stream_id,
+            device_index=cuda_stream.device_index,
+            device_type=cuda_stream.device_type,
+        )
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        ambient = torch.cuda.current_stream()
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, stream=stream):
+            x.add_(1)
+            force_no_graph()
+            x.mul_(2)
+            used = torch.cuda.current_stream().cuda_stream
+        self.assertEqual(used, cuda_stream.cuda_stream)
+        self.assertEqual(torch.cuda.current_stream(), ambient)
+        with self.assertRaisesRegex(ValueError, "needs a CUDA stream"):
+            with breakable_graph(BreakableCUDAGraph(), stream=torch.Stream("cpu")):
+                pass
+        self.assertEqual(breakable_graphs._active_captures, set())
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 4))
+
+    def test_parameter_arguments(self, device):
+        class Weight(torch.nn.Parameter):
+            pass
+
+        out = torch.zeros(8, device=device)
+        w = torch.nn.Parameter(torch.ones(8, device=device))
+        v = Weight(torch.full((8,), 2.0, device=device))
+
+        @no_graph
+        def eager(a, b, dst):
+            dst.copy_(a * b)
+
+        with torch.no_grad():
+            self.warmup(lambda: eager(w, v, out))
+            graph = BreakableCUDAGraph()
+            with breakable_graph(graph):
+                eager(w, v, out)
+            w.fill_(3)
+            graph.replay()
+        self.assertEqual(out, torch.full_like(out, 6))
+
+    @parametrize("grad_mode", [False, True])
+    @parametrize("src_device", ["cuda", "cpu"])
+    def test_differentiable_break_rejected(self, device, grad_mode, src_device):
+        x = torch.ones(8, device=src_device, requires_grad=True)
+        out = torch.empty(8, device=device)
+
+        @no_graph
+        def eager(src, *, dst):
+            dst.copy_(src.detach() * 2)
+
+        def fn():
+            eager(x, dst=out)
+
+        with torch.set_grad_enabled(grad_mode):
+            self.warmup(fn)
+            graph = BreakableCUDAGraph()
+            if grad_mode:
+                with self.assertRaisesRegex(RuntimeError, "not differentiable"):
+                    with breakable_graph(graph):
+                        fn()
+                self.assertFalse(is_in_breakable_graph())
+                self.assertNotCapturing()
+                return
+            with breakable_graph(graph):
+                fn()
+        x.data.fill_(2)
+        graph.replay()
+        self.assertEqual(out, torch.full_like(out, 4))
+
+    def test_break_in_backward(self, device):
+        x = torch.ones(8, device=device, requires_grad=True)
+        grad = torch.ones_like(x)
+        side = torch.zeros_like(x)
+
+        @no_graph
+        def eager(buf):
+            buf.add_(1)
+
+        def fn():
+            x.grad = None
+            out = x * 3
+            out.register_hook(lambda g: eager(side))
+            out.backward(grad)
+
+        with torch.autograd.set_multithreading_enabled(False):
+            self.warmup(fn)
+            side.zero_()
+            graph = BreakableCUDAGraph()
+            with breakable_graph(graph):
+                fn()
+            self.assertEqual(len(graph._segments), 3)
+            grad.fill_(2)
+            graph.replay()
+        self.assertEqual(x.grad, torch.full_like(x, 6))
+        self.assertEqual(side, torch.ones_like(x))
+
+    def test_break_in_autograd_worker_on_side_stream_rejected(self, device):
+        x = torch.ones(8, device=device, requires_grad=True)
+        grad = torch.ones_like(x)
+        buf = torch.zeros_like(x)
+        side = torch.cuda.Stream()
+
+        @no_graph
+        def eager(b):
+            b.add_(1)
+
+        def fn():
+            x.grad = None
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                out = x * 3
+                out.register_hook(lambda g: eager(buf))
+            torch.cuda.current_stream().wait_stream(side)
+            out.backward(grad)
+
+        self.warmup(fn)
+        with torch.autograd.set_multithreading_enabled(True):
+            with self.assertRaisesRegex(RuntimeError, "from a thread that did not"):
+                with breakable_graph(BreakableCUDAGraph()):
+                    fn()
+        self.assertNotCapturing()
+        self.assertEqual(breakable_graphs._active_captures, set())
+
+    def test_break_on_side_stream_rejected(self, device):
+        x = torch.ones(8, device=device)
+        side = torch.cuda.Stream()
+        self.warmup(lambda: x.add_(1))
+        graph = BreakableCUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, "on the breakable_graph capture"):
+            with breakable_graph(graph):
+                x.add_(1)
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    force_no_graph()
+        self.assertNotCapturing()
+        self.assertEqual(breakable_graphs._active_captures, set())
+        graph.reset()
+        with breakable_graph(graph):
+            x.add_(1)
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.ones_like(x))
+
+    def test_context_copied_during_capture(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+
+        @no_graph
+        def eager(buf):
+            buf.mul_(2)
+
+        with breakable_graph(BreakableCUDAGraph()):
+            copied = contextvars.copy_context()
+        # After the capture ends, the copied context sees no capture.
+        self.assertFalse(copied.run(is_in_breakable_graph))
+        x.fill_(1)
+        copied.run(eager, x)
+        self.assertEqual(x, torch.full_like(x, 2))
+
+    def test_on_capture_calling_a_break(self, device):
+        x = torch.ones(8, device=device)
+        calls = []
+
+        @no_graph
+        def inner():
+            calls.append("inner")
+
+        @no_graph(on_capture=lambda buf: inner())
+        def outer(buf):
+            buf.mul_(2)
+
+        self.warmup(lambda: outer(x))
+        calls.clear()
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph):
+            outer(x)
+        # Called directly at capture, not recorded for replay.
+        self.assertEqual(calls, ["inner"])
+        self.assertEqual(len(graph._segments), 3)
+        calls.clear()
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(calls, [])
+        self.assertEqual(x, torch.full_like(x, 2))
+
+    def test_callables_without_qualname(self, device):
+        x = torch.ones(8, device=device)
+
+        def scale(factor, buf):
+            buf.mul_(factor)
+
+        eager = no_graph(functools.partial(scale, 3))
+        self.warmup(lambda: eager(x))
+        graph = BreakableCUDAGraph()
+        with (
+            patch.object(breakable_graphs, "_debug_logger", Mock()),
+            patch.object(breakable_graphs, "_ensure_gpu_trace"),
+        ):
+            with breakable_graph(graph):
+                eager(x)
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 3))
+
+        bad = no_graph(functools.partial(scale, 2), on_capture=functools.partial(len))
+        with self.assertRaisesRegex(TypeError, "partial.*must return None"):
+            with breakable_graph(BreakableCUDAGraph()):
+                bad(x)
+
+
+instantiate_parametrized_tests(TestBreakableGraphAPI)
+instantiate_device_type_tests(TestBreakableCUDAGraph, globals(), only_for="cuda")
+
+if __name__ == "__main__":
+    run_tests()

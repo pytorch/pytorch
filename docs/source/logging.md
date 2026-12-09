@@ -98,6 +98,8 @@ Internal test-only artifacts are omitted.
 * `auto_chunker`: Logs related to the auto chunker. Off by default.
 * `benchmarking`: Logs detailed Inductor benchmarking information. Off by
   default.
+* `breakable_cuda_graphs`: Logs `torch.cuda.breakable_graph` capture steps.
+  Enables GPU tracing for the rest of the process. Off by default.
 * `bytecode`: Prints the original and modified bytecode from Dynamo. Off by
   default.
 * `caching`: Logs detailed Inductor caching information. Off by default.
