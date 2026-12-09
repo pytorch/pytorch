@@ -178,7 +178,8 @@ class AllGather(Comm):
     all-gather stream from its forward and backward hooks and on the current
     stream for an explicit ``unshard()``; the comm must issue all its writes to
     the output within ``__call__``. Set such a comm before lazy initialization; it
-    must not be replaced once the unsharded parameters view its output.
+    must not be replaced once the unsharded parameters view its output. CUDA graph
+    capture is not supported yet for groups that use a parameter-major output.
 
     A group holds its output from each ``__call__`` until the matching
     ``release_output``, and FSDP may call ``__call__`` for one group, such as a
