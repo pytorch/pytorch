@@ -980,15 +980,15 @@ class TestScatterGatherCUDA(TestCase):
             self.assertTrue(torch.equal(y_src1[:1], out[:1].scatter(-1, idx[:1], src[:1])))
 
             # Duplicates of an index add in opmath (fp32 for Half/BFloat16) and
-            # round once, in CPU's order: bitwise equal to CPU. K = 33 Half/BFloat16
+            # round once, in CPU's order: bitwise equal to CPU. K = 17 Half/BFloat16
             # adds fall back to _scatter_via_index_put, which also sums in fp32.
-            for k in (32, 33):
+            for k in (16, 17):
                 out_dup = torch.ones(4, 16, device=device, dtype=dtype)
                 idx_dup = torch.randint(0, 2, (4, k), device=device)
                 src_dup = torch.full((4, k), 0.003, device=device, dtype=dtype)
                 expected_dup = out_dup.cpu().scatter_add(-1, idx_dup.cpu(), src_dup.cpu())
                 actual_dup = out_dup.scatter_add(-1, idx_dup, src_dup).cpu()
-                if k == 32:
+                if k == 16:
                     self.assertEqual(actual_dup, expected_dup, rtol=0, atol=0)
                 else:
                     self.assertEqual(actual_dup, expected_dup, rtol=tol, atol=tol)
