@@ -7,7 +7,9 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 from .._work import _validate_timeout
@@ -23,6 +25,11 @@ if TYPE_CHECKING:
 _FRAME_HEADER = struct.Struct("!I")
 _MAX_FRAME_BYTES = 64 * 1024
 _MAX_CONCURRENT_HANDSHAKES = 64
+_MAX_QPS_PER_PEER = 1024
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _apply_socket_deadline(sock: socket.socket, deadline: float | None) -> None:
@@ -148,8 +155,28 @@ def _connect_tcp_socket(
     raise OSError(f"could not resolve handshake address {host!r}:{port}")
 
 
-def _close_qp_handles(qp: Any, send_cq: Any, recv_cq: Any) -> None:
-    for handle in (qp, send_cq, recv_cq):
+def _encode_qp_infos(infos: list[Any]) -> list[str]:
+    return [base64.b64encode(info.to_bytes()).decode("ascii") for info in infos]
+
+
+def _decode_qp_infos(ib: Any, encoded: Any) -> list[Any]:
+    if not isinstance(encoded, list) or not encoded:
+        raise ValueError("handshake payload missing QP info list")
+    infos = []
+    for item in encoded:
+        if not isinstance(item, str):
+            raise ValueError("invalid QP info entry in handshake")
+        infos.append(ib.QPInfo.from_bytes(base64.b64decode(item, validate=True)))
+    return infos
+
+
+def _close_qp_handles(qps: list[Any], send_cq: Any, recv_cq: Any) -> None:
+    for qp in qps:
+        try:
+            qp.close()
+        except Exception:
+            pass
+    for handle in (send_cq, recv_cq):
         if handle is not None:
             try:
                 handle.close()
@@ -157,32 +184,54 @@ def _close_qp_handles(qp: Any, send_cq: Any, recv_cq: Any) -> None:
                 pass
 
 
-def _create_rc_qp(
-    ib: Any, context: Any, pd: Any, caps: DeviceCapabilities
-) -> tuple[Any, Any, Any, Any]:
+def _create_qp_set(
+    ib: Any,
+    context: Any,
+    pd: Any,
+    caps: DeviceCapabilities,
+    num_qps: int,
+) -> tuple[list[Any], Any, Any, list[Any], int]:
+    if caps.max_cqe > 0 and num_qps > caps.max_cqe:
+        raise ValueError(f"num_qps ({num_qps}) exceeds HCA max_cqe ({caps.max_cqe})")
+    desired_cqe = max(num_qps * caps.queue_depth, 64)
+    cqe_depth = min(desired_cqe, caps.max_cqe) if caps.max_cqe > 0 else desired_cqe
+    recv_cqe = (
+        min(max(num_qps, 16), caps.max_cqe) if caps.max_cqe > 0 else max(num_qps, 16)
+    )
+    qp_depth = (
+        min(caps.queue_depth, cqe_depth // num_qps)
+        if caps.max_cqe > 0
+        else caps.queue_depth
+    )
     send_cq: Any = None
     recv_cq: Any = None
-    qp: Any = None
+    qps: list[Any] = []
     try:
-        send_cq = context.create_cq(caps.cq_depth)
-        recv_cq = context.create_cq(16)
-        qp = pd.create_qp(
-            ib.QPInitAttr(
-                send_cq=send_cq,
-                recv_cq=recv_cq,
-                qp_type=ib.QPType.RC,
-                max_send_wr=caps.queue_depth,
-                max_recv_wr=1,
-                max_send_sge=1,
-                max_recv_sge=1,
-                sq_sig_all=False,
+        send_cq = context.create_cq(cqe_depth)
+        recv_cq = context.create_cq(recv_cqe)
+        for _ in range(num_qps):
+            qps.append(
+                pd.create_qp(
+                    ib.QPInitAttr(
+                        send_cq=send_cq,
+                        recv_cq=recv_cq,
+                        qp_type=ib.QPType.RC,
+                        max_send_wr=qp_depth,
+                        max_recv_wr=1,
+                        max_send_sge=1,
+                        max_recv_sge=1,
+                        sq_sig_all=False,
+                    )
+                )
             )
-        )
-        info = ib.local_qp_info(qp, caps.port_attr, caps.gid_obj, port=caps.port)
+        infos = [
+            ib.local_qp_info(qp, caps.port_attr, caps.gid_obj, port=caps.port)
+            for qp in qps
+        ]
     except Exception:
-        _close_qp_handles(qp, send_cq, recv_cq)
+        _close_qp_handles(qps, send_cq, recv_cq)
         raise
-    return qp, send_cq, recv_cq, info
+    return qps, send_cq, recv_cq, infos, qp_depth
 
 
 def _connect_rc_qp(
@@ -204,33 +253,172 @@ def _connect_rc_qp(
     qp.to_rts(0, max_rd_atomic=max_rd_atomic)
 
 
-class _Peer:
-    """Single-QP per-peer RC connection."""
+@dataclass(slots=True)
+class _QueuedChunk:
+    wrs: list[Any]
+    signaled_wr_id: int = 0
 
-    def __init__(self, engine_id: str, qp: Any, send_cq: Any, recv_cq: Any) -> None:
+
+class _Peer:
+    """Multi-QP per-peer RC connection with SQ credit pacing and overflow FIFO."""
+
+    def __init__(
+        self,
+        engine_id: str,
+        qps: list[Any],
+        send_cq: Any,
+        recv_cq: Any,
+        *,
+        queue_depth: int,
+        max_msg_sz: int,
+        stripe_threshold: int,
+    ) -> None:
         self.engine_id = engine_id
-        self.qp: Any = qp
+        self.qps: list[Any] = qps
         self.send_cq: Any = send_cq
         self.recv_cq: Any = recv_cq
+        self.queue_depth = queue_depth
+        self.max_msg_sz = max_msg_sz
+        self.stripe_threshold = stripe_threshold
+        self.sq_in_flight = [0] * len(qps)
+        self.pending_wrs: list[deque[_QueuedChunk]] = [deque() for _ in qps]
+        self.next_qp = 0
         self.failed = False
         self.error: Exception | None = None
+        self.closing = False
         self.closed = False
         self.lock = threading.Lock()
 
+    def _check_usable_locked(self) -> None:
+        if self.closed or self.closing or not self.qps:
+            raise RuntimeError("peer connection is closed")
+        if self.failed:
+            raise RuntimeError(f"peer {self.engine_id} failed") from self.error
+
     def check_healthy(self) -> None:
         with self.lock:
-            if self.closed or self.qp is None:
-                raise RuntimeError("peer connection is closed")
-            if self.failed:
-                raise RuntimeError(f"peer {self.engine_id} failed") from self.error
+            self._check_usable_locked()
 
-    def post_send(self, wr: Any) -> None:
+    def build_transfer_chunks(
+        self,
+        ib: Any,
+        opcode: int,
+        local_mr: Any,
+        local_offset: int,
+        remote_addr: int,
+        rkey: int,
+        length: int,
+        *,
+        signaled_flag: int,
+    ) -> list[tuple[int, _QueuedChunk]]:
         with self.lock:
-            if self.closed or self.qp is None:
-                raise RuntimeError("peer connection is closed")
-            if self.failed:
-                raise RuntimeError(f"peer {self.engine_id} failed") from self.error
-            self.qp.post_send(wr)
+            self._check_usable_locked()
+            num_qps = len(self.qps)
+            lanes = min(num_qps, length) if length >= self.stripe_threshold else 1
+            start_qp = self.next_qp
+            self.next_qp = (self.next_qp + lanes) % num_qps
+
+        stripe_len = (length + lanes - 1) // lanes
+        max_chunk_wrs = max(1, self.queue_depth // 2)
+        per_lane: list[list[tuple[int, _QueuedChunk]]] = []
+
+        for lane in range(lanes):
+            lane_off = lane * stripe_len
+            lane_len = min(stripe_len, length - lane_off)
+            if lane_len <= 0:
+                break
+            qp_idx = (start_qp + lane) % num_qps
+            lane_chunks: list[tuple[int, _QueuedChunk]] = []
+            pos = 0
+            while pos < lane_len:
+                wrs: list[Any] = []
+                while pos < lane_len and len(wrs) < max_chunk_wrs:
+                    seg_len = min(self.max_msg_sz, lane_len - pos)
+                    seg_local_off = local_offset + lane_off + pos
+                    seg_remote_addr = remote_addr + lane_off + pos
+                    is_last = (pos + seg_len >= lane_len) or (
+                        len(wrs) + 1 >= max_chunk_wrs
+                    )
+                    wrs.append(
+                        ib.SendWR(
+                            wr_id=0,
+                            sg_list=[local_mr.sge(seg_len, seg_local_off)],
+                            opcode=opcode,
+                            send_flags=signaled_flag if is_last else 0,
+                            remote_addr=seg_remote_addr,
+                            rkey=rkey,
+                        )
+                    )
+                    pos += seg_len
+                lane_chunks.append((qp_idx, _QueuedChunk(wrs=wrs)))
+            per_lane.append(lane_chunks)
+
+        if len(per_lane) == 1:
+            return per_lane[0]
+        # Interleave chunks across lanes so every QP starts DMA before any lane
+        # queues follow-up chunks.
+        chunks: list[tuple[int, _QueuedChunk]] = []
+        max_depth = max(len(lane_chunks) for lane_chunks in per_lane)
+        for chunk_idx in range(max_depth):
+            for lane_chunks in per_lane:
+                if chunk_idx < len(lane_chunks):
+                    chunks.append(lane_chunks[chunk_idx])
+        return chunks
+
+    def post_chunks(
+        self, chunks: list[tuple[int, _QueuedChunk]]
+    ) -> tuple[BaseException | None, list[int], bool]:
+        """Post or enqueue chunks under one lock acquisition.
+
+        On failure, purges any chunks from this call that were only software-queued
+        (never handed to ``post_send``) and returns ``(error, unposted_wr_ids,
+        nothing_posted)``.
+        """
+        posted_hw = False
+        queued: list[tuple[int, _QueuedChunk]] = []
+        with self.lock:
+            try:
+                self._check_usable_locked()
+            except BaseException as error:
+                return error, [c.signaled_wr_id for _, c in chunks], True
+            for idx, (qp_idx, chunk) in enumerate(chunks):
+                queue = self.pending_wrs[qp_idx]
+                wr_count = len(chunk.wrs)
+                if (
+                    not queue
+                    and self.sq_in_flight[qp_idx] + wr_count <= self.queue_depth
+                ):
+                    try:
+                        self.qps[qp_idx].post_send(chunk.wrs)
+                    except BaseException as error:
+                        unposted = [c.signaled_wr_id for _, c in chunks[idx:]]
+                        for q_idx, q_chunk in reversed(queued):
+                            self.pending_wrs[q_idx].pop()
+                            unposted.append(q_chunk.signaled_wr_id)
+                        return error, unposted, not posted_hw
+                    self.sq_in_flight[qp_idx] += wr_count
+                    posted_hw = True
+                else:
+                    queue.append(chunk)
+                    queued.append((qp_idx, chunk))
+        return None, [], False
+
+    def on_sq_completions(self, completions: dict[int, int]) -> None:
+        with self.lock:
+            for qp_idx, wr_count in completions.items():
+                self.sq_in_flight[qp_idx] = max(0, self.sq_in_flight[qp_idx] - wr_count)
+            if self.failed or self.closed or self.closing or not self.qps:
+                return
+            for qp_idx in completions:
+                queue = self.pending_wrs[qp_idx]
+                while (
+                    queue
+                    and self.sq_in_flight[qp_idx] + len(queue[0].wrs)
+                    <= self.queue_depth
+                ):
+                    nxt = queue.popleft()
+                    self.qps[qp_idx].post_send(nxt.wrs)
+                    self.sq_in_flight[qp_idx] += len(nxt.wrs)
 
     def mark_failed(self, error: Exception, ib: Any = None) -> None:
         attr_mask = getattr(ib, "QPAttrMask", None)
@@ -239,30 +427,50 @@ class _Peer:
             if not self.failed:
                 self.error = error
                 self.failed = True
-            qp = self.qp
-            if qp is not None and attr_mask is not None and qp_state is not None:
-                modify = getattr(qp, "modify", None)
-                if callable(modify):
-                    try:
-                        modify(attr_mask.STATE, qp_state=qp_state.ERR)
-                    except Exception:
-                        pass
+            for queue in self.pending_wrs:
+                queue.clear()
+            # Transition every QP on this peer to ERR so sibling QPs abort
+            # in-flight DMA before pending transfers are marked terminal.
+            if attr_mask is not None and qp_state is not None:
+                for qp in self.qps:
+                    modify = getattr(qp, "modify", None)
+                    if callable(modify):
+                        try:
+                            modify(attr_mask.STATE, qp_state=qp_state.ERR)
+                        except Exception:
+                            pass
 
     def close(self) -> None:
         first_error: Exception | None = None
         with self.lock:
-            handles = [self.qp, self.send_cq, self.recv_cq]
-            for idx, handle in enumerate(handles):
-                if handle is None or (idx > 0 and handles[0] is not None):
-                    continue
+            self.closing = True
+            for queue in self.pending_wrs:
+                queue.clear()
+            remaining_qps: list[Any] = []
+            for qp in self.qps:
                 try:
-                    handle.close()
-                    handles[idx] = None
+                    qp.close()
                 except Exception as error:
+                    remaining_qps.append(qp)
                     if first_error is None:
                         first_error = error
-            self.qp, self.send_cq, self.recv_cq = handles
-            if all(h is None for h in handles):
+            self.qps = remaining_qps
+            if not remaining_qps:
+                if self.send_cq is not None:
+                    try:
+                        self.send_cq.close()
+                        self.send_cq = None
+                    except Exception as error:
+                        if first_error is None:
+                            first_error = error
+                if self.recv_cq is not None:
+                    try:
+                        self.recv_cq.close()
+                        self.recv_cq = None
+                    except Exception as error:
+                        if first_error is None:
+                            first_error = error
+            if not self.qps and self.send_cq is None and self.recv_cq is None:
                 self.closed = True
         if first_error is not None:
             raise first_error
@@ -282,8 +490,22 @@ class _ConnectionManager:
         host: str,
         timeout: float,
         access_flags: int,
+        num_qps: int = 4,
+        stripe_threshold: int = 1 << 20,
         lock: threading.RLock | None = None,
     ) -> None:
+        if not _is_positive_int(num_qps):
+            raise ValueError("num_qps must be a positive integer")
+        if num_qps > _MAX_QPS_PER_PEER:
+            raise ValueError(
+                f"num_qps ({num_qps}) exceeds maximum ({_MAX_QPS_PER_PEER})"
+            )
+        if caps.max_cqe > 0 and num_qps > caps.max_cqe:
+            raise ValueError(
+                f"num_qps ({num_qps}) exceeds HCA max_cqe ({caps.max_cqe})"
+            )
+        if not _is_positive_int(stripe_threshold):
+            raise ValueError("stripe_threshold must be a positive integer")
         self._ib = ib
         self._context = context
         self._pd = pd
@@ -292,6 +514,8 @@ class _ConnectionManager:
         self._host = host
         self._timeout = timeout
         self._access_flags = access_flags
+        self._num_qps = num_qps
+        self._stripe_threshold = stripe_threshold
         self.lock = threading.RLock() if lock is None else lock
         self._peer_cv = threading.Condition(self.lock)
         self._peers: dict[str, _Peer] = {}
@@ -417,9 +641,29 @@ class _ConnectionManager:
         finally:
             selector.close()
 
+    def _make_peer(
+        self,
+        engine_id: str,
+        qps: list[Any],
+        send_cq: Any,
+        recv_cq: Any,
+        qp_depth: int,
+        max_msg_sz: int,
+    ) -> _Peer:
+        return _Peer(
+            engine_id,
+            qps,
+            send_cq,
+            recv_cq,
+            queue_depth=qp_depth,
+            max_msg_sz=max_msg_sz,
+            stripe_threshold=self._stripe_threshold,
+        )
+
     def _handle_inbound(self, conn: socket.socket) -> None:
         deadline = time.monotonic() + self._timeout
-        qp = send_cq = recv_cq = None
+        qps: list[Any] = []
+        send_cq = recv_cq = None
         installed = False
         remote_id: str | None = None
         tracked_inbound = False
@@ -429,14 +673,17 @@ class _ConnectionManager:
                     req = _recv_frame(conn, deadline=deadline)
                     req_id = req.get("engine_id")
                     remote_rd_atomic = req.get("max_rd_atomic", 1)
-                    qp_b64 = req.get("qp")
+                    remote_max_msg = req.get("max_msg_sz", self._caps.max_msg_sz)
+                    raw_qps = req.get("qps")
                     if (
-                        req.get("v") != 1
+                        type(req.get("v")) is not int
+                        or req.get("v") != 1
                         or not isinstance(req_id, str)
                         or not req_id
-                        or not isinstance(remote_rd_atomic, int)
-                        or remote_rd_atomic <= 0
-                        or not isinstance(qp_b64, str)
+                        or not _is_positive_int(remote_rd_atomic)
+                        or not _is_positive_int(remote_max_msg)
+                        or not isinstance(raw_qps, list)
+                        or not raw_qps
                     ):
                         _send_frame(
                             conn,
@@ -452,14 +699,15 @@ class _ConnectionManager:
                         )
                         return
                     remote_id = req_id
-                    remote_info = self._ib.QPInfo.from_bytes(
-                        base64.b64decode(qp_b64, validate=True)
-                    )
+                    remote_infos = _decode_qp_infos(self._ib, raw_qps)
+                    eff_qps = min(self._num_qps, len(remote_infos))
                     eff_rd_atomic = max(
                         1, min(self._caps.max_rd_atomic, remote_rd_atomic)
                     )
+                    eff_max_msg = min(self._caps.max_msg_sz, remote_max_msg)
                     reject: dict[str, Any] | None = None
-                    local_info: Any = None
+                    local_infos: list[Any] = []
+                    qp_depth = self._caps.queue_depth
                     with self.lock:
                         if self._closing or self._closed:
                             reject = {"v": 1, "error": "peer transport is closed"}
@@ -475,36 +723,48 @@ class _ConnectionManager:
                         else:
                             self._inbound_connecting.add(remote_id)
                             tracked_inbound = True
-                            qp, send_cq, recv_cq, local_info = _create_rc_qp(
-                                self._ib, self._context, self._pd, self._caps
+                            qps, send_cq, recv_cq, local_infos, qp_depth = (
+                                _create_qp_set(
+                                    self._ib,
+                                    self._context,
+                                    self._pd,
+                                    self._caps,
+                                    eff_qps,
+                                )
                             )
                     if reject is not None:
                         _send_frame(conn, reject, deadline=deadline)
                         return
 
-                    _connect_rc_qp(
-                        qp,
-                        remote_info,
-                        self._caps,
-                        access=self._access_flags,
-                        max_rd_atomic=eff_rd_atomic,
-                    )
+                    for qp, remote_info in zip(qps, remote_infos[:eff_qps]):
+                        _connect_rc_qp(
+                            qp,
+                            remote_info,
+                            self._caps,
+                            access=self._access_flags,
+                            max_rd_atomic=eff_rd_atomic,
+                        )
                     _send_frame(
                         conn,
                         {
                             "v": 1,
                             "engine_id": self._engine_id,
                             "max_rd_atomic": eff_rd_atomic,
-                            "qp": base64.b64encode(local_info.to_bytes()).decode(
-                                "ascii"
-                            ),
+                            "max_msg_sz": eff_max_msg,
+                            "qps": _encode_qp_infos(local_infos),
                         },
                         deadline=deadline,
                     )
                     ack = _recv_frame(conn, deadline=deadline)
-                    if ack.get("v") != 1 or ack.get("status") != "ready":
+                    if (
+                        type(ack.get("v")) is not int
+                        or ack.get("v") != 1
+                        or ack.get("status") != "ready"
+                    ):
                         return
-                    peer = _Peer(remote_id, qp, send_cq, recv_cq)
+                    peer = self._make_peer(
+                        remote_id, qps, send_cq, recv_cq, qp_depth, eff_max_msg
+                    )
                     final_reply: dict[str, Any]
                     with self.lock:
                         if self._closing or self._closed:
@@ -536,7 +796,7 @@ class _ConnectionManager:
                         pass
         finally:
             if not installed:
-                _close_qp_handles(qp, send_cq, recv_cq)
+                _close_qp_handles(qps, send_cq, recv_cq)
             with self.lock:
                 if tracked_inbound and remote_id is not None:
                     self._inbound_connecting.discard(remote_id)
@@ -547,21 +807,24 @@ class _ConnectionManager:
     def _connect_self_locked(self) -> int:
         if self._engine_id in self._peers:
             return 0
-        qp, send_cq, recv_cq, info = _create_rc_qp(
-            self._ib, self._context, self._pd, self._caps
+        qps, send_cq, recv_cq, infos, qp_depth = _create_qp_set(
+            self._ib, self._context, self._pd, self._caps, self._num_qps
         )
         try:
-            _connect_rc_qp(
-                qp,
-                info,
-                self._caps,
-                access=self._access_flags,
-                max_rd_atomic=self._caps.max_rd_atomic,
-            )
+            for qp, info in zip(qps, infos):
+                _connect_rc_qp(
+                    qp,
+                    info,
+                    self._caps,
+                    access=self._access_flags,
+                    max_rd_atomic=self._caps.max_rd_atomic,
+                )
         except Exception:
-            _close_qp_handles(qp, send_cq, recv_cq)
+            _close_qp_handles(qps, send_cq, recv_cq)
             raise
-        self._peers[self._engine_id] = _Peer(self._engine_id, qp, send_cq, recv_cq)
+        self._peers[self._engine_id] = self._make_peer(
+            self._engine_id, qps, send_cq, recv_cq, qp_depth, self._caps.max_msg_sz
+        )
         self._peer_cv.notify_all()
         return 0
 
@@ -595,7 +858,8 @@ class _ConnectionManager:
                 return 0
             self._connecting.add(remote_id)
 
-        qp = send_cq = recv_cq = None
+        qps: list[Any] = []
+        send_cq = recv_cq = None
         sock: socket.socket | None = None
         installed = False
         wait_inbound = False
@@ -617,8 +881,8 @@ class _ConnectionManager:
                         and remote_id not in self._inbound_connecting
                     ):
                         return 0
-                    qp, send_cq, recv_cq, local_info = _create_rc_qp(
-                        self._ib, self._context, self._pd, self._caps
+                    qps, send_cq, recv_cq, local_infos, qp_depth = _create_qp_set(
+                        self._ib, self._context, self._pd, self._caps, self._num_qps
                     )
                 retry_busy = False
                 try:
@@ -635,14 +899,13 @@ class _ConnectionManager:
                                 "v": 1,
                                 "engine_id": self._engine_id,
                                 "max_rd_atomic": self._caps.max_rd_atomic,
-                                "qp": base64.b64encode(local_info.to_bytes()).decode(
-                                    "ascii"
-                                ),
+                                "max_msg_sz": self._caps.max_msg_sz,
+                                "qps": _encode_qp_infos(local_infos),
                             },
                             deadline=deadline,
                         )
                         resp = _recv_frame(conn_sock, deadline=deadline)
-                        if resp.get("v") != 1:
+                        if type(resp.get("v")) is not int or resp.get("v") != 1:
                             raise RuntimeError("unsupported handshake protocol version")
                         status = resp.get("status")
                         if status == "busy":
@@ -659,33 +922,39 @@ class _ConnectionManager:
                                     "handshake engine_id mismatch: peer URL may be stale"
                                 )
                             resp_rd_atomic = resp.get("max_rd_atomic", 1)
-                            qp_b64 = resp.get("qp")
-                            if (
-                                not isinstance(resp_rd_atomic, int)
-                                or resp_rd_atomic <= 0
-                                or not isinstance(qp_b64, str)
-                            ):
+                            resp_max_msg = resp.get("max_msg_sz", self._caps.max_msg_sz)
+                            if not _is_positive_int(
+                                resp_rd_atomic
+                            ) or not _is_positive_int(resp_max_msg):
                                 raise RuntimeError("invalid handshake response")
                             eff_rd_atomic = max(
                                 1, min(self._caps.max_rd_atomic, resp_rd_atomic)
                             )
-                            remote_info = self._ib.QPInfo.from_bytes(
-                                base64.b64decode(qp_b64, validate=True)
-                            )
-                            _connect_rc_qp(
-                                qp,
-                                remote_info,
-                                self._caps,
-                                access=self._access_flags,
-                                max_rd_atomic=eff_rd_atomic,
-                            )
+                            eff_max_msg = min(self._caps.max_msg_sz, resp_max_msg)
+                            remote_infos = _decode_qp_infos(self._ib, resp.get("qps"))
+                            eff_qps = len(remote_infos)
+                            if eff_qps > len(qps):
+                                raise RuntimeError(
+                                    "peer returned more QPs than requested"
+                                )
+                            while len(qps) > eff_qps:
+                                qps[-1].close()
+                                qps.pop()
+                            for qp, remote_info in zip(qps, remote_infos):
+                                _connect_rc_qp(
+                                    qp,
+                                    remote_info,
+                                    self._caps,
+                                    access=self._access_flags,
+                                    max_rd_atomic=eff_rd_atomic,
+                                )
                             _send_frame(
                                 conn_sock,
                                 {"v": 1, "status": "ready"},
                                 deadline=deadline,
                             )
                             done = _recv_frame(conn_sock, deadline=deadline)
-                            if done.get("v") != 1:
+                            if type(done.get("v")) is not int or done.get("v") != 1:
                                 raise RuntimeError(
                                     "unsupported handshake protocol version"
                                 )
@@ -699,7 +968,14 @@ class _ConnectionManager:
                                     )
                                 )
                             else:
-                                peer = _Peer(remote_id, qp, send_cq, recv_cq)
+                                peer = self._make_peer(
+                                    remote_id,
+                                    qps,
+                                    send_cq,
+                                    recv_cq,
+                                    qp_depth,
+                                    eff_max_msg,
+                                )
                                 replaced: _Peer | None = None
                                 with self.lock:
                                     self._ensure_open()
@@ -722,8 +998,9 @@ class _ConnectionManager:
                         sock = None
                 if not retry_busy:
                     break
-                _close_qp_handles(qp, send_cq, recv_cq)
-                qp = send_cq = recv_cq = None
+                _close_qp_handles(qps, send_cq, recv_cq)
+                qps = []
+                send_cq = recv_cq = None
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError("handshake timed out")
@@ -733,7 +1010,7 @@ class _ConnectionManager:
                     self._wait_for_peer_locked(remote_id, deadline)
         finally:
             if not installed:
-                _close_qp_handles(qp, send_cq, recv_cq)
+                _close_qp_handles(qps, send_cq, recv_cq)
             with self.lock:
                 self._connecting.discard(remote_id)
                 self._peer_cv.notify_all()
