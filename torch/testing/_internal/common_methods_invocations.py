@@ -8126,6 +8126,10 @@ def sample_inputs_lerp(op_info, device, dtype, requires_grad, **kwargs):
 
     # no broadcast
     yield SampleInput(make_arg((S, S)), make_arg((S, S)), 0.4)
+    # weight >= 0.5 that fp32 cannot represent exactly
+    yield SampleInput(make_arg((S, S)), make_arg((S, S)), 0.9)
+    # weight below 0.5 that rounds to 0.5 in fp32
+    yield SampleInput(make_arg((S, S)), make_arg((S, S)), 0.49999999)
     # broadcast rhs
     yield SampleInput(make_arg((S, S)), make_arg((S,)), 0.4)
     # scalar tensor

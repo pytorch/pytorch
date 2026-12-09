@@ -3858,19 +3858,6 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
 
                 self.assertEqual(eager_div, compiled_div)
 
-    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
-    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-    def test_lerp_scalar_weight_matches_eager(self, dtype):
-        start = torch.linspace(-1, 1, 4096, device=device_type).to(dtype)
-        end = torch.linspace(3, -2, 4096, device=device_type).to(dtype)
-        weights = (0.1, 0.49999999, 0.9, 0.95, 0.99, 1.3, -0.7)
-
-        def fn(start, end):
-            return [torch.lerp(start, end, weight) for weight in weights]
-
-        actual = torch.compile(fn, fullgraph=True)(start, end)
-        self.assertEqual(actual, fn(start, end), atol=0, rtol=0)
-
     @skipIfXpu(msg="triton dependency - torch-xpu-ops: 2554")
     @config.patch({"eager_numerics.division_rounding": False})
     @xfailIfROCm
