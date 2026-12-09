@@ -2265,6 +2265,40 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             num_partitions = get_num_partitions(code)
             self.assertEqual(num_partitions, 2)
 
+        @torch._inductor.config.patch("graph_partition", False)
+        def test_cudagraph_unsafe_effectful_custom_op(self, device):
+            from torch._higher_order_ops.effects import (
+                _EffectType,
+                _register_effectful_op,
+            )
+
+            @torch.library.custom_op(
+                "mylib::effectful_cudagraph_unsafe",
+                mutates_args=(),
+                tags=(torch._C.Tag.cudagraph_unsafe,),
+            )
+            def effectful_cudagraph_unsafe(x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+            @effectful_cudagraph_unsafe.register_fake
+            def _(x):
+                return torch.empty_like(x)
+
+            def f(x):
+                return effectful_cudagraph_unsafe(x + 1) * 2
+
+            handle = _register_effectful_op(
+                effectful_cudagraph_unsafe._opoverload, _EffectType.ORDERED
+            )
+            try:
+                f_compiled = torch.compile(f, mode="reduce-overhead")
+                x = torch.randn(4, device=device)
+                for _ in range(3):
+                    self.assertEqual(f_compiled(x), f(x))
+                self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
+            finally:
+                handle.destroy()
+
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("implicit_fallbacks", True)
         @torch._dynamo.config.patch("capture_dynamic_output_shape_ops", True)
