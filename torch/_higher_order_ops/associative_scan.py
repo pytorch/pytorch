@@ -238,11 +238,20 @@ def associative_scan(
             )
         if any(x.ndim <= d for x in lxs):
             raise ValueError("All xs leaves must have at least 'dim + 1' dimensions")
+        if any(x.shape[d] != lxs[0].shape[d] for x in lxs[1:]):
+            raise ValueError("All xs leaves must have the same scan dimension size")
 
     ndim = leaves_xs_orig[0].ndim
+    orig_dim = dim
     dim = utils.canonicalize_dim(ndim, dim)
 
     _validate_input(combine_fn, leaves_xs_orig, dim, reverse, combine_mode)
+
+    # A negative dim is resolved against the first leaf's rank only.
+    if orig_dim < 0 and any(x.ndim != ndim for x in leaves_xs_orig[1:]):
+        raise ValueError(
+            "All xs leaves must have the same number of dimensions when dim is negative"
+        )
 
     # Move scan dim to 0 and always perform scan on dim 0
     leaves_xs = [torch.movedim(elem, dim, 0) for elem in leaves_xs_orig]
