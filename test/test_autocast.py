@@ -279,7 +279,6 @@ class TestAutocastFloat32(TestCase):
 class TestAutocastDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyXPU
     def test_xpu_autocast_float32_mixed_dtype_linear(self, device):
         linear = torch.nn.Linear(4, 3, device=device, dtype=torch.bfloat16)
         x = torch.randn(2, 4, device=device, dtype=torch.float32)
