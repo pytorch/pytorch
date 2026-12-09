@@ -32,7 +32,6 @@ from torch._dynamo.variables import (
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
-    skipIfWindows,
     TEST_CUDA,
     TEST_XPU,
 )
@@ -57,6 +56,9 @@ ignored_c_binding_in_graph_function_names = {
     "torch.sparse_csr_tensor",
     "torch.cuda._get_device_properties",
     "torch.xpu._get_device_properties",
+    "torch._C._get_deterministic_algorithms_default",
+    "torch._C._get_deterministic_algorithms_override",
+    "torch._C._set_deterministic_algorithms_override",
     # Ignored and go through rules defined at `trace_rules.check`.
     "torch._functionalize_are_all_mutations_under_no_grad_or_inference_mode",
     "torch._cslt_sparse_mm_search",
@@ -567,9 +569,6 @@ class TestModuleSurviveSkipFiles(torch._dynamo.test_case.TestCase):
     @unittest.skipIf(
         not torch.distributed.is_available(),
         "need to import MLP module from distributed",
-    )
-    @skipIfWindows(
-        msg="AssertionError: False is not true : MLP did not survive skip files"
     )
     def test_module_survive_skip_files(self):
         from torch.testing._internal.common_fsdp import MLP
