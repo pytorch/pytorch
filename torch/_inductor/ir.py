@@ -2041,8 +2041,8 @@ class Reduction(Loops):
         class _KDepRecordLoadStore(dependencies.RecordLoadStore):
             def __init__(self) -> None:
                 super().__init__(var_ranges, normalize=False)
-                self.k_symbols: set[sympy.Symbol] = set(reduction_vars)
-                self.k_vars: set[str] = set()
+                self.k_symbols: OrderedSet[sympy.Symbol] = OrderedSet(reduction_vars)
+                self.k_vars: OrderedSet[str] = OrderedSet()
 
             def _depends_on_k(self, obj: Any) -> bool:
                 if isinstance(obj, str):

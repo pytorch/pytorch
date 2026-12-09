@@ -23984,11 +23984,11 @@ if RUN_GPU:
 
         def test_unroll_outer_reductions_limits(self):
             x = torch.randn(64, 16, 256, device=GPU_TYPE)
-            for patch in (
+            for cfg_patch in (
                 {"unroll_reductions_threshold": 1},
                 {"unroll_outer_reductions_max_numel": 0},
             ):
-                with config.patch(patch):
+                with config.patch(cfg_patch):
                     self.assertTrue(
                         self._compile_check_and_has_reduction(lambda inp: inp.sum(1), x)
                     )
