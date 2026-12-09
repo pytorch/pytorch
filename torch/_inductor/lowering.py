@@ -5355,7 +5355,49 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
     )
 
 
+def _privatized_scatter_copies(self, values_numel) -> int:
+    """
+    Number of private copies to accumulate an index_put into, or 0 to scatter
+    into `self` directly. Many updates into a small destination serialize on
+    the atomic units; spreading them over copies of the destination and then
+    summing the copies removes that contention.
+    """
+    device = self.get_device()
+    if (
+        not config.privatize_small_scatter
+        or device is None
+        or device.type != "cuda"
+        or self.get_dtype() != torch.float32
+    ):
+        return 0
+    dst_numel = self.get_numel()
+    if not isinstance(dst_numel, (int, sympy.Integer)):
+        return 0
+    dst_numel = int(dst_numel)
+    if dst_numel == 0:
+        return 0
+    updates = V.graph.sizevars.optimization_hint(values_numel, fallback=0)
+    if updates < config.privatize_small_scatter_min_updates * dst_numel:
+        return 0
+    copies = min(
+        config.privatize_small_scatter_max_copies,
+        config.privatize_small_scatter_max_bytes // (dst_numel * 4),
+    )
+    # A prime number of copies, so that strided index patterns still spread
+    # over all of them.
+    copies = max((c for c in range(2, copies + 1) if sympy.isprime(c)), default=0)
+    return copies if copies >= config.privatize_small_scatter_min_copies else 0
+
+
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """
+    Lower ``self[indices] = values`` (``+=`` if ``accumulate``) in place.
+
+    Boolean indices, deterministic mode, and dtypes without a usable atomic
+    add fall back to ATen. Everything else becomes a Scatter into ``self``;
+    many accumulating updates into a small destination first go through
+    private copies (see ``_privatized_scatter_copies``).
+    """
     if may_realize:
 
         def indice_slice_from_randperm(indice):
@@ -5461,6 +5503,45 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     device = self.get_device()
     if device is None:
         raise AssertionError("expected: device is not None")
+    copies = (
+        _privatized_scatter_copies(self, sympy_product(expected_vals_size))
+        if accumulate and x_ndim > 0
+        else 0
+    )
+    if copies:
+        # Updates sharing an index entry (a row of `values`) go to the same
+        # copy; consecutive entries go to different copies.
+        non_consecutive = any(
+            cur - prev != 1 for prev, cur in itertools.pairwise(tensor_indices)
+        )
+        first = 0 if non_consecutive else tensor_indices[0]
+
+        def private_indexer(idx):
+            entry = sympy.S.Zero
+            for dim, size in zip(range(first, first + len(tensor_size)), tensor_size):
+                entry = entry * size + idx[dim]
+            return (ModularIndexing(entry, 1, copies), *inner_fn(idx))
+
+        private = full([copies, *x_size], 0, dtype=self.get_dtype(), device=device)
+        private.realize()
+        scatter = ir.Scatter(
+            device=device,
+            dtype=self.get_dtype(),
+            inner_fn=values.make_loader(),
+            ranges=expected_vals_size,
+            output_indexer=private_indexer,
+            scatter_mode="atomic_add",
+        )
+        buffer = ir.ComputedBuffer(
+            name=None,
+            layout=ir.MutationLayoutSHOULDREMOVE(private),
+            data=scatter,
+        )
+        buffer.name = V.graph.register_buffer(buffer)
+        V.graph.register_operation(buffer)
+        mutate_to(self, add(self, sum_(private, [0])))
+        return self
+
     scatter = ir.Scatter(
         device=device,
         dtype=self.get_dtype(),
