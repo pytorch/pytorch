@@ -1335,8 +1335,10 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics. False does not opt out when deterministic
-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
+# if we know they affect numerics, and by default turns off Triton's FMA
+# contraction (see triton.enable_fp_fusion). False does not opt out when
+# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
+# in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2086,8 +2088,10 @@ avoid_32bit_indexing_guards: bool = False
 # made while generating it. Choices made before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
-# as without this flag.
-# So far covers Triton reduction kernels from the main SIMD codegen path.
+# as without this flag. Unbacked sizes, which have no hint to guard on, already get one
+# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# speed when the sizes fit.
+# So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
@@ -2580,10 +2584,19 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so disable this
-    # for results that do not depend on the configs autotuning picks.
-    # emulate_precision_casts also disables it.
-    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+    # Which multiply-adds become FMAs can depend on the block size, so results can
+    # depend on the configs autotuning picks.
+    #   None (default): contract, except in deterministic and batch-invariant mode.
+    #   True: contract, even in deterministic and batch-invariant mode. For
+    #     workloads whose numerics baselines predate deterministic mode turning
+    #     contraction off.
+    #   False: never contract.
+    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
+    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # fbcode defaults to True until internal deterministic-mode baselines move.
+    enable_fp_fusion: bool | None = get_tristate_env(
+        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
+    )
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
