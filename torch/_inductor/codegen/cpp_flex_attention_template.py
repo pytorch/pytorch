@@ -263,7 +263,7 @@ INIT_PARAMS = r"""
 #include <ATen/native/CPUBlas.h>
 #include <ATen/Context.h>
 #include <ATen/cpu/Utils.h>
-{{template.codegen_micro_gemm(kernel.kernel_name)}}
+{{template.codegen_micro_gemm(kernel.kernel_name, is_decoding, use_pv_micro_gemm)}}
 {{template.codegen_softmax_fusion(kernel.kernel_name)}}
 {{template.codegen_brgemm_pack_function(kernel.kernel_name)}}
 {{template.codegen_amx_helpers(kernel.kernel_name)}}
@@ -1303,10 +1303,6 @@ class CppFlexAttentionTemplate(CppTemplate):
         self.kv_block_size = kv_block_size
         self.q_block_size = q_block_size
         self.partition_size = partition_size
-        self.head_size_v = 0
-        self.q_seq_len = 0
-        self.is_decoding = False
-        self.use_pv_micro_gemm = False
         self.has_other_buffer = has_other_buffer
         self.no_full_kv_block = no_full_kv_block
         self.other_buffer_input_offset = 2
@@ -1601,11 +1597,12 @@ class CppFlexAttentionTemplate(CppTemplate):
         self.accumulate_dtype = torch.float
         self.input_dtype = query.layout.dtype
         # softmax(q @ k.T) @ v uses the micro gemm only for fp16, whose brgemm fallback is slower.
-        self.use_pv_micro_gemm = self.input_dtype == torch.float16
-        self.head_size_v = value.layout.size[3]
-        self.q_seq_len = query.layout.size[1]
+        use_pv_micro_gemm = self.input_dtype == torch.float16
 
         num_threads = parallel_num_threads()
+        FLEX_TEMPLATE = self.choose_flex_template(
+            self.input_nodes[0], self.input_nodes[1], num_threads
+        )
         if not isinstance(self.output_node, ir.IRNode):
             raise AssertionError(f"expected ir.IRNode, got {type(self.output_node)}")
         buf_out = TensorBox.create(self.output_node)
@@ -1627,7 +1624,8 @@ class CppFlexAttentionTemplate(CppTemplate):
             has_full_kv_block=not self.no_full_kv_block,
             accumulate_dtype=self.accumulate_dtype,
             query_dtype=self.input_dtype,
-            use_pv_micro_gemm=self.use_pv_micro_gemm,
+            use_pv_micro_gemm=use_pv_micro_gemm,
+            is_decoding=FLEX_TEMPLATE is FLEX_DECODING_TEMPLATE,
             kvBlockSize=self.kv_block_size,
             qBlockSize=self.q_block_size,
             template=self,
@@ -1648,10 +1646,6 @@ class CppFlexAttentionTemplate(CppTemplate):
                 stack.enter_context(
                     patch.object(V.graph, "get_dtype", self._fake_get_dtype(buf))
                 )
-            FLEX_TEMPLATE = self.choose_flex_template(
-                self.input_nodes[0], self.input_nodes[1], num_threads
-            )
-            self.is_decoding = FLEX_TEMPLATE is FLEX_DECODING_TEMPLATE
             return self._template_from_string(INIT_PARAMS + FLEX_TEMPLATE).render(
                 **options
             )
@@ -1685,8 +1679,8 @@ class CppFlexAttentionTemplate(CppTemplate):
             )
         )
 
-    def gemm_blocking(self, n_dim) -> GemmBlocking:
-        if self.is_decoding:
+    def gemm_blocking(self, n_dim, is_decoding: bool) -> GemmBlocking:
+        if is_decoding:
             return GemmBlocking(1, 16, 1)
         n = sympy.sympify(n_dim)
         block_n = 16
@@ -1694,7 +1688,9 @@ class CppFlexAttentionTemplate(CppTemplate):
             block_n = next((bn for bn in (64, 32, 16) if int(n) % bn == 0), 16)
         return GemmBlocking(8, block_n, 1)
 
-    def micro_gemm_define(self, kernel_name: str):
+    def micro_gemm_define(
+        self, kernel_name: str, is_decoding: bool, use_pv_micro_gemm: bool
+    ):
         from torch._inductor.codegen.cpp_gemm_template import (
             CppTemplateKernel,
             parallel_num_threads,
@@ -1703,12 +1699,12 @@ class CppFlexAttentionTemplate(CppTemplate):
         from torch._inductor.virtualized import V
 
         # fp32 with fewer rows per head is measured slower with large blocking
-        q_len = sympy.sympify(self.q_seq_len)
+        q_len = sympy.sympify(self.input_nodes[0].get_size()[2])
         small_q = q_len.is_number and int(q_len) < 16
         if self.input_dtype == torch.float32 and small_q:
             qk_blocking = GemmBlocking(1, 16, 1)
         else:
-            qk_blocking = self.gemm_blocking(self.kv_block_size)
+            qk_blocking = self.gemm_blocking(self.kv_block_size, is_decoding)
         micro_gemm_trans = CppMicroGemmFP32Vec(
             kernel_name + "_kernel_micro_gemm_transpose_b",
             self.input_dtype,
@@ -1722,26 +1718,29 @@ class CppFlexAttentionTemplate(CppTemplate):
             pow2_m_tails=True,
         )
 
-        micro_gemm = CppMicroGemmFP32Vec(
-            kernel_name + "_kernel_micro_gemm",
-            self.input_dtype,
-            self.input_dtype,
-            self.accumulate_dtype,
-            self.accumulate_dtype,
-            self.gemm_blocking(self.head_size_v),
-            1,
-            True,
-            False,
-            pow2_m_tails=True,
-        )
-
         with V.set_graph_handler(V.graph):
             kernel = CppTemplateKernel("cpp_micro_gemm", parallel_num_threads())
-            code_trans = micro_gemm_trans.codegen_define(kernel)
-            code = micro_gemm.codegen_define(kernel) if self.use_pv_micro_gemm else ""
-        return code + code_trans
+            code = ""
+            if use_pv_micro_gemm:
+                head_size_v = self.input_nodes[2].get_size()[3]
+                micro_gemm = CppMicroGemmFP32Vec(
+                    kernel_name + "_kernel_micro_gemm",
+                    self.input_dtype,
+                    self.input_dtype,
+                    self.accumulate_dtype,
+                    self.accumulate_dtype,
+                    self.gemm_blocking(head_size_v, is_decoding),
+                    1,
+                    True,
+                    False,
+                    pow2_m_tails=True,
+                )
+                code = micro_gemm.codegen_define(kernel)
+            return code + micro_gemm_trans.codegen_define(kernel)
 
-    def codegen_micro_gemm(self, kernel_name: str):
-        micro_gemm = self.micro_gemm_define(kernel_name)
+    def codegen_micro_gemm(
+        self, kernel_name: str, is_decoding: bool, use_pv_micro_gemm: bool
+    ):
+        micro_gemm = self.micro_gemm_define(kernel_name, is_decoding, use_pv_micro_gemm)
         GEMM_SOURCE_CODE = MICRO_GEMM_TEMPLATE.replace("GEMM_DEFINE", micro_gemm)
         return self._template_from_string(GEMM_SOURCE_CODE).render()
