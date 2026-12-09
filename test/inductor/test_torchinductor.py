@@ -21455,7 +21455,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "max_autotune": True,
             "compile_threads": 1,
             "force_disable_caches": True,
-            "triton.enable_experimental_large_output_outer_reductions": True,
             "triton.autotune_experimental_large_output_outer_reductions": False,
         }
     )
@@ -21525,7 +21524,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "max_autotune": False,
             "compile_threads": 1,
             "force_disable_caches": True,
-            "triton.enable_experimental_large_output_outer_reductions": True,
             "triton.autotune_experimental_large_output_outer_reductions": False,
         }
     )
@@ -21564,7 +21562,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
         self.assertIn(f"r0_numel = {2048 // split}", code)
         self.assertIn(f"r0_numel = {split}", code)
-        self.assertIn("'enable_experimental_large_output_outer_reductions': True", code)
+        self.assertIn("'large_output_outer_plan': True", code)
 
         # A cheap producer keeps the one-pass reduction.
         def simple(x):
@@ -21763,7 +21761,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "max_autotune": True,
             "compile_threads": 1,
             "force_disable_caches": True,
-            "triton.enable_experimental_large_output_outer_reductions": True,
             "triton.autotune_experimental_large_output_outer_reductions": False,
         }
     )

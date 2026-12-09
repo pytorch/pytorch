@@ -1929,15 +1929,8 @@ class Reduction(Loops):
         structural_plan_allowed = (
             should_split
             and (
-                (
-                    config.triton.enable_experimental_large_output_outer_reductions
-                    and not config.triton.autotune_experimental_large_output_outer_reductions
-                )
-                or (
-                    config.triton.autotune_experimental_large_output_outer_reductions
-                    and not V.graph.cpp_wrapper
-                    and not V.graph.aot_mode
-                )
+                not config.triton.autotune_experimental_large_output_outer_reductions
+                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
             )
             and not config.deterministic
             and not config.batch_invariant
@@ -1960,17 +1953,13 @@ class Reduction(Loops):
             )
             and (
                 (reduction_numel_static and numel_static)
-                # With an experimental OUTER mode on, backed symbolic sizes are
-                # eligible too: the plan is chosen from their hints without a
-                # guard, and the split reduction is correct for any runtime size.
-                # The split, workspace cap and benchmarked plan choice follow the
-                # hints, so they suit sizes that stay near them.
+                # Backed symbolic sizes are eligible too: the plan is chosen from
+                # their hints without a guard, and the split reduction is correct
+                # for any runtime size. The split, workspace cap and benchmarked
+                # plan choice follow the hints, so they suit sizes that stay near
+                # them.
                 or (
-                    (
-                        config.triton.enable_experimental_large_output_outer_reductions
-                        or config.triton.autotune_experimental_large_output_outer_reductions
-                    )
-                    and not has_free_unbacked_symbols(reduction_numel)
+                    not has_free_unbacked_symbols(reduction_numel)
                     and not has_free_unbacked_symbols(numel)
                 )
             )

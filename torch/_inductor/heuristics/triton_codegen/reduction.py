@@ -391,7 +391,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         # dimension here.
         large_output_outer_configs = (
             [make_config(128, 8, num_warps=1, min_num_warps=1)]
-            if inductor_meta.get("enable_experimental_large_output_outer_reductions")
+            if inductor_meta.get("large_output_outer_plan")
             and not inductor_meta.get("deterministic")
             and not inductor_meta.get("are_deterministic_algorithms_enabled")
             and reduction_hint == ReductionHint.OUTER
