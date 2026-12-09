@@ -30,7 +30,11 @@ from torch._subclasses.complex_tensor import (
 )
 from torch._subclasses.complex_tensor._ops.common import INDUCTOR_OVERLOADS
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import (
+    free_unbacked_symbols,
+    statically_known_true,
+    sym_eq,
+)
 
 
 if TYPE_CHECKING:
@@ -52,6 +56,7 @@ def _maybe_wrap(value: Any, interleaved: bool) -> Any:
         return value
     if interleaved:
         return InterleavedComplexTensor(value)
+    value = torch.resolve_neg(value)
     return ComplexTensor(torch.real(value), torch.imag(value))
 
 
@@ -63,25 +68,47 @@ def _maybe_unwrap(value: Any) -> Any:
 
 def _unwrap_output(value: Any, meta: Any) -> Any:
     """
-    Unwrap a graph output, restoring the strides of non-contiguous, non-overlapping and
-    dense `ComplexTensor` outputs. The storage offset is not restored, and Inductor only
-    matches the stride order.
+    Unwrap a graph output, restoring the conj/neg bits of `ComplexTensor` outputs, and the
+    strides of non-contiguous, non-overlapping and dense ones. The storage offset is not
+    restored, and Inductor only matches the stride order.
     """
     if (
-        not isinstance(value, ComplexTensor)
-        or not isinstance(meta, Tensor)
-        or free_unbacked_symbols(meta)
+        isinstance(value, InterleavedComplexTensor)
+        and isinstance(meta, Tensor)
+        and not statically_known_true(sym_eq(value.stride(), meta.stride()))
+    ):
+        # e.g. results of `register_inductor` ops, whose strides follow the interleaved
+        # inputs rather than the original graph's.
+        value = value.to_complex_tensor()
+    if not isinstance(value, ComplexTensor) or not isinstance(meta, Tensor):
+        return _maybe_unwrap(value)
+    # The storage of a conj/neg view holds the conjugated/negated values, which the view
+    # bits then undo.
+    re, im = value.re, value.im
+    if meta.is_neg():
+        re, im = -re, -im
+    if meta.is_conj():
+        im = -im
+    if (
+        free_unbacked_symbols(meta)
         or meta.is_contiguous()
         or not is_non_overlapping_and_dense_or_false(meta)
     ):
         # Contiguous outputs skip `copy_strided`: its Inductor lowering fails on symbolic
         # strides such as `2*Max(1, s0)`.
-        return _maybe_unwrap(value)
-    real = torch.stack([value.re, value.im], dim=-1)
-    real = torch.ops.prims.copy_strided(real, [2 * s for s in meta.stride()] + [1])
-    out = torch.view_as_complex(real)
-    # Hide the alias of the real temporary, so the output is not an autograd view.
-    return torch.ops.aten._unsafe_view(out, out.shape)
+        out = torch.complex(torch.resolve_neg(re), torch.resolve_neg(im))
+    else:
+        real = torch.stack([re, im], dim=-1)
+        real = torch.ops.prims.copy_strided(real, [2 * s for s in meta.stride()] + [1])
+        out = torch.view_as_complex(real)
+    if meta.is_neg():
+        out = torch.ops.aten._neg_view(out)
+    if meta.is_conj():
+        out = torch.ops.aten._conj(out)
+    if out._is_view():
+        # Hide the alias of the temporary, so the output is not an autograd view.
+        out = torch.ops.aten._unsafe_view(out, out.shape)
+    return out
 
 
 def _is_view(node: Any) -> bool:
@@ -208,6 +235,11 @@ class _ComplexInterpreter(fx.Interpreter):
         super().__init__(gm, garbage_collect_values=False)
         # Maps id() of each wrapped InterleavedComplexTensor input to the unwrapped input.
         self.raw_inputs = raw_inputs
+        self.current_node: fx.Node | None = None
+
+    def run_node(self, n: fx.Node) -> Any:
+        self.current_node = n
+        return super().run_node(n)
 
     def call_function(self, target: Any, args: Any, kwargs: Any) -> Any:
         if (
@@ -224,6 +256,18 @@ class _ComplexInterpreter(fx.Interpreter):
             # `ComplexTensor` can't be viewed as another dtype, but the graph is functional,
             # so viewing an interleaved copy is equivalent.
             args = (InterleavedComplexTensor(args[0].as_interleaved()), *args[1:])
+        if target in INDUCTOR_OVERLOADS and (node := self.current_node) is not None:
+            # These run on interleaved inputs, and their output layout may depend on the
+            # input layout and conj bit, so match those to the original graph's.
+            args, kwargs = pytree.tree_map(
+                lambda a, n: InterleavedComplexTensor(
+                    _unwrap_output(a, n.meta.get("val"))
+                )
+                if isinstance(a, ComplexTensor) and isinstance(n, fx.Node)
+                else a,
+                (args, kwargs),
+                (node.args, node.kwargs),
+            )
         if isinstance(target, torch._ops.HigherOrderOperator):
             # HOP subgraphs are not decomposed; run them on plain complex tensors.
             args, kwargs = pytree.tree_map(_maybe_unwrap, (args, kwargs))
