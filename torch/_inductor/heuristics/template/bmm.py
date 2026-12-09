@@ -90,7 +90,7 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         # Host descriptors are built from the base buffer, so they cannot carry a
         # storage offset, and one aliased kernel arg cannot hold two descriptors.
         host_side_tma = (
-            use_host_side_tma()
+            use_host_side_tma(kernel_inputs)
             and all(
                 node.get_layout().offset == 0
                 for node, broadcast in ((mat1, a_broadcast), (mat2, b_broadcast))

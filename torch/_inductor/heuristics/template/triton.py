@@ -3583,7 +3583,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "NUM_SMS": get_num_sms(two_ctas=two_ctas),
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
-                "HOST_SIDE_TMA": use_host_side_tma(),
+                "HOST_SIDE_TMA": use_host_side_tma(kernel_inputs),
             }
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
