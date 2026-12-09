@@ -761,6 +761,42 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             compiled_fn(torch.randn(3, 4, device=self.device_type)).shape, (48,)
         )
 
+    def test_strided_shard_select_compile_on_one_rank(self):
+        # Under compile_on_one_rank the mesh coordinate is an unbacked SymInt,
+        # so picking this rank's _StridedShard piece cannot index a list of
+        # shards. Every rank must produce the same graph and match eager.
+        def make_fn(mesh, dst):
+            def fn(local):
+                dt = DTensor.from_local(local, mesh, (Replicate(),) * 2)
+                return dt.redistribute(mesh, dst).to_local()
+
+            return fn
+
+        x = torch.arange(30.0, device=self.device_type).reshape(5, 6)
+        targets = (
+            (Replicate(), _StridedShard(0, split_factor=2)),
+            (_StridedShard(0, split_factor=3), Replicate()),
+            (Replicate(), _StridedShard(1, split_factor=2)),
+        )
+        graphs_by_target: dict[tuple[Placement, ...], list[str]] = {
+            dst: [] for dst in targets
+        }
+        for rank in range(4):
+            dist.destroy_process_group()
+            dist.init_process_group("fake", store=FakeStore(), rank=rank, world_size=4)
+            mesh = init_device_mesh(self.device_type, (2, 2))
+            for dst in targets:
+                fn = make_fn(mesh, dst)
+                backend = AotEagerAndRecordGraphs()
+                torch._dynamo.reset()
+                with torch.compiler.config.patch(compile_on_one_rank=True):
+                    compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
+                    self.assertEqual(compiled_fn(x), fn(x))
+                self.assertEqual(len(backend.fw_graphs), 1)
+                graphs_by_target[dst].append(str(backend.fw_graphs[0].code).strip())
+        for dst, graphs in graphs_by_target.items():
+            self.assertEqual(len(set(graphs)), 1, f"rank-specific graphs for {dst}")
+
     def test_strided_shard_not_shard_order_redistribute(self):
         # _StridedShard(0, sf=3) is not a shard order on a 2x2 mesh, so the greedy
         # planner computes mesh dim 1's logical shape from it. That must neither
