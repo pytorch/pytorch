@@ -144,6 +144,7 @@ __global__ void prepare_grouped_gemm_data(
     // With few rows per group (e.g. MoE experts at decode), B's N rows then
     // fill the tile's long side and A's few rows go to its short side.
     // Only pointers, shapes and strides change; out^T is column-major.
+    // Scales are not swapped: only the unscaled bf16 kernel sets swap_ab.
     DtypeA* a_ptr = A_ptrs[tid];
     A_ptrs[tid] = reinterpret_cast<DtypeA*>(B_ptrs[tid]);
     B_ptrs[tid] = reinterpret_cast<DtypeB*>(a_ptr);
