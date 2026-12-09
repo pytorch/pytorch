@@ -748,7 +748,9 @@ class MixOrderReduction:
         cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> MixOrderPlan | None:
         """Return how node1 and node2 fuse (mixed order or row groups), or None."""
-        if not config.triton.mix_order_reduction:
+        # Both fusion eligibility and the fused kernel's split size/warp config
+        # depend on the row count, breaking per-sample invariance under batch_invariant.
+        if not config.triton.mix_order_reduction or config.batch_invariant:
             return None
         if _has_grid_split(node1) or _has_grid_split(node2):
             return None
