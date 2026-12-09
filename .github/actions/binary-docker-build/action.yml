@@ -77,6 +77,29 @@ runs:
             echo "${DOCKER_TOKEN}" | docker login docker.io -u "${DOCKER_ID}" --password-stdin
           fi
           set -x
+
+          # The hash tag already holds a build of these sources. Rebuilding it
+          # re-resolves unpinned packages and changes the image under jobs using
+          # it, so point the other tags at the existing image instead.
+          if [[ "${WITH_PUSH:-false}" == "true" ]]; then
+            HASH_TAG="${PREFIX}-${CI_FOLDER_SHA}"
+            for attempt in 1 2 3; do
+              if err=$(docker buildx imagetools inspect "${HASH_TAG}" 2>&1 > /dev/null); then
+                echo "::notice::${HASH_TAG} already exists, not rebuilding it"
+                docker buildx imagetools create "${TAGS[@]}" "${HASH_TAG}"
+                exit 0
+              fi
+              if grep -qiE 'not found|manifest unknown' <<< "${err}"; then
+                break
+              fi
+              echo "${err}" >&2
+              if (( attempt == 3 )); then
+                echo "::error::Could not tell whether ${HASH_TAG} exists, so not rebuilding it in place"
+                exit 1
+              fi
+              sleep $((attempt * 15))
+            done
+          fi
         fi
 
         bash .github/scripts/build_with_remote_buildkit.sh \
