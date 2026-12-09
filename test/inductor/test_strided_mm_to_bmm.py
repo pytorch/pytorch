@@ -94,13 +94,39 @@ class TestStridedMmToBmm(TestCase):
         self.assertNotIn(f"empty_strided_cuda(({B}, {N}, {M})", code)
         self.assertEqual(code.count("@triton.jit"), 1)
 
-    def test_training_does_not_fire(self, device):
-        mod = TokenMixer(N, M, bias=True).to(device)
-        x = torch.randn(B, N, D, device=device, requires_grad=True)
+    def check_training(self, fn, x, params, *, rewrites):
+        inputs = (x.requires_grad_(), *params)
         with config.patch(strided_mm_to_bmm=True, force_disable_caches=True):
-            torch.compile(mod)(x).sum().backward()
-        self.assertIsNotNone(x.grad)
-        self.assertEqual(counters["inductor"]["strided_mm_to_bmm"], 0)
+            actual = torch.autograd.grad(torch.compile(fn)(x).sum(), inputs)
+        expected = torch.autograd.grad(fn(x).sum(), inputs)
+        self.assertEqual(actual, expected, **TOL[x.dtype])
+        self.assertEqual(counters["inductor"]["strided_mm_to_bmm"], rewrites)
+
+    def test_training_copy_saved_for_backward(self, device):
+        # The copy is also the weight gradient's operand, so it stays; the grad copy feeding dy @ W
+        # is used by the weight gradient too
+        mod = TokenMixer(N, M, bias=True).to(device)
+        matched = []
+        match_gemms = strided_mm_to_bmm_pass._match_gemms
+
+        def spy(clone, K):
+            gemms = match_gemms(clone, K)
+            matched.append(gemms is not None)
+            return gemms
+
+        with mock.patch.object(strided_mm_to_bmm_pass, "_match_gemms", spy):
+            x = torch.randn(B, N, D, device=device)
+            self.check_training(mod, x, list(mod.parameters()), rewrites=0)
+        self.assertEqual(matched, [False, False])
+
+    def test_training_frozen_weight_backward(self, device):
+        # A frozen channel linear before a token linear: in the backward only dx = dy @ W reads the copy
+        # of dy, the token linear's input gradient transposed back, which comes from an mm. R = 64
+        # passes the fp32 CUDA-core guard.
+        x, w, b = self.inputs(device, n=D)
+        fc = nn.Linear(D, D, device=device).requires_grad_(False)
+        fn = lambda x: token_linear(fc(x), w, b)  # noqa: E731
+        self.check_training(fn, x, [w, b], rewrites=1)
 
     def test_strict_numerics_does_not_fire(self, device):
         # The bmm gets a different cuBLAS kernel than eager's mm, so fp32 would differ in the last bits
@@ -268,7 +294,7 @@ class TestStridedMmToBmm(TestCase):
     @parametrize("m", [48, 56])
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_byte_model_bias(self, device, form, m, dtype):
-        # An addmm left after unfuse_bias_* (16-bit keeps the bias in the GEMM) becomes a baddbmm,
+        # An addmm whose bias post_grad keeps in the GEMM (16-bit) becomes a baddbmm that keeps it,
         # which writes the broadcast bias and reads it back: 1.5 * R * M on top of the weight re-reads,
         # so 2 * R * K > 2 * K * M / C + 1.5 * R * M holds for M < 51 here. nn.Linear on the transposed
         # input adds the bias after the GEMM; that add stays as it is and costs nothing.
@@ -287,6 +313,15 @@ class TestStridedMmToBmm(TestCase):
         x, w, b = self.inputs(device, dtype)
         fn = lambda x, w, b: token_linear(F.gelu(x), w, b)  # noqa: E731
         self.check(fn, x, w, b, rewrites=0, dtype=dtype)
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_addmm_producer(self, device, dtype):
+        # post_grad moves an fp32 addmm's bias into a pointwise add, which absorbs the copy
+        x, w, b = self.inputs(device, dtype)
+        w0 = torch.randn(D, D, device=device, dtype=dtype)
+        b0 = torch.randn(D, device=device, dtype=dtype)
+        fn = lambda x, w, b: token_linear(F.linear(x, w0, b0), w, b)  # noqa: E731
+        self.check(fn, x, w, b, rewrites=int(dtype == torch.bfloat16), dtype=dtype)
 
     def test_pointwise_producer_behind_view(self, device):
         x, w, b = self.inputs(device)
@@ -334,17 +369,24 @@ class TestStridedMmToBmm(TestCase):
         self.check(fn, x, w, b, w2, rewrites=2)
 
     def test_two_linears_share_copy(self, device):
-        # two token linears read one copy, and one of them has K padded by pad_mm
         x, w, b = self.inputs(device)
-        w2 = torch.randn(8, N + 2, device=device)
+        w2 = torch.randn(8, N, device=device)
 
         def fn(x, w, w2):
             t = x.transpose(1, 2).contiguous().view(B * D, N)
             y = torch.mm(t, w.t()).view(B, D, M)
-            z = torch.mm(F.pad(t, (0, 2)), w2.t()).view(B, D, 8)
+            z = torch.mm(t, w2.t()).view(B, D, 8)
             return y + 1, z.sigmoid()
 
         self.check(fn, x, w, w2, rewrites=2)
+
+    @config.patch(force_shape_pad=True)
+    def test_pad_mm_pads_bmm(self, device):
+        # The pass runs before pad_mm, which pads K of the bmm as it would have padded the mm's
+        x, w, b = self.inputs(device, n=N + 1)
+        code = self.check(token_linear, x, w, b, rewrites=1)
+        self.assertIn("extern_kernels.bmm(", code)
+        self.assertIn(f"({B}, {D}, {N + 4})", code)
 
     def test_copy_with_other_users(self, device):
         x, w, b = self.inputs(device)
@@ -354,16 +396,6 @@ class TestStridedMmToBmm(TestCase):
             return F.linear(t, w, b), t * 2
 
         self.check(fn, x, w, b, rewrites=0)
-
-    def test_negative_k_pad(self, device):
-        # A negative pad crops K; it is not pad_mm's zero padding
-        x, w, _ = self.inputs(device)
-
-        def fn(x, w):
-            t = x.transpose(1, 2).contiguous().view(B * D, N)
-            return torch.mm(F.pad(t, (0, -2)), w[:, :-2].t())
-
-        self.check(fn, x, w, rewrites=0)
 
     @parametrize("d", [16, 31, 32])
     def test_few_rows_per_batch(self, device, d):

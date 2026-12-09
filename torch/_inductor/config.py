@@ -343,12 +343,11 @@ pattern_matcher = True
 # set to True to enable the back-to-back GEMM pass
 b2b_gemm_pass = False
 
-# Inference: rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear
-# on x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
-# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA devices and with
-# numerics="default". Off by default on ROCm (on MI350X one of three models regresses, for an
-# unexplained reason) and in builds without CUDA.
-strided_mm_to_bmm = torch.version.cuda is not None
+# Rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear on
+# x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
+# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA (and ROCm)
+# tensors and with numerics="default".
+strided_mm_to_bmm = True
 
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
 # opt-in until scheduler-level dedup is implemented.

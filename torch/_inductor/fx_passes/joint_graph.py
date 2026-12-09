@@ -47,6 +47,7 @@ from ..pattern_matcher import (
 )
 from .decompose_mem_bound_mm import check_device
 from .replace_random import replace_random_passes
+from .strided_mm_to_bmm import strided_mm_to_bmm_pass
 
 
 PatternMatcherPass = functools.partial(
@@ -868,6 +869,10 @@ def joint_graph_passes(
             auto_chunker_log.debug("AutoChunker fail.", exc_info=True)
 
     if config.pattern_matcher:
+        if config.strided_mm_to_bmm and config.numerics == "default":
+            # before pad_mm (in pass_patterns), which then pads the bmm
+            observer = GraphTransformObserver(graph, "strided_mm_to_bmm")
+            count += observer.apply_graph_pass(strided_mm_to_bmm_pass) or 0
         for i, patterns in enumerate(pass_patterns):
             maybe_count = GraphTransformObserver(
                 graph, f"pass_pattern_{i}"
