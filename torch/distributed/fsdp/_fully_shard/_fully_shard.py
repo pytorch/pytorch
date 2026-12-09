@@ -1238,8 +1238,9 @@ class FSDPModule:
         with post-accumulate-grad hooks (e.g. optimizer in backward) and no
         all-reduce or all-reduce hook; the reduce-scatter output of an HSDP
         backward that skips the all-reduce; with an all-reduce or all-reduce
-        hook, the copies unless they become new gradients without such hooks;
-        and the cast buffer of a run where every parameter needs padding.
+        hook, the copies unless they become new gradients and there are no
+        post-accumulate-grad hooks; and the cast buffer of a run where every
+        parameter needs padding.
         The sharded gradients then belong to the current stream: if you free
         them on another stream, make the current stream wait on that stream
         first.
