@@ -3322,16 +3322,28 @@ class TestMaxAutotune(TestCase):
         use_decompose_k_choice.cache_clear()
         a = torch.randn(M, K, dtype=dtype, device=GPU_TYPE)
         b = torch.randn(K, N, dtype=dtype, device=GPU_TYPE)
-        with config.patch(
-            {
-                "triton.num_decompose_k_splits": 10,
-                "triton.decompose_k_threshold": 32,
-                "triton.decompose_k_threshold_sub_wave": 4,
-            }
-        ):
-            _, code = run_and_get_code(torch.compile(lambda a, b: a @ b), a, b)
+        names: list[str] = []
+
+        def record(choices):
+            names.extend(c.name for c in choices)
+            return choices
+
+        add_preprocessing_fn(record)
+        try:
+            with config.patch(
+                {
+                    "triton.num_decompose_k_splits": 10,
+                    "triton.decompose_k_threshold": 32,
+                    "triton.decompose_k_threshold_sub_wave": 4,
+                }
+            ):
+                _, code = run_and_get_code(torch.compile(lambda a, b: a @ b), a, b)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
         has_decompose_k = any("benchmark_decompose_k_mm" in c for c in code)
         self.assertEqual(has_decompose_k, few_tiles)
+        # The sub-wave threshold only adds decompose_k; Triton mm stays.
+        self.assertTrue(any(n.startswith("triton_") for n in names), names)
 
     @unittest.skipIf(
         config.triton.native_matmul,

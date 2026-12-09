@@ -2711,7 +2711,8 @@ class triton:
     # decompose_k_threshold for bf16, fp16 and TF32 matmuls on B200 (SM 10.0)
     # whose 128x128 output tiles fill less than one wave (the smaller of the
     # two thresholds applies). Such a GEMM benefits from splitting K at a
-    # smaller K/M and K/N ratio.
+    # smaller K/M and K/N ratio. Set it to at least decompose_k_threshold to
+    # turn it off.
     decompose_k_threshold_sub_wave = int(
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_THRESHOLD_SUB_WAVE", "4")
     )
