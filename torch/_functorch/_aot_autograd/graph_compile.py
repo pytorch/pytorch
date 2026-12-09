@@ -43,6 +43,7 @@ from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node
 from torch.fx.experimental.symbolic_shapes import (
     fx_placeholder_vals,
+    GuardOnDataDependentSymNode,
     statically_known_true,
 )
 from torch.fx.graph_module import GraphModule
@@ -95,6 +96,7 @@ from .schemas import (
     FlatFn,
     FxValue,
     MutationType,
+    PlainTensorMeta,
     SubclassMeta,
     ViewAndMutationMeta,
 )
@@ -213,7 +215,13 @@ def _bw_mutated_inputs_overlapping_other_inputs(
         return []
     tensors = {i: a for i, a in enumerate(aot_state.flat_args) if isinstance(a, Tensor)}
     indices = list(tensors)
-    groups = _storage_overlap_partition(aot_state.aot_config, list(tensors.values()))
+    try:
+        groups = _storage_overlap_partition(
+            aot_state.aot_config, list(tensors.values())
+        )
+    except GuardOnDataDependentSymNode:
+        # Unbacked sizes make the overlap undecidable; don't retrace.
+        return []
     overlapping = {indices[j] for group in groups for j in group}
     result = [i for i in bw_mutated if i in overlapping]
     if not synthetic_base_wrapper.needs_post_compile:
@@ -263,19 +271,25 @@ def aot_stage1_graph_capture(
         else 0
     )
     # With the killswitch off, backward mutations get neither a retrace nor an
-    # overlap guard. The guard is computed before tracing, which can apply
+    # overlap guard, and neither do inputs whose overlap unbacked sizes make
+    # undecidable. The guard is computed before tracing, which can apply
     # in-graph input mutations such as set_() to these fake inputs.
     use_partition_guard = _use_storage_overlap_partition_guard()
-    bw_mutation_guard = (
-        storage_overlap_partition_guard(aot_config, orig_flat_args)
-        if use_partition_guard and aot_state.needs_autograd
-        else None
-    )
+    bw_mutation_guard = None
+    overlap_decidable = True
+    if use_partition_guard and aot_state.needs_autograd:
+        try:
+            bw_mutation_guard = storage_overlap_partition_guard(
+                aot_config, orig_flat_args
+            )
+        except GuardOnDataDependentSymNode:
+            overlap_decidable = False
     # A retrace reuses the fake inputs, so it is only sound if the first trace
     # leaves their aliasing alone, which in-graph set_() and resize_() don't.
     # Export rejects synthetic bases.
     can_retrace = (
         use_partition_guard
+        and overlap_decidable
         and not aot_config.is_export
         and not any(
             i.mutates_storage_metadata or i.mutation_inductor_storage_resize
@@ -2284,13 +2298,24 @@ def _categorize_saved_tensors_for_backward(
     fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]
     num_fw_outs_saved_for_bw = len(fw_outs_saved_for_bw)
 
-    # Inputs the backward writes back to with copy_. Their forward graph index
-    # is their index in the runtime args, which don't include effect tokens.
-    num_tokens = len(fw_metadata.tokens)
-    input_idx = {
-        n.name: i - num_tokens
-        for i, n in enumerate(fw_module.graph.find_nodes(op="placeholder"))
-    }
+    # Forward graph inputs mapped to their index in CompiledFunction.forward's
+    # args. The graph's inputs start with the effect tokens, which aren't in
+    # the args. With tensor-subclass inputs the graph's inputs are unwrapped,
+    # and only the plain tensor inputs have an arg of their own.
+    placeholders = fw_module.graph.find_nodes(op="placeholder")
+    placeholders = placeholders[len(fw_metadata.tokens) :]
+    if inner_meta is fw_metadata:
+        input_idx = {n.name: i for i, n in enumerate(placeholders)}
+    else:
+        arg_idx = {
+            m.unwrapped_idx: i
+            for i, m in enumerate(fw_metadata.subclass_inp_meta)
+            if isinstance(m, PlainTensorMeta)
+        }
+        input_idx = {
+            n.name: arg_idx[i] for i, n in enumerate(placeholders) if i in arg_idx
+        }
+    # Inputs the backward writes back to with copy_.
     bw_copy_dsts = {
         n.args[0].name
         for n in bw_module.graph.find_nodes(
@@ -2309,7 +2334,7 @@ def _categorize_saved_tensors_for_backward(
             num_opaque_objects_saved_for_bw += 1
         elif isinstance(node, torch.fx.Node) and "val" in getattr(node, "meta", {}):
             if is_fake_tensor(node.meta["val"]):
-                if node.op == "placeholder" and node.name in bw_copy_dsts:
+                if node.name in bw_copy_dsts and node.name in input_idx:
                     saved_tensor_inputs_mutated_in_bw[
                         len(saved_tensor_is_graph_input)
                     ] = input_idx[node.name]

@@ -1983,6 +1983,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                         self.assertEqual(out, opt_out)
                         self.assertEqual(buf, opt_buf)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+            # The forward ran under cudagraphs.
+            self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
         @torch._functorch.config.patch("enable_autograd_cache", True)
         @torch._inductor.config.patch("fx_graph_cache", True)

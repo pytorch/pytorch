@@ -35,6 +35,7 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.symbolic_shapes import (
     guarding_hint_or_throw,
+    GuardOnDataDependentSymNode,
     has_free_unbacked_symbols,
     is_concrete_int,
     is_nested_int,
@@ -247,11 +248,16 @@ def create_synthetic_base_metadata(
             else m.input_info[outer_indices[0]].mutates_metadata
         )
         requires_grad = any(m.input_info[x].requires_grad for x in outer_indices)
+        # Like the metadata pass, False for a base that isn't mutated in the
+        # forward (its aliases are only mutated in the backward).
         mutations_under_no_grad_or_inference_mode = (
-            all(
-                m.input_info[x].mutations_under_no_grad_or_inference_mode
-                for x in outer_indices
-                if m.input_info[x].mutates_data
+            (
+                mutates_data
+                and all(
+                    m.input_info[x].mutations_under_no_grad_or_inference_mode
+                    for x in outer_indices
+                    if m.input_info[x].mutates_data
+                )
             )
             if len(outer_indices) > 1
             else m.input_info[
@@ -572,16 +578,23 @@ def _shared_storage_groups(tensors: list[Tensor]) -> tuple[tuple[int, ...], ...]
 
 def storage_overlap_partition_for_cache_key(
     aot_config: AOTConfig, inputs: Sequence[Any]
-) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...] | None]:
     """
     The storage groups and overlap partition the guard checks, but over every
-    tensor input, so the indices differ from the guard's.
+    tensor input, so the indices differ from the guard's. The partition is None
+    when unbacked sizes make it undecidable.
     """
     tensors = [x for x in inputs if isinstance(x, Tensor)]
     storage_groups = _shared_storage_groups(tensors)
     if not storage_groups:
         return (), ()
-    return storage_groups, _storage_overlap_partition(aot_config, tensors)
+    try:
+        return storage_groups, _storage_overlap_partition(aot_config, tensors)
+    except GuardOnDataDependentSymNode:
+        # The trace only depends on the overlap within a storage that a mutated
+        # input is in, which fails to compile with unbacked sizes, so no cached
+        # graph depends on it.
+        return storage_groups, None
 
 
 def storage_overlap_partition_guard(

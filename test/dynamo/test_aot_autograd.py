@@ -1974,6 +1974,40 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             torch.compile(M(), backend=backend)(x, buf, y, torch.eye(2) * 2)
         self.assertEqual(static_input_indices[1], static_input_indices[0])
 
+    @parametrize("bw_mutation", [False, True])
+    def test_input_mutation_in_bw_unbacked_aliased_inputs(self, bw_mutation):
+        # Unbacked sizes make the overlap of buf and y undecidable, which must
+        # not fail the compile of a training graph: it gets no backward-mutation
+        # guard and no retrace, as before backward mutations were handled.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                (buf,) = ctx.saved_tensors
+                if bw_mutation:
+                    buf.add_(1)
+                return g * 2, None
+
+        def f(x, buf, y):
+            return Fn.apply(x, buf).sum() + y.sum()
+
+        def make_inputs():
+            buf = torch.zeros(10)
+            y = buf[2:]
+            torch._dynamo.decorators.mark_unbacked(buf, 0)
+            torch._dynamo.decorators.mark_unbacked(y, 0)
+            return torch.ones(4, requires_grad=True), buf, y
+
+        ref_args, args = make_inputs(), make_inputs()
+        f(*ref_args).backward()
+        torch.compile(f, backend="aot_eager", fullgraph=True)(*args).backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
     def test_input_mutation_storage_overlap_full_view_recompiles(self):
         def f(field, indices, gain, workspace):
             torch.index_select(field, 0, indices, out=workspace)

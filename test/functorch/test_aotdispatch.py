@@ -3828,12 +3828,55 @@ def forward(self, add, tangents_1):
             x = torch.ones(4, requires_grad=True)
             return torch.eye(2) * 2, x, torch.zeros(4)
 
-        compiled_fn = aot_function(fn, nop)
+        fw_graphs = []
+
+        def fw_compiler(gm, example_inputs):
+            fw_graphs.append(gm)
+            return make_boxed_func(gm)
+
+        compiled_fn = aot_function(fn, fw_compiler=fw_compiler, bw_compiler=nop)
         ref_args, args = make_inputs(), make_inputs()
         fn(*ref_args).sum().backward()
         compiled_fn(*args).sum().backward()
         self.assertEqual(ref_args, args)
         self.assertEqual(ref_args[1].grad, args[1].grad)
+        with_effects = fw_graphs[0].graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.with_effects
+        )
+        self.assertTrue(with_effects)
+
+    @parametrize("buf_last", [False, True])
+    def test_backward_mutation_saved_input_after_subclass_input(self, buf_last):
+        # The forward graph's inputs are the unwrapped TwoTensor, while the
+        # caller's buf is found among the forward's args, where it is still
+        # wrapped.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(*args):
+            tt, buf, c = (args[0], args[2], args[1]) if buf_last else args
+            return Fn.apply(tt, buf).sum() + c.sum()
+
+        def make_inputs():
+            tt = TwoTensor(torch.ones(4), torch.ones(4)).requires_grad_()
+            buf, c = torch.zeros(4), torch.full((4,), 5.0)
+            return (tt, c, buf) if buf_last else (tt, buf, c)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        fn(*ref_args).backward()
+        compiled_fn(*args).backward()
+        self.assertEqual(ref_args[1:], args[1:])
+        self.assertEqual(ref_args[0].grad, args[0].grad)
 
     @functorch_config.patch(debug_assert=True)
     @parametrize("keep_input_mutations", [False, True])
