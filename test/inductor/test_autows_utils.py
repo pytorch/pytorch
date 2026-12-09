@@ -38,15 +38,14 @@ class AutoWSUtilsTests(TestCase):
                     "torch._inductor.autows_utils.meta_ws_enabled",
                     return_value=enabled,
                 ),
-                config.patch(
-                    {"triton.enable_tma_load_for_template_epilogue": setting}
-                ),
+                config.patch({"triton.enable_tma_load_for_template_epilogue": setting}),
             ):
                 self.assertEqual(
                     use_tma_load_for_template_epilogue(),
                     expected,
                     (enabled, setting),
                 )
+
 
 if __name__ == "__main__":
     run_tests()
