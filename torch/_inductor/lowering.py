@@ -419,6 +419,16 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     return x
 
 
+# The ops whose CUDA kernels read CPU scalar operands in the op math type, and
+# those that read CPU scalar divisors (their second operand) in it.
+_OPMATH_CPU_SCALAR_OPS = OrderedSet(
+    [aten.add, aten.sub, aten.rsub, aten.mul, aten._foreach_mul]
+)
+_OPMATH_CPU_SCALAR_DIVISOR_OPS = OrderedSet(
+    [aten.div, aten.true_divide, aten._foreach_div]
+)
+
+
 def transform_args(
     args: list[Any],
     kwargs: dict[str, Any],
@@ -463,16 +473,37 @@ def transform_args(
         for k in kwargs_indices:
             kwargs[k] = maybe_copy_cpu_scalar(kwargs[k], device)
 
+        # Eager's arithmetic ops read CPU scalars in the op math type (float32)
+        # rather than in dtype, which Triton's to_dtype rounds float64 to.
+        node = V.graph.current_node
+        op = getattr(node.target, "overloadpacket", None) if node is not None else None
+        reads_cpu_scalars_in_float32 = (
+            dtype in (torch.float16, torch.bfloat16)
+            and device.type == "cuda"
+            and is_triton(device)
+            and (op in _OPMATH_CPU_SCALAR_OPS or op in _OPMATH_CPU_SCALAR_DIVISOR_OPS)
+        )
+
         # sometimes args are an immutable list so we can't mutate them
-        def promote(arg: Any) -> Any:
+        def promote(arg: Any, second: bool = False) -> Any:
             if isinstance(arg, TensorBox):
+                arg_device = arg.get_device()
+                if (
+                    reads_cpu_scalars_in_float32
+                    and (second or op not in _OPMATH_CPU_SCALAR_DIVISOR_OPS)
+                    and arg.get_dtype() == torch.float64
+                    and arg_device is not None
+                    and arg_device.type == "cpu"
+                    and len(arg.get_size()) == 0
+                ):
+                    arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
             else:
                 return arg
 
-        args = [promote(a) for a in args]
+        args = [promote(a, i == 1) for i, a in enumerate(args)]
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
