@@ -357,8 +357,7 @@ class CUDAAllocator : public DeviceAllocator {
     const auto all =
         static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
     return {
-        stats.allocated_bytes[all].current,
-        stats.reserved_bytes[all].current};
+        stats.allocated_bytes[all].current, stats.reserved_bytes[all].current};
   }
 };
 
