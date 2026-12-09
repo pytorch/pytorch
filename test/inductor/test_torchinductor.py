@@ -11376,6 +11376,59 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             rtol=1.3e-06,
         )
 
+    def test_grid_sampler_2d_nan_grid(self):
+        # https://github.com/pytorch/pytorch/issues/206899
+        def fn(a, b):
+            return tuple(
+                aten.grid_sampler_2d(a, b, interpolation, padding, align_corners)
+                for interpolation in (0, 1)  # bilinear, nearest
+                for padding in (1, 2)  # border, reflection
+                for align_corners in (False, True)
+            )
+
+        nan = float("nan")
+        inf = float("inf")
+        a = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+        b = torch.tensor(
+            [
+                [
+                    [
+                        [nan, nan],
+                        [nan, 0.3],
+                        [-0.5, nan],
+                        [0.25, -0.75],
+                        [2.5, -3.0],
+                        [inf, 0.3],
+                        [-inf, inf],
+                    ]
+                ]
+            ]
+        )
+        expected_pixels = (
+            [1, 9.4, 1.5, 3, 4, 12.4, 13],
+            [1, 8.8, 1.75, 4.375, 4, 11.8, 13],
+            [1, 9.4, 1.5, 3, 13.5, 9.4, 1],
+            [1, 8.8, 1.75, 4.375, 13.75, 8.8, 1],
+            [1, 9, 1, 3, 4, 12, 13],
+            [1, 9, 2, 3, 4, 12, 13],
+            [1, 9, 1, 3, 13, 9, 1],
+            [1, 9, 2, 3, 14, 9, 1],
+        )
+
+        def assert_expected(test, actual, eager, **kwargs):
+            test.assertEqual(len(actual), len(expected_pixels))
+            expected = tuple(
+                result.new_tensor(pixels).reshape(1, 1, 1, 7)
+                for result, pixels in zip(actual, expected_pixels)
+            )
+            test.assertEqual(actual, expected, **kwargs)
+            # ARM64/MPS propagate NaN; XPU scalar clipping maps it to size - 1.
+            device = actual[0].device.type
+            if device == "cuda" or (device == "cpu" and not IS_ARM64):
+                test.assertEqual(actual, eager, **kwargs)
+
+        self.common(fn, (a, b), assert_equal=assert_expected)
+
     @skip_if_device(
         lambda device: not device.startswith("cuda") and (not device.startswith("xpu")),
         "requires CUDA or XPU",
