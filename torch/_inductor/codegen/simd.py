@@ -29,7 +29,7 @@ from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.numbers import is_infinite
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
 
-from ..._dynamo.utils import counters
+from ..._dynamo.utils import counters, dynamo_timed
 from .. import config, ir, scheduler
 from ..analyze_preserves_zero_mask import prologue_preserves_zero_mask
 from ..codecache import code_hash, PyCodeCache
@@ -4048,11 +4048,16 @@ class SIMDScheduling(BaseScheduling):
                 ms, _ = self.benchmark_codegened_module(mod)
                 return ms
 
-            kernel.rsplit_size = CoordescTuner.autotune_single_field(
-                _bench,
-                kernel.rsplit_size,
-                8,
-            )
+            with dynamo_timed(
+                "mix_order_reduction_autotune_split_size",
+                log_pt2_compile_event=True,
+                dynamo_compile_column_us="compile_time_autotune_time_us",
+            ):
+                kernel.rsplit_size = CoordescTuner.autotune_single_field(
+                    _bench,
+                    kernel.rsplit_size,
+                    8,
+                )
 
         ws_name, src_code = self._generate_kernel_code_for_mix_order_reduction(
             kernel,
@@ -6248,9 +6253,14 @@ class SIMDScheduling(BaseScheduling):
                     and not only_gen_src_code
                 ):
                     group = list(node_group)
-                    tuned = self._autotune_subkernels_compile_time(
-                        group, node_schedule_map
-                    )
+                    with dynamo_timed(
+                        "combo_subkernel_compile_time_autotune",
+                        log_pt2_compile_event=True,
+                        dynamo_compile_column_us="compile_time_autotune_time_us",
+                    ):
+                        tuned = self._autotune_subkernels_compile_time(
+                            group, node_schedule_map
+                        )
                     # A None winner means its compile/benchmark failed; carve it out to
                     # run standalone rather than stitch a bogus config or fail compile.
                     fusable = [(pn, w) for pn, w in zip(group, tuned) if w is not None]
