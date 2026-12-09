@@ -33,6 +33,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU_AND_TRITON,
     requires_gpu_with_enough_memory,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 try:
@@ -3818,6 +3819,416 @@ class TestROCmReductionHeuristic(TestCase):
                 )
                 # fp32 accumulation over up to 1M rows: reorder error ~1e-6 of sqrt(m)
                 torch.testing.assert_close(fn(x, y), ref, rtol=1e-3, atol=1e-2)
+
+
+class TestDynamicScalePersistentXblock(TestCase):
+    """Tests for dynamic XBLOCK scaling on register-limited persistent reductions."""
+
+    @staticmethod
+    def _cuda_device_props(
+        cc=103, major=10, multi_processor_count=152, max_threads=2048
+    ):
+        return DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=multi_processor_count,
+            cc=cc,
+            major=major,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=max_threads,
+            warp_size=32,
+        )
+
+    def test_persistent_xblock_eligibility(self):
+        from torch._inductor.runtime.triton_heuristics import (
+            _could_dynamic_scale_rblock,
+        )
+
+        props = self._cuda_device_props()
+        hip_props = DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=304,
+            cc=942,
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            warp_size=64,
+        )
+        base_hints = {"x": 262144, "r0_": 512}
+        cfg_1w_xb2 = [triton.Config({"XBLOCK": 2}, num_warps=1, num_stages=1)]
+        cfg_1w_xb1 = [triton.Config({"XBLOCK": 1}, num_warps=1, num_stages=1)]
+        cfg_8w_xb8 = [triton.Config({"XBLOCK": 8}, num_warps=8, num_stages=1)]
+        self.assertTrue(
+            _could_dynamic_scale_rblock(
+                size_hints=base_hints,
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_prop=props,
+                inductor_meta={"dynamic_scale_rblock": True},
+                configs=cfg_1w_xb2,
+            )
+        )
+        for name, hints, meta, dev, cfgs in (
+            ("configs_none_excluded", base_hints, {}, props, None),
+            ("xblock_1_skips_cache", base_hints, {}, props, cfg_1w_xb1),
+            ("multi_warp_skips_cache", base_hints, {}, props, cfg_8w_xb8),
+            (
+                "min_xblock_skips_cache",
+                base_hints,
+                {"min_xblock": 2},
+                props,
+                cfg_1w_xb2,
+            ),
+            (
+                "strict_rblock_skips_cache",
+                base_hints,
+                {"strict_reduction_rblock": 512},
+                props,
+                cfg_1w_xb2,
+            ),
+            ("deterministic", base_hints, {"deterministic": True}, props, cfg_1w_xb2),
+            (
+                "disabled",
+                base_hints,
+                {"dynamic_scale_rblock": False},
+                props,
+                cfg_1w_xb2,
+            ),
+            ("rsplit", base_hints, {"RSPLIT_SIZE": 16}, props, cfg_1w_xb2),
+            ("no_x_dim", base_hints, {"no_x_dim": True}, props, cfg_1w_xb2),
+            (
+                "combo_shared_block",
+                base_hints,
+                {"combo_grid_meta": {"num_kernels": 2}},
+                props,
+                cfg_1w_xb2,
+            ),
+            ("2d_tiled_y", {"x": 1024, "y": 64, "r0_": 512}, {}, props, cfg_1w_xb2),
+            ("none_hints", None, {}, props, cfg_1w_xb2),
+            ("hip_excluded", base_hints, {}, hip_props, cfg_1w_xb2),
+        ):
+            with self.subTest(case=name):
+                self.assertFalse(
+                    _could_dynamic_scale_rblock(
+                        size_hints=hints,
+                        heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                        device_prop=dev,
+                        inductor_meta=meta,
+                        configs=cfgs,
+                    )
+                )
+
+        # Warm start: an FX graph cache static autotuner has configs=None and
+        # rechecks the autotune cache with its compile results' configs.
+        for cfgs, expected in ((cfg_1w_xb2, True), (cfg_8w_xb8, False)):
+            with self.subTest(case="warm_start", config=cfgs[0]):
+                fake_autotuner = types.SimpleNamespace(
+                    heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                    device_props=props,
+                    size_hints=base_hints,
+                    inductor_meta={},
+                    configs=None,
+                    compile_results=[types.SimpleNamespace(config=cfgs[0])],
+                )
+                self.assertEqual(
+                    CachingAutotuner._could_rblock_scale.func(fake_autotuner),
+                    expected,
+                )
+
+    def test_cached_autotune_reads_cache_only_for_halvable_persistent_config(self):
+        def triton_fn(XBLOCK: tl.constexpr):
+            pass
+
+        class FakeJitFunction:
+            def __init__(self):
+                self.fn = triton_fn
+
+        class CaptureAutotuner:
+            def __init__(self, *args, autotune_cache_info, **kwargs):
+                self.autotune_cache_info = autotune_cache_info
+
+        for cfg, expected_state in (
+            (triton.Config({"XBLOCK": 2}, num_warps=1, num_stages=1), "miss"),
+            (
+                triton.Config({"XBLOCK": 8}, num_warps=8, num_stages=1),
+                "only 1 config",
+            ),
+        ):
+            fake_cache = MagicMock()
+            fake_cache.read_best.return_value = None
+            with (
+                self.subTest(config=cfg),
+                patch(
+                    "torch._inductor.runtime.triton_heuristics.AutotuneCache.create",
+                    return_value=fake_cache,
+                ) as create,
+            ):
+                autotuner = cached_autotune(
+                    {"x": 262144, "r0_": 512},
+                    [cfg],
+                    triton_meta={"device": self._cuda_device_props()},
+                    heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                    filename="/tmp/kernel.py",
+                    inductor_meta={},
+                    caching_autotuner_cls=CaptureAutotuner,
+                )(FakeJitFunction())
+                self.assertEqual(
+                    autotuner.autotune_cache_info["autotune_cache_state"],
+                    expected_state,
+                )
+                self.assertEqual(create.call_count, int(expected_state == "miss"))
+
+    def test_persistent_xblock_scale_candidates(self):
+        props = self._cuda_device_props()
+        sm86_props = self._cuda_device_props(
+            cc=86, major=8, multi_processor_count=80, max_threads=1536
+        )
+        sm89_props = self._cuda_device_props(
+            cc=89, major=8, multi_processor_count=58, max_threads=1536
+        )
+
+        def run_case(
+            xnumel,
+            xblock,
+            num_warps,
+            n_regs,
+            n_spills=0,
+            meta=None,
+            device_props=props,
+        ):
+            cfg = triton.Config({"XBLOCK": xblock}, num_warps=num_warps, num_stages=1)
+            kernel = types.SimpleNamespace(n_regs=n_regs, n_spills=n_spills)
+            result = types.SimpleNamespace(config=cfg, kernel=kernel)
+            fake_self = types.SimpleNamespace(
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_props=device_props,
+                size_hints={"x": xnumel, "r0_": 512},
+                inductor_meta=meta or {},
+                compile_results=[result],
+                _ensure_kernel_loaded=lambda: None,
+            )
+            fake_self._persistent_xblock_scale_candidate = types.MethodType(
+                CachingAutotuner._persistent_xblock_scale_candidate, fake_self
+            )
+            fake_self._iter_persistent_xblock_candidates = types.MethodType(
+                CachingAutotuner._iter_persistent_xblock_candidates, fake_self
+            )
+            return [
+                c.kwargs["XBLOCK"]
+                for c in CachingAutotuner._iter_rblock_scale_candidates(fake_self)
+            ]
+
+        for name, kwargs, expected in (
+            (
+                "1warp_above_64_regs_halves",
+                {"xnumel": 262144, "xblock": 2, "num_warps": 1, "n_regs": 104},
+                [1],
+            ),
+            (
+                "1warp_at_64_regs_skips",
+                {"xnumel": 262144, "xblock": 2, "num_warps": 1, "n_regs": 64},
+                [],
+            ),
+            (
+                "sm86_block_cap_128_regs_skips",
+                {
+                    "xnumel": 262144,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 100,
+                    "device_props": sm86_props,
+                },
+                [],
+            ),
+            (
+                "sm86_above_128_regs_halves",
+                {
+                    "xnumel": 262144,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 144,
+                    "device_props": sm86_props,
+                },
+                [1],
+            ),
+            (
+                "sm89_block_cap_85_regs_skips",
+                {
+                    "xnumel": 262144,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 80,
+                    "device_props": sm89_props,
+                },
+                [],
+            ),
+            (
+                "sm89_above_85_regs_halves",
+                {
+                    "xnumel": 262144,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 90,
+                    "device_props": sm89_props,
+                },
+                [1],
+            ),
+            (
+                "multi_warp_skips",
+                {"xnumel": 262144, "xblock": 2, "num_warps": 2, "n_regs": 64},
+                [],
+            ),
+            (
+                "1warp_xblock4_halves_to_2",
+                {"xnumel": 262144, "xblock": 4, "num_warps": 1, "n_regs": 98},
+                [2],
+            ),
+            (
+                "spills_always_halves",
+                {
+                    "xnumel": 64,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 48,
+                    "n_spills": 8,
+                },
+                [1],
+            ),
+            (
+                "low_grid_no_spills_skips",
+                {"xnumel": 128, "xblock": 2, "num_warps": 1, "n_regs": 104},
+                [],
+            ),
+            (
+                "min_xblock_guard",
+                {
+                    "xnumel": 262144,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 104,
+                    "meta": {"min_xblock": 2},
+                },
+                [],
+            ),
+            (
+                "tma_min_xblock_guard",
+                {
+                    "xnumel": 262144,
+                    "xblock": 2,
+                    "num_warps": 1,
+                    "n_regs": 104,
+                    "meta": {"tma_min_block_sizes": {"XBLOCK": 2}},
+                },
+                [],
+            ),
+            (
+                "xblock_1_skips",
+                {"xnumel": 262144, "xblock": 1, "num_warps": 1, "n_regs": 128},
+                [],
+            ),
+            (
+                "zero_regs_skips",
+                {"xnumel": 262144, "xblock": 2, "num_warps": 1, "n_regs": 0},
+                [],
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(run_case(**kwargs), expected)
+
+    def test_persistent_xblock_scale_cascades_from_4_to_1(self):
+        props = self._cuda_device_props()
+        regs_by_xblock = {4: 104, 2: 80, 1: 48}
+        initial_cfg = triton.Config({"XBLOCK": 4}, num_warps=1, num_stages=1)
+        initial_result = types.SimpleNamespace(
+            config=initial_cfg,
+            kernel=types.SimpleNamespace(n_regs=regs_by_xblock[4], n_spills=0),
+        )
+        fake_self = types.SimpleNamespace(
+            autotune_cache_info={},
+            _could_rblock_scale=True,
+            heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+            device_props=props,
+            size_hints={"x": 262144, "r0_": 256},
+            inductor_meta={},
+            compile_results=[initial_result],
+            _ensure_kernel_loaded=lambda: None,
+            _make_launchers=lambda: None,
+        )
+        fake_self._persistent_xblock_scale_candidate = types.MethodType(
+            CachingAutotuner._persistent_xblock_scale_candidate, fake_self
+        )
+        fake_self._iter_persistent_xblock_candidates = types.MethodType(
+            CachingAutotuner._iter_persistent_xblock_candidates, fake_self
+        )
+        fake_self._iter_rblock_scale_candidates = types.MethodType(
+            CachingAutotuner._iter_rblock_scale_candidates, fake_self
+        )
+        fake_self._precompile_config = lambda cfg: types.SimpleNamespace(
+            config=cfg,
+            kernel=types.SimpleNamespace(
+                n_regs=regs_by_xblock[cfg.kwargs["XBLOCK"]], n_spills=0
+            ),
+        )
+
+        CachingAutotuner._dynamic_scale_rblock(fake_self)
+        self.assertEqual(
+            [res.config.kwargs["XBLOCK"] for res in fake_self.compile_results],
+            [4, 2, 1],
+        )
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @unittest.skipIf(
+        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+        "requires CUDA SM80+",
+    )
+    def test_persistent_xblock_scaling_end_to_end(self):
+        def heavy_persistent(x):
+            xf = x.float()
+            m1 = xf.amax(dim=-1, keepdim=True)
+            s1 = (xf - m1) * 0.125
+            xm = (x * 0.125).float()
+            m2 = xm.amax(dim=-1, keepdim=True)
+            s2 = xm - m2
+            bad = (~torch.isfinite(xm)).any(dim=-1, keepdim=True)
+            w = torch.where(~bad, s1, s2).exp()
+            denom = w.sum(dim=-1, keepdim=True)
+            p = (w / denom).to(x.dtype)
+            return m1, m2, bad, denom, p, p * 1.1
+
+        x = torch.randn(16384, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        orig_iter = CachingAutotuner._iter_rblock_scale_candidates
+        scaled_xblocks: list[int] = []
+
+        def spy_iter(autotuner):
+            if autotuner.heuristic_type != HeuristicType.PERSISTENT_REDUCTION:
+                yield from orig_iter(autotuner)
+                return
+            # Register-bound, single-SM profile so candidate generation does not
+            # depend on the runner GPU model or exact ptxas register count.
+            real_props = autotuner.device_props
+            autotuner.device_props = real_props._replace(
+                multi_processor_count=1,
+                regs_per_multiprocessor=32 * 32 * 8,
+            )
+            try:
+                candidates = list(orig_iter(autotuner))
+            finally:
+                autotuner.device_props = real_props
+            scaled_xblocks.extend(c.kwargs["XBLOCK"] for c in candidates)
+            yield from candidates
+
+        with (
+            fresh_cache(),
+            config.patch({"dynamic_scale_rblock": True, "deterministic": False}),
+            patch.object(CachingAutotuner, "_iter_rblock_scale_candidates", spy_iter),
+        ):
+            torch._dynamo.reset()
+            out = torch.compile(heavy_persistent)(x)
+        ref = heavy_persistent(x)
+        for actual, expected in zip(out, ref):
+            self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
+        self.assertIn(1, scaled_xblocks)
 
 
 if __name__ == "__main__":

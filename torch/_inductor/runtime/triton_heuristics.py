@@ -457,26 +457,92 @@ def _combo_has_reduction_subkernel(inductor_meta: InductorMeta) -> bool:
     )
 
 
+def _cuda_max_blocks_per_sm(cc: int) -> int:
+    """Max resident blocks per SM for CUDA SM80+ (cuda_occupancy.h
+    `cudaOccMaxBlocksPerMultiprocessor`; returns 32 when unknown).
+
+    TODO: expose `cudaDeviceProp::maxBlocksPerMultiProcessor` on `DeviceProperties`
+    so this table cannot go stale on new CUDA architectures (needs C++ `torch.cuda`
+    device-properties and `DeviceProperties` plumbing; separate PR).
+    """
+    major, minor = divmod(cc, 10)
+    if major == 8:
+        return 32 if minor == 0 else (24 if minor == 9 else 16)
+    if major == 9:
+        return 32
+    if major == 10:
+        return 24 if minor == 1 else 32
+    if major == 11:
+        return 24 if minor == 0 else 32
+    if major == 12:
+        return 24
+    return 32
+
+
+def _persistent_xblock_halvable(config: Config, inductor_meta: InductorMeta) -> bool:
+    """True if this 1-warp persistent config can halve `XBLOCK` without dropping below `min_xblock` or TMA's minimum.
+
+    Example:
+        XBLOCK=2, num_warps=1                 -> True (candidate XBLOCK=1)
+        XBLOCK=1, num_warps=1                 -> False
+        XBLOCK=8, num_warps=8                 -> False (multi-warp configs don't pack rows into 1 warp)
+        XBLOCK=2, num_warps=1, min_xblock=2   -> False
+    """
+    xblock = config.kwargs.get("XBLOCK")
+    tma_min_xblock = (inductor_meta.get("tma_min_block_sizes") or {}).get("XBLOCK", 1)
+    min_xblock = max(inductor_meta.get("min_xblock") or 1, tma_min_xblock)
+    return config.num_warps == 1 and xblock is not None and xblock // 2 >= min_xblock
+
+
 def _could_dynamic_scale_rblock(
     *,
-    size_hints: list[int] | None,
+    size_hints: dict[str, int] | list[int] | None,
     heuristic_type: HeuristicType,
     device_prop: DeviceProperties | None,
     inductor_meta: InductorMeta,
+    configs: list[Config] | None = None,
 ) -> bool:
-    return (
-        device_prop is not None
-        and not inductor_meta.get("deterministic", False)
-        and inductor_meta.get("dynamic_scale_rblock", True)
-        and not inductor_meta.get("persistent_reduction")
+    """True if occupancy-driven scaling applies (`R*_BLOCK` for reductions, or
+    `XBLOCK` for 1-warp 1D persistent reductions on CUDA SM80+).
+
+    Persistent kernels require `configs` containing at least one config that
+    `_persistent_xblock_halvable` accepts, so non-halvable kernels skip
+    `AutotuneCache` lookups on both cold and warm starts.
+    """
+    is_reduction = (
+        not inductor_meta.get("persistent_reduction")
         and heuristic_type == HeuristicType.REDUCTION
         # Combo kernels with per-subkernel blocks set size_hints=None but
         # carry per-subkernel size hints in combo_grid_meta.
         and (size_hints is not None or _combo_has_reduction_subkernel(inductor_meta))
+    )
+
+    # TODO: measure and enable persistent XBLOCK scaling on ROCm (hip) so
+    # register-limited 1-warp persistent reductions speed up there too (no
+    # ROCm hardware benchmarked yet).
+    is_persistent_1d_xblock_halvable = (
+        device_prop is not None
+        and device_prop.type == "cuda"
+        and heuristic_type == HeuristicType.PERSISTENT_REDUCTION
+        and isinstance(size_hints, dict)
+        and get_pointwise_prefixes(size_hints) == ("x",)
+        and "combo_grid_meta" not in inductor_meta
+        and not inductor_meta.get("RSPLIT_SIZE")
+        and not inductor_meta.get("no_x_dim")
+        and configs is not None
+        and any(_persistent_xblock_halvable(c, inductor_meta) for c in configs)
+    )
+    return (
+        device_prop is not None
+        and not inductor_meta.get("deterministic", False)
+        # Strict numerics: don't scale/tune R0_BLOCK for reductions (it shifts the order).
+        and "strict_reduction_rblock" not in inductor_meta
+        and inductor_meta.get("dynamic_scale_rblock", True)
+        and (is_reduction or is_persistent_1d_xblock_halvable)
         # Disable for Intel as Triton is not ready to return n_regs for a compiled_binary.
         and device_prop.type in ["cuda", "hip"]
         and bool(device_prop.major)
-        and (device_prop.major >= 8 or torch.version.hip)
+        and (device_prop.major >= 8 or bool(torch.version.hip))
         and device_prop.regs_per_multiprocessor is not None
         and device_prop.warp_size is not None
     )
@@ -1053,17 +1119,19 @@ class CachingAutotuner(KernelInterface):
 
     @functools.cached_property
     def _could_rblock_scale(self) -> bool:
-        """Whether ``_dynamic_scale_rblock`` should attempt occupancy-
-        driven rblock halving for this autotuner.
+        """Whether `_dynamic_scale_rblock` should attempt occupancy-driven block
+        halving (`R*_BLOCK` for reductions, `XBLOCK` for 1D persistent reductions).
         """
-        if "strict_reduction_rblock" in self.inductor_meta:
-            # Strict numerics: don't scale/tune R0_BLOCK for reductions (it shifts the order).
-            return False
         return _could_dynamic_scale_rblock(
             size_hints=self.size_hints,
             heuristic_type=self.heuristic_type,
             device_prop=self.device_props,
             inductor_meta=self.inductor_meta,
+            configs=(
+                self.configs
+                if self.configs is not None
+                else [result.config for result in self.compile_results]
+            ),
         )
 
     @functools.cached_property
@@ -1072,10 +1140,99 @@ class CachingAutotuner(KernelInterface):
         reduction sub-kernel; these carry size_hints=None at the autotuner level."""
         return _combo_has_reduction_subkernel(self.inductor_meta)
 
-    def _iter_rblock_scale_candidates(self):
-        """Yield new configs with halved rblock for occupancy improvement.
+    def _persistent_xblock_scale_candidate(
+        self,
+        triton_config: Config,
+        compiled_binary: Any,
+        nreg: int,
+    ) -> Config | None:
+        """Return a halved-`XBLOCK` candidate for a register-limited 1-warp persistent reduction."""
+        if not _persistent_xblock_halvable(triton_config, self.inductor_meta):
+            return None
 
-        Caller is responsible for gating on ``self._could_rblock_scale``.
+        device_prop = self.device_props
+        warp_size = device_prop.warp_size
+        regs_per_sm = device_prop.regs_per_multiprocessor
+        max_threads_per_sm = device_prop.max_threads_per_multi_processor
+        sm_count = device_prop.multi_processor_count
+        if (
+            self.size_hints is None
+            or warp_size is None
+            or not regs_per_sm
+            or not max_threads_per_sm
+            or not sm_count
+        ):
+            return None
+
+        xblock = triton_config.kwargs["XBLOCK"]
+        new_xblock = xblock // 2
+
+        # CUDA's grid x dimension limit is maxGridSize[0] = 2**31 - 1.
+        max_grid_x = 2147483647
+        xnumel = self.size_hints["x"]
+        if (xnumel + new_xblock - 1) // new_xblock > max_grid_x:
+            return None
+
+        n_spills = getattr(compiled_binary, "n_spills", 0) or 0
+        max_blocks_cap = _cuda_max_blocks_per_sm(device_prop.cc)
+        max_warps_per_sm = min(
+            max_threads_per_sm // warp_size,
+            max_blocks_cap * triton_config.num_warps,
+        )
+        reg_limit = regs_per_sm // (max_warps_per_sm * warp_size)
+
+        # Register spills hurt at any grid size; otherwise halve only when
+        # registers cap SM occupancy and there are enough blocks for occupancy to matter.
+        if nreg <= reg_limit and n_spills == 0:
+            return None
+
+        total_block = (xnumel + xblock - 1) // xblock
+        nreg_per_block = nreg * warp_size * triton_config.num_warps
+        max_blocks_per_sm = max(min(max_blocks_cap, regs_per_sm // nreg_per_block), 1)
+        if n_spills == 0 and total_block <= max_blocks_per_sm * sm_count:
+            return None
+
+        new_config = copy.deepcopy(triton_config)
+        new_config.kwargs["XBLOCK"] = new_xblock
+        return new_config
+
+    def _iter_persistent_xblock_candidates(self):
+        seen_config_hashes: OrderedSet[Hashable] | None = None
+        for result in self.compile_results:
+            triton_config = result.config
+            compiled_binary = result.kernel
+            nreg = getattr(compiled_binary, "n_regs", None)
+            if not nreg:
+                continue
+
+            new_config = self._persistent_xblock_scale_candidate(
+                triton_config, compiled_binary, nreg
+            )
+            if new_config is None:
+                continue
+
+            if seen_config_hashes is None:
+                seen_config_hashes = OrderedSet(
+                    [triton_config_to_hashable(x.config) for x in self.compile_results]
+                )
+            new_config_hash = triton_config_to_hashable(new_config)
+            if new_config_hash in seen_config_hashes:
+                continue
+
+            seen_config_hashes.add(new_config_hash)
+            log.debug(
+                "Dynamically scale down XBLOCK from TritonConfig(%s) and get a new TritonConfig(%s)",
+                triton_config,
+                new_config,
+            )
+            self._ensure_kernel_loaded()
+            yield new_config
+
+    def _iter_rblock_scale_candidates(self):
+        """Yield configs with a halved `R*_BLOCK` (reductions) or halved `XBLOCK`
+        (1-warp 1D persistent reductions) for occupancy improvement.
+
+        Caller is responsible for gating on `self._could_rblock_scale`.
         """
         # TODO(jansel): we should find a way to move this extra compile into the worker process
         # Currently it relies on _make_launchers(), which requires a cuda context, to populate nreg.
@@ -1090,6 +1247,11 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("device_prop.multi_processor_count is not set")
         if device_prop.warp_size is None:
             raise AssertionError("device_prop.warp_size is not set")
+
+        if self.heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+            yield from self._iter_persistent_xblock_candidates()
+            return
+
         seen_config_hashes: OrderedSet[Hashable] | None = None
         warp_size = device_prop.warp_size
         # Combo kernels with per-subkernel blocks pass size_hints=None and carry
@@ -4190,6 +4352,7 @@ def _cached_autotune(
         heuristic_type=heuristic_type,
         device_prop=device_prop,
         inductor_meta=inductor_meta,
+        configs=configs,
     )
     configs, autotune_cache, autotune_cache_info = check_autotune_cache(
         configs,
