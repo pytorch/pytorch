@@ -3481,8 +3481,7 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
         # A row pass that reads its reduction back: the normalized full-tile
         # output keeps a TMA store when tma_store is set.
         "row_rms_norm": lambda a, b: (
-            (c := (a @ b).float())
-            * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+            (c := (a @ b).float()) * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
         ).to(torch.bfloat16),
         # Reductions over each batch's (M, N) matrix.
         "matrix_sum": lambda a, b: (a @ b).float().sum((1, 2)),
@@ -3634,9 +3633,7 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
     # M % BLOCK_M != 0: every tile, or each batch's last tile, holds rows past
     # the batch's M, which the TMA store must not write into the next batch.
     @parametrize("shape", ((300, 96, 64, 128), (64, 176, 64, 80)))
-    def test_blackwell_bmm_row_pass_tma_store(
-        self, shape: tuple[int, int, int, int]
-    ):
+    def test_blackwell_bmm_row_pass_tma_store(self, shape: tuple[int, int, int, int]):
         """A row pass's full-tile output, here an RMSNorm of the bmm, is
         TMA-stored through a rank-3 (1, BLOCK_M, BLOCK_N) descriptor over the
         (B, M, N) output, matching the tile's (batch, row, col) origin."""
