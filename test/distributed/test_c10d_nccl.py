@@ -2423,6 +2423,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         device_module.current_stream().synchronize()
         work.wait()
         torch.accelerator.synchronize()
+        dist.destroy_process_group()
 
     @requires_nccl_version(
         (2, 29, 7), "Need NCCL 2.29.7+ for backend.suspend and backend.memory_stats"
