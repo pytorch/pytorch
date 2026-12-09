@@ -32,7 +32,7 @@ import torch.fx.graph as fx_graph
 import torch.onnx.operators
 import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
-from torch._dynamo.bytecode_transformation import transform_code_object
+from torch._dynamo.bytecode_transformation import get_code_options, prepare_instructions
 from torch._dynamo.comptime import comptime
 from torch._dynamo.exc import PackageError
 from torch._dynamo.guards import (
@@ -1418,19 +1418,9 @@ class TestGuardSerializationBase(torch._inductor.test_case.TestCase):
             self.assertTrue(any(ret))
             return ret
 
-        ref_gm = None
-        loaded_gm = None
-
-        def transform(instructions: list, code_options: dict[str, object]):
-            """
-            The goal is here is not to reimplement dynamo, but just to have a
-            simplified version to extract the state from symbolic convert.
-            Should not work on all cases, but should work on simple functions
-            in this test file.
-            """
-            nonlocal ref_gm
-            nonlocal loaded_gm
-
+        try:
+            code_options = get_code_options(self._frame_state.f_code)
+            instructions = prepare_instructions(self._frame_state.f_code)
             torch._dynamo.convert_frame.initial_global_state = (
                 torch._C._dynamo.guards.GlobalStateGuard()
             )
@@ -1488,9 +1478,6 @@ class TestGuardSerializationBase(torch._inductor.test_case.TestCase):
                     self._frame_state.f_code,
                     self._frame_state.f_globals,
                 )
-
-        try:
-            transform_code_object(self._frame_state.f_code, transform)
         finally:
             torch._dynamo.convert_frame.initial_global_state = None
             self._frame_state = None
