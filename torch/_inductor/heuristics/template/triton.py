@@ -1606,10 +1606,13 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         """
         return configs
 
-    def use_flex_head_dim_tiling(self, head_dim: int, dtype: Any, decode: bool) -> bool:
+    def use_flex_head_dim_tiling(
+        self, head_dim: int, dtype: Any, *, decode: bool
+    ) -> bool:
         """Whether the forward (or, with decode, the decoding) kernel splits a QK
         head dim that is the sum of two powers of two into two chunks instead of
-        padding it to the next power of two."""
+        padding it to the next power of two. dtype is the one each lowering passes
+        to its config hooks: the query dtype for forward, the key dtype for decode."""
         return False
 
     def get_flex_attn_bwd_configs(
@@ -2825,18 +2828,20 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             and not use_tma
         ):
             return [FlexConfig(64, 32, 1, 8)]
-        # bf16 above 512 with V up to 512 is not tiled, and runs faster with a
-        # narrower BLOCK_N.
+        # Untiled bf16 above 512 with V up to 512 runs faster with a narrower BLOCK_N.
         if (
             not config.max_autotune
             and context.dtype == torch.bfloat16
             and context.qk_head_dim_rounded > 512
             and context.v_head_dim_rounded <= 512
+            and not kernel_options.get("USE_HEAD_DIM_TILING", False)
         ):
             return [FlexConfig(128, 32, 1, 16)]
         return configs
 
-    def use_flex_head_dim_tiling(self, head_dim: int, dtype: Any, decode: bool) -> bool:
+    def use_flex_head_dim_tiling(
+        self, head_dim: int, dtype: Any, *, decode: bool
+    ) -> bool:
         if decode:
             # Splitting 128 + x is slower than padding to 256.
             return not 128 < head_dim < 256

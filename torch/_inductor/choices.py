@@ -272,10 +272,11 @@ class InductorChoices:
         head_dim: int,
         dtype: torch.dtype,
         device_type: str | None = "cuda",
+        *,
         decode: bool = False,
     ) -> bool:
         flex_heuristics = self.get_config_heuristics(device_type)
-        return flex_heuristics.use_flex_head_dim_tiling(head_dim, dtype, decode)
+        return flex_heuristics.use_flex_head_dim_tiling(head_dim, dtype, decode=decode)
 
     def get_flex_decode_split_kv(
         self,
