@@ -724,6 +724,22 @@ def forward(self, pred_1, x_1):
             expected_grads = torch.autograd.grad(fn(x), (x,), grad_out)
             self.assertEqual(expected_grads, grads)
 
+    def test_cond_autograd_complex_output_without_grad(self):
+        # A complex output that needs no gradient, next to a float one that does.
+        def true_fn(x, z):
+            return x * 2, z * 2
+
+        def false_fn(x, z):
+            return x * 3, z * 3
+
+        x = torch.randn(4, requires_grad=True)
+        z = torch.randn(4, dtype=torch.complex64)
+        for pred, scale in ((torch.tensor(False), 3.0), (torch.tensor(True), 2.0)):
+            x_out, z_out = cond(pred, true_fn, false_fn, (x, z))
+            (grad,) = torch.autograd.grad(x_out.sum(), (x,))
+            self.assertEqual(grad, torch.full_like(x, scale))
+            self.assertEqual(z_out, z * scale)
+
     @skipIfTorchDynamo("Skip due to graph break when run with dynamo")
     def test_cond_autograd_mixed_require_grad(self):
         def true_fn(x, y, z):
@@ -12244,6 +12260,46 @@ class GraphModule(torch.nn.Module):
         (grad,) = torch.autograd.grad(x_out.sum(), (x,))
         self.assertEqual(grad, torch.full_like(x, 4.0))
         self.assertEqual(z_out, z * 4)
+
+    @parametrize("backend", ["none", "aot_eager"])
+    @parametrize("dtype", [torch.float32, torch.complex64])
+    @parametrize("source", ["carry", "additional_input"])
+    def test_while_loop_autograd_carry_gets_grad_in_body(self, backend, dtype, source):
+        # z starts without grad but depends on x (a carry) or p (an additional
+        # input) from the first iteration on, so its gradient has to flow
+        # through every iteration.
+        x = torch.randn(3, requires_grad=True)
+        p = torch.randn(3, requires_grad=True)
+
+        def step(x, z):
+            return x * 2, z + (x if source == "carry" else p)
+
+        def f(x, z):
+            def cond_fn(i, x, z):
+                return i < 2
+
+            def body_fn(i, x, z):
+                return i + 1, *step(x, z)
+
+            return torch._higher_order_ops.while_loop(
+                cond_fn, body_fn, (torch.tensor(0), x, z)
+            )[2]
+
+        def f_exp(x, z):
+            for _ in range(2):
+                x, z = step(x, z)
+            return z
+
+        z = torch.randn(3, dtype=dtype)
+        fn = (
+            f
+            if backend == "none"
+            else torch.compile(f, backend=backend, fullgraph=True)
+        )
+        target = x if source == "carry" else p
+        (grad,) = torch.autograd.grad(fn(x, z).real.sum(), (target,))
+        (grad_exp,) = torch.autograd.grad(f_exp(x, z).real.sum(), (target,))
+        self.assertEqual(grad, grad_exp)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):

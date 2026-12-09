@@ -879,8 +879,12 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             torch.cat([carry.unsqueeze(0), carries[:-1]])
             for carry, carries in zip(ctx.carries, ctx.fw_outputs)
         ]
-        for fw_carry, carry in zip(fw_carries, ctx.carries):
-            fw_carry.requires_grad_(carry.requires_grad)
+        # Every differentiable carry requires grad in the replay, not only those
+        # whose initial value does: a carry starting without grad can depend on
+        # one that has it (or on an additional input) after the first iteration,
+        # and the gradient has to flow through it across iterations.
+        for fw_carry in fw_carries:
+            fw_carry.requires_grad_(is_grad_dtype(fw_carry.dtype))
 
         _, spec = pytree.tree_flatten(
             (
