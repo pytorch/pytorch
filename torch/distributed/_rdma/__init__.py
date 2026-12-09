@@ -1,6 +1,17 @@
-from enum import IntEnum
+import errno
+import mmap
+import os
+from enum import IntEnum, IntFlag
 
 import torch
+
+
+class AccessFlags(IntFlag):
+    LOCAL_WRITE = 1 << 0
+    REMOTE_WRITE = 1 << 1
+    REMOTE_READ = 1 << 2
+    REMOTE_ATOMIC = 1 << 3
+    RELAXED_ORDERING = 1 << 20
 
 
 _HAS_BINDINGS = hasattr(torch._C, "_rdma_init")
@@ -10,28 +21,43 @@ if _HAS_BINDINGS:
         raise RuntimeError("Failed to initialize torch.distributed._rdma")
     from torch._C._distributed_rdma import (
         Context,
+        DEFAULT_MR_ACCESS,
+        DEFAULT_QP_ACCESS,
         Device,
         DeviceAttr,
         get_device_list,
         has_dmabuf as _has_dmabuf,
+        MemoryRegion,
         open_device,
         PortAttr,
+        ProtectionDomain,
         RdmaError,
         unavailable_reason as _unavailable_reason,
     )
 else:
+    DEFAULT_QP_ACCESS = int(
+        AccessFlags.LOCAL_WRITE
+        | AccessFlags.REMOTE_WRITE
+        | AccessFlags.REMOTE_READ
+        | AccessFlags.REMOTE_ATOMIC
+    )
+    DEFAULT_MR_ACCESS = DEFAULT_QP_ACCESS | int(AccessFlags.RELAXED_ORDERING)
 
     class RdmaError(OSError, torch._C._DistNetworkError):  # type: ignore[no-redef]
         pass
 
 
 __all__ = [
+    "AccessFlags",
+    "DEFAULT_MR_ACCESS",
+    "DEFAULT_QP_ACCESS",
     "LinkLayer",
     "MTU",
     "PortState",
     "RdmaError",
     "has_dmabuf",
     "is_available",
+    "register_cuda_memory",
     "unavailable_reason",
 ]
 
@@ -40,7 +66,9 @@ if _HAS_BINDINGS:
         "Context",
         "Device",
         "DeviceAttr",
+        "MemoryRegion",
         "PortAttr",
+        "ProtectionDomain",
         "get_device_list",
         "open_device",
     ]
@@ -91,3 +119,52 @@ def has_dmabuf() -> bool:
     when registering a DMA-BUF memory region.
     """
     return _HAS_BINDINGS and _has_dmabuf()
+
+
+def register_cuda_memory(
+    pd: "ProtectionDomain",
+    tensor: torch.Tensor,
+    access: int = DEFAULT_MR_ACCESS,
+) -> "MemoryRegion":
+    """Export a contiguous CUDA tensor as a DMA-BUF and register it on ``pd``.
+
+    The caller must keep ``tensor`` alive while the returned memory region is
+    in use. ``DEFAULT_MR_ACCESS`` grants local write, remote read/write/atomic,
+    and relaxed ordering; pass a narrower ``AccessFlags`` mask to restrict
+    remote access.
+    """
+    if not tensor.is_cuda or not tensor.is_contiguous():
+        raise ValueError("register_cuda_memory needs a contiguous CUDA tensor")
+    ptr = tensor.data_ptr()
+    length = tensor.nbytes
+    if length == 0:
+        raise ValueError("register_cuda_memory needs a tensor that is not empty")
+    if not has_dmabuf():
+        raise RdmaError(
+            errno.ENOSYS,
+            "ibv_reg_dmabuf_mr is not available (needs libibverbs with "
+            "ibv_reg_dmabuf_mr@IBVERBS_1.12)",
+        )
+    from cuda.bindings import driver
+
+    from torch.cuda._utils import _check_cuda_bindings
+
+    # The DMA-BUF range must start and end on a host page boundary.
+    base = ptr & ~(mmap.PAGESIZE - 1)
+    end = -(-(ptr + length) // mmap.PAGESIZE) * mmap.PAGESIZE
+    with torch.cuda.device(tensor.device):
+        fd = _check_cuda_bindings(
+            driver.cuMemGetHandleForAddressRange(
+                base,
+                end - base,
+                driver.CUmemRangeHandleType.CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+                0,
+            ),
+            msg="cuMemGetHandleForAddressRange failed. DMA-BUF export of PyTorch"
+            " memory needs PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True or a"
+            " symmetric memory allocation (symm_mem.empty)",
+        )
+    try:
+        return pd.reg_dmabuf_mr(ptr - base, length, ptr, int(fd), int(access))
+    finally:
+        os.close(int(fd))
