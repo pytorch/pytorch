@@ -4927,58 +4927,58 @@ _npu_inherit_tests(
 
 
 instantiate_device_type_tests(
-    ComboKernelBenchmarkCompileErrorTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelBenchmarkCompileErrorTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelPartitionLoggingTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelPartitionLoggingTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelBenchmarkTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelBenchmarkTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelDynamicShapesTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelDynamicShapesTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelTestsPerSubkernelBlocks, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelTestsPerSubkernelBlocks, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelBenchmarkTestsPerSubkernelBlocks, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelBenchmarkTestsPerSubkernelBlocks, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelDynamicShapesTestsPerSubkernelBlocks, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelDynamicShapesTestsPerSubkernelBlocks, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelCompileTimeAutotuneTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelCompileTimeAutotuneTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelPDLTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelPDLTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelTestsMaxAutotune, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelTestsMaxAutotune, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
-    ComboKernelMetadataTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelMetadataTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 class ComboKernelPeakMemoryPureLogicTests(TestCase):
     """Peak-memory tests that need no accelerator at all.
 
     They sit in their own class because ComboKernelPeakMemoryTests is
-    instantiated with except_for="[cpu]"; keeping them there would drop
+    instantiated with except_for=["cpu"]; keeping them there would drop
     them from CPU-only runs.
     """
 
@@ -4988,7 +4988,7 @@ class ComboKernelPeakMemoryPureLogicTests(TestCase):
 
 
 instantiate_device_type_tests(
-    ComboKernelPeakMemoryTests, globals(), allow_xpu=True, except_for="[cpu]"
+    ComboKernelPeakMemoryTests, globals(), allow_xpu=True, except_for=["cpu"]
 )
 
 instantiate_device_type_tests(
