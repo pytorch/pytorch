@@ -223,6 +223,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             _enforce_native_matmul_config_min_xblock,
             get_total_reduction_numel,
             make_matmul_triton_config,
+            reduction_configs_filtered_for_determinism,
             triton_config_reduction,
             triton_native_bmm_configs,
             triton_native_mm_configs,
@@ -356,10 +357,10 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive,
         )
 
-        # sm_103 outer reduction candidates (4 warps): (8, 128) covers tall-R shapes
-        # (and dynamic_scale_rblock can halve to (8, 64)); (128, 16) covers wide-X
-        # shapes with shorter R. Static shapes only: a dynamic kernel autotunes once
-        # and reuses the winner for every size.
+        # sm_103 outer candidates (num_warps=4): below x=16384 or r=512 these
+        # tiles do not beat `outer_config` on GB300, and each candidate adds a
+        # compile and benchmark. Static shapes only: dynamic kernels autotune
+        # once and reuse that winner for every size.
         sm103_outer_configs: list[Config] = []
         if (
             triton_meta["device"].type == "cuda"
@@ -369,19 +370,13 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             and num_dynamic == 0
             and size_hints["x"] >= 16384
             and rnumel >= 512
-            # filter_reduction_configs_for_determinism keeps one config under these
-            # keys, so an extra candidate can change its pick.
-            and not (
-                inductor_meta.get("deterministic")
-                or inductor_meta.get("are_deterministic_algorithms_enabled")
-                or inductor_meta.get("force_filter_reduction_configs")
-            )
+            and not reduction_configs_filtered_for_determinism(inductor_meta)
         ):
             sm103_outer_configs.append(
-                make_config(
-                    8, 128, num_warps=4, register_intensive=register_intensive
-                )
+                make_config(8, 128, num_warps=4, register_intensive=register_intensive)
             )
+
+            # (128, 16) only beats (8, 128) for wide X and short R on GB300.
             if size_hints["x"] >= 131072 and rnumel <= 1024:
                 sm103_outer_configs.append(
                     make_config(
