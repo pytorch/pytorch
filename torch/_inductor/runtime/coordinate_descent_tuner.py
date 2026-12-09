@@ -483,6 +483,7 @@ class CoordescTuner:
         *,
         # pyrefly: ignore [missing-attribute]
         precompile_configs: Callable[[list["triton.Config"]], None] | None = None,
+        precompile_batch_size: int | None = None,
     ) -> "triton.Config":  # pyrefly: ignore  # missing-attribute
         """
         Perform coordinate descent autotuning starting from a baseline configuration.
@@ -490,11 +491,17 @@ class CoordescTuner:
         `precompile_configs`, if given, compiles a batch of configs in parallel and
         returns when all are done, so that `func` only loads and benchmarks them.
         `func` still sees the same configs in the same order. A batch holds the
-        neighbours of `best_config` on the fields left in the round, minus configs
-        with a timing or in an earlier batch:
+        neighbours of `best_config` on the current field, then on the next fields
+        while it has at most `precompile_batch_size` configs (None: no limit), minus
+        configs with a timing or in an earlier batch. With 2 neighbours per field:
 
+            precompile_batch_size=6
             round starts at B0:  batch = B0's neighbours on XBLOCK, R0_BLOCK, num_warps
             XBLOCK gives B1:     batch = B1's neighbours on R0_BLOCK, num_warps
+
+            precompile_batch_size=4
+            round starts at B0:  batch = B0's neighbours on XBLOCK, R0_BLOCK
+            num_warps, still B0: batch = B0's neighbours on num_warps
         """
         precompile_unbenchmarked = None
         if precompile_configs is not None:
@@ -520,6 +527,8 @@ class CoordescTuner:
             improved = False
             fields = self.tunable_fields
             precompiled_around = None
+            # The last field whose neighbours of precompiled_around were in a batch.
+            precompiled_through_index = -1
 
             # Gauss-Seidel: walk one field at a time, applying any
             # improvement immediately so subsequent fields see the
@@ -534,18 +543,26 @@ class CoordescTuner:
 
                 if precompile_unbenchmarked is not None and (
                     best_config is not precompiled_around
+                    or field_index > precompiled_through_index
                 ):
-                    # Compile what the rest of the round may try from best_config.
-                    precompile_unbenchmarked(
-                        [
-                            neighbour
-                            for later_field in fields[field_index:]
-                            if get_field(best_config, later_field) is not None
-                            for neighbour in self.get_neighbour_configs(
-                                best_config, later_field
-                            )
-                        ],
-                    )
+                    # Compile what the next fields may try from best_config. A later
+                    # field's neighbours are wasted if this field finds a better config.
+                    batch = []
+                    for later_index in range(field_index, len(fields)):
+                        if get_field(best_config, fields[later_index]) is None:
+                            continue
+                        neighbours = self.get_neighbour_configs(
+                            best_config, fields[later_index]
+                        )
+                        batch_is_full = (
+                            precompile_batch_size is not None
+                            and len(batch) + len(neighbours) > precompile_batch_size
+                        )
+                        if batch and batch_is_full:
+                            break
+                        batch.extend(neighbours)
+                        precompiled_through_index = later_index
+                    precompile_unbenchmarked(batch)
                     precompiled_around = best_config
 
                 for candidate_config in self.get_neighbour_configs(best_config, field):
