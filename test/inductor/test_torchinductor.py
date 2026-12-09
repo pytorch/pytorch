@@ -10342,8 +10342,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # Large horizontal cat with a heavy Pointwise branch (e.g. partial RoPE)
         # uses ConcatKernel instead of a single masked pointwise_cat, while small
         # outputs, training q_norm -> split -> cat (SliceView of unrealized
-        # Pointwise where recombined is None), and cats feeding a reduction
-        # (direct or through a view) stay fused via pointwise_cat.
+        # Pointwise where recombined is None, also under another view), and cats
+        # feeding a reduction (direct, through views and casts, or softmax) stay
+        # fused via pointwise_cat.
         def rotate(x, cos, sin):
             p = x.float().unflatten(-1, (-1, 2))
             a, b = p[..., 0], p[..., 1]
@@ -10362,6 +10363,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             nope, rope = torch.split(q, [448, 64], dim=-1)
             return torch.cat([nope, rotate(rope, cos, sin)], dim=-1)
 
+        def q_norm_rope_transposed(q, cos, sin):
+            q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + 1e-6)
+            nope, rope = torch.split(q, [448, 64], dim=-1)
+            return torch.cat([nope.transpose(0, 1), rotate(rope, cos, sin)], dim=-1)
+
         def partial_rope_with_mean(o, cos, sin):
             cat = partial_rope(o, cos, sin)
             return cat, cat.mean(dim=-1, keepdim=True)
@@ -10370,7 +10376,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             cat = partial_rope(o, cos, sin)
             return cat, cat.flatten(0, 1).sum(dim=-1)
 
-        def count_kernels(fn, *args, run_bwd=False):
+        def partial_rope_with_softmax(o, cos, sin):
+            cat = partial_rope(o, cos, sin)
+            return cat, torch.softmax(cat, dim=-1)
+
+        def partial_rope_with_view_cast_rms_norm(o, cos, sin):
+            cat = partial_rope(o, cos, sin)
+            x = cat.flatten(0, 1).float()
+            return cat, x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+        def count_kernels(fn, *args, run_bwd=False, tol=1e-4):
             torch._dynamo.reset()
             cfn = torch.compile(fn, fullgraph=True)
             if run_bwd:
@@ -10379,7 +10394,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 )
             else:
                 out, codes = run_and_get_code(cfn, *args)
-                self.assertEqual(out, fn(*args), atol=1e-4, rtol=1e-4)
+                self.assertEqual(out, fn(*args), atol=tol, rtol=tol)
             return sum(
                 1
                 for code in codes
@@ -10400,6 +10415,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(
             count_kernels(q_norm_rope, q_grad, cos_big, sin_big, run_bwd=True), 2
         )
+        # A transpose between split and cat keeps the split-free kernel count (3).
+        q_grad = o_big.clone().requires_grad_(True)
+        self.assertEqual(
+            count_kernels(
+                q_norm_rope_transposed, q_grad, cos_big, sin_big, run_bwd=True
+            ),
+            3,
+        )
 
         # 3. Cat feeding a reduction (direct mean OR through flatten/view) stays fused (1 kernel).
         self.assertEqual(
@@ -10407,6 +10430,21 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         self.assertEqual(
             count_kernels(partial_rope_with_view_sum, o_big, cos_big, sin_big), 1
+        )
+        # softmax lowers through prepare_softmax_online, which has no reduction tag.
+        self.assertEqual(
+            count_kernels(partial_rope_with_softmax, o_big, cos_big, sin_big), 1
+        )
+        # In bf16, the mean sits behind 3 ops: flatten -> float -> pow.
+        self.assertEqual(
+            count_kernels(
+                partial_rope_with_view_cast_rms_norm,
+                o_big.bfloat16(),
+                cos_big,
+                sin_big,
+                tol=2e-2,
+            ),
+            1,
         )
 
         # 4. Small partial RoPE (numel = 32,768 < 2M) -> stays fused pointwise_cat (1 kernel).
@@ -10417,6 +10455,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         # 5. batch_invariant keeps the large partial RoPE fused, as at small sizes (1 kernel).
         with config.patch(batch_invariant=True):
+            self.assertEqual(count_kernels(partial_rope, o_big, cos_big, sin_big), 1)
+
+        # 6. split_heavy_pointwise_cat_min_numel=0 turns the split off (1 kernel).
+        with config.patch(split_heavy_pointwise_cat_min_numel=0):
             self.assertEqual(count_kernels(partial_rope, o_big, cos_big, sin_big), 1)
 
     @skip_if_device(

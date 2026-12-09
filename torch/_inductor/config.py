@@ -1308,6 +1308,12 @@ max_pointwise_cat_inputs = 8
 # force concat to be generated as a pointwise op with masked loads
 force_pointwise_cat = False
 
+# Lower a cat with no pointwise consumer through ConcatKernel when its output has at
+# least this many elements and an input is a heavy Pointwise (e.g. partial RoPE):
+# a masked pointwise_cat makes every output element pay for the heavy branch.
+# 0 disables.
+split_heavy_pointwise_cat_min_numel = 2_000_000
+
 # Lower a cat input that is all of an already-laid-out computed buffer through
 # ConcatKernel, so its copy can fuse into the producer instead of being re-read
 # by a pointwise cat. Off by default: profitability depends on the destination
