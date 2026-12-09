@@ -5097,6 +5097,22 @@ for dtype, tol in {tols}.items():
                 torch.mps.synchronize()
                 self.assertEqual(a.cpu(), torch.arange(256, dtype=dtype))
 
+    @parametrize("non_blocking", [False, True])
+    def test_copy_from_mps_to_strided_cpu(self, non_blocking):
+        # Regression test for https://github.com/pytorch/pytorch/issues/208620
+        # A copy into a CPU tensor whose strides differ from the source goes through a CPU temporary,
+        # and the host-side copy out of it must wait for the GPU to fill it even when non_blocking.
+        src = torch.arange(256.0, device="mps").reshape(16, 16)
+        for dst_dtype in [torch.float32, torch.int32, torch.float16]:
+            for dst, src_view in [
+                (torch.zeros(16, 16, dtype=dst_dtype).t(), src),  # same-dtype blit / cast through temporary
+                (torch.zeros(16, 16, dtype=dst_dtype), src.t()),  # non-contiguous source
+                (torch.zeros(16, 32, dtype=dst_dtype)[:, ::2], src),  # strided destination view
+            ]:
+                dst.copy_(src_view, non_blocking=non_blocking)
+                torch.mps.synchronize()
+                self.assertEqual(dst, src_view.cpu().to(dst_dtype))
+
     def test_blocking_storage_copy_with_pyobj(self):
         # Hangs if the blocking CPU->MPS copy path captures a Python-wrapped src storage
         for _ in range(50):
