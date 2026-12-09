@@ -2386,6 +2386,18 @@ def kpack_supported() -> bool:
     return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
 
 
+def mfma_supported() -> bool:
+    """Whether the current ROCm arch has MFMA, so matrix_instr_nonkdim matters.
+
+    Enabled on gfx908 (CDNA1), gfx90a (CDNA2), gfx942 (CDNA3) and gfx950 (CDNA4).
+    On archs without MFMA (gfx906, and the WMMA archs gfx11/gfx12 incl. gfx1250)
+    Triton builds the same kernel for nonkdim 0 and 16, so sweeping it only
+    duplicates autotune candidates. A new MFMA arch must be added here to keep its
+    nonkdim=16 candidates.
+    """
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
+
+
 def get_default_kpack(block_k: int = 16) -> int:
     if not torch.version.hip:
         return 0
@@ -3335,6 +3347,20 @@ def use_flydsl_gemm_template(layout: Layout) -> bool:
     return True
 
 
+def flydsl_device_properties(device: torch.device) -> DeviceProperties:
+    # An index-less device resolves to 0, as in use_flydsl_gemm_template.
+    index = device.index if device.index is not None else 0
+    return DeviceProperties.create(torch.device(device.type, index))
+
+
+def flydsl_xcc_count(device: torch.device) -> int:
+    """XCCs the FlyDSL gfx950 kernels swizzle tiles across. A compute partition
+    enumerates as its own device with its own XCC count. Without a reported
+    count (torch not built with ROCm 7.0+), assume gfx950's 32 CUs per XCC."""
+    props = flydsl_device_properties(device)
+    return props.xcc_count or max(1, props.multi_processor_count // 32)
+
+
 def use_blackwell_cutedsl_grouped_mm(
     mat_a: Any,
     mat_b: Any,
@@ -4157,12 +4183,9 @@ def get_backend_num_stages() -> int:
 
 
 @functools.cache
-def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
-    is_tf32 = False
-    if device.type == "cuda":
-        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
-    elif device.type == "xpu":
-        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+def _get_device_tflops(
+    dtype: torch.dtype, device: torch.device, is_tf32: bool
+) -> float:
     device_info_key = _get_device_info_key(device)
     ds_tops = (
         datasheet_tops(dtype, is_tf32=is_tf32, device_name=device_info_key)
@@ -4210,7 +4233,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype, sm_clock, device_idx)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32, sm_clock, device_idx)
         else:
             return get_max_simd_tflops(torch.float32, sm_clock, device_idx)
@@ -4218,7 +4241,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32)
         else:
             return get_max_simd_tflops(torch.float32)
@@ -4249,7 +4272,13 @@ def get_device_tflops(
             exc_info=True,
         )
         return 0.0
-    return _get_device_tflops(dtype, resolved_device)
+    # TF32 can be toggled at runtime, so it must be part of the cache key.
+    is_tf32 = False
+    if resolved_device.type == "cuda":
+        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    elif resolved_device.type == "xpu":
+        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+    return _get_device_tflops(dtype, resolved_device, is_tf32)
 
 
 def _current_accelerator_device() -> torch.device | None:
@@ -4744,16 +4773,17 @@ def triton_fp_fusion_enabled() -> bool:
     """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
 
     Which multiply-adds Triton contracts can depend on the block size and
-    num_warps, so deterministic mode turns it off: otherwise the result depends
-    on the config autotuning picks.
+    num_warps, so by default deterministic mode turns it off: otherwise the
+    result depends on the config autotuning picks. Setting
+    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
     """
     from torch._inductor import config
 
-    return (
-        config.triton.enable_fp_fusion
-        and not config.emulate_precision_casts
-        and not (config.deterministic or config.batch_invariant)
-    )
+    if config.emulate_precision_casts:
+        return False
+    if config.triton.enable_fp_fusion is not None:
+        return config.triton.enable_fp_fusion
+    return not (config.deterministic_mode_enabled() or config.batch_invariant)
 
 
 def is_rocm() -> bool:
@@ -5333,9 +5363,15 @@ def upcast_compute_type(dtype: torch.dtype) -> torch.dtype:
     if (
         dtype in (torch.float16, torch.bfloat16)
         and config.triton.codegen_upcast_to_fp32
-        and get_current_backend() == "triton"
     ):
-        return torch.float32
+        if get_current_backend() == "triton":
+            return torch.float32
+        from .codegen.common import BackendFeature
+        from .virtualized import V
+
+        device = V.graph.get_current_device_or_throw()
+        if V.graph.has_feature(device, BackendFeature.UPCAST_TO_FP32):
+            return torch.float32
     return dtype
 
 
