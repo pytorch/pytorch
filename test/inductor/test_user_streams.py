@@ -336,9 +336,12 @@ with torch.xpu._DeviceGuard(0):
                 return x + 1
 
         x = torch.ones(4, 4, device=GPU_TYPE)
+        # fn's side stream does not wait for the default stream that produced x.
+        torch.accelerator.synchronize()
         result, code = run_and_get_code(torch.compile(fn), x)
         FileCheck().check("_get_stream_by_index").run(code[0])
-        expected = fn(torch.ones(4, 4, device=GPU_TYPE))
+        expected = fn(x)
+        torch.accelerator.synchronize()
         torch.testing.assert_close(result, expected)
 
 
@@ -346,6 +349,31 @@ with torch.xpu._DeviceGuard(0):
 @xfailIfNoAcceleratorTriton
 class TestUserStreamCompile(InductorTestCase):
     """End-to-end tests for torch.compile with user stream contexts."""
+
+    def test_backward_streams_weak_only_input(self):
+        # The backward stream syncs read saved activations only as control_deps
+        # ordering deps, which memory planning used to reject.
+        def model(x, y):
+            stream_1 = torch.Stream(device=GPU_TYPE)
+            stream_2 = torch.Stream(device=GPU_TYPE)
+            current = device_module.current_stream()
+            stream_1.wait_stream(current)
+            stream_2.wait_stream(current)
+            with stream_1:
+                output_1 = 2 * x + y
+            with stream_2:
+                output_2 = 2 * x + y
+            current.wait_stream(stream_2)
+            return output_1, output_2
+
+        compiled_model = torch.compile(model, backend="inductor", fullgraph=True)
+        x = torch.ones((2, 2), device=GPU_TYPE, requires_grad=True)
+        y = torch.ones((2, 2), device=GPU_TYPE, requires_grad=True)
+        _, output = compiled_model(x, y)
+        output.sum().backward()
+
+        self.assertEqual(x.grad, torch.full((2, 2), 2.0, device=GPU_TYPE))
+        self.assertEqual(y.grad, torch.ones((2, 2), device=GPU_TYPE))
 
     def test_compile_with_user_stream_context(self):
         """Test that user code with stream context compiles and runs correctly."""
@@ -1469,6 +1497,8 @@ class TestUserStreamCompile(InductorTestCase):
         q = torch.randn(8, 64, 32, device=GPU_TYPE)
         k = torch.randn(8, 64, 32, device=GPU_TYPE)
         v = torch.randn(8, 64, 32, device=GPU_TYPE)
+        # fn's side stream does not wait for the default stream that produced q, k, v.
+        torch.accelerator.synchronize()
         expected = fn(q, k, v)
         result, (code,) = run_and_get_code(torch.compile(fn), q, k, v)
         self.assertEqual(result, expected)
@@ -2602,9 +2632,13 @@ class TestStreamIdentity(InductorTestCase):
                 return x * 2
 
         x = torch.randn(1024, device="cuda")
+        # fn's side stream does not wait for the default stream that produced x.
+        torch.cuda.synchronize()
         result, (code,) = run_and_get_code(torch.compile(fn), x)
+        expected = fn(x)
+        torch.cuda.synchronize()
 
-        self.assertEqual(result, fn(x))
+        self.assertEqual(result, expected)
         self.assertIn("_get_stream_by_index", code)
         self.assertNotIn("torch.cuda.Stream(device=", code)
 

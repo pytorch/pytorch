@@ -4432,6 +4432,14 @@ class TestImports(TestCase):
                            "torch._inductor.runtime.triton_helpers",  # depends on triton
                            "torch._native.flydsl.intrinsics",  # depends on flydsl
                            "torch._native.cutedsl",  # depends on cutlass
+                           'torch._native.ops.pointwise.kernel',
+                           'torch._native.ops.pointwise.ops',
+                           'torch._native.ops.pointwise.tma',
+                           'torch._native.ops.pointwise.transpose_copy',
+                           'torch._native.ops.pointwise.transpose_tma',
+                           'torch._native.ops.pointwise._packing',
+                           'torch._native.ops.pointwise._transpose',
+                           'torch._native.ops.rng.cutedsl_kernels',
                            "torch._native.ops.reductions.traits",  # depends on cutlass
                            "torch._native.ops.bmm_outer_product.triton_kernels",  # depends on triton
                            "torch._native.ops.foreach_mm",  # depends on nvmath-python, cuda-python
@@ -4945,7 +4953,6 @@ instantiate_device_type_tests(TestOpInfoSampleFunctions, globals(), allow_xpu=Tr
 instantiate_parametrized_tests(TestImports)
 
 
-@unittest.skipIf(IS_WINDOWS, "dynamo test failures are not looked up on Windows")
 class TestDynamoTestFailuresDir(TestCase):
     def test_found_from_working_directory(self):
         # pytest-xdist workers of an installed build have neither a local
