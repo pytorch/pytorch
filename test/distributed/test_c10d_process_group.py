@@ -23,7 +23,7 @@ from c10d_backend_common import (
 
 from torch._C._distributed_c10d import WorkResult
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import get_cycles_per_ms, run_tests
+from torch.testing._internal.common_utils import run_tests
 
 
 class AbstractProcessGroupTest(C10dBackendTestContinuous):
@@ -138,15 +138,15 @@ class AbstractProcessGroupTest(C10dBackendTestContinuous):
             self.skipTest(f"{self.backend_name} does not use an accelerator")
         dist.all_reduce(torch.ones(1, device=self.device))
         torch.accelerator.synchronize()
-        torch.get_device_module(self.device_type)._sleep(
-            int(250 * get_cycles_per_ms(self.device_type))
-        )
-        work = dist.all_reduce(torch.ones(4, device=self.device), async_op=True)
+        with self._hold_peers("work_wait"):
+            work = dist.all_reduce(torch.ones(4, device=self.device), async_op=True)
 
-        work.wait()
+            work.wait()
 
-        self.assertFalse(torch.accelerator.current_stream().query())
-        torch.accelerator.synchronize()
+            idle = torch.accelerator.current_stream().query()
+        idle = torch.tensor(idle, device=self.device)
+        dist.broadcast(idle, src=0)
+        self.assertFalse(idle)
 
     @contextlib.contextmanager
     def _hold_peers(self, key):
