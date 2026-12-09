@@ -534,11 +534,11 @@ def _class_index_dtype(num_classes: int) -> torch.dtype:
 
 
 @torch.jit.unused
-def _is_statically_empty(tensor: Tensor) -> bool:
-    """True if `tensor` provably has no elements, without adding a dynamic guard."""
+def _is_statically_nonempty(tensor: Tensor) -> bool:
+    """True if `tensor` provably has an element, without adding a dynamic guard."""
     from torch.fx.experimental.symbolic_shapes import statically_known_true
 
-    return statically_known_true(tensor.numel() == 0)
+    return statically_known_true(tensor.numel() > 0)
 
 
 def _nll_loss_backward(
@@ -577,14 +577,19 @@ def _nll_loss_backward(
         grad_output = grad_output.unsqueeze(channel_dim)
 
     if weight is not None:
-        # With no classes, weight is empty and has no element to gather.
+        # Gather weight[target] only if weight provably has an element. A zero or
+        # data-dependent class count may leave no index 0 to read: broadcast instead.
         if torch.jit.is_scripting():
-            weight_is_empty = weight.numel() == 0
+            can_gather = weight.numel() > 0
         else:
-            weight_is_empty = _is_statically_empty(weight)
+            can_gather = _is_statically_nonempty(weight)
 
-        if not weight_is_empty:
+        if can_gather:
             grad_output = grad_output * weight[torch.where(in_range, target, 0)]
+        else:
+            new_shape = [1 for _ in range(self.dim())]
+            new_shape[channel_dim] = weight.shape[0]
+            grad_output = grad_output * weight.reshape(new_shape)
 
     # TorchScript compiles this decomposition for jvp; keep int64 there.
     if torch.jit.is_scripting():
@@ -708,6 +713,11 @@ def nll_loss2d_backward(
         raise AssertionError(
             f"expected total_weight to be a single element tensor, "
             f"got: {total_weight.shape} ( {total_weight.numel()}, elements)"
+        )
+
+    if weight is not None and weight.numel() != self.shape[1]:
+        raise AssertionError(
+            "weight tensor should be defined either for all or no classes"
         )
 
     return _nll_loss_backward(

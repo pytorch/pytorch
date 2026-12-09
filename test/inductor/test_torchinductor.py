@@ -12359,23 +12359,28 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 ),
             )
 
-        # A data-dependent class count: the empty-weight check must not guard on it.
+        # A data-dependent class count that may be zero: the weight check must not
+        # guard on it, and the class sum (one_hot_sum folds it) must not read weight[0].
         def first_classes(grad_output, input, target, weight, num_classes):
             num_classes = num_classes.item()
             torch._check(num_classes >= 0)
             torch._check(num_classes <= input.size(1))
-            return fn(grad_output, input[:, :num_classes], target, weight[:num_classes])
+            grad_input = fn(
+                grad_output, input[:, :num_classes], target, weight[:num_classes]
+            )
+            return grad_input, grad_input.sum(dim=1, keepdim=True)
 
-        self.common(
-            first_classes,
-            (
-                torch.randn(()),
-                torch.randn(4, 8),
-                torch.full((4,), -100),
-                torch.rand(8),
-                torch.tensor(0),
-            ),
-        )
+        for num_classes, target in ((4, [1, -100, 3, 0]), (0, [-100] * 4)):
+            self.common(
+                first_classes,
+                (
+                    torch.randn(()),
+                    torch.randn(4, 8),
+                    torch.tensor(target),
+                    torch.rand(8),
+                    torch.tensor(num_classes),
+                ),
+            )
 
     def test_isinf(self):
         def fn(x):
