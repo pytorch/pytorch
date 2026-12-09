@@ -21272,6 +21272,395 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertTrue("ReductionHint.OUTER" in code)
         self.assertFalse("ReductionHint.INNER" in code)
 
+    @config.patch(
+        {
+            "max_autotune": True,
+            "compile_threads": 1,
+            "force_disable_caches": True,
+        }
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_large_outer_reduction_preserves_unsplit_hint(self):
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("OUTER_NO_SPLIT is currently restricted to SM100+")
+
+        x = torch.randn(2049, 32768, device=self.device, dtype=torch.bfloat16)
+
+        def f(x):
+            return x.float().sum(dim=0)
+
+        expected = f(x)
+        actual, source_codes = run_and_get_code(torch.compile(f, fullgraph=True), x)
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+        code = source_codes[0]
+        self.assertIn("ReductionHint.OUTER_NO_SPLIT", code)
+        self.assertEqual(code.count("@triton_heuristics.reduction("), 1)
+
+    @config.patch(
+        {
+            "max_autotune": True,
+            "compile_threads": 1,
+            "force_disable_caches": True,
+            "triton.enable_experimental_large_output_outer_reductions": True,
+            "triton.autotune_experimental_large_output_outer_reductions": False,
+        }
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_experimental_large_outer_reduction_plan(self):
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plan is restricted to SM100+")
+
+        x = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        y = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        stats = torch.rand(5247, 96, 1, device=self.device, dtype=torch.float32)
+
+        def f(x, y, stats):
+            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        expected = f(x, y, stats)
+        actual, source_codes = run_and_get_code(
+            torch.compile(f, fullgraph=True), x, y, stats
+        )
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+        code = source_codes[0]
+        self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
+        self.assertGreaterEqual(code.count("ReductionHint.OUTER"), 2)
+        # The first stage may preserve the logical output as a 2D tile rather
+        # than flattening it.  Check the device-dependent split extents instead
+        # of a wrapper allocation's exact textual shape.
+        from torch._inductor.ir import Reduction
+
+        split = Reduction._experimental_large_output_outer_split_factor(
+            5247,
+            96 * 128,
+            torch.cuda.get_device_properties(self.device).multi_processor_count,
+        )
+        self.assertGreater(split, 1)
+        self.assertIn(f"r0_numel = {math.ceil(5247 / split)}", code)
+        self.assertIn(f"r0_numel = {split}", code)
+
+        def simple(x):
+            return x.float().sum(dim=0)
+
+        expected_simple = simple(x)
+        actual_simple, simple_source_codes = run_and_get_code(
+            torch.compile(simple, fullgraph=True), x
+        )
+        self.assertEqual(expected_simple, actual_simple, atol=1e-2, rtol=1e-3)
+        simple_code = simple_source_codes[0]
+        self.assertIn("ReductionHint.OUTER_NO_SPLIT", simple_code)
+        self.assertEqual(simple_code.count("@triton_heuristics.reduction("), 1)
+
+        # split_reductions=False also turns off the experimental split.
+        torch._dynamo.reset()
+        with config.patch(split_reductions=False):
+            actual_unsplit, unsplit_source_codes = run_and_get_code(
+                torch.compile(f, fullgraph=True), x, y, stats
+            )
+        self.assertEqual(expected, actual_unsplit, atol=1e-2, rtol=1e-3)
+        unsplit_code = unsplit_source_codes[0]
+        self.assertIn("ReductionHint.OUTER_NO_SPLIT", unsplit_code)
+        self.assertEqual(unsplit_code.count("@triton_heuristics.reduction("), 1)
+
+    @config.patch(
+        {
+            "max_autotune": True,
+            "compile_threads": 1,
+            "force_disable_caches": True,
+            "generate_intermediate_hooks": True,
+            "triton.autotune_experimental_large_output_outer_reductions": True,
+        }
+    )
+    @unittest.mock.patch.dict(
+        os.environ, {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "1"}
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_autotune_large_outer_reduction_plans(self):
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plans are restricted to SM100+")
+
+        x = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        y = torch.randn_like(x)
+        stats = torch.rand(5247, 96, 1, device=self.device, dtype=torch.float32)
+
+        def f(x, y, stats):
+            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        from torch._inductor.codegen.multi_kernel import MultiKernelPlanCall
+
+        expected = f(x, y, stats)
+        plan_outputs = []
+        for timings in ([1.0, 2.0], [2.0, 1.0]):
+            torch._dynamo.reset()
+            with unittest.mock.patch.object(
+                MultiKernelPlanCall, "benchmark_plans", return_value=timings
+            ):
+                actual, source_codes = run_and_get_code(
+                    torch.compile(f, fullgraph=True), x, y, stats
+                )
+            self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+            plan_outputs.append(actual)
+        self.assertEqual(plan_outputs[0], plan_outputs[1], atol=1e-2, rtol=1e-3)
+        code = source_codes[0]
+        self.assertIn("async_compile.multi_kernel_plan(", code)
+        self.assertIn("ReductionHint.OUTER_NO_SPLIT", code)
+        self.assertGreaterEqual(code.count("ReductionHint.OUTER"), 3)
+        self.assertEqual(code.count("@triton.jit"), 3)
+        self.assertIn("run_intermediate_hooks(", code)
+
+        def multi_output(x, y, stats):
+            producer = x.float() * y.float() * torch.rsqrt(stats + 1e-5)
+            return producer.sum(dim=0), (producer * y.float()).sum(dim=0)
+
+        multi_expected = multi_output(x, y, stats)
+        with unittest.mock.patch.object(
+            MultiKernelPlanCall, "benchmark_plans", return_value=[2.0, 1.0]
+        ):
+            multi_actual, multi_source_codes = run_and_get_code(
+                torch.compile(multi_output, fullgraph=True), x, y, stats
+            )
+        self.assertEqual(multi_expected, multi_actual, atol=1e-2, rtol=1e-3)
+        self.assertEqual(
+            multi_source_codes[0].count("async_compile.multi_kernel_plan("), 1
+        )
+        self.assertEqual(multi_source_codes[0].count("@triton.jit"), 3)
+
+        def with_epilogue(x, y, stats):
+            reduced = (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+            return reduced.to(torch.bfloat16).float()
+
+        epilogue_expected = with_epilogue(x, y, stats)
+        epilogue_actual, epilogue_source_codes = run_and_get_code(
+            torch.compile(with_epilogue, fullgraph=True), x, y, stats
+        )
+        self.assertEqual(epilogue_expected, epilogue_actual, atol=0.125, rtol=0.01)
+        epilogue_code = epilogue_source_codes[0]
+        self.assertEqual(epilogue_code.count("async_compile.multi_kernel_plan("), 1)
+        # Keep the unsupported epilogue outside the two complete reduction
+        # plans instead of silently committing to the structural sequence.
+        self.assertEqual(epilogue_code.count("@triton.jit"), 4)
+
+        # OUTER also names pre-existing split-reduction schedules.  Do not
+        # accidentally wrap those in the experimental whole-plan selector.
+        ordinary_x = torch.randn(16384, 128, device=self.device, dtype=torch.bfloat16)
+
+        def ordinary_outer(x):
+            return x.float().sum(dim=0)
+
+        ordinary_expected = ordinary_outer(ordinary_x)
+        ordinary_actual, ordinary_source_codes = run_and_get_code(
+            torch.compile(ordinary_outer, fullgraph=True), ordinary_x
+        )
+        self.assertEqual(ordinary_expected, ordinary_actual, atol=1e-2, rtol=1e-3)
+        ordinary_code = ordinary_source_codes[0]
+        self.assertIn("ReductionHint.OUTER", ordinary_code)
+        self.assertNotIn("async_compile.multi_kernel_plan(", ordinary_code)
+
+        trailing_x = torch.randn(12288, 5247, device=self.device, dtype=torch.bfloat16)
+
+        def trailing_reduction(x):
+            return x.float().sum(dim=1)
+
+        trailing_expected = trailing_reduction(trailing_x)
+        trailing_actual, trailing_source_codes = run_and_get_code(
+            torch.compile(trailing_reduction, fullgraph=True), trailing_x
+        )
+        self.assertEqual(trailing_expected, trailing_actual, atol=1e-2, rtol=1e-3)
+        self.assertNotIn("async_compile.multi_kernel_plan(", trailing_source_codes[0])
+
+        simple_x = torch.randn(5247, 12288, device=self.device, dtype=torch.bfloat16)
+
+        def simple_large_outer(x):
+            return x.float().sum(dim=0)
+
+        simple_expected = simple_large_outer(simple_x)
+        simple_actual, simple_source_codes = run_and_get_code(
+            torch.compile(simple_large_outer, fullgraph=True), simple_x
+        )
+        self.assertEqual(simple_expected, simple_actual, atol=1e-2, rtol=1e-3)
+        self.assertIn("async_compile.multi_kernel_plan(", simple_source_codes[0])
+
+    @config.patch(
+        {
+            "max_autotune": True,
+            "fx_graph_cache": True,
+            "fx_graph_remote_cache": False,
+            "triton.autotune_experimental_large_output_outer_reductions": True,
+        }
+    )
+    @unittest.mock.patch.dict(
+        os.environ, {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "0"}
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_autotune_large_outer_reduction_plan_warm_fx_cache(self):
+        """A graph with a structural plan loads again from the FX graph cache,
+        where the plan is built from the cache-loaded kernels."""
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plans are restricted to SM100+")
+        from torch._dynamo.utils import counters
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.utils import clear_caches
+
+        x = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        y = torch.randn_like(x)
+        stats = torch.rand(5247, 96, 1, device=self.device, dtype=torch.float32)
+
+        def f(x, y, stats):
+            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        expected = f(x, y, stats)
+        actual, source_codes = run_and_get_code(
+            torch.compile(f, fullgraph=True), x, y, stats
+        )
+        self.assertIn("async_compile.multi_kernel_plan(", source_codes[0])
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+
+        torch._dynamo.reset()
+        PyCodeCache.cache_clear(purge=True)
+        clear_caches()
+        counters.clear()
+        actual = torch.compile(f, fullgraph=True)(x, y, stats)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+
+    @config.patch(
+        {
+            "max_autotune": True,
+            "compile_threads": 1,
+            "force_disable_caches": True,
+            "triton.enable_experimental_large_output_outer_reductions": True,
+            "triton.autotune_experimental_large_output_outer_reductions": False,
+        }
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_experimental_large_outer_reduction_plan_dynamic(self):
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plan is restricted to SM100+")
+
+        def f(x, y, stats):
+            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        def inputs(n):
+            return (
+                torch.randn(n, 96, 128, device=self.device, dtype=torch.bfloat16),
+                torch.randn(n, 96, 128, device=self.device, dtype=torch.bfloat16),
+                torch.rand(n, 96, 1, device=self.device, dtype=torch.float32),
+            )
+
+        # The reduced (leading) dim is symbolic, so the plan is chosen from its
+        # hint. 6144 is a multiple of 64: a symbolic depth is still treated as
+        # having a tail, so the plan is used.
+        for hint in (5247, 6144):
+            torch._dynamo.reset()
+            compiled = torch.compile(f, fullgraph=True, dynamic=False)
+            args = inputs(hint)
+            for a in args:
+                torch._dynamo.mark_dynamic(a, 0)
+            actual, source_codes = run_and_get_code(compiled, *args)
+            self.assertEqual(f(*args), actual, atol=1e-3, rtol=1e-4)
+            code = source_codes[0]
+            self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
+            self.assertGreaterEqual(code.count("ReductionHint.OUTER"), 2)
+
+            # Other sizes reuse the graph (no guard on the plan choice) and
+            # stay correct, including sizes below the split.
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                for n in (5300, 4096 + 64, 2049, 40, 3):
+                    args = inputs(n)
+                    self.assertEqual(f(*args), compiled(*args), atol=1e-3, rtol=1e-4)
+
+    @config.patch(
+        {
+            "max_autotune": True,
+            "compile_threads": 1,
+            "force_disable_caches": True,
+            "triton.autotune_experimental_large_output_outer_reductions": True,
+        }
+    )
+    @skipIfRocm
+    @skipIfXpu
+    @xfail_if_mps
+    def test_autotuned_large_outer_reduction_plan_dynamic(self):
+        if self.device == "cpu":
+            self.skipTest("Skip for CPU device")
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("experimental large OUTER plan is restricted to SM100+")
+        from torch._inductor.codegen.multi_kernel import MultiKernelPlanCall
+
+        def f(x, y, stats):
+            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        def inputs(n):
+            return (
+                torch.randn(n, 96, 128, device=self.device, dtype=torch.bfloat16),
+                torch.randn(n, 96, 128, device=self.device, dtype=torch.bfloat16),
+                torch.rand(n, 96, 1, device=self.device, dtype=torch.float32),
+            )
+
+        # Run each plan of the symbolic-size multi-kernel plan at several sizes.
+        for timings in ([1.0, 2.0], [2.0, 1.0]):
+            torch._dynamo.reset()
+            compiled = torch.compile(f, fullgraph=True, dynamic=False)
+            args = inputs(5247)
+            for a in args:
+                torch._dynamo.mark_dynamic(a, 0)
+            with unittest.mock.patch.object(
+                MultiKernelPlanCall, "benchmark_plans", return_value=timings
+            ):
+                actual, source_codes = run_and_get_code(compiled, *args)
+                self.assertEqual(f(*args), actual, atol=1e-3, rtol=1e-4)
+                self.assertIn("async_compile.multi_kernel_plan(", source_codes[0])
+                with torch._dynamo.config.patch(error_on_recompile=True):
+                    for n in (5300, 40):
+                        args = inputs(n)
+                        self.assertEqual(
+                            f(*args), compiled(*args), atol=1e-3, rtol=1e-4
+                        )
+
+        # A reduction over two leading dims makes every plan kernel's reduction
+        # numel a distinct symbolic expression (2*s, ceil(2*s/split)), each of
+        # which must reach its own kernel.
+        def g(x):
+            return x.float().sum(dim=(0, 1))
+
+        for timings in ([1.0, 2.0], [2.0, 1.0]):
+            torch._dynamo.reset()
+            compiled = torch.compile(g, fullgraph=True, dynamic=False)
+            x = torch.randn(2624, 2, 96, 128, device=self.device, dtype=torch.bfloat16)
+            torch._dynamo.mark_dynamic(x, 0)
+            with unittest.mock.patch.object(
+                MultiKernelPlanCall, "benchmark_plans", return_value=timings
+            ):
+                actual, source_codes = run_and_get_code(compiled, x)
+                self.assertEqual(g(x), actual, atol=1e-3, rtol=1e-4)
+                self.assertIn("async_compile.multi_kernel_plan(", source_codes[0])
+                with torch._dynamo.config.patch(error_on_recompile=True):
+                    for n in (2650, 20):
+                        x = torch.randn(
+                            n, 2, 96, 128, device=self.device, dtype=torch.bfloat16
+                        )
+                        self.assertEqual(g(x), compiled(x), atol=1e-3, rtol=1e-4)
+
     @skip_if_device(lambda device: device == "cpu", "Skip for CPU device")
     @config.patch(force_disable_caches=True)
     @xfail_if_mps  # MPS codegen does not emit ReductionHint.OUTER
