@@ -344,6 +344,121 @@ class TestCudnnSDPA(TestCase):
             self.assertIn("size=1 hits=2 misses=1", messages)
             self.assertNotIn("size=2", messages)
 
+    @parametrize("kind", ["bias", "fp32", "boolean", "key_padding", "fully_masked"])
+    @parametrize("gqa", [False, True])
+    @force_ragged_in_subprocess
+    def test_masked_forward_backward(self, device, kind, gqa):
+        dtype = torch.float16
+        import torch.nn.functional as F
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        forward_tol = 0.005
+        backward_tol = 0.01
+        for sq, sk in ((129, 257), (130, 258)):
+            hk = 2 if gqa else 4
+            tensors = [
+                torch.randn(2, length, heads, 64, device=device, dtype=dtype)
+                .transpose(1, 2)
+                .requires_grad_()
+                for length, heads in ((sq, 4), (sk, hk), (sk, hk))
+            ]
+            refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
+            shape = (1, 1, 1 if kind == "key_padding" else sq, sk)
+            if kind in ("boolean", "fully_masked", "key_padding"):
+                bias = torch.rand(shape, device=device) > 0.25
+                bias[..., 0] = True
+                if kind == "fully_masked":
+                    bias[..., 0, :] = False
+            else:
+                bias = (
+                    torch.randn(
+                        shape,
+                        device=device,
+                        dtype=torch.float32 if kind == "fp32" else dtype,
+                    )
+                    * 0.2
+                )
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                actual = F.scaled_dot_product_attention(
+                    *tensors, attn_mask=bias, enable_gqa=gqa
+                )
+            ref_bias = bias.cpu() if bias.dtype == torch.bool else bias.float().cpu()
+            expected = F.scaled_dot_product_attention(
+                *refs, attn_mask=ref_bias, enable_gqa=gqa
+            )
+            self.assertEqual(
+                actual.float().cpu(), expected, atol=forward_tol, rtol=forward_tol
+            )
+            grad = torch.randn_like(actual)
+            actual.backward(grad)
+            expected.backward(grad.float().cpu())
+            for tensor, ref in zip(tensors, refs):
+                self.assertEqual(
+                    tensor.grad.float().cpu(),
+                    ref.grad,
+                    atol=backward_tol,
+                    rtol=backward_tol,
+                )
+
+    @parametrize("kind", ["bias", "key_padding"])
+    @unittest.skipUnless(RAGGED_TESTS_SUPPORTED, RAGGED_TESTS_SKIP_REASON)
+    @force_ragged_in_subprocess(cache_debug=True)
+    def test_mask_layout_cache_reuse(self, device, kind):
+        import torch.nn.functional as F
+
+        rows = 1 if kind == "key_padding" else 256
+        base = torch.randn(1, 1, rows, 512, device=device, dtype=torch.float16) * 0.2
+        lengths = ((256, 512), (129, 257), (256, 512), (130, 258), (256, 512))
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            for index, (sq, sk) in enumerate(lengths):
+                tensors = [
+                    torch.randn(2, s, 4, 64, device=device, dtype=torch.float16)
+                    .transpose(1, 2)
+                    .requires_grad_()
+                    for s in (sq, sk, sk)
+                ]
+                refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
+                mask_rows = 1 if kind == "key_padding" else sq
+                if index == 0:
+                    # Unused singleton strides must not distinguish alias/copy keys.
+                    bias = base.as_strided(base.shape, (3, 5, 512, 1))
+                elif index == 2:
+                    bias = (
+                        torch.randn(
+                            1, 1, mask_rows, sk * 2, device=device, dtype=torch.float16
+                        )
+                        * 0.2
+                    )[..., ::2]
+                    bias = bias.as_strided(bias.shape, (3, 5, sk * 2, 2))
+                elif index == 4:
+                    base.neg_()
+                    bias = base
+                else:
+                    bias = (
+                        torch.randn(
+                            1, 1, mask_rows, sk, device=device, dtype=torch.float16
+                        )
+                        * 0.2
+                    )
+                actual = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                    *tensors, bias, True
+                )[0]
+                expected = F.scaled_dot_product_attention(
+                    *refs, attn_mask=bias.float().cpu()
+                )
+                self.assertEqual(actual.float().cpu(), expected, atol=0.005, rtol=0.005)
+                grad = torch.randn_like(actual)
+                actual.backward(grad)
+                expected.backward(grad.float().cpu())
+                for tensor, ref in zip(tensors, refs):
+                    self.assertEqual(
+                        tensor.grad.float().cpu(), ref.grad, atol=0.01, rtol=0.01
+                    )
+        messages = "\n".join(str(w.message) for w in recorded)
+        self.assertEqual(messages.count("size=1 hits=4 misses=1"), 2)
+        self.assertNotIn("size=2", messages)
+
     def test_failed_build_does_not_poison_cache(self, device):
         code = textwrap.dedent("""
             import sys
