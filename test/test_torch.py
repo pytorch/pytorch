@@ -1818,6 +1818,8 @@ class TestTorchDeviceType(TestCase):
     @parametrize("case", [
         {"name": "bf16_gather", "input_shape": (1, 8, 6, 7),
          "output_size": (10, 11), "dtype": torch.bfloat16, "tol": 5e-2},
+        {"name": "fp32_gather_c64", "input_shape": (1, 64, 4, 4),
+         "output_size": (8, 8), "dtype": torch.float32, "tol": 1e-4},
         {"name": "fp32_scatter_fallback", "input_shape": (1, 3, 2, 2),
          "output_size": (24, 24), "dtype": torch.float32, "tol": 1e-4},
     ], name_fn=lambda case: case["name"])
@@ -1898,8 +1900,7 @@ class TestTorchDeviceType(TestCase):
             mode="bicubic",
             align_corners=align_corners,
         ).backward(grad_output.cpu())
-        self.assertEqual(input_tensor.grad.cpu().isnan(), ref_input.grad.isnan())
-        self.assertEqual(input_tensor.grad.cpu().isinf(), ref_input.grad.isinf())
+        self.assertEqual(input_tensor.grad.cpu(), ref_input.grad)
 
     @onlyCUDA
     @skipIfRocm
@@ -1941,6 +1942,7 @@ class TestTorchDeviceType(TestCase):
     @onlyCUDA
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @skipIfTorchDynamo("tests eager native vs decomposition routing")
     def test_deterministic_interpolate_bicubic_large_ratio(self, device):
         # Up to 1024x the input area, deterministic CUDA runs the native backward.
         # Past that, interpolate uses the decomposition.
@@ -1972,7 +1974,7 @@ class TestTorchDeviceType(TestCase):
                         wraps=decompositions.upsample_bicubic2d_vec,
                     )
                 )
-                if decomposition_calls == 0 and not torch.compiler.is_compiling():
+                if decomposition_calls == 0:
                     # Pure eager native routing must not import symbolic_shapes.
                     stack.enter_context(
                         unittest.mock.patch.dict(

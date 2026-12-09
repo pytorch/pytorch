@@ -521,12 +521,22 @@ static void upsample_bicubic2d_backward_out_cuda_template_gather(
       grad_output_arg{grad_output_, "grad_output_", 2};
   checkAllSameGPU(__func__, {grad_output_arg, grad_input_arg});
 
-  const int output_height = output_size[0];
-  const int output_width = output_size[1];
-  const int nbatch = input_size[0];
-  const int channels = input_size[1];
-  const int input_height = input_size[2];
-  const int input_width = input_size[3];
+  TORCH_CHECK(
+      output_size[0] <= std::numeric_limits<int>::max() &&
+          output_size[1] <= std::numeric_limits<int>::max() &&
+          input_size[2] <= std::numeric_limits<int>::max() &&
+          input_size[3] <= std::numeric_limits<int>::max(),
+      "upsample_bicubic2d_backward_gather requires spatial dimensions <= INT_MAX, got output=",
+      output_size,
+      " input=",
+      input_size);
+
+  const int output_height = static_cast<int>(output_size[0]);
+  const int output_width = static_cast<int>(output_size[1]);
+  const int64_t nbatch = input_size[0];
+  const int64_t channels = input_size[1];
+  const int input_height = static_cast<int>(input_size[2]);
+  const int input_width = static_cast<int>(input_size[3]);
 
   if (grad_input.numel() == 0) {
     return;
@@ -556,7 +566,8 @@ static void upsample_bicubic2d_backward_out_cuda_template_gather(
             : at::empty_like(grad_input, at::MemoryFormat::Contiguous);
         Tensor grad_output = grad_output_.contiguous();
 
-        const size_t nc = static_cast<size_t>(nbatch) * channels;
+        const size_t nc =
+            static_cast<size_t>(nbatch) * static_cast<size_t>(channels);
         const size_t nc_tiles =
             ceil_div(nc, static_cast<size_t>(kBicubicGatherChTile));
         const size_t work_items =
