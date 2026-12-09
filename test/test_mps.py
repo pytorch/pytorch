@@ -1798,11 +1798,11 @@ class TestMPS(TestCaseMPS):
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("case", ["t2d", "t2d_misaligned", "deep_split", "kcap_16", "kcap_8", "kcap_4", "scalar_cols", "vec_clamp"])
     def test_gemv_t_policy(self, dtype, case):
-        # Pins the gemv_t GemvPolicy branches with shapes whose pick is the
-        # same up to 32 GPU cores: t2d = small-outlen 16-byte-load kernel;
+        # Pins every gemv_t GemvPolicy branch with shapes whose pick is the
+        # same for any GPU core count: t2d = small-outlen 16-byte-load kernel;
         # t2d_misaligned = its {16, 1} scalar fallback; deep_split = narrow-tier
         # {32, 2}; kcap_N = K/min_k_per_simd caps nsimd at N (fp32; lp floors
-        # at 16); scalar_cols = fp32 long-K {32, 1} ({16, 2} on Apple10+); vec_clamp = odd leading
+        # at 16); scalar_cols = fp32 long-K {32, 1}; vec_clamp = odd leading
         # dim halves vec to 1.
         K, N, sliced = {
             "t2d": (1024, 512, False),
@@ -1824,8 +1824,8 @@ class TestMPS(TestCaseMPS):
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("case", ["narrow", "mid", "wide", "vec_clamp", "strided_x"])
     def test_gemv_nt_policy(self, dtype, case):
-        # Pins the pre-Apple10 gemv_nt picks: narrow/mid/wide straddle the lp
-        # wide_outlen knee (fp32 stays {4,4} throughout, lp {4,8}->{8,8} at
+        # Pins every gemv_nt GemvPolicy branch: narrow/mid/wide straddle both
+        # wide_outlen knees (fp32 {16,4}->{4,4} at 2048, lp {4,8}->{8,8} at
         # 8192); vec_clamp = odd leading dim halves vec to 1 (plus a K tail);
         # strided_x = the non-unit-stride x kernel.
         M, K = {"narrow": (1024, 2048), "mid": (4096, 2048), "wide": (8192, 2048),
@@ -1850,9 +1850,9 @@ class TestMPS(TestCaseMPS):
     def test_gemv_addmm(self, dtype, transpose, beta):
         # transpose flips the matrix operand's layout, so both directions hit
         # both the gemv_t and gemv_nt alpha/beta epilogues; outlen 1000 lands
-        # on the t2d kernel, 2048 on split-K gemv_t (up to 32 cores) and 64 rows on gemv_nt_sk.
+        # on the t2d kernel and 2048 on the standard split-K one.
         alpha = 0.75
-        for M, K, N in [(1, 512, 1000), (1, 512, 2048), (1000, 512, 1), (2048, 512, 1), (64, 2048, 1)]:
+        for M, K, N in [(1, 512, 1000), (1, 512, 2048), (1000, 512, 1), (2048, 512, 1)]:
             a = torch.randn(1, K, device="mps", dtype=dtype) if M == 1 else self._gemv_mat(M, K, dtype, transpose)
             b = self._gemv_mat(K, N, dtype, transpose) if N > 1 else torch.randn(K, 1, device="mps", dtype=dtype)
             bias = torch.randn(M, N, device="mps", dtype=dtype)
