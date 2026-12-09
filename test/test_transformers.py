@@ -57,9 +57,11 @@ from torch.testing._internal.common_utils import (
     NOTEST_CPU,
     TEST_WITH_TORCHDYNAMO,
     TEST_XPU,
+    requires_cuda,
     xfailIfNoAcceleratorTriton,
     xfailIf,
     setSdpaBackendsToDefaultFinally,
+    instantiate_parametrized_tests,
     skipIfXpu,
     skipIfMPS,
     HardwareClassification,
@@ -1666,6 +1668,7 @@ class TestTransformersAccelerator(NNTestCase):
 class TestSDPAFailureModes(NNTestCase):
     """ Used to test the failure modes of scaled_dot_product_attention
     """
+    hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_memory_leak_check = True
     _do_cuda_non_default_stream = True
 
@@ -1978,199 +1981,6 @@ class TestSDPAFailureModes(NNTestCase):
             with ctxmgr:
                 torch.nn.functional.scaled_dot_product_attention(q, k, v, None, 0.0, False)
 
-    @onlyCUDA
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support mem efficient attention")
-    @decorateIf(
-        unittest.skip('sm80 or newer requires aligned mem efficient attention kernels'),
-        lambda p: not TEST_WITH_ROCM and torch.device(p['device']).type == 'cuda' and (torch.cuda.get_device_capability(p['device'])[0] < 8),
-    )
-    def test_mem_efficient_attention_misaligned_data_ptr_sm80_or_later(self, device):
-        is_rocm = TEST_WITH_ROCM
-        if not is_rocm and torch.cuda.get_device_capability(device)[0] < 8:
-            self.skipTest("sm80 or newer requires aligned mem efficient attention kernels")
-        # fp32 mem-efficient attention is AOTriton-only. With CK preferred,
-        # dispatch falls back to MATH and the EFFICIENT-only call has no kernel.
-        if is_rocm and torch.backends.cuda.preferred_rocm_fa_library() == torch._C._ROCmFABackend.Ck:
-            self.skipTest("CK does not implement fp32 mem-efficient attention")
-
-        B, H, S, D = 6, 4, 64, 64
-        # Nonzero values: an all-zero QKV matches every backend even if a
-        # kernel reads the misaligned pointers incorrectly.
-        storage = torch.randn(B * H * S * D + 4, dtype=torch.float32, device=device)
-        q = storage[1:1 + B * H * S * D].view(B, H, S, D)
-        k = storage[2:2 + B * H * S * D].view(B, H, S, D)
-        v = storage[3:3 + B * H * S * D].view(B, H, S, D)
-        alignment_bytes = 4 * q.element_size()
-        self.assertNotEqual(q.data_ptr() % alignment_bytes, 0)
-        self.assertNotEqual(k.data_ptr() % alignment_bytes, 0)
-        self.assertNotEqual(v.data_ptr() % alignment_bytes, 0)
-
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-
-        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-            # ROCm does not apply the CUTLASS sm80 pointer-alignment gate
-            # (check_data_ptr_alignment_mem_efficient is a no-op). AOTriton
-            # mem-efficient attention stays eligible for misaligned QKV.
-            expected_backend = (
-                SDPBackend.EFFICIENT_ATTENTION if is_rocm else SDPBackend.MATH
-            )
-            self.assertEqual(torch._fused_sdp_choice(q, k, v), expected_backend.value)
-            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        self.assertEqual(actual, expected)
-
-        if is_rocm:
-            with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
-                actual_me = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-            self.assertEqual(actual_me, expected)
-        else:
-            with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
-                with self.assertWarnsRegex(UserWarning, "storage offsets"):
-                    self.assertRaisesRegex(
-                        RuntimeError,
-                        "No available kernel|No viable backend",
-                        lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v),
-                    )
-
-    @onlyCUDA
-    @unittest.skipIf(TEST_WITH_ROCM, "CUTLASS mem efficient attention alignment check is CUDA-only")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support mem efficient attention")
-    @decorateIf(
-        unittest.skip('sm80 or newer requires aligned mem efficient attention kernels'),
-        lambda p: torch.device(p['device']).type == 'cuda' and torch.cuda.get_device_capability(p['device'])[0] < 8,
-    )
-    def test_mem_efficient_attention_misaligned_batch_stride_sm80_or_later(self, device):
-        if torch.cuda.get_device_capability(device)[0] < 8:
-            self.skipTest("sm80 or newer requires aligned mem efficient attention kernels")
-
-        # The kernel itself does not check the batch stride.
-        B, H, S, D = 2, 2, 64, 64
-        q = torch.randn(B, H * S * D + 1, dtype=torch.float16, device=device)[:, :H * S * D].view(B, H, S, D)
-        k = torch.randn(B, H, S, D, dtype=torch.float16, device=device)
-        v = torch.randn(B, H, S, D, dtype=torch.float16, device=device)
-
-        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-            self.assertEqual(torch._fused_sdp_choice(q, k, v), SDPBackend.MATH.value)
-        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
-            with self.assertWarnsRegex(UserWarning, "storage offsets and strides"):
-                self.assertRaisesRegex(
-                    RuntimeError,
-                    "No available kernel",
-                    lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v),
-                )
-
-    def _skip_if_fused_backend_unsupported(self, backend):
-        if backend == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION:
-            self.skipTest("Flash attention is not supported")
-        if backend == SDPBackend.CUDNN_ATTENTION and not PLATFORM_SUPPORTS_CUDNN_ATTENTION:
-            self.skipTest("cuDNN attention is not supported")
-
-    def _make_misaligned(self, layout, B, H, S, D, device, requires_grad=False):
-        # "offset" misaligns the data pointer, "stride" misaligns every row but the first,
-        # "expanded" misaligns the data pointer of a tensor broadcast over heads.
-        if layout == "offset":
-            storage = torch.randn(B * H * S * D + 1, dtype=torch.float16, device=device, requires_grad=requires_grad)
-            return storage[1:].view(B, S, H, D).transpose(1, 2)
-        if layout == "expanded":
-            storage = torch.randn(B * S * D + 1, dtype=torch.float16, device=device, requires_grad=requires_grad)
-            return storage[1:].view(B, 1, S, D).expand(B, H, S, D)
-        storage = torch.randn(B, H, S, D + 1, dtype=torch.float16, device=device, requires_grad=requires_grad)
-        return storage[..., :D]
-
-    @onlyCUDA
-    @unittest.skipIf(TEST_WITH_ROCM, "Flash and cuDNN attention alignment checks are CUDA-only")
-    @parametrize("backend", [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION])
-    @parametrize("misaligned", ["query", "key", "value"])
-    @parametrize("layout", ["offset", "stride", "expanded"])
-    @decorateIf(
-        unittest.skip('Flash attention is not supported'),
-        lambda p: p["backend"] == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-    )
-    @decorateIf(
-        unittest.skip('cuDNN attention is not supported'),
-        lambda p: p["backend"] == SDPBackend.CUDNN_ATTENTION and not PLATFORM_SUPPORTS_CUDNN_ATTENTION,
-    )
-    def test_fused_attention_misaligned_inputs(self, device, backend, misaligned, layout):
-        self._skip_if_fused_backend_unsupported(backend)
-        B, H, S, D = 2, 2, 64, 64
-        make_tensor = partial(torch.randn, B, H, S, D, dtype=torch.float16, device=device, requires_grad=True)
-        tensors = {name: make_tensor() for name in ["query", "key", "value"]}
-        tensors[misaligned] = self._make_misaligned(layout, B, H, S, D, device, requires_grad=True)
-        q, k, v = tensors["query"], tensors["key"], tensors["value"]
-        grad_out = torch.randn(B, H, S, D, dtype=torch.float16, device=device)
-
-        # SDPA copies misaligned inputs into aligned memory instead of falling back.
-        # The default priority order puts math ahead of cuDNN before SM90.
-        with sdpa_kernel(backends=[backend, SDPBackend.MATH], set_priority=True):
-            self.assertEqual(torch._fused_sdp_choice(q, k, v), backend.value)
-        with sdpa_kernel(backends=[backend]):
-            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-            # The copy keeps the input's layout, so the output strides match an aligned input's.
-            aligned_q = q.detach().clone(memory_format=torch.preserve_format)
-            aligned = torch.nn.functional.scaled_dot_product_attention(aligned_q, k, v)
-            self.assertEqual(actual.stride(), aligned.stride())
-        actual_grads = torch.autograd.grad(actual, (q, k, v), grad_out)
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        expected_grads = torch.autograd.grad(expected, (q, k, v), grad_out)
-        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
-        self.assertEqual(actual_grads, expected_grads, atol=2e-3, rtol=2e-3)
-
-        # The private ops bypass SDPA and must not launch kernels on misaligned memory.
-        with self.assertRaisesRegex(RuntimeError, "16-byte"):
-            if backend == SDPBackend.FLASH_ATTENTION:
-                torch.ops.aten._scaled_dot_product_flash_attention(q, k, v)
-            else:
-                torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, False)
-
-    @onlyCUDA
-    @unittest.skipIf(TEST_WITH_ROCM, "cuDNN attention alignment checks are CUDA-only")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported")
-    def test_cudnn_attention_misaligned_attn_mask(self, device):
-        B, H, S, D = 2, 2, 64, 64
-        make_tensor = partial(torch.randn, B, H, S, D, dtype=torch.float16, device=device)
-        q, k, v = make_tensor(), make_tensor(), make_tensor()
-        # Only the distinct elements of the expanded mask are copied.
-        mask = torch.randn(S * S + 1, dtype=torch.float16, device=device)[1:].view(1, 1, S, S).expand(B, H, S, S)
-
-        with sdpa_kernel(backends=[SDPBackend.CUDNN_ATTENTION]):
-            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v, mask)
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, mask)
-        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
-        with self.assertRaisesRegex(RuntimeError, "attn_bias data pointer"):
-            torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, mask, False)
-
-    @onlyCUDA
-    @unittest.skipIf(TEST_WITH_ROCM, "Flash and cuDNN attention alignment checks are CUDA-only")
-    # Flash already copies a stride-misaligned grad_out when transposing it to BSHD.
-    @parametrize("backend,layout", [
-        (SDPBackend.FLASH_ATTENTION, "offset"),
-        (SDPBackend.CUDNN_ATTENTION, "offset"),
-        (SDPBackend.CUDNN_ATTENTION, "stride"),
-    ])
-    @decorateIf(
-        unittest.skip('Flash attention is not supported'),
-        lambda p: p["backend"] == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-    )
-    @decorateIf(
-        unittest.skip('cuDNN attention is not supported'),
-        lambda p: p["backend"] == SDPBackend.CUDNN_ATTENTION and not PLATFORM_SUPPORTS_CUDNN_ATTENTION,
-    )
-    def test_fused_attention_misaligned_grad_out(self, device, backend, layout):
-        self._skip_if_fused_backend_unsupported(backend)
-        B, H, S, D = 2, 2, 64, 64
-        make_tensor = partial(torch.randn, B, H, S, D, dtype=torch.float16, device=device, requires_grad=True)
-        q, k, v = make_tensor(), make_tensor(), make_tensor()
-        # Autograd can produce misaligned gradient views, e.g. from cat backward.
-        grad_out = self._make_misaligned(layout, B, H, S, D, device)
-
-        with sdpa_kernel(backends=[backend]):
-            out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        actual = torch.autograd.grad(out, (q, k, v), grad_out, retain_graph=True)
-        expected = torch.autograd.grad(out, (q, k, v), grad_out.contiguous().clone())
-        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
-
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support fused SDPA or pre-SM80 hardware")
@@ -2424,83 +2234,6 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @setSdpaBackendsToDefaultFinally
-    @parametrize("dtype", [torch.float32, torch.bfloat16])
-    @parametrize("batch,heads,kv_heads,with_bias,dropout_p,backend", [
-        (65536, 2, 2, False, 0.0, None),
-        (2, 65536, 65536, False, 0.0, None),
-        (65536, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
-        (2, 65536, 65536, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
-        # gfx12+ caps grid.y/z at 65536, so these exercise its chunked dropout.
-        (65537, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
-        (2, 65537, 65537, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
-        (1, 65538, 32769, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
-        (1, 131071, 1, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
-    ])
-    @tf32_off()
-    @decorateIf(
-        unittest.skip('bfloat16 requires SM80 or later'),
-        lambda p: p['dtype'] == torch.bfloat16 and (not PLATFORM_SUPPORTS_BF16),
-    )
-    def test_sdpa_large_batch_or_heads(self, device, dtype, batch, heads, kv_heads, with_bias, dropout_p, backend):
-        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
-            self.skipTest("bfloat16 requires SM80 or later")
-        if TEST_WITH_ROCM and dtype == torch.float32 and heads // kv_heads > 65536:
-            # Also fails on gfx942, where nothing is chunked.
-            self.skipTest("AOTriton's fp32 dK accumulation over one huge GQA group exceeds the tolerance")
-        if TEST_WITH_ROCM:
-            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
-        seq_len, head_dim = 4, 8
-        query = torch.randn(batch, heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
-        key = torch.randn(batch, kv_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
-        value = torch.randn_like(key, requires_grad=True)
-        inputs = (query, key, value)
-        if with_bias:
-            bias = torch.randn(batch, heads, seq_len, seq_len, device=device, dtype=dtype, requires_grad=True)
-            inputs += (bias,)
-        grad_out = torch.randn_like(query)
-        is_causal = kv_heads == 1 and heads > 1
-        dropout_mask = None
-        if dropout_p:
-            # Flatten batch/heads so the test-only mask generator's grid.y fits.
-            mask = torch.empty(batch * heads, 1, seq_len, seq_len, device=device)
-            torch._fill_mem_eff_dropout_mask_(mask, dropout_p, 42, 0)
-            # On ROCm the mask holds 0.5 for kept elements and -0.5 otherwise.
-            dropout_mask = (mask > (0.0 if TEST_WITH_ROCM else dropout_p)).view(batch, heads, seq_len, seq_len)
-
-        def reference(ref_dtype):
-            ref_inputs = tuple(t.detach().to(ref_dtype).requires_grad_() for t in inputs)
-            out = torch.ops.aten._scaled_dot_product_attention_math(
-                *ref_inputs, dropout_p=dropout_p, dropout_mask=dropout_mask,
-                is_causal=is_causal, enable_gqa=True)[0]
-            grads = torch.autograd.grad(out, ref_inputs, grad_out.to(ref_dtype))
-            return (out, *grads)
-
-        golden = reference(torch.float64)
-        low_precision = reference(dtype)
-        torch.manual_seed(42)
-        with sdpa_kernel(backend) if backend is not None else contextlib.nullcontext():
-            out = F.scaled_dot_product_attention(
-                *inputs, dropout_p=dropout_p, is_causal=is_causal, enable_gqa=True)
-        grads = torch.autograd.grad(out, inputs, grad_out)
-        actual = (out, *grads)
-        for tensor in actual:
-            self.assertTrue(torch.isfinite(tensor).all())
-        check_out_and_grad(*zip(golden, low_precision, actual))
-
-    @onlyCUDA
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
-    @unittest.skipIf(TEST_WITH_ROCM and not GFX12OrLater, "Only gfx12+ limits grid.y/z on ROCm")
-    @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
-    def test_flash_attention_rejects_large_grid(self, device, batch, heads):
-        query = torch.randn(batch, heads, 4, 8, device=device, dtype=torch.float16)
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            with self.assertWarnsRegex(UserWarning, "Flash attention does not support batch size or num_heads"):
-                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                    F.scaled_dot_product_attention(query, query, query)
-
-    @onlyCUDA
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
-    @setSdpaBackendsToDefaultFinally
     @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
     @tf32_off()
     def test_mem_eff_attention_large_grid_dropout_cuda_graph(self, device, batch, heads):
@@ -2563,8 +2296,278 @@ class TestSDPAFailureModes(NNTestCase):
                 scale=None,
             )
 
+
+@requires_cuda
+@instantiate_parametrized_tests
+class TestSDPAFailureModesCudaOnly(NNTestCase):
+    hw_classification = HardwareClassification.CUDA
+    _do_cuda_memory_leak_check = True
+    _do_cuda_non_default_stream = True
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support mem efficient attention")
+    @decorateIf(
+        unittest.skip('sm80 or newer requires aligned mem efficient attention kernels'),
+        lambda p: not TEST_WITH_ROCM and (not SM80OrLater),
+    )
+    def test_mem_efficient_attention_misaligned_data_ptr_sm80_or_later(self):
+        is_rocm = TEST_WITH_ROCM
+        if not is_rocm and torch.cuda.get_device_capability("cuda")[0] < 8:
+            self.skipTest("sm80 or newer requires aligned mem efficient attention kernels")
+        # fp32 mem-efficient attention is AOTriton-only. With CK preferred,
+        # dispatch falls back to MATH and the EFFICIENT-only call has no kernel.
+        if is_rocm and torch.backends.cuda.preferred_rocm_fa_library() == torch._C._ROCmFABackend.Ck:
+            self.skipTest("CK does not implement fp32 mem-efficient attention")
+
+        B, H, S, D = 6, 4, 64, 64
+        # Nonzero values: an all-zero QKV matches every backend even if a
+        # kernel reads the misaligned pointers incorrectly.
+        storage = torch.randn(B * H * S * D + 4, dtype=torch.float32, device="cuda")
+        q = storage[1:1 + B * H * S * D].view(B, H, S, D)
+        k = storage[2:2 + B * H * S * D].view(B, H, S, D)
+        v = storage[3:3 + B * H * S * D].view(B, H, S, D)
+        alignment_bytes = 4 * q.element_size()
+        self.assertNotEqual(q.data_ptr() % alignment_bytes, 0)
+        self.assertNotEqual(k.data_ptr() % alignment_bytes, 0)
+        self.assertNotEqual(v.data_ptr() % alignment_bytes, 0)
+
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            # ROCm does not apply the CUTLASS sm80 pointer-alignment gate
+            # (check_data_ptr_alignment_mem_efficient is a no-op). AOTriton
+            # mem-efficient attention stays eligible for misaligned QKV.
+            expected_backend = (
+                SDPBackend.EFFICIENT_ATTENTION if is_rocm else SDPBackend.MATH
+            )
+            self.assertEqual(torch._fused_sdp_choice(q, k, v), expected_backend.value)
+            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        self.assertEqual(actual, expected)
+
+        if is_rocm:
+            with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+                actual_me = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+            self.assertEqual(actual_me, expected)
+        else:
+            with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+                with self.assertWarnsRegex(UserWarning, "storage offsets"):
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "No available kernel|No viable backend",
+                        lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v),
+                    )
+
+    @unittest.skipIf(TEST_WITH_ROCM, "CUTLASS mem efficient attention alignment check is CUDA-only")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support mem efficient attention")
+    @decorateIf(
+        unittest.skip('sm80 or newer requires aligned mem efficient attention kernels'),
+        lambda p: not SM80OrLater,
+    )
+    def test_mem_efficient_attention_misaligned_batch_stride_sm80_or_later(self):
+        if torch.cuda.get_device_capability("cuda")[0] < 8:
+            self.skipTest("sm80 or newer requires aligned mem efficient attention kernels")
+
+        # The kernel itself does not check the batch stride.
+        B, H, S, D = 2, 2, 64, 64
+        q = torch.randn(B, H * S * D + 1, dtype=torch.float16, device="cuda")[:, :H * S * D].view(B, H, S, D)
+        k = torch.randn(B, H, S, D, dtype=torch.float16, device="cuda")
+        v = torch.randn(B, H, S, D, dtype=torch.float16, device="cuda")
+
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            self.assertEqual(torch._fused_sdp_choice(q, k, v), SDPBackend.MATH.value)
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+            with self.assertWarnsRegex(UserWarning, "storage offsets and strides"):
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    "No available kernel",
+                    lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v),
+                )
+
+    def _skip_if_fused_backend_unsupported(self, backend):
+        if backend == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION:
+            self.skipTest("Flash attention is not supported")
+        if backend == SDPBackend.CUDNN_ATTENTION and not PLATFORM_SUPPORTS_CUDNN_ATTENTION:
+            self.skipTest("cuDNN attention is not supported")
+
+    def _make_misaligned(self, layout, B, H, S, D, device, requires_grad=False):
+        # "offset" misaligns the data pointer, "stride" misaligns every row but the first,
+        # "expanded" misaligns the data pointer of a tensor broadcast over heads.
+        if layout == "offset":
+            storage = torch.randn(B * H * S * D + 1, dtype=torch.float16, device="cuda", requires_grad=requires_grad)
+            return storage[1:].view(B, S, H, D).transpose(1, 2)
+        if layout == "expanded":
+            storage = torch.randn(B * S * D + 1, dtype=torch.float16, device="cuda", requires_grad=requires_grad)
+            return storage[1:].view(B, 1, S, D).expand(B, H, S, D)
+        storage = torch.randn(B, H, S, D + 1, dtype=torch.float16, device="cuda", requires_grad=requires_grad)
+        return storage[..., :D]
+
+    @unittest.skipIf(TEST_WITH_ROCM, "Flash and cuDNN attention alignment checks are CUDA-only")
+    @parametrize("backend", [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION])
+    @parametrize("misaligned", ["query", "key", "value"])
+    @parametrize("layout", ["offset", "stride", "expanded"])
+    @decorateIf(
+        unittest.skip('Flash attention is not supported'),
+        lambda p: p["backend"] == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    )
+    @decorateIf(
+        unittest.skip('cuDNN attention is not supported'),
+        lambda p: p["backend"] == SDPBackend.CUDNN_ATTENTION and not PLATFORM_SUPPORTS_CUDNN_ATTENTION,
+    )
+    def test_fused_attention_misaligned_inputs(self, backend, misaligned, layout):
+        self._skip_if_fused_backend_unsupported(backend)
+        B, H, S, D = 2, 2, 64, 64
+        make_tensor = partial(torch.randn, B, H, S, D, dtype=torch.float16, device="cuda", requires_grad=True)
+        tensors = {name: make_tensor() for name in ["query", "key", "value"]}
+        tensors[misaligned] = self._make_misaligned(layout, B, H, S, D, "cuda", requires_grad=True)
+        q, k, v = tensors["query"], tensors["key"], tensors["value"]
+        grad_out = torch.randn(B, H, S, D, dtype=torch.float16, device="cuda")
+
+        # SDPA copies misaligned inputs into aligned memory instead of falling back.
+        # The default priority order puts math ahead of cuDNN before SM90.
+        with sdpa_kernel(backends=[backend, SDPBackend.MATH], set_priority=True):
+            self.assertEqual(torch._fused_sdp_choice(q, k, v), backend.value)
+        with sdpa_kernel(backends=[backend]):
+            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+            # The copy keeps the input's layout, so the output strides match an aligned input's.
+            aligned_q = q.detach().clone(memory_format=torch.preserve_format)
+            aligned = torch.nn.functional.scaled_dot_product_attention(aligned_q, k, v)
+            self.assertEqual(actual.stride(), aligned.stride())
+        actual_grads = torch.autograd.grad(actual, (q, k, v), grad_out)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        expected_grads = torch.autograd.grad(expected, (q, k, v), grad_out)
+        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
+        self.assertEqual(actual_grads, expected_grads, atol=2e-3, rtol=2e-3)
+
+        # The private ops bypass SDPA and must not launch kernels on misaligned memory.
+        with self.assertRaisesRegex(RuntimeError, "16-byte"):
+            if backend == SDPBackend.FLASH_ATTENTION:
+                torch.ops.aten._scaled_dot_product_flash_attention(q, k, v)
+            else:
+                torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, False)
+
+    @unittest.skipIf(TEST_WITH_ROCM, "cuDNN attention alignment checks are CUDA-only")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported")
+    def test_cudnn_attention_misaligned_attn_mask(self):
+        B, H, S, D = 2, 2, 64, 64
+        make_tensor = partial(torch.randn, B, H, S, D, dtype=torch.float16, device="cuda")
+        q, k, v = make_tensor(), make_tensor(), make_tensor()
+        # Only the distinct elements of the expanded mask are copied.
+        mask = torch.randn(S * S + 1, dtype=torch.float16, device="cuda")[1:].view(1, 1, S, S).expand(B, H, S, S)
+
+        with sdpa_kernel(backends=[SDPBackend.CUDNN_ATTENTION]):
+            actual = torch.nn.functional.scaled_dot_product_attention(q, k, v, mask)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, mask)
+        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
+        with self.assertRaisesRegex(RuntimeError, "attn_bias data pointer"):
+            torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, mask, False)
+
+    @unittest.skipIf(TEST_WITH_ROCM, "Flash and cuDNN attention alignment checks are CUDA-only")
+    # Flash already copies a stride-misaligned grad_out when transposing it to BSHD.
+    @parametrize("backend,layout", [
+        (SDPBackend.FLASH_ATTENTION, "offset"),
+        (SDPBackend.CUDNN_ATTENTION, "offset"),
+        (SDPBackend.CUDNN_ATTENTION, "stride"),
+    ])
+    @decorateIf(
+        unittest.skip('Flash attention is not supported'),
+        lambda p: p["backend"] == SDPBackend.FLASH_ATTENTION and not PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    )
+    @decorateIf(
+        unittest.skip('cuDNN attention is not supported'),
+        lambda p: p["backend"] == SDPBackend.CUDNN_ATTENTION and not PLATFORM_SUPPORTS_CUDNN_ATTENTION,
+    )
+    def test_fused_attention_misaligned_grad_out(self, backend, layout):
+        self._skip_if_fused_backend_unsupported(backend)
+        B, H, S, D = 2, 2, 64, 64
+        make_tensor = partial(torch.randn, B, H, S, D, dtype=torch.float16, device="cuda", requires_grad=True)
+        q, k, v = make_tensor(), make_tensor(), make_tensor()
+        # Autograd can produce misaligned gradient views, e.g. from cat backward.
+        grad_out = self._make_misaligned(layout, B, H, S, D, "cuda")
+
+        with sdpa_kernel(backends=[backend]):
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        actual = torch.autograd.grad(out, (q, k, v), grad_out, retain_graph=True)
+        expected = torch.autograd.grad(out, (q, k, v), grad_out.contiguous().clone())
+        self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize("batch,heads,kv_heads,with_bias,dropout_p,backend", [
+        (65536, 2, 2, False, 0.0, None),
+        (2, 65536, 65536, False, 0.0, None),
+        (65536, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        (2, 65536, 65536, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        # gfx12+ caps grid.y/z at 65536, so these exercise its chunked dropout.
+        (65537, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        (2, 65537, 65537, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        (1, 65538, 32769, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
+        (1, 131071, 1, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
+    ])
+    @tf32_off()
+    @decorateIf(
+        unittest.skip('bfloat16 requires SM80 or later'),
+        lambda p: p['dtype'] == torch.bfloat16 and (not PLATFORM_SUPPORTS_BF16),
+    )
+    def test_sdpa_large_batch_or_heads(self, dtype, batch, heads, kv_heads, with_bias, dropout_p, backend):
+        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bfloat16 requires SM80 or later")
+        if TEST_WITH_ROCM and dtype == torch.float32 and heads // kv_heads > 65536:
+            # Also fails on gfx942, where nothing is chunked.
+            self.skipTest("AOTriton's fp32 dK accumulation over one huge GQA group exceeds the tolerance")
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+        seq_len, head_dim = 4, 8
+        query = torch.randn(batch, heads, seq_len, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+        key = torch.randn(batch, kv_heads, seq_len, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+        value = torch.randn_like(key, requires_grad=True)
+        inputs = (query, key, value)
+        if with_bias:
+            bias = torch.randn(batch, heads, seq_len, seq_len, device="cuda", dtype=dtype, requires_grad=True)
+            inputs += (bias,)
+        grad_out = torch.randn_like(query)
+        is_causal = kv_heads == 1 and heads > 1
+        dropout_mask = None
+        if dropout_p:
+            # Flatten batch/heads so the test-only mask generator's grid.y fits.
+            mask = torch.empty(batch * heads, 1, seq_len, seq_len, device="cuda")
+            torch._fill_mem_eff_dropout_mask_(mask, dropout_p, 42, 0)
+            # On ROCm the mask holds 0.5 for kept elements and -0.5 otherwise.
+            dropout_mask = (mask > (0.0 if TEST_WITH_ROCM else dropout_p)).view(batch, heads, seq_len, seq_len)
+
+        def reference(ref_dtype):
+            ref_inputs = tuple(t.detach().to(ref_dtype).requires_grad_() for t in inputs)
+            out = torch.ops.aten._scaled_dot_product_attention_math(
+                *ref_inputs, dropout_p=dropout_p, dropout_mask=dropout_mask,
+                is_causal=is_causal, enable_gqa=True)[0]
+            grads = torch.autograd.grad(out, ref_inputs, grad_out.to(ref_dtype))
+            return (out, *grads)
+
+        golden = reference(torch.float64)
+        low_precision = reference(dtype)
+        torch.manual_seed(42)
+        with sdpa_kernel(backend) if backend is not None else contextlib.nullcontext():
+            out = F.scaled_dot_product_attention(
+                *inputs, dropout_p=dropout_p, is_causal=is_causal, enable_gqa=True)
+        grads = torch.autograd.grad(out, inputs, grad_out)
+        actual = (out, *grads)
+        for tensor in actual:
+            self.assertTrue(torch.isfinite(tensor).all())
+        check_out_and_grad(*zip(golden, low_precision, actual))
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
+    @unittest.skipIf(TEST_WITH_ROCM and not GFX12OrLater, "Only gfx12+ limits grid.y/z on ROCm")
+    @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
+    def test_flash_attention_rejects_large_grid(self, batch, heads):
+        query = torch.randn(batch, heads, 4, 8, device="cuda", dtype=torch.float16)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            with self.assertWarnsRegex(UserWarning, "Flash attention does not support batch size or num_heads"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(query, query, query)
+
     @largeTensorTest("15GB", "cuda")
-    @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     def test_mem_eff_attention_large_seq_len_uniform_attention(self):
         device = torch.device("cuda")
@@ -2599,7 +2602,6 @@ class TestSDPAFailureModes(NNTestCase):
             self.assertTrue(torch.allclose(value.grad, torch.ones_like(value)))
 
     @largeTensorTest("12GB", "cuda")
-    @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     def test_mem_eff_attention_large_seq_len_attn_mask_index_overflow(self):
         # When an attn_mask is given and seq_len**2 > 2**32, the kernel used to
@@ -2632,7 +2634,6 @@ class TestSDPAFailureModes(NNTestCase):
         # before the fix, all rows past 2**32 // seq_len were garbage
         self.assertEqual(out, ref, atol=5e-3, rtol=5e-3)
 
-    @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @unittest.skipIf(TEST_WITH_ROCM, "The stride check is in the CUDA CUTLASS backward")
     @parametrize("name", ["query", "key", "value"])
