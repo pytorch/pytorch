@@ -1455,18 +1455,6 @@ class TestShardedTensorChunked(ShardedTensorTestBase):
 class TestShardedTensorEnumerable(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self):
-        # Skip before spawning workers when this device has no default
-        # communication backend, or the backend is not compiled in (e.g. an
-        # XPU build without XCCL), instead of failing in init_pg.
-        try:
-            backend = self.backend(self.device_type)
-        except ValueError:
-            self.skipTest(f"No default backend for {self.device_type}")
-        if not dist.is_backend_available(backend):
-            self.skipTest(f"Backend {backend} is not available")
-        super().setUp()
-
     @with_comms
     @skip_if_lt_x_gpu(4)
     def test_sharded_tensor_metadata(self, device):
@@ -1997,10 +1985,9 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
         st_cpu = st.to(device=cpu_device)
         self.assertEqual(st_cpu.device, cpu_device)
 
-    @skip_if_lt_x_gpu(4)
+    @with_comms(init_rpc=False)
     def test_uneven_shards(self, device):
         device_type = torch.device(device).type
-        self.init_pg(backend=self.backend(device_type))
 
         spec = EnumerableShardingSpec(
             [
