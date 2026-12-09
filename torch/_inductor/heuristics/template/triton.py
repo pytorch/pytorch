@@ -214,15 +214,12 @@ def _filter_tdm_descriptor_block_configs(
     ]
 
 
-# rocm-origami pip pkg is only available on ROCm builds. config.rocm.origami is
-# read here once (env-var driven); the import itself is deferred to first use in
-# _get_origami(), after the caller's max-autotune gates, so that max-autotune
-# enabled later by config.patch / torch.compile(mode="max-autotune") still gets
-# Origami and processes that never autotune never import it. Read the module only
-# through _get_origami(); tests may mock.patch this binding.
-_ORIGAMI_NOT_LOADED: Any = object()
-origami: Any = _ORIGAMI_NOT_LOADED if IS_ROCM and config.rocm.origami else None
-_origami_lock = Lock()
+# rocm-origami pip pkg is only available on ROCm builds. The import itself is
+# deferred to first use in _get_origami(), which runs only after the caller's
+# max-autotune gates and its call-time _origami_enabled() check, so that
+# max-autotune or the rocm.origami knob enabled later by config.patch /
+# torch.compile(mode="max-autotune") still gets Origami, and processes that
+# never autotune -- or run with the knob off -- never import it.
 
 
 def _load_origami() -> Any:
@@ -263,14 +260,31 @@ def _load_origami() -> Any:
     return origami_module
 
 
+@cache
 def _get_origami() -> Any:
-    """Return the rocm-origami module, or None if unusable. Imports once."""
-    global origami
-    if origami is _ORIGAMI_NOT_LOADED:
-        with _origami_lock:
-            if origami is _ORIGAMI_NOT_LOADED:
-                origami = _load_origami()
-    return origami
+    """Return the rocm-origami module, or None on non-ROCm builds or if the
+    package is missing, broken or incompatible. Imports at most once per
+    process. This does NOT read config.rocm.origami: every call site checks
+    _origami_enabled() at call time first. Tests may mock.patch this getter or
+    call _get_origami.cache_clear()."""
+    if not IS_ROCM:
+        return None
+    return _load_origami()
+
+
+@cache
+def _log_origami_exhaustive_notice() -> None:
+    """Notice that EXHAUSTIVE bypasses Origami; the @cache guard keeps it to
+    one line per process. Info level, and gated only on the config knob, so a
+    process that uses EXHAUSTIVE but never enabled Origami does not import
+    rocm-origami just to be told this."""
+    log.info(
+        "Origami is enabled but not used: search space is set to EXHAUSTIVE. "
+        "Origami only operates with DEFAULT search space. "
+        'Set max_autotune_gemm_search_space="DEFAULT" to enable origami optimization, '
+        "or silence this message with TORCHINDUCTOR_ORIGAMI=0 or "
+        'config.patch({"rocm.origami": False}).'
+    )
 
 
 # TODO(rocm-origami): replace these wrappers with public accessors when the
@@ -3294,19 +3308,13 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
                     yield template_kwargs
 
         else:
-            # Warn if origami was enabled but not used due to EXHAUSTIVE search space.
+            # Notice that origami is idle under the EXHAUSTIVE search space
+            # (info level, once per process; see _log_origami_exhaustive_notice).
             if (
                 _origami_enabled()
                 and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
-                and _get_origami() is not None
             ):
-                torch._logging.warning_once(
-                    log,
-                    "Origami is enabled but not used: search space is set to EXHAUSTIVE. "
-                    "Origami only operates with DEFAULT search space. "
-                    "Set max_autotune_gemm_search_space='DEFAULT' to enable origami optimization, "
-                    "or TORCHINDUCTOR_ORIGAMI=0 to silence this warning.",
-                )
+                _log_origami_exhaustive_notice()
             for c in configs(
                 m,
                 n,

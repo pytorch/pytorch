@@ -3505,20 +3505,22 @@ class rocm:
     # Read once at config import from TORCHINDUCTOR_ORIGAMI; on unless that is
     # set to something other than "1".
     #
-    # config.patch behaviour:
-    #   patching to False  -- disables origami at call time (_origami_enabled()).
-    #   patching to True   -- no effect; this knob is read once when
-    #                         heuristics/template/triton.py loads.
+    # config.patch behaviour: every origami call site in
+    # heuristics/template/triton.py checks _origami_enabled(), which reads this
+    # knob at call time. Patching to True or False therefore takes effect for
+    # the compiles inside the patch only; TORCHINDUCTOR_ORIGAMI merely sets
+    # this default at config import.
     #
     # The package is imported on first use, once per process, when all hold:
     #   - IS_ROCM (torch.version.hip is not None)
-    #   - config.rocm.origami (this knob, at triton.py load)
+    #   - this knob is on when a consumer reaches the origami path
     #   - a consumer runs: GEMM templates are only generated under
     #     max_autotune or max_autotune_gemm; FlexAttention needs max_autotune.
     #     Enabling either via config.patch or torch.compile(mode=...) works.
     #   - rocm-origami is installed and compatible (else Origami stays inert)
     # Each consumer has additional gates. GEMM requires its DEFAULT search space
-    # and warns when EXHAUSTIVE bypasses it. FlexAttention currently requires its
+    # and logs at info level (once per process) when EXHAUSTIVE bypasses it.
+    # FlexAttention currently requires its
     # DEFAULT search space, the stock config lookup, and a static, dense,
     # contiguous forward problem on a target listed in _ORIGAMI_FLEX_TARGETS
     # (currently gfx950) within that target's measured shape domain: equal QK/V
