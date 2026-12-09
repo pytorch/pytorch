@@ -8,7 +8,7 @@ from typing import Any
 
 import sympy
 
-from torch._dynamo.utils import counters
+from torch._dynamo.utils import counters, dynamo_timed
 from torch._inductor.ir import MultiTemplateBuffer
 from torch._inductor.metrics import get_metric_table, is_metric_table_enabled
 from torch.utils._ordered_set import OrderedSet
@@ -16,6 +16,7 @@ from torch.utils._ordered_set import OrderedSet
 from .. import config
 from ..codecache import code_hash, CodeCacheFuture, get_path, write_atomic
 from ..runtime.benchmarking import benchmarker, gpu_benchmark_lock
+from ..runtime.triton_heuristics import autotune_compile_column_us
 from ..utils import cache_on_self, IndentedBuffer
 from ..virtualized import V
 from .common import TensorArg, WorkspaceArg
@@ -477,15 +478,24 @@ class MultiKernelCall:
 
             return inner
 
-        return [
-            benchmarker.benchmark(
-                wrap_fn(kernel, index),
-                # Currently the kernel type must be a CachingAutotuner
-                device=kernel.device_props.type,
-                rep=40,
-            )
-            for index, kernel in enumerate(self.kernels)
-        ]
+        kernels = self.kernels
+        first_kernel = kernels[0] if kernels else None
+        with dynamo_timed(
+            "MultiKernelCall.benchmark_sub_kernels",
+            log_pt2_compile_event=True,
+            dynamo_compile_column_us=autotune_compile_column_us(),
+            compile_id=getattr(first_kernel, "compile_id", None),
+            is_backward=getattr(first_kernel, "is_backward", None),
+        ):
+            return [
+                benchmarker.benchmark(
+                    wrap_fn(kernel, index),
+                    # Currently the kernel type must be a CachingAutotuner
+                    device=kernel.device_props.type,
+                    rep=40,
+                )
+                for index, kernel in enumerate(kernels)
+            ]
 
     def _get_filtered_args(self, args, index):
         """

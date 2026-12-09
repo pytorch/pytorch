@@ -35,7 +35,7 @@ from typing import (
 )
 
 import torch
-from torch._dynamo.utils import counters, set_feature_use
+from torch._dynamo.utils import counters, get_metrics_context, set_feature_use
 from torch._inductor import metrics
 from torch._inductor.config import triton as inductor_triton_config
 from torch._prims_common import compute_required_storage_length
@@ -201,6 +201,13 @@ log = logging.getLogger(__name__)
 autotuning_inputs_log = torch._logging.getArtifactLogger(__name__, "autotuning_inputs")
 
 triton_name_sub = re.compile(r"^def [^(]+\(")
+
+
+def autotune_compile_column_us() -> str:
+    """Select compile-time vs runtime autotuning metric column for the current context."""
+    if get_metrics_context().in_progress():
+        return "compile_time_autotune_time_us"
+    return "runtime_triton_autotune_time_us"
 
 
 def generate_lookup_hash_from_source_code(size_hints_str: str, source_code: str) -> str:
@@ -2124,7 +2131,7 @@ class CachingAutotuner(KernelInterface):
                 "CachingAutotuner.benchmark_all_configs",
                 log_pt2_compile_event=True,
                 metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us="runtime_triton_autotune_time_us",
+                dynamo_compile_column_us=autotune_compile_column_us(),
                 compile_id=self.compile_id,
                 is_backward=self.is_backward,
                 log_waitcounter=True,
@@ -2699,7 +2706,7 @@ class CachingAutotuner(KernelInterface):
             # These generate too many pt2_compile_event logs:
             log_pt2_compile_event=False,
             metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-            dynamo_compile_column_us="runtime_triton_autotune_time_us",
+            dynamo_compile_column_us=autotune_compile_column_us(),
             compile_id=self.compile_id,
             is_backward=self.is_backward,
             log_waitcounter=True,
@@ -2916,7 +2923,7 @@ class CachingAutotuner(KernelInterface):
                 "CachingAutotuner.combo_sequential_autotune",
                 log_pt2_compile_event=False,
                 metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us="runtime_triton_autotune_time_us",
+                dynamo_compile_column_us=autotune_compile_column_us(),
                 compile_id=self.compile_id,
                 is_backward=self.is_backward,
                 log_waitcounter=True,

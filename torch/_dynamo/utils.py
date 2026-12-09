@@ -837,7 +837,8 @@ def dynamo_timed(
         wc_name = waitcounter_name_override or key
         cx_mgrs.append(_WaitCounter(f"pytorch.wait_counter.{wc_name}").guard())
 
-    is_compile_time = torch._guards.CompileContext.current_compile_id() is not None
+    is_compile_time = False
+    column_key: tuple[bool, str] | None = None
     if dynamo_compile_column_us:
         # We're standardizing on microseconds for dynamo_compile timings.
         if not dynamo_compile_column_us.endswith("_us"):
@@ -845,11 +846,37 @@ def dynamo_timed(
                 f"dynamo_compile_column_us must end with '_us', got {dynamo_compile_column_us!r}"
             )
 
+        metrics_context = get_metrics_context()
+        is_compile_time = metrics_context.in_progress() or (
+            torch._guards.CompileContext.current_compile_id() is not None
+            and not dynamo_compile_column_us.startswith("runtime_")
+        )
+
         # Track nested dynamo_timed calls that update CompilationMetrics so we can
         # bump a total duration only for the outermost metric.
         if not hasattr(_dynamo_timed_tls, "depth"):
             _dynamo_timed_tls.depth = 0
         _dynamo_timed_tls.depth += 1
+
+        # Track per-event and per-column nesting depths so nested spans that
+        # attribute to the same phase or metric column are not double-counted.
+        event_depths: dict[str, int] | None = getattr(
+            _dynamo_timed_tls, "event_depths", None
+        )
+        if event_depths is None:
+            event_depths = {}
+            _dynamo_timed_tls.event_depths = event_depths
+        event_depths[event_name] = event_depths.get(event_name, 0) + 1
+
+        if not is_compile_time or metrics_context.in_progress():
+            column_key = (is_compile_time, dynamo_compile_column_us)
+            column_depths: dict[tuple[bool, str], int] | None = getattr(
+                _dynamo_timed_tls, "column_depths", None
+            )
+            if column_depths is None:
+                column_depths = {}
+                _dynamo_timed_tls.column_depths = column_depths
+            column_depths[column_key] = column_depths.get(column_key, 0) + 1
 
         # The corresponding WaitCounters that we bump for all overheads
         if _dynamo_timed_tls.depth == 1:
@@ -871,27 +898,45 @@ def dynamo_timed(
             event_name, end_ns, {}, start_ns, log_pt2_compile_event, compile_id
         )
         if dynamo_compile_column_us:
-            # TODO: the events that we capture in calculate_time_spent() seem a little
-            # arbitrary. Currently, it's only those fields that are present in
-            # CompilationMetrics (but note that we accumulate by the associated event
-            # name, not the field name in CompilationMetrics). Do we want to keep it
-            # this way?
-            cumulative_time_spent_ns[event_name] += time_spent_ns
+            event_depths = _dynamo_timed_tls.event_depths
+            remaining_event_depth = event_depths[event_name] - 1
+            if remaining_event_depth == 0:
+                del event_depths[event_name]
+                # TODO: the events that we capture in calculate_time_spent() seem a little
+                # arbitrary. Currently, it's only those fields that are present in
+                # CompilationMetrics (but note that we accumulate by the associated event
+                # name, not the field name in CompilationMetrics). Do we want to keep it
+                # this way?
+                cumulative_time_spent_ns[event_name] += time_spent_ns
+            else:
+                event_depths[event_name] = remaining_event_depth
 
             # Bump the total duration for every outer event.
             _dynamo_timed_tls.depth -= 1
             is_outer_event = _dynamo_timed_tls.depth == 0
 
+            is_outer_column_event = False
+            if column_key is not None:
+                column_depths = _dynamo_timed_tls.column_depths
+                remaining_column_depth = column_depths[column_key] - 1
+                if remaining_column_depth == 0:
+                    del column_depths[column_key]
+                    is_outer_column_event = True
+                else:
+                    column_depths[column_key] = remaining_column_depth
+
             duration_us = time_spent_ns // 1000
             if is_compile_time:
                 metrics_context = get_metrics_context()
                 if metrics_context.in_progress():
-                    metrics_context.increment(dynamo_compile_column_us, duration_us)
+                    if is_outer_column_event:
+                        metrics_context.increment(dynamo_compile_column_us, duration_us)
                     if is_outer_event:
                         metrics_context.increment("duration_us", duration_us)
             else:
                 runtime_context = get_runtime_metrics_context()
-                runtime_context.increment(dynamo_compile_column_us, duration_us)
+                if is_outer_column_event:
+                    runtime_context.increment(dynamo_compile_column_us, duration_us)
                 if is_outer_event:
                     extra: dict[str, object] = {
                         "compile_id": compile_id,
