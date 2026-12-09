@@ -39,7 +39,7 @@ from ...kernel.mm import (
 from ...kernel.mm_plus_mm import mm_plus_mm_template
 from ...kernel_inputs import KernelInputs, MMKernelInputs
 from ...runtime.hints import DeviceProperties
-from ...runtime.runtime_utils import next_power_of_2
+from ...runtime.runtime_utils import ceildiv, next_power_of_2
 from ...utils import (
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
@@ -643,6 +643,7 @@ class FlexAttentionConfigContext:
     is_noop_block_mask: bool
     score_mod_reads_buffers: bool
     kernel_options: Mapping[str, Any] = dataclasses.field(hash=False)
+    inputs_tma_compatible: bool = True
 
 
 class BaseHeuristicSingleton(type):
@@ -1605,6 +1606,12 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         """
         return configs
 
+    def use_flex_head_dim_tiling(self, head_dim: int, dtype: Any, decode: bool) -> bool:
+        """Whether the forward (or, with decode, the decoding) kernel splits a QK
+        head dim that is the sum of two powers of two into two chunks instead of
+        padding it to the next power of two."""
+        return False
+
     def get_flex_attn_bwd_configs(
         self, head_dim: int, dtype: Any, v_head_dim: int | None = None
     ) -> list[FlexBwDConfig]:
@@ -1638,6 +1645,12 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
             flex_decode_configs.append(default_config)
 
         return flex_decode_configs
+
+    def get_flex_decode_split_kv(
+        self, split_kv: int, seq_len_kv: int | sympy.Expr
+    ) -> int:
+        """Return SPLIT_KV for flex decoding, given the estimate from get_split_k."""
+        return split_kv
 
 
 class CPUConfigHeuristic(BaseConfigHeuristic):
@@ -2732,6 +2745,7 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
         ]
         self.flex_decode_autotune_configs: list[FlexDecodeConfig] = []
         self.flex_decode_large_head_dim_autotune_configs: list[FlexDecodeConfig] = []
+        self.flex_decode_default_block_n = 64
 
         if not bool(os.getenv("CI")):
             self.flex_attn_bwd_autotune_configs += [
@@ -2801,7 +2815,9 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
         # Without TMA the default above 256 runs or compiles slower, and does not
         # fit shared memory for unaligned inputs; keep the smaller config.
         kernel_options = context.kernel_options
-        use_tma = kernel_options.get("fwd_USE_TMA", kernel_options.get("USE_TMA", True))
+        use_tma = context.inputs_tma_compatible and kernel_options.get(
+            "fwd_USE_TMA", kernel_options.get("USE_TMA", True)
+        )
         if (
             not config.max_autotune
             and context.qk_head_dim_rounded > 256
@@ -2819,6 +2835,13 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
         ):
             return [FlexConfig(128, 32, 1, 16)]
         return configs
+
+    def use_flex_head_dim_tiling(self, head_dim: int, dtype: Any, decode: bool) -> bool:
+        if decode:
+            # Splitting 128 + x is slower than padding to 256.
+            return not 128 < head_dim < 256
+        # Tiling does not speed up bf16 above 512 and slows 576 + 512 down.
+        return not (dtype == torch.bfloat16 and head_dim > 512)
 
     def get_flex_attn_bwd_configs(
         self, head_dim: int, dtype: Any, v_head_dim: int | None = None
@@ -2863,15 +2886,26 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
                 else self.flex_decode_autotune_configs
             )
 
+        block_n = self.flex_decode_default_block_n
         if large_head_dim:
-            default_config = FlexDecodeConfig(64, 1, 8)
+            default_config = FlexDecodeConfig(block_n, 1, 8)
         else:
-            default_config = FlexDecodeConfig(64, 1, 2)
+            default_config = FlexDecodeConfig(block_n, 1, 2)
 
         if default_config not in flex_decode_configs:
             flex_decode_configs.append(default_config)
 
         return flex_decode_configs
+
+    def get_flex_decode_split_kv(
+        self, split_kv: int, seq_len_kv: int | sympy.Expr
+    ) -> int:
+        # At most one split per KV tile of the default BLOCK_N. A fixed BLOCK_N
+        # keeps SPLIT_KV independent of the autotune search space.
+        if not isinstance(seq_len_kv, (int, sympy.Integer)):
+            return split_kv
+        num_tiles = ceildiv(int(seq_len_kv), self.flex_decode_default_block_n)
+        return max(min(split_kv, num_tiles), 1)
 
 
 class MTIAConfigHeuristic(BaseConfigHeuristic):

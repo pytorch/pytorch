@@ -170,11 +170,6 @@ def get_split_k(B: int, H: int, Mk: int, device: torch.device) -> int:
     # Before we have runtime workload evening, assign 2 splits per SM.
     split_k = max(split_k, 1)
 
-    # XPU: at most one split per KV tile of the default decode BLOCK_N (64). A fixed
-    # BLOCK_N keeps SPLIT_KV independent of the autotune search space.
-    if device.type == "xpu" and isinstance(Mk, (int, sympy.Integer)):
-        split_k = max(min(split_k, ceildiv(int(Mk), 64)), 1)
-
     return split_k
 
 
@@ -287,7 +282,9 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
     kernel_options.setdefault("SM_SCALE", scale)
     if "SPLIT_KV" not in kernel_options:
-        kernel_options["SPLIT_KV"] = get_split_k(B, Hkv, seq_len_kv, device)
+        kernel_options["SPLIT_KV"] = V.choices.get_flex_decode_split_kv(
+            get_split_k(B, Hkv, seq_len_kv, device), seq_len_kv, device.type
+        )
     MAX_SPLIT_KV = kernel_options["SPLIT_KV"]
 
     # create config dependent intermediate buffers
@@ -318,8 +315,9 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
         qk_head_dim,
         v_head_dim,
         V.graph.sizevars,
-        # Splitting 128 + x is slower than padding to 256 for GQA decode.
-        allow_head_dim_tiling=device.type == "xpu" and not 128 < head_dim < 256,
+        allow_head_dim_tiling=V.choices.use_flex_head_dim_tiling(
+            head_dim, dtype, device.type, decode=True
+        ),
     )
 
     # Mark SPARSE_Q_BLOCK_SIZE as static: the default BLOCK_M below depends on it.

@@ -565,17 +565,12 @@ def flex_attention(
         qk_head_dim,
         v_head_dim,
         V.graph.sizevars,
-        # Tiling does not speed up bf16 above 512 and slows 576 + 512 down.
-        allow_head_dim_tiling=query.get_device().type == "xpu"
-        and not (
-            query.get_dtype() == torch.bfloat16
-            and V.graph.sizevars.guard_int(qk_head_dim) > 512
+        allow_head_dim_tiling=V.choices.use_flex_head_dim_tiling(
+            V.graph.sizevars.guard_int(qk_head_dim),
+            query.get_dtype(),
+            query.get_device().type,
         ),
     )
-
-    # Decided before the configs are chosen, so that the XPU choice sees it.
-    if query.get_device().type == "xpu" and not can_use_tma(query, key, value):
-        kernel_options["USE_TMA"] = kernel_options["fwd_USE_TMA"] = False
 
     choices: list[Any] = []
 
@@ -622,6 +617,7 @@ def flex_attention(
         ),
         score_mod_reads_buffers=bool(score_mod_other_buffers),
         kernel_options=MappingProxyType(dict(kernel_options)),
+        inputs_tma_compatible=can_use_tma(query, key, value),
     )
     configs = V.choices.refine_flex_attention_fwd_configs(unrefined_configs, context)
     if unrefined_configs and not configs:
