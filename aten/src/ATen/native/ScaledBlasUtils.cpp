@@ -364,10 +364,11 @@ bool is_two_level_nvfp4(
 
 namespace {
 
-// MXFP6 runs only through `aten::_scaled_mm_mxfp6` (see the CUDA
-// `_scaled_mm_v2` impl): two K-major float6_e2m3fn_x4 operands, each with one
-// BlockWise1x32 SWIZZLE_32_4_4 e8m0 scale. A float6_e2m3fn_x4 element packs 4
-// values along K.
+// MXFP6 runs only through the torch._native CuTeDSL override of CUDA
+// `_scaled_mm_v2` (torch/_native/ops/scaled_mm), which replaces the kernel this
+// meta belongs to, so eager CUDA calls skip it and the override repeats these
+// checks: two K-major float6_e2m3fn_x4 operands, each with one BlockWise1x32
+// SWIZZLE_32_4_4 e8m0 scale. A float6_e2m3fn_x4 element packs 4 values along K.
 void validate_mxfp6_scaled_mm_inputs(
     const Tensor& mat_a,
     const Tensor& mat_b,

@@ -3174,7 +3174,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         not IS_SM10X, "the MXFP6 eager kernel requires an SM100-family GPU"
     )
     @unittest.skipIf(
-        not TEST_CUDA or "_scaled_mm_mxfp6.out" not in get_dsl_operations("cutedsl"),
+        not TEST_CUDA or "_scaled_mm_v2.out" not in get_dsl_operations("cutedsl"),
         "the MXFP6 CuTeDSL override is not registered",
     )
     @parametrize("backend", (None, "eager", "aot_eager"))

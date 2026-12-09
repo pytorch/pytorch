@@ -1,8 +1,10 @@
 import functools
 import logging
 import sys
+from collections.abc import Iterable as _Iterable
 from typing import cast
 
+import torch as _torch
 from torch._vendor.packaging.version import Version
 
 from ..backends import cuda as _cuda
@@ -118,6 +120,7 @@ def register_op_override(
     *,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
+    dtypes: _Iterable[_torch.dtype] | None = None,
 ) -> None:
     """
     See torch/_native/registry.py for the underlying implementation
@@ -140,6 +143,7 @@ def register_op_override(
         impl,
         allow_multiple_override=allow_multiple_override,
         unconditional_override=unconditional_override,
+        dtypes=dtypes,
     )
 
 
