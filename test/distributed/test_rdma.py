@@ -35,8 +35,12 @@ def _active_devices() -> list[str]:
     )
     if names:
         return [n.strip() for n in names.split(",") if n.strip()]
+    try:
+        devices = rdma.get_device_list()
+    except rdma.RdmaError:
+        return []
     active = []
-    for device in rdma.get_device_list():
+    for device in devices:
         try:
             with open(
                 os.path.join(SYSFS, device.name, "ports", str(PORT), "state")
