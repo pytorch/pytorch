@@ -250,7 +250,7 @@ You can always work with StableIValue abstractions in your custom kernel for typ
 | int64_t | raw bitwise copy into leading bytes of uint64_t | int64_t | int |
 | double | raw bitwise copy into leading bytes of uint64_t | double | float |
 | torch::stable::Device | raw bitwise copy of index and type into leading bytes of uint64_t | c10::Device | Device |
-| torch::stable::accelerator::Stream (2.17+) | an owning StreamHandle encoded in a uint64_t. Unboxing consumes the handle. | c10::Stream | Stream |
+| torch::stable::accelerator::Stream (2.17+) | raw bitwise copy of underlying StreamHandle into leading bytes of uint64_t | c10::Stream | Stream |
 | ? | ? | c10::complex<double> | complex |
 | ? | ? | at::Scalar | Scalar |
 | std::string/std::string_view | raw bitwise copy of underlying StringHandle into leading bytes of uint64_t | std::string/const char*/ivalue::ConstantString | str |
