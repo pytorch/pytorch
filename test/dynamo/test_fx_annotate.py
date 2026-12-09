@@ -8,6 +8,8 @@ import torch.fx.traceback as fx_traceback
 import torch.utils.checkpoint
 from torch._dynamo.test_case import run_tests
 from torch._dynamo.testing import AotEagerAndRecordGraphs, EagerAndRecordGraphs
+from torch._higher_order_ops.map import map as hop_map
+from torch._higher_order_ops.switch import switch
 from torch.nn.attention.flex_attention import (
     _dense_to_ordered,
     create_block_mask,
@@ -27,6 +29,78 @@ def checkpoint_wrapper(fn):
         return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=True)
 
     return inner
+
+
+def bw_subgraph_tags(test, fn, *args):
+    backend = AotEagerAndRecordGraphs()
+    torch.compile(fn, backend=backend, fullgraph=True)(*args).sum().backward()
+    test.assertEqual(len(backend.bw_graphs), 1)
+    return {
+        name: {
+            node.name: node.meta.get("custom")
+            for node in mod.graph.nodes
+            if node.op == "call_function"
+        }
+        for name, mod in backend.bw_graphs[0].named_children()
+        if isinstance(mod, torch.fx.GraphModule)
+    }
+
+
+def partially_annotated(x):
+    with fx_traceback.annotate({"stage": 0}):
+        y = x.sin()
+    return y * 2
+
+
+def two_annotations(x):
+    with fx_traceback.annotate({"stage": 0}):
+        y = x.sin()
+    with fx_traceback.annotate({"stage": 1}):
+        return y.cos()
+
+
+def cond_fn_of(true_fn):
+    def fn(pred, x):
+        return torch.cond(pred, true_fn, lambda x: x.cos(), (x,))
+
+    return fn
+
+
+def while_loop_fn_of(body):
+    def body_fn(i, x):
+        return i + 1, body(x)
+
+    def cond_fn(i, x):
+        return i < 3
+
+    def fn(x):
+        return torch.while_loop(cond_fn, body_fn, (torch.tensor(0), x))[1]
+
+    return fn
+
+
+def map_fn_of(body):
+    def fn(x):
+        return hop_map(lambda a: body(a), x)
+
+    return fn
+
+
+def check_cond_partial_annotations(test, device):
+    x = torch.randn(4, device=device, requires_grad=True)
+    pred = torch.tensor(True, device=device)
+    tags = bw_subgraph_tags(test, cond_fn_of(partially_annotated), pred, x)
+    test.assertEqual(
+        tags,
+        {
+            "true_graph_1": {
+                "mul_1": None,
+                "cos": {"stage": 0},
+                "mul_2": {"stage": 0},
+            },
+            "false_graph_1": {"sin": None, "neg": None, "mul": None},
+        },
+    )
 
 
 class AnnotateTests(torch._dynamo.test_case.TestCase):
@@ -505,6 +579,143 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
 ('call_function', 'mul_1', {'moo': 0})""",
         )
 
+    def test_cond_backward_subgraph_annotations(self):
+        x = torch.randn(4, requires_grad=True)
+        pred = torch.tensor(True)
+
+        def tagged(x):
+            with fx_traceback.annotate({"branch": "true"}):
+                return x.sin()
+
+        tags = bw_subgraph_tags(self, cond_fn_of(tagged), pred, x)
+        self.assertEqual(
+            tags,
+            {
+                "true_graph_1": {"cos": {"branch": "true"}, "mul": {"branch": "true"}},
+                "false_graph_1": {"sin": None, "neg": None, "mul": None},
+            },
+        )
+
+    def test_cond_backward_subgraph_partial_annotations(self):
+        check_cond_partial_annotations(self, "cpu")
+
+    def test_cond_backward_subgraph_two_annotations(self):
+        x = torch.randn(4, requires_grad=True)
+        tags = bw_subgraph_tags(
+            self, cond_fn_of(two_annotations), torch.tensor(True), x
+        )
+        self.assertEqual(
+            tags,
+            {
+                "true_graph_1": {
+                    "sin": {"stage": 0},
+                    "sin_1": {"stage": 1},
+                    "neg": {"stage": 1},
+                    "mul": {"stage": 1},
+                    "cos_1": {"stage": 0},
+                    "mul_1": {"stage": 0},
+                },
+                "false_graph_1": {"sin": None, "neg": None, "mul": None},
+            },
+        )
+
+    def test_switch_backward_subgraph_annotations(self):
+        def fn(index, x):
+            return switch(index, [two_annotations, lambda x: x.cos()], (x,))
+
+        x = torch.randn(4, requires_grad=True)
+        tags = bw_subgraph_tags(self, fn, torch.tensor(0), x)
+        self.assertEqual(
+            tags,
+            {
+                "branch0_graph_1": {
+                    "sin": {"stage": 0},
+                    "sin_1": {"stage": 1},
+                    "neg": {"stage": 1},
+                    "mul": {"stage": 1},
+                    "cos_1": {"stage": 0},
+                    "mul_1": {"stage": 0},
+                },
+                "branch1_graph_1": {"sin": None, "neg": None, "mul": None},
+            },
+        )
+
+    def test_while_loop_backward_subgraph_partial_annotations(self):
+        x = torch.randn(3, 4, requires_grad=True)
+        tags = bw_subgraph_tags(self, while_loop_fn_of(partially_annotated), x)
+        self.assertEqual(
+            tags,
+            {
+                "while_loop_cond_graph_1": {"sym_size_int_1": None, "lt": None},
+                "while_loop_body_graph_1": {
+                    "sym_size_int_1": None,
+                    "rsub": None,
+                    "sub": None,
+                    "_local_scalar_dense": None,
+                    "select_1": None,
+                    "mul_1": None,
+                    "cos": {"stage": 0},
+                    "mul_2": {"stage": 0},
+                    "add_1": None,
+                },
+            },
+        )
+
+    def test_while_loop_backward_subgraph_two_annotations(self):
+        x = torch.randn(3, 4, requires_grad=True)
+        tags = bw_subgraph_tags(self, while_loop_fn_of(two_annotations), x)
+        self.assertEqual(
+            tags,
+            {
+                "while_loop_cond_graph_1": {"sym_size_int_1": None, "lt": None},
+                "while_loop_body_graph_1": {
+                    "sym_size_int_1": None,
+                    "rsub": None,
+                    "sub": None,
+                    "_local_scalar_dense": None,
+                    "select_1": None,
+                    "sin": {"stage": 0},
+                    "sin_1": {"stage": 1},
+                    "neg": {"stage": 1},
+                    "mul": {"stage": 1},
+                    "cos_1": {"stage": 0},
+                    "mul_1": {"stage": 0},
+                    "add_1": None,
+                },
+            },
+        )
+
+    def test_map_backward_subgraph_partial_annotations(self):
+        x = torch.randn(3, 4, requires_grad=True)
+        tags = bw_subgraph_tags(self, map_fn_of(partially_annotated), x)
+        self.assertEqual(
+            tags,
+            {
+                "body_graph_1": {
+                    "mul_1": None,
+                    "cos": {"stage": 0},
+                    "mul_2": {"stage": 0},
+                }
+            },
+        )
+
+    def test_map_backward_subgraph_two_annotations(self):
+        x = torch.randn(3, 4, requires_grad=True)
+        tags = bw_subgraph_tags(self, map_fn_of(two_annotations), x)
+        self.assertEqual(
+            tags,
+            {
+                "body_graph_1": {
+                    "sin": {"stage": 0},
+                    "sin_1": {"stage": 1},
+                    "neg": {"stage": 1},
+                    "mul": {"stage": 1},
+                    "cos_1": {"stage": 0},
+                    "mul_1": {"stage": 0},
+                }
+            },
+        )
+
 
 class AnnotateTestsDevice(torch._dynamo.test_case.TestCase):
     @skipCUDAIf(
@@ -659,6 +870,9 @@ class AnnotateTestsDevice(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(flex_nodes), 1)
         self.assertNotIn("autograd_backward", flex_nodes[0].meta)
         self.assertEqual(flex_nodes[0].meta.get("custom", {}), {"ac_region_id": 0})
+
+    def test_cond_backward_subgraph_partial_annotations(self, device):
+        check_cond_partial_annotations(self, device)
 
 
 instantiate_device_type_tests(
