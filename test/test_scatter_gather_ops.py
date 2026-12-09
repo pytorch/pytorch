@@ -527,7 +527,8 @@ class TestScatterGatherDevice(TestCase):
         # An index expanded over fewer columns than self has only covers those
         # columns, in deterministic mode too.
         dst = torch.zeros(8, 16, device=device)
-        src = torch.arange(32.0, device=device).view(2, 16)
+        # src starts at 1, so the old whole-row overwrite differs from dst
+        src = torch.arange(1.0, 33.0, device=device).view(2, 16)
         for index in (
             torch.tensor([2, 5], device=device)[:, None].expand(2, 4),
             torch.tensor(2, device=device).expand(1, 1),

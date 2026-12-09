@@ -4079,10 +4079,33 @@ def meta_index_Tensor(self, indices):
     # aten::index is the internal advanced indexing implementation
     # checkIndexTensorTypes and expandTensors
     _check_index_tensor_types(indices)
+    # Check the raw list length, like the C++ META function does before
+    # expandTensors (a dropped 0-dim mask must not shorten the list here).
+    torch._check_index(
+        len(indices) <= self.ndim,
+        lambda: f"too many indices for tensor of dimension {self.ndim}"
+        f" (got {len(indices)})",
+    )
+    # Mirror the C++ META check: expandTensors drops 0-dim bool/byte
+    # masks, so a list whose only defined entries are such masks yields
+    # no index tensors, which the index kernels cannot handle.
+    if any(index is not None for index in indices):
+        torch._check_index(
+            any(
+                index is not None
+                and not (index.ndim == 0 and index.dtype in [torch.uint8, torch.bool])
+                for index in indices
+            ),
+            lambda: "0-dim bool/byte indices are not supported by aten::index",
+        )
     result: list[Tensor | None] = []
     for i, index in enumerate(indices):
         if index is not None:
             if index.dtype in [torch.uint8, torch.bool]:
+                if index.ndim == 0:
+                    # expandTensors drops 0-dim masks; mixed lists keep
+                    # the remaining index tensors.
+                    continue
                 nonzero = index.nonzero()
                 k = len(result)
                 torch._check_index(
