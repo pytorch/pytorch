@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -61,12 +62,15 @@ constexpr size_t kDefaultMaxEventPoolSize = 1000;
 // destroyed. Copy the string as well so each config owns its own.
 TORCH_API ncclConfig_t cloneNcclConfig(const ncclConfig_t& config);
 
+// Polls a nonblocking operation until it completes. Raises if it fails, times
+// out, or cancelled() returns true.
 TORCH_API void waitForNcclCompletion(
     NcclApi& nccl_api,
     ncclComm_t comm,
     ncclResult_t status,
     std::chrono::milliseconds timeout,
-    std::string_view operation);
+    std::string_view operation,
+    const std::function<bool()>& cancelled = nullptr);
 
 // Aborts comm and logs, rather than throws, on failure.
 TORCH_API void abortCommIgnoringErrors(
@@ -723,7 +727,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Identifies the current communicator generation in the reconfigure regime;
   // -1 until the first reconfigure(). Baked into the reconfigure handle so
   // peers can detect membership of the same generation.
-  int64_t reconfigure_uuid_{-1};
+  // Atomic: an aborting registration resets it on an allocator thread.
+  std::atomic<int64_t> reconfigure_uuid_{-1};
   // Keeps handles unique when rank and uuid collide, e.g. a fresh process and
   // a rank that lost its communicator both advertising uuid -1.
   const uint64_t reconfigure_instance_id_{
@@ -750,6 +755,24 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // segments up on the main thread. Aborting nccl_comm_ holds it too, so
   // registration does not call NCCL on a communicator that is being aborted.
   std::mutex memory_registration_mutex_;
+  // Declared in order: from ABORTED on, the communicator is torn down.
+  enum class RegistrationState {
+    READY,
+    // A symmetric registration holds memory_registration_mutex_, possibly
+    // until the timeout, so reconfigure() raises instead of waiting.
+    REGISTRATION_PENDING,
+    // Set by every teardown (abort, revoke, shutdown) and by a registration
+    // that failed: new registrations raise and a pending one stops.
+    ABORTED,
+    // Aborting the communicator failed. NCCL may still use registered memory,
+    // so the process group cannot be reused. Final.
+    ABORT_FAILED,
+  };
+  // Atomic: teardown and reconfigure() cannot take memory_registration_mutex_
+  // while a pending registration holds it.
+  std::atomic<RegistrationState> registration_state_{RegistrationState::READY};
+  // Moves to `state` unless aborting has failed.
+  void setRegistrationState(RegistrationState state);
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered
   // (stock does the same via its global ncclCommMemPoolMap); register_address
