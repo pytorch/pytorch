@@ -679,6 +679,14 @@ class ConditionalMultiKernel(MultiKernelBase):
     last condition is True, or the conditions together must be provably exhaustive,
     in which case the last one is not checked at runtime. A sub-kernel can itself be
     a multi-kernel; each emits its own launch inside its branch.
+
+    The wrapper plans the first choice's memory as for a single kernel: before the
+    `if`, it allocates every buffer and workspace the first choice uses, with the
+    usual memory planning and reuse. A later choice allocates what it needs beyond
+    that in its branch, right before its launch, and frees it right after; those
+    allocations are not memory-planned. So the common path goes first: it keeps the
+    code and performance it would have as the only kernel, and the other choices may
+    pay instead.
     """
 
     def __init__(self, choices: list[tuple[sympy.Basic, Any]]):
@@ -694,14 +702,10 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
-        # The first choice is the int32 version, built for the example's sizes, which
-        # fit int32 in the common case. The wrapper plans its memory as for a single
-        # kernel, buffer reuse included, so int32 inputs keep the performance they have
-        # with the flag off; inputs past int32 may pay instead, e.g. for an allocation
-        # only the int32 version uses. Before the `if`, the wrapper allocates every
-        # buffer the first choice stores, and not the ones it does not store
-        # (removed). A later choice that stores one of those allocates it in its
-        # branch, right before its launch, and frees it right after.
+        # Before the `if`, the wrapper allocates every buffer the first choice stores,
+        # and not the ones it does not store (removed). A later choice that stores one
+        # of those allocates it in its branch, right before its launch, and frees it
+        # right after.
         removed = self.removed_buffers
         self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
 
