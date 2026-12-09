@@ -655,16 +655,25 @@ With `nccl` and `nccl-lazy`:
   the tensors and pool, then call
   {func}`~torch.distributed.distributed_c10d.destroy_process_group`. Deregistering the pool
   tears down its segment windows immediately, so windows backed by it must not
-  be used afterwards.
+  be used afterwards. For pools from `dist._new_mem_pool`, deregistering the pool
+  is a no-op; freeing its segments tears down their windows.
 - **Registration failures.** A symmetric window registration
   (`register_mem_pool(symm=True)`, `_new_window`, or an allocation from a pool
-  registered with `symm=True`) waits for every rank. On a nonblocking process
-  group (`pg_options.config.blocking = 0` or `TORCH_NCCL_USE_COMM_NONBLOCKING=1`),
+  registered with `symm=True` or from a `dist._new_mem_pool(symmetric=True)`
+  pool) waits for every rank. On a nonblocking process group
+  (`pg_options.config.blocking = 0`; `TORCH_NCCL_USE_COMM_NONBLOCKING=1` does
+  not apply to a group that `new_group` splits from another group),
   `backend.abort()` from another thread or the process-group timeout stops it,
   and a registration that is stopped or fails while it waits aborts the
   communicator without running the abort hooks. Create a new process group
   afterwards, or call `reconfigure()` on a reconfigurable one. On a blocking
-  process group, the registration cannot be stopped.
+  process group, the registration cannot be stopped, so symmetric pools from
+  `dist._new_mem_pool` require a nonblocking process group (and not
+  `NCCL_COMM_BLOCKING=1`) whose communicator already exists: on a `lazy_init`
+  group, run a collective first. After an allocation from such a pool raises,
+  free its tensors and the pool on every rank and do not allocate from it
+  again. `reconfigure()` raises while such a pool on the group has live
+  segments, so free them on every rank first.
 - **Limitations.** {meth}`~torch.distributed.distributed_c10d.Window.map_remote_tensor` only supports the local
   rank and requires the default `owning=True` registration, and
   {meth}`~torch.distributed.distributed_c10d.Window.get_attr` always reports `SEPARATE`.

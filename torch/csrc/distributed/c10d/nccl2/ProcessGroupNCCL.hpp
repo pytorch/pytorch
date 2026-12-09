@@ -294,8 +294,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 
   std::shared_ptr<c10::Allocator> getMemAllocator() override;
   // dist._new_mem_pool registration (see Backend.hpp). The segments are kept
-  // in allocatorSegments_ and registered with every communicator this process
-  // group creates until they are freed.
+  // in allocatorSegments_ until they are freed. Plain ones are registered with
+  // every communicator this process group creates; symmetric ones need a
+  // communicator when they are allocated.
   void checkSegmentRegistration(c10::Device device, bool symmetric) override;
   void registerSegment(
       void* ptr,
@@ -528,13 +529,14 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // options_c10d_->config with commName resolved for a new communicator.
   ncclConfig_t commConfig();
   void finalize();
-  void initNcclResources();
+  void initNcclResources(int blocking);
   // Adopt a child communicator and bring this backend to the INITIALIZED state,
   // sharing the parent's NcclApi.
   void initFromComm(
       ncclComm_t comm,
       at::Device device,
-      std::shared_ptr<NcclApi> nccl_api);
+      std::shared_ptr<NcclApi> nccl_api,
+      int blocking);
 
   // Internal NCCL engine helpers (port of TorchCommNCCL). These take c10d
   // option fields directly (c10d::ReduceOp + resolved timeout/root/async),
@@ -667,6 +669,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void checkTensorDevice(const at::Tensor& tensor) const;
   void checkTensorsDevice(const std::vector<at::Tensor>& tensors) const;
   void runAbortHooks();
+  // Whether a communicator created with config.blocking is nonblocking.
+  static bool isNonblockingConfig(int blocking);
 
   // Registers the hook's segments and allocatorSegments_ with the new
   // communicator.
@@ -751,6 +755,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Registration handle for a caching-allocator segment (and its symmetric
   // window, once ensureSegmentWindow upgraded it). Sorted by base address so
   // lookupSegmentWindow can find the containing segment via upper_bound.
+  // Segments may have plain registration, a symmetric window, or both.
   struct RegistrationHandle {
     void* regHandle{nullptr};
     ncclWindow_t winHandle{nullptr};
@@ -764,11 +769,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
-  // Guards memoryRegistrationHandles_, registeredMemPools_, allocatorSegments_
-  // and allocator_segments_attached_: register/deregister_address run on
-  // allocator threads while window ops look segments up on the main thread.
-  // Aborting nccl_comm_ holds it too, so registration does not call NCCL on a
-  // communicator that is being aborted.
+  // Guards memoryRegistrationHandles_, registeredMemPools_, allocatorSegments_,
+  // allocator_segments_attached_ and comm_nonblocking_:
+  // register/deregister_address run on allocator threads while window ops look
+  // segments up on the main thread. Aborting nccl_comm_ holds it too, so
+  // registration does not call NCCL on a communicator that is being aborted.
   std::mutex memory_registration_mutex_;
   // Declared in order: from ABORTED on, the communicator is torn down.
   enum class RegistrationState {
@@ -789,6 +794,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::atomic<RegistrationState> registration_state_{RegistrationState::READY};
   // Moves to `state` unless aborting has failed.
   void setRegistrationState(RegistrationState state);
+  // Whether nccl_comm_ is nonblocking, which symmetric MemPools require.
+  bool comm_nonblocking_{false};
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered
   // (stock does the same via its global ncclCommMemPoolMap); register_address

@@ -131,7 +131,7 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::shrink(
         "NCCL abort of shrink child failed");
     throw;
   }
-  child->initFromComm(childComm, device_, nccl_api_);
+  child->initFromComm(childComm, device_, nccl_api_, config.blocking);
   return c10::static_intrusive_pointer_cast<::c10d::Backend>(child);
 }
 

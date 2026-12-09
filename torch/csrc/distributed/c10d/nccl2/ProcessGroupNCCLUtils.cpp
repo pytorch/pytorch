@@ -701,10 +701,12 @@ void ProcessGroupNCCL::detachMemoryHook() {
             nccl_api_->commWindowDeregister(nccl_comm_, handle.winHandle),
             "ncclCommWindowDeregister failed for segment");
       }
-      NCCL_CHECK_IGNORE(
-          nccl_api_,
-          nccl_api_->commDeregister(nccl_comm_, handle.regHandle),
-          "ncclCommDeregister failed for segment");
+      if (handle.regHandle != nullptr) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commDeregister(nccl_comm_, handle.regHandle),
+            "ncclCommDeregister failed for segment");
+      }
     }
   }
   memoryRegistrationHandles_.clear();
@@ -758,6 +760,14 @@ void ProcessGroupNCCL::setRegistrationState(RegistrationState state) {
   }
 }
 
+namespace {
+constexpr const char* kSymmetricNeedsNonblocking =
+    "dist._new_mem_pool(symmetric=True) requires a nonblocking NCCL "
+    "communicator; create the process group with pg_options.config.blocking = "
+    "0 and without NCCL_COMM_BLOCKING=1 (TORCH_NCCL_USE_COMM_NONBLOCKING=1 does "
+    "not apply to a group that new_group splits from another group)";
+} // namespace
+
 void ProcessGroupNCCL::checkSegmentRegistration(
     c10::Device device,
     bool symmetric) {
@@ -771,11 +781,17 @@ void ProcessGroupNCCL::checkSegmentRegistration(
       name_,
       " is bound to ",
       *bound);
+  if (!symmetric) {
+    return;
+  }
+  std::lock_guard lock(memory_registration_mutex_);
   TORCH_CHECK(
-      !symmetric,
-      "Backend ",
-      getBackendName(),
-      " does not support symmetric MemPool segment registration");
+      allocator_segments_attached_ && nccl_comm_ != nullptr,
+      "dist._new_mem_pool(symmetric=True) requires process group ",
+      name_,
+      " to have an NCCL communicator; run a collective on it first (lazy_init), "
+      "or reconfigure() it");
+  TORCH_CHECK(comm_nonblocking_, kSymmetricNeedsNonblocking);
 }
 
 void ProcessGroupNCCL::registerSegment(
@@ -784,11 +800,19 @@ void ProcessGroupNCCL::registerSegment(
     c10::Device device,
     bool symmetric) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  // A failed split or shrink clears nccl_comm_ without detaching.
+  const bool attached = allocator_segments_attached_ && nccl_comm_ != nullptr;
+  // Frees are local, so registering a symmetric segment with a later
+  // communicator could pair different segments on different ranks.
+  TORCH_CHECK(
+      attached || !symmetric,
+      "Cannot give a symmetric MemPool segment a window: process group ",
+      name_,
+      " has no NCCL communicator");
   allocatorSegments_.push_back({ptr, size, device, symmetric});
   auto forget = c10::make_scope_exit([this] { allocatorSegments_.pop_back(); });
-  // Otherwise attachMemoryHook registers it with the next communicator. A
-  // failed split or shrink clears nccl_comm_ without detaching.
-  if (allocator_segments_attached_ && nccl_comm_ != nullptr) {
+  // Otherwise attachMemoryHook registers it with the next communicator.
+  if (attached) {
     registerAllocatorSegmentLocked(allocatorSegments_.back());
   }
   forget.release();
@@ -807,7 +831,31 @@ void ProcessGroupNCCL::registerAllocatorSegmentLocked(
   TORCH_CHECK(
       !memoryRegistrationHandles_.contains(segment.ptr),
       "Memory already registered with NCCL");
-  registerAddressLocked(segment.ptr, segment.size);
+  if (!segment.symmetric) {
+    registerAddressLocked(segment.ptr, segment.size);
+    return;
+  }
+  TORCH_CHECK(comm_nonblocking_, kSymmetricNeedsNonblocking);
+  const RegistrationHandle pending{nullptr, nullptr, segment.size};
+  auto it = memoryRegistrationHandles_.emplace(segment.ptr, pending).first;
+  auto rollback =
+      c10::make_scope_exit([&] { memoryRegistrationHandles_.erase(it); });
+  const auto rc = ensureSymmetricWindow(it);
+  TORCH_CHECK(
+      rc != ncclInvalidUsage,
+      "Cannot give segment ",
+      segment.ptr,
+      " a symmetric window on process group ",
+      name_,
+      ": the communicator does not support symmetric memory (no "
+      "symmetric-capable transport, or NCCL_WIN_ENABLE=0)");
+  TORCH_CHECK(
+      rc == ncclSuccess,
+      "Failed to register segment ",
+      segment.ptr,
+      " as an NCCL symmetric window: ",
+      nccl_api_->getErrorString(rc));
+  rollback.release();
 }
 
 void ProcessGroupNCCL::deregisterSegment(void* ptr) {
