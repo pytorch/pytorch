@@ -12850,7 +12850,7 @@ class TestControlFlowTracedDevice(TestCase):
         torch._dynamo.reset()
         super().setUp()
 
-    @parametrize("backend", [None, "aot_eager"])
+    @parametrize("backend", [None, "aot_eager", "inductor"])
     def test_while_loop_autograd_iteration_count(self, device, backend):
         def fn(x, weight, steps):
             def cond_fn(i, value):

@@ -674,6 +674,8 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
         return torch.stack(outs)
 
     It's useful for supporting autograd of while_loop.
+    When the body never runs, each initial carry is cloned and unsqueezed
+    to return a one-entry stack.
     """
 
     def __init__(self) -> None:
@@ -742,12 +744,16 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 #
 # Implementation:
 # The idea of implementation is to construct a while_loop to calculate both gx and g_additional_inputs.
+# A zero-iteration forward stack contains one placeholder entry (the initial
+# carries), so its length cannot distinguish zero iterations from one.
+# Autograd adds a boolean carry initialized to False, sets it to True in the
+# body, and passes the last stacked marker to the backward loop as body_ran.
 # Specifically, we can implement the backward of while_loop with as follows:
 #
-# def cond_fn(idx, grad_carries, grad_additional_inputs, fw_additional_inputs, fw_inps):
-#     return idx < fw_inps.size(0)
+# def cond_fn(idx, grad_carries, grad_additional_inputs, fw_inps, fw_additional_inputs, body_ran):
+#     return (idx < fw_inps.size(0)) & body_ran
 #
-# def body_fn(idx, grad_carries, grad_additional_inputs, fw_additional_inputs, fw_inps):
+# def body_fn(idx, grad_carries, grad_additional_inputs, fw_inps, fw_additional_inputs, body_ran):
 #     reversed_idx = fw_inps.size(0) - 1 - idx
 #     next_grad_carry, next_grad_additional_inputs  = bw(fw_inps[reversed_idx], fw_additional_inputs, grad_carries)
 #     return idx + 1, next_grad_carry, next_grad_additional_inputs + grad_additional_inputs
@@ -756,7 +762,7 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 # init_grad_carries = grads
 # init_grad_additional_inputs = torch.zeros_like(g_additional_inputs)
 # fw_inps = torch.cat([ctx.fw_carried_inputs, fw_outputs[:-1]])
-# while_loop(cond_fn, body_fn, (idx, init_grad_carries, init_grad_additional_inputs,), (fw_additional_inputs, fw_inps))
+# while_loop(cond_fn, body_fn, (idx, init_grad_carries, init_grad_additional_inputs), (fw_inps, fw_additional_inputs, body_ran))
 
 
 class WhileLoopAutogradOp(torch.autograd.Function):
