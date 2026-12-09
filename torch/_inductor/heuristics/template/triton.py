@@ -4246,6 +4246,10 @@ class CUDABlackwellPersistentTMATemplateConfigHeuristic(
                 (128, 256, 64, 6, 8, 8, 1, False, True),
                 (64, 64, 256, 4, 4, 1, 1, True, False),
                 (256, 128, 64, 4, 4, 4, 2, True, False),
+                # Store-bound GEMMs (small K, output at least as large as the
+                # inputs) run faster with 64-column epilogue subtiles: half as
+                # many TMA stores as subtile 4, each twice as large.
+                (256, 128, 64, 4, 4, 2, 2, False, False),
             ]
         ]
 
