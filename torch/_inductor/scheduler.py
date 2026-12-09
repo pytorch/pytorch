@@ -6680,9 +6680,12 @@ def _order_reduction_epilogue_candidates(
     an RMSNorm of the output); a narrower one stores partials that the
     wrapper reduces after the kernel. So when the fastest choice that hosts
     the epilogue needs partials, the fastest one within tie of it whose tile
-    spans N goes first. Returns the order and the choice moved first, if any:
-    it is benchmarked even if its unfused time alone exceeds the unfused
-    total. A fusion that loses keeps the fastest unfused choice."""
+    spans N goes first; failing that, a 2-CTA choice gives way to the fastest
+    1-CTA one, whose fused kernel may still win. Returns the order and the
+    choice moved first, if any: it is benchmarked even if its unfused time
+    alone exceeds the unfused total, as a fused 1-CTA kernel can still beat a
+    2-CTA template plus a separate reduction. A fusion that loses keeps the
+    fastest unfused choice."""
     # Only Triton choices are moved, and only behind a Triton fastest host:
     # another backend's fastest host keeps its place.
     hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
@@ -6703,12 +6706,14 @@ def _order_reduction_epilogue_candidates(
         )
 
     best, best_ms = hosting[0]
-    if in_tile(best):
-        return list(choice_timings), None
-    first = next(
-        (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
-        None,
-    )
+    first: ir.TritonTemplateCallerBase | None = None
+    if not in_tile(best):
+        first = next(
+            (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
+            None,
+        )
+        if first is None and best.output_two_ctas:
+            first = next((c for c, _ in hosting if not c.output_two_ctas), None)
     if first is None:
         return list(choice_timings), None
     return sorted(choice_timings, key=lambda item: item[0] is not first), first
