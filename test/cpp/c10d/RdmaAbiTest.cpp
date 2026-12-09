@@ -18,7 +18,6 @@ namespace m = torch::distributed::rdma::mlx5::abi;
 #define SAME_SIZE(T) static_assert(sizeof(a::T) == sizeof(::T), #T " size")
 #define SAME_OFF(T, F) \
   static_assert(offsetof(a::T, F) == offsetof(::T, F), #T "." #F)
-#define SAME_MLX5_SIZE(T) static_assert(sizeof(m::T) == sizeof(::T), #T " size")
 #define SAME_MLX5_OFF(T, F) \
   static_assert(offsetof(m::T, F) == offsetof(::T, F), #T "." #F)
 
@@ -30,12 +29,22 @@ SAME_OFF(ibv_device_attr, max_qp_rd_atom);
 SAME_OFF(ibv_device_attr, max_qp_init_rd_atom);
 SAME_OFF(ibv_device_attr, atomic_cap);
 SAME_OFF(ibv_device_attr, phys_port_cnt);
-SAME_SIZE(ibv_port_attr);
+// ibv_port_attr grows across rdma-core versions (e.g. active_speed_ex in v41);
+// Verbs.cpp calls ibv_query_port@IBVERBS_1.1, which writes only the legacy
+// prefix up to link_layer/flags.
+static_assert(
+    sizeof(a::ibv_port_attr) >= offsetof(::ibv_port_attr, link_layer) +
+            sizeof(::ibv_port_attr::link_layer),
+    "ibv_port_attr prefix size");
+SAME_OFF(ibv_port_attr, state);
+SAME_OFF(ibv_port_attr, max_mtu);
 SAME_OFF(ibv_port_attr, active_mtu);
 SAME_OFF(ibv_port_attr, gid_tbl_len);
 SAME_OFF(ibv_port_attr, lid);
+SAME_OFF(ibv_port_attr, active_width);
+SAME_OFF(ibv_port_attr, active_speed);
+SAME_OFF(ibv_port_attr, phys_state);
 SAME_OFF(ibv_port_attr, link_layer);
-SAME_OFF(ibv_port_attr, active_speed_ex);
 SAME_SIZE(ibv_wc);
 SAME_OFF(ibv_wc, status);
 SAME_OFF(ibv_wc, opcode);
@@ -92,16 +101,41 @@ SAME_OFF(ibv_context_ops, post_recv);
 SAME_OFF(ibv_context, device);
 SAME_OFF(ibv_context, ops);
 SAME_OFF(ibv_context, num_comp_vectors);
-SAME_MLX5_SIZE(mlx5dv_qp);
+// mlx5dv_qp, mlx5dv_cq, and mlx5dv_obj append new fields across rdma-core
+// versions (e.g. mlx5dv_obj::devx after v39); Mlx5.cpp leaves comp_mask=0 and
+// only passes MLX5DV_OBJ_QP / MLX5DV_OBJ_CQ.
+static_assert(
+    sizeof(m::mlx5dv_qp) >=
+        offsetof(::mlx5dv_qp, comp_mask) + sizeof(::mlx5dv_qp::comp_mask),
+    "mlx5dv_qp prefix size");
 SAME_MLX5_OFF(mlx5dv_qp, sq);
 SAME_MLX5_OFF(mlx5dv_qp, rq);
 SAME_MLX5_OFF(mlx5dv_qp, bf);
+SAME_MLX5_OFF(mlx5dv_qp, dbrec);
 SAME_MLX5_OFF(mlx5dv_qp, comp_mask);
-SAME_MLX5_SIZE(mlx5dv_cq);
+static_assert(
+    sizeof(m::mlx5dv_cq) >=
+        offsetof(::mlx5dv_cq, comp_mask) + sizeof(::mlx5dv_cq::comp_mask),
+    "mlx5dv_cq prefix size");
+SAME_MLX5_OFF(mlx5dv_cq, buf);
+SAME_MLX5_OFF(mlx5dv_cq, dbrec);
 SAME_MLX5_OFF(mlx5dv_cq, cqe_cnt);
+SAME_MLX5_OFF(mlx5dv_cq, cqe_size);
+SAME_MLX5_OFF(mlx5dv_cq, cq_uar);
 SAME_MLX5_OFF(mlx5dv_cq, cqn);
-SAME_MLX5_SIZE(mlx5dv_obj);
+SAME_MLX5_OFF(mlx5dv_cq, comp_mask);
+static_assert(
+    sizeof(m::mlx5dv_obj) >=
+        offsetof(::mlx5dv_obj, cq) + sizeof(::mlx5dv_obj::cq),
+    "mlx5dv_obj prefix size");
+SAME_MLX5_OFF(mlx5dv_obj, qp);
 SAME_MLX5_OFF(mlx5dv_obj, cq);
+static_assert(
+    sizeof(m::mlx5dv_obj::qp) == sizeof(::mlx5dv_obj::qp),
+    "mlx5dv_obj.qp size");
+static_assert(
+    sizeof(m::mlx5dv_obj::cq) == sizeof(::mlx5dv_obj::cq),
+    "mlx5dv_obj.cq size");
 
 static_assert(a::IBV_QPT_RC == IBV_QPT_RC);
 static_assert(a::IBV_QPS_RTS == IBV_QPS_RTS);
