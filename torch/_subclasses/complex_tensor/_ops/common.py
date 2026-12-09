@@ -352,24 +352,18 @@ def register_simple(
     return register_complex(op, impl)
 
 
-def _inductor_impl(
-    op: OpOverload, backward_unsupported: Callable[..., bool] | None
-) -> Callable[..., Any]:
+def _inductor_impl(op: OpOverload) -> Callable[..., Any]:
     out_names = [arg.name for arg in op._schema.arguments if arg.is_out]
 
     def impl(*args: Any, **kwargs: Any) -> Any:
-        if (
-            backward_unsupported is not None
-            and torch.is_grad_enabled()
-            and any(
-                isinstance(t, ComplexTensor) and t.requires_grad
-                for t in tree_flatten((args, kwargs))[0]
-            )
-            and backward_unsupported(*args, **kwargs)
-        ):
+        flat = tree_flatten((args, kwargs))[0]
+        needs_grad = torch.is_grad_enabled() and any(
+            isinstance(t, Tensor) and t.requires_grad for t in flat
+        )
+        if needs_grad and any(isinstance(t, ComplexTensor) for t in flat):
             raise NotImplementedError(
-                f"The backward of `{op}` writes in-place through views, which don't "
-                f"alias for `{ComplexTensor.__name__}`, so it isn't supported."
+                f"`{op}` only supports `{InterleavedComplexTensor.__name__}` inputs "
+                "that require grad."
             )
         outs = [kwargs[name] for name in out_names]
         args, kwargs = tree_map(_as_interleaved, (args, kwargs))
@@ -381,7 +375,7 @@ def _inductor_impl(
         ):
             ret = op(*args, **kwargs)
         if not out_names:
-            return tree_map(_as_complex_tensor, ret)
+            return tree_map(lambda r: _as_complex_tensor(r, needs_grad), ret)
 
         # `ComplexTensor` destinations were replaced by interleaved temporaries above.
         for out, name in zip(outs, out_names, strict=True):
@@ -398,19 +392,16 @@ def _inductor_impl(
     return impl
 
 
-def register_inductor(
-    op: OpOverloadPacket, backward_unsupported: Callable[..., bool] | None = None
-) -> Callable[..., Any]:
-    """Run every overload of `op` on interleaved inputs, writing `out=` results back.
+INDUCTOR_OVERLOADS: set[OpOverload] = set()
 
-    If `backward_unsupported(*args, **kwargs)` is true, raise when grad is needed.
-    """
-    impls = {
-        name: register_force_test(
-            getattr(op, name), _inductor_impl(getattr(op, name), backward_unsupported)
-        )
-        for name in op.overloads()
-    }
+
+def register_inductor(op: OpOverloadPacket) -> Callable[..., Any]:
+    """Run every overload of `op` on interleaved inputs, writing `out=` results back."""
+    impls = {}
+    for name in op.overloads():
+        overload = getattr(op, name)
+        INDUCTOR_OVERLOADS.add(overload)
+        impls[name] = register_force_test(overload, _inductor_impl(overload))
     return impls["default"]
 
 
