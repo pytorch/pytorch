@@ -5434,8 +5434,20 @@ def _reduction_configs(
     return configs
 
 
+def _should_filter_reduction_configs(inductor_meta: InductorMeta) -> bool:
+    """Whether `filter_reduction_configs_for_determinism` keeps a single config."""
+    return bool(
+        inductor_meta.get("deterministic")
+        or inductor_meta.get("force_filter_reduction_configs")
+        or inductor_meta.get("are_deterministic_algorithms_enabled")
+    )
+
+
 def filter_reduction_configs_for_determinism(
-    inductor_meta: InductorMeta, configs: list[Config]
+    inductor_meta: InductorMeta,
+    configs: list[Config],
+    *,
+    device_props: DeviceProperties,
 ) -> list[Config]:
     """
     Filter configs for reduction so the numerics can be deterministic.
@@ -5445,20 +5457,14 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
     - if there is still a tie, pick the config with second largest num_warps
-    - if there is still a tie, pick the config with second largest XBLOCK; when
-      only two XBLOCK values {1, k} remain, keep k instead of collapsing to 1
+    - if there is still a tie, pick the config with second largest XBLOCK; on
+      sm_103, when only two XBLOCK values {1, k} remain, keep k
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
         raise AssertionError("No configs remaining after deduplication")
 
-    def _do_filter_due_to_inductor_config():
-        return (
-            inductor_meta.get("deterministic", False)
-            or inductor_meta.get("force_filter_reduction_configs", False)
-        ) or inductor_meta.get("are_deterministic_algorithms_enabled")
-
-    if not _do_filter_due_to_inductor_config() or len(configs) == 1:
+    if not _should_filter_reduction_configs(inductor_meta) or len(configs) == 1:
         # no filtering happening if NOT in deterministic mode
         return configs
 
@@ -5528,9 +5534,10 @@ def filter_reduction_configs_for_determinism(
         if len(configs) == 1:
             return configs[0]
 
-        # break tie by XBLOCK (avoid collapsing a 2-way tie {1, k} down to XBLOCK=1)
-        x_vals = sorted(dict.fromkeys(_xblock(c) for c in configs))
-        if len(x_vals) == 2 and x_vals[0] == 1:
+        # break tie by XBLOCK. On sm_103 (B300/GB300), a {1, k} tie keeps k: XBLOCK=1
+        # gives each thread too few elements to reach good HBM bandwidth there.
+        x_vals = sorted(OrderedSet(_xblock(c) for c in configs))
+        if device_props.cc == 103 and len(x_vals) == 2 and x_vals[0] == 1:
             configs = [c for c in configs if _xblock(c) == x_vals[-1]]
         else:
             configs = _pick_second_largest(_xblock)
@@ -5598,7 +5605,9 @@ def reduction(
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     strict_rblock = inductor_meta.get("strict_reduction_rblock")
     if strict_rblock is not None and any(
         triton_config.kwargs.get("R0_BLOCK", strict_rblock) != strict_rblock
@@ -5643,7 +5652,9 @@ def cooperative_reduction(
     # TODO(jansel): add more configs in max_autotune
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5729,7 +5740,9 @@ def persistent_reduction(
             inductor_meta=inductor_meta,
         )
 
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
 
     if return_configs:
         return configs
@@ -5772,7 +5785,9 @@ def split_scan(
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     return cached_autotune(
         size_hints,
         configs=configs,

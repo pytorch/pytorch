@@ -1901,20 +1901,29 @@ class TestTritonHeuristics(TestCase):
             filter_reduction_configs_for_determinism,
         )
 
-        # 2D persistent reduction: after num_warps steps down from 8 -> 2,
-        # {XBLOCK=1, XBLOCK=4} must keep XBLOCK=4 instead of collapsing to 1.
+        dev_90 = self._fake_cuda_device_properties()._replace(cc=90, major=9)
+        dev_103 = self._fake_cuda_device_properties()._replace(cc=103, major=10)
+
+        def picked(meta, configs, device):
+            (config,) = filter_reduction_configs_for_determinism(
+                meta, configs, device_props=device
+            )
+            return config
+
+        # After num_warps steps down from 8 -> 2, sm_103 keeps XBLOCK=4 of the
+        # {1, 4} tie. Other archs keep the second largest XBLOCK.
+        det_meta = {"deterministic": True, "has_loadstore_with_contiguous_rdim": True}
         configs_2d = [
             Config({"XBLOCK": 1, "YBLOCK": 1}, num_warps=2, num_stages=1),
             Config({"XBLOCK": 4, "YBLOCK": 2}, num_warps=2, num_stages=1),
             Config({"XBLOCK": 8, "YBLOCK": 4}, num_warps=8, num_stages=1),
         ]
-        picked_2d = filter_reduction_configs_for_determinism(
-            {"deterministic": True, "has_loadstore_with_contiguous_rdim": True},
-            configs_2d,
+        self.assertEqual(
+            picked(det_meta, configs_2d, dev_103).kwargs, {"XBLOCK": 4, "YBLOCK": 2}
         )
-        self.assertEqual(len(picked_2d), 1)
-        self.assertEqual(picked_2d[0].kwargs["XBLOCK"], 4)
-        self.assertEqual(picked_2d[0].kwargs["YBLOCK"], 2)
+        self.assertEqual(
+            picked(det_meta, configs_2d, dev_90).kwargs, {"XBLOCK": 1, "YBLOCK": 1}
+        )
 
         # 3-way XBLOCK tie still picks second-largest to avoid spills on heavy kernels.
         configs_3x = [
@@ -1922,74 +1931,79 @@ class TestTritonHeuristics(TestCase):
             Config({"XBLOCK": 8}, num_warps=2, num_stages=1),
             Config({"XBLOCK": 32}, num_warps=2, num_stages=1),
         ]
-        picked_3x = filter_reduction_configs_for_determinism(
-            {"deterministic": True, "has_loadstore_with_contiguous_rdim": True},
-            configs_3x,
-        )
-        self.assertEqual(picked_3x[0].kwargs["XBLOCK"], 8)
+        self.assertEqual(picked(det_meta, configs_3x, dev_103).kwargs["XBLOCK"], 8)
 
-        # Real ReductionHeuristic on sm_103 low-load INNER deterministic picks sm103_config
-        # (R0_BLOCK=4096), high-load keeps 1024, and sm_90 with add_persistent_rblock stays 2048.
-        heuristic = ReductionHeuristic()
-        dev_103 = DeviceProperties(
-            type="cuda",
-            index=0,
-            multi_processor_count=152,
-            cc=103,
-            major=10,
-            regs_per_multiprocessor=65536,
-            max_threads_per_multi_processor=2048,
-            max_threads_per_block=1024,
-            warp_size=32,
-        )
-        dev_90 = DeviceProperties(
-            type="cuda",
-            index=0,
-            multi_processor_count=132,
-            cc=90,
-            major=9,
-            regs_per_multiprocessor=65536,
-            max_threads_per_multi_processor=2048,
-            max_threads_per_block=1024,
-            warp_size=32,
-        )
-        meta_low = {
-            "deterministic": True,
+        def picked_r0_block(meta, size_hints, device):
+            configs = ReductionHeuristic().get_configs(
+                size_hints=size_hints,
+                inductor_meta=meta,
+                triton_meta={"device": device},
+            )
+            return picked(meta, configs, device).kwargs["R0_BLOCK"]
+
+        # sm_103 low-load INNER reductions pick sm103_config (R0_BLOCK=4096) in every
+        # mode that runs the filter. High load, batch_invariant and a TMA XBLOCK
+        # minimum keep 1024.
+        low_load = {
             "reduction_hint": ReductionHint.INNER,
             "num_load": 1,
             "num_reduction": 2,
         }
-        cfgs_103_low = heuristic.get_configs(
-            size_hints={"x": 4096, "r0_": 131072},
-            inductor_meta=meta_low,
-            triton_meta={"device": dev_103},
-        )
-        picked_103_low = filter_reduction_configs_for_determinism(
-            meta_low, cfgs_103_low
-        )
-        self.assertEqual(picked_103_low[0].kwargs["R0_BLOCK"], 4096)
+        long_rows = {"x": 4096, "r0_": 131072}
+        for mode in (
+            "deterministic",
+            "force_filter_reduction_configs",
+            "are_deterministic_algorithms_enabled",
+        ):
+            self.assertEqual(
+                picked_r0_block({**low_load, mode: True}, long_rows, dev_103), 4096
+            )
+        det_low_load = {**low_load, "deterministic": True}
+        high_load = {**det_low_load, "num_load": 7, "num_reduction": 1}
+        self.assertEqual(picked_r0_block(high_load, long_rows, dev_103), 1024)
+        batch_invariant = {**det_low_load, "batch_invariant": True}
+        self.assertEqual(picked_r0_block(batch_invariant, long_rows, dev_103), 1024)
+        tma_meta = {**det_low_load, "tma_min_block_sizes": {"XBLOCK": 4, "R0_BLOCK": 4}}
+        self.assertEqual(picked_r0_block(tma_meta, long_rows, dev_103), 1024)
 
-        meta_high = {**meta_low, "num_load": 7, "num_reduction": 1}
-        cfgs_103_high = heuristic.get_configs(
-            size_hints={"x": 4096, "r0_": 131072},
-            inductor_meta=meta_high,
-            triton_meta={"device": dev_103},
+        # sm_90 with add_persistent_rblock stays 2048.
+        persistent_rblock = {**det_low_load, "add_persistent_rblock": True}
+        self.assertEqual(
+            picked_r0_block(persistent_rblock, {"x": 4096, "r0_": 32768}, dev_90),
+            2048,
         )
-        picked_103_high = filter_reduction_configs_for_determinism(
-            meta_high, cfgs_103_high
-        )
-        self.assertEqual(picked_103_high[0].kwargs["R0_BLOCK"], 1024)
 
-        meta_90_pers = {**meta_low, "add_persistent_rblock": True}
-        cfgs_90_pers = heuristic.get_configs(
-            size_hints={"x": 4096, "r0_": 32768},
-            inductor_meta=meta_90_pers,
-            triton_meta={"device": dev_90},
+    def test_batch_invariant_persistent_reduction_ignores_batch_hints(self):
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
         )
-        picked_90_pers = filter_reduction_configs_for_determinism(
-            meta_90_pers, cfgs_90_pers
+        from torch._inductor.runtime.triton_heuristics import (
+            filter_reduction_configs_for_determinism,
         )
-        self.assertEqual(picked_90_pers[0].kwargs["R0_BLOCK"], 2048)
+
+        meta = {
+            "deterministic": True,
+            "batch_invariant": True,
+            "has_loadstore_with_contiguous_rdim": True,
+        }
+        for device in (
+            self._fake_cuda_device_properties()._replace(cc=90, major=9),
+            self._fake_cuda_device_properties()._replace(cc=103, major=10),
+        ):
+            for r in (32, 64):
+                picks = set()
+                # The batch can map to y in a 3D tiled reduction.
+                for y in (2, 4, 64):
+                    configs = ReductionHeuristic().get_persistent_configs(
+                        size_hints={"y": y, "x": 64, "r0_": r},
+                        inductor_meta=meta,
+                        triton_meta={"device": device},
+                    )
+                    (config,) = filter_reduction_configs_for_determinism(
+                        meta, configs, device_props=device
+                    )
+                    picks.add((str(config.kwargs), config.num_warps))
+                self.assertEqual(len(picks), 1, f"cc={device.cc} r0_={r}: {picks}")
 
 
 _PLUGIN_FACTORY_PATH = (

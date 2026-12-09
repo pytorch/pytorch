@@ -221,6 +221,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         """Generate non-persistent reduction autotuning configs."""
         from torch._inductor.runtime.triton_heuristics import (
             _enforce_native_matmul_config_min_xblock,
+            _should_filter_reduction_configs,
             get_total_reduction_numel,
             make_matmul_triton_config,
             triton_config_reduction,
@@ -431,15 +432,22 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             )
             inner_configs = scalar_acc_configs or [contiguous_config]
             if sm103_config is not None:
+                # The determinism filter keeps the smaller R0_BLOCK, so keep sm_103's
+                # 16-elm/thread config alone for low-load kernels (e.g. large-vocab
+                # logsumexp). Skipped under batch_invariant: at batch 1, a sum over the
+                # batch fuses in as pointwise and adds loads.
+                # Skipped when TMA needs XBLOCK > 1: the TMA filter would grow this tile.
+                tma_min_xblock = inductor_meta.get("tma_min_block_sizes", {}).get(
+                    "XBLOCK", 1
+                )
                 if (
-                    inductor_meta.get("deterministic")
+                    _should_filter_reduction_configs(inductor_meta)
+                    and not inductor_meta.get("batch_invariant")
                     and not scalar_acc_configs
                     and not configs
+                    and tma_min_xblock == 1
                     and loads_and_red <= 4
                 ):
-                    # In deterministic mode, avoid discarding sm_103's 16-elm/thread
-                    # config on a 2-way {1024, 4096} tie for low-load INNER reductions
-                    # (e.g. large-vocab logsumexp/softmax).
                     inner_configs = [sm103_config]
                 else:
                     # Adding B300/GB300 config as autotuning option
@@ -487,15 +495,15 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         )
 
         inductor_meta = {} if inductor_meta is None else inductor_meta
-        # Under deterministic mode, canonicalize the batch-dim hint so the
-        # candidate-config branching below (e.g. xnumel // 8 < 128) doesn't pick
-        # a different (XBLOCK, num_warps) for bs=N vs bs=N/2. Different picks
-        # change the bf16 reduction order and break batch invariance in
+        # Under batch_invariant, canonicalize every pointwise hint (x, y, z0_, ...)
+        # so the candidate-config branching below (e.g. xnumel // 8 < 128) doesn't
+        # pick a different (XBLOCK, YBLOCK, num_warps) for bs=N vs bs=N/2. Different
+        # picks change the bf16 reduction order and break batch invariance in
         # persistent reductions like LayerNorm.
         if inductor_meta.get("batch_invariant"):
             size_hints = dict(size_hints)
-            if "x" in size_hints:
-                size_hints["x"] = max(size_hints["x"], 4096)
+            for prefix in get_pointwise_prefixes(size_hints):
+                size_hints[prefix] = max(size_hints[prefix], 4096)
 
         xnumel = size_hints["x"]
         rnumel = get_total_reduction_numel(size_hints)
