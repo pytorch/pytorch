@@ -360,6 +360,31 @@ class TestScatterOpt(TestCase):
                     metrics.num_matches_for_scatter_src_upon_const_tensor, matches
                 )
 
+        # 8 indices on 16385-long rows are past _MAX_SCATTER_SRC_COMPARES. The cap
+        # rejects before the row counts are compared, so it adds no guard: 6 index
+        # rows, then 16, reuse one graph.
+        def scatter_topk(like, scores):
+            values, index = scores.topk(8)
+            return torch.zeros_like(like).scatter(1, index, values)
+
+        with (
+            self.subTest(case="max_compares_no_guard"),
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+            counters.clear()
+            like = torch.empty(16, 2**14 + 1)
+            scores = torch.randn(16, 2**14 + 1)
+            compiled = torch.compile(scatter_topk, dynamic=True)
+            for rows in (6, 16):
+                self.assertEqual(
+                    compiled(like, scores[:rows]), scatter_topk(like, scores[:rows])
+                )
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+            self.assertEqual(metrics.num_matches_for_scatter_src_upon_const_tensor, 0)
+
         with (
             self.subTest(case="unbacked_indices"),
             fresh_cache(),

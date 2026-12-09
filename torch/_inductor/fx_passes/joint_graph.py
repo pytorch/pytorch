@@ -1457,16 +1457,8 @@ def scatter_src_upon_const_tensor_extra_check(match: Match) -> bool:
     # torch.are_deterministic_algorithms_enabled().
     deterministic = config.deterministic_mode_enabled() or config.batch_invariant
     max_indices = _MAX_SCATTER_SRC_INDICES if deterministic else 1
-    if not scatter_upon_const_tensor_extra_check(match, max_indices=max_indices):
-        return False
-
-    # The shared check makes the index count an int.
-    dim = match.kwargs["dim"]
-    length = match.kwargs["shape"][dim]
-    if isinstance(length, torch.fx.Node):
-        length = length.meta["val"]
-    return _fits_max_compares(
-        selector_ft.size(dim), length, max_compares=_MAX_SCATTER_SRC_COMPARES
+    return scatter_upon_const_tensor_extra_check(
+        match, max_indices=max_indices, max_compares=_MAX_SCATTER_SRC_COMPARES
     )
 
 
