@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._functorch.utils import exposed_in
@@ -276,7 +277,9 @@ class SwitchAutogradOp(torch.autograd.Function):
         ctx._index = index
         # Build one bw fn per branch.
         ctx._branch_bw_fns = [
-            create_bw_fn(create_fn_remove_none(branch)[0], operands)
+            create_bw_fn(
+                create_fn_remove_none(_maybe_run_with_interpreter(branch))[0], operands
+            )
             for branch in branches
         ]
 
@@ -323,11 +326,10 @@ class SwitchAutogradOp(torch.autograd.Function):
             if not grads_tensor_masks:
                 grads_tensor_masks = mask
 
-        grads = switch_op(
-            ctx._index,
-            branches_bw_gm,
-            args,
-        )
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            grads = switch_op(ctx._index, branches_bw_gm, args)
         return None, None, *fill_none_with_masks(grads, grads_tensor_masks)
 
 
