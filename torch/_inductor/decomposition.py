@@ -380,6 +380,8 @@ def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch
     if fmt != torch.contiguous_format:
         end = end.contiguous(memory_format=fmt)
     diff = end - start
+    # Eager rounds the weight to the compute dtype before it picks a formula,
+    # see weight.to<opmath_t>() in aten/src/ATen/native/cuda/Lerp.cu.
     if isinstance(weight, float):
         weight = cast(
             float, round_scalar_to_dtype(weight, get_computation_dtype(start.dtype))
