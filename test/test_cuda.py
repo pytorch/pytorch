@@ -13486,15 +13486,40 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     def test_mempool_no_grow_errors(self):
         pool = torch.cuda.MemPool()
+        use_count = pool.use_count()
+        # A pool is routed to at most once at a time, in either nesting order;
+        # the refused context leaves no reference to the pool behind.
         with torch.cuda.use_mem_pool(pool, no_grow=True):
-            use_count = pool.use_count()
             with self.assertRaisesRegex(RuntimeError, "already recording"):
                 with torch.cuda.use_mem_pool(pool):
                     pass
-            self.assertEqual(pool.use_count(), use_count)
+        with torch.cuda.use_mem_pool(pool):
+            with self.assertRaisesRegex(RuntimeError, "already recording"):
+                with torch.cuda.use_mem_pool(pool, no_grow=True):
+                    pass
+        self.assertEqual(pool.use_count(), use_count)
         with self.assertRaisesRegex(ValueError, "no_grow does not apply"):
             torch.cuda.use_mem_pool(torch.cuda.HostMemPool(), no_grow=True)
 
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow_custom_allocator(self):
+        allocator, _ = self.get_dummy_allocator(check_vars=False)
+        pool = torch.cuda.MemPool(allocator.allocator())
+        use_count = pool.use_count()
+        with self.assertRaisesRegex(ValueError, "no_grow does not apply"):
+            torch.cuda.use_mem_pool(pool, no_grow=True)
+        with self.assertRaisesRegex(RuntimeError, "custom allocator"):
+            torch._C._cuda_beginAllocateCurrentThreadToPool(
+                torch.cuda.current_device(), pool.id, no_grow=True
+            )
+        self.assertEqual(pool.use_count(), use_count)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_mempool_no_grow_capture(self):
+        pool = torch.cuda.MemPool()
         # Allocating on a capturing stream raises.
         x = torch.ones(16, device="cuda")
         g = torch.cuda.CUDAGraph()
