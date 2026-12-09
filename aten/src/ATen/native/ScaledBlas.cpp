@@ -106,7 +106,9 @@ void validate_scaled_mm_meta_inputs(
 // Scales are only applicable when matrices are of Float8 / Float6 / Float4 type and assumed to be 1.0
 // by default. Shape inference + full input validation runs here in eager (before
 // TORCH_IMPL_FUNC) and during `torch.compile` tracing, so the same errors that the C++
-// kernel would otherwise raise late surface here. The output dtype defaults to `mat_a`'s
+// kernel would otherwise raise late surface here (MXFP6 on CUDA is the exception: the
+// torch._native override replaces the kernel and checks its inputs itself). The output
+// dtype defaults to `mat_a`'s
 // dtype when `out_dtype` is unset, matching the legacy functional.
 //
 // Arguments:
