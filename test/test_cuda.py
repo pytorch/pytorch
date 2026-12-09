@@ -16901,6 +16901,26 @@ class TestGraphAllocators(TestCase):
         self.assertEqual(bump.live, {})
         self._check_routing_works()
 
+    def test_record_stream_reaches_the_allocator(self):
+        # record_stream on the allocator's memory while routing
+        bump = self.Bump()
+        seen = []
+        allocator = torch.cuda.memory._CUDAAllocator(
+            torch._C._cuda_createPythonAllocator(
+                bump._alloc, bump._free, lambda ptr, stream: seen.append((ptr, stream))
+            )
+        )
+        side = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, allocator):
+            t = torch.empty(1024, device="cuda")
+            side.wait_stream(torch.cuda.current_stream())
+            t.record_stream(side)
+            torch.cuda.current_stream().wait_stream(side)
+        self.assertEqual(seen, [(t.data_ptr(), side.cuda_stream)])
+        del t
+        self.assertEqual(bump.live, {})
+
     def test_pass_through(self):
         # while routing, everything but the capture's tensor allocations is
         # forwarded to the caching allocator
@@ -17137,7 +17157,31 @@ class TestMemoryPlannedGraph(TestCase):
             cur.wait_stream(side)
             return u, v
 
-        for fn, buffers in ((after_join, 2), (before_join, 3)):
+        def record_stream(extra=None):
+            cur = torch.cuda.current_stream()
+            t = x * 2
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                u = t + 1
+            t.record_stream(side)
+            if extra is not None:
+                t.record_stream(extra)
+            del t  # still in use on side
+            v = x * 3
+            cur.wait_stream(side)
+            return u, v
+
+        def record_uncaptured():
+            # also recorded on a stream that is not captured: its work is not
+            # in the graph, and side's use still blocks the reuse
+            return record_stream(torch.cuda.default_stream())
+
+        for fn, buffers in (
+            (after_join, 2),
+            (before_join, 3),
+            (record_stream, 3),
+            (record_uncaptured, 3),
+        ):
             self._warmup(fn)
             ref = [t.clone() for t in fn()]
             step, outs = self._capture(fn)
@@ -17372,6 +17416,8 @@ class TestMemoryPlannedGraph(TestCase):
             s.wait_stream(m)
             with torch.cuda.stream(s):
                 out.copy_(a)
+            a.record_stream(s)
+            out.record_stream(s)
             if not placed:
                 m.wait_stream(s)
             del a
