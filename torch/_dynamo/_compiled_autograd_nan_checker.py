@@ -24,6 +24,7 @@ TURN_OFF_MSG = """You can turn off compiled autograd by either:
 4. Setting torch._dynamo.config.compiled_autograd=False at the start of the program."""
 
 
+# Note: [Anomaly Mode Semantics in Compiled Autograd]
 # In the eager autograd engine, anomaly mode is able to detect NaNs
 # after each node. This is useful, because the executed code with
 # and without anomaly mode are the same. So assuming determinism,
