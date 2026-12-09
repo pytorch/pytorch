@@ -301,6 +301,12 @@ allow_buffer_reuse = lite_mode_default(False, True)
 # Enable pooled allocations for non-output tensors
 memory_planning = os.environ.get("TORCHINDUCTOR_MEMORY_PLANNING", "0") == "1"
 
+# Let a graph that runs outside CUDA graphs, while a cudagraph tree is replaying
+# on its device, allocate its intermediate buffers in the dead memory of the
+# tree's pool between replays, instead of growing the eager pool. Outputs, and
+# buffers they alias, are allocated normally. See
+# cudagraph_trees.borrowing_graph_pool.
+borrow_cudagraph_pool = os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL") == "1"
 # Record Python allocation stacks, so an escape error from borrowing the
 # cudagraph pool (cudagraph_trees.borrowing_graph_pool) shows
 # where each escaped block was allocated. Costs host time on every allocation.
