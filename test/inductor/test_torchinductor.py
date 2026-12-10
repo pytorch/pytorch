@@ -21467,29 +21467,29 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         if torch.cuda.get_device_capability()[0] < 10:
             self.skipTest("experimental large OUTER plan is restricted to SM100+")
 
-        x = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
-        y = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
-        stats = torch.rand(5247, 96, 1, device=self.device, dtype=torch.float32)
+        x, y, z, w = (
+            torch.randn(5247, 32768, device=self.device, dtype=torch.bfloat16)
+            for _ in range(4)
+        )
 
-        def f(x, y, stats):
-            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+        def f(x, y, z, w):
+            return (x.float() * y.float() + z.float() * w.float()).sum(dim=0)
 
-        expected = f(x, y, stats)
+        expected = f(x, y, z, w)
         actual, source_codes = run_and_get_code(
-            torch.compile(f, fullgraph=True), x, y, stats
+            torch.compile(f, fullgraph=True), x, y, z, w
         )
         self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
         code = source_codes[0]
         self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
         self.assertGreaterEqual(code.count("ReductionHint.OUTER"), 2)
-        # The first stage may preserve the logical output as a 2D tile rather
-        # than flattening it.  Check the device-dependent split extents instead
-        # of a wrapper allocation's exact textual shape.
+        # Check the device-dependent split extents instead of a wrapper
+        # allocation's exact textual shape.
         from torch._inductor.ir import Reduction
 
         split = Reduction._experimental_large_output_outer_split_factor(
             5247,
-            96 * 128,
+            32768,
             torch.cuda.get_device_properties(self.device).multi_processor_count,
         )
         self.assertGreater(split, 1)
@@ -21508,11 +21508,28 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertIn("ReductionHint.OUTER_NO_SPLIT", simple_code)
         self.assertEqual(simple_code.count("@triton_heuristics.reduction("), 1)
 
+        # A partially broadcast read whose output extent is a multiple of 32
+        # lets the one-pass kernel tile in 3D, so it stays one-pass.
+        a = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        b = torch.randn(5247, 96, 128, device=self.device, dtype=torch.bfloat16)
+        stats = torch.rand(5247, 96, 1, device=self.device, dtype=torch.float32)
+
+        def tiled(a, b, stats):
+            return (a.float() * b.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+
+        actual_tiled, tiled_source_codes = run_and_get_code(
+            torch.compile(tiled, fullgraph=True), a, b, stats
+        )
+        self.assertEqual(tiled(a, b, stats), actual_tiled, atol=1e-2, rtol=1e-3)
+        tiled_code = tiled_source_codes[0]
+        self.assertIn("ReductionHint.OUTER_NO_SPLIT", tiled_code)
+        self.assertEqual(tiled_code.count("@triton_heuristics.reduction("), 1)
+
         # split_reductions=False also turns off the experimental split.
         torch._dynamo.reset()
         with config.patch(split_reductions=False):
             actual_unsplit, unsplit_source_codes = run_and_get_code(
-                torch.compile(f, fullgraph=True), x, y, stats
+                torch.compile(f, fullgraph=True), x, y, z, w
             )
         self.assertEqual(expected, actual_unsplit, atol=1e-2, rtol=1e-3)
         unsplit_code = unsplit_source_codes[0]
@@ -21705,14 +21722,13 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         if torch.cuda.get_device_capability()[0] < 10:
             self.skipTest("experimental large OUTER plan is restricted to SM100+")
 
-        def f(x, y, stats):
-            return (x.float() * y.float() * torch.rsqrt(stats + 1e-5)).sum(dim=0)
+        def f(x, y, z, w):
+            return (x.float() * y.float() + z.float() * w.float()).sum(dim=0)
 
         def inputs(n):
-            return (
-                torch.randn(n, 96, 128, device=self.device, dtype=torch.bfloat16),
-                torch.randn(n, 96, 128, device=self.device, dtype=torch.bfloat16),
-                torch.rand(n, 96, 1, device=self.device, dtype=torch.float32),
+            return tuple(
+                torch.randn(n, 32768, device=self.device, dtype=torch.bfloat16)
+                for _ in range(4)
             )
 
         # The reduced (leading) dim is symbolic, so the plan is chosen from its
