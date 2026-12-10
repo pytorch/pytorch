@@ -3168,6 +3168,21 @@ class MiniOpTest(CustomOpTestCaseBase):
 
 
 class TestCustomOpAPI(TestCase):
+    def test_custom_op_explicit_schema_rejects_unknown_mutates_args(self):
+        def f(x: Tensor) -> None:
+            x.add_(1)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            'mutates_args="unknown".*explicit schema.*names of the mutated arguments',
+        ):
+            torch.library.custom_op(
+                "_torch_testing::explicit_schema_unknown_mutates_args",
+                f,
+                mutates_args="unknown",
+                schema="(Tensor(a!) x) -> ()",
+            )
+
     @parametrize(
         "tags, opname",
         [
