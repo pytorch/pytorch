@@ -346,7 +346,7 @@ class FakeTransport(Transport):
             return FakeMemory(self, registration)
 
     def unregister_memory(self, memory: Any, *, timeout: float | None = None) -> None:
-        """Unregister a ``FakeMemory`` handle (e.g. ``unregister_memory(mem)`` -> ``None``, idempotent)."""
+        """Unregister a ``FakeMemory`` handle (no-op if already unregistered while open)."""
         _validate_timeout(timeout)
         if not isinstance(memory, FakeMemory):
             raise TypeError("memory must be a FakeMemory")
@@ -430,10 +430,11 @@ class FakeTransport(Transport):
                     local_slice.copy_(remote_slice[:size])
                 else:
                     remote_slice[:size].copy_(local_slice)
+            acc = torch.accelerator.current_accelerator()
             for dev in {local_slice.device, remote_slice.device}:
-                if dev.type != "cpu":
+                if acc is not None and dev.type == acc.type:
                     event = torch.Event(device=dev)
-                    event.record()
+                    event.record(torch.accelerator.current_stream(dev))
                     event.synchronize()
         if notification is not None:
             peer._deliver_notification(self._peer_id, notification)

@@ -18,7 +18,7 @@ from torch.testing._internal.common_utils import (
 
 
 class TestFakeTransport(TransportTestMixin, TestCase):
-    hw_classification = HardwareClassification.CPU
+    hw_classification = HardwareClassification.GENERIC
 
     def make_transport_pair(self):
         first = new_transport("fake")
