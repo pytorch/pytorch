@@ -131,6 +131,11 @@ class TestTransportRegistry(TestCase):
             with self.assertRaisesRegex(NotImplementedError, "unregistration"):
                 transport.unregister_memory(None)
 
+    def test_deserialize_remote_buffer_unsupported(self):
+        with _TestTransport() as transport:
+            with self.assertRaisesRegex(NotImplementedError, "deserialization"):
+                transport.deserialize_remote_buffer(b"")
+
     def test_mutable_view_protocol(self):
         class View:
             def size(self):
