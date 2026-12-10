@@ -42,9 +42,9 @@ class MemoryTraceLogger : public ActivityLogger {
     resourceInfoList_.emplace_back(info, time);
   }
 
-  void handleOverheadInfo(
-      [[maybe_unused]] const OverheadInfo& info,
-      [[maybe_unused]] int64_t time) override {}
+  void handleOverheadInfo(const OverheadInfo& info, int64_t time) override {
+    overheadInfoList_.emplace_back(info, time);
+  }
 
   void handleTraceSpan([[maybe_unused]] const TraceSpan& span) override {
     // Handled separately
@@ -98,6 +98,9 @@ class MemoryTraceLogger : public ActivityLogger {
     for (auto& p : resourceInfoList_) {
       logger.handleResourceInfo(p.first, p.second);
     }
+    for (const auto& p : overheadInfoList_) {
+      logger.handleOverheadInfo(p.first, p.second);
+    }
     for (auto& activity : activities_) {
       activity->log(logger);
     }
@@ -123,6 +126,7 @@ class MemoryTraceLogger : public ActivityLogger {
   std::vector<std::unique_ptr<const ITraceActivity>> wrappers_;
   std::vector<std::pair<DeviceInfo, int64_t>> deviceInfoList_;
   std::vector<std::pair<ResourceInfo, int64_t>> resourceInfoList_;
+  std::vector<std::pair<OverheadInfo, int64_t>> overheadInfoList_;
   std::unique_ptr<ActivityBuffers> buffers_;
   std::unordered_map<std::string, std::string> metadata_;
   std::string device_properties_;

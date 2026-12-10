@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -77,6 +78,7 @@ class XpuptiActivityProfilerSession
   std::vector<libkineto::ResourceInfo> getResourceInfos() override;
   std::unique_ptr<libkineto::CpuTraceBuffer> getTraceBuffer() override;
   std::unordered_map<std::string, std::string> getMetadata() override;
+  std::optional<std::string> getOverheadLaneName() override;
 
   void pushCorrelationId(uint64_t id) override;
   void popCorrelationId() override;
