@@ -638,13 +638,11 @@ class TestCOWFallbackCudaOnly(TestCase):
         self.assertEqual(y, torch.ones_like(y))
 
 
-instantiate_device_type_tests(
-    TestCOW, globals(), except_for=("cpu", "hpu", "privateuse1"), allow_xpu=True
-)
+instantiate_device_type_tests(TestCOW, globals(), except_for=("cpu"), allow_xpu=True)
 instantiate_device_type_tests(
     TestCOWFallback,
     globals(),
-    except_for=("cpu", "hpu", "privateuse1"),
+    except_for=("cpu"),
     allow_xpu=True,
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
