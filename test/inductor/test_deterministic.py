@@ -158,6 +158,38 @@ class DeterministicTest(TestCase):
         triton_fusion = (not deterministic) if fp_fusion is None else fp_fusion
         self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
 
+    @parametrize(
+        "deterministic,fp_fusion,emulate,use_fma",
+        [
+            (True, None, False, True),
+            (True, True, False, False),
+            (True, False, False, False),
+            (True, None, True, False),
+            (False, None, False, False),
+            (False, None, True, False),
+        ],
+    )
+    def test_helpers_use_fma(self, deterministic, fp_fusion, emulate, use_fma):
+        from torch._inductor.utils import run_and_get_code
+
+        # The helpers get explicit FMAs only when contraction is off because of
+        # the deterministic default; other configurations generate the same
+        # helper calls as before the USE_FMA flag existed.
+        with inductor_config.patch(
+            {
+                "deterministic": deterministic,
+                "triton.enable_fp_fusion": fp_fusion,
+                "emulate_precision_casts": emulate,
+            }
+        ):
+            x = torch.randn(64, 4096, device=GPU_TYPE)
+            _, (code,) = run_and_get_code(
+                torch.compile(lambda x: (torch.var_mean(x, dim=-1), x.softmax(-1))),
+                x,
+            )
+        self.assertIn("triton_helpers.welford", code)
+        self.assertEqual("USE_FMA=True" in code, use_fma)
+
     @parametrize("fp_fusion", [None, True])
     def test_fp_fusion_deterministic_algorithms(self, fp_fusion):
         from torch._inductor.utils import run_and_get_code

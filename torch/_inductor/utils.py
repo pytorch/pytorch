@@ -4786,6 +4786,24 @@ def triton_fp_fusion_enabled() -> bool:
     return not (config.deterministic_mode_enabled() or config.batch_invariant)
 
 
+def triton_helpers_use_fma() -> bool:
+    """Whether Inductor's kernels ask the triton_helpers multiply-adds for explicit FMAs.
+
+    Only when contraction is off because of the deterministic or batch-invariant
+    default. Under ``emulate_precision_casts`` or an explicit
+    ``config.triton.enable_fp_fusion``, the helpers keep their plain
+    multiply-adds, so those configurations generate the same code as before
+    the helpers had a ``USE_FMA`` flag.
+    """
+    from torch._inductor import config
+
+    return (
+        not config.emulate_precision_casts
+        and config.triton.enable_fp_fusion is None
+        and not triton_fp_fusion_enabled()
+    )
+
+
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
