@@ -5146,6 +5146,58 @@ class TestPrecompileDynamoCapture(TestCase):
             with self.assertRaisesRegex(PrecompileError, "always compiles with"):
                 self._capture(single, tracer=make_fx, options={key: value})
 
+    @parametrize("ambient", (True, False))
+    @parametrize("option", (True, False, None))
+    @parametrize("plugin", (True, False))
+    def test_incremental_autotune_leaves_kernel_tuning_to_replay(
+        self, ambient, option, plugin
+    ):
+        from torch._dynamo import _capture_patches
+        from torch._dynamo.exc import PackageError
+        from torch._dynamo.precompile_package import precompile_capture
+        from torch._inductor.runtime import triton_heuristics
+
+        config = torch._inductor.config
+        untuned = {"triton.autotune_at_compile_time": False}
+        options = {} if option is None else {"incremental_autotune": option}
+        check = _capture_patches._check_capture_options
+        cls = triton_heuristics.CachingAutotunerPlugin if plugin else None
+        # The capture's option decides over the ambient setting, and only a
+        # build with the plugin can tune at replay.
+        replay_tunes = (ambient if option is None else option) and plugin
+        seen = []
+        with (
+            config.patch({"incremental_autotune": ambient, **untuned}),
+            torch.compiler.config.patch(force_disable_caches=False),
+            mock.patch.object(
+                triton_heuristics, "incremental_autotune_plugin", return_value=cls
+            ),
+        ):
+            wrapper = torch._TorchCompileInductorWrapper(None, options, None)
+            session = precompile_capture(self.mod.single, backend=wrapper)
+            with session as call:
+                session._compiled = lambda: seen.append(
+                    (
+                        config.triton.autotune_at_compile_time,
+                        config.incremental_autotune,
+                    )
+                )
+                # The session decided when it was created.
+                with config.patch(incremental_autotune=not ambient):
+                    call()
+            if replay_tunes:
+                check({**options, **untuned})
+            else:
+                with self.assertRaisesRegex(PackageError, "always compiles with"):
+                    check({**options, **untuned})
+            # A multi-kernel is refused either way.
+            with self.assertRaisesRegex(PackageError, "always compiles with"):
+                check({**options, "triton.multi_kernel": 1})
+        # An ambient incremental_autotune is held. One given as an option is not:
+        # the compile applies it.
+        held = ambient if option is None else not ambient
+        self.assertEqual(seen, [(not replay_tunes, held)])
+
     @parametrize("how", ["options", "mode"])
     @parametrize("tracer", ["make_fx", "dynamo"])
     def test_options_reach_the_inductor_compile(self, tracer, how):
@@ -8682,6 +8734,60 @@ class TestPrecompileRuntimeCache(TestCase):
         kernel._plugins = [CachingAutotunerPlugin()]
         with self.assertRaises(RuntimeError) as cm:
             _freeze_triton_kernel("source", [kernel])
+        (instance,) = cm.exception.sources[0]["instances"]
+        self.assertEqual(instance["reason"], "launcher_count_not_one")
+
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    def test_static_export_keeps_unlaunched_candidates(self):
+        from torch._inductor.runtime.triton_heuristics import CachingAutotunerPlugin
+        from torch.compiler._runtime_cache import _freeze_triton_kernel
+
+        class Tuning(CachingAutotunerPlugin):
+            def tunes_prebuilt_launchers(self, autotuner):
+                return True
+
+        kernel = _static_runtime_kernel(32)
+        kernel.compile_results = [
+            _static_runtime_kernel(block).compile_results[0] for block in (32, 64, 128)
+        ]
+        # As precompile leaves a kernel no captured call launched.
+        launchers = kernel.launchers = [
+            types.SimpleNamespace(config=result.config, _compile_result=result)
+            for result in kernel.compile_results
+        ]
+        kernel._cached_launcher = None
+        kernel._plugins = [Tuning()]
+        kernel.inductor_meta["coordinate_descent_tuning"] = True
+        payload, tuning = _freeze_triton_kernel("source", [kernel])
+        saved = pickle.loads(payload).kernel
+        blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
+        self.assertEqual(blocks, [32, 64, 128])
+        self.assertTrue(tuning)
+        self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
+        self.assertIs(kernel.launchers, launchers)
+        self.assertEqual(len(launchers), 3)
+        # A plugin that declines the kernel leaves it refused, unless the capture
+        # left tuning to the replay: then it keeps its first candidate.
+        kernel._plugins = [CachingAutotunerPlugin()]
+        with self.assertRaises(RuntimeError) as cm:
+            _freeze_triton_kernel("source", [kernel])
+        (instance,) = cm.exception.sources[0]["instances"]
+        self.assertEqual(instance["reason"], "launcher_count_not_one")
+        with self.assertLogs("torch.compiler._runtime_cache", "WARNING") as logs:
+            payload, tuning = _freeze_triton_kernel(
+                "source", [kernel], tunes_at_replay=True
+            )
+        self.assertIn("first of its 3 candidate configs", logs.output[0])
+        saved = pickle.loads(payload).kernel
+        blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
+        self.assertEqual(blocks, [32])
+        self.assertFalse(tuning)
+        self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
+        self.assertEqual(len(launchers), 3)
+        # A kernel compiled for no plugin stays refused.
+        kernel._plugins = []
+        with self.assertRaises(RuntimeError) as cm:
+            _freeze_triton_kernel("source", [kernel], tunes_at_replay=True)
         (instance,) = cm.exception.sources[0]["instances"]
         self.assertEqual(instance["reason"], "launcher_count_not_one")
 
