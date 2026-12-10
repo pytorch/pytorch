@@ -462,6 +462,7 @@ def online_softmax_combine(
     rhs_max,
     use_fast_math: tl.constexpr,
     strict_signed_zero: tl.constexpr,
+    USE_FMA: tl.constexpr = False,
 ):
     """
     When we do combine, we assume lhs is the accumulator and rhs is the next
@@ -481,7 +482,10 @@ def online_softmax_combine(
     # Should be
     #   out_sum = lhs_sum * lhs_scale + rhs_sum * rhs_scale
     # but since rhs_sum is all 1, we can simplify it.
-    out_sum = tl.fma(lhs_sum, lhs_scale, rhs_scale)
+    if USE_FMA:
+        out_sum = tl.fma(lhs_sum, lhs_scale, rhs_scale)
+    else:
+        out_sum = lhs_sum * lhs_scale + rhs_scale
     out_sum = tl.where(out_max == float("inf"), float("nan"), out_sum)
     return out_max, out_sum
 
@@ -495,6 +499,7 @@ def online_softmax_reduce_scalar_combine(
     dim,
     use_fast_math: tl.constexpr,
     strict_signed_zero: tl.constexpr,
+    USE_FMA: tl.constexpr = False,
 ):
     """
     Reduce a block of values along `dim` and fold it into a per-row (max, sum)
@@ -510,7 +515,7 @@ def online_softmax_reduce_scalar_combine(
     # Same sum as weighting each exp by a 0/1 mask, without the multiply.
     rhs_sum = tl.sum(tl.where(rhs_mask, exp(delta, use_fast_math), 0.0), dim)
     return online_softmax_combine_with_sum(
-        lhs_max, lhs_sum, rhs_max, rhs_sum, use_fast_math, strict_signed_zero
+        lhs_max, lhs_sum, rhs_max, rhs_sum, use_fast_math, strict_signed_zero, USE_FMA
     )
 
 
@@ -522,6 +527,7 @@ def online_softmax_combine_with_sum(
     rhs_sum,
     use_fast_math: tl.constexpr,
     strict_signed_zero: tl.constexpr,
+    USE_FMA: tl.constexpr = False,
 ):
     if strict_signed_zero:
         out_max = _maximum_reduce(lhs_max, rhs_max)
@@ -532,13 +538,18 @@ def online_softmax_combine_with_sum(
     lhs_scale = tl.where(lhs_max == out_max, 1.0, scale)
     rhs_scale = tl.where(rhs_max == out_max, 1.0, scale)
 
-    out_sum = tl.fma(lhs_sum, lhs_scale, rhs_sum * rhs_scale)
+    if USE_FMA:
+        out_sum = tl.fma(lhs_sum, lhs_scale, rhs_sum * rhs_scale)
+    else:
+        out_sum = lhs_sum * lhs_scale + rhs_sum * rhs_scale
     out_sum = tl.where(out_max == float("inf"), float("nan"), out_sum)
     return out_max, out_sum
 
 
 @triton.jit
-def welford_reduce(value, mean, m2, weight, first_iteration):
+def welford_reduce(
+    value, mean, m2, weight, first_iteration, USE_FMA: tl.constexpr = False
+):
     if first_iteration:
         new_weight = tl.full(weight.shape, 1, weight.dtype)
         new_mean = value
@@ -547,26 +558,44 @@ def welford_reduce(value, mean, m2, weight, first_iteration):
         delta = value - mean
         new_weight = weight + 1
         new_mean = mean + delta / new_weight
-        new_m2 = tl.fma(delta, value - new_mean, m2)
+        if USE_FMA:
+            new_m2 = tl.fma(delta, value - new_mean, m2)
+        else:
+            new_m2 = m2 + delta * (value - new_mean)
     return new_mean, new_m2, new_weight
 
 
 @triton.jit
-def welford_combine(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
+def welford_combine(
+    mean_1, m2_1, weight_1, mean_2, m2_2, weight_2, USE_FMA: tl.constexpr = False
+):
     # Guard against inf - inf = NaN when both means are infinite and equal.
     # This occurs during FP16/BF16 LayerNorm when inputs overflow to inf.
     delta = tl.where(mean_1 == mean_2, 0.0, mean_2 - mean_1)
     new_weight = weight_1 + weight_2
     w2_over_w = tl.where(new_weight == 0.0, 0.0, weight_2 / new_weight)
+    if USE_FMA:
+        return (
+            tl.fma(delta, w2_over_w, mean_1),
+            tl.fma(delta * delta * weight_1, w2_over_w, m2_1 + m2_2),
+            new_weight,
+        )
     return (
-        tl.fma(delta, w2_over_w, mean_1),
-        tl.fma(delta * delta * weight_1, w2_over_w, m2_1 + m2_2),
+        mean_1 + delta * w2_over_w,
+        m2_1 + m2_2 + delta * delta * weight_1 * w2_over_w,
         new_weight,
     )
 
 
 @triton.jit
-def welford(mean, m2, weight, dim):
+def welford_combine_fma(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
+    return welford_combine(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2, True)
+
+
+@triton.jit
+def welford(mean, m2, weight, dim, USE_FMA: tl.constexpr = False):
+    if USE_FMA:
+        return tl.reduce((mean, m2, weight), dim, welford_combine_fma)
     return tl.reduce((mean, m2, weight), dim, welford_combine)
 
 
@@ -577,7 +606,13 @@ def device_assert_then(cond, msg, r):
 
 
 @triton.jit
-def rand_eager_kernel(seed, offset_blocks, tid: tl.tensor, VEC: tl.constexpr):
+def rand_eager_kernel(
+    seed,
+    offset_blocks,
+    tid: tl.tensor,
+    VEC: tl.constexpr,
+    USE_FMA: tl.constexpr = False,
+):
     inv = 1.0 / 4294967296.0
     half = inv * 0.5
 
@@ -601,7 +636,9 @@ def rand_eager_kernel(seed, offset_blocks, tid: tl.tensor, VEC: tl.constexpr):
     v23 = tl.where(lane == 2, u2, u3)
     rand_int = tl.where((lane == 0) | (lane == 1), v01, v23)
 
-    return 1.0 - tl.fma(rand_int.to(tl.float32), inv, half)
+    if USE_FMA:
+        return 1.0 - tl.fma(rand_int.to(tl.float32), inv, half)
+    return 1.0 - (rand_int.to(tl.float32) * inv + half)
 
 
 @triton.jit

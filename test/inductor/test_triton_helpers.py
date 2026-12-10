@@ -200,6 +200,7 @@ if HAS_GPU:
         FAST: tl.constexpr,
         STRICT: tl.constexpr,
         WITH_SUM: tl.constexpr,
+        USE_FMA: tl.constexpr,
     ):
         offsets = tl.arange(0, BLOCK_SIZE)
         mask = offsets < N
@@ -218,12 +219,20 @@ if HAS_GPU:
         )
         if WITH_SUM:
             result_max, result_sum = online_softmax_combine_with_sum(
-                a, sa, b, sb, FAST, STRICT
+                a, sa, b, sb, FAST, STRICT, USE_FMA
             )
-            expected_sum = tl.fma(sa, scale_a, sb * scale_b)
+            if USE_FMA:
+                expected_sum = tl.fma(sa, scale_a, sb * scale_b)
+            else:
+                expected_sum = sa * scale_a + sb * scale_b
         else:
-            result_max, result_sum = online_softmax_combine(a, sa, b, FAST, STRICT)
-            expected_sum = tl.fma(sa, scale_a, scale_b)
+            result_max, result_sum = online_softmax_combine(
+                a, sa, b, FAST, STRICT, USE_FMA
+            )
+            if USE_FMA:
+                expected_sum = tl.fma(sa, scale_a, scale_b)
+            else:
+                expected_sum = sa * scale_a + scale_b
         tl.store(actual_ptr + offsets, result_max, mask)
         tl.store(actual_ptr + offsets + N, result_sum, mask)
         tl.store(expected_ptr + offsets, maximum_value, mask)
@@ -260,8 +269,9 @@ class OnlineSoftmaxCombineTest(TestCase):
     @parametrize("strict", (False, True))
     @parametrize("with_sum", (False, True))
     @parametrize("fusion", (False, True))
+    @parametrize("use_fma", (False, True))
     def test_combine_special_values(
-        self, device, dtype, fast, strict, with_sum, fusion
+        self, device, dtype, fast, strict, with_sum, fusion, use_fma
     ) -> None:
         finfo = torch.finfo(dtype)
         values = torch.tensor(
@@ -309,6 +319,7 @@ class OnlineSoftmaxCombineTest(TestCase):
             FAST=fast,
             STRICT=strict,
             WITH_SUM=with_sum,
+            USE_FMA=use_fma,
             enable_fp_fusion=fusion,
         )
         self.assertEqual(actual.isnan(), expected.isnan())

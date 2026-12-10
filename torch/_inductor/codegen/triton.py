@@ -115,6 +115,7 @@ from ..utils import (
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
     triton_fp_fusion_enabled,
+    triton_helpers_use_fma,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -186,6 +187,15 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
+
+
+def _use_fma_kwarg() -> str:
+    """Trailing ``USE_FMA=True`` for calls to the triton_helpers multiply-adds.
+
+    Empty unless :func:`triton_helpers_use_fma`, so every configuration that
+    predates the flag generates the same kernel source as before.
+    """
+    return ", USE_FMA=True" if triton_helpers_use_fma() else ""
 
 
 def get_triton_reduction_function(reduction_type):
@@ -2314,7 +2324,7 @@ class TritonOverrides(OpOverrides):
         r = f"(({tid_u32})//({denom})*({vec}//4))"
         tid_trunc = f"(({tid_u32})%({denom}))"
 
-        return f"triton_helpers.rand_eager_kernel({seed}, {base_offset}+{r}, {tid_trunc}, VEC={vec})"
+        return f"triton_helpers.rand_eager_kernel({seed}, {base_offset}+{r}, {tid_trunc}, VEC={vec}{_use_fma_kwarg()})"
 
     @staticmethod
     def randn(seed, offset):
@@ -6855,7 +6865,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     f"""
                     {accumulator_max}, {accumulator_sum} = triton_helpers.online_softmax_reduce_scalar_combine(
                         {accumulator_max}, {accumulator_sum}, {value}, {cond or True}, {dim},
-                        {config.use_fast_math}, {config.strict_signed_zero}
+                        {config.use_fast_math}, {config.strict_signed_zero}{_use_fma_kwarg()}
                     )
                     """
                 )
@@ -6889,7 +6899,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         f"""
                         {accumulator_max}_next, {accumulator_sum}_next = triton_helpers.online_softmax_combine_with_sum(
                             {accumulator_max}, {accumulator_sum}, {value_max}, {value_sum},
-                            {config.use_fast_math}, {config.strict_signed_zero}
+                            {config.use_fast_math}, {config.strict_signed_zero}{_use_fma_kwarg()}
                         )
                         """
                     )
@@ -6898,7 +6908,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         f"""
                         {accumulator_max}_next, {accumulator_sum}_next = triton_helpers.online_softmax_combine(
                             {accumulator_max}, {accumulator_sum}, {value},
-                            {config.use_fast_math}, {config.strict_signed_zero}
+                            {config.use_fast_math}, {config.strict_signed_zero}{_use_fma_kwarg()}
                         )
                         """
                     )
@@ -7146,7 +7156,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.reduction_collapse_dims(buffer, value, dtype)
             for value in (mean, m2, weight)
         )
-        welford = f"triton_helpers.welford({mean}, {m2}, {weight}, {dim})"
+        welford = (
+            f"triton_helpers.welford({mean}, {m2}, {weight}, {dim}{_use_fma_kwarg()})"
+        )
 
         def reduced_shape(shape):
             return tuple(shape[0:dim] + shape[dim + 1 :])
@@ -7201,7 +7213,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 f"""\
                 {accumulator}_next, {accumulator_m2}_next, {accumulator_weight}_next = triton_helpers.welford_combine(
                     {accumulator}, {accumulator_m2}, {accumulator_weight},
-                    {mean}, {m2}, {weight}
+                    {mean}, {m2}, {weight}{_use_fma_kwarg()}
                 )
                 """
             )
@@ -7213,7 +7225,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.compute.splice(
                 f"""\
                 {accumulator}_next, {accumulator_m2}_next, {accumulator_weight}_next = triton_helpers.welford_reduce(
-                    {value}, {accumulator}, {accumulator_m2}, {accumulator_weight}, roffset == 0
+                    {value}, {accumulator}, {accumulator_m2}, {accumulator_weight}, roffset == 0{_use_fma_kwarg()}
                 )
                 """
             )
