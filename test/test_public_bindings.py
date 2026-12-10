@@ -472,6 +472,7 @@ class TestPublicBindings(TestCase):
                 "torch._native.ops.reductions.kernel_xcta",
                 "torch._native.ops.reductions.kernel_coltile",
                 "torch._native.ops.reductions.ordered",
+                "torch._native.ops.scaled_mm.mxfp6_aot_kernels",
                 "torch._native.ops.scatter_add.",
                 "torch._native.ops.topk.",
                 "torch._inductor.kernel.flex_gemm.quack_ops.",

@@ -17,7 +17,9 @@
 
 // TensorBase.h, not Tensor.h: a declaration is all this header needs, and Tensor.h
 // drags in the generated TensorBody.h, rebuilding every includer on any
-// native_functions.yaml change.
+// native_functions.yaml change. ATen_fwd.h declares the list and optional-ref
+// types structured impl signatures use (e.g. ITensorListRef, OptionalTensorRef).
+#include <ATen/core/ATen_fwd.h>
 #include <ATen/core/TensorBase.h>
 #include <ATen/core/Generator.h>
 #include <ATen/native/DispatchStub.h>
