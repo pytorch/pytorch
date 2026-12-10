@@ -31,7 +31,7 @@ from torch.utils._sympy.numbers import is_infinite
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
 
 from ..._dynamo.utils import counters
-from .. import config, ir, scheduler
+from .. import config, dependencies, ir, scheduler
 from ..analyze_preserves_zero_mask import prologue_preserves_zero_mask
 from ..codecache import code_hash, PyCodeCache
 from ..dependencies import MemoryDep, StarDep, WeakDep
@@ -530,6 +530,42 @@ def is_row_major_read(dep: MemoryDep, numel: sympy.Expr) -> bool:
     return dep.is_contiguous() and dep.get_numel() == numel
 
 
+def linear_loop_body(
+    node: scheduler.SchedulerNode,
+) -> tuple[dependencies._RecordLoadStoreInner, sympy.Expr, sympy.Expr]:
+    """node's unnormalized loads and stores, and its iteration and reduction
+    indices, each linearized over its ranges."""
+    sizes = node.get_ranges()
+    args, var_ranges = dependencies.index_vars_squeeze(*sizes)
+    x, r = (
+        sympy_dot(arg, ir.FlexibleLayout.contiguous_strides(size))
+        for arg, size in zip(args, sizes)
+    )
+    body = dependencies.extract_loop_body_with_args(
+        node._body, [list(arg) for arg in args], var_ranges
+    )
+    return body, x, r
+
+
+def epilogue_writes_in_place(node: scheduler.BaseSchedulerNode, name: str) -> bool:
+    """Whether the epilogue node that writes buffer name, which reduction node
+    reads, stores each element at its own index. A reduction in the epilogue
+    gets the value from registers, as computed at the tile element in flight,
+    whatever index it loads, so a writer storing elsewhere (e.g. transposed,
+    which normalized dependencies can't tell apart when M == N) would hand it
+    the wrong element."""
+    buf = node.scheduler.name_to_buf.get(name)
+    writer = buf.defining_op if buf is not None else None
+    if not isinstance(writer, scheduler.SchedulerNode) or writer.is_template():
+        return False
+    body, x, _ = linear_loop_body(writer)
+    writes = [dep for dep in body._writes if dep.name == name]
+    return bool(writes) and all(
+        isinstance(dep, MemoryDep) and sympy.expand(dep.index - x) == 0
+        for dep in writes
+    )
+
+
 def template_reduction_axis(
     node: scheduler.BaseSchedulerNode,
     template: ir.Buffer,
@@ -541,12 +577,17 @@ def template_reduction_axis(
     in place. See TritonTemplateKernel.codegen_tile_reduction_epilogue."""
     m, n = template.get_size()
 
+    # The template writes its output in place; see epilogue_writes_in_place.
+    def written_in_place(name):
+        return name == template.get_name() or epilogue_writes_in_place(node, name)
+
     def reads(node, is_valid):
         # A reduction that reads none of them (e.g. one over a template input)
         # isn't an epilogue, however its group happens to match.
         deps = [dep for dep in node.read_writes.reads if dep.name in produced]
         return bool(deps) and all(
-            isinstance(dep, MemoryDep) and is_valid(dep) for dep in deps
+            isinstance(dep, MemoryDep) and is_valid(dep) and written_in_place(dep.name)
+            for dep in deps
         )
 
     def col_major(dep):
