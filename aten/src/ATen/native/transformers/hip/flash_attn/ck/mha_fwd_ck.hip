@@ -3,6 +3,7 @@
  ******************************************************************************/
 
 #include <ATen/native/transformers/hip/flash_attn/flash_common_hip.hpp>
+#include <c10/hip/HIPException.h>
 #include <fmha_fwd.hpp>
 #include <mask.hpp>
 
@@ -392,16 +393,19 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         std::lock_guard<std::mutex> lock(gen->mutex_);
         auto philox_args = gen->philox_cuda_state(counter_offset);
 
-        // rng_state is the philox {seed, offset} CK reads on the device. It is filled
-        // on the stream from the PhiloxCudaState, which holds device pointers during
-        // CUDA graph capture, so nothing is read on the host and every replay gets
-        // the generator's current values. The backward reads the same tensor.
-        auto rng_state = at::empty({2}, opts.dtype(at::kUInt64));
+        // seed_t/offset_t are the philox seed/offset CK reads on the device. They are
+        // filled on the stream from the PhiloxCudaState, which holds device pointers
+        // during CUDA graph capture, so nothing is read on the host and every replay
+        // gets the generator's current values. The backward reads the same tensors.
+        // They are separate allocations because each output of this op must own its
+        // storage.
+        seed_t = at::empty({}, opts.dtype(at::kUInt64));
+        offset_t = at::empty({}, opts.dtype(at::kUInt64));
         hipLaunchKernelGGL(
-            flash::ParsePhiloxCudaState, dim3(1), dim3(64), 0, at::cuda::getCurrentCUDAStream(), philox_args, rng_state.data_ptr<uint64_t>());
-        drop_seed_offset = {rng_state.data_ptr<uint64_t>(), rng_state.data_ptr<uint64_t>() + 1};
-        seed_t = rng_state[0];
-        offset_t = rng_state[1];
+            flash::ParsePhiloxCudaState, dim3(1), dim3(1), 0, at::cuda::getCurrentCUDAStream(),
+            philox_args, seed_t.data_ptr<uint64_t>(), offset_t.data_ptr<uint64_t>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        drop_seed_offset = {seed_t.data_ptr<uint64_t>(), offset_t.data_ptr<uint64_t>()};
 
     } else {
         seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));

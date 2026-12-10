@@ -3,6 +3,7 @@
  ******************************************************************************/
 
 #include <ATen/native/transformers/hip/flash_attn/flash_common_hip.hpp>
+#include <c10/hip/HIPException.h>
 #include <fmha_fwd.hpp>
 #include <mask.hpp>
 
@@ -392,15 +393,20 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     }
 
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
-    // rng_state is the philox {seed, offset} CK reads on the device, filled on the
+    // seed_t/offset_t are the philox seed/offset CK reads on the device, filled on the
     // stream from the generator's PhiloxCudaState (device pointers during CUDA graph
-    // capture). It is returned below so that mha_varlen_bwd_ck regenerates the same
-    // dropout mask.
-    at::Tensor rng_state;
-    uint64_t* rng_state_ptr = nullptr;
+    // capture). They are returned so that mha_varlen_bwd_ck regenerates the same
+    // dropout mask, as separate allocations because each output of this op must own
+    // its storage.
+    at::Tensor seed_t, offset_t;
+    std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
     if (has_dropout) {
-        rng_state = at::empty({2}, opts.dtype(at::kUInt64));
-        rng_state_ptr = rng_state.data_ptr<uint64_t>();
+        seed_t = at::empty({}, opts.dtype(at::kUInt64));
+        offset_t = at::empty({}, opts.dtype(at::kUInt64));
+        drop_seed_offset = {seed_t.data_ptr<uint64_t>(), offset_t.data_ptr<uint64_t>()};
+    } else {
+        seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+        offset_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
     }
 
     if (p_dropout > 0.0)  {
@@ -410,7 +416,9 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         std::lock_guard<std::mutex> lock(gen->mutex_);
         auto philox_args = gen->philox_cuda_state(counter_offset);
         hipLaunchKernelGGL(
-            flash::ParsePhiloxCudaState, dim3(1), dim3(64), 0, at::cuda::getCurrentCUDAStream(), philox_args, rng_state_ptr);
+            flash::ParsePhiloxCudaState, dim3(1), dim3(1), 0, at::cuda::getCurrentCUDAStream(),
+            philox_args, drop_seed_offset.first, drop_seed_offset.second);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
     // remove const from attn_bias_
@@ -424,8 +432,6 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     // An empty batch or key sequence has no work: the tensors allocated above are
     // already the correct empty result, so skip the launch rather than reject it.
     if (batch_size > 0 && max_seqlen_k > 0) {
-        auto drop_seed_offset = std::make_pair(
-            rng_state_ptr, rng_state_ptr == nullptr ? nullptr : rng_state_ptr + 1);
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         ck_tile::stream_config stream_config{stream};
 
@@ -473,17 +479,6 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
 
     if (return_dropout_randval) {
         p = unpack_varlen_dropout_randval(p, cu_seqlens_q, cu_seqlens_k, seqused_k, batch_size, max_seqlen_q);
-    }
-
-    // The philox seed/offset this forward used, as device uint64 scalars (like
-    // mha_fwd_ck), for mha_varlen_bwd_ck.
-    at::Tensor seed_t, offset_t;
-    if (has_dropout) {
-        seed_t = rng_state[0];
-        offset_t = rng_state[1];
-    } else {
-        seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
-        offset_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
     }
 
     return {out, q_padded, k_padded, v_padded, softmax_lse, seed_t, offset_t, p};
