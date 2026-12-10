@@ -816,7 +816,7 @@ class DeferredTritonCallWrapper:
                 switch ({kernel_name}_result.config_index) {{
                     {switch_body}
                 }}
-                if (grid_0 == 0) return;
+                if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) return;
                 """
             )
         else:
@@ -833,7 +833,7 @@ class DeferredTritonCallWrapper:
                 uint32_t grid_0 = {grid.x_grid};
                 uint32_t grid_1 = {grid.y_grid};
                 uint32_t grid_2 = {grid.z_grid};
-                if (grid_0 == 0) return;
+                if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) return;
                 """
             )
 
