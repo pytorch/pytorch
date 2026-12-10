@@ -2,7 +2,6 @@
 
 import sys
 import time
-import unittest
 from statistics import mean
 from unittest.mock import patch
 
@@ -44,8 +43,8 @@ class Layer(nn.Module):
 
     def forward(self, x):
         # Get 2 events.
-        self.e1 = Event(device=x.device, enable_timing=True)
-        self.e2 = Event(device=x.device, enable_timing=True)
+        self.e1 = Event(enable_timing=True)
+        self.e2 = Event(enable_timing=True)
 
         # Record the fake forward compute time.
         self.e1.record()
@@ -95,16 +94,6 @@ class Min10:
 class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
-
     @property
     def world_size(self):
         return 1
@@ -139,8 +128,8 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
             gpu_total = Min10()
             for _ in range(20):
                 # Get two events for measuring the overall time.
-                e1 = Event(device=device, enable_timing=True)
-                e2 = Event(device=device, enable_timing=True)
+                e1 = Event(enable_timing=True)
+                e2 = Event(enable_timing=True)
 
                 cpu_start = time.process_time()
 
