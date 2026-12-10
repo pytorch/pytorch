@@ -366,8 +366,10 @@ static bool canUseBaddbmmCudaLtWithDistinctCAndD(
     return false;
   }
 
-  // Match addmm's m > 1, k > 1, n > 1 backstop (see bgemm_with_distinct_c_and_d).
-  return batch1.sizes()[1] > 1 && batch1.sizes()[2] > 1 && batch2.sizes()[2] > 1;
+  // Match addmm's m > 1, k > 1, n > 1 backstop (see
+  // canUseAddmmCudaLtWithDistinctCAndD).
+  return batch1.sizes()[1] > 1 && batch1.sizes()[2] > 1 &&
+      batch2.sizes()[2] > 1;
 #endif
 }
 
@@ -846,8 +848,25 @@ Tensor& addmm_out_cuda_impl(Tensor& result, const Tensor& self, const Tensor& ma
   return result;
 }
 
-const Tensor& baddbmm_out_cuda_impl(const Tensor& result, const Tensor& self, const Tensor& batch1, const Tensor& batch2, const Scalar& beta, const Scalar& alpha) {
+const Tensor& baddbmm_out_cuda_impl(
+    const Tensor& result,
+    const Tensor& self,
+    const Tensor& batch1,
+    const Tensor& batch2,
+    const Scalar& beta,
+    const Scalar& alpha) {
   auto copy_self_to_result = [&]() {
+    // Same view of the same memory (e.g. out=x.view_as(x)): copy_ would return
+    // early, so skip the clone too.
+    if (result.is_alias_of(self) &&
+        result.storage_offset() == self.storage_offset() &&
+        result.sizes().equals(self.sizes()) &&
+        result.strides().equals(self.strides()) &&
+        result.scalar_type() == self.scalar_type() &&
+        result.is_conj() == self.is_conj() &&
+        result.is_neg() == self.is_neg()) {
+      return;
+    }
     // Clone a self that shares result's memory (e.g. result[0].t()): the copy
     // would overwrite it while reading it.
     const Tensor self_safe = result.is_alias_of(self) ? self.clone() : self;

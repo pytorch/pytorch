@@ -288,32 +288,32 @@ TORCH_CUDA_CU_API void bgemm<at::BFloat16, float>(CUDABLAS_BGEMM_ARGTYPES_AND_C_
 
 // Strided batched GEMM via cuBLASLt with distinct read-only C (`c_in`) and
 // write-only D (`d_out`) buffers: D = alpha * (A @ B) + beta * C.
-// D must not alias A, B, or C and must have batch-disjoint planes. Returns
+// Callers must pass m > 1, n > 1, k > 1 (on degenerate rows cuBLASLt may leave
+// D unwritten). D must not alias A, B, or C and must have batch-disjoint planes. Returns
 // false if cuBLASLt does not support the configuration or alpha rounds to 0 in
 // the compute scale type (cuBLASLt may skip writing D when alpha == 0 and
 // beta == 1), so the caller can fall back to copy-then-bgemm.
 template <typename Dtype>
-bool bgemm_with_distinct_c_and_d(
-    char transa,
-    char transb,
-    int64_t m,
-    int64_t n,
-    int64_t k,
-    at::opmath_type<Dtype> alpha,
-    const Dtype* a,
-    int64_t lda,
-    int64_t stridea,
-    const Dtype* b,
-    int64_t ldb,
-    int64_t strideb,
-    at::opmath_type<Dtype> beta,
-    const Dtype* c_in,
-    int64_t ld_c,
-    int64_t stride_c,
-    Dtype* d_out,
-    int64_t ld_d,
-    int64_t stride_d,
-    int64_t num_batches);
+bool bgemm_with_distinct_c_and_d(char transa,
+                                 char transb,
+                                 int64_t m,
+                                 int64_t n,
+                                 int64_t k,
+                                 at::opmath_type<Dtype> alpha,
+                                 const Dtype* a,
+                                 int64_t lda,
+                                 int64_t stridea,
+                                 const Dtype* b,
+                                 int64_t ldb,
+                                 int64_t strideb,
+                                 at::opmath_type<Dtype> beta,
+                                 const Dtype* c_in,
+                                 int64_t ld_c,
+                                 int64_t stride_c,
+                                 Dtype* d_out,
+                                 int64_t ld_d,
+                                 int64_t stride_d,
+                                 int64_t num_batches);
 
 template <typename Dtype, typename C_Dtype = Dtype>
 inline void bgemm_internal(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_Dtype)) {

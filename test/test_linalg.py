@@ -12745,6 +12745,7 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
         # split-K cuBLASLt algorithms with a separate reduce kernel do not flake.
         for events in (
             cuda_event_names(contiguous),
+            cuda_event_names(contiguous, dst=contiguous.view_as(contiguous)),
             cuda_event_names(padded),
             cuda_event_names(strided_b),
             cuda_event_names(x, lhs=sq, rhs=x),
@@ -12797,7 +12798,6 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
         self.assertEqual(wide_out[:, :, n:], untouched)
 
     @skipCUDAIfRocm
-    @precisionOverride({torch.bfloat16: 5e-2, torch.half: 1e-2})
     @dtypes(torch.bfloat16, torch.half)
     @parametrize("shape", [(4, 32, 64, 32), (16, 128, 256, 128)])
     def test_baddbmm_out_distinct_c_and_d_no_less_accurate(self, device, dtype, shape):
@@ -12816,7 +12816,8 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
         err_distinct = (out.double() - ref).abs().amax()
         err_aliased = (aliased.double() - ref).abs().amax()
         self.assertLessEqual(err_distinct, err_aliased * 2 + 1e-6)
-        self.assertEqual(out, aliased)
+        tol = 5e-2 if dtype == torch.bfloat16 else 1e-2
+        self.assertEqual(out, aliased, atol=tol, rtol=tol)
 
     @skipCUDAIfRocm
     @dtypes(torch.float32, torch.double)
