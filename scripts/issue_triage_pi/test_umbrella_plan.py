@@ -55,7 +55,9 @@ class GitHub:
         self.target_error = False
         self.after_labels = None
 
-    def __call__(self, args: list[str], *, read: bool = False, retry: bool = True) -> str:
+    def __call__(
+        self, args: list[str], *, read: bool = False, retry: bool = True
+    ) -> str:
         source = f"repos/{REPO}/issues/{SOURCE}"
         comments = source + "/comments?per_page=100"
         if args[0] != "-X":

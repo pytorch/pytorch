@@ -203,7 +203,9 @@ def fetch_umbrella_target(repo: str, source: int, plan: dict) -> dict | None:
         return None
     try:
         return json.loads(
-            gh_api([f"repos/{repo}/issues/{annotation['issue']}"], read=True, retry=False)
+            gh_api(
+                [f"repos/{repo}/issues/{annotation['issue']}"], read=True, retry=False
+            )
         )
     except RuntimeError:
         return None
@@ -214,7 +216,9 @@ def fetch_possible_duplicate(repo: str, source: int, plan: dict) -> dict | None:
     if type(number) is not int or number <= 0 or number == source or "umbrella" in plan:
         return None
     try:
-        return json.loads(gh_api([f"repos/{repo}/issues/{number}"], read=True, retry=False))
+        return json.loads(
+            gh_api([f"repos/{repo}/issues/{number}"], read=True, retry=False)
+        )
     except RuntimeError:
         return None
 
@@ -672,7 +676,10 @@ def apply_effects(
         )
     if effects.redact_body:
         # Use the current body, not the model's input snapshot or proposed prose.
-        current = json.loads(gh_api([f"repos/{repo}/issues/{issue}"], read=True))["body"] or ""
+        current = (
+            json.loads(gh_api([f"repos/{repo}/issues/{issue}"], read=True))["body"]
+            or ""
+        )
         redacted = redact_external_links(current)
         if redacted != current:
             gh_api(
