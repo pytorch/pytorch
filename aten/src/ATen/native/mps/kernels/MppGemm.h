@@ -1,24 +1,14 @@
 // GEMM on MetalPerformancePrimitives' matmul2d: C = alpha A B + beta bias for
-// half, bfloat and float operands, tiled per GPU family and core count
-// (operations/GemmHeuristics.cpp). A threadgroup of simd_m x simd_n simdgroups,
+// half, bfloat and float operands. A threadgroup of simd_m x simd_n simdgroups,
 // k_groups groups of them splitting K, computes one (TM simd_m) x (TN simd_n)
 // tile of C; each simdgroup multiplies a TM x TN block, accumulating in fp32
 // in a cooperative tensor.
 //
-// Four kernels, one per way of running K:
-//   mpp_gemm_stepped  KC of K per matmul2d call from static slices, the
-//                     simdgroups optionally paced; linear grid walked in uber
-//                     tiles along M or N first, or 2-D grid.
-//   mpp_gemm_whole_k  one matmul2d call per simdgroup over its share of K
-//                     (MPP owns the K loop); 2-D or linear grid.
-//   mpp_gemm_staged   the tile's panels copied to threadgroup memory as fp32
-//                     first, KC of K a step: bf16 on GPUs without bf16 matrix
-//                     units (Apple7, Apple8).
-//   mpp_gemm_coop     multi-simdgroup cooperative matmul2d over one BM x BN
-//                     tile, KC of K a step: fp32 on Apple7 and Apple8.
+// mpp_gemm_stepped runs KC of K per matmul2d call from static slices, the
+// simdgroups optionally paced; linear grid walked in uber tiles along M or N
+// first, or 2-D grid.
 // mpp_gemm_reduce sums the fp32 partial planes of a split K (or of addbmm's
 // batches) into C with the epilogue.
-// mpp_gemm_small_k streams very short K (outer products and K <= 2).
 #pragma once
 
 #include <c10/metal/common.h>
@@ -27,22 +17,17 @@
 // floats (16 KB) at a time, so the exchange never grows the threadgroup's
 // memory past that.
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
-// Padding floats per row of a staged panel, spreading rows over banks.
-C10_METAL_CONSTEXPR int32_t kMppGemmPanelPad = 4;
-// Rows per thread for the streaming small-K kernel.
-C10_METAL_CONSTEXPR int32_t kMppGemmSmallKRows = 4;
-// Bytes of a row of C stored at once (the tile kernels' row stores too).
+// Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
-// Bytes a thread of the tensor units holds side by side in a row of C (two
-// floats, four halves), which the tile kernels' run stores write at once.
-C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
-// How a finished block leaves a simdgroup's registers.
-enum class MppGemmStore : int32_t {
-  Tensor, // the cooperative tensor's own store
-  Rows, // through threadgroup memory, the tile in whole rows
-  Runs, // each thread writes the contiguous runs of a row it holds
-  Direct, // whole_k: matmul2d writes straight to C (alpha == 1, beta == 0)
+// Operand a simdgroup loads to registers before each step.
+enum class MppGemmStage : int32_t { None, A, B };
+
+// How the simdgroups of a threadgroup keep in step.
+enum class MppGemmPace : int32_t {
+  Free, // free running
+  Lead, // wait for the simdgroups kPaceLead steps behind
+  Barrier, // threadgroup barrier
 };
 
 // Simdgroups a threadgroup holds at most: 16 (512 threads) fit every Apple
@@ -61,33 +46,34 @@ struct MppGemmParams {
   int32_t k_iters; // K steps per simdgroup (stepped kernels)
   int32_t k_chunk, splits; // K per split across threadgroups, their number
   bool raster_m; // uber tiles advance along M first
-  bool halves; // whole_k: an edge tile's empty half shares K with the full one
   bool partials; // fp32 blocks go to P for mpp_gemm_reduce, not to C
   bool bias_is_c; // the bias read is C itself (in-place addmm)
   bool grid_2d; // tiles from a 2-D grid instead of the linear raster
   bool c_aligned; // the rows of C are 16-byte aligned (vector stores)
 };
 
+static_assert(
+    sizeof(MppGemmParams) == 104,
+    "MppGemmParams layout must match Metal");
+
 // Function constants specializing the kernels; the host passes them in this
-// order (see MppGemmSpecialization in GemmHeuristics.h).
+// order.
 enum class MppGemmConstant : uint32_t {
   simd_m, // simdgroups along M and N of a threadgroup
   simd_n,
   k_groups, // groups of simd_m x simd_n simdgroups splitting K
-  stage, // operand loaded to registers before each step: 0 none, 1 A, 2 B
-  pace, // 0 free running, 1 wait for simdgroups 2 steps behind, 2 barrier
+  stage, // an MppGemmStage
+  pace, // an MppGemmPace
   pace_every, // steps between paces
   aligned, // M and N are multiples of the tile: no edge handling
-  k_aligned, // stepped: aligned and every split's K is a multiple of KC *
-             // k_groups
-  store, // an MppGemmStore
+  k_aligned, // aligned and every split's K is a multiple of KC * k_groups
   count
 };
 
 #if defined(__METAL__) && C10_METAL_HAS_MPP
+#include <c10/metal/utils.h>
 #include <metal_stdlib>
 using namespace metal;
-using namespace mpp::tensor_ops;
 
 constant int fc_simd_m
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::simd_m))]];
@@ -105,14 +91,12 @@ constant int fc_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::aligned))]];
 constant int fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
-constant int fc_store
-    [[function_constant(static_cast<uint32_t>(MppGemmConstant::store))]];
+constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
+constant auto fc_pacing = static_cast<MppGemmPace>(fc_pace);
 
 namespace mpp_gemm {
 
-using namespace metal;
 using namespace mpp::tensor_ops;
-using ::c10::metal::simdgroup_size;
 
 // MPP's smallest static K step, finishing the tail of K.
 constant constexpr int kTailStep = 16;
@@ -121,9 +105,6 @@ constant constexpr int kTailStep = 16;
 constant constexpr int kMaxTailSteps = 3;
 // Steps a paced simdgroup may run ahead of the slowest one.
 constant constexpr int kPaceLead = 2;
-constant constexpr int kReduceSlotFloats = kMppGemmReduceSlotFloats;
-constant constexpr int kMaxSimdgroups = kMppGemmMaxSimdgroups;
-constant constexpr int kRowStoreBytes = kMppGemmRowStoreBytes;
 
 using Ext = dextents<int32_t, 2>;
 using Str = metal::array<int32_t, 2>;
@@ -152,18 +133,6 @@ struct Operand {
       return whole.template slice<R, KW>(r, row0 + kk);
     } else {
       return whole.template slice<KW, R>(kk, row0 + r);
-    }
-  }
-  template <int R>
-  auto span(int r, int kk, int ke) const {
-    if constexpr (KM) {
-      DeviceTensor<T> v(
-          base + int64_t(row0 + kk) * ld, Ext(rows, ke - kk), Str{1, ld});
-      return v.template slice<R, dynamic_extent>(r, 0);
-    } else {
-      DeviceTensor<T> v(
-          base + kk + int64_t(row0) * ld, Ext(ke - kk, rows), Str{1, ld});
-      return v.template slice<dynamic_extent, R>(0, r);
     }
   }
   DeviceTensor<T> edge(int r, int kk, int ke) const {
@@ -220,7 +189,6 @@ struct Block {
   bool active;
   bool in_m, in_n;
   int batch, split;
-  int m_tile, n_tile;
 
   static Block make(
       device const T* A,
@@ -261,9 +229,7 @@ struct Block {
         fc_aligned || m_off + R <= p.M,
         fc_aligned || n_off + TN <= p.N,
         batch,
-        split,
-        tile.m,
-        tile.n};
+        split};
   }
   bool inside() const {
     return in_m && in_n;
@@ -302,7 +268,7 @@ inline void load_bias(
     return;
   }
   for (ushort i = 0; i < res.get_capacity(); ++i) {
-    if (blk.inside() || res.is_valid_element(i)) {
+    if (res.is_valid_element(i)) {
       const auto idx = res.get_multidimensional_index(i);
       res[i] = src[idx[1] * p.bias_rs + idx[0] * p.bias_cs];
     }
@@ -324,7 +290,7 @@ inline void reduce_groups(
   constexpr int block_floats = R * TN;
   const int parts = groups - 1;
   const int slots =
-      min(parts, max(1, kReduceSlotFloats / (blocks * block_floats)));
+      min(parts, max(1, kMppGemmReduceSlotFloats / (blocks * block_floats)));
   auto partial = [&](int s) {
     return TgTensor<float>(
         scratch + (s * blocks + slot) * block_floats, Ext(TN, R), Str{1, TN});
@@ -339,7 +305,9 @@ inline void reduce_groups(
       auto other = make_acc();
       other.load(partial(s));
       for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        acc[i] += other[i];
+        if (acc.is_valid_element(i)) {
+          acc[i] += other[i];
+        }
       }
     }
     if (w + slots < parts) {
@@ -373,11 +341,15 @@ inline void store_block(
   device T* plane = C + blk.batch * p.c_plane;
   if (p.beta != 0.0f) {
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      res[i] = T(p.alpha * acc[i] + p.beta * float(res[i]));
+      if (res.is_valid_element(i)) {
+        res[i] = T(p.alpha * acc[i] + p.beta * float(res[i]));
+      }
     }
   } else {
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      res[i] = T(p.alpha * acc[i]);
+      if (res.is_valid_element(i)) {
+        res[i] = T(p.alpha * acc[i]);
+      }
     }
   }
   if (blk.inside()) {
@@ -432,10 +404,10 @@ inline void accumulate_step(
     int kk) {
   auto sA = blk.template a_block<KC>(whole_a, kk);
   auto sB = blk.template b_block<KC>(whole_b, kk);
-  if (fc_stage == 1) {
+  if (fc_staged == MppGemmStage::A) {
     reg_a.load(sA);
     op.run(reg_a, sB, acc);
-  } else if (fc_stage == 2) {
+  } else if (fc_staged == MppGemmStage::B) {
     reg_b.load(sB);
     op.run(sA, reg_b, acc);
   } else {
@@ -499,7 +471,7 @@ kernel void mpp_gemm_stepped(
       tile.m * bm + pos % sm * TM,
       tile.n * bn + pos / sm * TN,
       !fc_aligned && (p.beta == 0.0f || p.partials || !p.bias_is_c));
-  if (!blk.active && fc_pace == 0 && groups == 1) {
+  if (!blk.active && fc_pacing == MppGemmPace::Free && groups == 1) {
     return;
   }
 
@@ -531,7 +503,9 @@ kernel void mpp_gemm_stepped(
   };
   auto acc = make_acc();
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    acc[i] = 0.0f;
+    if (acc.is_valid_element(i)) {
+      acc[i] = 0.0f;
+    }
   }
   auto reg_a = op.template get_left_input_cooperative_tensor<T, T, float>();
   auto reg_b = op.template get_right_input_cooperative_tensor<T, T, float>();
@@ -539,8 +513,9 @@ kernel void mpp_gemm_stepped(
   // Lock-free pacing: each simdgroup publishes its finished step count and
   // periodically waits until all simdgroups are within kPaceLead steps.
   threadgroup atomic_int* done = reinterpret_cast<threadgroup atomic_int*>(tgm);
-  threadgroup float* scratch = tgm + (fc_pace == 1 ? kMaxSimdgroups : 0);
-  const bool paced = fc_pace == 1 && p.k_iters > kPaceLead;
+  const bool leads = fc_pacing == MppGemmPace::Lead;
+  threadgroup float* scratch = tgm + (leads ? kMppGemmMaxSimdgroups : 0);
+  const bool paced = leads && p.k_iters > kPaceLead;
   if (paced && lane == 0) {
     atomic_store_explicit(&done[sgid], 0, memory_order_relaxed);
   }
@@ -553,7 +528,8 @@ kernel void mpp_gemm_stepped(
           }
         }
         simdgroup_barrier(mem_flags::mem_none);
-      } else if (fc_pace == 2 && it && it % fc_pace_every == 0) {
+      } else if (
+          fc_pacing == MppGemmPace::Barrier && it && it % fc_pace_every == 0) {
         threadgroup_barrier(mem_flags::mem_none);
       }
       const int kk = (it * groups + group) * KC;
@@ -597,8 +573,8 @@ kernel void mpp_gemm_stepped(
   store_block<T, TM, TN>(acc, res, blk, C, P, p);
 }
 
-// C = epilogue(sum of the fp32 partial planes), one kRowStoreBytes-wide strip
-// of a row of C per thread. Grid (strips, M, batch).
+// C = epilogue(sum of the fp32 partial planes), one kMppGemmRowStoreBytes-wide
+// strip of a row of C per thread. Grid (strips, M, batch).
 template <typename T>
 kernel void mpp_gemm_reduce(
     device const float* P [[buffer(0)]],
@@ -607,11 +583,10 @@ kernel void mpp_gemm_reduce(
     device const T* bias [[buffer(3)]],
     uint3 gid [[thread_position_in_grid]]) {
   using namespace mpp_gemm;
-  constexpr int strip = kRowStoreBytes / sizeof(T);
-  struct alignas(kRowStoreBytes) Row {
-    T v[strip];
-  };
-  using Packed = metal::packed_vec<float, 4>;
+  constexpr int strip = kMppGemmRowStoreBytes / sizeof(T);
+  constexpr int packed_floats = kMppGemmRowStoreBytes / sizeof(float);
+  using Row = ::c10::metal::aligned_vector<T, strip>;
+  using Packed = metal::packed_vec<float, packed_floats>;
   const int n0 = gid.x * strip, m = gid.y, batch = gid.z;
   if (n0 >= p.N || m >= p.M) {
     return;
@@ -622,10 +597,10 @@ kernel void mpp_gemm_reduce(
   float v[strip] = {};
   for (int i = 0; i < p.splits; ++i) {
     if (cols == strip) {
-      for (int q = 0; q < strip; q += 4) {
+      for (int q = 0; q < strip; q += packed_floats) {
         const Packed x =
             *reinterpret_cast<const device Packed*>(P + i * plane + q);
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < packed_floats; ++j) {
           v[q + j] += x[j];
         }
       }
@@ -689,7 +664,6 @@ kernel void mpp_gemm_reduce(
   INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 0, TM, TN, KC)         \
   INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 1, TM, TN, KC)
 
-// Keep in sync with mpp_gemm_plan in operations/GemmHeuristics.cpp.
 #define INSTANTIATE_MPP_GEMM_COMMON(DT)                 \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, 32)   \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 8, 32)   \
