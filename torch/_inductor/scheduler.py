@@ -80,11 +80,7 @@ from .ir import (
 )
 from .loop_body import LoopBody, MemoryUsageType
 from .memory import MemoryPlanningInfoForBuffer, MemoryPlanningInfoForNode
-from .runtime.hints import (
-    DeviceProperties,
-    is_default_reduction_scheduling,
-    ReductionHint,
-)
+from .runtime.hints import DeviceProperties, ReductionHint
 from .runtime.runtime_utils import green_text, is_power_of_2, red_text
 from .sizevars import SimplifyIndexing
 from .utils import (
@@ -355,10 +351,6 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS = 64
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
-
-    @staticmethod
-    def supports_contiguous_reduction_hint(hint: ReductionHint) -> bool:
-        return hint == ReductionHint.INNER or is_default_reduction_scheduling(hint)
 
     @staticmethod
     def _split_origins(
@@ -835,8 +827,11 @@ class MixOrderReduction:
         reductions support partials. These checks add no Dynamo guards."""
         # Make sure a persistent reduction will be generated
         if any(
-            not cls.supports_contiguous_reduction_hint(
-                subnode.node.data.reduction_hint  # type: ignore[union-attr]
+            subnode.node.data.reduction_hint  # type: ignore[union-attr]
+            not in (
+                ReductionHint.INNER,
+                ReductionHint.DEFAULT,
+                ReductionHint.OUTER_NO_SPLIT,
             )
             for subnode in contiguous_node.get_nodes()
             if subnode.is_reduction()
