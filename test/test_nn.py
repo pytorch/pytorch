@@ -11252,8 +11252,8 @@ class TestNNDeviceType(NNTestCase):
         # the rest: those weights are normal in float64 but underflow in float32.
         x = torch.randn(4, cols, generator=torch.Generator().manual_seed(0), dtype=dtype) * 4
         x[-1, ::2] -= 150
-        expected = torch.softmax(x, -1)
-        self.assertEqual(torch.softmax(x.to(device), -1).cpu(), expected, atol=0, rtol=1e-12)
+        expected = F.softmax(x, dim=-1)
+        self.assertEqual(F.softmax(x.to(device), dim=-1).cpu(), expected, atol=0, rtol=1e-12)
 
     @skipMPS
     @onlyAccelerator
