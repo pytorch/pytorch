@@ -121,6 +121,7 @@ from .object_protocol import (
     _resolve_descriptor_get,
     binary_iop,
     binary_op,
+    call_python_type_check,
     generic_delitem,
     generic_getattr,
     generic_getitem,
@@ -133,6 +134,7 @@ from .object_protocol import (
     generic_setitem,
     generic_size,
     generic_str,
+    guard_mro_identity,
     maybe_get_python_type,
     mro_attr_source,
     mro_lookup,
@@ -158,6 +160,7 @@ from .object_protocol import (
     pynumber_negative,
     pynumber_positive,
     pynumber_tobase,
+    pyobject_format,
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
@@ -902,7 +905,6 @@ class BuiltinVariable(TypeVariable):
             repr,
             round,
             str,
-            str.format,
             sum,
             type,
             operator.abs,
@@ -2777,6 +2779,11 @@ class BuiltinVariable(TypeVariable):
             # pyrefly: ignore [unbound-name]
             return VariableTracker.build(tx, isinstance(arg_type, isinstance_type))
 
+        class_source = TypeSource(arg.source) if arg.source is not None else None
+        if class_source is None and isinstance(arg, UserDefinedObjectVariable):
+            class_source = arg.cls_source
+        guard_mro_identity(tx, arg_type, class_source)
+
         # Mirror CPython's object_recursive_isinstance: nested tuples and
         # unions are flattened, and members are validated and checked left to
         # right, stopping at the first match. A member whose metaclass supplies
@@ -2784,14 +2791,21 @@ class BuiltinVariable(TypeVariable):
         # with the real isinstance() whenever Dynamo has the object. Only that
         # branch reads the object, so a lazy constant stays unrealized -- and
         # keeps its weaker type-only guard -- until such a member is reached.
-        pending: list[Any] = [isinstance_type]
+        pending = [isinstance_type_var]
         while pending:
-            member = pending.pop()
+            member_var = pending.pop()
+            member = member_var.as_python_constant()
             if isinstance(member, tuple):
-                pending.extend(reversed(member))
+                pending.extend(reversed(member_var.unpack_var_sequence(tx)))
                 continue
             if isinstance(member, types.UnionType):
-                pending.extend(reversed(typing.get_args(member)))
+                args_source = member_var.source and AttrSource(
+                    member_var.source, "__args__"
+                )
+                members = VariableTracker.build(
+                    tx, typing.get_args(member), args_source
+                )
+                pending.extend(reversed(members.unpack_var_sequence(tx)))
                 continue
             if not (
                 isinstance(member, type)
@@ -2810,7 +2824,20 @@ class BuiltinVariable(TypeVariable):
             # a metaclass deriving from ABCMeta) hooks the check just as much as
             # one defined directly. For a plain class this yields
             # type.__instancecheck__, whose answer is issubclass() below.
-            instancecheck = getattr(type(member), "__instancecheck__", None)
+            instancecheck = mro_lookup(type(member), "__instancecheck__")
+            if (
+                isinstance(instancecheck, types.FunctionType)
+                and instancecheck is not abc.ABCMeta.__instancecheck__
+                and instancecheck not in _VALUE_INDEPENDENT_INSTANCECHECKS
+            ):
+                if arg_type is member:
+                    return VariableTracker.build(tx, True)
+                result = call_python_type_check(
+                    tx, member_var, arg, "__instancecheck__", instancecheck
+                )
+                if not pending or result.as_python_constant():
+                    return result
+                continue
             # A class based hook reads only type(obj), so issubclass() is exact
             # and a lazy constant keeps its weaker TYPE_MATCH guard. For the
             # exact builtins in _VALUE_INDEPENDENT_TYPES an attribute based hook
@@ -3366,30 +3393,38 @@ class BuiltinVariable(TypeVariable):
     def call_format(
         self,
         tx: "InstructionTranslatorBase",
-        _format_string: VariableTracker,
-        /,
         *args: VariableTracker,
         **kwargs: VariableTracker,
-    ) -> VariableTracker | None:
-        if self.fn is format:
-            tracked = (UserDefinedObjectVariable, FakeIdVariable)
-            if not kwargs and len(args) <= 1 and isinstance(_format_string, tracked):
-                spec = args[0] if args else ConstantVariable.create("")
-                if spec.python_type() is str:
-                    return self._format_field(tx, _format_string, spec)
-            return None
-        if _format_string.python_type() is str and (
-            any(
-                isinstance(v, UserDefinedObjectVariable) and v.is_python_constant()
-                for v in itertools.chain(args, kwargs.values())
+    ) -> VariableTracker:
+        if self.fn is str.format:
+            if not args:
+                raise_type_error(tx, "unbound method str.format() needs an argument")
+            template, *fields = args
+            if template.python_type() is str and (
+                any(
+                    isinstance(v, UserDefinedObjectVariable) and v.is_python_constant()
+                    for v in itertools.chain(fields, kwargs.values())
+                )
+                or self.has_pending_format_slots(tx)
+            ):
+                return self._expand_format(
+                    tx, template.guard_as_python_constant(), fields, kwargs
+                )
+            return StringFormatVariable.create(
+                tx, template.as_python_constant(), fields, kwargs
             )
-            or self.has_pending_format_slots(tx)
+        no_keywords(tx, "format", kwargs)
+        check_positional(tx, "format", len(args), 1, 2)
+        spec = args[1] if len(args) == 2 else VariableTracker.build(tx, "")
+        if not issubclass(spec.python_type(), str):
+            msg = f"format() argument 2 must be str, not {spec.python_type_name()}"
+            raise_type_error(tx, msg)
+        if (
+            isinstance(args[0], (UserDefinedObjectVariable, FakeIdVariable))
+            and spec.python_type() is str
         ):
-            template = _format_string.guard_as_python_constant()
-            return self._expand_format(tx, template, args, kwargs)
-        format_string = _format_string.as_python_constant()
-        format_string = str(format_string)
-        return StringFormatVariable.create(tx, format_string, list(args), kwargs)
+            return self._format_field(tx, args[0], spec)
+        return pyobject_format(tx, args[0], spec)
 
     def call_id(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
