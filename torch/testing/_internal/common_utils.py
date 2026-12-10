@@ -1770,10 +1770,10 @@ def run_tests(argv=None):
 
 
 IS_LINUX = sys.platform == "linux"
-IS_WINDOWS = sys.platform == "win32"
+from torch._utils import IS_WINDOWS
 IS_MACOS = sys.platform == "darwin"
 IS_PPC = platform.machine() == "ppc64le"
-IS_X86 = platform.machine() in ('x86_64', 'i386')
+IS_X86 = platform.machine() in ('x86_64', 'i386', 'AMD64')
 IS_ARM64 = platform.machine() in ('arm64', 'aarch64', 'ARM64')
 IS_S390X = platform.machine() == "s390x"
 IS_AVX512_VNNI_SUPPORTED = torch.cpu.get_capabilities().get("avx512_vnni", False)
@@ -2860,6 +2860,12 @@ def skipIfWindowsXPU(func=None, *, msg="test doesn't currently work on the Windo
     )
     return decorator(func) if func is not None else decorator
 
+def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Windows ROCm stack"):
+    decorator = lazy_skip_if(
+        lambda: IS_WINDOWS and torch.version.hip, f"skipIfRocmWindows: {msg}"
+    )
+    return decorator(func) if func is not None else decorator
+
 requires_cuda_python_bindings = unittest.skipUnless(TEST_CUDA_PYTHON_BINDINGS, "requires cuda-python (cuda.bindings)")
 
 def requires_cuda_p2p_access():
@@ -2946,9 +2952,13 @@ class DeterministicGuard:
 
     @classmethod
     def _current_state(cls):
+        # Snapshot the process-wide default, which _update sets, rather than
+        # the resolved setting: restoring an active torch.deterministic_policy
+        # scope's setting would leak it into the process default.
+        deterministic, warn_only = torch._C._get_deterministic_algorithms_default()
         return cls(
-            torch.are_deterministic_algorithms_enabled(),
-            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+            deterministic,
+            warn_only=warn_only,
             fill_uninitialized_memory=torch.utils.deterministic.fill_uninitialized_memory,  # type: ignore[attr-defined]
         )
 
@@ -6496,12 +6506,12 @@ def disable_gc():
 def find_library_location(lib_name: str) -> Path:
     # return the shared library file in the installed folder if it exists,
     # otherwise the file in the build folder
-    torch_root = Path(torch.__file__).resolve().parent
-    path = torch_root / 'lib' / lib_name
+    path = Path(torch._utils_internal.get_file_path("torch", "lib", lib_name))
     if os.path.exists(path):
         return path
     torch_root = Path(__file__).resolve().parents[2]
-    path = torch_root.parent / 'build' / 'lib' / lib_name
+    # CMake puts DLLs in build/bin on Windows.
+    path = torch_root.parent / 'build' / ('bin' if IS_WINDOWS else 'lib') / lib_name
     if os.path.exists(path):
         return path
     raise FileNotFoundError(f"Could not find library '{lib_name}' in installed or build paths")

@@ -19,7 +19,7 @@ from torch.distributed.tensor import (
     Shard,
 )
 from torch.distributed.tensor._ops._math_ops import _NormPartial
-from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -29,8 +29,10 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
+    DTensorContinuousTestBase,
     DTensorOpTestBase,
     DTensorTestBase,
+    LocalDTensorContinuousTestBase,
     LocalDTensorOpTestBase,
     map_local_for_rank,
     skip_unless_torch_gpu,
@@ -528,6 +530,91 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             partial_dt.clamp_(max=10)
 
     @with_comms
+    def test_threshold_partial(self):
+        # threshold(x, threshold, value) is non-decreasing only when value <= threshold.
+        # When value > threshold, Partial(max)/Partial(min) must not be preserved,
+        # and sharding propagation should redistribute to Replicate.
+        mesh = self.build_device_mesh()
+
+        # Test Partial(max) with rank-dependent data where rank 0 has -2.0 (<= threshold)
+        # and other ranks have 1.0 (> threshold, < value=5.0).
+        # If Partial(max) were incorrectly preserved when value > threshold, rank 0 would evaluate
+        # threshold(-2.0, 0, 5) = 5.0 locally, causing an incorrect reduced max of 5.0 instead of 1.0.
+        local_max = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor(
+                [-2.0 if rank == 0 else 1.0], device=self.device_type
+            ),
+        )
+        dt_max = DTensor.from_local(local_max, mesh, [Partial("max")])
+
+        # value <= threshold: preserves Partial(max)
+        y_max_ok = torch.nn.functional.threshold(dt_max, 0.0, 0.0)
+        self.assertEqual(y_max_ok.placements, (Partial("max"),))
+        self.assertEqual(
+            y_max_ok.full_tensor(),
+            torch.tensor([1.0], device=self.device_type),
+        )
+
+        # value > threshold: redistributes to Replicate
+        y_max_redist = torch.nn.functional.threshold(dt_max, 0.0, 5.0)
+        self.assertEqual(y_max_redist.placements, (Replicate(),))
+        self.assertEqual(
+            y_max_redist.full_tensor(),
+            torch.tensor([1.0], device=self.device_type),
+        )
+
+        # Test Partial(min) with rank-dependent data
+        local_min = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor(
+                [-2.0 if rank == 0 else 1.0], device=self.device_type
+            ),
+        )
+        dt_min = DTensor.from_local(local_min, mesh, [Partial("min")])
+
+        # value <= threshold: preserves Partial(min)
+        y_min_ok = torch.nn.functional.threshold(dt_min, 0.0, 0.0)
+        self.assertEqual(y_min_ok.placements, (Partial("min"),))
+        self.assertEqual(
+            y_min_ok.full_tensor(),
+            torch.tensor([0.0], device=self.device_type),
+        )
+
+        # value > threshold: redistributes to Replicate
+        y_min_redist = torch.nn.functional.threshold(dt_min, 0.0, 5.0)
+        self.assertEqual(y_min_redist.placements, (Replicate(),))
+        self.assertEqual(
+            y_min_redist.full_tensor(),
+            torch.tensor([5.0], device=self.device_type),
+        )
+
+        # Test unsigned integer dtype with negative scalar value.
+        # In uint8, -1 wraps to 255 in C++ kernel, so value (255) > threshold (3).
+        # Sharding propagation must evaluate value > threshold in uint8 and redistribute to Replicate.
+        local_uint8 = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor(
+                [1 if rank == 0 else 4], dtype=torch.uint8, device=self.device_type
+            ),
+        )
+        dt_uint8 = DTensor.from_local(local_uint8, mesh, [Partial("max")])
+        y_uint8_neg = torch.nn.functional.threshold(dt_uint8, 3, -1)
+        self.assertEqual(y_uint8_neg.placements, (Replicate(),))
+        self.assertEqual(
+            y_uint8_neg.full_tensor(),
+            torch.tensor([4], dtype=torch.uint8, device=self.device_type),
+        )
+
+        # When value <= threshold in uint8, Partial(max) is preserved
+        y_uint8_ok = torch.nn.functional.threshold(dt_uint8, 3, 1)
+        self.assertEqual(y_uint8_ok.placements, (Partial("max"),))
+        self.assertEqual(
+            y_uint8_ok.full_tensor(),
+            torch.tensor([4], dtype=torch.uint8, device=self.device_type),
+        )
+
+    @with_comms
     @parametrize("placement", [Replicate(), Shard(0)])
     def test_mul_scalar_complex(self, placement):
         # aten.mul.Scalar puts its Scalar argument in the sharding cache key,
@@ -840,6 +927,89 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(z.placements, (Partial("max"),))
 
     @with_comms
+    def test_linear_ops_integer_partial_avg(self):
+        # An integer Partial("avg") reduces as a wrapped sum followed by a
+        # truncating division, so linear ops cannot be deferred through it.
+        # With identical uint8 locals [1], avg is 1, but negating first gives
+        # locals [255] whose wrapped sum no longer divides back to 255.
+        if not getattr(self, "is_local_tensor_enabled", False):
+            # Reducing the partial needs an integer AVG all-reduce, which the
+            # threaded and Gloo process groups do not implement (NCCL and
+            # LocalTensor do).
+            self.skipTest("needs an integer AVG all-reduce")
+        device_mesh = self.build_device_mesh()
+        u8 = torch.uint8
+
+        def partial_avg(value, dtype):
+            local = torch.tensor([value], dtype=dtype, device=self.device_type)
+            return DTensor.from_local(local, device_mesh, [Partial("avg")])
+
+        def replicate(value, dtype):
+            full = torch.tensor([value], dtype=dtype, device=self.device_type)
+            return distribute_tensor(full, device_mesh, [Replicate()])
+
+        # Locals [0], [1], [0], [1], ...: the truncated average is 0, while
+        # dividing first averages to 0.25.
+        alternating = DTensor.from_local(
+            map_local_for_rank(
+                self.rank,
+                lambda rank: torch.tensor(
+                    [rank % 2], dtype=torch.int32, device=self.device_type
+                ),
+            ),
+            device_mesh,
+            [Partial("avg")],
+        )
+
+        for name, fn, expected in [
+            ("neg", lambda: -partial_avg(1, u8), 255),
+            ("foreach_neg", lambda: torch._foreach_neg([partial_avg(1, u8)])[0], 255),
+            ("add", lambda: partial_avg(0, u8) + replicate(200, u8), 200),
+            ("radd", lambda: replicate(200, u8) + partial_avg(0, u8), 200),
+            ("mul", lambda: partial_avg(1, u8) * 255, 255),
+            ("div", lambda: alternating / 2, 0.0),
+        ]:
+            out = fn()
+            self.assertNotIn(Partial("avg"), out.placements, name)
+            self.assertEqual(out.full_tensor().tolist(), [expected], msg=name)
+
+    @with_comms
+    def test_linear_ops_float_partial_avg_with_integer_operand(self):
+        # Only the operands placed at Partial("avg") need a floating dtype: a
+        # floating Partial("avg") combined with an integer or bool Replicate
+        # tensor computes in floating point, so it still passes through.
+        device_mesh = self.build_device_mesh()
+        local = torch.tensor([1.0, 2.0], device=self.device_type)
+        int_r = distribute_tensor(
+            torch.tensor([2, 3], device=self.device_type), device_mesh, [Replicate()]
+        )
+        mask_r = distribute_tensor(
+            torch.tensor([True, False], device=self.device_type),
+            device_mesh,
+            [Replicate()],
+        )
+        for name, fn, expected in [
+            ("neg", lambda x: -x, [-1.0, -2.0]),
+            ("add", lambda x: x + int_r, [3.0, 5.0]),
+            ("mul_mask", lambda x: x * mask_r, [1.0, 0.0]),
+            ("div", lambda x: x / int_r, [0.5, 2.0 / 3.0]),
+            ("mul_", lambda x: x.mul_(int_r), [2.0, 6.0]),
+        ]:
+            # Build a separate local per rank: under LocalTensor, from_local of
+            # one plain tensor shares it across ranks, so the in-place mul_
+            # would run once per rank on the same storage.
+            x = DTensor.from_local(
+                map_local_for_rank(self.rank, lambda rank: local.clone()),
+                device_mesh,
+                [Partial("avg")],
+            )
+            with CommDebugMode() as comm_mode:
+                out = fn(x)
+            self.assertEqual(comm_mode.get_total_counts(), 0, msg=name)
+            self.assertEqual(out.placements, (Partial("avg"),), msg=name)
+            self.assertEqual(out.full_tensor().tolist(), expected, msg=name)
+
+    @with_comms
     def test_maximum_mixed_partials_redistribution(self):
         # Test that mixing Partial("max") with Partial("sum") correctly
         # redistributes the incompatible partial before computing maximum
@@ -936,6 +1106,83 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             device=self.device_type,
         )
         self.assertEqual(result.full_tensor(), expected)
+
+    @with_comms
+    @parametrize("reduce_op", ["sum", "avg", "max", "min"])
+    def test_complex_partial_input(self, reduce_op):
+        # complex(re, im) = re + i * im is linear, so pending Partial("sum"/"avg")
+        # inputs pass through without communication. Complex numbers are
+        # unordered, so Partial("max"/"min") inputs are reduced first.
+        device_mesh = self.build_device_mesh()
+        rows = torch.arange(2 * self.world_size, device=self.device_type) % 3 - 1.0
+        sharded = distribute_tensor(rows.view(-1, 2), device_mesh, [Shard(0)])
+        reduce = {
+            "sum": torch.sum,
+            "avg": torch.mean,
+            "max": torch.amax,
+            "min": torch.amin,
+        }[reduce_op]
+        d_input = reduce(sharded, 0)
+        self.assertEqual(d_input.placements, (Partial(reduce_op),))
+        full = d_input.full_tensor()
+        imag = torch.tensor([0.5, -2.0], device=self.device_type)
+        d_imag = distribute_tensor(imag, device_mesh, [Replicate()])
+        linear = reduce_op in ("sum", "avg")
+
+        with CommDebugMode() as comm_mode:
+            result = torch.complex(d_input, d_input)
+        if linear:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+        expected = (Partial(reduce_op),) if linear else (Replicate(),)
+        self.assertEqual(result.placements, expected)
+        self.assertEqual(result.full_tensor(), torch.complex(full, full))
+
+        for args, want in [
+            ((d_input, d_imag), torch.complex(full, imag)),
+            ((d_imag, d_input), torch.complex(imag, full)),
+        ]:
+            with CommDebugMode() as comm_mode:
+                result = torch.complex(*args)
+            if linear:
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(result.placements, (Partial(reduce_op),))
+            else:
+                self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.full_tensor(), want)
+
+    @with_comms
+    def test_complex_out_follows_out_placement(self):
+        # torch.complex(..., out=) takes the destination's placement, also after
+        # a call with the same inputs into another destination (the out placement
+        # is part of the sharding cache key): a Shard(0) destination receives its
+        # shards, and a Partial("sum") destination that a Partial("max") input
+        # cannot reach raises instead of being relabeled.
+        _clear_sharding_prop_cache()
+        mesh = self.build_device_mesh()
+        n = self.world_size
+        real = torch.arange(2 * n, dtype=torch.float32, device=self.device_type)
+        real = real.view(n, 2)
+        imag = torch.ones(n, 2, device=self.device_type)
+        d_real = distribute_tensor(real, mesh, [Shard(0)])
+        d_imag = distribute_tensor(imag, mesh, [Replicate()])
+        empty = torch.empty(n, 2, dtype=torch.complex64, device=self.device_type)
+        for placement in (Replicate(), Shard(0)):
+            out = distribute_tensor(empty, mesh, [placement])
+            result = torch.complex(d_real, d_imag, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(result.placements, (placement,))
+            self.assertEqual(result.full_tensor(), torch.complex(real, imag))
+
+        d_max = d_real.amax(0)
+        self.assertEqual(d_max.placements, (Partial("max"),))
+        zeros = torch.zeros(2, dtype=torch.complex64, device=self.device_type)
+        out = DTensor.from_local(zeros, mesh, [Replicate()])
+        result = torch.complex(d_max, d_imag[0], out=out)
+        self.assertEqual(result.full_tensor(), torch.complex(real.amax(0), imag[0]))
+        out = DTensor.from_local(zeros.clone(), mesh, [Partial("sum")])
+        msg = r"partial type \(P\(max\)\) to another \(P\(sum\)\)"
+        with self.assertRaisesRegex(AssertionError, msg):
+            torch.complex(d_max, d_imag[0], out=out)
 
     @with_comms
     def test_mul_div_replicate_partial_asymmetry(self):
@@ -1143,6 +1390,34 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(comm_mode.get_total_counts(), 0)
         self.assertEqual(result[0].placements, (Partial("sum"),))
         self.assertEqual(result[1].placements, (Shard(0),))
+
+    @with_comms
+    @parametrize("placement", [Shard(0), Partial("max"), Partial("min")])
+    def test_foreach_clamp_placements(self, placement):
+        device_mesh = self.build_device_mesh()
+        comm_mode = CommDebugMode()
+        inputs = [
+            torch.linspace(-2.0, 2.0, 32, device=self.device_type).reshape(8, 4),
+            torch.linspace(-1.0, 3.0, 32, device=self.device_type).reshape(4, 8),
+        ]
+        if placement.is_shard():
+            dts = [distribute_tensor(t, device_mesh, [placement]) for t in inputs]
+        else:
+            dts = [
+                DTensor.from_local(t.clone(), device_mesh, [placement]) for t in inputs
+            ]
+
+        expected = [t.clamp(-0.5, 1.0) for t in inputs]
+        with comm_mode:
+            out = torch._foreach_clamp(dts, -0.5, 1.0)
+            torch._foreach_clamp_(dts, -0.5, 1.0)
+
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        for res, inp_mut, exp in zip(out, dts, expected):
+            self.assertEqual(res.placements, (placement,))
+            self.assertEqual(inp_mut.placements, (placement,))
+            self.assertEqual(res.full_tensor(), exp)
+            self.assertEqual(inp_mut.full_tensor(), exp)
 
     @with_comms
     def test_auto_registered_foreach_unary(self):
@@ -1682,6 +1957,128 @@ class DistPartialNaNInfTest(DTensorTestBase):
                 )
         if mismatches:
             self.fail("\n".join(mismatches))
+
+
+class DistPartialWriteTest(DTensorContinuousTestBase):
+    world_size = 4
+    _meshes: dict[tuple[object, int], DeviceMesh] = {}
+
+    def _partial_input(self, values, dtype, reduce_op, mesh_ndim):
+        mesh_shape = (self.world_size,) if mesh_ndim == 1 else (2, 2)
+        key = (torch.distributed.group.WORLD, mesh_ndim)
+        if key not in self._meshes:
+            self._meshes[key] = init_device_mesh(self.device_type, mesh_shape)
+        mesh = self._meshes[key]
+        placements = [Partial(reduce_op)]
+        if mesh_ndim == 2:
+            placements.append(Shard(0))
+        local = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.full(
+                (5 if mesh_ndim == 1 else 3 if rank % 2 == 0 else 2,),
+                values[(rank if mesh_ndim == 1 else rank // 2) % 2],
+                dtype=dtype,
+                device=self.device_type,
+            ),
+        )
+        return DTensor.from_local(
+            local, mesh, placements, shape=torch.Size([5]), stride=(1,)
+        )
+
+    @with_comms
+    @parametrize("reduce_op", ["max", "min"])
+    @parametrize("mesh_ndim", [1, 2])
+    @parametrize("op", [torch.maximum, torch.minimum])
+    @parametrize(
+        "src_dtype,dst_dtype,values,expect_reduce",
+        [
+            (torch.int16, torch.int8, [125, 130], True),
+            (torch.int32, torch.int8, [-130, -125], True),
+            (torch.int8, torch.uint8, [-1, 0], True),
+            (torch.int32, torch.int32, [125, 130], False),
+            (torch.uint8, torch.int32, [125, 130], False),
+            (torch.int32, torch.int64, [125, 130], False),
+        ],
+    )
+    def test_out_partial_dtype_cast(
+        self, reduce_op, mesh_ndim, op, src_dtype, dst_dtype, values, expect_reduce
+    ):
+        if src_dtype == torch.int16 and not self.is_local_tensor_enabled:
+            self.skipTest("int16 reductions are covered with LocalTensor")
+        src = self._partial_input(values, src_dtype, reduce_op, mesh_ndim)
+        bound = min(values) if op is torch.maximum else max(values)
+        other = distribute_tensor(
+            torch.full(src.shape, bound, dtype=src_dtype, device=self.device_type),
+            src.device_mesh,
+            [Replicate()] * mesh_ndim,
+        )
+        dst = DTensor.from_local(
+            torch.zeros_like(src.to_local(), dtype=dst_dtype),
+            src.device_mesh,
+            src.placements,
+            shape=src.shape,
+            stride=src.stride(),
+        )
+        expected = op(src.full_tensor(), other.full_tensor()).to(dst_dtype)
+        original = src.to_local().clone()
+        comm_mode = CommDebugMode()
+        with comm_mode:
+            result = op(src, other, out=dst)
+        self.assertIs(result, dst)
+        self.assertEqual(dst.placements, src.placements)
+        self.assertEqual(dst.full_tensor(), expected)
+        self.assertEqual(comm_mode.get_total_counts(), int(expect_reduce))
+        self.assertEqual(src.to_local(), original)
+
+    @with_comms
+    @parametrize("reduce_op", ["max", "min"])
+    @parametrize("mesh_ndim", [1, 2])
+    @parametrize("op_name", ["copy_", "copy_to"])
+    @parametrize(
+        "src_dtype,dst_dtype,values,expect_reduce",
+        [
+            (torch.int32, torch.int8, [125, 130], True),
+            (torch.int8, torch.bool, [-1, 0], True),
+            (torch.float32, torch.int32, [-1.0, 1e20], True),
+            (torch.float32, torch.bool, [-1.0, 0.0], True),
+            (torch.int32, torch.int32, [125, 130], False),
+            (torch.uint8, torch.int32, [125, 130], False),
+            (torch.int32, torch.int64, [125, 130], False),
+        ],
+    )
+    def test_copy_partial_dtype_cast(
+        self, reduce_op, mesh_ndim, op_name, src_dtype, dst_dtype, values, expect_reduce
+    ):
+        src = self._partial_input(values, src_dtype, reduce_op, mesh_ndim)
+        dst = DTensor.from_local(
+            torch.zeros_like(src.to_local(), dtype=dst_dtype),
+            src.device_mesh,
+            src.placements,
+            shape=src.shape,
+            stride=src.stride(),
+        )
+        expected = src.full_tensor().to(dst_dtype)
+        original = src.to_local().clone()
+        comm_mode = CommDebugMode()
+        with comm_mode:
+            result = (
+                dst.copy_(src)
+                if op_name == "copy_"
+                else torch.ops.prims.copy_to.default(dst, src)
+            )
+        if op_name == "copy_":
+            self.assertIs(result, dst)
+        self.assertEqual(result.placements, src.placements)
+        self.assertEqual(dst.placements, src.placements)
+        self.assertEqual(dst.full_tensor(), expected)
+        self.assertEqual(comm_mode.get_total_counts(), int(expect_reduce))
+        self.assertEqual(src.to_local(), original)
+
+
+instantiate_parametrized_tests(DistPartialWriteTest)
+DistPartialWriteTestWithLocalTensor = create_local_tensor_test_class(
+    DistPartialWriteTest, base_class=LocalDTensorContinuousTestBase
+)
 
 
 if __name__ == "__main__":
