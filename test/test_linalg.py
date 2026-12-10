@@ -12596,6 +12596,17 @@ class TestLinalgCpuOnly(_TestLinalgMixin, TestCase):
         y = torch.linalg.eigh(t)
         self.assertEqual(y.eigenvalues.shape, (3000,))
 
+    @skipCPUIfNoLapack
+    @dtypes(torch.float, torch.cfloat)
+    def test_eigh_workspace_too_large_error(self, device, dtype):
+        # For n > ~32767 the LAPACK workspace for eigh does not fit in a 32-bit int,
+        # see https://github.com/pytorch/pytorch/issues/92141
+        # Use an expanded 0-dim tensor so that no n x n memory is allocated.
+        n = 33000
+        t = torch.zeros((), device=device, dtype=dtype).expand(n, n)
+        with self.assertRaisesRegex(RuntimeError, "too large for the CPU LAPACK backend.*eigvalsh"):
+            torch.linalg.eigh(t)
+
     def test_norm_complexhalf(self, device):
         def gen_error_message(input_size, ord, keepdim, dim=None):
             return f"complex norm failed for input size {input_size}, ord={ord}, keepdim={keepdim}, dim={dim}"
