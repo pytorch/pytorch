@@ -8355,14 +8355,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 config.incremental_autotune_max_dispatches
             )
 
-        if (
-            config.max_autotune
-            and not config.deterministic
-            and not config.batch_invariant
-            and not torch.are_deterministic_algorithms_enabled()
-        ):
-            inductor_meta["large_output_outer_plan"] = True
-
         if config.write_are_deterministic_algorithms_enabled:
             inductor_meta["are_deterministic_algorithms_enabled"] = (
                 torch.are_deterministic_algorithms_enabled()

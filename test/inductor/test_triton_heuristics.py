@@ -45,10 +45,10 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    _match_target_block_product,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
-from torch._inductor.ir import Reduction
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -882,120 +882,43 @@ class TestTritonHeuristics(TestCase):
             {"XBLOCK": 128, "YBLOCK": 8, "R0_BLOCK": 32},
         )
 
-    @skipIfRocm
-    def test_blackwell_outer_no_split_max_autotune_config(self):
-        expected = (64, 128, 16)
-
-        def config_set(*, meta, x=16384, r=8192, major=10):
-            result = _reduction_configs(
-                size_hints={"x": x, "r0_": r},
-                inductor_meta=meta,
-                triton_meta={"device": self._fake_cuda_device_properties(major=major)},
-            )
-            return {
-                (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps) for c in result
-            }
-
-        outer_meta = {
-            "max_autotune": True,
-            "reduction_hint": ReductionHint.OUTER_NO_SPLIT,
-        }
-        self.assertIn(expected, config_set(meta=outer_meta))
-        self.assertNotIn(
-            expected,
-            config_set(
-                meta={"max_autotune": True, "reduction_hint": ReductionHint.DEFAULT}
+    def test_tiled_outer_reduction_grows_r0_block_once_coalesced(self):
+        # Scores of (x * y * rsqrt(s)).sum(0) on bf16 [5247, 96, 128]: the
+        # outer reduction dim scores 0, which used to pin R0_BLOCK at 4.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 128, "x": 128, "r0_": 8192},
+                {"y": 2014848, "x": 257998848, "r0_": 0},
+                4096,
             ),
+            {"y": 1, "x": 32, "r0_": 128},
         )
-        self.assertNotIn(
-            expected,
-            config_set(
-                meta={
-                    "max_autotune_pointwise": True,
-                    "reduction_hint": ReductionHint.OUTER_NO_SPLIT,
-                }
+        # A reduction already coalesced along r keeps its blocks.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 64, "x": 64, "r0_": 4096}, {"y": 1, "x": 1, "r0_": 100}, 4096
             ),
-        )
-        self.assertNotIn(expected, config_set(meta=outer_meta, x=4096))
-        self.assertNotIn(expected, config_set(meta=outer_meta, r=1024))
-        self.assertNotIn(expected, config_set(meta=outer_meta, major=9))
-
-        no_autotune_outer = config_set(
-            meta={"reduction_hint": ReductionHint.OUTER_NO_SPLIT}
-        )
-        no_autotune_default = config_set(meta={"reduction_hint": ReductionHint.DEFAULT})
-        self.assertEqual(no_autotune_outer, no_autotune_default)
-
-        # Runtime decorator callsites historically use False when no explicit
-        # reduction hint is supplied. Preserve that sentinel behavior.
-        self.assertTrue(
-            config_set(meta={"max_autotune": True, "reduction_hint": False})
+            {"y": 2, "x": 2, "r0_": 1024},
         )
 
-    def test_experimental_large_output_outer_split_factor(self):
-        split = Reduction._experimental_large_output_outer_split_factor
-        self.assertEqual(split(5247, 9472, 148), 56)
-        self.assertEqual(split(5247, 12288, 148), 40)
-        self.assertEqual(split(5247, 16384, 148), 32)
-        self.assertEqual(split(5247, 22528, 148), 16)
-        self.assertEqual(split(5247, 32768, 148), 16)
-        self.assertEqual(split(1023, 8192, 148), 1)
-        self.assertEqual(split(5247, 12288, 74), 16)
-        self.assertEqual(split(5247, 1 << 30, 148), 1)
+        # 2D (x, r) reductions don't use tiling scores, so they are unchanged.
+        def configs(ptr_dtype):
+            return [
+                c.kwargs
+                for c in _reduction_configs(
+                    size_hints={"x": 32768, "r0_": 8192},
+                    inductor_meta={
+                        "max_autotune": True,
+                        "reduction_hint": ReductionHint.OUTER,
+                    },
+                    triton_meta={
+                        "device": self._fake_cuda_device_properties(),
+                        "signature": {"in_ptr0": ptr_dtype},
+                    },
+                )
+            ]
 
-        should_use = Reduction._should_use_experimental_large_output_outer_plan
-        self.assertTrue(should_use(5247, 9472, 56))
-        self.assertTrue(should_use(5247, 12288, 40))
-        self.assertTrue(should_use(5247, 16384, 32))
-        self.assertTrue(should_use(5247, 22528, 16))
-        self.assertTrue(should_use(5247, 32768, 16))
-        self.assertTrue(should_use(6145, 12288, 40))
-        self.assertTrue(should_use(7169, 12288, 40))
-        self.assertTrue(should_use(8193, 12288, 40))
-        self.assertFalse(should_use(4096, 12288, 40))
-        self.assertFalse(should_use(5248, 12288, 40))
-        self.assertFalse(should_use(6144, 12288, 40))
-        self.assertFalse(should_use(1023, 12288, 40))
-        self.assertFalse(should_use(5247, 9471, 56))
-        self.assertFalse(should_use(5247, 9473, 56))
-        self.assertTrue(should_use(5247, 32896, 16))
-        self.assertTrue(should_use(5246, 12288, 40))
-
-        producer_profitable = (
-            Reduction._is_experimental_large_output_outer_producer_profitable
-        )
-        self.assertTrue(producer_profitable(12, 4, False))
-        self.assertTrue(producer_profitable(11, 3, True))
-        self.assertFalse(producer_profitable(7, 4, True))
-        self.assertFalse(producer_profitable(16, 3, False))
-
-    @skipIfRocm
-    def test_experimental_large_output_outer_config(self):
-        candidate = (128, 8, 1)
-
-        def config_set(
-            *, enabled=True, deterministic=False, max_autotune=True, major=10, r=256
-        ):
-            result = _reduction_configs(
-                size_hints={"x": 16384, "r0_": r},
-                inductor_meta={
-                    "max_autotune": max_autotune,
-                    "reduction_hint": ReductionHint.OUTER,
-                    "deterministic": deterministic,
-                    "large_output_outer_plan": enabled,
-                },
-                triton_meta={"device": self._fake_cuda_device_properties(major=major)},
-            )
-            return {
-                (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps) for c in result
-            }
-
-        self.assertIn(candidate, config_set())
-        self.assertNotIn(candidate, config_set(enabled=False))
-        self.assertNotIn(candidate, config_set(deterministic=True))
-        self.assertNotIn(candidate, config_set(max_autotune=False))
-        self.assertNotIn(candidate, config_set(major=9))
-        self.assertNotIn(candidate, config_set(r=64))
+        self.assertEqual(configs("*bf16"), configs("*fp32"))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
@@ -1217,6 +1140,113 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 12, 120), 2048)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 9, 95), 2048)
 
+    @skipIfRocm
+    def test_blackwell_inner_reduction_candidates(self):
+        device = self._fake_cuda_device_properties()._replace(major=10, cc=100)
+        triton_meta = {"device": device}
+
+        def config_values(
+            rnumel,
+            num_load,
+            num_reduction,
+            *,
+            xnumel=8192,
+            max_autotune=True,
+            autotune_hints=(),
+        ):
+            configs = _reduction_configs(
+                size_hints={"x": xnumel, "r0_": rnumel},
+                inductor_meta={
+                    "autotune_hints": set(autotune_hints),
+                    "max_autotune": max_autotune,
+                    "reduction_hint": ReductionHint.INNER,
+                    "num_load": num_load,
+                    "num_reduction": num_reduction,
+                },
+                triton_meta=triton_meta,
+            )
+            return {
+                (
+                    config.kwargs["XBLOCK"],
+                    config.kwargs["R0_BLOCK"],
+                    config.num_warps,
+                )
+                for config in configs
+            }
+
+        self.assertIn((1, 512, 4), config_values(2048, 13, 4))
+        self.assertIn((1, 2048, 8), config_values(32768, 7, 2))
+        self.assertIn((1, 2048, 8), config_values(32768, 3, 1))
+
+        self.assertEqual(
+            config_values(2048, 13, 4, max_autotune=False),
+            {(1, 512, 4)},
+        )
+        self.assertEqual(
+            config_values(32768, 7, 2, max_autotune=False),
+            {(1, 2048, 8)},
+        )
+        # The bounded addition does not apply to smaller output grids or to
+        # complex deeper reductions where the measured alternative regresses.
+        self.assertNotIn(
+            (1, 512, 4),
+            config_values(2048, 13, 4, xnumel=1024),
+        )
+        self.assertNotIn((1, 512, 4), config_values(4096, 13, 2))
+        self.assertNotIn((1, 512, 4), config_values(4096, 23, 6))
+        self.assertNotIn((1, 2048, 8), config_values(4096, 23, 6))
+        self.assertNotIn((1, 2048, 8), config_values(16384, 3, 1))
+        self.assertNotIn(
+            (1, 2048, 8),
+            config_values(
+                32768,
+                3,
+                1,
+                max_autotune=False,
+                autotune_hints={AutotuneHint.SCALAR_ACCUMULATORS},
+            ),
+        )
+
+    @skipIfRocm
+    def test_blackwell_huge_x_persistent_reduction_candidates(self):
+        device = self._fake_cuda_device_properties()._replace(major=10, cc=100)
+        triton_meta = {"device": device}
+
+        def config_values(
+            num_load,
+            num_store,
+            num_reduction,
+            *,
+            xnumel=1048576,
+            rnumel=128,
+            max_autotune=True,
+        ):
+            configs = _persistent_reduction_configs(
+                size_hints={"x": xnumel, "r0_": rnumel},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta={
+                    "max_autotune": max_autotune,
+                    "num_load": num_load,
+                    "num_store": num_store,
+                    "num_reduction": num_reduction,
+                },
+                triton_meta=triton_meta,
+            )
+            return {(config.kwargs["XBLOCK"], config.num_warps) for config in configs}
+
+        self.assertIn((1, 1), config_values(18, 22, 11))
+        self.assertIn((4, 8), config_values(13, 2, 1))
+        self.assertIn((8, 4), config_values(2, 2, 2))
+
+        # Preserve the ordinary family outside the measured huge-grid bodies.
+        self.assertNotIn((1, 1), config_values(18, 22, 11, xnumel=131072))
+        self.assertNotIn((4, 8), config_values(13, 2, 1, rnumel=256))
+        self.assertNotIn((1, 1), config_values(18, 22, 11, max_autotune=False))
+        self.assertNotIn((4, 8), config_values(13, 2, 1, max_autotune=False))
+        self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
+        self.assertNotIn((1, 1), config_values(14, 3, 4))
+        self.assertNotIn((4, 8), config_values(14, 3, 4))
+
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
             pass
@@ -1243,13 +1273,13 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(cfg.kwargs["R0_BLOCK"], 512)
 
     @staticmethod
-    def _fake_cuda_device_properties(major=8):
+    def _fake_cuda_device_properties():
         return DeviceProperties(
             type="cuda",
             index=0,
             multi_processor_count=1,
-            cc=major * 10,
-            major=major,
+            cc=80,
+            major=8,
             regs_per_multiprocessor=65536,
             max_threads_per_multi_processor=2048,
             max_threads_per_block=1024,
