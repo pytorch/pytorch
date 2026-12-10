@@ -4027,7 +4027,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return key in self.value.__dict__
 
     def get_source_by_walking_mro(
-        self, tx: "InstructionTranslatorBase", name: str
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        recompile_hint: str | None = None,
     ) -> DictGetItemSource:
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
@@ -4051,7 +4054,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                         functools.partial(
                             GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr=name
                         )
-                    )
+                    ),
+                    recompile_hint=recompile_hint,
                 )
 
             out_source = mro_attr_source(tx, type(self.value), self.cls_source, name)
