@@ -15459,10 +15459,6 @@ op_db: list[OpInfo] = [
                         DecorateInfo(unittest.expectedFailure,
                                      'TestBinaryUfuncsDevice',
                                      'test_type_promotion'),
-                        # PyTorch's heaviside does not appear to propagate NaNs
-                        DecorateInfo(unittest.skip("Skipped!"),
-                                     'TestBinaryUfuncsDevice',
-                                     'test_reference_numerics_extremal_values'),
                     )),
     BinaryUfuncInfo('lcm',
                     ref=np.lcm,
@@ -25693,12 +25689,6 @@ python_ref_db = [
         "_refs.heaviside",
         torch_opinfo_name="heaviside",
         supports_rhs_python_scalar=False,
-        skips=(
-            # PyTorch's heaviside does not appear to propagate NaNs
-            DecorateInfo(unittest.skip("Skipped!"),
-                         'TestBinaryUfuncsDevice',
-                         'test_reference_numerics_extremal_values'),
-        ),
     ),
     ElementwiseBinaryPythonRefInfo(
         "_refs.hypot",
