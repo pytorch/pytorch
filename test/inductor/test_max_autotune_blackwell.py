@@ -753,11 +753,10 @@ class TestMaxAutotuneBlackwell(TestCase):
                 kernel, "in_ptr0", indexing, torch.float32
             )
 
-        with config.patch("triton.enable_host_side_tma", True):
-            self.assertTrue(materializable([1024], can_lift=True))
-            # The launcher can't resolve s0, so a template epilogue access with
-            # a dynamic dim must keep its in-kernel descriptor.
-            self.assertFalse(materializable([s0], can_lift=True))
+        self.assertTrue(materializable([1024], can_lift=True))
+        # The launcher can't resolve s0, so a template epilogue access with
+        # a dynamic dim must keep its in-kernel descriptor.
+        self.assertFalse(materializable([s0], can_lift=True))
 
     def test_host_tma_never_clones_misaligned_output(self):
         from torch._inductor.runtime.triton_heuristics import _host_tma_aligned

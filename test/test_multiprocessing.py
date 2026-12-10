@@ -1048,15 +1048,6 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
 
         tensors = []
         try:
-            if expandable and IS_LINUX:
-                # Expandable-segments IPC imports the exporter's POSIX fds with
-                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods)
-                # may deny. Probe it up front so only a denied syscall skips the
-                # test and a real import failure still fails. fd 0 exists in the
-                # child; EBADF would still mean the permission check passed.
-                err = pidfd_getfd_errno(proc.pid, 0)
-                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
-                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             specs, ptr_delta = queue.get(timeout=30)
             handles = [s["storage_handle"] for s in specs]
             handle = handles[0]
@@ -1068,6 +1059,16 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                 handle_type = struct.unpack_from("=i", handle, 26)[0]
                 if os.environ.get("TEST_CONFIG") == "h100-fabric":
                     self.assertEqual(handle_type, 2)  # FABRIC_HANDLE
+                if IS_LINUX and handle_type != 2:
+                    # POSIX-fd handles are imported by duplicating the exporter's fds
+                    # with pidfd_getfd, which sandboxed containers (e.g. the GB300 CI
+                    # pods) may deny. Fabric handles never call it, so they are not
+                    # probed. Probe by errno so only a denied syscall skips the test
+                    # and a real import failure still fails. fd 0 exists in the
+                    # child; EBADF would still mean the permission check passed.
+                    err = pidfd_getfd_errno(proc.pid, 0)
+                    if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                        self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
                 struct.pack_into("=i", wrong_handle, 26, 0)  # UNSPECIFIED
                 with self.assertRaisesRegex(RuntimeError, "Unsupported.*IPC"):
                     mp.reductions.rebuild_cuda_tensor(
