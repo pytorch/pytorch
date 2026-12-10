@@ -18,6 +18,7 @@
 #if AT_CUDNN_ENABLED()
 
 #endif
+#include <ATen/TunableOpExecution.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/CachingHostAllocator.h>
 #include <ATen/cuda/Sleep.h>
@@ -1992,6 +1993,18 @@ PyObject* THCPModule_cuda_tunableop_enable(PyObject* _unused, PyObject* arg) {
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* THCPModule_cuda_tunableop_is_managed(
+    PyObject* /* self */,
+    PyObject* /* noarg */) {
+  HANDLE_TH_ERRORS
+  if (at::IsManagedTunableOp()) {
+    Py_RETURN_TRUE;
+  } else {
+    Py_RETURN_FALSE;
+  }
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* THCPModule_cuda_tunableop_is_enabled(
     PyObject* _unused,
     PyObject* noarg) {
@@ -2343,6 +2356,11 @@ PyObject* THCPModule_cuda_tunableop_read_file(
   PyObject* str = nullptr;
   bool success = false;
   if (!PyArg_ParseTuple(args, "|O", &str)) {
+  }
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE(
+        "torch.cuda.tunable.read_file has no effect on managed calls; "
+        "they use the table bound to each call.");
   }
   if (str) {
     TORCH_CHECK(
@@ -2757,6 +2775,10 @@ static struct PyMethodDef _THCPModule_methods[] = {
      nullptr},
     {"_cuda_tunableop_is_enabled",
      THCPModule_cuda_tunableop_is_enabled,
+     METH_NOARGS,
+     nullptr},
+    {"_cuda_tunableop_is_managed",
+     THCPModule_cuda_tunableop_is_managed,
      METH_NOARGS,
      nullptr},
     {"_cuda_tunableop_tuning_enable",
