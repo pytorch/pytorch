@@ -1602,15 +1602,20 @@ class ComboKernel(Kernel):
             sub_kernel_setup = self.codegen_static_numels_sub_kernel(
                 setup, sub_kernel, num
             )
-            sub_kernel.codegen_prologue(sub_kernel.body)
-            sub_kernel.codegen_body()
-            sub_kernel._filter_pdl(sub_kernel.body)
+            with V.set_kernel_handler(sub_kernel):
+                sub_kernel.codegen_prologue(sub_kernel.body)
+                sub_kernel.codegen_body()
+                sub_kernel._filter_pdl(sub_kernel.body)
+                # Resolve the stores now, while sub_kernel is the active kernel, so
+                # that its own removed buffers drop them, as for a single kernel.
+                resolved = IndentedBuffer()
+                resolved.splice(sub_kernel.body.getvalue())
             uniquify = (
                 []
                 if self.per_subkernel_blocks
                 else sub_kernel_setup.uniquify_block_sizes
             )
-            body = self.uniquify_block_sizes(sub_kernel.body, num, uniquify)
+            body = self.uniquify_block_sizes(resolved, num, uniquify)
             sub_kernel_codes.append(
                 SubKernelCode(
                     setup=setup,
