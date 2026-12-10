@@ -28,6 +28,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TEST_CUDA,
@@ -345,10 +346,57 @@ def _eager_and_localized(
 # ---------------------------------------------------------------------------
 
 
+@instantiate_parametrized_tests
 class TestLocalizeContract(TestCase):
     """The user-facing contract of torch.cuda.localize on an nn.Module."""
 
     hw_classification = HardwareClassification.CUDA
+
+    @_requires_green_contexts
+    @parametrize("fail_at", [0, 1])
+    def test_branch_failure_joins_queued_work(self, fail_at):
+        from torch.cuda._localized_tensor import _LocalizedTensor
+
+        m = nn.Linear(8, 8, bias=False, device="cuda")
+        x = torch.ones(2, 8, device="cuda")
+        copies = [torch.zeros_like(x), torch.zeros_like(x)]
+        visited = []
+
+        def failing_linear(input, weight, bias=None):
+            index = len(visited)
+            visited.append(index)
+            torch.cuda._sleep(20_000_000)
+            copies[index].copy_(input)
+            if index == fail_at:
+                raise RuntimeError("branch failed")
+            return F.linear(input, weight, bias)
+
+        dispatch = _LocalizedTensor._localized_dispatch
+
+        with torch.inference_mode():
+            torch.cuda.localize(m)
+            caller = torch.cuda.Stream()
+            caller.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(caller):
+                with (
+                    mock.patch.object(
+                        _LocalizedTensor,
+                        "_localized_dispatch",
+                        side_effect=lambda func, args, kwargs, meta: dispatch(
+                            failing_linear, args, kwargs, meta
+                        ),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "branch failed"),
+                ):
+                    m(x)
+                x.zero_()
+                observed = [copy.clone() for copy in copies]
+            caller.synchronize()
+
+        self.assertEqual(visited, list(range(fail_at + 1)))
+        for index, value in enumerate(observed):
+            expected = torch.ones_like(x) if index <= fail_at else torch.zeros_like(x)
+            self.assertEqual(value, expected)
 
     @_requires_green_contexts
     def test_localize_replaces_linear_weight_with_subclass(self):
