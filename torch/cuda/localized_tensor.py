@@ -493,9 +493,12 @@ class _LocalizedTensor(torch.Tensor):
                 )
             localized_halves[i] = list(v._halves)
 
+        with torch.cuda.device(primary._ctx.device):
+            _check_cuda_graph_capture()
+            caller_stream = torch.cuda.current_stream()
+
         # Mark non-localized inputs as ready on the calling stream so each
         # branch can wait on this event before reading them.
-        caller_stream = torch.cuda.current_stream(primary._ctx.device)
         primary._default_event.record(caller_stream)
 
         outputs: list[torch.Tensor] = []
@@ -533,6 +536,14 @@ class _LocalizedTensor(torch.Tensor):
         for stream in primary._streams:
             stream.wait_stream(caller_stream)
         return result
+
+
+def _check_cuda_graph_capture() -> None:
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "torch.cuda.localize does not support CUDA graph capture. "
+            "Localize modules and run localized forwards outside capture."
+        )
 
 
 def _localization_supported_or_warn(device: int) -> bool:
@@ -659,6 +670,8 @@ def localize(module: nn.Module) -> nn.Module:
         * **Single-threaded.** Localize and run modules on a given CUDA
           device from one host thread. Localized modules on the same device
           share memory pools that do not support concurrent allocator activity.
+        * **Eager only.** Localizing CUDA parameters or running a localized
+          forward during CUDA graph capture raises a :class:`RuntimeError`.
         * **Read-only parameters.** Finish all weight changes (loading
           checkpoints, initialization, dtype/device conversion) and all saving
           or copying *before* calling :func:`localize`. After localization:
@@ -804,6 +817,10 @@ def localize(module: nn.Module) -> nn.Module:
     # Validate every target before swapping any, so a rejected layer leaves the
     # module untouched.
     from torch.cuda.green_contexts import get_num_locality_domains
+
+    for device in {p.device for p in targets.values()}:
+        with torch.cuda.device(device):
+            _check_cuda_graph_capture()
 
     to_swap = []
     for p in targets.values():
