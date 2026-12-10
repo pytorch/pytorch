@@ -2833,7 +2833,11 @@ class TritonKernelOverrides(TritonOverrides):
         # NOTE: Cannot use shape=[] as it's not supported by triton-rocm
         # We could use shape=[1] instead but starting with the correct
         # ndim avoids extra `tt.expand_dim` ops appearing in the triton IR.
-        ndim = V.kernel.triton_tensor_ndim()
+        ndim = (
+            2
+            if V.kernel._use_xpu_native_matmul_2d_epilogue()
+            else V.kernel.triton_tensor_ndim()
+        )
         shape = [1] * ndim
         return cls._shaped_constant(value, dtype, shape=shape)
 
@@ -2880,7 +2884,45 @@ class TritonKernelOverrides(TritonOverrides):
             var.index_expr = V.graph.sizevars.remove_precomputed_replacements(
                 indexing.index
             )
+        if (
+            V.kernel._use_xpu_native_matmul_2d_epilogue()
+            and var.shape is not None
+            and len(var.shape) == 3
+            and str(var.shape[2]) == "1"
+        ):
+            shape_2d = tuple(var.shape[:2])
+            reshaped_expr = triton_reshape(str(var), list(var.shape), list(shape_2d))
+            var_2d = V.kernel.cse.generate(
+                V.kernel.compute,
+                reshaped_expr,
+                dtype=var.dtype,
+                bounds=var.bounds,
+                shape=shape_2d,
+            )
+            var_2d.mask_vars = var.mask_vars
+            var_2d.index_expr = var.index_expr
+            return var_2d
         return var
+
+    @classmethod
+    def indirect_indexing(cls, var, size, check=True, wrap_neg=True):
+        if (
+            V.kernel._use_xpu_native_matmul_2d_epilogue()
+            and isinstance(var, CSEVariable)
+            and var.shape is not None
+            and len(var.shape) == 2
+        ):
+            var_3d = V.kernel.cse.generate(
+                V.kernel.compute,
+                f"{var}[:, :, None]",
+                dtype=var.dtype,
+                bounds=var.bounds,
+                shape=(*var.shape, 1),
+            )
+            var_3d.mask_vars = var.mask_vars
+            var_3d.zero_in_autotune_block = var.zero_in_autotune_block
+            var = var_3d
+        return sympy_index_symbol(str(var))
 
     @classmethod
     def value_expr(cls, expr, dtype):
@@ -2961,7 +3003,23 @@ class TritonKernelOverrides(TritonOverrides):
 
         value = None if need_where else other
 
-        with V.kernel.mask_loads(mask, value=value) as new_mask:
+        load_mask = mask
+        if (
+            V.kernel._use_xpu_native_matmul_2d_epilogue()
+            and isinstance(mask, CSEVariable)
+            and mask.shape is not None
+            and len(mask.shape) == 2
+        ):
+            load_mask = V.kernel.cse.generate(
+                V.kernel.compute,
+                f"{mask}[:, :, None]",
+                dtype=mask.dtype,
+                bounds=mask.bounds,
+                shape=(*mask.shape, 1),
+            )
+            load_mask.mask_vars = mask.mask_vars
+
+        with V.kernel.mask_loads(load_mask, value=value) as new_mask:
             result = body()
 
         if need_where:
@@ -2976,7 +3034,25 @@ class TritonKernelOverrides(TritonOverrides):
                 dtype=result.dtype,
                 shape=result.shape,
             )
-            ret = ops.where(new_mask, result, other)
+            where_mask = new_mask
+            if (
+                isinstance(new_mask, CSEVariable)
+                and new_mask.shape is not None
+                and len(new_mask.shape) == 3
+                and str(new_mask.shape[2]) == "1"
+                and result.shape is not None
+                and len(result.shape) == 2
+            ):
+                shape_2d = tuple(new_mask.shape[:2])
+                where_mask = V.kernel.cse.generate(
+                    V.kernel.compute,
+                    triton_reshape(str(new_mask), list(new_mask.shape), list(shape_2d)),
+                    dtype=new_mask.dtype,
+                    bounds=new_mask.bounds,
+                    shape=shape_2d,
+                )
+                where_mask.mask_vars = new_mask.mask_vars
+            ret = ops.where(where_mask, result, other)
         else:
             ret = result
 
@@ -4048,6 +4124,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._native_matmul_desc_raw: dict[CSEVariable, CSEVariable] = {}
         self._native_matmul_zero_padded_loads: OrderedSet[CSEVariable] = OrderedSet()
         self._native_matmul_dot_acc: dict[CSEVariable, CSEVariable] = {}
+        self._has_xpu_native_matmul_2d_dot = False
+        self._disable_xpu_native_matmul_2d_dot = False
         self._emitted_xpu_mm_swizzle = False
         self.hint_override = hint_override
         # Set on mix-order split-size candidates: the benchmark module then also
@@ -4173,6 +4251,22 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def triton_tensor_ndim(self) -> int:
         return sum(int(tree.tensor_dim is not None) for tree in self.range_trees)
+
+    def _use_xpu_native_matmul_2d_epilogue(self) -> bool:
+        """Keep 2D XPU native_matmul post-dot epilogues in rank-2 [YBLOCK, XBLOCK].
+
+        Promoting the 2D dot accumulator to rank-3 [YBLOCK, XBLOCK, 1] and later
+        reshaping back to [YBLOCK, XBLOCK] for a 2D tensor-descriptor store forces
+        Triton-XPU onto 64-128 KB SLM staging. Keeping post-dot epilogue ops in
+        rank-2 avoids that reshape and keeps SLM usage at 0.
+        """
+        return (
+            self.is_native_matmul
+            and not self.inside_reduction
+            and self._has_xpu_native_matmul_2d_dot
+            and V.graph.get_current_device_or_throw().type == "xpu"
+            and len(self.dense_size_list()) == 3
+        )
 
     def indexing_size_str(self, i: int) -> str:
         sizes = ["None"] * self.triton_tensor_ndim()
@@ -5411,10 +5505,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ):
             val_dims = triton_shape_dims(value.shape)
             if indexing.stride_sorter.is_identity:
-                direct_xpu_store = len(val_dims) == len(indexing.final_shape) and all(
-                    v_dim == f_dim or (v_dim == "1" and f_dim == "Z0_BLOCK")
-                    for v_dim, f_dim in zip(
-                        val_dims, triton_shape_dims(indexing.final_shape)
+                direct_xpu_store = val_dims == triton_shape_dims(
+                    indexing.block_shape
+                ) or (
+                    len(val_dims) == len(indexing.final_shape)
+                    and all(
+                        v_dim == f_dim or (v_dim == "1" and f_dim == "Z0_BLOCK")
+                        for v_dim, f_dim in zip(
+                            val_dims, triton_shape_dims(indexing.final_shape)
+                        )
                     )
                 )
             elif indexing.sliced_base_offset is not None:
@@ -5433,6 +5532,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 casted, list(src_shape), list(indexing.block_shape)
             )
             return self.codegen_descriptor_store_line(block_ptr, indexing, reshaped)
+        if (
+            isinstance(value, CSEVariable)
+            and value.shape is not None
+            and len(value.shape) == 2
+            and len(indexing.final_shape) == 3
+        ):
+            value = f"{value}[:, :, None]"
         if pre_cast_xpu_desc:
             value = f"{value}.to({triton_store_type(store_dtype)})"
 
@@ -6242,10 +6348,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     line = desc_load_expr
                 else:
                     line = self.codegen_descriptor_load_line(block_descriptor, indexing)
+                    desc_target_shape = (
+                        indexing.final_shape[:-1]
+                        if (
+                            self._use_xpu_native_matmul_2d_epilogue()
+                            and len(indexing.final_shape) == 3
+                            and str(indexing.final_shape[2]) == "1"
+                        )
+                        else indexing.final_shape
+                    )
                     line, shape = indexing.codegen_broadcast_and_reshape(
                         line,
                         indexing.block_shape,
-                        indexing.final_shape,
+                        desc_target_shape,
                         allow_implicit=True,
                         for_store=False,
                     )
@@ -6306,10 +6421,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     f"expected TritonCSEVariable, got {type(raw_desc_var)}"
                 )
             raw_desc_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+            desc_target_shape = (
+                indexing.final_shape[:-1]
+                if (
+                    self._use_xpu_native_matmul_2d_epilogue()
+                    and len(indexing.final_shape) == 3
+                    and str(indexing.final_shape[2]) == "1"
+                )
+                else indexing.final_shape
+            )
             shaped_line, shape = indexing.codegen_broadcast_and_reshape(
                 str(raw_desc_var),
                 indexing.block_shape,
-                indexing.final_shape,
+                desc_target_shape,
                 allow_implicit=True,
                 for_store=False,
             )
@@ -6390,6 +6514,26 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         result_var.shape, indexing.mask_vars
                     ),
                 )
+
+        if (
+            self._use_xpu_native_matmul_2d_epilogue()
+            and result_var.shape is not None
+            and len(result_var.shape) == 3
+            and str(result_var.shape[2]) == "1"
+        ):
+            shape_2d = tuple(result_var.shape[:2])
+            reshaped_expr = triton_reshape(
+                str(result_var), list(result_var.shape), list(shape_2d)
+            )
+            orig_masks = result_var.mask_vars
+            result_var = self.cse.generate(
+                load_buffer, reshaped_expr, dtype=result_var.dtype, shape=shape_2d
+            )
+            if not isinstance(result_var, TritonCSEVariable):
+                raise AssertionError(
+                    f"expected TritonCSEVariable, got {type(result_var)}"
+                )
+            result_var.mask_vars = orig_masks
 
         # Only CSE values emitted outside the loop remain valid after it closes.
         if not self.inside_reduction or load_buffer is self.body:
@@ -6481,6 +6625,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             #
             # With broadcast:
             # tl.store(out_ptr0 + (tl.full([1, 1], 0, tl.int32).broadcast_to((XBLOCK,1)), tmp4, xmask)
+            store_value: str | CSEVariable = value
+            if (
+                isinstance(value, CSEVariable)
+                and value.shape is not None
+                and len(value.shape) == 2
+                and self.triton_tensor_ndim() == 3
+            ):
+                store_value = f"{value}[:, :, None]"
             indexing_str = indexing.index_str
             if is_sympy_integer_like(index):
                 if self.is_combo_kernel:
@@ -6489,25 +6641,43 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 elif value.shape is not None and not all(
                     str(x) == "1" for x in value.shape
                 ):
-                    value_shape = ", ".join(map(str, value.shape))
+                    bcast_dims = (
+                        (*value.shape, 1)
+                        if len(value.shape) == 2 and self.triton_tensor_ndim() == 3
+                        else value.shape
+                    )
+                    value_shape = ", ".join(map(str, bcast_dims))
                     indexing_str += f".broadcast_to({value_shape})"
             self._reject_if_template_host_tma(var)
             self._host_tma_non_materializable.add(var)
             self._discard_host_tma_descriptor(var)
-            line = f"tl.store({var} + ({indexing_str}), {value}, {indexing.mask_str})"
+            line = f"tl.store({var} + ({indexing_str}), {store_value}, {indexing.mask_str})"
         elif mode == "atomic_add":
             self.atomic_add_found = True
+            store_value = value
+            if (
+                isinstance(value, CSEVariable)
+                and value.shape is not None
+                and len(value.shape) == 2
+                and self.triton_tensor_ndim() == 3
+            ):
+                store_value = f"{value}[:, :, None]"
             indexing_str = indexing.index_str
             if (
                 is_sympy_integer_like(index)
                 and value.shape is not None
                 and not all(str(x) == "1" for x in value.shape)
             ):
-                value_shape = ", ".join(map(str, value.shape))
+                bcast_dims = (
+                    (*value.shape, 1)
+                    if len(value.shape) == 2 and self.triton_tensor_ndim() == 3
+                    else value.shape
+                )
+                value_shape = ", ".join(map(str, bcast_dims))
                 indexing_str += f".broadcast_to({value_shape})"
             # PyTorch bool accumulation has OR semantics.
             atomic_op = "atomic_or" if dtype == torch.bool else "atomic_add"
-            line = f"tl.{atomic_op}({var} + ({indexing_str}), {value}, {indexing.mask_str}, sem='relaxed')"
+            line = f"tl.{atomic_op}({var} + ({indexing_str}), {store_value}, {indexing.mask_str}, sem='relaxed')"
         else:
             raise NotImplementedError(f"store mode={mode}")
 
@@ -6876,6 +7046,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if is_bmm:
                     result = f"{value}[None,:,:,None]"  # (Y,X) to (Z=1,Y,X,R=1)
                     shape = [1, *value.shape, 1]
+                elif (
+                    self.is_native_matmul
+                    and not self._disable_xpu_native_matmul_2d_dot
+                    and V.graph.get_current_device_or_throw().type == "xpu"
+                    and len(self.dense_size_list()) == 3
+                    and not self.cooperative_reduction
+                ):
+                    # Keep 2D [YBLOCK, XBLOCK] on XPU so post-dot epilogues
+                    # avoid 3D -> tl.reshape -> 2D SLM staging in descriptor stores.
+                    self._has_xpu_native_matmul_2d_dot = True
+                    result = str(value)
+                    shape = list(value.shape)
                 else:
                     result = f"{value}[:,:,None]"  # (Y,X) to (Y,X,R=1)
                     shape = [*value.shape, 1]
@@ -6909,7 +7091,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if reduction_type == "dot" and result_type is None:
                 self._native_matmul_dot_acc[result_var] = value
             # pyrefly: ignore [bad-assignment]
-            value, _, _ = final_reduction(buffer, value, result_type)
+            value, _, shape = final_reduction(buffer, value, result_type)
+            if reduction_type == "dot":
+                result_var.shape = tuple(shape)
             buffer.splice(f"{result_var} = {value}")
 
         def final_argreduce(
@@ -7822,19 +8006,32 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if not isinstance(indexing, IndexingOptions):
                 raise AssertionError(f"expected IndexingOptions, got {type(indexing)}")
 
+            store_value: str | CSEVariable = value
+            if (
+                isinstance(value, CSEVariable)
+                and value.shape is not None
+                and len(value.shape) == 2
+                and self.triton_tensor_ndim() == 3
+            ):
+                store_value = f"{value}[:, :, None]"
             indexing_str = indexing.index_str
             if (
                 is_sympy_integer_like(index)
                 and value.shape is not None
                 and not all(str(x) == "1" for x in value.shape)
             ):
-                value_shape = ", ".join(map(str, value.shape))
+                bcast_dims = (
+                    (*value.shape, 1)
+                    if len(value.shape) == 2 and self.triton_tensor_ndim() == 3
+                    else value.shape
+                )
+                value_shape = ", ".join(map(str, bcast_dims))
                 indexing_str += f".broadcast_to({value_shape})"
 
             self.post_loop_store.writeline(
                 DeferredLine(
                     name,
-                    f"tl.store({var} + ({indexing_str}), {value}, {indexing.mask_str})",
+                    f"tl.store({var} + ({indexing_str}), {store_value}, {indexing.mask_str})",
                 )
             )
 

@@ -3364,6 +3364,14 @@ class SIMDScheduling(BaseScheduling):
                     why("invalid loop order and tiling for native matmul")
                     return False
 
+                if (
+                    node2.is_native_matmul()
+                    and node1.get_device().type == "xpu"
+                    and V.graph.sizevars.statically_known_gt(rnumel1, 256)
+                ):
+                    why("avoid large multi-native-matmul horizontal fusion on xpu")
+                    return False
+
                 # The dots of a kernel share its (z, y, x) tiles, so they need equal
                 # [B, M, N] ranges. An mm [40, 136] and a bmm [2, 20, 136] have
                 # compatible loops, but the bmm's mat2 index then depends on y // 20.
@@ -4934,6 +4942,12 @@ class SIMDScheduling(BaseScheduling):
             name for sn in outer_nodes for name in sn.get_buffer_names()
         )
         kernel.min_xblock = n
+        # Row-reduction epilogues reduce the dot output along axis=1 after
+        # _NativeMatmulRowLoadHandler reshapes [YBLOCK, XBLOCK, 1] -> [YBLOCK, XBLOCK].
+        # Keep the 3D->2D reshape on XPU so the row reduction does not operate
+        # directly on a dpas MMA layout.
+        if hasattr(kernel, "_disable_xpu_native_matmul_2d_dot"):
+            kernel._disable_xpu_native_matmul_2d_dot = True
         with kernel:
             self._codegen_node_schedule_body(outer_schedule, kernel)
             kernel.codegen_body()
