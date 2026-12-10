@@ -562,6 +562,23 @@ _HOOK_REGISTRARS = {
 }
 
 
+class MroAbsentBase:
+    def __getattr__(self, name):
+        return 1.0
+
+
+class MroAbsentA(MroAbsentBase):
+    pass
+
+
+class MroAbsentB(MroAbsentBase):
+    pass
+
+
+class MroAbsentOther:
+    foo = 2.0
+
+
 class RaisesOnCompare:
     # Hashes into "foo"'s slot, so a guard's PyDict_Contains(d, "foo") has to
     # compare against this key; the raise leaves the exception set, which CPython
@@ -1621,6 +1638,38 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
                 compiled_fn = torch.compiler.load_compiled_function(f)
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
+
+    def test_aot_compile_mro_absence_guards_survive_load(self):
+        def fn(x, a, b):
+            return x + a.foo + b.foo
+
+        x, a, b = torch.randn(3), MroAbsentA(), MroAbsentB()
+        compiled = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+            ((x, a, b), {})
+        )
+        compiled.save_compiled_function(self.path())
+        torch._dynamo.reset()
+        with open(self.path(), "rb") as f:
+            loaded = torch.compiler.load_compiled_function(f)
+        self.assertEqual(loaded(x, a, b), fn(x, a, b))
+
+        def assert_miss():
+            with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
+                loaded(x, a, b)
+
+        for klass in (MroAbsentBase, MroAbsentB):
+            klass.foo = 5.0
+            try:
+                assert_miss()
+            finally:
+                del klass.foo
+        for klass in (MroAbsentA, MroAbsentB):
+            klass.__bases__ = (MroAbsentOther,)
+            try:
+                assert_miss()
+            finally:
+                klass.__bases__ = (MroAbsentBase,)
+        self.assertEqual(loaded(x, a, b), fn(x, a, b))
 
     def test_aot_compile_reloads_a_runtime_env_helper_faithfully(self):
         # A nested helper the compiled function closes over travels in the

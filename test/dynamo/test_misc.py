@@ -7943,7 +7943,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(len(sub_of_foo_subclass_var_optim), 1)
         self.assertEqual(sub_of_foo_subclass_var_optim, sub_of_foo_subclass_var_reg)
 
-    def test_mro_absence_guard_shared_base_installed_once(self):
+    def test_mro_absence_guard_one_per_class(self):
         class Base:
             def __getattr__(self, name):
                 return 1.0
@@ -7961,11 +7961,33 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend="eager")
         self.assertEqual(opt_fn(x, A(), B()), fn(x, A(), B()))
         guards = str(_debug_get_cache_entry_list(fn)[0].guard_manager)
-        self.assertEqual(guards.count("not ___dict_contains('foo'"), 6)
-        self.assertEqual(guards.count("MRO_IDENTITY"), 2)
+        self.assertEqual(guards.count("___mro_absent("), 2)
+        self.assertEqual(guards.count("___mro_absent(type(L['a']), 'foo', 3)"), 1)
+        self.assertNotIn("TypeMROGuardAccessor", guards)
 
-        B.__bases__ = (type("Other", (), {"foo": 5.0}),)
-        self.assertEqual(opt_fn(x, A(), B()), fn(x, A(), B()))
+    @parametrize("reassigned", ("A", "B"))
+    def test_mro_absence_guard_shared_base_bases_reassignment(self, reassigned):
+        class Base:
+            def __getattr__(self, name):
+                return 1.0
+
+        class A(Base):
+            pass
+
+        class B(Base):
+            pass
+
+        def fn(x, a, b):
+            return x + a.foo + 10 * b.foo
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts)
+        x = torch.zeros(1)
+        a, b = A(), B()
+        self.assertEqual(opt_fn(x, a, b), fn(x, a, b))
+        {"A": A, "B": B}[reassigned].__bases__ = (type("Other", (), {"foo": 5.0}),)
+        self.assertEqual(opt_fn(x, a, b), fn(x, a, b))
+        self.assertEqual(cnts.frame_count, 2)
 
     def test_mro_absence_guard_shared_base_survives_guard_filter(self):
         class Base:

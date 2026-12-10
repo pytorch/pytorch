@@ -68,7 +68,6 @@ from torch._guards import (
     CompileContext,
     CompileId,
     GlobalContextCheckpointState,
-    Guard,
     Source,
     tracing,
     TracingContext,
@@ -901,19 +900,13 @@ class OutputGraph(OutputGraphCommon):
         # different sources point to the same object, we also don't want it to
         # go through the side effects cache because even though these objects
         # are same, we don't want OBJECT_ALIASING guards on them. For these
-        # objects, we have DICT_CONTAINS absent guards on the mro walk, so there
+        # objects, we have MRO_ABSENT guards on the mro walk, so there
         # is no need of the OBJECT_ALIASING guards.
         # Keyed on the owner rather than the descriptor: one descriptor object
         # can sit in several unrelated classes, and a source through one of
         # them does not notice the attribute being reassigned on another.
         self.mro_source_cache: dict[tuple[int, str], DictGetItemSource] = {}
-        # Tracks (id(klass), mro_index, attr_name) for the DICT_NOT_CONTAINS
-        # absent guards installed while walking klass.__mro__. Keyed on the
-        # walked class rather than the entry: the caller's guards pin klass but
-        # not its MRO, so a base shared by two classes needs a guard through
-        # each, since either can reassign __bases__.
-        self.guarded_mro_absent_keys: set[tuple[int, int, str]] = set()
-        self.shared_mro_absent_guards: list[tuple[Guard, Source, int, str, int]] = []
+        self.guarded_mro_absent_keys: set[tuple[int, str, int]] = set()
         # Cache for inspect.signature results: function -> VariableTracker
         self.signature_cache: dict[Any, VariableTracker] = {}
         self.unique_var_id = itertools.count()

@@ -1002,6 +1002,13 @@ def uninteresting_files() -> set[str]:
 _CLOSURE_VARS: dict[str, object] | None = None
 
 
+def _mro_absent(cls: object, key: str, stop: int) -> bool:
+    if not isinstance(cls, type):
+        return False
+    mro = get_type_mro_no_user_code(cls)
+    return len(mro) >= stop and all(key not in vars(c) for c in mro[:stop])
+
+
 def _get_closure_vars() -> dict[str, object]:
     global _CLOSURE_VARS
     if _CLOSURE_VARS is None:
@@ -1012,6 +1019,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
+            "___mro_absent": _mro_absent,
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
             "___normalize_count_iter": normalize_count_iter,
@@ -3495,26 +3503,29 @@ class GuardBuilder(GuardBuilderBase):
         return self.ID_MATCH(guard)
 
     @register_guard_check_spec(
-        get_metadata_fn=lambda guard, value: tuple(
-            map(id, get_type_mro_no_user_code(value))
-        )[: _guard_create_fn_keyword(guard, "prefix")],
-        eval_fn=lambda value, metadata: isinstance(value, type)
-        and tuple(map(id, get_type_mro_no_user_code(value)))[: len(metadata)]
-        == metadata,
+        get_metadata_fn=lambda guard, value: (
+            _guard_create_fn_keyword(guard, "key"),
+            _guard_create_fn_keyword(guard, "stop"),
+        ),
+        eval_fn=lambda value, metadata: _mro_absent(value, *metadata),
     )
-    def MRO_IDENTITY(self, guard: Guard, prefix: int) -> None:
-        val = self.get(guard)
-        if not isinstance(val, type):
-            raise AssertionError(f"MRO_IDENTITY needs a class, got {type(val)}")
+    def MRO_ABSENT(self, guard: Guard, key: str, stop: int) -> None:
         ref = self.arg_ref(guard)
-        mro = get_type_mro_no_user_code(val)[:prefix]
-        mro_ids = [id(cls) for cls in mro]
-        names = ", ".join(_safe_type_repr(cls) for cls in mro)
-        code = f"{ref}.__mro__[:{prefix}] is ({names})"
-        self._set_guard_export_info(guard, [code], provided_func_name="MRO_IDENTITY")
-        self.get_guard_manager(guard).add_mro_identity_guard(
-            mro_ids, get_verbose_code_parts(code, guard), guard.user_stack
+        code = f"___mro_absent({ref}, {key!r}, {stop})"
+        if code in self.already_added_code_parts:
+            return
+        self._set_guard_export_info(guard, [code])
+        reason = (
+            f"{key!r} must stay out of the __dict__ of {ref}.__mro__[:{stop}]; "
+            "Dynamo specialized the attribute lookup on it being absent."
         )
+        self.get_guard_manager(guard).add_mro_absent_guard(
+            key,
+            stop,
+            get_verbose_code_parts(code, guard, recompile_hint=reason),
+            guard.user_stack,
+        )
+        self.already_added_code_parts.add(code)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
@@ -6103,35 +6114,6 @@ def pickle_guards_state(
     return buf.getvalue()
 
 
-def dedup_shared_mro_absent_guards(
-    sorted_guards: list[Guard],
-    shared: list[tuple[Guard, Source, int, str, int]],
-) -> list[Guard]:
-    kept = {id(g) for g in sorted_guards if not g.is_specialized_nn_module()}
-    owners: dict[tuple[int, str], tuple[str, int]] = {}
-    redundant: set[int] = set()
-    prefixes: dict[str, tuple[Source, int]] = {}
-    for guard, klass_source, entry_id, name, idx in shared:
-        if id(guard) not in kept or klass_source.is_specialized_nn_module():
-            continue
-        source_name = klass_source.name
-        prefixes.setdefault(source_name, (klass_source, 0))
-        owner, owner_idx = owners.setdefault((entry_id, name), (source_name, idx))
-        if owner == source_name:
-            continue
-        redundant.add(id(guard))
-        for key, prefix in ((source_name, idx + 1), (owner, owner_idx + 1)):
-            source, old = prefixes[key]
-            prefixes[key] = (source, max(old, prefix))
-    pins = [
-        source.make_guard(functools.partial(GuardBuilder.MRO_IDENTITY, prefix=prefix))
-        for source, prefix in prefixes.values()
-        if prefix
-    ]
-    deduped = [guard for guard in sorted_guards if id(guard) not in redundant]
-    return deduped + pins
-
-
 # NB: Naively, you'd expect this to only be a function that produces
 # the callable that constitutes the guard.  However, there is some
 # delicate handling for invalidating this check function when the
@@ -6267,17 +6249,6 @@ class CheckFunctionManager:
                     for guard in sorted_guards
                 ]
 
-            from torch._dynamo.output_graph import OutputGraph
-
-            if (
-                not save_guards
-                and guard_filter_fn is None
-                and isinstance(output_graph, OutputGraph)
-            ):
-                sorted_guards = dedup_shared_mro_absent_guards(
-                    sorted_guards, output_graph.shared_mro_absent_guards
-                )
-
             # Redo the guards because filtering relies on the results from the last guard builder.
             builder, guard_manager = self.build_guards(
                 sorted_guards,
@@ -6401,7 +6372,6 @@ class CheckFunctionManager:
         "FUNCTION_MATCH",
         "CLASS_MATCH",
         "MODULE_MATCH",
-        "MRO_IDENTITY",
         "CLOSURE_MATCH",
         "WEAKREF_ALIVE",
     )

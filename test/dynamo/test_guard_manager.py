@@ -1358,6 +1358,29 @@ user_stack=None)
         self.assertFalse(guard({"b": 2, "c": 3}))
         self.assertTrue(guard({}))
 
+    def test_mro_absent_guard(self):
+        class Base:
+            pass
+
+        class A(Base):
+            pass
+
+        root = RootGuardManager()
+        guard = guards.MRO_ABSENT(root, "foo", 2, ["foo absent"], None)
+        self.assertTrue(guard(A))
+        self.assertFalse(guard(A()))
+        self.assertFalse(guards.MRO_ABSENT(root, "foo", 3, [""], None)(int))
+
+        Base.foo = 1
+        self.assertFalse(guard(A))
+        del Base.foo
+        A.__bases__ = (type("Other", (), {"foo": 1}),)
+        self.assertFalse(guard(A))
+        A.__bases__ = (Base,)
+        self.assertTrue(guard(A))
+        # object is past stop
+        self.assertTrue(guards.MRO_ABSENT(root, "__init__", 2, [""], None)(A))
+
     def test_dict_guard_manager(self):
         root = RootGuardManager()
 
@@ -2069,6 +2092,48 @@ class TagSafetyChecks(RecursiveDictTagTests):
         with install_guard_manager_testing_hook(hook):
             opt_fn(torch.randn(4, 4))
 
+    @torch._dynamo.config.patch(use_recursive_dict_tags_for_guards=True)
+    def test_nn_module_tag_safe_replays_mro_absent(self):
+        from torch._dynamo.testing import CompileCounter
+
+        class Base(torch.nn.Module):
+            pass
+
+        class Mod(Base):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.tensor(2.0))
+
+            def forward(self, x):
+                return x * self.scale
+
+        mod = Mod()
+
+        try:
+            from .utils import install_guard_manager_testing_hook
+        except ImportError:
+            from utils import install_guard_manager_testing_hook
+
+        def hook(guard_wrapper, f_locals, builder):
+            from torch._dynamo.source import LocalSource
+
+            mod_mgr = builder.get_guard_manager_from_source(LocalSource("mod"))
+            self.assertTrue(mod_mgr.is_tag_safe_root())
+
+        cnt = CompileCounter()
+        opt_fn = torch.compile(lambda x, mod: mod(x), backend=cnt, fullgraph=True)
+        x = torch.ones(2)
+        with install_guard_manager_testing_hook(hook):
+            # The first call records dict tags, the next ones hit the fast path
+            for _ in range(3):
+                self.assertEqual(opt_fn(x, mod), x * 2)
+        self.assertEqual(cnt.frame_count, 1)
+
+        # A class attribute wins over the Module.__getattr__ fallback
+        Base.scale = 7.0
+        self.assertEqual(opt_fn(x, mod), x * 7)
+        self.assertEqual(cnt.frame_count, 2)
+
     def test_nn_module_tag_safe_with_method_code_guard(self):
         # forward and helper get a __code__ guard via type(mod).__dict__; that
         # must not cost the module its tag-safe root.
@@ -2538,6 +2603,23 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(expected, "a")
         self.assertTrue(handler.eval_fn({"b": 1}, expected))
         self.assertFalse(handler.eval_fn({"a": 1}, expected))
+
+    def test_mro_absent(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        class A:
+            pass
+
+        guard = self._make_guard(
+            functools.partial(GuardBuilder.MRO_ABSENT, key="foo", stop=2)
+        )
+        handler = self._get_handler("MRO_ABSENT")
+        expected = handler.get_metadata_fn(guard, A)
+        self.assertEqual(expected, ("foo", 2))
+        self.assertTrue(handler.eval_fn(A, expected))
+        self.assertFalse(handler.eval_fn(A(), expected))
+        A.foo = 1
+        self.assertFalse(handler.eval_fn(A, expected))
 
     def test_not_present_in_generic_dict(self):
         from torch._dynamo.guards import GuardBuilder

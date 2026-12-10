@@ -17,6 +17,8 @@ class GlobalStateGuard:
 class LeafGuard:
     def verbose_code_parts(self) -> list[str]: ...
 
+class MRO_ABSENT(LeafGuard): ...
+
 class ORDERED_DICT_ORDER_MATCH(LeafGuard):
     def __init__(
         self,
@@ -307,9 +309,10 @@ class GuardManager:
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
-    def add_mro_identity_guard(
+    def add_mro_absent_guard(
         self,
-        mro_ids: list[int],
+        key: str,
+        stop: int,
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
