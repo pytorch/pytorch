@@ -170,3 +170,27 @@ TEST(AllocatorConfigTest, parse_config_entries) {
   EXPECT_THROW(
       setAllocatorSettings("roundup_power2_divisions:[64,2]"), c10::ValueError);
 }
+
+TEST(AllocatorConfigTest, string_only_hook) {
+  std::string seen;
+  // Restores the hook and the keys even if registration throws, so that later
+  // tests and repeats of this one see the original state.
+  struct Restore {
+    AcceleratorAllocatorConfig::ConfigParserHook hook =
+        AcceleratorAllocatorConfig::getConfigEntryParserHook();
+    ~Restore() {
+      AcceleratorAllocatorConfig::getMutableKeys().erase("string_only_mb");
+      AcceleratorAllocatorConfig::getConfigEntryParserHook() = std::move(hook);
+    }
+  } restore;
+  AcceleratorAllocatorConfig::registerDeviceConfigParserHook(
+      [&seen](const std::string& env) { seen = env; }, {"string_only_mb"});
+  setAllocatorSettings("string_only_mb:1");
+  EXPECT_EQ(seen, "string_only_mb:1");
+  AcceleratorAllocatorConfig::callDeviceConfigParserHook("string_only_mb:2");
+  EXPECT_EQ(seen, "string_only_mb:2");
+
+  AcceleratorAllocatorConfig::registerDeviceConfigParserHook(
+      std::function<void(const std::string&)>(), {});
+  EXPECT_FALSE(AcceleratorAllocatorConfig::getConfigEntryParserHook());
+}

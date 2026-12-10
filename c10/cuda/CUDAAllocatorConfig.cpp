@@ -27,102 +27,98 @@ bool CUDAAllocatorConfig::expandable_segments() {
 #endif
 }
 
-size_t CUDAAllocatorConfig::parseAllocatorConfig(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i,
-    bool& used_cudaMallocAsync) {
+bool CUDAAllocatorConfig::parseAllocatorConfig(const ConfigEntry& entry) {
   // Ease burden on ROCm users by allowing either cuda or hip tokens.
   // cuda token is broken up to prevent hipify matching it.
 #define PYTORCH_TOKEN1 \
   "cud"                \
   "aMallocAsync"
 #define PYTORCH_TOKEN2 "hipMallocAsync"
-  tokenizer.checkToken(++i, ":");
-  i++; // Move to the value after the colon
+  const auto& value = entry.value;
 #ifdef USE_ROCM
   TORCH_CHECK_VALUE(
-      ((tokenizer[i] == "native") || (tokenizer[i] == PYTORCH_TOKEN1) ||
-       (tokenizer[i] == PYTORCH_TOKEN2)),
+      ((value == "native") || (value == PYTORCH_TOKEN1) ||
+       (value == PYTORCH_TOKEN2)),
       "Unknown allocator backend, "
       "options are native, " PYTORCH_TOKEN1 ", and " PYTORCH_TOKEN2);
-  used_cudaMallocAsync =
-      (tokenizer[i] == PYTORCH_TOKEN1 || tokenizer[i] == PYTORCH_TOKEN2);
   TORCH_INTERNAL_ASSERT(
-      tokenizer[i] == get()->name() ||
-          (tokenizer[i] == PYTORCH_TOKEN1 && get()->name() == PYTORCH_TOKEN2),
+      value == get()->name() ||
+          (value == PYTORCH_TOKEN1 && get()->name() == PYTORCH_TOKEN2),
       "Allocator backend parsed at runtime != "
       "allocator backend parsed at load time, ",
-      tokenizer[i],
+      value,
       " != ",
       get()->name());
+  return value == PYTORCH_TOKEN1 || value == PYTORCH_TOKEN2;
 #else // USE_ROCM
   TORCH_CHECK_VALUE(
-      ((tokenizer[i] == "native") || (tokenizer[i] == PYTORCH_TOKEN1)),
+      ((value == "native") || (value == PYTORCH_TOKEN1)),
       "Unknown allocator backend, "
       "options are native and " PYTORCH_TOKEN1);
-  used_cudaMallocAsync = (tokenizer[i] == PYTORCH_TOKEN1);
   TORCH_INTERNAL_ASSERT(
-      tokenizer[i] == get()->name(),
+      value == get()->name(),
       "Allocator backend parsed at runtime != "
       "allocator backend parsed at load time, ",
-      tokenizer[i],
+      value,
       " != ",
       get()->name());
+  return value == PYTORCH_TOKEN1;
 #endif // USE_ROCM
-  return i;
+}
+
+const std::unordered_map<std::string, CUDAAllocatorConfig::EntryParser>&
+CUDAAllocatorConfig::entryParsers() {
+  using Self = CUDAAllocatorConfig;
+  // ROCm build's hipify step will change "cuda" to "hip", but for ease of use,
+  // accept both. We must break up the string to prevent hipify here.
+  static const std::unordered_map<std::string, EntryParser> parsers{
+      {"release_lock_on_c"
+       "udamalloc",
+       &Self::parseReleaseLockOnCudaMalloc},
+      {"release_lock_on_hipmalloc", &Self::parseReleaseLockOnCudaMalloc},
+      {"pinned_use_c"
+       "uda_host_register",
+       &Self::parsePinnedUseCudaHostRegister},
+      {"pinned_use_hip_host_register", &Self::parsePinnedUseCudaHostRegister},
+      {"pinned_num_register_threads", &Self::parsePinnedNumRegisterThreads},
+      {"pinned_reserve_segment_size_mb", &Self::parsePinnedReserveSegmentSize},
+      {"graph_capture_record_stream_reuse",
+       &Self::parseGraphCaptureRecordStreamReuse},
+      {"per_process_memory_fraction", &Self::parsePerProcessMemoryFraction},
+      {"pinned_free_catch_all", &Self::parsePinnedFreeCatchAll},
+      {"throw_on_cudamalloc_oom", &Self::parseThrowOnCudaMallocOom},
+      {"expandable_segments_reserve", &Self::parseExpandableSegmentsReserve},
+      {"expandable_segments_reserve_by_class",
+       &Self::parseExpandableSegmentsReserveByClass}};
+  return parsers;
+}
+
+const std::unordered_set<std::string>& CUDAAllocatorConfig::getKeys() {
+  static const std::unordered_set<std::string> keys = [] {
+    std::unordered_set<std::string> keys{"backend"};
+    for (const auto& [key, parser] : entryParsers()) {
+      keys.insert(key);
+    }
+    return keys;
+  }();
+  return keys;
 }
 
 void CUDAAllocatorConfig::parseArgs(const std::string& env) {
+  parseArgs(c10::CachingAllocator::parseConfigEntries(env));
+}
+
+void CUDAAllocatorConfig::parseArgs(const std::vector<ConfigEntry>& entries) {
   bool used_cudaMallocAsync = false;
   bool used_native_specific_option = false;
 
-  c10::CachingAllocator::ConfigTokenizer tokenizer(env);
-  for (size_t i = 0; i < tokenizer.size(); i++) {
-    const auto& key = tokenizer[i];
+  const auto& parsers = entryParsers();
+  for (const auto& entry : entries) {
+    const auto& key = entry.key;
     if (key == "backend") {
-      i = parseAllocatorConfig(tokenizer, i, used_cudaMallocAsync);
-    } else if (
-        // ROCm build's hipify step will change "cuda" to "hip", but for ease of
-        // use, accept both. We must break up the string to prevent hipify here.
-        key == "release_lock_on_hipmalloc" ||
-        key ==
-            "release_lock_on_c"
-            "udamalloc") {
-      used_native_specific_option = true;
-      tokenizer.checkToken(++i, ":");
-      m_release_lock_on_cudamalloc = tokenizer.toBool(++i);
-    } else if (
-        // ROCm build's hipify step will change "cuda" to "hip", but for ease of
-        // use, accept both. We must break up the string to prevent hipify here.
-        key == "pinned_use_hip_host_register" ||
-        key ==
-            "pinned_use_c"
-            "uda_host_register") {
-      i = parsePinnedUseCudaHostRegister(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "pinned_num_register_threads") {
-      i = parsePinnedNumRegisterThreads(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "pinned_reserve_segment_size_mb") {
-      i = parsePinnedReserveSegmentSize(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "graph_capture_record_stream_reuse") {
-      i = parseGraphCaptureRecordStreamReuse(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "per_process_memory_fraction") {
-      i = parsePerProcessMemoryFraction(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "pinned_free_catch_all") {
-      i = parsePinnedFreeCatchAll(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "throw_on_cudamalloc_oom") {
-      i = parseThrowOnCudaMallocOom(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "expandable_segments_reserve") {
-      i = parseExpandableSegmentsReserve(tokenizer, i);
-      used_native_specific_option = true;
-    } else if (key == "expandable_segments_reserve_by_class") {
-      i = parseExpandableSegmentsReserveByClass(tokenizer, i);
+      used_cudaMallocAsync = parseAllocatorConfig(entry);
+    } else if (auto it = parsers.find(key); it != parsers.end()) {
+      (this->*it->second)(entry);
       used_native_specific_option = true;
     } else {
       const auto& keys =
@@ -132,12 +128,6 @@ void CUDAAllocatorConfig::parseArgs(const std::string& env) {
           "Unrecognized key '",
           key,
           "' in CUDA allocator config.");
-      // Skip the key and its value
-      i = tokenizer.skipKey(i);
-    }
-
-    if (i + 1 < tokenizer.size()) {
-      tokenizer.checkToken(++i, ",");
     }
   }
 
@@ -148,39 +138,33 @@ void CUDAAllocatorConfig::parseArgs(const std::string& env) {
   }
 }
 
-size_t CUDAAllocatorConfig::parsePinnedUseCudaHostRegister(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  m_pinned_use_cuda_host_register = tokenizer.toBool(++i);
-  return i;
+void CUDAAllocatorConfig::parseReleaseLockOnCudaMalloc(
+    const ConfigEntry& entry) {
+  m_release_lock_on_cudamalloc = entry.toBool();
 }
 
-size_t CUDAAllocatorConfig::parseGraphCaptureRecordStreamReuse(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  m_graph_capture_record_stream_reuse = tokenizer.toBool(++i);
-  return i;
+void CUDAAllocatorConfig::parsePinnedUseCudaHostRegister(
+    const ConfigEntry& entry) {
+  m_pinned_use_cuda_host_register = entry.toBool();
 }
 
-size_t CUDAAllocatorConfig::parsePerProcessMemoryFraction(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  double val_env = tokenizer.toDouble(++i);
+void CUDAAllocatorConfig::parseGraphCaptureRecordStreamReuse(
+    const ConfigEntry& entry) {
+  m_graph_capture_record_stream_reuse = entry.toBool();
+}
+
+void CUDAAllocatorConfig::parsePerProcessMemoryFraction(
+    const ConfigEntry& entry) {
+  double val_env = entry.toDouble();
   TORCH_CHECK_VALUE(
       val_env >= 0.0 && val_env <= 1.0,
       "per_process_memory_fraction is invalid, set it in [0.0, 1.0]");
   m_per_process_memory_fraction = val_env;
-  return i;
 }
 
-size_t CUDAAllocatorConfig::parsePinnedNumRegisterThreads(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  size_t val2 = tokenizer.toSizeT(++i);
+void CUDAAllocatorConfig::parsePinnedNumRegisterThreads(
+    const ConfigEntry& entry) {
+  size_t val2 = entry.toSizeT();
   TORCH_CHECK_VALUE(
       std::has_single_bit(val2),
       "Number of register threads has to be power of 2, got ",
@@ -193,37 +177,25 @@ size_t CUDAAllocatorConfig::parsePinnedNumRegisterThreads(
       ", got ",
       val2);
   m_pinned_num_register_threads = val2;
-  return i;
 }
 
-size_t CUDAAllocatorConfig::parsePinnedReserveSegmentSize(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  size_t val2 = tokenizer.toSizeT(++i);
+void CUDAAllocatorConfig::parsePinnedReserveSegmentSize(
+    const ConfigEntry& entry) {
+  size_t val2 = entry.toSizeT();
   TORCH_CHECK_VALUE(
       val2 > 0, "Pinned reserve segment size has to be greater than 0");
   m_pinned_reserve_segment_size_mb = val2;
-  return i;
 }
 
-size_t CUDAAllocatorConfig::parsePinnedFreeCatchAll(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  m_pinned_free_catch_all = tokenizer.toBool(++i);
-  return i;
+void CUDAAllocatorConfig::parsePinnedFreeCatchAll(const ConfigEntry& entry) {
+  m_pinned_free_catch_all = entry.toBool();
 }
 
-size_t CUDAAllocatorConfig::parseThrowOnCudaMallocOom(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  // Format: throw_on_cudamalloc_oom:true or throw_on_cudamalloc_oom:false
+void CUDAAllocatorConfig::parseThrowOnCudaMallocOom(const ConfigEntry& entry) {
+  // Format: throw_on_cudamalloc_oom:True or throw_on_cudamalloc_oom:False
   // When enabled, throws OOM error before calling cudaMalloc if the allocation
   // would likely fail due to insufficient memory.
-  tokenizer.checkToken(++i, ":");
-  m_throw_on_cudamalloc_oom = tokenizer.toBool(++i);
-  return i;
+  m_throw_on_cudamalloc_oom = entry.toBool();
 }
 
 std::optional<ExpandableSegmentReserveSpec> CUDAAllocatorConfig::
@@ -254,47 +226,41 @@ std::optional<ExpandableSegmentReserveSpec> CUDAAllocatorConfig::
   return ExpandableSegmentReserveSpec{/*is_fraction=*/!is_gib, value};
 }
 
-size_t CUDAAllocatorConfig::parseExpandableSegmentsReserve(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
+void CUDAAllocatorConfig::parseExpandableSegmentsReserve(
+    const ConfigEntry& entry) {
   // Bad value -> keep the default (leave m_expandable_segments_reserve_set
   // false so untagged streams stay on the historical reserve).
-  auto spec = parseReserveSpec(tokenizer[++i]);
+  auto spec = parseReserveSpec(entry.value);
   if (spec) {
     std::lock_guard<std::mutex> lock(m_reserve_mutex);
     m_expandable_segments_reserve = *spec;
     m_expandable_segments_reserve_set = true;
   }
-  return i;
 }
 
-size_t CUDAAllocatorConfig::parseExpandableSegmentsReserveByClass(
-    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
-    size_t i) {
+void CUDAAllocatorConfig::parseExpandableSegmentsReserveByClass(
+    const ConfigEntry& entry) {
   // Format: expandable_segments_reserve_by_class:[name:val,name:val,...]
-  tokenizer.checkToken(++i, ":");
-  tokenizer.checkToken(++i, "[");
+  TORCH_CHECK_VALUE(
+      entry.items,
+      "Expected a list for allocator option '",
+      entry.key,
+      "' but got '",
+      entry.value,
+      "'");
   // Build into a local map, then publish under the lock so readers on the
   // segment-creation path never observe a partially-updated map.
   ska::flat_hash_map<std::string, ExpandableSegmentReserveSpec> parsed;
-  while (!tokenizer.checkToken(i + 1, "]")) {
-    const std::string& name = tokenizer[++i];
-    tokenizer.checkToken(++i, ":");
+  for (const auto& [name, value] : *entry.items) {
     // A malformed entry is skipped (logged); other entries still apply.
-    if (auto spec = parseReserveSpec(tokenizer[++i])) {
+    if (auto spec = parseReserveSpec(value)) {
       parsed[name] = *spec;
     }
-    if (tokenizer.checkToken(i + 1, ",")) {
-      ++i;
-    }
   }
-  ++i; // consume ']'
   {
     std::lock_guard<std::mutex> lock(m_reserve_mutex);
     m_expandable_segments_reserve_by_class = std::move(parsed);
   }
-  return i;
 }
 
 REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(CUDAAllocatorConfig)

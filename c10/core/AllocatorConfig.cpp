@@ -99,9 +99,9 @@ const std::unordered_set<std::string>& AcceleratorAllocatorConfig::getKeys() {
   return getMutableKeys();
 }
 
-std::function<void(const std::string&)>& AcceleratorAllocatorConfig::
-    getConfigParserHook() {
-  static std::function<void(const std::string&)> hook{nullptr};
+AcceleratorAllocatorConfig::ConfigParserHook& AcceleratorAllocatorConfig::
+    getConfigEntryParserHook() {
+  static ConfigParserHook hook{nullptr};
   return hook;
 }
 
@@ -327,7 +327,7 @@ void AcceleratorAllocatorConfig::parseArgs(
     }
     if (auto it = parsers.find(key); it != parsers.end()) {
       (this->*it->second)(entry);
-    } else if (getConfigParserHook()) {
+    } else if (getConfigEntryParserHook()) {
       // If a device-specific configuration parser hook is registered, it will
       // check if the key is unrecognized.
       TORCH_CHECK_VALUE(
