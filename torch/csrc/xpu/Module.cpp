@@ -5,7 +5,7 @@
 #include <ATen/xpu/XPUGraphsUtils.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 #include <c10/xpu/XPUFunctions.h>
-#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/enqueue_functions.hpp>
 #include <torch/csrc/Module.h>
 #include <torch/csrc/THP.h>
 #include <torch/csrc/profiler/python/combined_traceback.h>
@@ -17,7 +17,10 @@
 #include <torch/csrc/xpu/Module.h>
 #include <torch/csrc/xpu/XPUPluggableAllocator.h>
 #include <torch/csrc/xpu/memory_snapshot.h>
-#include <variant>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 using namespace torch;
 
@@ -140,30 +143,30 @@ static PyObject* THXPModule_getCurrentStream_raw(
   END_HANDLE_TH_ERRORS
 }
 
-// Level Zero handles for torch.distributed._transport's XPU stream ordering.
-static PyObject* THXPModule_getLevelZeroCommandList(
-    PyObject* self,
-    PyObject* sycl_queue) {
+// For torch.distributed._transport's XPU stream ordering, like cuLaunchHostFunc
+// followed by cuStreamWaitValue32: a host task on the stream calls fn, then
+// holds the stream until the 32-bit host flag at flag is nonzero. fn runs on a
+// SYCL host-task thread and must not call SYCL.
+static PyObject* THXPModule_launchHostFunc(PyObject* self, PyObject* args) {
   HANDLE_TH_ERRORS
-  TORCH_CHECK(
-      THPUtils_checkLong(sycl_queue),
-      "invalid argument to getLevelZeroCommandList");
-  auto& queue = *static_cast<sycl::queue*>(PyLong_AsVoidPtr(sycl_queue));
-  auto native = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue);
-  TORCH_CHECK(
-      std::holds_alternative<ze_command_list_handle_t>(native),
-      "the SYCL queue is not an immediate command list");
-  return PyLong_FromVoidPtr(std::get<ze_command_list_handle_t>(native));
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* THXPModule_getLevelZeroContext(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  return PyLong_FromVoidPtr(
-      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
-          c10::xpu::get_device_context()));
+  int64_t stream_id = 0, device_index = 0, device_type = 0, fn = 0, flag = 0;
+  if (!PyArg_ParseTuple(
+          args, "LLLLL", &stream_id, &device_index, &device_type, &fn, &flag)) {
+    return nullptr;
+  }
+  auto stream = c10::xpu::XPUStream::unpack3(
+      stream_id,
+      static_cast<c10::DeviceIndex>(device_index),
+      static_cast<c10::DeviceType>(device_type));
+  auto callback = reinterpret_cast<void (*)(void*)>(fn);
+  auto* value = reinterpret_cast<std::atomic<uint32_t>*>(flag);
+  sycl::ext::oneapi::experimental::host_task(stream.queue(), [=]() {
+    callback(nullptr);
+    while (value->load(std::memory_order_acquire) == 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  });
+  Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
 
@@ -923,13 +926,9 @@ static struct PyMethodDef _THXPModule_methods[] = {
      THXPModule_getCurrentStream_raw,
      METH_O,
      nullptr},
-    {"_xpu_getLevelZeroCommandList",
-     THXPModule_getLevelZeroCommandList,
-     METH_O,
-     nullptr},
-    {"_xpu_getLevelZeroContext",
-     THXPModule_getLevelZeroContext,
-     METH_NOARGS,
+    {"_xpu_launchHostFunc",
+     THXPModule_launchHostFunc,
+     METH_VARARGS,
      nullptr},
     {"_xpu_isCurrentStreamCapturing",
      THXPModule_isCurrentStreamCapturing_wrap,
