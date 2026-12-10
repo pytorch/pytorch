@@ -684,7 +684,7 @@ def foreach_reduce(
     torch.Event,
     torch.Stream,
     torch.Event,
-    torch.Tensor | None,
+    torch.Tensor | list[torch.Tensor] | None,
     torch.Event | None,
     torch.Tensor | None,
 ]:
@@ -693,7 +693,8 @@ def foreach_reduce(
     autograd, so clearing the list frees the gradients. A single-rank group
     with no all-reduce, no all-reduce hook, the default reduce-scatter input fn,
     and no CPU offload skips the reduce-scatter buffers. It returns a list of
-    reduce-dtype gradients in place of the reduce-scatter input.
+    reduce-dtype gradients and existing sharded gradients in place of the
+    reduce-scatter input.
     """
 
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
@@ -711,6 +712,22 @@ def foreach_reduce(
         world_size = 1
     else:
         world_size = reduce_scatter_group.size()
+    # A size-1 shard group without an all-reduce group creates the sharded
+    # gradients in current-stream blocks: the reduce-dtype copies or the reused
+    # input. A later backward adds into them on another stream, where a
+    # post-accumulate-grad hook can free one before that stream is done with it,
+    # so a state holds them until the current stream waits on the post-reduce
+    # event.
+    existing_grads = (
+        [
+            grad._local_tensor
+            for fsdp_param in fsdp_params
+            if isinstance(grad := fsdp_param.sharded_param.grad, DTensor)
+            and not fsdp_param.offload_to_cpu
+        ]
+        if world_size == 1 and all_reduce_group is None
+        else []
+    )
     # A singleton group runs no collective to fold the division into, so it
     # applies only the factor that pre/post division does not already cover
     divide_in_op = (
@@ -739,6 +756,7 @@ def foreach_reduce(
             reduce_dtype,
             device,
             div_factors,
+            existing_grads,
         )
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -919,10 +937,16 @@ def foreach_reduce(
     # instead allocated in the current stream and read by the post-reduce ops
     # above, so keep it alive until they finish. With all_reduce_input set, its
     # AllReduceState is only released after waiting on the post-reduce event.
+    # The existing sharded gradients are held the same way.
+    held_buffers: torch.Tensor | list[torch.Tensor] = reduce_scatter_input
     if reduce_output is reduce_scatter_input and all_reduce_input is None:
         reduce_scatter_event = post_reduce_event
+        if existing_grads:
+            held_buffers = [reduce_scatter_input, *existing_grads]
+    elif existing_grads:
+        all_reduce_input = [reduce_output, *existing_grads]
     return (
-        reduce_scatter_input,
+        held_buffers,
         reduce_scatter_event,
         post_reduce_stream,
         post_reduce_event,
@@ -939,6 +963,7 @@ def _reduce_single_rank(
     reduce_dtype: torch.dtype,
     device: torch.device,
     div_factors: list[float],
+    existing_grads: list[torch.Tensor],
 ) -> tuple[
     list[torch.Tensor], torch.Event, torch.Stream, torch.Event, None, None, None
 ]:
@@ -947,7 +972,8 @@ def _reduce_single_rank(
     without the reduce-scatter buffers. Each gradient takes the casts and
     divisions of the buffered path, so the results match it bitwise. Returns the
     reduce-dtype copies of the gradients, which the reduce-scatter stream reads,
-    in place of the reduce-scatter input.
+    and ``existing_grads``, which it adds into, in place of the reduce-scatter
+    input.
     """
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
@@ -981,7 +1007,7 @@ def _reduce_single_rank(
         # this stream, so keep them alive until the hooks finish
         post_reduce_event = reduce_scatter_stream.record_event()
     return (
-        reduce_grads,
+        [*reduce_grads, *existing_grads],
         post_reduce_event,
         reduce_scatter_stream,
         post_reduce_event,
