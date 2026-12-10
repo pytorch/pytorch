@@ -8,6 +8,7 @@
 // Copyright (c) Advanced Micro Devices, Inc.
 //
 
+#include <ATen/TunableOpExecution.h>
 #include <ATen/core/functional.h>
 #include <ATen/cuda/CUDAContextLight.h>
 #include <ATen/cuda/tunable/GemmLdRules.h>
@@ -121,6 +122,65 @@ TuningContext* getTuningContext() {
   return &tuning_context;
 }
 
+ResultEntry ServingTunableOpResults::Lookup(
+    const std::string& op, const std::string& params) const {
+  const auto found = results_.find(op);
+  if (found == results_.end()) {
+    return ResultEntry::Null();
+  }
+  const auto row = found->second.find(params);
+  return row == found->second.end() ? ResultEntry::Null() : row->second;
+}
+
+size_t ServingTunableOpResults::GetSize() const {
+  size_t count = 0;
+  for (const auto& entry : results_) {
+    count += entry.second.size();
+  }
+  return count;
+}
+
+std::shared_ptr<const ServingTunableOpResults> LoadServingTunableOpResults(
+    const std::string& filename) {
+  TORCH_CHECK(at::IsManagedTunableOp(),
+      "LoadServingTunableOpResults requires managed TunableOp");
+  TuningContext reader;
+  if (!reader.ReadFile(filename)) {
+    return nullptr;
+  }
+  ResultsMap results = reader.GetTuningResultsManager().Dump();
+  size_t wildcard_rows = 0;
+  for (auto& [op, rows] : results) {
+    for (auto row = rows.begin(); row != rows.end();) {
+      if (row->first.find('*') != std::string::npos) {
+        row = rows.erase(row);
+        ++wildcard_rows;
+      } else {
+        ++row;
+      }
+    }
+  }
+  if (wildcard_rows > 0) {
+    TUNABLE_LOG1("ignoring ", wildcard_rows, " wildcard rows in ", filename,
+        "; managed TunableOp uses exact matches only");
+  }
+  auto table = std::make_shared<const ServingTunableOpResults>(std::move(results));
+  return table->GetSize() == 0 ? nullptr : table;
+}
+
+ResultEntry LookupServingTunableOpResult(
+    const std::string& op, const std::string& params) {
+  const auto& binding = at::GetTunableOpBinding();
+  if (!binding || !binding->results ||
+      binding->permission != at::TunableOpPermission::Enabled) {
+    return ResultEntry::Null();
+  }
+  const auto result = binding->results->Lookup(op, params);
+  TUNABLE_LOG3("serving selection generation=", binding->generation,
+      " op=", op, " params=", params, " solution=", result.GetKey());
+  return result;
+}
+
 std::ostream& operator<<(std::ostream& stream, const ResultEntry& entry) {
   static const bool blaslog = c10::utils::get_env("PYTORCH_TUNABLEOP_BLAS_LOG") == "1";
   if (!blaslog) {
@@ -206,8 +266,9 @@ ResultEntry TuningResultsManager::LookupNearest(const std::string& op_signature,
   // No runtime-flag gate here. TunableOp dispatch resolves shapes through
   // Lookup and never reaches this, so calling it is itself the opt-in; the
   // reuse pass is the only caller and already decides whether borrowing
-  // applies. The env kill switch is honoured regardless of the caller.
-  if (NearestMatchDisabledByEnv()) {
+  // applies. The env kill switch and managed mode are honoured regardless of
+  // the caller.
+  if (at::IsManagedTunableOp() || NearestMatchDisabledByEnv()) {
     return ResultEntry::Null();
   }
 
@@ -362,8 +423,8 @@ void TuningResultsManager::RecordBorrowed(const std::string& op_signature,
   // Honoured for every caller, not just one that remembers to ask. Drops the
   // record entirely, map included, rather than only skipping the file write:
   // a kill switch that still mutated shared state would be a worse contract
-  // than one that does nothing.
-  if (RecordBorrowedDisabledByEnv()) {
+  // than one that does nothing. A managed process never writes results.
+  if (at::IsManagedTunableOp() || RecordBorrowedDisabledByEnv()) {
     return;
   }
   // Otherwise always persists, and deliberately reads none of the mutable
@@ -751,6 +812,11 @@ TuningContext::~TuningContext() {
 }
 
 void TuningContext::EnableTunableOp(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableTunableOp (torch.cuda.tunable.enable) has no effect "
+        "in managed TunableOp mode; each call's TunableOpExecutionBinding decides.");
+  }
+  at::detail::SetLegacyTunableOpRequested(value);
   enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable TunableOp");
@@ -762,6 +828,11 @@ void TuningContext::EnableTunableOp(bool value) {
 }
 
 bool TuningContext::IsTunableOpEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    const auto& binding = at::GetTunableOpBinding();
+    return binding && binding->permission == at::TunableOpPermission::Enabled &&
+        binding->results && binding->device == c10::cuda::current_device();
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_ENABLED") == "1";
   if (eval) {
     return true;
@@ -770,6 +841,10 @@ bool TuningContext::IsTunableOpEnabled() const {
 }
 
 void TuningContext::EnableTuning(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableTuning (torch.cuda.tunable.tuning_enable) has no effect "
+        "in managed TunableOp mode; a managed process never tunes.");
+  }
   tuning_enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable Tuning for TunableOp");
@@ -781,6 +856,10 @@ void TuningContext::EnableTuning(bool value) {
 }
 
 void TuningContext::EnableRecordUntuned(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableRecordUntuned (torch.cuda.tunable.record_untuned_enable) "
+        "has no effect in managed TunableOp mode; a managed process never records untuned GEMMs.");
+  }
   record_untuned_enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable Record Untuned for TunableOp");
@@ -794,10 +873,17 @@ void TuningContext::EnableRecordUntuned(bool value) {
 }
 
 void TuningContext::EnableWildcardFallback(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableWildcardFallback (torch.cuda.tunable.wildcard_fallback_enable) "
+        "has no effect in managed TunableOp mode; lookups use exact matches only.");
+  }
   wildcard_fallback_enabled_ = value;
 }
 
 bool TuningContext::IsWildcardFallbackEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_WILDCARD_FALLBACK") == "1";
   if (eval) {
     return true;
@@ -806,6 +892,9 @@ bool TuningContext::IsWildcardFallbackEnabled() const {
 }
 
 bool TuningContext::IsTuningEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_TUNING") == "0";
   if (eval) {
     return false;
@@ -814,6 +903,9 @@ bool TuningContext::IsTuningEnabled() const {
 }
 
 bool TuningContext::IsRecordUntunedEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   static const bool eval = c10::utils::get_env("PYTORCH_TUNABLEOP_RECORD_UNTUNED") == "1";
   if (eval) {
     return true;
@@ -841,6 +933,10 @@ std::ofstream& TuningContext::GetUntunedFile(){
 }
 
 void TuningContext::EnableNearestMatch(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableNearestMatch has no effect in managed TunableOp mode; "
+        "lookups use exact matches only.");
+  }
   nearest_match_enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable Nearest Match for TunableOp");
@@ -850,6 +946,9 @@ void TuningContext::EnableNearestMatch(bool value) {
 }
 
 bool TuningContext::IsNearestMatchEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   // Same kill switch LookupNearest itself applies, so the pass's own check and
   // the enforcement point cannot disagree. The member is the reuse pass's policy.
   if (NearestMatchDisabledByEnv()) {
@@ -859,6 +958,10 @@ bool TuningContext::IsNearestMatchEnabled() const {
 }
 
 void TuningContext::EnableRecordBorrowed(bool value) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("EnableRecordBorrowed has no effect in managed TunableOp mode; "
+        "a managed process never writes results.");
+  }
   record_borrowed_enable_ = value;
   if (value) {
     TUNABLE_LOG1("Enable Record Borrowed for TunableOp");
@@ -868,6 +971,9 @@ void TuningContext::EnableRecordBorrowed(bool value) {
 }
 
 bool TuningContext::IsRecordBorrowedEnabled() const {
+  if (at::IsManagedTunableOp()) {
+    return false;
+  }
   // Kill switch mirroring IsNearestMatchEnabled above; RecordBorrowed applies
   // the same one itself.
   if (RecordBorrowedDisabledByEnv()) {
@@ -1042,6 +1148,9 @@ int TuningContext::GetRotatingBufferSize() const {
 }
 
 TuningResultsManager& TuningContext::GetTuningResultsManager() {
+  if (at::IsManagedTunableOp()) {
+    return manager_;
+  }
   c10::call_once(manager_init_once_, [this]() {
     manager_initialized_ = true;
     if (GetFilename().empty()) {
@@ -1079,6 +1188,10 @@ TuningStatus TuningContext::LoadTuningResults(const TuningResults& tr) {
 }
 
 void TuningContext::SetFilename(const std::string& filename, bool insert_device_ordinal) {
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE("SetFilename (torch.cuda.tunable.set_filename) has no effect "
+        "on managed calls; load their results with LoadServingTunableOpResults.");
+  }
   std::string new_filename = filename;
 
   if (!new_filename.empty() && insert_device_ordinal) {
