@@ -296,6 +296,60 @@ class TestCutlassSubprocessRouting(TestCase):
         self.assertEqual(result, float("inf"))
         mock_process.restart.assert_called_once()
 
+    def _run_target_with_error(self, error, warning_regex="illegal instruction"):
+        from torch._inductor.autotune_process import TuningProcessPool
+
+        mock_process = mock.MagicMock()
+        mock_process.get.side_effect = error
+
+        mock_queue = mock.MagicMock()
+        mock_queue.get.return_value = mock_process
+
+        pool = TuningProcessPool.__new__(TuningProcessPool)
+        pool.process_queue = mock_queue
+
+        mock_choice = mock.MagicMock()
+        mock_choice.bmreq = mock.MagicMock()
+
+        with self.assertWarnsRegex(UserWarning, warning_regex):
+            result = pool.target(mock_choice)
+        self.assertEqual(result, float("inf"))
+        return mock_process
+
+    def test_subprocess_restart_on_illegal_instruction(self):
+        """TuningProcessPool restarts subprocess on cudaErrorIllegalInstruction."""
+        mock_process = self._run_target_with_error(
+            RuntimeError(
+                "CUDA error: an illegal instruction was encountered\n"
+                "Search for `cudaErrorIllegalInstruction' in https://docs.nvidia.com/"
+            )
+        )
+        mock_process.restart.assert_called_once()
+
+    def test_subprocess_restart_on_cuda_driver_error(self):
+        """TuningProcessPool restarts subprocess on a sticky error from a CUDA driver call."""
+        mock_process = self._run_target_with_error(
+            RuntimeError(
+                "CUDA driver error: an illegal instruction was encountered\n"
+                "Returning 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION) from cuModuleUnload"
+            )
+        )
+        mock_process.restart.assert_called_once()
+
+    def test_subprocess_restart_on_triton_launch_error(self):
+        """TuningProcessPool restarts subprocess on a sticky error from Triton's launcher."""
+        mock_process = self._run_target_with_error(
+            RuntimeError("Triton Error [CUDA]: an illegal instruction was encountered")
+        )
+        mock_process.restart.assert_called_once()
+
+    def test_subprocess_whitespace_error_message(self):
+        """A whitespace-only error message still yields inf without a restart."""
+        mock_process = self._run_target_with_error(
+            RuntimeError("\n"), warning_regex="Failed to benchmark"
+        )
+        mock_process.restart.assert_not_called()
+
     def test_subprocess_no_restart_on_other_errors(self):
         """TuningProcessPool does not restart on non-sticky CUDA errors."""
         from torch._inductor.autotune_process import TuningProcessPool
@@ -315,6 +369,42 @@ class TestCutlassSubprocessRouting(TestCase):
         result = pool.target(mock_choice)
         self.assertEqual(result, float("inf"))
         mock_process.restart.assert_not_called()
+
+    def _benchmark_request_writing(self, value, reject):
+        from torch._inductor.autotune_process import BenchmarkRequest
+
+        class _FillRequest(BenchmarkRequest):
+            def make_run_fn(self, *input_tensors, out):
+                if value is None:  # a candidate that never writes its output
+                    return lambda: None
+                return lambda: out.fill_(value)
+
+            def do_bench(self, fn, *input_tensors, out=None):
+                fn()
+                return 1.0
+
+        with config.patch({"autotune_reject_nonfinite_outputs": reject}):
+            req = _FillRequest.__new__(_FillRequest)
+            req.kernel_name = "fill"
+            req.input_tensor_meta = None
+            req.output_tensor_meta = None
+            req.benchmark_with_cudagraphs = False
+            req.config_max_autotune = config.max_autotune
+            req.config_cudagraph_benchmarking = False
+            req.reject_nonfinite_outputs = config.autotune_reject_nonfinite_outputs
+        return req.benchmark(out=torch.empty(8))
+
+    def test_reject_nonfinite_output(self):
+        """A choice that writes NaN/Inf, or leaves its output unwritten, benchmarks as inf."""
+        self.assertEqual(self._benchmark_request_writing(1.0, True), 1.0)
+        self.assertEqual(
+            self._benchmark_request_writing(float("nan"), True), float("inf")
+        )
+        self.assertEqual(
+            self._benchmark_request_writing(float("inf"), True), float("inf")
+        )
+        self.assertEqual(self._benchmark_request_writing(None, True), float("inf"))
+        self.assertEqual(self._benchmark_request_writing(float("nan"), False), 1.0)
 
     def test_cutlass_ordered_after_triton_in_subprocess(self):
         """benchmark_in_sub_process orders Triton before CUTLASS."""
