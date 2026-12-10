@@ -8738,6 +8738,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             **self.inductor_meta_per_kernel(),
             **self.inductor_meta_common(),
         }
+        if self.compile_on_first_launch:
+            inductor_meta["compile_on_first_launch"] = True
 
         # Triton compiler includes equal_to_1 args into constants even
         # when they are not constexpr. otherwise there may be a segfault
@@ -9689,8 +9691,10 @@ class TritonScheduling(SIMDScheduling):
             and kernel.optional
         )
         if (
-            optional or not wrapper.defines_triton_kernels_as_code()
-        ) and async_compile.use_process_pool():
+            (optional or not wrapper.defines_triton_kernels_as_code())
+            and async_compile.use_process_pool()
+            and not kernel.compile_on_first_launch
+        ):
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
@@ -9712,6 +9716,8 @@ class TritonScheduling(SIMDScheduling):
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
         emit_kwargs: dict[str, Any] = {"optional": True} if optional else {}
+        if kernel.compile_on_first_launch:
+            emit_kwargs["compile_on_first_launch"] = True
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
@@ -10129,14 +10135,8 @@ class TritonScheduling(SIMDScheduling):
                     file_list.append(path)
                     continue
 
-                # This times a candidate combo kernel at compile time, under
-                # config.benchmark_combo_kernel, to decide whether fusing these nodes
-                # into one combo kernel beats launching them separately. Code built only
-                # to be benchmarked has one version: for a kernel that would otherwise
-                # get an int32 and an int64 version, the int32 one, which is what the
-                # example's sizes launch.
-                if not isinstance(src_code, str):
-                    raise AssertionError(f"expected one benchmark source: {src_code!r}")
+                if src_code is None:
+                    raise AssertionError("src_code must not be None")
                 src_code = src_code.replace(str(Placeholder.KERNEL_NAME), "triton_")
                 mod = PyCodeCache.load(src_code)
 
