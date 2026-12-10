@@ -260,6 +260,28 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(res, torch.ones(1))
         self.assertEqual(n, 1)
 
+    def test_set_pop_does_not_rehash(self):
+        class HashCountingKey:
+            def __init__(self):
+                self.hash_count = 0
+
+            def __hash__(self):
+                self.hash_count += 1
+                return 17
+
+        def fn(x):
+            key = HashCountingKey()
+            members = {key}
+            popped = members.pop()
+            return x + 1, popped is key, key.hash_count, len(members)
+
+        x = torch.zeros(1)
+        expected = torch.ones(1), True, 1, 0
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
     def test_do_not_rehash_dict_keys(self):
         # Building a set/frozenset (or subclass) from a dict must reuse the
         # dict's stored hashes instead of re-invoking __hash__, mirroring

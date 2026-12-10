@@ -41,7 +41,6 @@ from torch._dynamo.exc import PackageError
 from torch._dynamo.guards import (
     _Missing,
     CheckFunctionManager,
-    CompileId,
     GuardsStatePickler,
     is_portable_function_guard,
     is_portable_identity_guard,
@@ -67,7 +66,7 @@ from torch._dynamo.utils import (
     get_type_dict_no_user_code,
     get_type_mro_no_user_code,
 )
-from torch._guards import compile_context, CompileContext, tracing
+from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -3429,6 +3428,12 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         buf = io.BytesIO()
         GuardsStatePickler({}, {}, {}, {}, buf).dump({"cell": empty[0]})
         self.assertTrue(_cell_is_empty(load_guards_state(buf.getvalue())["cell"]))
+
+    def test_reduce_lock_type(self):
+        lock_type = type(threading.Lock())
+        buf = io.BytesIO()
+        GuardsStatePickler({}, {}, {}, {}, buf).dump(lock_type)
+        self.assertIs(load_guards_state(buf.getvalue()), lock_type)
 
     def test_reduce_dict_keys_type(self):
         dict_keys = type({}.keys())
