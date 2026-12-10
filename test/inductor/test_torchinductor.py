@@ -4153,6 +4153,17 @@ class CommonTemplate:
 
         self.common(fn, (torch.randn(8, 8), torch.randn(8, 8)))
 
+    def test_relu_bool_input(self):
+        def fn(a):
+            return torch.relu(a)
+
+        x = torch.tensor([False, True], device=self.device)
+        msg = "Boolean inputs not supported for relu"
+        with self.assertRaisesRegex(NotImplementedError, msg):
+            torch.relu(x)
+        with self.assertRaisesRegex(NotImplementedError, msg):
+            torch.compile(fn, backend="inductor", fullgraph=True)(x)
+
     def test_exp(self):
         def fn(a, b):
             return (torch.exp(a), torch.exp(a + b))
@@ -5618,7 +5629,7 @@ for dtype in (torch.int32, torch.int64):
     def test_linear_mixed_dtype(self):
         class Net(nn.Module):
             def __init__(self) -> None:
-                super(Net, self).__init__()  # noqa: UP008
+                super().__init__()
                 self.fc1 = nn.Linear(3, 3)
 
             def forward(self, x):

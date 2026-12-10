@@ -9063,7 +9063,16 @@ rsqrt = register_pointwise_numeric(aten.rsqrt)
 exp = register_pointwise_numeric_ldf64(aten.exp)
 exp2 = register_pointwise_numeric(aten.exp2)
 expm1 = register_pointwise_numeric(aten.expm1)
-relu = register_pointwise(aten.relu)
+_relu_pointwise = register_pointwise(aten.relu)
+
+
+@register_lowering(aten.relu.default, type_promotion_kind=None)
+def relu(x):
+    if is_boolean_dtype(x.get_dtype()):
+        return fallback_handler(aten.relu.default, add_to_fallback_set=False)(x)
+    return _relu_pointwise(x)
+
+
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
 sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
 square = register_pointwise(aten.square)
