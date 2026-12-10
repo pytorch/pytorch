@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import threading
 import typing
 import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Any, overload, TYPE_CHECKING, TypeAlias, TypeGuard, Union
-from typing_extensions import ParamSpec, Self, TypeVar
+from typing import Any, overload, Self, TYPE_CHECKING, TypeAlias, TypeGuard, Union
+from typing_extensions import ParamSpec, TypeVar
 
 import torch
 from torch import Tensor
@@ -28,7 +29,7 @@ except ImportError:
 
 if TYPE_CHECKING:
     # importing _POOL_HANDLE at runtime toplevel causes an import cycle
-    from torch.cuda import _POOL_HANDLE, MemPool
+    from torch.cuda import _POOL_HANDLE, HostMemPool, MemPool
     from torch.utils._cuda_debug import _CUDAGraphInputLivenessTracker
     from torch.utils.hooks import RemovableHandle
 
@@ -47,6 +48,7 @@ __all__ = [
     "make_graphed_callables",
     "export_dot",
     "export_graph_data",
+    "rewrite_small_memsets",
     "register_graph_capture_start_hook",
     "register_graph_capture_end_hook",
     "register_graph_instantiate_hook",
@@ -70,6 +72,8 @@ def _get_pool_id(pool: _GraphPool | None) -> _POOL_HANDLE | None:
         return None
     if _is_mem_pool(pool):
         return typing.cast("_POOL_HANDLE", pool.id)
+    if isinstance(pool, torch.cuda.HostMemPool):
+        raise TypeError("A HostMemPool cannot be used as a graph capture pool")
     return typing.cast("_POOL_HANDLE", pool)
 
 
@@ -115,6 +119,349 @@ def _require_cuda_bindings() -> None:
             "This CUDAGraph API requires the cuda-bindings package; "
             "install it with `pip install cuda-bindings`."
         )
+
+
+# ---------------------------------------------------------------------------
+# Opt-in capture-end hook (rewrite_small_memsets): rewrite small memset nodes into
+# fill-kernel nodes.
+#
+# A cudaMemsetAsync recorded into a CUDA graph (e.g. zero_() on a dense tensor)
+# becomes a memset node. The replacement node is torch's own fill_ kernel. For
+# each distinct (device, nbytes, value, dst % 16) the kernel is side-captured
+# once, on the destination's device, on a tensor that aliases the memset
+# destination, and its kernel-node parameters are cached together with the
+# position of the destination pointer in them (parameter index and byte offset,
+# located by value once; parameter sizes come from cuFuncGetParamInfo, so nothing
+# about the kernel's argument layout is assumed). Every further node with the
+# same key reuses the entry with only that pointer rewritten. The node is
+# inserted with the memset's incoming edge data, its outgoing edges are re-added
+# with their original edge data, and a mark_kernels annotation recorded on the
+# memset node is carried over to the kernel node.
+#
+# The side capture is isolated from the caller: it runs on a non-blocking stream
+# of its own (one per device, never handed out by torch.cuda.Stream()), in
+# "thread_local" capture mode, with torch-function and torch-dispatch modes
+# disabled so no mode observes a fill_ the user did not issue, and the capture
+# is always ended before an error propagates. The stream must be non-blocking:
+# while a blocking stream captures, CUDA rejects every call against the legacy
+# (default) stream of that context, from any thread and in any capture mode.
+# ---------------------------------------------------------------------------
+# (device, nbytes, value, dst % 16) ->
+#   (func handle as int, grid, block, shared_mem, param_blocks, (param index, byte offset) of dst)
+_fill_kernel_cache: dict[tuple[int, int, int, int], tuple] = {}
+# device -> the stream the fill_ side captures of that device run on.
+_fill_capture_streams: dict[int, torch.cuda.Stream] = {}
+# Serializes side captures (one stream per device) and guards the containers above.
+_fill_capture_lock = threading.Lock()
+
+
+def _fill_capture_stream(device: int) -> torch.cuda.Stream:
+    """The stream fill_ side captures run on for ``device``: created once, so it is not
+    one of the pooled streams ``torch.cuda.Stream()`` hands out and no other code can
+    have work on it, and non-blocking like torch's own streams (a capturing blocking
+    stream makes every use of the default stream fail with
+    cudaErrorStreamCaptureImplicit). Call with ``_fill_capture_lock`` held."""
+    stream = _fill_capture_streams.get(device)
+    if stream is None:
+        with torch.cuda.device(device):
+            raw = _check_cuda_bindings(
+                _cuda_runtime.cudaStreamCreateWithFlags(  # pyrefly: ignore[missing-attribute]
+                    _cuda_runtime.cudaStreamNonBlocking  # pyrefly: ignore[missing-attribute]
+                )
+            )
+        stream = torch.cuda.ExternalStream(int(raw), device=device)
+        _fill_capture_streams[device] = stream
+    return stream
+
+
+def _capture_fill_kernel(ptr: int, nbytes: int, value: int, device: int) -> tuple:
+    """Side-capture ``fill_`` on the ``nbytes`` bytes at ``ptr`` (on ``device``) and return
+    the kernel node's (func, grid, block, shared_mem, param_blocks, (param index, byte
+    offset) of ``ptr``). Call with ``_fill_capture_lock`` held.
+
+    The side graph is the C++ base class, so no Python capture hooks fire and no
+    finalizer is armed; it is destroyed on return."""
+    from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    stream = _fill_capture_stream(device)
+    # No torch-function or torch-dispatch mode may see this fill_: it is not the user's
+    # op, and an input-liveness tracker would record the temporary alias as an input.
+    with torch._C.DisableTorchFunction(), _disable_current_modes():
+        # Non-owning view of the destination (no copy, no NumPy).
+        storage = torch._C._construct_storage_from_data_pointer(
+            ptr, torch.device("cuda", device), nbytes
+        )
+        t = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(
+            storage, 0, (nbytes,), (1,)
+        )
+        if t.data_ptr() != ptr or t.numel() != nbytes:
+            raise RuntimeError(
+                "fill_ side capture: tensor does not alias the memset destination"
+            )
+        # No RNG state: fill_ draws no random numbers, and reserving the default states
+        # would allocate on every side capture.
+        side = torch._C._CUDAGraph(True, 0)
+        with torch.cuda.stream(stream):
+            # End the capture before propagating anything, or every later CUDA call
+            # of this thread fails with "operation not permitted when stream is
+            # capturing". capture_begin is inside the try: it can raise after the
+            # stream has started capturing.
+            try:
+                # "thread_local": only this thread's unsafe calls are errors while the
+                # side capture is open, whatever mode the user's capture ran in.
+                side.capture_begin(None, "thread_local")
+                t.fill_(value & 0xFF)
+            except BaseException:
+                try:
+                    side.capture_end_pre()
+                except Exception:
+                    # Already unusable; the original error is the one worth reporting.
+                    pass
+                raise
+            side.capture_end_pre()
+    kernel_type = (
+        _cuda_driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL  # pyrefly: ignore[missing-attribute]
+    )
+    kernels = [
+        nd
+        for nd in _get_graph_nodes(side.raw_cuda_graph())
+        if _get_node_type(nd) == kernel_type
+    ]
+    if len(kernels) != 1:
+        raise RuntimeError(
+            f"expected one kernel node in the fill_ side capture, got {len(kernels)}"
+        )
+    # Driver API: the runtime-API query resolves the kernel against the calling runtime
+    # instance and fails with cudaErrorInvalidDeviceFunction for kernels registered by
+    # libtorch; cuGraphKernelNodeGetParams works for any kernel node.
+    p = _check_cuda_bindings(
+        _cuda_driver.cuGraphKernelNodeGetParams(  # pyrefly: ignore[missing-attribute]
+            kernels[0]
+        )
+    )
+    count = _check_cuda_bindings(
+        _cuda_driver.cuFuncGetParamCount(p.func)  # pyrefly: ignore[missing-attribute]
+    )
+    arg_ptrs = (ctypes.c_void_p * count).from_address(int(p.kernelParams))
+    blocks = []
+    for i, arg_ptr in enumerate(arg_ptrs):
+        _, size = _check_cuda_bindings(
+            _cuda_driver.cuFuncGetParamInfo(  # pyrefly: ignore[missing-attribute]
+                p.func, i
+            )
+        )
+        blocks.append(ctypes.string_at(arg_ptr, size))
+    # Locate the destination pointer once: exactly one 8-byte-aligned slot of one block.
+    needle = ptr.to_bytes(8, "little")
+    hits = [
+        (i, off)
+        for i, b in enumerate(blocks)
+        for off in range(0, len(b) - 7, 8)
+        if b[off : off + 8] == needle
+    ]
+    if len(hits) != 1:
+        raise RuntimeError(
+            "expected the destination pointer exactly once in the fill_ kernel "
+            f"parameters, found {len(hits)}"
+        )
+    # Plain ints only: struct-field accessors on `p` are views into the struct's memory.
+    return (
+        int(p.func),
+        (int(p.gridDimX), int(p.gridDimY), int(p.gridDimZ)),
+        (int(p.blockDimX), int(p.blockDimY), int(p.blockDimZ)),
+        int(p.sharedMemBytes),
+        blocks,
+        hits[0],
+    )
+
+
+def _add_fill_kernel_node(
+    raw: Any, deps: list, dep_edges: Any, entry: tuple, ptr: int
+) -> Any:
+    """Add a kernel node to ``raw`` from a cached fill_ capture, with the destination argument
+    rewritten to ``ptr`` at its recorded position; returns the new node. cuGraphAddNode
+    copies the arguments, so the patched parameter blocks only need to live for this call."""
+    func, grid, block, shared_mem, blocks, (index, offset) = entry
+    new = ptr.to_bytes(8, "little")
+    bufs = []
+    for i, b in enumerate(blocks):
+        if i == index:
+            b = b[:offset] + new + b[offset + 8 :]
+        bufs.append(ctypes.create_string_buffer(b, len(b)))
+    arg_ptrs = (ctypes.c_void_p * len(bufs))(*[ctypes.addressof(b) for b in bufs])
+    params = _cuda_driver.CUgraphNodeParams()  # pyrefly: ignore[missing-attribute]
+    params.type = (
+        _cuda_driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL  # pyrefly: ignore[missing-attribute]
+    )
+    k = params.kernel
+    k.func = _cuda_driver.CUfunction(func)  # pyrefly: ignore[missing-attribute]
+    k.gridDimX, k.gridDimY, k.gridDimZ = grid
+    k.blockDimX, k.blockDimY, k.blockDimZ = block
+    k.sharedMemBytes = shared_mem
+    k.kernelParams = ctypes.addressof(arg_ptrs)
+    k.extra = 0
+    return _check_cuda_bindings(
+        _cuda_driver.cuGraphAddNode(  # pyrefly: ignore[missing-attribute]
+            raw, deps, dep_edges if deps else None, len(deps), params
+        )
+    )
+
+
+def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
+    """Replace the memset nodes of at most ``max_bytes`` bytes in ``graph``'s captured
+    ``cudaGraph_t`` with fill-kernel nodes; returns the number of nodes rewritten. See
+    :func:`rewrite_small_memsets`."""
+    from torch.cuda import _graph_annotations
+    from torch.cuda._graph_annotations import (
+        _get_graph_nodes,
+        _get_node_type,
+        _is_tools_id_unavailable,
+        transfer_node_annotation,
+    )
+
+    raw = graph.raw_cuda_graph()
+    memset_type = (
+        _cuda_driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET  # pyrefly: ignore[missing-attribute]
+    )
+    carry_annotations = (
+        _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
+    )
+    rewritten = 0
+    for node in _get_graph_nodes(raw):
+        # Driver node-type query: the runtime one fails on batch-mem-op nodes.
+        if _get_node_type(node) != memset_type:
+            continue
+        p = _check_cuda_bindings(
+            _cuda_runtime.cudaGraphMemsetNodeGetParams(  # pyrefly: ignore[missing-attribute]
+                node
+            )
+        )
+        if int(p.height) != 1 or int(p.elementSize) != 1:
+            continue
+        nbytes = int(p.width)
+        if nbytes == 0 or nbytes > max_bytes:
+            continue
+        dst, value = int(p.dst), int(p.value) & 0xFF
+        device = int(
+            _check_cuda_bindings(
+                _cuda_runtime.cudaPointerGetAttributes(  # pyrefly: ignore[missing-attribute]
+                    dst
+                )
+            ).device
+        )
+        # Driver queries, to keep the edge data.
+        _, _, nd = _check_cuda_bindings(
+            _cuda_driver.cuGraphNodeGetDependencies(  # pyrefly: ignore[missing-attribute]
+                node, 0
+            )
+        )
+        deps, dep_edges, _ = _check_cuda_bindings(
+            _cuda_driver.cuGraphNodeGetDependencies(  # pyrefly: ignore[missing-attribute]
+                node, nd
+            )
+        )
+        _, _, no = _check_cuda_bindings(
+            _cuda_driver.cuGraphNodeGetDependentNodes(  # pyrefly: ignore[missing-attribute]
+                node, 0
+            )
+        )
+        outs, out_edges, _ = _check_cuda_bindings(
+            _cuda_driver.cuGraphNodeGetDependentNodes(  # pyrefly: ignore[missing-attribute]
+                node, no
+            )
+        )
+        key = (device, nbytes, value, dst % 16)
+        with _fill_capture_lock:
+            entry = _fill_kernel_cache.get(key)
+            if entry is None:
+                entry = _capture_fill_kernel(dst, nbytes, value, device)
+                _fill_kernel_cache[key] = entry
+        kernel_node = _add_fill_kernel_node(raw, deps, dep_edges, entry, dst)
+        if no:
+            _check_cuda_bindings(
+                _cuda_driver.cuGraphAddDependencies(  # pyrefly: ignore[missing-attribute]
+                    raw, [kernel_node] * no, outs, out_edges, no
+                )
+            )
+        if carry_annotations:
+            transfer_node_annotation(
+                _check_cuda_bindings(
+                    _cuda_runtime.cudaGraphNodeGetToolsId(  # pyrefly: ignore[missing-attribute]
+                        node
+                    )
+                ),
+                _check_cuda_bindings(
+                    _cuda_runtime.cudaGraphNodeGetToolsId(  # pyrefly: ignore[missing-attribute]
+                        kernel_node
+                    )
+                ),
+            )
+        _check_cuda_bindings(
+            _cuda_driver.cuGraphDestroyNode(  # pyrefly: ignore[missing-attribute]
+                node
+            )
+        )
+        rewritten += 1
+    return rewritten
+
+
+def rewrite_small_memsets(*, max_bytes: int = 8192) -> Callable[[CUDAGraph], None]:
+    r"""Return a capture-end hook that replaces the memset nodes of at most
+    ``max_bytes`` bytes in the captured graph (what ``zero_()`` on a small dense tensor
+    records) with fill-kernel nodes, keeping their dependencies, edge data and
+    ``mark_kernels`` annotations. The memory a replay writes is unchanged. What graph
+    inspection reports is not: node types, counts and handles from
+    :meth:`CUDAGraph.raw_cuda_graph`, the output of ``get_graph_data`` and
+    :func:`export_dot`, and profiler traces, where those ``Memset`` events become fill
+    kernels.
+
+    Nothing registers this hook by default. Register it on the graphs that should be
+    rewritten with :meth:`CUDAGraph.register_capture_end_hook`, or for every graph of
+    the process with :func:`register_graph_capture_end_hook`::
+
+        g = torch.cuda.CUDAGraph()
+        g.register_capture_end_hook(torch.cuda.graphs.rewrite_small_memsets())
+
+    Whether it helps depends on the graph: a small memset node replays slower than a
+    kernel node and interrupts the launch pipelining of the kernels around it, but
+    whether the replacement kernel is scheduled together with its neighbours depends on
+    conditions that are not a stable interface. Measure replay time before enabling it.
+
+    Only what ``cudaMemsetAsync`` records (1-D, byte-sized elements) is rewritten; nodes
+    inside child or conditional graphs are left alone. A node that cannot be rewritten
+    raises: with a per-graph registration the error propagates out of the capture, while
+    global hooks have their errors swallowed like those of any other global hook. In
+    particular, a graph that contains memory allocation or free nodes does not allow
+    nodes to be destroyed, so the hook raises on it.
+
+    Annotations are carried over only when the hook runs at the end of a capture made
+    with ``torch.cuda.graph(..., enable_annotations=True)``. Two cases are neither
+    detected nor supported: a memset captured on a green-context stream, and a memset
+    whose destination belongs to another device than the stream it was captured on.
+
+    Requires the cuda-bindings package (13.2 or newer) and a CUDA 13.2 or newer driver;
+    raises :class:`RuntimeError` otherwise.
+
+    .. warning::
+        This API is in beta and may change in future releases.
+    """
+    if torch.version.cuda is None or torch.version.hip is not None:
+        raise RuntimeError("rewrite_small_memsets is only supported on Nvidia CUDA")
+    _require_cuda_bindings()
+    from torch.cuda._utils import _ensure_cuda_version
+
+    _ensure_cuda_version(
+        13020,
+        "rewrite_small_memsets requires a CUDA 13.2+ driver and cuda-bindings 13.2+",
+    )
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+
+    def _hook(cuda_graph: CUDAGraph) -> None:
+        _rewrite_small_memset_nodes(cuda_graph, max_bytes)
+
+    return _hook
 
 
 class _RetainedCallbacks:
@@ -307,6 +654,11 @@ class CUDAGraph(_CUDAGraph):
             ``instantiate``, but the user must call ``instantiate`` again
             manually to make sure the instantiated graph has these
             changes. Pytorch has no means of tracking these changes.
+        num_rng_states (int, optional): Number of RNG seed/offset pairs to
+            allocate before capture. Each distinct generator state first used
+            during capture takes one pair; repeated use shares that pair.
+            Exceeding this count raises an error. Unused pairs are released
+            after capture. Default: ``8``. Set to ``0`` for non-RNG graphs.
 
     .. warning::
         This API is in beta and may change in future releases.
@@ -332,6 +684,7 @@ class CUDAGraph(_CUDAGraph):
     # state must be removed when this capture is reset or destroyed.
     _recorded_exec_ids: set[int]
     _keep_graph: bool
+    _capture_device: int | None
     # User hooks fired by capture_begin / capture_end / instantiate (see register_*_hook).
     _capture_start_hooks: dict[int, Callable[[CUDAGraph], None]]
     _capture_end_hooks: dict[int, Callable[[CUDAGraph], None]]
@@ -353,14 +706,15 @@ class CUDAGraph(_CUDAGraph):
     _retained: _RetainedCallbacks
     _retained_finalizer: weakref.finalize | None
 
-    def __new__(cls, keep_graph: bool = False) -> Self:
-        instance = super().__new__(cls, keep_graph)
+    def __new__(cls, keep_graph: bool = False, num_rng_states: int = 8) -> Self:
+        instance = super().__new__(cls, keep_graph, num_rng_states)
         instance._tracker = None
         instance._capture_graph_id = None
         instance._remapped_exec_id = None
         instance._annotation_key_by = "exec"
         instance._recorded_exec_ids = set()
         instance._keep_graph = keep_graph
+        instance._capture_device = None
         # OrderedDict (not dict): RemovableHandle weak-references the mapping.
         instance._capture_start_hooks = OrderedDict()
         instance._capture_end_hooks = OrderedDict()
@@ -503,7 +857,8 @@ class CUDAGraph(_CUDAGraph):
         until interpreter exit (it is never collected, hence never fired).
         Returns a handle whose ``remove()`` deregisters the callback.
 
-        Teardown does not synchronize CUDA, and ``cudaGraphExecDestroy`` frees an
+        Teardown may synchronize CUDA to release retained RNG buffers, but
+        callbacks must not rely on this. ``cudaGraphExecDestroy`` frees an
         in-flight graph only asynchronously, so a callback that frees device
         memory the graph reads/writes is a use-after-free if a replay is still
         in flight. Pass ``synchronize_before_release=True`` to synchronize every
@@ -624,9 +979,12 @@ class CUDAGraph(_CUDAGraph):
         if self._tracker is not None:
             self._tracker.stop()
             self._tracker = None
+        if _is_mem_pool(pool):
+            torch.cuda.memory._check_mem_pool_device(pool, torch.cuda.current_device())
         super().capture_begin(
             pool=_get_pool_id(pool), capture_error_mode=capture_error_mode
         )
+        self._capture_device = torch.cuda.current_device()
         if check_input_liveness:
             from torch.utils._cuda_debug import _CUDAGraphInputLivenessTracker
 
@@ -645,6 +1003,9 @@ class CUDAGraph(_CUDAGraph):
         live (for both ``keep_graph`` modes) so it can be inspected before
         :meth:`capture_end_post` instantiates and/or destroys it."""
         super().capture_end_pre()
+        buffers = self._get_rng_state_buffers()
+        if buffers:
+            self.retain_object(buffers, synchronize_before_release=True)
 
     def capture_end_post(self) -> None:
         r"""Finalize a capture started by :meth:`capture_end_pre`: destroy the
@@ -687,6 +1048,32 @@ class CUDAGraph(_CUDAGraph):
         by ``raw_cuda_graph``.
         """
         super().instantiate()
+        self._post_instantiate()
+
+    def set_raw_cuda_graph_exec(self, graph_exec: int) -> None:
+        r"""Adopt an externally instantiated executable for this CUDA graph.
+
+        Requires ``keep_graph=True`` and a completed capture. ``graph_exec`` must
+        be a live executable created from this instance's ``raw_cuda_graph()``.
+        To match PyTorch's CUDA instantiation, create it with
+        ``cudaGraphInstantiateFlagAutoFreeOnLaunch`` and
+        ``cudaGraphInstantiateFlagUseNodePriority``.
+        This object owns the installed executable and destroys it on reset or
+        collection. The replaced executable is not destroyed: save its handle
+        before this call and manage its lifetime in caller code. Finish outstanding
+        work and destroy detached executables before resetting or collecting this
+        object, since they still reference its captured resources.
+
+        Passing ``0`` clears the installed executable without destroying it;
+        a subsequent ``replay()`` uses the usual on-demand instantiation.
+        Nonzero handles run annotation remapping and instantiate hooks.
+        Ownership transfers before hooks run, even if a hook raises.
+        """
+        super().set_raw_cuda_graph_exec(graph_exec)
+        if graph_exec:
+            self._post_instantiate()
+
+    def _post_instantiate(self) -> None:
         self._maybe_remap_annotations()
         # Fire registered instantiate hooks (e.g. a profiler observer inspecting the freshly
         # instantiated graph). Registering a hook is the opt-in; no consumer -> a no-op.
@@ -703,14 +1090,13 @@ class CUDAGraph(_CUDAGraph):
             self._instantiate_graph_data = None
 
     def replay(self) -> None:
-        r"""Replay the CUDA work captured by this graph."""
+        r"""Replay the CUDA work captured by this graph.
+
+        When replaying on a different stream, first make that stream wait for
+        any work queued on the capture stream before capture began.
+        """
         if self._tracker is not None:
             self._tracker.check_alive(self.pools())
-        if self._retained.sync_before_fire:
-            # Record the replay stream on the holder so fire() can drain it
-            # before releasing graph-referenced resources, without the holder
-            # referencing the graph. Only recorded when a caller opted into sync.
-            self._retained.replay_streams.add(torch.cuda.current_stream())
         # With keep_graph=True the exec graph is instantiated on demand here on
         # the first replay; the C++ replay() requires it to already exist. The
         # annotation remap rides on instantiate(), so it is handled by that call.
@@ -721,6 +1107,10 @@ class CUDAGraph(_CUDAGraph):
         if self._replay_start_hooks:
             for hook in list(self._replay_start_hooks.values()):
                 hook(self)
+        if self._retained.sync_before_fire:
+            self._retained.replay_streams.add(
+                torch.cuda.current_stream(self._capture_device)
+            )
         try:
             super().replay()
         finally:
@@ -749,6 +1139,7 @@ class CUDAGraph(_CUDAGraph):
         # reset(); on death it dies with the object.
         self._capture_graph_id = None
         self._remapped_exec_id = None
+        self._capture_device = None
         super().reset()
 
     def pool(self) -> _POOL_HANDLE:
@@ -763,7 +1154,11 @@ class CUDAGraph(_CUDAGraph):
         r"""Return opaque tokens for all memory pools retained by this graph."""
         return [torch.cuda._POOL_HANDLE(pool) for pool in super().pools()]
 
-    def _retain_pool(self, pool: _GraphPool) -> None:
+    def _retain_pool(self, pool: _GraphPool | HostMemPool) -> None:
+        # A HostMemPool cannot be a graph's pool, but a graph that routes to it
+        # during capture keeps it.
+        if isinstance(pool, torch.cuda.HostMemPool):
+            return super()._retain_pool(typing.cast("_POOL_HANDLE", pool.id))
         pool_id = _get_pool_id(pool)
         if pool_id is None:
             raise RuntimeError("CUDAGraph._retain_pool expected a memory pool")
@@ -801,7 +1196,12 @@ class CUDAGraph(_CUDAGraph):
         return super().raw_cuda_graph()
 
     def raw_cuda_graph_exec(self) -> int:
-        r"""Returns the underlying cudaGraphExec_t. ``instantiate`` must have been called if ``keep_graph`` is True, or ``capture_end`` must have been called if ``keep_graph`` is False. If you call ``instantiate()`` after ``raw_cuda_graph_exec()``, the previously returned cudaGraphExec_t will be destroyed. It is your responsibility not to use this object after destruction.
+        r"""Return the currently installed cudaGraphExec_t.
+
+        An executable must have been instantiated or installed through
+        :meth:`set_raw_cuda_graph_exec`. Calling ``instantiate()`` afterwards
+        destroys the previously returned executable; do not use it after
+        destruction.
 
         See the following for APIs for how to manipulate this object: `Graph Execution <https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__GRAPH__EXEC.html>`_ and `cuda-python Graph Execution bindings <https://nvidia.github.io/cuda-python/cuda-bindings/latest/module/runtime.html#graph-execution>`_
         """
@@ -810,8 +1210,8 @@ class CUDAGraph(_CUDAGraph):
     def get_graph_data(self) -> dict:
         r"""Return a dictionary describing the graph's topology and node metadata.
 
-        ``keep_graph`` must be True.  The graph must have been instantiated
-        (via :meth:`instantiate`) before calling this method.
+        ``keep_graph`` must be True. An executable must be available through
+        :meth:`instantiate` or :meth:`set_raw_cuda_graph_exec` before this call.
         Requires the ``cuda.bindings`` package.
 
         Returns a dictionary with structure::
@@ -896,6 +1296,7 @@ class CUDAGraph(_CUDAGraph):
         if self._instantiate_graph_data is not None:
             return self._instantiate_graph_data
         from torch.cuda._graph_annotations import (
+            _get_graph_nodes,
             _get_node_type,
             _is_tools_id_unavailable,
         )
@@ -938,10 +1339,8 @@ class CUDAGraph(_CUDAGraph):
 
         raw = self.raw_cuda_graph()
 
-        _, num = _check_cuda_bindings(_cuda_runtime.cudaGraphGetNodes(raw, numNodes=0))
-        nodes, num = _check_cuda_bindings(
-            _cuda_runtime.cudaGraphGetNodes(raw, numNodes=num)
-        )
+        nodes = _get_graph_nodes(raw)
+        num = len(nodes)
 
         handle_to_idx: dict[int, int] = {}
         node_infos: list[dict] = []
@@ -1219,7 +1618,10 @@ class graph:
             recording on entry and automatically calls
             :func:`~torch.cuda._graph_annotations.resolve_pending_annotations` before
             the capture ends.  Annotations are **not** cleared on exit so that multiple
-            graphs in the same workload can accumulate annotations.
+            graphs in the same workload can accumulate annotations. The kernels of
+            captured c10d collectives are tagged with the fields ``record_param_comms``
+            gives them in eager mode (``"Collective name"``, ``"Process Group Name"``,
+            ``"Seq"``, ...).
             Requires ``cuda.bindings`` package and cuda-compat >= 13.1 or CUDA driver >= 13.1.
             Requires single-threaded autograd; wrap the capture in
             ``torch.autograd.grad_mode.set_multithreading_enabled(False)``.
@@ -1298,10 +1700,10 @@ class graph:
         if stream is None and self.__class__.default_capture_stream is None:
             self.__class__.default_capture_stream = torch.cuda.Stream()
 
-        pool_id = _get_pool_id(pool)
-        self.pool: tuple[()] | tuple[_POOL_HANDLE] = (
-            () if pool_id is None else (pool_id,)
-        )
+        # Keep a MemPool object so that capture_begin can check its device.
+        if not _is_mem_pool(pool):
+            pool = _get_pool_id(pool)
+        self.pool: tuple[()] | tuple[_GraphPool] = () if pool is None else (pool,)
         self.capture_stream = (
             stream if stream is not None else self.__class__.default_capture_stream
         )
@@ -1404,9 +1806,9 @@ class graph:
                 )
                 raise RuntimeError(
                     f"{reason} could not register CUPTI node-creation callbacks. "
-                    "This requires cupti-python, CUPTI >= 13.3, and a CUPTI subscription "
-                    "not already held by another profiler (e.g. Kineto or Nsight Systems). "
-                    + fallback
+                    "This requires cupti-python, CUDA >= 13.5, CUPTI >= 13.5, and a CUPTI "
+                    "subscription not already held by another profiler (e.g. Kineto or Nsight "
+                    "Systems). " + fallback
                 )
 
         # Scope annotation recording to this capture: the capture-root stamp and
@@ -1458,7 +1860,19 @@ class graph:
                     )
                 backend = "edge_walk"
             _set_annotation_backend(backend)
+            if self._enable_annotations and torch.distributed.is_available():
+                from torch.distributed._hooks.collective_annotations import (
+                    register_graph_capture_annotation_hooks,
+                )
+
+                register_graph_capture_annotation_hooks(self)
         except BaseException:
+            if self._enable_annotations and torch.distributed.is_available():
+                from torch.distributed._hooks.collective_annotations import (
+                    unregister_collective_annotation_hooks,
+                )
+
+                unregister_collective_annotation_hooks(self)
             _graph_node_callbacks.disarm()
             _set_annotations_enabled(False)
             try:
@@ -1507,6 +1921,12 @@ class graph:
             # Annotation recording is capture-scoped; clear it unconditionally. disarm() is
             # idempotent, so repeating it here just covers a capture that raised before the
             # call above (it must not stay armed past this context either way).
+            if self._enable_annotations and torch.distributed.is_available():
+                from torch.distributed._hooks.collective_annotations import (
+                    unregister_collective_annotation_hooks,
+                )
+
+                unregister_collective_annotation_hooks(self)
             _graph_node_callbacks.disarm()
             _set_annotations_enabled(False)
             self._resume_gc()
@@ -1529,6 +1949,7 @@ def make_graphed_callables(
     pool: _GraphPool | None = None,
     capture_error_mode: str = "global",
     enable_annotations: bool = False,
+    num_rng_states: int = 8,
 ) -> _ModuleOrCallable: ...
 
 
@@ -1541,6 +1962,7 @@ def make_graphed_callables(
     pool: _GraphPool | None = None,
     capture_error_mode: str = "global",
     enable_annotations: bool = False,
+    num_rng_states: int = 8,
 ) -> tuple[_ModuleOrCallable, ...]: ...
 
 
@@ -1552,6 +1974,7 @@ def make_graphed_callables(
     pool: _GraphPool | None = None,
     capture_error_mode: str = "global",
     enable_annotations: bool = False,
+    num_rng_states: int = 8,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
 
@@ -1591,6 +2014,8 @@ def make_graphed_callables(
             :func:`torch.cuda.graph_annotations.mark_kernels` scopes inside the
             callables (backward kernels are tagged via the scopes' autograd node
             hooks). See :mod:`torch.cuda.graph_annotations`. Default: ``False``.
+        num_rng_states (int, optional): Maximum number of distinct generator states
+            used by each forward or backward graph. Default: ``8``.
 
     .. note::
         The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
@@ -1680,10 +2105,16 @@ def make_graphed_callables(
         for i in range(len(callables))
     ]
 
-    fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
-    bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
+    fwd_graphs = [
+        torch.cuda.CUDAGraph(num_rng_states=num_rng_states)
+        for _ in range(len(callables))
+    ]
+    bwd_graphs = [
+        torch.cuda.CUDAGraph(num_rng_states=num_rng_states)
+        for _ in range(len(callables))
+    ]
 
-    mempool = graph_pool_handle() if pool is None else _get_pool_id(pool)
+    mempool = graph_pool_handle() if pool is None else pool
 
     # Warmup
     # Hopefully prevents cudnn benchmarking and other lazy-initialization cuda work

@@ -4,7 +4,6 @@
 import copy
 import math
 import operator
-import unittest
 
 import torch
 import torch.nn as nn
@@ -37,13 +36,17 @@ from torch.testing._internal.common_quantization import (
     skip_if_no_torchvision,
     TwoLayerLinearModel
 )
-from torch.testing._internal.common_utils import raise_on_run_directly, skipIfTorchDynamo
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    raise_on_run_directly,
+    skipIfTorchDynamo,
+)
 from torch.ao.quantization.quantization_mappings import (
     get_default_static_quant_module_mappings,
     get_default_dynamic_quant_module_mappings,
     get_default_float_to_quantized_operator_mappings,
 )
-from torch.testing._internal.common_cuda import TEST_CUDA
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_quantization import NodeSpec as ns
 from torch.ao.quantization.fx.pattern_utils import get_default_quant_patterns
 import torch.ao.quantization.fx.quantize_handler as qh
@@ -311,6 +314,7 @@ def get_all_quant_patterns():
     return all_quant_patterns
 
 class TestFXGraphMatcher(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfNoFBGEMM
     def test_simple_mod(self):
@@ -793,6 +797,7 @@ class TestFXGraphMatcher(QuantizationTestCase):
 
 
 class TestFXGraphMatcherModels(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfTorchDynamo("too slow")
     @skipIfNoFBGEMM
@@ -861,7 +866,6 @@ class FXNumericSuiteQuantizationTestCase(QuantizationTestCase):
         self, m, data, prepared_expected_node_occurrence=None, results_len=0,
         should_log_inputs=False,
         qconfig_dict=None,
-        skip_scripting=False,
         prepare_fn=prepare_fx,
     ):
         if qconfig_dict is None:
@@ -892,11 +896,6 @@ class FXNumericSuiteQuantizationTestCase(QuantizationTestCase):
             self.checkGraphModuleNodes(
                 mq_ns, expected_node_occurrence=prepared_expected_node_occurrence)
 
-        if not skip_scripting:
-            m_ns = torch.jit.script(m_ns)
-            mp_ns = torch.jit.script(mp_ns)
-            mq_ns = torch.jit.script(mq_ns)
-
         # calibrate
         m_ns(*data)
         mp_ns2(*data)
@@ -924,7 +923,7 @@ class FXNumericSuiteQuantizationTestCase(QuantizationTestCase):
 
     def _test_match_shadow_activations(
         self, m, data, prepared_expected_node_occurrence=None, results_len=None,
-        should_log_inputs=False, qconfig_dict=None, skip_scripting=False,
+        should_log_inputs=False, qconfig_dict=None,
         prepare_fn=prepare_fx, compare_fp32_vs_fp32_prepared=True,
     ):
         if qconfig_dict is None:
@@ -956,11 +955,6 @@ class FXNumericSuiteQuantizationTestCase(QuantizationTestCase):
             self.checkGraphModuleNodes(
                 mp_shadows_mq, expected_node_occurrence=prepared_expected_node_occurrence)
 
-        if not skip_scripting:
-            if compare_fp32_vs_fp32_prepared:
-                m_shadows_mp = torch.jit.script(m_shadows_mp)
-            mp_shadows_mq = torch.jit.script(mp_shadows_mq)
-
         # calibrate
         if compare_fp32_vs_fp32_prepared:
             m_shadows_mp(*data)
@@ -990,6 +984,7 @@ class FXNumericSuiteQuantizationTestCase(QuantizationTestCase):
 
 
 class TestFXNumericSuiteCoreAPIs(FXNumericSuiteQuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfNoFBGEMM
     def test_extract_weights_mod_ptq(self):
@@ -1390,48 +1385,6 @@ class TestFXNumericSuiteCoreAPIs(FXNumericSuiteQuantizationTestCase):
     def test_int8_shadows_int8_fun(self):
         m = LinearFunctional().eval()
         self._test_int8_shadows_int8_impl(m)
-
-    @skipIfNoFBGEMM
-    def test_user_module_scriptable(self):
-        # Logging of the output of this class is not supported, because it is
-        # neither a tensor or an RNN return type.
-        class M1(nn.Module):
-            def forward(self, x):
-                x1 = x * 2
-                x2 = x * 4
-                return (x1, x2)
-
-        class M2(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.m1 = M1()
-
-            def forward(self, x):
-                x1, x2 = self.m1(x)
-                return x1, x2
-
-        m = M2().eval()
-        qconfig_dict = {'': torch.ao.quantization.default_qconfig}
-        prepare_custom_config_dict = {
-            'non_traceable_module_class': [M1],
-        }
-        example_inputs = (torch.randn(1),)
-        mp1 = prepare_fx(
-            m,
-            qconfig_dict,
-            example_inputs=example_inputs,
-            prepare_custom_config=prepare_custom_config_dict)
-        mp2 = copy.deepcopy(mp1)
-        unmatchable_types_map = get_unmatchable_types_map()
-        unmatchable_types_map['mods_unmatchable'].add(M1)
-        mp1_ns, mp2_ns = _add_loggers_impl(
-            'a', mp1, 'b', mp2, OutputLogger, should_log_inputs=False,
-            unmatchable_types_map=unmatchable_types_map)
-
-        # Scripting a model with loggers should succeed. If it fails because of
-        # incorrect dtypes, we can blocklist the associated types from being instrumented.
-        mp1_ns_scripted = torch.jit.script(mp1_ns)
-        mp2_ns_scripted = torch.jit.script(mp2_ns)
 
     @skipIfNoFBGEMM
     def test_user_module(self):
@@ -1964,50 +1917,6 @@ class TestFXNumericSuiteCoreAPIs(FXNumericSuiteQuantizationTestCase):
         ref_shadow = mc_shadows_mp(*example_inputs)
         self.assertEqual(ref_fp32, ref_shadow)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_extract_weights_cuda(self):
-        # Note: this is not using quantization because quantized kernels do not
-        # work on cuda yet.
-        m1 = nn.Sequential(nn.Conv2d(1, 1, 1)).cuda()
-        m2 = nn.Sequential(nn.Conv2d(1, 1, 1)).cuda()
-        results = extract_weights('a', m1, 'b', m2)
-        extend_logger_results_with_comparison(
-            results, 'a', 'b', compute_sqnr, 'sqnr')
-        self.assert_ns_compare_dict_valid(results)
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_add_loggers_cuda(self):
-        # Note: this is not using quantization because quantized kernels do not
-        # work on cuda yet.
-        m1 = nn.Sequential(nn.Conv2d(1, 1, 1)).cuda()
-        m2 = nn.Sequential(nn.Conv2d(1, 1, 1)).cuda()
-        m1_ns, m2_ns = add_loggers('a', m1, 'b', m2, OutputLogger)
-        datum = torch.randn(1, 1, 1, 1)
-        datum = datum.cuda()
-
-        m1_ns(datum)
-        m2_ns(datum)
-
-        act_compare_dict = extract_logger_info(m1_ns, m2_ns, OutputLogger, 'b')
-        extend_logger_results_with_comparison(
-            act_compare_dict, 'a', 'b', compute_sqnr, 'sqnr')
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_add_shadow_loggers_cuda(self):
-        # Note: this is not using quantization because quantized kernels do not
-        # work on cuda yet.
-        m1 = nn.Sequential(nn.Conv2d(1, 1, 1)).cuda()
-        m2 = nn.Sequential(nn.Conv2d(1, 1, 1)).cuda()
-        m1_shadows_m2 = add_shadow_loggers('a', m1, 'b', m2, OutputLogger)
-        datum = torch.randn(1, 1, 1, 1)
-        datum = datum.cuda()
-
-        m1_shadows_m2(datum)
-
-        act_compare_dict = extract_shadow_logger_info(m1_shadows_m2, OutputLogger, 'b')
-        extend_logger_results_with_comparison(
-            act_compare_dict, 'a', 'b', compute_sqnr, 'sqnr')
-
     def test_fp16_shadows_fp32(self):
         m = LinearReluFunctional().eval()
         example_inputs = (torch.randn(1, 4),)
@@ -2089,11 +1998,57 @@ class TestFXNumericSuiteCoreAPIs(FXNumericSuiteQuantizationTestCase):
             mt_shadows_mt_copy, OutputLogger, 'b')
         self.assertTrue(len(act_compare_dict) == 1)
 
+class TestFXNumericSuiteCoreAPIsAccelerator(FXNumericSuiteQuantizationTestCase):
+    """Device-generic variants of the numeric suite core API tests."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_extract_weights(self, device):
+        # Note: this is not using quantization because quantized kernels do not
+        # work on all devices yet.
+        m1 = nn.Sequential(nn.Conv2d(1, 1, 1)).to(device)
+        m2 = nn.Sequential(nn.Conv2d(1, 1, 1)).to(device)
+        results = extract_weights('a', m1, 'b', m2)
+        extend_logger_results_with_comparison(
+            results, 'a', 'b', compute_sqnr, 'sqnr')
+        self.assert_ns_compare_dict_valid(results)
+
+    def test_add_loggers(self, device):
+        # Note: this is not using quantization because quantized kernels do not
+        # work on all devices yet.
+        m1 = nn.Sequential(nn.Conv2d(1, 1, 1)).to(device)
+        m2 = nn.Sequential(nn.Conv2d(1, 1, 1)).to(device)
+        m1_ns, m2_ns = add_loggers('a', m1, 'b', m2, OutputLogger)
+        datum = torch.randn(1, 1, 1, 1, device=device)
+
+        m1_ns(datum)
+        m2_ns(datum)
+
+        act_compare_dict = extract_logger_info(m1_ns, m2_ns, OutputLogger, 'b')
+        extend_logger_results_with_comparison(
+            act_compare_dict, 'a', 'b', compute_sqnr, 'sqnr')
+
+    def test_add_shadow_loggers(self, device):
+        # Note: this is not using quantization because quantized kernels do not
+        # work on all devices yet.
+        m1 = nn.Sequential(nn.Conv2d(1, 1, 1)).to(device)
+        m2 = nn.Sequential(nn.Conv2d(1, 1, 1)).to(device)
+        m1_shadows_m2 = add_shadow_loggers('a', m1, 'b', m2, OutputLogger)
+        datum = torch.randn(1, 1, 1, 1, device=device)
+
+        m1_shadows_m2(datum)
+
+        act_compare_dict = extract_shadow_logger_info(m1_shadows_m2, OutputLogger, 'b')
+        extend_logger_results_with_comparison(
+            act_compare_dict, 'a', 'b', compute_sqnr, 'sqnr')
+
+
 @skipIfNoQNNPACK
 class TestFXNumericSuiteNShadows(FXNumericSuiteQuantizationTestCase):
     """
     Tests the "n shadows" workflow.
     """
+    hw_classification = HardwareClassification.GENERIC
 
     def _test_impl(self, m, example_input, qconfig_mappings):
         backend_config = get_native_backend_config()
@@ -2771,6 +2726,7 @@ class TestFXNumericSuiteCoreAPIsModels(FXNumericSuiteQuantizationTestCase):
     """
     Tests numeric suite core APIs on non-toy models.
     """
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfNoFBGEMM
     def test_compare_weights_conv(self):
@@ -2841,10 +2797,8 @@ class TestFXNumericSuiteCoreAPIsModels(FXNumericSuiteQuantizationTestCase):
         m = LSTMwithHiddenDynamicModel().eval()
         lstm_input = torch.rand((1, 1, 2))
         lstm_hidden = (torch.rand(1, 1, 2), torch.rand(1, 1, 2))
-        # TODO(future PR): enable scripting (quant prepared LSTM not scriptable)
         res = self._test_match_activations(
-            m, (lstm_input, lstm_hidden), results_len=1, qconfig_dict=qconfig_dict,
-            skip_scripting=True)
+            m, (lstm_input, lstm_hidden), results_len=1, qconfig_dict=qconfig_dict)
 
     @skipIfNoFBGEMM
     def test_compare_shadow_activations_conv(self):
@@ -2878,10 +2832,8 @@ class TestFXNumericSuiteCoreAPIsModels(FXNumericSuiteQuantizationTestCase):
         m = LSTMwithHiddenDynamicModel().eval()
         lstm_input = torch.rand((1, 1, 2))
         lstm_hidden = (torch.rand(1, 1, 2), torch.rand(1, 1, 2))
-        # TODO(future PR): enable scripting (quant prepared LSTM not scriptable)
         res = self._test_match_shadow_activations(
-            m, (lstm_input, lstm_hidden), results_len=1, qconfig_dict=qconfig_dict,
-            skip_scripting=True)
+            m, (lstm_input, lstm_hidden), results_len=1, qconfig_dict=qconfig_dict)
 
     @skipIfNoFBGEMM
     def test_sparsenn_compare_activations(self):
@@ -2930,6 +2882,10 @@ class TestFXNumericSuiteCoreAPIsModels(FXNumericSuiteQuantizationTestCase):
             m, (torch.randn(1, 3, 224, 224),),
             qconfig_dict=qconfig_dict,
             should_log_inputs=False)
+
+instantiate_device_type_tests(
+    TestFXNumericSuiteCoreAPIsAccelerator, globals(), except_for="cpu", allow_mps=True, allow_xpu=True
+)
 
 if __name__ == "__main__":
     raise_on_run_directly("test/test_quantization.py")

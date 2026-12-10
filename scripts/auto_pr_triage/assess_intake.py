@@ -23,7 +23,6 @@ from github_api import (
     PullRequestRef,
     SUBMITTED_REVIEW_STATES,
 )
-from identifiers import TARGET_BASE_REF
 from schemas import (
     IntakeFacts,
     IntakeResult,
@@ -47,14 +46,9 @@ PASSIVE_TIMELINE_EVENTS = frozenset(
         "unsubscribed",
     }
 )
-TRIGGER_LABEL = "open source"
-HANDLED_LABELS = frozenset(
-    {
-        "triaged",
-        "bot-triaged",
-        "bot-triage-error",
-    }
-)
+# Auto PR Triage runs on every push, so an earlier outcome doesn't stop a run;
+# only this human opt-out does.
+OPT_OUT_LABELS = frozenset({"no automated triage"})
 # GitHub does not link references inside comments or code.
 UNRENDERED_MARKDOWN_RE = re.compile(
     r"<!--.*?(?:-->|\Z)|(`{3,}|~{3,}).*?(?:\1|\Z)|`[^`\n]*`", re.DOTALL
@@ -129,6 +123,17 @@ def fetch_user_has_triage_permission(
 ) -> bool:
     """Return whether GitHub grants one user triage-or-higher repository access."""
 
+    return any(fetch_user_permissions(github=github, repo=repo, login=login).values())
+
+
+def fetch_user_permissions(
+    *,
+    github: GitHubClient,
+    repo: str,
+    login: str,
+) -> dict[str, bool]:
+    """Return one user's triage, push, maintain, and admin repository access."""
+
     encoded_login = quote(login, safe="")
     response = github.json(f"repos/{repo}/collaborators/{encoded_login}/permission")
     if not isinstance(response, dict):
@@ -148,7 +153,7 @@ def fetch_user_has_triage_permission(
         or not all(isinstance(value, bool) for value in access.values())
     ):
         raise RuntimeError("collaborator permission response is inconsistent")
-    return any(access.values())
+    return access
 
 
 def _human_login(
@@ -206,23 +211,15 @@ def fetch_maintainer_activity(
             )
             signal = "comment" if event_name == "commented" else "review"
         elif isinstance(event_name, str) and event_name not in PASSIVE_TIMELINE_EVENTS:
-            label = event.get("label")
-            if (
-                event_name in {"labeled", "unlabeled"}
-                and isinstance(label, dict)
-                and label.get("name") == TRIGGER_LABEL
-            ):
+            # Labels route PRs and record outcomes; they are not engagement.
+            if event_name in {"labeled", "unlabeled"}:
                 continue
             login = _human_login(
                 value=event.get("actor"),
                 context="activity actor",
                 excluded_login=author_login,
             )
-            signal = {
-                "labeled": "label_change",
-                "review_requested": "review_request",
-                "unlabeled": "label_change",
-            }.get(event_name, event_name)
+            signal = {"review_requested": "review_request"}.get(event_name, event_name)
         if login is None or signal is None:
             continue
         candidates.setdefault(login.casefold(), set()).add(signal)
@@ -333,8 +330,8 @@ def fetch_actionable_labelers(
     ][:limit]
 
 
-def is_already_handled(labels: Any) -> bool:
-    """Return whether a prior triage outcome makes this run a no-op."""
+def is_opted_out(labels: Any) -> bool:
+    """Return whether an opt-out label makes this run a no-op."""
 
     if not isinstance(labels, list) or any(
         not isinstance(label, dict)
@@ -344,7 +341,7 @@ def is_already_handled(labels: Any) -> bool:
     ):
         raise RuntimeError("pull request labels are invalid")
     names = {label["name"].casefold() for label in labels}
-    return bool(names & HANDLED_LABELS)
+    return bool(names & OPT_OUT_LABELS)
 
 
 def fetch_issue_labels(
@@ -450,6 +447,18 @@ def verify_description_claims(
     return sorted(supporters, key=str.casefold), actionable_issues
 
 
+def native_stack_trunk(pr_data: dict[str, Any]) -> str | None:
+    """Return the trunk of the GitHub-native stack the PR is in, or None when it is in none.
+
+    GitHub omits ``stack`` for a PR in no stack.
+    """
+
+    stack = pr_data.get("stack")
+    base = stack.get("base") if isinstance(stack, dict) else None
+    ref = base.get("ref") if isinstance(base, dict) else None
+    return ref if isinstance(ref, str) else None
+
+
 def assess_intake(
     pr: PullRequestRef,
     /,
@@ -485,19 +494,25 @@ def assess_intake(
         raise RuntimeError("pull request response is incomplete")
     if pr_number != pr.number or base_repo.casefold() != pr.repo.casefold():
         raise RuntimeError("pull request identity does not match the target")
-    is_open_non_draft_pr_against_main = (
-        base_ref == TARGET_BASE_REF and state == "open" and not draft
+    # ghstack opens each PR in a stack against its own gh/<user>/<N>/base branch;
+    # a GitHub-native stack opens each PR above the bottom against the branch of
+    # the PR below it, and names the stack's trunk in `stack.base.ref`.
+    targets_main = (
+        base_ref == "main"
+        or (base_ref.startswith("gh/") and base_ref.endswith("/base"))
+        or native_stack_trunk(pr_data) == "main"
     )
+    is_open_non_draft_pr_against_main = targets_main and state == "open" and not draft
 
-    already_handled = is_already_handled(pr_data.get("labels"))
+    opted_out = is_opted_out(pr_data.get("labels"))
     body = pr_data.get("body") or ""
     author_has_triage_permission = False
     actionable_linked_issues: list[int] = []
     maintainer_activity = None
     supporters: list[str] = []
     actionable_part_of_issues: list[int] = []
-    # Every fact is gathered for an active, unhandled PR; none can matter otherwise.
-    if is_open_non_draft_pr_against_main and not already_handled:
+    # Every fact is gathered for an active PR; none can matter otherwise.
+    if is_open_non_draft_pr_against_main and not opted_out:
         author_has_triage_permission = fetch_user_has_triage_permission(
             github=pr.github,
             repo=pr.repo,
@@ -544,7 +559,7 @@ def assess_intake(
         )
     facts = {
         "is_open_non_draft_pr_against_main": is_open_non_draft_pr_against_main,
-        "is_already_handled": already_handled,
+        "is_opted_out": opted_out,
         "author_has_triage_permission": author_has_triage_permission,
         "has_actionable_linked_issue": bool(actionable_linked_issues),
         "has_maintainer_activity": maintainer_activity is not None,
@@ -555,7 +570,7 @@ def assess_intake(
     actionable_labelers: list[str] = []
     maintainer_requested_reviewers: list[str] = []
     if admitted:
-        # Handoff reviewers let planning triage a PR with uncovered concerns.
+        # Handoff reviewers let planning triage a PR without owners.
         actionable_labelers = fetch_actionable_labelers(
             github=pr.github,
             repo=pr.repo,
@@ -587,7 +602,10 @@ def assess_intake(
         actionable_labelers=tuple(actionable_labelers),
         maintainer_requested_reviewers=tuple(maintainer_requested_reviewers),
     )
-    return IntakeResult(identity, intake_facts, author_login, pr_data["title"], body)
+    labels = tuple(sorted({label["name"].casefold() for label in pr_data["labels"]}))
+    return IntakeResult(
+        identity, intake_facts, author_login, pr_data["title"], body, labels
+    )
 
 
 def write_json(*, path: Path, value: Any) -> None:
@@ -603,7 +621,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("pr", type=int, help="pull request number")
     parser.add_argument("--repository", required=True)
     parser.add_argument("--workflow-sha", required=True)
-    parser.add_argument("--expected-base-ref", required=True)
     parser.add_argument("--proxy", default=os.environ.get("HTTPS_PROXY"))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--github-output", type=Path)
@@ -616,8 +633,6 @@ def main() -> int:
     args = parse_args()
     if args.pr < 1:
         raise SystemExit("PR number must be positive")
-    if args.expected_base_ref != TARGET_BASE_REF:
-        raise SystemExit(f"--expected-base-ref must be {TARGET_BASE_REF}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     try:
         intake = assess_intake(
@@ -646,8 +661,8 @@ def main() -> int:
         status = "passes intake"
     elif not facts.is_open_non_draft_pr_against_main:
         status = "PR is outside the active target state"
-    elif facts.is_already_handled:
-        status = "existing triage outcome recorded"
+    elif facts.is_opted_out:
+        status = "opted out with `no automated triage`"
     else:
         status = "fails intake unless a team's bypass matches"
     print(f"{args.repository}#{args.pr}: {status}", flush=True)

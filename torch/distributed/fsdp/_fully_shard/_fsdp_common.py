@@ -24,12 +24,16 @@ _R = TypeVar("_R")
 
 def _dynamo_disable(func: Callable[_P, _R]) -> Callable[_P, _R]:
     """Disable dynamo tracing for FSDP hooks."""
+    disabled_func: Callable[_P, _R] | None = None
 
     @functools.wraps(func)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs):
-        return torch._dynamo.disable(
-            func, recursive=True, reason="skipping FSDP hooks"
-        )(*args, **kwargs)
+        nonlocal disabled_func
+        if disabled_func is None:
+            disabled_func = torch._dynamo.disable(
+                func, recursive=True, reason="skipping FSDP hooks"
+            )
+        return disabled_func(*args, **kwargs)
 
     return wrapper
 
@@ -126,6 +130,8 @@ def _is_composable_with_fsdp(module: nn.Module) -> bool:
     return "replicate" not in registry
 
 
+# Unused within FSDP since the reduce-scatter buffer is sized from the padded
+# sharded parameters; kept for external callers that import it from here.
 def _get_dim0_padded_size(tensor_size: torch.Size, dim0_factor: int) -> torch.Size:
     padded_dim0 = math.ceil(tensor_size[0] / dim0_factor) * dim0_factor
     return torch.Size([padded_dim0]) + tensor_size[1:]

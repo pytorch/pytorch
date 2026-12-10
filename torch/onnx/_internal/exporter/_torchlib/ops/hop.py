@@ -19,6 +19,7 @@ def call_op(
     *args: ir.Value | None,
     _num_outputs: int = 1,
     _domain: str = "",
+    _version: int | None = None,
     **kwargs: int | float | str | bool | ir.Graph | ir.TensorProtocol | Sequence[int],
 ) -> Sequence[ir.Value]:
     """Call an operator with the given arguments and keyword arguments.
@@ -48,6 +49,14 @@ def call_op(
         for attr in ir_convenience.convert_attributes(kwargs)
         if attr.value is not None  # type: ignore[union-attr]
     ]
+    # Only inherit the tracer's opset version when emitting an op in the
+    # tracer's domain (standard ONNX domain ""). Custom/local function domains
+    # (e.g. "pkg.torch.__subgraph__") have independent opset versioning.
+    version = (
+        tracer.opset.version
+        if _version is None and _domain == tracer.opset.domain
+        else _version
+    )
     tracer.nodes.append(
         node := ir.Node(
             _domain,
@@ -55,7 +64,7 @@ def call_op(
             inputs=inputs,
             attributes=attributes,
             num_outputs=_num_outputs,
-            version=tracer.opset.version,
+            version=version,
         )
     )
     return node.outputs

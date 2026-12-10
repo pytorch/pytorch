@@ -1,19 +1,27 @@
 name: Auto PR Triage
 
-# Intentional one-pass execution: analyze reads each PR, triage signal, and
-# reviewer state once and plans the exact effects. Live apply executes
-# that plan. Separate calls can observe different moments, later changes are
-# ignored for this run, and stale effects are bounded and recoverable.
-
+# Runs for every non-draft PR when it is opened, reopened, marked ready for
+# review, or pushed to, so codepath owners are requested as GitHub's CODEOWNERS
+# did and ownership is reevaluated as the diff changes. Adding `bot-retriage`
+# also starts a run, e.g. after the description gains an issue link without a
+# push; only `no automated triage` makes a run a no-op. Each run reads the PR,
+# its triage signals, and reviewer state once and plans the exact effects
+# against what earlier runs and people already did; live apply executes that
+# plan. Separate calls can observe different moments, later changes are ignored
+# for this run, and stale effects are bounded and recoverable.
+# `open source` still starts a run until torchci re-runs triage through
+# `bot-retriage`; drop it from the conditions below after that.
 on:
   pull_request_target:
-    types: [labeled, ready_for_review]
+    types: [opened, reopened, ready_for_review, synchronize, labeled]
 
-# GitHub keeps one pending run per group, so a burst of label events would let
-# an unrelated label's run replace the pending `open source` run and then skip.
-# Only entry events share the per-PR group.
+# Runs on one PR never overlap: each plans against the labels and reviewers the
+# previous one left. GitHub keeps one pending run per group, and a newer entry
+# event replacing a pending run loses nothing, since every run reads the current
+# PR. Other label events get their own group (their job is skipped), so they
+# can't replace a pending entry run.
 concurrency:
-  group: auto-pr-triage-${{ github.event.pull_request.number }}-${{ ((github.event.action == 'labeled' && github.event.label.name == 'open source') || github.event.action == 'ready_for_review') && 'entry' || github.run_id }}
+  group: auto-pr-triage-${{ github.event.pull_request.number }}-${{ (github.event.action != 'labeled' || github.event.label.name == 'bot-retriage' || github.event.label.name == 'open source') && 'entry' || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -26,18 +34,15 @@ jobs:
     if: >-
       github.repository_owner == 'pytorch' &&
       github.event.pull_request.state == 'open' &&
-      github.event.pull_request.base.ref == 'main' &&
       !github.event.pull_request.draft &&
-      ((github.event.action == 'labeled' &&
-        github.event.label.name == 'open source') ||
-       (github.event.action == 'ready_for_review' &&
-        contains(github.event.pull_request.labels.*.name, 'open source')))
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'bot-retriage' ||
+       github.event.label.name == 'open source')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: bedrock
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
-      should-run: ${{ steps.history.outputs.should-run }}
       action-plan-json: ${{ steps.auto-pr-triage.outputs.action-plan-json }}
     permissions:
       contents: read
@@ -51,69 +56,7 @@ jobs:
           [[ "$AUTO_PR_TRIAGE_MODE" == "shadow" || "$AUTO_PR_TRIAGE_MODE" == "live" ]] || exit 1
           echo "mode=$AUTO_PR_TRIAGE_MODE" >> "$GITHUB_OUTPUT"
 
-      - name: Admit the label event or the first ready event after it
-        id: history
-        env:
-          EVENT_ACTION: ${{ github.event.action }}
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
-          [[ "$EVENT_ACTION" == "labeled" || "$EVENT_ACTION" == "ready_for_review" ]] || exit 1
-          HISTORY="$(
-            # GraphQL variables must remain literal for gh to bind with -F.
-            # shellcheck disable=SC2016
-            gh api graphql \
-              -F owner="${REPOSITORY%%/*}" \
-              -F name="${REPOSITORY#*/}" \
-              -F number="$PR_NUMBER" \
-              -f query='query($owner: String!, $name: String!, $number: Int!) {
-                repository(owner: $owner, name: $name) {
-                  pullRequest(number: $number) {
-                    timelineItems(
-                      last: 100
-                      itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]
-                    ) {
-                      nodes {
-                        __typename
-                        ... on LabeledEvent { label { name } }
-                      }
-                      pageInfo { hasPreviousPage }
-                    }
-                  }
-                }
-              }'
-          )"
-          HISTORY_TRUNCATED="$(
-            jq -r '.data.repository.pullRequest.timelineItems.pageInfo.hasPreviousPage' <<<"$HISTORY"
-          )"
-          LATEST_LABEL_INDEX="$(
-            jq '[.data.repository.pullRequest.timelineItems.nodes | to_entries[] | select(.value.__typename == "LabeledEvent" and .value.label.name == "open source") | .key] | max // -1' <<<"$HISTORY"
-          )"
-          READY_EVENT_COUNT="$(
-            jq --argjson label_index "$LATEST_LABEL_INDEX" '[.data.repository.pullRequest.timelineItems.nodes | to_entries[] | select(.key > $label_index and .value.__typename == "ReadyForReviewEvent")] | length' <<<"$HISTORY"
-          )"
-          [[ "$HISTORY_TRUNCATED" == "true" || "$HISTORY_TRUNCATED" == "false" ]] || exit 1
-          [[ "$LATEST_LABEL_INDEX" =~ ^-?[0-9]+$ ]] || exit 1
-          [[ "$READY_EVENT_COUNT" =~ ^[0-9]+$ ]] || exit 1
-          # Adding `open source` needs triage permission, so every such event
-          # is a deliberate request to triage; a PR that already has an outcome
-          # label is a no-op. Remove and re-add the label to triage again.
-          if [[ "$EVENT_ACTION" == "labeled" ]]; then
-            echo "should-run=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$HISTORY_TRUNCATED" == "true" ]]; then
-            echo "should-run=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Auto PR Triage because entry-event history exceeds 100 matching events."
-          elif [[ "$EVENT_ACTION" == "ready_for_review" && "$LATEST_LABEL_INDEX" -ge 0 && "$READY_EVENT_COUNT" == "1" ]]; then
-            echo "should-run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "should-run=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping repeated or ineligible $EVENT_ACTION event for $REPOSITORY#$PR_NUMBER."
-          fi
-
       - name: Set Auto PR Triage artifact directory
-        if: steps.history.outputs.should-run == 'true'
         id: paths
         env:
           OUTPUT_DIR: ${{ runner.temp }}/auto-pr-triage-${{ github.run_id }}-${{ github.run_attempt }}
@@ -121,19 +64,43 @@ jobs:
           mkdir -p "$OUTPUT_DIR"
           echo "output-dir=$OUTPUT_DIR" >> "$GITHUB_OUTPUT"
 
-      - if: steps.history.outputs.should-run == 'true'
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
           persist-credentials: false
           ref: ${{ github.sha }}
 
+      # trusted_config.py reads OWNERSHIP.yaml with PyYAML.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: python3 -m pip install pyyaml==6.0.2
+
+      # A dedicated app keeps analysis reads off the shared GITHUB_TOKEN rate limit.
+      # GITHUB_TOKEN reads if minting fails.
+      - name: Mint read-only triage app token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.TRIAGE_APP_ID }}
+          private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: read
+          permission-pull-requests: read
+
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage app token; this run uses GITHUB_TOKEN."
+
       - name: Analyze PR ownership
-        if: steps.history.outputs.should-run == 'true'
         id: auto-pr-triage
         uses: ./.github/actions/auto-pr-triage
         with:
-          expected-base-ref: ${{ github.event.pull_request.base.ref }}
+          github-token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           output-dir: ${{ steps.paths.outputs.output-dir }}
           pr-number: ${{ github.event.pull_request.number }}
           repository: ${{ github.repository }}
@@ -143,12 +110,11 @@ jobs:
       # Logs, the step summary, and these artifacts are visible to anyone who can
       # read this repository's Actions runs, so nothing here may hold secrets.
       # They hold PR content, checked-in config, and LLM output from a session
-      # with no tools or credential access. The full Claude transcript
-      # (execution.json) is uploaded only when the analysis action fails.
+      # whose only tool is submit_result and that has no credential access. The
+      # pi-agent action also uploads its own transcript artifact on every run;
+      # execution.json is copied here only when the analysis action fails.
       - name: Upload human-review result
-        if: >-
-          steps.history.outputs.should-run == 'true' &&
-          steps.auto-pr-triage.outcome == 'success'
+        if: steps.auto-pr-triage.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: auto-pr-triage-human-review-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
@@ -166,7 +132,6 @@ jobs:
       - name: Upload Auto PR Triage failure diagnostics
         if: >-
           always() &&
-          steps.history.outputs.should-run == 'true' &&
           steps.auto-pr-triage.outcome != 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -188,7 +153,6 @@ jobs:
     if: >-
       needs.analyze.result == 'success' &&
       needs.analyze.outputs.mode == 'live' &&
-      needs.analyze.outputs.should-run == 'true' &&
       needs.analyze.outputs.action-plan-json != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -226,7 +190,6 @@ jobs:
       (needs.analyze.result == 'failure' ||
        needs.apply.result == 'failure' ||
        (needs.analyze.result == 'success' &&
-        needs.analyze.outputs.should-run == 'true' &&
         needs.apply.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
