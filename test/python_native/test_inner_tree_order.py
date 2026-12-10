@@ -329,6 +329,25 @@ class TestInnerTreeOrder(TestCase):
         got = self._run(T.SumOps, x.view(1, n))
         self.assertEqual(got.double().item(), float(n), atol=0, rtol=1e-6)
 
+    # Step 2 takes the strided general route; n = 1 coalesces away and needs no step 2.
+    @parametrize("n,step", [(1, 1), (127, 1), (127, 2), (4096, 1), (4096, 2)])
+    def test_welford_infinities_give_nan_like_aten(self, n, step):
+        # With an m2 = 0 leaf, a lone infinity gives var 0 and a last-position one +inf.
+        # Rows cycle through +inf last, -inf mid, NaN first, +inf first with -inf last,
+        # and finite.
+        x = torch.randn(20, n * step, device="cuda")[:, ::step]
+        x[0::5, -1] = torch.inf
+        x[1::5, n // 2] = -torch.inf
+        x[2::5, 0] = torch.nan
+        x[3::5, 0], x[3::5, -1] = torch.inf, -torch.inf
+        with torch.backends.python_native.cutedsl.disabled():
+            want = x.double().var(dim=1, correction=0).float()
+        trait = T.WelfordOps(correction=0, acc=cutlass.Float32)
+        key = f"inner_tree_test_welford_inf_{step}"
+        with _order_on():
+            got = kg.reduce_dim(trait, key, x, [1], torch.float32)
+        self.assertEqual(got, want, atol=1e-5, rtol=1e-5)
+
     @parametrize(
         "name",
         [
