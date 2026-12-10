@@ -132,7 +132,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             # Should not raise due to signature mismatch
             torch.ops.streams.record_stream.default(t, 0)
 
-    def test_expand_dict_returning_deps_triton_kernel(self) -> None:
+    def test_expand_multi_output_deps_triton_kernel(self) -> None:
         """Triton kernel dicts must not be passed through control_deps.
 
         triton_kernel_wrapper_functional returns a dict.  If the dict node is
@@ -141,12 +141,12 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         raw Python dict (via replace_with_graph -> replace_all_uses_with),
         corrupting the graph and causing KeyError during lowering.
 
-        _expand_dict_returning_deps should insert per-key getitem nodes
+        _expand_multi_output_deps should move per-key getitem nodes
         *before* the sync so that only tensor-valued nodes are passed through.
         """
         import operator
 
-        from torch._functorch._aot_autograd.streams import _expand_dict_returning_deps
+        from torch._functorch._aot_autograd.streams import _expand_multi_output_deps
 
         graph = torch.fx.Graph()
         # Placeholder input
@@ -194,24 +194,18 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         # deps_with_uses_after_sync: triton_func has getitem_out as after-sync user
         deps = [triton_func]
 
-        expanded = _expand_dict_returning_deps(deps, visited, graph, sync_node)
+        expanded = _expand_multi_output_deps(
+            deps, visited, sync_node, lambda dep: lambda user: user not in visited
+        )
 
-        # The triton_func dict should NOT be in the expanded list
-        self.assertNotIn(triton_func, expanded)
-
-        # Instead, we should have a new getitem node for key "Out"
-        self.assertEqual(len(expanded), 1)
-        new_gi = expanded[0]
-        self.assertEqual(new_gi.target, operator.getitem)
-        self.assertEqual(new_gi.args, (triton_func, "Out"))
-
-        # The new getitem should be BEFORE the sync in graph order
+        # Instead of the triton_func dict, its getitem for key "Out" is passed
+        # through, moved BEFORE the sync in graph order
+        self.assertEqual(expanded, [getitem_out])
         node_order = list(graph.nodes)
-        self.assertLess(node_order.index(new_gi), node_order.index(sync_node))
-
-        # The old getitem_out should have been erased; add_node now uses new_gi
-        self.assertNotIn(getitem_out, set(graph.nodes))
-        self.assertIn(new_gi, add_node.all_input_nodes)
+        self.assertLess(node_order.index(getitem_out), node_order.index(sync_node))
+        # so the graph walk does not process it a second time
+        self.assertIn(getitem_out, visited)
+        graph.lint()
 
     def test_control_deps_does_not_keep_dead_nodes_alive(self) -> None:
         # E.g. the unused forward outputs of a joint backward invoke_subgraph,
@@ -242,6 +236,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertNotIn(dead, set(graph.nodes))
         graph.lint()
 
+    @parametrize("multi_output", [True, False])
     @parametrize(
         "sync_name,sync_args",
         [
@@ -255,11 +250,17 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             map(str, (sync_name, *sync_args))
         ),
     )
-    def test_control_deps_passthrough_across_syncs(self, sync_name, sync_args) -> None:
-        # The record_event passes y through and rewires out to its passthrough
-        # after the later sync's deps were collected. out must still be ordered
-        # after the later sync, including a wait_stream(2, 3) that doesn't
-        # involve the record_event's stream.
+    def test_control_deps_passthrough_across_syncs(
+        self, sync_name, sync_args, multi_output
+    ) -> None:
+        # Like the backward invoke_subgraph in a joint graph, whose output tuple
+        # the partitioner later shrinks: only its tensor outputs may be passed
+        # through control_deps. The record_event moves mean in front of itself
+        # after the later sync's deps were collected, so mean must stay valid.
+        # Either way, out must still be ordered after the later sync, including
+        # a wait_stream(2, 3) that doesn't involve the record_event's stream.
+        import operator
+
         from torch._functorch._aot_autograd.streams import (
             set_stream,
             wrap_all_sync_nodes_with_control_deps,
@@ -269,13 +270,22 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
         inp.meta["val"] = torch.ones(2)
-        y = graph.call_function(torch.ops.aten.sin.default, (inp,))
-        y.meta["val"] = torch.ones(2)
-        set_stream(y, 1)
+        if multi_output:
+            producer = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+            producer.meta["val"] = (torch.ones(()), torch.ones(()))
+        else:
+            producer = graph.call_function(torch.ops.aten.sin.default, (inp,))
+            producer.meta["val"] = torch.ones(2)
+        set_stream(producer, 1)
         graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        mean = producer
+        if multi_output:
+            mean = graph.call_function(operator.getitem, (producer, 1))
+            mean.meta["val"] = torch.ones(())
+            set_stream(mean, 1)
         graph.call_function(getattr(torch.ops.streams, sync_name).default, sync_args)
-        out = graph.call_function(torch.ops.aten.mul.Tensor, (y, 2))
-        out.meta["val"] = torch.ones(2)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = mean.meta["val"]
         set_stream(out, 2)
         graph.output(out)
         gm = torch.fx.GraphModule({}, graph)
@@ -287,7 +297,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             op="call_function", target=control_deps
         )
         self.assertIn(sync_name, later_ctrl.args[1].name)
-        self.assertEqual(record_ctrl.args[2:], (y,))
+        self.assertEqual(record_ctrl.args[2:], (mean,))
         self.assertIs(out.args[0].args[0], later_ctrl)
 
     def test_control_deps_passthrough_after_partial_rewrite(self) -> None:
@@ -335,6 +345,76 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertEqual(set(first_wait_ctrl.args[2:]), {wait_event_p, p})
         self.assertIs(c2.args[0].target, operator.getitem)
         self.assertIs(c2.args[0].args[0], last_wait_ctrl)
+
+    def test_control_deps_container_returned_from_graph(self) -> None:
+        # The sync never rewires a forward value's output users, so returning
+        # var_mean doesn't keep it as a pass-through next to its getitem.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 1)
+        graph.output((out, var_mean))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(ctrl.args[2:], (mean,))
+
+    def test_expand_multi_output_deps_nested_and_other_users(self) -> None:
+        import operator
+
+        from torch._functorch._aot_autograd.streams import _expand_multi_output_deps
+
+        def nested(x):
+            return (x, x), x
+
+        def nested_user(t):
+            return t[1]
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        outer = graph.call_function(nested, (inp,))
+        outer.meta["val"] = ((torch.ones(2), torch.ones(2)), torch.ones(2))
+        sync = graph.call_function(torch.ops.streams.record_event.default, (0, 0))
+        inner = graph.call_function(operator.getitem, (outer, 0))
+        inner.meta["val"] = (torch.ones(2), torch.ones(2))
+        leaf = graph.call_function(operator.getitem, (inner, 0))
+        leaf.meta["val"] = torch.ones(2)
+        # outer itself also has an after-sync user that is not a getitem
+        other = graph.call_function(nested_user, (outer,))
+        graph.output((leaf, other))
+
+        visited = {inp, outer, sync}
+        expanded = _expand_multi_output_deps(
+            [outer], visited, sync, lambda dep: lambda user: user not in visited
+        )
+
+        # outer stays a pass-through for its other user, and of the nested
+        # getitems only the tensor-valued leaf is passed through.
+        self.assertEqual(expanded, [outer, leaf])
+        node_order = list(graph.nodes)
+        self.assertLess(node_order.index(leaf), node_order.index(sync))
+        graph.lint()
 
     def test_registered_device_stream_event_in_graph_classes(self):
         class TestStream(torch.Stream):
