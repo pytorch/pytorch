@@ -5,7 +5,7 @@ import contextlib
 import itertools
 import threading
 import time
-from concurrent.futures import Future as _ThreadFuture
+from concurrent.futures import Future as _ThreadFuture, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, cast, Literal, Self, TYPE_CHECKING
 
@@ -47,12 +47,17 @@ def _copy_bytes(dst: torch.Tensor, src: torch.Tensor) -> None:
             dst.copy_(src)
             return
         streams = [torch.Stream(device=dev) for dev in devices]
+        events: list[torch.Event] = []
         with contextlib.ExitStack() as stack:
             for stream in streams:
                 stack.enter_context(stream)
             dst.copy_(src, non_blocking=True)
-        for stream in streams:
-            stream.synchronize()
+            for stream in streams:
+                event = torch.Event(device=stream.device)
+                event.record(stream)
+                events.append(event)
+        for event in events:
+            event.synchronize()
 
 
 def _as_uint8_bytes(tensor: torch.Tensor) -> torch.Tensor:
@@ -211,6 +216,7 @@ class FakeTransport(Transport):
         self._reg_by_id: dict[int, _Registration] = {}
         self._received: list[Notification] = []
         self._pending_regs: dict[int, int] = {}
+        self._executor: ThreadPoolExecutor | None = None
         with _endpoints_lock:
             if peer_id is not None:
                 if peer_id in _endpoints:
@@ -301,6 +307,16 @@ class FakeTransport(Transport):
             self._active_ops -= 1
             if self._active_ops == 0:
                 self._notify_cv.notify_all()
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            self._ensure_open()
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix=f"fake-transport-{self._peer_id}",
+                )
+            return self._executor
 
     def _connected_peer(self, peer_id: PeerId) -> FakeTransport:
         with self._lock:
@@ -466,6 +482,9 @@ class FakeTransport(Transport):
         local_view = cast(FakeMemoryView, local_buffer)
         remote_buf = cast(FakeRemoteBuffer, remote_buffer)
         size = local_view.size()
+        effective_timeout = self._default_timeout if timeout is None else timeout
+        if size == 0:
+            return _completed_work(effective_timeout) if async_op else 0
         peer = self._connected_peer(remote_buf.peer_id)
         local_reg = local_view._memory._registration
         remote_reg_id = remote_buf.registration_id
@@ -481,15 +500,14 @@ class FakeTransport(Transport):
         def run() -> None:
             error: BaseException | None = None
             try:
-                if size > 0:
-                    local_slice = local_reg.byte_view[
-                        local_view._offset : local_view._offset + size
-                    ]
-                    remote_slice = peer._remote_slice(remote_buf, admitted=True)[:size]
-                    if mutable:
-                        _copy_bytes(local_slice, remote_slice)
-                    else:
-                        _copy_bytes(remote_slice, local_slice)
+                local_slice = local_reg.byte_view[
+                    local_view._offset : local_view._offset + size
+                ]
+                remote_slice = peer._remote_slice(remote_buf, admitted=True)[:size]
+                if mutable:
+                    _copy_bytes(local_slice, remote_slice)
+                else:
+                    _copy_bytes(remote_slice, local_slice)
                 if notification is not None:
                     peer._deliver_notification(
                         self._peer_id, notification, admitted=True
@@ -497,27 +515,20 @@ class FakeTransport(Transport):
             except BaseException as exc:
                 error = exc
             finally:
+                if error is None:
+                    future.set_result(None)
+                else:
+                    future.set_exception(error)
                 peer._end_op(remote_reg_id)
                 self._end_op(local_reg.reg_id)
-            if error is None:
-                future.set_result(None)
-            else:
-                future.set_exception(error)
 
-        thread = threading.Thread(
-            target=run,
-            name=f"fake-transport-{self._peer_id}",
-            daemon=True,
-        )
         try:
-            thread.start()
+            self._get_executor().submit(run)
         except BaseException:
             peer._end_op(remote_reg_id)
             self._end_op(local_reg.reg_id)
             raise
-        work = _FutureWork(
-            future, self._default_timeout if timeout is None else timeout
-        )
+        work = _FutureWork(future, effective_timeout)
         if async_op:
             return work
         work.wait()
@@ -606,10 +617,13 @@ class FakeTransport(Transport):
             self._reg_by_id.clear()
             self._peers.clear()
             self._received.clear()
+            executor, self._executor = self._executor, None
             self._notify_cv.notify_all()
         with _endpoints_lock:
             if _endpoints.get(self._peer_id) is self:
                 del _endpoints[self._peer_id]
+        if executor is not None:
+            executor.shutdown(wait=False)
 
     async def close_async(self, *, timeout: float | None = None) -> None:
         await asyncio.to_thread(self.close, timeout=timeout)
