@@ -4599,7 +4599,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             torch._dynamo.exc.Unsupported,
             # From `flat_apply` assert on output type.
             torch._dynamo.exc.TorchRuntimeError,
-            # From fake tensor eval in _get_fake_value_impl.
+            # From fake tensor eval in get_fake_value.
             torch._dynamo.exc.FakeTensorObservedException,
         ):
             unimplemented(

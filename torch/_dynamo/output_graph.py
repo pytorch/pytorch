@@ -22,7 +22,6 @@ The module supports key Dynamo features including:
 import collections
 import contextlib
 import copy
-import dataclasses
 import functools
 import inspect
 import itertools
@@ -160,6 +159,7 @@ from .source import (
 from .utils import (
     _extract_tensor_dict,
     _get_cudagraph_override,
+    bytecode_tracing_timed,
     checkpoint_params,
     CleanupHook,
     clone_inputs,
@@ -429,18 +429,14 @@ class WrapperBackend:
 Scope = dict[str, object]
 
 
-@dataclass
 class BytecodeTracingTimings:
-    """Accumulated wall-clock time (ns) for major components during Dynamo
-    bytecode tracing that are not related to variable trackers.  Each field
-    is an int accumulator that gets bumped via ``time.time_ns()`` in the
-    corresponding hot-path wrapper.  To add a new timer, add a field here
-    and wire up the wrapper in the relevant function."""
+    """Wall-clock time (ns) accumulated during Dynamo bytecode tracing by the
+    functions decorated with ``torch._dynamo.utils.bytecode_tracing_timed``,
+    keyed by timer name. To add a timer, decorate the function."""
 
-    get_fake_value_ns: int = 0
-    create_proxy_ns: int = 0
-    wrap_to_fake_tensor_and_record_ns: int = 0
-    variable_builder_call_ns: int = 0
+    def __init__(self) -> None:
+        # The totals live in C, where the decorated functions add to them.
+        self.c_timings = torch._C._dynamo.bytecode_tracing_timed.Timings()
 
     def report_and_reset(self) -> None:
         """Flush accumulated timings to the bytecode_tracing chromium event
@@ -448,13 +444,9 @@ class BytecodeTracingTimings:
         chromium_log = get_chromium_event_logger()
         # pyrefly: ignore [implicit-any]
         event_data = {}
-        for f in dataclasses.fields(self):
-            ns_val = getattr(self, f.name)
-            if ns_val > 0:
-                key = f.name.removesuffix("_ns")
-                event_data[f"{key}_time_s"] = ns_val / 1e9
-                compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
-                setattr(self, f.name, 0)
+        for key, ns_val in self.c_timings.flush().items():
+            event_data[f"{key}_time_s"] = ns_val / 1e9
+            compilation_time_metrics.setdefault(key, []).append(ns_val / 1e9)
         if event_data:
             chromium_log.try_add_event_data("bytecode_tracing", **event_data)
 
@@ -1180,6 +1172,14 @@ class OutputGraph(OutputGraphCommon):
         return ParamBufferSource(intermediate_base, parts[1])
 
     def mark_bytecode_tracing_start(self) -> None:
+        # Make this pass's timings the target of bytecode_tracing_timed on this
+        # thread. mark_bytecode_tracing_stop closes the stack (closing twice is
+        # a no-op), which restores the enclosing pass's timings. An ExitStack
+        # callback, unlike a generator context manager, never runs from GC.
+        btt = torch._C._dynamo.bytecode_tracing_timed
+        self.compiler_trace_stack.callback(
+            btt.set_active, btt.set_active(self.bytecode_tracing_timings.c_timings)
+        )
         self.compiler_trace_stack.enter_context(
             dynamo_timed(
                 "bytecode_tracing",
@@ -4363,27 +4363,8 @@ class SubgraphTracer(fx.Tracer):
                 if "stack_trace" in meta:
                     node.meta["stack_trace"] = meta["stack_trace"]
 
+    @bytecode_tracing_timed("create_proxy")
     def create_proxy(
-        self,
-        kind: str,
-        target: Any,
-        args: Any,
-        kwargs: Any,
-        name: str | None = None,
-        type_expr: Any | None = None,
-        proxy_factory_fn: Callable[[fx.Node], fx.Proxy] | None = None,
-    ) -> fx.Proxy:
-        _t0 = time.time_ns()
-        try:
-            return self._create_proxy(
-                kind, target, args, kwargs, name, type_expr, proxy_factory_fn
-            )
-        finally:
-            self.output_graph.bytecode_tracing_timings.create_proxy_ns += (
-                time.time_ns() - _t0
-            )
-
-    def _create_proxy(
         self,
         kind: str,
         target: Any,

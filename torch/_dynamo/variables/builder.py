@@ -37,7 +37,6 @@ import operator
 import random
 import re
 import sys
-import time
 import types
 import weakref
 from collections.abc import Callable
@@ -179,6 +178,7 @@ from ..utils import (
     _extract_tensor_dict,
     build_checkpoint_variable,
     build_invoke_subgraph_variable,
+    bytecode_tracing_timed,
     clone_input,
     common_constant_types,
     dict_keys,
@@ -1186,16 +1186,8 @@ class VariableBuilder:
         # to prevent double-wrapping (LazyVariableTracker containing LazyConstantVariable).
         self.allow_lazy_constant = allow_lazy_constant
 
+    @bytecode_tracing_timed("variable_builder_call")
     def __call__(self, value: object) -> VariableTracker:
-        _t0 = time.time_ns()
-        try:
-            return self._call_impl(value)
-        finally:
-            self.tx.output.bytecode_tracing_timings.variable_builder_call_ns += (
-                time.time_ns() - _t0
-            )
-
-    def _call_impl(self, value: object) -> VariableTracker:
         self.tx.output.current_tracer.traced_sources.add(self.source)
         if (result := self._reuse_tracked_variable(value)) is not None:
             return result
@@ -1726,7 +1718,7 @@ class VariableBuilder:
             (enum.Enum, torch.DispatchKey, torch._C._functorch.TransformType),
         ) or is_pybind11_enum_member(value):
             self.install_guards(GuardBuilder.ID_MATCH)
-            # _call_impl registers this object with SideEffects after _wrap returns,
+            # __call__ registers this object with SideEffects after _wrap returns,
             # so sourced enum members support attribute mutation.
             return UserDefinedObjectVariable(value, source=self.source)
         elif DebuggingVariable.is_reorderable_logging_function(value):
@@ -3232,7 +3224,7 @@ class VariableBuilder:
                 # type: ignore[attr-defined]
                 value = value.get_base()
                 self.source = AttrProxySource(self.source)
-                # _call_impl checked the AttrProxy identity, while side effects
+                # __call__ checked the AttrProxy identity, while side effects
                 # track the unwrapped module. Check again after normalization.
                 if (result := self._reuse_tracked_variable(value)) is not None:
                     return result
@@ -5623,32 +5615,6 @@ def _automatic_dynamic(
     )
 
 
-# See note [Tensor Fakification and Symbol Caching]
-def wrap_to_fake_tensor_and_record(
-    e: Any,
-    tx: "InstructionTranslatorBase",
-    *,
-    source: Source | None,
-    is_tensor: bool,
-    parent_context: Any | None = None,
-    tensor_spec: TensorSpec | None = None,
-) -> Any:
-    _t0 = time.time_ns()
-    try:
-        return _wrap_to_fake_tensor_and_record_impl(
-            e,
-            tx,
-            source=source,
-            is_tensor=is_tensor,
-            parent_context=parent_context,
-            tensor_spec=tensor_spec,
-        )
-    finally:
-        tx.output.bytecode_tracing_timings.wrap_to_fake_tensor_and_record_ns += (
-            time.time_ns() - _t0
-        )
-
-
 def _coor_check_tensor_device(
     e: torch.Tensor | TraceableWrapperSubclass, source: Source
 ) -> None:
@@ -5682,7 +5648,9 @@ def _coor_check_tensor_device(
     )
 
 
-def _wrap_to_fake_tensor_and_record_impl(
+# See note [Tensor Fakification and Symbol Caching]
+@bytecode_tracing_timed("wrap_to_fake_tensor_and_record")
+def wrap_to_fake_tensor_and_record(
     e: Any,
     tx: "InstructionTranslatorBase",
     *,
