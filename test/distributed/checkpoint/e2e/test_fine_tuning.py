@@ -86,6 +86,8 @@ class FineTuningModel(nn.Module):
 
 class TestFineTuning(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    # Avoid creating streams on every CUDA device before each worker binds to its rank.
+    _do_cuda_non_default_stream = False
 
     def setUp(self) -> None:
         # DTensor workers bind ranks on the process's current accelerator.
