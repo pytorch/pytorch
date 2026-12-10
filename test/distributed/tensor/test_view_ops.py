@@ -37,7 +37,12 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipGPUIf,
 )
-from torch.testing._internal.common_utils import parametrize, run_tests, subtest
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    subtest,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -62,6 +67,7 @@ class DTensorInplaceViewTest(DTensorContinuousTestBase):
             subtest((aten.squeeze_.dim, (4, 1), (1,), Shard(0)), name="squeeze_dim"),
             subtest((aten.squeeze_.dims, (4, 1), ((1,),), Shard(0)), name="dims"),
             subtest((aten.squeeze_.dim, (0, 1), (1,), Shard(0)), name="empty"),
+            subtest((aten.squeeze_.default, (0, 1, 4), (), Shard(0)), name="zero_size"),
             subtest((aten.squeeze_.dim, (4, 2), (1,), Shard(0)), name="noop"),
             subtest((aten.t_.default, (3, 3), (), Replicate()), name="square_t"),
             subtest((aten.t_.default, (2, 3), (), Replicate()), name="rectangular_t"),
@@ -2949,6 +2955,40 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result3.placements, (Shard(0), Shard(1)))
         self.assertEqual(result3.full_tensor(), x3.squeeze(0))
 
+    def test_squeeze_dim_map_keeps_zero_size_dims(self):
+        squeeze = dim_maps[torch.squeeze]
+        x = torch.empty(1, 0, 0, 6)
+        self.assertEqual(squeeze(x), tuple(map(InputDim, (1, 2, 3))))
+        self.assertEqual(squeeze(x, 1), tuple(map(InputDim, range(4))))
+        self.assertEqual(squeeze(x, (0, 1)), tuple(map(InputDim, (1, 2, 3))))
+
+    @parametrize(
+        "shape,shard_dim,dims,expected_dim",
+        [
+            subtest(((1, 0, 0, 6), 3, None, 2), name="all"),
+            subtest(((1, 0, 0, 6), 3, 1, 3), name="zero_dim"),
+            subtest(((1, 0, 0, 6), 3, (0, 1), 2), name="dims"),
+            subtest(((1, 0, 6), 1, None, 0), name="shard_zero"),
+            subtest(((0, 1, 6), 2, None, 1), name="zero_one"),
+            subtest(((1, 6, 1, 6), 3, None, 1), name="no_zero"),
+        ],
+    )
+    def test_squeeze_zero_size_dims(self, shape, shard_dim, dims, expected_dim):
+        # eager squeeze only removes size-1 dims, size-0 dims keep their shard
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.arange(math.prod(shape), device=self.device_type).reshape(shape)
+        args = () if dims is None else (dims,)
+        result = distribute_tensor(x, mesh, [Shard(shard_dim)]).squeeze(*args)
+        self.assertEqual(result.placements, (Shard(expected_dim),))
+        self.assertEqual(result.full_tensor(), x.squeeze(*args))
+
+    def test_squeeze_zero_size_dims_2d_mesh(self):
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        x = torch.empty(1, 0, 0, 6, device=self.device_type)
+        result = distribute_tensor(x, mesh, [Shard(3), Shard(2)]).squeeze()
+        self.assertEqual(result.placements, (Shard(2), Shard(1)))
+        self.assertEqual(result.full_tensor(), x.squeeze())
+
     def test_storage_offset_slice(self):
         """
         Test that storage_offset is properly tracked on DTensor when slicing
@@ -3363,6 +3403,7 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
 
+instantiate_parametrized_tests(TestViewOps)
 TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     TestViewOps,
     skipped_tests=[
