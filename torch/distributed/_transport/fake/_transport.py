@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import itertools
 import threading
 import time
@@ -365,16 +366,19 @@ class FakeTransport(Transport):
         """Decode serialized descriptor bytes (e.g. ``deserialize_remote_buffer(buf.serialize())`` -> ``FakeRemoteBuffer``)."""
         return FakeRemoteBuffer.deserialize(data)
 
+    def _remote_slice_locked(self, remote_buffer: FakeRemoteBuffer) -> torch.Tensor:
+        self._ensure_open()
+        reg = self._reg_by_id.get(remote_buffer.registration_id)
+        if reg is None or not reg.active:
+            raise RuntimeError("remote buffer is not registered")
+        end = remote_buffer.offset + remote_buffer.length
+        if remote_buffer.offset < 0 or end > reg.length:
+            raise ValueError("remote buffer range exceeds registered memory")
+        return reg.byte_view[remote_buffer.offset : end]
+
     def _remote_slice(self, remote_buffer: FakeRemoteBuffer) -> torch.Tensor:
         with self._lock:
-            self._ensure_open()
-            reg = self._reg_by_id.get(remote_buffer.registration_id)
-            if reg is None or not reg.active:
-                raise RuntimeError("remote buffer is not registered")
-            end = remote_buffer.offset + remote_buffer.length
-            if remote_buffer.offset < 0 or end > reg.length:
-                raise ValueError("remote buffer range exceeds registered memory")
-            return reg.byte_view[remote_buffer.offset : end]
+            return self._remote_slice_locked(remote_buffer)
 
     def _check_transfer(
         self,
@@ -418,24 +422,36 @@ class FakeTransport(Transport):
         local_view = cast(FakeMemoryView, local_buffer)
         remote_buf = cast(FakeRemoteBuffer, remote_buffer)
         peer = self._connected_peer(remote_buf.peer_id)
-        remote_slice = peer._remote_slice(remote_buf)
         size = local_view.size()
-        if size > 0:
-            local_reg = local_view._memory._registration
-            local_slice = local_reg.byte_view[
-                local_view._offset : local_view._offset + size
-            ]
-            with torch.inference_mode():
-                if mutable:
-                    local_slice.copy_(remote_slice[:size])
-                else:
-                    remote_slice[:size].copy_(local_slice)
-            acc = torch.accelerator.current_accelerator()
-            for dev in {local_slice.device, remote_slice.device}:
-                if acc is not None and dev.type == acc.type:
-                    event = torch.Event(device=dev)
-                    event.record(torch.accelerator.current_stream(dev))
-                    event.synchronize()
+        local_reg = local_view._memory._registration
+        locks = (
+            (self._lock,)
+            if peer is self
+            else (self._lock, peer._lock)
+            if id(self) < id(peer)
+            else (peer._lock, self._lock)
+        )
+        with contextlib.ExitStack() as stack:
+            for lock in locks:
+                stack.enter_context(lock)
+            self._ensure_open()
+            local_reg.ensure_active()
+            remote_slice = peer._remote_slice_locked(remote_buf)
+            if size > 0:
+                local_slice = local_reg.byte_view[
+                    local_view._offset : local_view._offset + size
+                ]
+                with torch.inference_mode():
+                    if mutable:
+                        local_slice.copy_(remote_slice[:size])
+                    else:
+                        remote_slice[:size].copy_(local_slice)
+                acc = torch.accelerator.current_accelerator()
+                for dev in {local_slice.device, remote_slice.device}:
+                    if acc is not None and dev.type == acc.type:
+                        event = torch.Event(device=dev)
+                        event.record(torch.accelerator.current_stream(dev))
+                        event.synchronize()
         if notification is not None:
             peer._deliver_notification(self._peer_id, notification)
         effective_timeout = self._default_timeout if timeout is None else timeout
