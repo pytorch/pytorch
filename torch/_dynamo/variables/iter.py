@@ -992,7 +992,7 @@ class DictViewIterator(IteratorVariable):
         self._iter = iterator
         self._frozen_position = (
             0
-            if isinstance(owner, variables.DictViewVariable)
+            if isinstance(owner, variables.BaseDictViewVariable)
             and isinstance(owner.dv_dict, variables.FrozenDictVariable)
             else None
         )
@@ -1000,14 +1000,14 @@ class DictViewIterator(IteratorVariable):
     @classmethod
     def create(
         cls,
-        items: "dict[HashableTracker, VariableTracker] | variables.DictViewVariable",
+        items: "dict[HashableTracker, VariableTracker] | variables.BaseDictViewVariable",
         *,
         ordered: bool = False,
         owner: VariableTracker | None = None,
         reverse: bool = False,
     ) -> "DictViewIterator":
         kind = cls.view_type
-        if isinstance(items, variables.DictViewVariable):
+        if isinstance(items, variables.BaseDictViewVariable):
             owner, ordered, kind = items, items.is_ordered, cast(str, items.kv)
             items = items.iteration_items
         iterator = OrderedDictIterator if ordered else cls
@@ -1126,7 +1126,7 @@ class DictViewIterator(IteratorVariable):
         return None
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        from .dicts import ConstDictVariable, DictKeysVariable, DictViewVariable
+        from .dicts import BaseDictViewVariable, ConstDictVariable, DictKeysVariable
         from .sets import BaseSetVariable
 
         owner = self.owner
@@ -1139,7 +1139,7 @@ class DictViewIterator(IteratorVariable):
             codegen.append_output(codegen.create_load_const(self._frozen_position))
             codegen.call_function(3, False)
             return
-        container = owner.dv_dict if isinstance(owner, DictViewVariable) else owner
+        container = owner.dv_dict if isinstance(owner, BaseDictViewVariable) else owner
         if not isinstance(container, (ConstDictVariable, BaseSetVariable)):
             return super().reconstruct(codegen)
         if reason := self._reconstruction_blocker(codegen.tx, container):
@@ -1258,11 +1258,13 @@ class DictReverseIterator(DictViewIterator):
 
     @classmethod
     def from_view(
-        cls, tx: "InstructionTranslatorBase", view: "variables.DictViewVariable"
+        cls, tx: "InstructionTranslatorBase", view: "variables.BaseDictViewVariable"
     ) -> "DictReverseIterator":
         return cls(view, modified=tx.output.side_effects.is_modified(view.dv_dict))
 
-    def __init__(self, view: "variables.DictViewVariable", *, modified: bool) -> None:
+    def __init__(
+        self, view: "variables.BaseDictViewVariable", *, modified: bool
+    ) -> None:
         owner = view.dv_dict
         if view.kv is None or not isinstance(owner, variables.ConstDictVariable):
             raise AssertionError("expected a mutable dictionary view")

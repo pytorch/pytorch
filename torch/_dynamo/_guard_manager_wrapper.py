@@ -4,6 +4,8 @@ it owns the C++ RootGuardManager the cache entry calls directly, the bookkeeping
 the Python side needs around it (the guard failure callback, the guarded code,
 ID_MATCH weakrefs), and the debug printing and diff-guard root collection that
 walk its guard tree. CheckFunctionManager in guards.py builds and populates it.
+DeletedGuardManagerWrapper replaces it once its cache entry is invalidated, so a
+later recompile can report why.
 """
 
 from __future__ import annotations
@@ -611,3 +613,12 @@ class GuardManagerWrapper:
         visit(self.root)
         for guard in self.root.get_epilogue_lambda_guards():
             add_code_parts(guard)
+
+
+class DeletedGuardManagerWrapper(GuardManagerWrapper):
+    def __init__(self, reason: str) -> None:
+        super().__init__()
+        self.invalidation_reason = reason
+
+    def populate_diff_guard_manager(self) -> None:
+        self.diff_guard_root = None

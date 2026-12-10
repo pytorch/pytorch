@@ -4,6 +4,7 @@ import builtins
 import collections
 import contextlib
 import copy
+import dataclasses
 import enum
 import gc
 import inspect
@@ -2043,6 +2044,67 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x, keys), fn(x, keys))
         self.assertEqual(counter.frame_count, 1)
 
+    def test_ordered_dict_values_reuse_record_keys(self):
+        Point = namedtuple("Point", "x y")
+
+        @dataclasses.dataclass(frozen=True)
+        class Record:
+            x: int
+            y: int
+
+        @dataclasses.dataclass(frozen=True, slots=True)
+        class Slotted:
+            x: int
+            y: int
+
+        def fn(x, mapping):
+            return x + next(iter(mapping.values()))
+
+        def same_key(x, mapping, key):
+            return x + (next(iter(mapping)) is key)
+
+        x = torch.ones(1)
+        for record in (Point, Record, Slotted):
+            torch._dynamo.reset()
+            counter = torch._dynamo.testing.CompileCounter()
+            compiled = torch.compile(fn, backend=counter, fullgraph=True)
+            for _ in range(3):
+                self.assertEqual(compiled(x, OrderedDict([(record(1, 2), 3)])), x + 3)
+            self.assertEqual(counter.frame_count, 1)
+            a, b = record(1, 2), record(1, 2)
+            mapping = OrderedDict([(a, 3)])
+            compare = torch.compile(same_key, backend="eager", fullgraph=True)
+            for key in (b, a, b):
+                self.assertEqual(compare(x, mapping, key), same_key(x, mapping, key))
+
+    def test_ordered_dict_values_trace_record_hash(self):
+        events = []
+
+        @dataclasses.dataclass(frozen=True)
+        class Record:
+            x: int
+
+        def observed_hash(key):
+            events.append(key.x)
+            return 7
+
+        def fn(x, mapping):
+            return x + next(iter(mapping.values()))
+
+        # Dataclasses also label their generated hash with this filename.
+        observed_hash.__code__ = observed_hash.__code__.replace(co_filename="<string>")
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for hasher in (Record.__hash__, observed_hash):
+            Record.__hash__ = hasher
+            mapping = OrderedDict([(Record(1), 3)])
+            events.clear()
+            expected = fn(x, mapping)
+            calls = events.copy()
+            events.clear()
+            self.assertEqual(compiled(x, mapping), expected)
+            self.assertEqual(events, calls)
+
     @parametrize("operation", ["insert", "iterate"])
     def test_ordered_dict_shared_tuple_key_cache_hit(self, operation):
         def fn(x, mapping):
@@ -2987,6 +3049,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
             def __len__(cls):
                 raise AssertionError("sequence length looked up on metaclass")
 
+            @property
+            def __length_hint__(cls):
+                raise AssertionError("length hint looked up on metaclass")
+
         class Pair(metaclass=Meta):
             def __getitem__(self, index):
                 return ("a", 3)[index]
@@ -2994,9 +3060,20 @@ class DictTests(torch._dynamo.test_case.TestCase):
         def fn(x, pair):
             return x + dict([pair])["a"]
 
-        x, pair = torch.ones(1), Pair()
+        class PairIterator(Pair):
+            def __init__(self):
+                self.items = iter(("a", 3))
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.items)
+
+        x = torch.ones(1)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x, pair), fn(x, pair))
+        for cls in (Pair, PairIterator):
+            self.assertEqual(compiled(x, cls()), fn(x, cls()))
 
     def test_dict_update_pair_sequence_iterator_length(self):
         class Pair:
@@ -8235,7 +8312,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         keys = set(range(64))
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x, keys), fn(x, keys))
-        (entry,) = _debug_get_cache_entry_list(fn)
+        (entry,) = _debug_get_cache_entry_list(compiled._torchdynamo_orig_callable)
         guards = str(entry.guard_manager)
         self.assertEqual(guards.count("LAMBDA_GUARD: ___set_literal_order_matches"), 1)
         self.assertNotIn("SetGetItemGuardAccessor", guards)
