@@ -9,7 +9,12 @@ import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile
-from torch._inductor.autows_utils import has_two_ctas, meta_ws_enabled
+from torch._inductor.autows_utils import (
+    has_meta_ws,
+    has_tile_prefetch_depth,
+    has_two_ctas,
+    meta_ws_enabled,
+)
 from torch._inductor.codegen import simd
 from torch._inductor.heuristics.registry import (
     _HEURISTIC_CACHE,
@@ -220,6 +225,67 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @unittest.skipIf(not has_meta_ws(), "Needs Meta Triton autoWS")
+    @unittest.skipIf(not has_tile_prefetch_depth(), "Needs autoWS tile_prefetch_depth")
+    @parametrize(
+        "two_ctas,tma_store,op_name",
+        (
+            (False, False, "mm"),
+            (False, True, "mm"),
+            (False, False, "addmm"),
+            (True, True, "mm"),
+        ),
+    )
+    def test_blackwell_persistent_tma_clc_tile_schedule(
+        self, two_ctas, tma_store, op_name
+    ):
+        # With CLC on, the autoWS template's tile loop is a CLC while loop over
+        # a grid of all tiles (1-CTA and 2-CTA configs alike), with the tile-id
+        # prefetch depth, and the result matches eager, with and without the
+        # TMA store epilogue (only the TMA store offers 2-CTA configs). The
+        # shape has more tiles than SMs for every config (one wave keeps the
+        # static schedule).
+        if two_ctas and not has_two_ctas():
+            self.skipTest("Triton lacks tl.dot(two_ctas=)")
+        M, N, K = 4096, 4096, 512
+        a = torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16)
+        bias = torch.randint(-1, 2, (N,), device=GPU_TYPE).to(torch.bfloat16)
+        if op_name == "mm":
+            fn, ref = torch.mm, (a.float() @ b.float()).to(torch.bfloat16)
+        else:
+            fn = lambda a, b: torch.addmm(bias, a, b)  # noqa: E731
+            ref = (bias.float() + a.float() @ b.float()).to(torch.bfloat16)
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_template_autows": True,
+                "triton.enable_template_tma_store": tma_store,
+                "triton.enable_host_side_tma": False,
+                "triton.blackwell_persistent_clc": True,
+                "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+                "test_configs.autotune_choice_desc_regex": (
+                    f"(?=.*TILE_PREFETCH_DEPTH=4)"
+                    f"(?=.*TWO_CTAS={two_ctas})(?=.*USE_CLC=True)"
+                ),
+            }
+        ):
+            c_actual, code = run_and_get_code(torch.compile(fn), a, b)
+        self.assertEqual(c_actual, ref)
+        fc = FileCheck().check(f"TWO_CTAS : tl.constexpr = {two_ctas}")
+        fc.check("tl.clc_tile_scheduler()").check(
+            "tile_prefetch_depth=TILE_PREFETCH_DEPTH"
+        )
+        if tma_store:
+            fc.check("tma_descriptor0.store")
+        fc.check("sched.advance()").run(code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @largeTensorTest("20 GB", device=GPU_TYPE)
     def test_blackwell_mm_tma_store_large_output_int64_indexing(self):
         """An output past 2^31 elements makes the kernel index in int64; the
@@ -327,6 +393,215 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("cudagraphs", (False, True))
+    @parametrize("with_cudagraphs_knob", (False, True))
+    @parametrize("dynamic", (False, True))
+    def test_blackwell_host_side_tma_with_cudagraphs(
+        self, cudagraphs: bool, with_cudagraphs_knob: bool, dynamic: bool
+    ):
+        """With enable_host_side_tma off, a graph compiled for CUDA graphs still
+        gets host-side TMA descriptors (host_side_tma_with_cudagraphs), also for
+        a dynamic M (the descriptor reads M at launch); a graph without CUDA
+        graphs keeps device-side descriptors."""
+        N, K = 512, 1024
+
+        def mm(a, b):
+            return torch.mm(a, b)
+
+        def inputs(m):
+            return (
+                torch.randn(m, K, device=GPU_TYPE, dtype=torch.float16),
+                torch.randn(K, N, device=GPU_TYPE, dtype=torch.float16),
+            )
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.cudagraphs": cudagraphs,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_host_side_tma": False,
+                "triton.host_side_tma_with_cudagraphs": with_cudagraphs_knob,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            f = torch.compile(mm, dynamic=dynamic)
+            a, b = inputs(256)
+            if dynamic:
+                torch._dynamo.mark_dynamic(a, 0)
+            _, code = run_and_get_code(f, a, b)
+            # CUDA graph replays on fresh inputs (and other Ms when dynamic)
+            for m in (256, 384, 256) if dynamic else (256, 256, 256):
+                a2, b2 = inputs(m)
+                torch.testing.assert_close(f(a2, b2), mm(a2, b2), atol=1e-2, rtol=1e-2)
+
+        host_side = cudagraphs and with_cudagraphs_knob
+        self.assertEqual("host_tma_descriptor_args" in code[0], host_side)
+        self.assertEqual("'HOST_SIDE_TMA': True" in code[0], host_side)
+        if host_side:
+            # both operands, including A with its dynamic M, get host descriptors
+            for operand in ("A", "B"):
+                self.assertNotIn(f"tl.make_tensor_descriptor(base={operand},", code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("graph_partition", (False, True))
+    @parametrize("dynamic_dim", ("M", "K"))
+    def test_blackwell_host_side_tma_with_cudagraphs_skipped_dynamic_graph(
+        self, graph_partition: bool, dynamic_dim: str
+    ):
+        """cudagraph_skip_dynamic_graphs keeps a graph with symbolic inputs out of
+        CUDA graphs, or with graph partitioning only the nodes whose output is
+        dynamic. A GEMM that runs eagerly keeps device-side descriptors; with
+        partitioning, a dynamic-K GEMM (static output) is still captured and
+        takes host-side descriptors."""
+        M, N, K = 256, 512, 1024
+
+        def mm(a, b):
+            return torch.mm(a, b)
+
+        a = torch.randn(M, K, device=GPU_TYPE, dtype=torch.float16)
+        b = torch.randn(K, N, device=GPU_TYPE, dtype=torch.float16)
+        if dynamic_dim == "M":
+            torch._dynamo.mark_dynamic(a, 0)
+        else:
+            torch._dynamo.mark_dynamic(a, 1)
+            torch._dynamo.mark_dynamic(b, 0)
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "graph_partition": graph_partition,
+                "triton.cudagraphs": True,
+                "triton.cudagraph_skip_dynamic_graphs": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_host_side_tma": False,
+                "triton.host_side_tma_with_cudagraphs": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            c, code = run_and_get_code(torch.compile(mm), a, b)
+        torch.testing.assert_close(c, mm(a, b), atol=1e-2, rtol=1e-2)
+        host_side = graph_partition and dynamic_dim == "K"
+        self.assertEqual("host_tma_descriptor_args" in code[0], host_side)
+        self.assertEqual("tl.make_tensor_descriptor(base=A," in code[0], not host_side)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_host_side_tma_with_cudagraphs_fx_wrapper(self):
+        """The FX wrapper passes kernels raw tensors, so a graph it compiles for
+        CUDA graphs keeps device-side descriptors."""
+        torch.manual_seed(41)
+        a = torch.randn(256, 1024, device=GPU_TYPE, dtype=torch.float16)
+        b = torch.randn(1024, 512, device=GPU_TYPE, dtype=torch.float16)
+
+        def mm(a, b):
+            return torch.mm(a, b)
+
+        torch._dynamo.reset()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "compile_threads": 1,
+                "fx_wrapper": True,
+                "graph_partition": False,
+                "use_static_cuda_launcher": True,
+                "triton.cudagraphs": True,
+                "triton.cudagraph_trees": False,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_host_side_tma": False,
+                "triton.host_side_tma_with_cudagraphs": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            compiled = torch.compile(mm, fullgraph=True, dynamic=False)
+            torch.testing.assert_close(compiled(a, b), mm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("op", ("mm", "bmm"))
+    def test_blackwell_host_side_tma_dynamic_output_with_cudagraphs(self, op: str):
+        """Under CUDA graphs the TMA store's output descriptor is host-built too;
+        with a dynamic M (mm; the bmm template takes static shapes only) it reads
+        M at launch like the operands' descriptors, so no descriptor is built in
+        the kernel. Small integers keep every result exact."""
+        dynamic = op == "mm"
+        bsz, n, k = 3, 136, 256
+
+        def inputs(m):
+            shape_a = (bsz, m, k) if op == "bmm" else (m, k)
+            shape_b = (bsz, k, n) if op == "bmm" else (k, n)
+            return (
+                torch.randint(-1, 2, shape_a, device=GPU_TYPE).to(torch.bfloat16),
+                torch.randint(-1, 2, shape_b, device=GPU_TYPE).to(torch.bfloat16),
+            )
+
+        def fn(a, b):
+            return blackwell_bmm(a, b) if op == "bmm" else torch.mm(a, b)
+
+        def eager(a, b):
+            mm = torch.bmm if op == "bmm" else torch.mm
+            return mm(a.float(), b.float()).bfloat16()
+
+        def lowering(a_node, b_node):
+            choices = V.choices.get_template_configs(
+                MMKernelInputs([a_node, b_node]),
+                [blackwell_ws_persistent_tma_bmm_template],
+                "bmm",
+            )
+            return choices[0].output_node()
+
+        torch._dynamo.reset()
+        with (
+            mock.patch.dict(
+                lowerings,
+                {torch.ops.inductor_test.blackwell_bmm.default: lowering},
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "compile_threads": 1,
+                    "triton.cudagraphs": True,
+                    "triton.enable_persistent_tma_matmul": True,
+                    "triton.enable_template_tma_store": True,
+                    "triton.enable_host_side_tma": False,
+                    "triton.host_side_tma_with_cudagraphs": True,
+                    "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+                }
+            ),
+        ):
+            f = torch.compile(fn, fullgraph=True)
+            a, b = inputs(256)
+            if dynamic:
+                torch._dynamo.mark_dynamic(a, a.dim() - 2)
+            actual, code = run_and_get_code(f, a, b)
+            self.assertEqual(actual, eager(a, b), atol=0, rtol=0)
+            # CUDA graph replays, including a second M (and an M tail)
+            for m in (384, 200, 256) if dynamic else (256, 256):
+                a2, b2 = inputs(m)
+                self.assertEqual(f(a2, b2), eager(a2, b2), atol=0, rtol=0)
+
+        code = code[0]
+        # operands and the TMA-stored output all get host-built descriptors, the
+        # output's reading M at launch when it is dynamic
+        self.assertNotIn("tl.make_tensor_descriptor(", code)
+        launch = r"'launch_args': \['ks\d+'\], " if dynamic else ""
+        self.assertRegex(
+            code,
+            r"'out_ptr\d+': \{'block_shape': [^}]*" + launch + r"'is_output': True\}",
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @parametrize("host_side_tma", (False, True))
     def test_blackwell_size_one_dim_persistent_tma(self, host_side_tma: bool):
         # A contiguous [1, K] operand is reported transposed by
@@ -410,7 +685,9 @@ class TestMaxAutotuneBlackwell(TestCase):
         ):
             c_actual, code = run_and_get_code(torch.compile(mm), x)
         torch.testing.assert_close(c_actual, mm(x), atol=0, rtol=0)
-        FileCheck().check_not("host_tma_descriptor_args").run(code[0])
+        # The output's TMA store (enable_template_tma_store) may still take a
+        # host descriptor; the operands' shared arg must not.
+        self.assertNotRegex(code[0], r"'arg_[AB]': \{'block_shape'")
         FileCheck().check("tl.make_tensor_descriptor(base=A").check(
             "tl.make_tensor_descriptor(base=B"
         ).run(code[0])
@@ -668,6 +945,7 @@ class TestMaxAutotuneBlackwell(TestCase):
             ),
             persistent_reduction=False,
             body_fixed_blocks=lambda _sig_arg_names: {},
+            _host_tma_launch_dims_by_var={},
             host_tma_descriptor_args={
                 "in_ptr0": SimpleNamespace(
                     block_shape=["XBLOCK", 128, "YBLOCK"],
@@ -2215,6 +2493,250 @@ class TestBlackwellAutoWSConfigs(TestCase):
         self.assertEqual(len(configs), 1)
         self.assertTrue(configs[0]["WARP_SPECIALIZE"])
         self.assertEqual(configs[0]["FLATTEN"], not global_meta_ws)
+
+    @parametrize("num_warps", (2, 4))
+    @parametrize("use_meta_ws", (False, True))
+    @parametrize("supported", (False, True))
+    def test_smem_operand_ring_first(self, num_warps, use_meta_ws, supported):
+        # autoWS configs ask the memory planner to grow the MMA operand ring
+        # before the epilogue staging ring, when the Triton build supports it.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": num_warps,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": use_meta_ws,
+        }
+        with (
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_smem_operand_ring_first",
+                return_value=supported,
+            ),
+            # CLC is on by default and reads the problem size.
+            mock.patch.object(
+                MMKernelInputs, "mnk_hinted", return_value=(4096, 4096, 4096)
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_autows_constraints_ok",
+                return_value=True,
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        self.assertEqual(len(configs), 1)
+        # num_warps < 4 turns warp specialization off for the config.
+        self.assertEqual(
+            configs[0]["SMEM_OPERAND_RING_FIRST"],
+            use_meta_ws and supported and num_warps >= 4,
+        )
+
+    @parametrize("enabled", (False, True))
+    @parametrize("two_ctas", (False, True))
+    @parametrize("k", (64, 4096))
+    @parametrize("op_name", ("mm", "scaled_mm"))
+    @parametrize("has_clc", (False, True))
+    def test_clc_tile_schedule(self, enabled, two_ctas, k, op_name, has_clc):
+        # CLC is autoWS-only and mm/addmm-only, applies to 1-CTA and 2-CTA
+        # configs alike, needs autoWS loops that take a tile-id prefetch depth
+        # and a multi-tile K loop, and its configs get that depth.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": 4,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": True,
+            "TWO_CTAS": two_ctas,
+        }
+        with (
+            config.patch(
+                {
+                    "triton.blackwell_persistent_clc": enabled,
+                    "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
+                }
+            ),
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
+                return_value=has_clc,
+            ),
+            mock.patch.object(
+                MMKernelInputs, "mnk_hinted", return_value=(4096, 4096, k)
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_autows_constraints_ok",
+                return_value=True,
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, op_name))
+        expected = enabled and has_clc and op_name == "mm" and k > 64
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0]["USE_CLC"], expected)
+        self.assertEqual(configs[0]["TILE_PREFETCH_DEPTH"], 4 if expected else 1)
+
+    @parametrize("two_ctas", (False, True))
+    @parametrize(
+        "m,n",
+        (
+            (512, 4096),  # 128 tiles: one wave, static
+            (4096, 4096),  # 1024 tiles: CLC
+            (512, 4736),  # 4 x 37 = 148 tiles = SMs: one wave, static
+            (640, 3712),  # 5 x 29 = 145 tiles; 2-CTA rounds to 6 x 29 = 174
+        ),
+    )
+    def test_clc_tile_schedule_one_wave(self, two_ctas, m, n):
+        # With at most one tile per CTA the static schedule is the same
+        # schedule, so CLC keeps it; tiles are counted like the launch grid
+        # (2-CTA rounds the M tiles up to whole clusters).
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": 4,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": True,
+            "TWO_CTAS": two_ctas,
+        }
+        with (
+            config.patch({"triton.blackwell_persistent_clc": True}),
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
+                return_value=True,
+            ),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.get_num_sms",
+                side_effect=lambda two_ctas=False: 148,
+            ),
+            mock.patch.object(MMKernelInputs, "mnk_hinted", return_value=(m, n, 4096)),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_autows_constraints_ok",
+                return_value=True,
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        tiles_m = -(-m // 128)
+        if two_ctas:
+            tiles_m = (tiles_m + 1) // 2 * 2
+        expected = tiles_m * -(-n // 128) > 148
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0]["USE_CLC"], expected)
+
+    @parametrize("carveout", (None, 0, 8))
+    def test_clc_tile_schedule_sm_carveout(self, carveout):
+        # CLC's grid covers every tile, so an SM carveout keeps the static
+        # schedule, whose grid honors it.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": 4,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": True,
+            "TWO_CTAS": False,
+        }
+        with (
+            config.patch({"triton.blackwell_persistent_clc": True}),
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
+                return_value=True,
+            ),
+            mock.patch.object(
+                torch._C, "_get_sm_carveout_experimental", return_value=carveout
+            ),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.get_num_sms",
+                side_effect=lambda two_ctas=False: 148,
+            ),
+            mock.patch.object(
+                MMKernelInputs, "mnk_hinted", return_value=(4096, 4096, 4096)
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_autows_constraints_ok",
+                return_value=True,
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0]["USE_CLC"], not carveout)
 
 
 @instantiate_parametrized_tests

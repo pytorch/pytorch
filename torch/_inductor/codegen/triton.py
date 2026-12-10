@@ -3726,6 +3726,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._host_tma_non_materializable: OrderedSet[str] = OrderedSet()
         self._host_tma_non_materializable_buffers: OrderedSet[str] | None = None
         self._host_tma_descriptor_buffers: dict[str, OrderedSet[str]] = {}
+        # Launch-time {shape, strides, launch_args} for host descriptors of
+        # template epilogue accesses with dynamic dims (see _host_tma_launch_dims).
+        self._host_tma_launch_dims_by_var: dict[str, dict[str, Any]] = {}
         self._device_tma_buffers: OrderedSet[str] = OrderedSet()
         self.hint_override = hint_override
         # Set on mix-order split-size candidates: the benchmark module then also
@@ -3847,6 +3850,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def _discard_host_tma_descriptor(self, var: str) -> None:
         self.host_tma_descriptor_args.pop(var, None)
+        self._host_tma_launch_dims_by_var.pop(var, None)
         self._host_tma_descriptor_buffers.pop(var, None)
 
     def triton_tensor_ndim(self) -> int:
@@ -4084,9 +4088,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # vary and one host-built descriptor is valid for every tile. The forced
         # device path already relies on this when it lifts the same descriptor
         # into the kernel prologue.
-        # Launch-time sizes are only wired up for template operands (see
-        # tma_descriptor's launch_args), so a template epilogue access with a
-        # dynamic dim keeps its in-kernel descriptor.
+        # A template epilogue access with a dynamic dim needs that size at launch:
+        # only template kernels wire launch-time sizes (_host_tma_launch_dims);
+        # elsewhere it keeps its in-kernel descriptor.
         static_dims = all(
             sympy.sympify(dim).is_number for dim in (*indexing.shape, *indexing.strides)
         )
@@ -4094,10 +4098,29 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             has_triton_stable_tma_api()
             and self.host_side_tma_enabled
             and indexing.constant_offset == 0
-            and (static_dims or not indexing.can_lift)
             and var not in self._host_tma_non_materializable
             and self._is_host_tma_materializable(indexing, dtype)
+            and (
+                static_dims
+                or (
+                    not indexing.can_lift
+                    and not self._host_tma_dynamic_dims_need_launch_args
+                )
+                or self._host_tma_launch_dims(indexing) is not None
+            )
         )
+
+    # Template kernels name their size args ks0..., so a dynamic dim of any of
+    # their host descriptors must go through _host_tma_launch_dims.
+    _host_tma_dynamic_dims_need_launch_args = False
+
+    def _host_tma_launch_dims(
+        self, indexing: TensorDescriptorOptions
+    ) -> dict[str, Any] | None:
+        """Launch-time {shape, strides, launch_args} for a host descriptor of a
+        template epilogue access with dynamic dims, or None if this kernel
+        cannot evaluate them at launch (TritonTemplateKernel overrides)."""
+        return None
 
     def _prescan_host_tma_materializability(self) -> None:
         """Populate _host_tma_non_materializable_buffers with buffers that
@@ -4932,6 +4955,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     self._reject_if_template_host_tma(var)
                 else:
                     self.host_tma_descriptor_args[var] = indexing
+                    if launch_dims := self._host_tma_launch_dims(indexing):
+                        self._host_tma_launch_dims_by_var[var] = launch_dims
                 self._host_tma_descriptor_buffers.setdefault(var, OrderedSet()).add(
                     name
                 )
@@ -8531,6 +8556,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 "shape": [_resolve_tensor_dim(s) for s in opts.shape],
                 "strides": [_resolve_tensor_dim(s) for s in opts.strides],
             }
+            if launch_dims := self._host_tma_launch_dims_by_var.get(inner):
+                resolved[inner].update(launch_dims)
             if inner in output_args:
                 resolved[inner]["is_output"] = True
         return resolved
