@@ -623,31 +623,46 @@ def tile_fits_reduction_epilogue(
     for node in epilogue_nodes:
         produced |= node.get_buffer_names()
     reductions = [node for node in epilogue_nodes if node.is_reduction()]
-    axes = OrderedSet(
-        template_reduction_axis(node, template, produced) for node in reductions
-    )
-    if axes == OrderedSet([1]):
+    axes = [template_reduction_axis(node, template, produced) for node in reductions]
+    columns = [node for node, axis in zip(reductions, axes) if axis == 1]
+    if columns:
         # Column results are only complete after the wrapper reduces the
-        # partials, so no epilogue node may read them. The column pass
-        # transposes the stored tile, so the others must read in place.
-        results = OrderedSet().union(*(node.get_buffer_names() for node in reductions))
-        return all(
-            node.is_reduction()
-            or (
-                node.group[1] == (m * n, 1)
-                and not node.used_buffer_names() & results
-                and all(
-                    isinstance(dep, MemoryDep) and is_row_major_read(dep, m * n)
-                    for dep in node.read_writes.reads
-                    if dep.name in produced
-                )
-            )
-            for node in epilogue_nodes
+        # partials, so no epilogue node may read them.
+        results = OrderedSet().union(*(node.get_buffer_names() for node in columns))
+        epilogue_nodes = [node for node in epilogue_nodes if node not in columns]
+        if any(node.used_buffer_names() & results for node in epilogue_nodes):
+            return False
+        # Column reductions run after the row ones and read only the template
+        # output and the nodes before the first row reduction.
+        first_row = next(
+            (i for i, node in enumerate(epilogue_nodes) if node.is_reduction()),
+            len(epilogue_nodes),
         )
+        available = OrderedSet([template.get_name()]).union(
+            *(node.get_buffer_names() for node in epilogue_nodes[:first_row])
+        )
+        if any(
+            dep.name in produced and dep.name not in available
+            for node in columns
+            for dep in node.read_writes.reads
+        ) or any(node.group[1] != (m * n, 1) for node in epilogue_nodes[:first_row]):
+            return False
+        # The column pass transposes the stored tile, so the other nodes must
+        # read it and the nodes before the row reductions in place.
+        if not all(
+            isinstance(dep, MemoryDep) and is_row_major_read(dep, m * n)
+            for node in epilogue_nodes
+            if not node.is_reduction()
+            for dep in node.read_writes.reads
+            if dep.name in available
+        ):
+            return False
+        if first_row == len(epilogue_nodes):
+            return True
     # A row reduction must see whole rows in one store. Reducing across column
     # tiles isn't supported yet.
-    return not axes - OrderedSet([0]) and V.graph.sizevars.statically_known_geq(
-        tile[1], n
+    return not OrderedSet(axes) - OrderedSet([0, 1]) and (
+        V.graph.sizevars.statically_known_geq(tile[1], n)
     )
 
 
@@ -4130,46 +4145,39 @@ class SIMDScheduling(BaseScheduling):
             split_size = max(split_size, group_split)
         return min(split_size, max_split)
 
-    def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int = 1):
-        numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
+    def _pick_mix_order_split_size(self, node1, numel, row_groups: int = 1) -> int:
+        # the overridden has highest priority
+        if config.triton.mix_order_reduction_split_size is not None:
+            return config.triton.mix_order_reduction_split_size
 
-        def _pick_split_size():
-            # the overridden has highest priority
-            if config.triton.mix_order_reduction_split_size is not None:
-                return config.triton.mix_order_reduction_split_size
-
-            # heuristics based on number of SMs
-            device_prop = DeviceProperties.create(node1.get_device())
-            # split_size is decided based on hint.
-            # optimization_hint is fine here: the result is clamped to [16, 128],
-            # so any fallback value still produces a valid split size.
-            return self._mix_order_split_size(
-                V.graph.sizevars.optimization_hint(numel),
-                device_prop.multi_processor_count,
-                row_groups,
-            )
-
-        initial_split_size = _pick_split_size()
-
-        # pyrefly: ignore [bad-assignment]
-        metrics.codegen_mix_order_reduction += 1
-
-        # split epilogue out of node2
-        node2_reductions, node2_epilogue = self._split_mix_order_reduction_epilogue(
-            node2
+        # heuristics based on number of SMs
+        device_prop = DeviceProperties.create(node1.get_device())
+        # split_size is decided based on hint.
+        # optimization_hint is fine here: the result is clamped to [16, 128],
+        # so any fallback value still produces a valid split size.
+        return self._mix_order_split_size(
+            V.graph.sizevars.optimization_hint(numel),
+            device_prop.multi_processor_count,
+            row_groups,
         )
 
-        # rename intermediate reduction output to final reduction
-        # output
-        is_split_reduction = bool(node2_reductions[0].node._split_size)
+    @staticmethod
+    def _mix_order_rename(node2_reductions) -> dict[str, str]:
+        """Maps each split reduction's intermediate output to its final
+        reduction output, which the mix-order kernel's partials finish into."""
         rename = {}
-        if is_split_reduction:
+        if node2_reductions and node2_reductions[0].node._split_size:
             for subnode in node2_reductions:
                 bufname = subnode.get_outputs()[0].node.get_name()
                 rename[bufname] = subnode.split_second_stage_buffer().get_name()
+        return rename
 
-        # Read before the loop below changes the groups of node2's reductions.
-        fused_group = node2.group[1]
+    def _mix_order_kernel_features(
+        self, node1, node2_reductions, numel, rnumel, rename, row_groups: int = 1
+    ):
+        """Convert node2's reductions in place for the mix-order kernel. Returns
+        the converted nodes, the layouts of their partials and the kernel
+        features."""
         converted_nodes = []
         partial_layouts = {}
         for subnode in node2_reductions:
@@ -4187,7 +4195,29 @@ class SIMDScheduling(BaseScheduling):
         node_schedule = self.generate_node_schedule(
             node1.get_nodes() + converted_nodes, numel, rnumel
         )
-        kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
+        return (
+            converted_nodes,
+            partial_layouts,
+            SIMDKernelFeatures(node_schedule, numel, rnumel),
+        )
+
+    def _benchmark_mix_order_kernel(
+        self, kernel_features, split_size, rename, row_groups: int = 1
+    ) -> tuple[float, str]:
+        kernel = self._create_kernel_for_mix_order_reduction(
+            kernel_features, split_size, row_groups=row_groups
+        )
+        kernel.mix_order_benchmark_rename = rename
+        _, src_code = self._generate_kernel_code_for_mix_order_reduction(
+            kernel, for_benchmark=True
+        )
+        return self.benchmark_codegened_module(PyCodeCache.load(src_code))
+
+    def _tuned_mix_order_kernel(
+        self, kernel_features, initial_split_size, rename, row_groups: int = 1
+    ):
+        """The kernel codegen_mix_order_reduction emits, at initial_split_size
+        or its autotuned replacement."""
         kernel = self._create_kernel_for_mix_order_reduction(
             kernel_features, initial_split_size, row_groups=row_groups
         )
@@ -4205,16 +4235,9 @@ class SIMDScheduling(BaseScheduling):
         ):
 
             def _bench(candidate_split_size):
-                candidate_kernel = self._create_kernel_for_mix_order_reduction(
-                    kernel_features, candidate_split_size, row_groups=row_groups
+                ms, _ = self._benchmark_mix_order_kernel(
+                    kernel_features, candidate_split_size, rename, row_groups
                 )
-                candidate_kernel.mix_order_benchmark_rename = rename
-                _, src_code = self._generate_kernel_code_for_mix_order_reduction(
-                    candidate_kernel,
-                    for_benchmark=True,
-                )
-                mod = PyCodeCache.load(src_code)
-                ms, _ = self.benchmark_codegened_module(mod)
                 return ms
 
             kernel.rsplit_size = CoordescTuner.autotune_single_field(
@@ -4222,13 +4245,78 @@ class SIMDScheduling(BaseScheduling):
                 kernel.rsplit_size,
                 8,
             )
+        return kernel
+
+    def benchmark_mix_order_reduction(self, node) -> tuple[float, str] | None:
+        """Time the kernel codegen_mix_order_reduction would emit for node, at
+        the split size it would pick, leaving node's loops unchanged. None if
+        node2 has epilogue nodes."""
+        node1, node2, row_groups = node.node1, node.node2, node.row_groups
+        numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
+        node2_reductions, node2_epilogue = self._split_mix_order_reduction_epilogue(
+            node2
+        )
+        if node2_epilogue:
+            return None
+        snapshot = scheduler._LoopStateSnapshot.create(tuple(node2_reductions))
+        # These kernels are only timed, never emitted.
+        old_kernel_count = metrics.generated_kernel_count
+        try:
+            rename = self._mix_order_rename(node2_reductions)
+            _, _, kernel_features = self._mix_order_kernel_features(
+                node1, node2_reductions, numel, rnumel, rename, row_groups
+            )
+            split_size = self._tuned_mix_order_kernel(
+                kernel_features,
+                self._pick_mix_order_split_size(node1, numel, row_groups),
+                rename,
+                row_groups,
+            ).rsplit_size
+            return self._benchmark_mix_order_kernel(
+                kernel_features, split_size, rename, row_groups
+            )
+        finally:
+            metrics.generated_kernel_count = old_kernel_count
+            snapshot.restore()
+            for subnode in node2_reductions:
+                # cancel_reduction_split caches the unsplit body.
+                subnode.node.get_default_sizes_body.clear_cache(subnode.node)
+
+    def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int = 1):
+        numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
+        initial_split_size = self._pick_mix_order_split_size(node1, numel, row_groups)
+
+        # pyrefly: ignore [bad-assignment]
+        metrics.codegen_mix_order_reduction += 1
+
+        # split epilogue out of node2
+        node2_reductions, node2_epilogue = self._split_mix_order_reduction_epilogue(
+            node2
+        )
+
+        # rename intermediate reduction output to final reduction
+        # output
+        rename = self._mix_order_rename(node2_reductions)
+
+        # Read before the conversion below changes the groups of node2's
+        # reductions.
+        fused_group = node2.group[1]
+        converted_nodes, partial_layouts, kernel_features = (
+            self._mix_order_kernel_features(
+                node1, node2_reductions, numel, rnumel, rename, row_groups
+            )
+        )
+        node_schedule = kernel_features.node_schedule
+        kernel = self._tuned_mix_order_kernel(
+            kernel_features, initial_split_size, rename, row_groups
+        )
 
         ws_name, src_code = self._generate_kernel_code_for_mix_order_reduction(
             kernel,
             for_benchmark=False,
         )
 
-        if is_split_reduction:
+        if rename:
             for subnode in node2_reductions:
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
