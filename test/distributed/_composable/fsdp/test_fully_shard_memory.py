@@ -482,8 +482,9 @@ class TestFullyShardMemory(FSDPTestContinuous):
             )
         if not reduce_buffers_in_current_stream:
             return
-        # Without an all-reduce or all-reduce hook, so do the temporaries:
-        # nothing is allocated on the reduce-scatter stream. A cast buffer whose
+        # Without an all-reduce or all-reduce hook, the temporaries are also
+        # on the current stream, so nothing is allocated on the reduce-scatter
+        # stream. A cast buffer whose
         # gradients all need padding stays there.
         if (
             mesh_name == "fsdp"
