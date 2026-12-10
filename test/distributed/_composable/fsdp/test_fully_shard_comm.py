@@ -1582,6 +1582,54 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
         self.assertEqual(hook_grads[0], hook_grads[1], atol=0, rtol=0)
 
     @skip_if_lt_x_gpu(1)
+    def test_single_rank_hook_frees_accumulated_grad(self):
+        self.run_subtests(
+            {"reduce_path": ["single_rank", "buffered", "all_reduce_hook"]},
+            self._test_single_rank_hook_frees_accumulated_grad,
+        )
+
+    def _test_single_rank_hook_frees_accumulated_grad(self, reduce_path: str):
+        # A size-1 group creates the sharded gradients in current-stream blocks.
+        # A later backward adds into them on another stream, and a hook that
+        # reads a gradient late and then drops it, as an optimizer step in
+        # backward does, must read the accumulated values: the next layer's
+        # gradient must not reuse the block meanwhile.
+        dim = 1024
+        model = nn.Sequential(
+            *(nn.Linear(dim, dim, bias=False, device=device) for _ in range(2))
+        )
+        ref_model = copy.deepcopy(model)
+        for module in (model, ref_model):
+            for submodule in (module[0], module[1], module):
+                fully_shard(submodule, mesh=self._shard_mesh())
+            if reduce_path == "buffered":
+                module.set_reduce_scatter_input_fn(
+                    functools.partial(_default_reduce_scatter_input_fn)
+                )
+            elif reduce_path == "all_reduce_hook":
+                for submodule in (module[0], module[1]):
+                    submodule.set_all_reduce_hook(lambda output: None)
+        inps = [torch.randn(4, dim, device=device) for _ in range(2)]
+        for inp in inps:
+            ref_model(inp).sum().backward()
+        model(inps[0]).sum().backward()
+        hook_grads: dict[nn.Parameter, torch.Tensor] = {}
+
+        def hook(param: nn.Parameter) -> None:
+            device_sleep(device.type, 100_000_000)
+            hook_grads[param] = param.grad.to_local().clone()
+            param.grad = None
+
+        for param in model.parameters():
+            param.register_post_accumulate_grad_hook(hook)
+        model(inps[1]).sum().backward()
+        device_module.synchronize()
+        for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+            self.assertEqual(
+                hook_grads[param], ref_param.grad.to_local(), atol=0, rtol=0
+            )
+
+    @skip_if_lt_x_gpu(1)
     def test_single_rank_zero_numel_params(self):
         # The weight of nn.Linear(0, 3) is (3, 0), with sharded size (0, 0) on
         # Shard(0). There is no reference model: the buffered path fails on
