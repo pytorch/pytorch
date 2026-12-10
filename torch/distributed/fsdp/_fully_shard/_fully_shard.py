@@ -1245,8 +1245,8 @@ class FSDPModule:
         parameter needs padding.
         The sharded gradients then belong to the current stream: if you free
         them on another stream, make the current stream wait on that stream
-        first. While a later backward adds into them, FSDP holds them, even if
-        this is unset.
+        first. While a later backward adds into the gradients that this option
+        allocated, FSDP holds them, even if this is unset later.
 
         This helps when the sharded gradients are created after the activation
         peak, e.g. in eager mode with gradient accumulation and deferred
