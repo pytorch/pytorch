@@ -110,7 +110,11 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 
 from . import config, convert_frame, distributed, external_utils, trace_rules, utils
-from ._export_signature import check_signature_rewritable, rewrite_signature
+from ._export_signature import (
+    argument_names,
+    check_signature_rewritable,
+    rewrite_signature,
+)
 from ._torch_patcher import TorchPatcher
 from .backends.registry import CompilerFn, lookup_backend
 from .code_context import code_context
@@ -2391,15 +2395,30 @@ def export(
                 out_guards = _guards.GuardsSet()
             if out_guards is None:  # suppress mypy error
                 raise AssertionError("out_guards must not be None")
-            parameter_names = list(original_signature.parameters.keys())
             fx_graph = torch.fx.Graph()
-            # flat_args holds the leaves of the arguments actually passed, so it
-            # can be shorter than parameter_names when default arguments are
-            # omitted, or longer when an argument is a nested container.
+            # Both signature names and pytree leaves follow args, then kwargs values.
+            arg_names = argument_names(original_signature, args, kwargs)
+            top_level_args = [*args, *kwargs.values()]
+            flat_arg_names = []
+            used_names = set()
+            for name, arg in zip(arg_names, top_level_args, strict=True):
+                num_leaves = len(pytree.tree_leaves(arg))
+                names = (
+                    [name]
+                    if num_leaves == 1
+                    else [f"{name}_{i}" for i in range(num_leaves)]
+                )
+                for leaf_name in names:
+                    unique_name = leaf_name
+                    suffix = 1
+                    while unique_name in used_names:
+                        unique_name = f"{leaf_name}_{suffix}"
+                        suffix += 1
+                    used_names.add(unique_name)
+                    flat_arg_names.append(unique_name)
             for i, arg in enumerate(flat_args):
                 if torch.is_tensor(arg):
-                    name = parameter_names[i] if i < len(parameter_names) else f"arg{i}"
-                    node = fx_graph.placeholder(name)
+                    node = fx_graph.placeholder(flat_arg_names[i])
                     node.meta["val"] = fake_mode.from_tensor(arg, static_shapes=True)
                     graph_captured_input = graph_captured_input + (arg,)
                     example_inputs.append(arg)

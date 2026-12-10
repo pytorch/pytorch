@@ -198,6 +198,65 @@ def forward(self, x):
         x = torch.randn(2)
         out_graph = torch._dynamo.export(func)(x).graph_module
         self.assertEqual(out_graph(x), 7)
+        self.assertExpectedInline(
+            out_graph.code.strip(),
+            """\
+def forward(self, x):
+    arg0, = fx_pytree.tree_flatten_spec(([x], {}), self._in_spec)
+    x = arg0
+    return pytree.tree_unflatten([7], self._out_spec)""",
+        )
+
+    def test_no_tensor_computation_nested_container(self):
+        def func(xs, arg2):
+            return 7
+
+        x0, x1, x2 = torch.randn(2), torch.randn(2), torch.randn(2)
+        out_graph = torch._dynamo.export(func)([x0, x1], x2).graph_module
+        self.assertEqual(out_graph([x0, x1], x2), 7)
+        self.assertExpectedInline(
+            out_graph.code.strip(),
+            """\
+def forward(self, xs, arg2):
+    arg0, arg1, arg2, = fx_pytree.tree_flatten_spec(([xs, arg2], {}), self._in_spec)
+    xs_0 = arg0
+    xs_1 = arg1
+    return pytree.tree_unflatten([7], self._out_spec)""",
+        )
+
+    def test_no_tensor_computation_parameter_name_collision(self):
+        def func(*args, arg2=None):
+            return 7
+
+        x0, x1, x2 = torch.randn(2), torch.randn(2), torch.randn(2)
+        out_graph = torch._dynamo.export(func)(x0, x1, arg2=x2).graph_module
+        self.assertEqual(out_graph(x0, x1, arg2=x2), 7)
+        self.assertExpectedInline(
+            out_graph.code.strip(),
+            """\
+def forward(self, args_0, args_1, arg2):
+    arg0, arg1, arg2, = fx_pytree.tree_flatten_spec(([args_0, args_1], {'arg2':arg2}), self._in_spec)
+    args_0 = arg0
+    args_1 = arg1
+    return pytree.tree_unflatten([7], self._out_spec)""",
+        )
+
+    def test_no_tensor_computation_provided_later_default(self):
+        def func(a, b=None, c=None):
+            return 7
+
+        x0, x1 = torch.randn(2), torch.randn(2)
+        out_graph = torch._dynamo.export(func)(x0, c=x1).graph_module
+        self.assertEqual(out_graph(x0, c=x1), 7)
+        self.assertExpectedInline(
+            out_graph.code.strip(),
+            """\
+def forward(self, a, c):
+    arg0, arg1, = fx_pytree.tree_flatten_spec(([a], {'c':c}), self._in_spec)
+    a = arg0
+    c = arg1
+    return pytree.tree_unflatten([7], self._out_spec)""",
+        )
 
     def test_export_mismatched_out(self):
         def func(x):
