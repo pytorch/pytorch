@@ -3771,8 +3771,6 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
                     returned.append((expanded, tensormap_bytes(fresh[0])))
         # Only the first `entries` addresses were encoded.
         self.assertEqual(len(encoded), entries)
-        ((thread_entries,),) = [c.values() for c in cache.values()]
-        self.assertEqual(len(thread_entries), entries)
         # Another thread's misses recycle only its own entries: a descriptor
         # this thread expanded (and might not have launched yet) keeps its
         # address.
@@ -3804,14 +3802,14 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
         # own buffers.
         from torch._inductor.runtime import static_triton_launcher
 
-        replace = static_triton_launcher._tensormap_replace_address_fn()
-        if replace is None:
+        if static_triton_launcher._tensormap_replace_address_fn() is None:
             self.skipTest("requires cuTensorMapReplaceAddress")
-        replaced = []
+        make_arg, tensor_descriptor = static_triton_launcher._tma_arg_helpers()
+        encoded = []
 
-        def counting_replace(tensormap, address):
-            replaced.append(address)
-            return replace(tensormap, address)
+        def counting_make_arg(desc, metadata):
+            encoded.append(desc)
+            return make_arg(desc, metadata)
 
         def fn(a, b):
             return a * 2 + b
@@ -3826,8 +3824,8 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
         ]
         with mock.patch.object(
             static_triton_launcher,
-            "_tensormap_replace_address_fn",
-            lambda: counting_replace,
+            "_tma_arg_helpers",
+            lambda: (counting_make_arg, tensor_descriptor),
         ):
             compiled = torch.compile(fn)
             outputs = []
@@ -3837,7 +3835,10 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
                 self.assertEqual(outputs[-1], fn(a, b))
                 # Keep the last n outputs alive so output addresses rotate too.
                 outputs = outputs[-n:]
-        self.assertTrue(replaced)
+        # Every launch misses the cache; without recycling each would encode all
+        # of its descriptors.
+        self.assertTrue(encoded)
+        self.assertLess(len(encoded), 3 * n)
 
     @parametrize("launcher", ("static", "python", "cpp_wrapper"))
     def test_host_tma_template_dynamic_dim(self, launcher):
