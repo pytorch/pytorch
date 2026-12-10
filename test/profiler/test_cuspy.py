@@ -1235,8 +1235,7 @@ class TestCuspyRecordsCUDA(TestCase):
     def test_graph_dependency_flows_json(self):
         # CUDA-graph node->node dependency arrows in the JSON export: one flow per edge from the
         # predecessor's end to the successor's start, resolved within the same replay
-        
-        # (correlation_id) so arrows never cross replays, on the ops' display lanes. No CUDA.
+                # (correlation_id) so arrows never cross replays, on the ops' display lanes. No CUDA.
         from torch.profiler._cuspy.trace import _graph_dependency_flow_events
 
         # replay 100: node 11 on lane 7 [1000,2000]; node 12 on lane 8 [3000,4000], 12 -> 11.
