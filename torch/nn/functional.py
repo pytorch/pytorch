@@ -914,7 +914,11 @@ def max_pool3d_with_indices(
     if stride is None:
         stride = torch.jit.annotate(list[int], [])
     if not torch.jit.is_scripting():
-        if input.is_cuda and torch.are_deterministic_algorithms_enabled():
+        # Check the device first; FX functional-tracing tests expect bool() on a
+        # Proxy here to raise a control-flow error.
+        if (input.is_cuda or input.is_xpu) and (
+            torch.are_deterministic_algorithms_enabled()
+        ):
             return importlib.import_module(
                 "torch._decomp.decompositions"
             ).max_pool3d_with_indices(
@@ -4299,7 +4303,7 @@ def l1_loss(
     Returns:
         Tensor: L1 loss (optionally weighted).
     """
-    if has_torch_function_variadic(input, target):
+    if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
             l1_loss,
             (input, target, weight),
@@ -4308,6 +4312,7 @@ def l1_loss(
             size_average=size_average,
             reduce=reduce,
             reduction=reduction,
+            weight=weight,
         )
     if target.size() != input.size():
         warnings.warn(
@@ -7653,7 +7658,8 @@ def scaled_addmm(
     matrix with shape ``(mat1.size(0), mat2.size(1))`` and dtype ``float16``, ``bfloat16``, or
     ``float32``. The result has the dtype of ``input``; there is no separate
     output dtype. CUDA recipes are supported when their selected implementation
-    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported.
+    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported. XPU is also
+    supported, with MX and NVFP4 scales in ``SwizzleType.NO_SWIZZLE`` layout.
 
     Args:
         input: Matrix accumulated into the scaled matrix product.
