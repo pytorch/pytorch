@@ -24,7 +24,7 @@ These schema definitions enable the DTensor system to:
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 from typing_extensions import deprecated
@@ -656,7 +656,8 @@ class OpSchema:
             else:
                 new_arg_schema.append(arg)
         self.args_schema = tuple(new_arg_schema)
-        self.kwargs_schema = origin_schema.kwargs_schema
+        # Keep the suggested kwarg specs; take every other kwarg from the origin.
+        self.kwargs_schema = {**origin_schema.kwargs_schema, **self.kwargs_schema}
         self._recompute_comparison_key()
 
 
@@ -721,3 +722,7 @@ class OpInfo:
 
     # the output sharding info
     output_sharding: OutputSharding | None = None
+
+    # kwargs with DTensorSpec in place of DTensors. Set even when schema is None,
+    # so redistribute_local_args can reshard tensor kwargs on a C++ cache hit.
+    kwargs_schema: dict[str, object] = field(default_factory=dict)
