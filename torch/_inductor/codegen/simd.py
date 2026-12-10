@@ -5042,26 +5042,22 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _same_inplace_updates(kernels: list[Any]) -> bool:
-        """Whether the versions of a kernel make the same in-place updates
-        (inplace_update_buffers: an output written into the storage of an input that
-        is dead after the kernel).
+        """Whether the versions of a kernel make the same in-place updates, i.e. have
+        the same inplace_update_buffers: which outputs are written into the storage of
+        an input that is dead after the kernel. One in-place reuse line in the wrapper
+        (`buf1 = buf0; del buf0  # reuse`) serves every version, so they must agree.
 
-        Versions built with different size hints can make different persistent or
-        cooperative reduction choices, and so store different buffers: one can keep
-        an intermediate in registers while another writes it to memory and reads it
-        back. Nothing outside the kernel reads such an intermediate, so each version
-        keeps its own choice: the wrapper plans the int32 version's memory as with the
-        flag off, and allocates what only the int64 version stores in the int64 branch
-        (see ConditionalMultiKernel.branch_buffers). An in-place output that one
-        version keeps in registers (inplaced_to_remove) needs nothing more: its
-        storage is the input's, which the wrapper allocates for either version.
+        The versions can still differ in which in-place outputs they store: a version
+        that keeps such an output in registers records it in its inplaced_to_remove
+        and needs nothing more, since the output's storage is the input's, which the
+        wrapper allocates for every version.
 
-        The in-place updates themselves are decided per node, not from size hints, so
-        the versions make the same ones. If they did not, one in-place reuse line in
-        the wrapper (`buf1 = buf0; del buf0`) could not serve both: the int64 version
-        is then rebuilt from the example's hints, like the int32 version, so that the
-        two make the same choices, and _check_same_graph_effects checks that they
-        do. The int32 version is never rebuilt."""
+        The in-place updates are not expected to ever differ: decide_inplace_update
+        reads only the node, the graph and the scheduler state, not size hints, the
+        index dtype or the reduction choices. If they did, the int64 version is
+        rebuilt from the example's hints, like the int32 version, so that both make
+        the same choices; the int32 version is never rebuilt. That fallback is kept
+        only as a safety net."""
         first = kernels[0]
         return all(
             k.inplace_update_buffers == first.inplace_update_buffers
@@ -5150,7 +5146,9 @@ class SIMDScheduling(BaseScheduling):
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
             if not self._same_inplace_updates([int32_kernel, int64_kernel]):
-                # A discarded build is not a generated kernel.
+                # Not expected to happen, see _same_inplace_updates; kept as a safety
+                # net. Rebuild the int64 version from the example's hints, like the
+                # int32 version. A discarded build is not a generated kernel.
                 # pyrefly: ignore [bad-assignment]
                 metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
                 int64_kernel = build(torch.int64)
