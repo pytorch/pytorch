@@ -2448,6 +2448,10 @@ class triton:
     # propagation carry no index expression; generic to_dtype drops it; and a
     # potentially narrowing int64-to-int32 cast clears it.
     mask_aware_index_simplification = False
+    # Project eligible outer-reduction loads to CTA-uniform indices. Requires
+    # max_tiles=1, a non-persistent Grid1D reduction, and a reduction-size hint
+    # of at least 4096; other kernels recover natively.
+    cta_uniform_outer_reduction_loads = False
 
     # Use cudagraphs on output code
     cudagraphs = os.environ.get("TORCHINDUCTOR_CUDAGRAPHS") == "1"

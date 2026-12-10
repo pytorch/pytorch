@@ -99,6 +99,7 @@ from ..utils import (
     _TDM_SUPPORTED_DTYPES,
     _TMA_SUPPORTED_DTYPES,
     cache_on_self,
+    DeferredLineBase,
     DelayReplaceLine,
     device_supports_fp64,
     get_bounds_index_expr,
@@ -187,6 +188,29 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
+# Profitability cutoff tuned on one internal recommendation model. Correctness
+# comes from the structural admission checks in _cta_uniform_index().
+_CTA_UNIFORM_OUTER_REDUCTION_MIN_NUMEL = 4096
+
+
+class _LineIfCtaAliasUsed(DeferredLineBase):
+    def __init__(
+        self,
+        line: str,
+        entry: IterationRangesEntry,
+        kernel: TritonKernel,
+    ) -> None:
+        super().__init__(line)
+        self.entry = entry
+        self.kernel = kernel
+
+    def __call__(self) -> str | None:
+        return (
+            self.line if self.entry in self.kernel._cta_uniform_index_aliases else None
+        )
+
+    def _new_line(self, line: str) -> _LineIfCtaAliasUsed:
+        return _LineIfCtaAliasUsed(line, self.entry, self.kernel)
 
 
 def get_triton_reduction_function(reduction_type):
@@ -530,6 +554,7 @@ class IndexingOptions:
     index: sympy.Expr
     expand_shape: Sequence[int | str] | None
     reduction_axes_omitted: bool = False
+    cta_uniform_broadcast_shape: BlockShapeType = None
 
     def has_mask(self) -> bool:
         return bool(self.mask_vars)
@@ -3848,6 +3873,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # the final outputs.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
         self._load_counts: collections.Counter[str] = collections.Counter()
+        self._cta_uniform_index_aliases: dict[IterationRangesEntry, sympy.Symbol] = {}
         self._pdl_load_index = 0
         self._pdl_has_wait = False
         self.op_trace: list[TritonOpTraceEntry] = []
@@ -4480,6 +4506,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         tma_compatibility_checker: TMACompatibilityChecker | None = None,
         mask_constant_index=False,
         allow_reduction_invariant_indexing=False,
+        allow_cta_uniform_indexing=False,
     ):
         """
         Compute the index and mask to pass to tl.load() or tl.store().
@@ -4488,6 +4515,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         indexing when it can consume a shape with omitted reduction axes. The
         returned ``IndexingOptions.reduction_axes_omitted`` records whether the
         narrowing was actually applied.
+
+        ``allow_cta_uniform_indexing`` lets a load project one structurally
+        eligible pointwise coordinate to a CTA-uniform alias. When that
+        projection removes the pointwise dimension, the returned
+        ``IndexingOptions.cta_uniform_broadcast_shape`` records the original
+        shape that ``load()`` must restore.
         """
         index = self.prepare_indexing(index)
         index_vars = index.free_symbols
@@ -4861,6 +4894,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             options = match_block_expr()
             if options is not None:
                 return options
+
         expand_str = None
         expand_shape: BlockShapeType = None
         index_str = self.index_to_str(index)
@@ -5012,6 +5046,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         self.filter_masks(mask_vars)
 
+        cta_uniform_broadcast_shape: BlockShapeType = None
+        if allow_cta_uniform_indexing:
+            original_index = index
+            projected_index = self._cta_uniform_index(index, mask_vars)
+            if projected_index != index:
+                index = projected_index
+                index_str = self.index_to_str(index)
+                cta_uniform_broadcast_shape = TritonSymbols.get_block_shape(
+                    original_index
+                )
+
         return IndexingOptions(
             index_str,
             mask_vars,
@@ -5020,6 +5065,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             index,
             expand_shape=expand_shape,
             reduction_axes_omitted=reduction_axes_omitted,
+            cta_uniform_broadcast_shape=cta_uniform_broadcast_shape,
         )
 
     def codegen_block_ptr(
@@ -5309,6 +5355,118 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             result_shape = get_broadcasted_shape(result_shape, tuple(mask_shape))
 
         return result_shape
+
+    @staticmethod
+    def _cta_uniform_floor_div_rewrite(
+        entry: IterationRangesEntry,
+    ) -> tuple[sympy.Expr, sympy.Integer] | None:
+        expr = entry.expr
+        if not isinstance(expr, FloorDiv):
+            return None
+        dividend, divisor = expr.args
+        if (
+            dividend != entry.root.index_sym()
+            or not isinstance(divisor, sympy.Integer)
+            or divisor <= 0
+        ):
+            return None
+        return FloorDiv(entry.root.block_offset(), divisor), divisor
+
+    def _cta_uniform_alias_rewrite(
+        self, entry: IterationRangesEntry
+    ) -> tuple[sympy.Expr, sympy.Integer] | None:
+        rewrite = self._cta_uniform_floor_div_rewrite(entry)
+        root = entry.root
+        if (
+            rewrite is None
+            or entry.is_reduction
+            or root.is_loop
+            or root.grid_dim is None
+            or root.tensor_dim is None
+            or self.mix_order_reduction
+            or self.is_combo_kernel
+        ):
+            return None
+        return rewrite
+
+    def _cta_uniform_index(
+        self,
+        index: sympy.Expr,
+        mask_vars: OrderedSet[str],
+    ) -> sympy.Expr:
+        """Project eligible load coordinates to a CTA-uniform alias.
+
+        For ``index = offset + lane``, ``index // divisor`` equals
+        ``offset // divisor`` whenever ``XBLOCK`` divides ``divisor``. The
+        original coordinate remains the constexpr fallback.
+        """
+        if (
+            not config.triton.cta_uniform_outer_reduction_loads
+            or config.triton.max_tiles != 1
+        ):
+            return index
+
+        if (
+            not self.inside_reduction
+            or self.persistent_reduction
+            or self._get_grid_type() is not triton_heuristics.Grid1D
+            or V.graph.sizevars.optimization_hint(
+                self.features.reduction_numel,
+                fallback=_CTA_UNIFORM_OUTER_REDUCTION_MIN_NUMEL - 1,
+            )
+            < _CTA_UNIFORM_OUTER_REDUCTION_MIN_NUMEL
+        ):
+            return index
+
+        mask_shape = self._broadcast_shape_with_masks(
+            ("1",) * self.triton_tensor_ndim(),
+            OrderedSet[str | TritonCSEVariable](mask_vars),
+        )
+        if mask_shape is None:
+            return index
+
+        pointwise = [
+            (symbol, entry)
+            for symbol in sorted(index.free_symbols, key=str)
+            if isinstance(
+                (entry := self.range_tree_nodes.get(symbol)), IterationRangesEntry
+            )
+            and not entry.is_reduction
+        ]
+        if len(pointwise) != 1:
+            return index
+        symbol, entry = pointwise[0]
+        rewrite = self._cta_uniform_alias_rewrite(entry)
+        root = entry.root
+        dim = root.tensor_dim
+        has_reduction_symbol = any(
+            isinstance(
+                (other_entry := self.range_tree_nodes.get(other_symbol)),
+                IterationRangesEntry,
+            )
+            and other_entry.is_reduction
+            for other_symbol in index.free_symbols
+            if other_symbol != symbol
+        )
+        if (
+            rewrite is None
+            or index.coeff(symbol) != 1
+            or not has_reduction_symbol
+            or dim is None
+            or not isinstance(dim, int)
+            or not 0 <= dim < self.triton_tensor_ndim()
+            or not self._has_constant_mask(root)
+            or str(mask_shape[dim]) != "1"
+        ):
+            return index
+
+        alias_symbol = self._cta_uniform_index_aliases.get(entry)
+        if alias_symbol is None:
+            alias = f"{entry.name}_cta_uniform"
+            alias_symbol = sympy.Symbol(alias, integer=True)
+            self._cta_uniform_index_aliases[entry] = alias_symbol
+            self.range_tree_nodes[alias_symbol] = entry
+        return sympy_subs(index, {symbol: alias_symbol})
 
     def _reduction_invariant_indexing_shape(
         self,
@@ -5858,6 +6016,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             block_ptr=True,
             tma_compatibility_checker=tma_checker,
             allow_reduction_invariant_indexing=True,
+            allow_cta_uniform_indexing=True,
         )
 
         run_load = None
@@ -5988,6 +6147,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     index_str, shape = indexing.index_str, indexing.load_block_shape()
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
 
+                if indexing.cta_uniform_broadcast_shape is not None:
+                    dims = ", ".join(map(str, indexing.cta_uniform_broadcast_shape))
+                    append_broadcast = f"[{dims}]"
+
             if (
                 dtype in (torch.float16, torch.bfloat16)
                 and config.triton.codegen_upcast_to_fp32
@@ -6039,9 +6202,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             line = f"tl.broadcast_to({bcast_operand}, {append_broadcast})"
             result_var = self.cse.generate(
-                load_buffer, line, dtype=dtype, shape=indexing.expand_shape
+                load_buffer,
+                line,
+                dtype=dtype,
+                shape=(
+                    indexing.cta_uniform_broadcast_shape
+                    if indexing.cta_uniform_broadcast_shape is not None
+                    else indexing.expand_shape
+                ),
             )
-            if indexing.mask_vars:
+            # tl.load already applied the mask and `other` to a CTA-uniform load.
+            if indexing.mask_vars and indexing.cta_uniform_broadcast_shape is None:
                 if dtype.is_floating_point:
                     zero = "0.0"
                 elif dtype == torch.bool:
@@ -9195,10 +9366,36 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # mix order reduction introduces an extra loop across the x
         # dimension
         if entry.root.is_loop or (self.mix_order_reduction and entry.prefix == "x"):
-            self.indexing_code.writeline(line)
+            code = self.indexing_code
         else:
             # lift non-reduction stores outside loop
-            self.body.writeline(line)
+            code = self.body
+        code.writeline(line)
+        self._codegen_cta_uniform_index_alias(entry, code)
+
+    def _codegen_cta_uniform_index_alias(self, entry, code) -> None:
+        if not config.triton.cta_uniform_outer_reduction_loads:
+            return
+        rewrite = self._cta_uniform_alias_rewrite(entry)
+        if rewrite is None:
+            return
+
+        scalar_expr, divisor = rewrite
+        root = entry.root
+        alias = f"{entry.name}_cta_uniform"
+        block = root.block_size_str()
+
+        def deferred(line: str) -> DeferredLineBase:
+            return _LineIfCtaAliasUsed(line, entry, self)
+
+        code.writeline(deferred(f"if {divisor} % {block} == 0:"))
+        with code.indent():
+            code.writeline(
+                deferred(f"{alias} = {self.kexpr(self.rename_indexing(scalar_expr))}")
+            )
+        code.writeline(deferred("else:"))
+        with code.indent():
+            code.writeline(deferred(f"{alias} = {entry.name}"))
 
     def index_dtype_suffix(self) -> str:
         """Return the suffix that casts an int32 tl.arange to the index dtype."""
