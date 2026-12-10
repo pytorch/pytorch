@@ -656,7 +656,8 @@ class SubprocMain:
         self.nprocs = nprocs
         self.pool: ProcessPoolExecutor | None = None
         self.pool_finalizer: Any | None = None
-        # Manager threads of quiesced pools; _start_pool joins them before forking.
+        # Manager threads of quiesced pools. _start_pool joins them (at most
+        # _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS in all) before it forks, then drops them.
         self._quiesced_manager_threads: list[threading.Thread] = []
         self.running = True
         # job_id -> monotonic submit time; scanned by the watchdog thread.
@@ -728,8 +729,8 @@ class SubprocMain:
         # Clock starts before _start_pool/_warm_process_pool, so the first job's
         # reported elapsed intentionally includes cold pool creation, the fork
         # of the workers and, after a quiesce, the bounded wait for the old pool
-        # to drain -- that wait is real and worth surfacing. The watchdog reports
-        # the job as queued until the new pool starts.
+        # to drain -- that wait is real and worth surfacing. A watchdog report in
+        # that wait (fork pools only) shows the job as queued.
         with self._inflight_lock:
             self._inflight[job_id] = time.monotonic()
         for _ in range(_BROKEN_POOL_MAX_SUBMIT_ATTEMPTS):
@@ -859,19 +860,24 @@ class SubprocMain:
             return
 
         # Do not fork while a quiesced pool's manager thread runs (see
-        # _shutdown_pool). The thread exits once the old pool's last job is done.
-        # If a job is still running at the timeout (e.g. a wedged worker), fork
-        # anyway rather than stop reading commands: that thread holds the lock
-        # for long only while it joins the workers of a drained pool.
+        # _shutdown_pool). The thread exits once the old pool's last job is done
+        # and its workers have exited. If it is still alive at the timeout, fork
+        # anyway rather than stop reading commands. Either a job is still running
+        # (e.g. a wedged worker): the thread then waits for results and holds the
+        # lock only briefly. Or a drained pool's worker is slow to exit: the thread
+        # holds the lock while it joins the workers, so the new workers can hang.
         deadline = time.monotonic() + _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS
         while self._quiesced_manager_threads:
             thread = self._quiesced_manager_threads.pop()
             thread.join(max(0.0, deadline - time.monotonic()))
             if thread.is_alive():
+                busy = bool(getattr(thread, "pending_work_items", None))
                 log.warning(
-                    "A quiesced compile worker pool still has running jobs after "
-                    "%.0fs; starting the new pool anyway",
+                    "A quiesced compile worker pool is still %s after %.0fs; "
+                    "starting the new pool anyway%s",
+                    "running jobs" if busy else "joining its workers",
                     _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS,
+                    "" if busy else " (the new workers may hang, see #200848)",
                 )
 
         # Recycle heartbeat slots before the new worker generation forks.

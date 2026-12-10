@@ -391,11 +391,13 @@ def recv(timeout):
     return job_id, pickler.loads(data)
 
 
-def close(*old_pools):
+def close(old_workers=()):
     main.running = False
     main._shutdown_pool(terminate_workers=True)
-    for pool in old_pools:
-        subproc_pool._terminate_process_pool(pool)
+    # A quiesced pool no longer lists its workers, so the caller passes them in.
+    for process in old_workers:
+        process.kill()
+        process.join(10)
     for f in (results, main.read_pipe, main.write_pipe):
         f.close()
     os.close(jobs_w)
@@ -458,12 +460,12 @@ class TestSubprocMainForkAfterQuiesce(TestCase):
         self._run(
             """
             subproc_pool._QUIESCED_POOL_JOIN_TIMEOUT_SECONDS = 1.0
-            old = None
+            old_workers = []
             try:
                 # A job that outlives the join timeout keeps the quiesced pool's
                 # manager thread alive; the next job must start a pool anyway.
                 submit(0, time.sleep, 60)
-                old = main.pool
+                old_workers = list(main.pool._processes.values())
                 main._quiesce()
                 start = time.monotonic()
                 submit(1, operator.add, 2, 2)
@@ -471,7 +473,7 @@ class TestSubprocMainForkAfterQuiesce(TestCase):
                 assert time.monotonic() - start < 15
                 print("job after a busy quiesced pool completed")
             finally:
-                close(*[p for p in (old,) if p is not None])
+                close(old_workers)
             """,
             "job after a busy quiesced pool completed",
         )
