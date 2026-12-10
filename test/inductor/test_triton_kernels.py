@@ -70,7 +70,7 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_device_type import largeTensorTest
-from torch.testing._internal.common_utils import parametrize, skipIfWindows
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import (
     get_func_call,
     GPU_TYPE,
@@ -1656,12 +1656,14 @@ def forward(self, x_1, output_1):
         gm = make_fx(f, tracing_mode="fake")(torch.randn(4), torch.empty(4))
         graph = gm.graph
         (hop,) = graph.find_nodes(op="call_function", target=scale_functional)
+        (orig_getitem,) = hop.users
         with graph.inserting_after(hop):
             graph.call_function(torch.ops.streams.record_event.default, (0, 0))
         wrap_all_sync_nodes_with_control_deps(gm)
 
         (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
         (getitem,) = ctrl.args[2:]
+        self.assertIs(getitem, orig_getitem)
         self.assertEqual(getitem.args, (hop, "out"))
         self.assertLess(getitem, ctrl)
 
@@ -8601,7 +8603,6 @@ else:
         gm = make_fx(f, tracing_mode=tracing_mode)(x, x)
         self.assertEqual(gm(x, x), x + x)
 
-    @skipIfWindows(msg="AOTI/Cpp_Wrapper have not enabled on Windows")
     @requires_gpu
     @inductor_config.patch("cpp_wrapper", True)
     @inductor_config.patch("triton.autotune_at_compile_time", True)

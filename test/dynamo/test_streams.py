@@ -132,7 +132,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             # Should not raise due to signature mismatch
             torch.ops.streams.record_stream.default(t, 0)
 
-    def test_expand_dict_returning_deps_triton_kernel(self) -> None:
+    def test_expand_multi_output_deps_triton_kernel(self) -> None:
         """Triton kernel dicts must not be passed through control_deps.
 
         triton_kernel_wrapper_functional returns a dict.  If the dict node is
@@ -194,7 +194,9 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         # deps_with_uses_after_sync: triton_func has getitem_out as after-sync user
         deps = [triton_func]
 
-        expanded = _expand_multi_output_deps(deps, visited, sync_node)
+        expanded = _expand_multi_output_deps(
+            deps, visited, sync_node, lambda dep: lambda user: user not in visited
+        )
 
         # Instead of the triton_func dict, its getitem for key "Out" is passed
         # through, moved BEFORE the sync in graph order
@@ -245,7 +247,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             ("synchronize_event", (0,)),
         ],
         name_fn=lambda sync_name, sync_args: "_".join(
-            map(str, (sync_name, *sync_args[:2]))
+            map(str, (sync_name, *sync_args))
         ),
     )
     def test_control_deps_passthrough_across_syncs(
@@ -281,8 +283,6 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             mean = graph.call_function(operator.getitem, (producer, 1))
             mean.meta["val"] = torch.ones(())
             set_stream(mean, 1)
-        # Nothing runs on stream 3, so this stays unwrapped.
-        graph.call_function(torch.ops.streams.record_event.default, (1, 3))
         graph.call_function(getattr(torch.ops.streams, sync_name).default, sync_args)
         out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
         out.meta["val"] = mean.meta["val"]
@@ -296,8 +296,88 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         record_ctrl, later_ctrl = graph.find_nodes(
             op="call_function", target=control_deps
         )
+        self.assertIn(sync_name, later_ctrl.args[1].name)
         self.assertEqual(record_ctrl.args[2:], (mean,))
         self.assertIs(out.args[0].args[0], later_ctrl)
+
+    def test_control_deps_passthrough_after_partial_rewrite(self) -> None:
+        # The unanchored wait_event rewires only p's forward consumers, so the
+        # wait_stream(1, 3) threads both p, for the backward consumer, and the
+        # wait_event's passthrough, for c1 and c2. c2 then reads the second
+        # one's newest passthrough, which wait_stream(2, 4) has to thread.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        p = graph.placeholder("p")
+        p.meta["val"] = torch.ones(2)
+        graph.call_function(torch.ops.streams.wait_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (1, 3))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 4))
+        c1 = graph.call_function(torch.ops.aten.sin.default, (p,))
+        c1.meta["val"] = torch.ones(2)
+        set_stream(c1, 1)
+        c2 = graph.call_function(torch.ops.aten.cos.default, (p,))
+        c2.meta["val"] = torch.ones(2)
+        set_stream(c2, 2)
+        bwd = graph.call_function(torch.ops.aten.mul.Tensor, (p, 2))
+        bwd.meta["val"] = torch.ones(2)
+        bwd.meta["partitioner_tag"] = "is_backward"
+        graph.output((c1, c2, bwd))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        wait_event_ctrl, first_wait_ctrl, last_wait_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(wait_event_ctrl.args[2:], (p,))
+        # The fork: both p and the wait_event's passthrough of it.
+        (wait_event_p,) = (
+            n for n in wait_event_ctrl.users if n.target is operator.getitem
+        )
+        self.assertEqual(set(first_wait_ctrl.args[2:]), {wait_event_p, p})
+        self.assertIs(c2.args[0].target, operator.getitem)
+        self.assertIs(c2.args[0].args[0], last_wait_ctrl)
+
+    def test_control_deps_container_returned_from_graph(self) -> None:
+        # The sync never rewires a forward value's output users, so returning
+        # var_mean doesn't keep it as a pass-through next to its getitem.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 1)
+        graph.output((out, var_mean))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(ctrl.args[2:], (mean,))
 
     def test_expand_multi_output_deps_nested_and_other_users(self) -> None:
         import operator
@@ -306,6 +386,9 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
 
         def nested(x):
             return (x, x), x
+
+        def nested_user(t):
+            return t[1]
 
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
@@ -318,9 +401,13 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         leaf = graph.call_function(operator.getitem, (inner, 0))
         leaf.meta["val"] = torch.ones(2)
         # outer itself also has an after-sync user that is not a getitem
-        graph.output((leaf, outer))
+        other = graph.call_function(nested_user, (outer,))
+        graph.output((leaf, other))
 
-        expanded = _expand_multi_output_deps([outer], {inp, outer, sync}, sync)
+        visited = {inp, outer, sync}
+        expanded = _expand_multi_output_deps(
+            [outer], visited, sync, lambda dep: lambda user: user not in visited
+        )
 
         # outer stays a pass-through for its other user, and of the nested
         # getitems only the tensor-valued leaf is passed through.
