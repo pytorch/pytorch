@@ -992,8 +992,8 @@ def _gpu_user_annotation_events(
         # alone on an empty lane divorced from its kernels -- drop it instead.
         if (device_id, stream_id) not in streams_with_display:
             continue
-        start_us = max((span["start_ns"] - base_ns) / 1000.0 - 0.001, 0.0)
-        dur_us = max((span["end_ns"] - span["start_ns"]) / 1000.0 + 0.002, 0.0)
+        start_us = max((span["start_ns"] - base_ns) / 1000.0, 0.0)
+        dur_us = max((span["end_ns"] - span["start_ns"]) / 1000.0, 0.0)
         gpu_user_events.append(
             {
                 "ph": "X",
