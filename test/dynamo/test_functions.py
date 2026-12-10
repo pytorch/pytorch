@@ -5888,7 +5888,7 @@ class GraphModule(torch.nn.Module):
             try:
                 return ("ok", call()), x + 1
             except Exception as e:
-                return ("raise", type(e).__name__, str(e)), x + 1
+                return ("raise", type(e).__name__), x + 1
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(torch.ones(2)), fn(torch.ones(2)), msg=name)

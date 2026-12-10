@@ -585,13 +585,19 @@ def pyobject_length_hint(
         return ConstantVariable.create(default)
     hint_type = maybe_get_python_type(hint)
     if not issubclass(hint_type, int):
-        raise_type_error(
-            tx, f"__length_hint__ must be an integer, not {hint_type.__name__}"
-        )
+        if sys.version_info >= (3, 15):
+            err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {hint.python_qualified_name()}"
+        else:
+            err_msg = f"__length_hint__ must be an integer, not {hint_type.__name__}"
+        raise_type_error(tx, err_msg)
+    if sys.version_info >= (3, 15):
+        negative_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
+    else:
+        negative_msg = "__length_hint__() should return >= 0"
     if isinstance(hint, SymNodeVariable) and isinstance(hint.sym_num, torch.SymInt):
         # Stay symbolic so a size-derived hint does not recompile per size.
         if guard_or_false(hint.sym_num < 0):
-            raise_value_error(tx, "__length_hint__() should return >= 0")
+            raise_value_error(tx, negative_msg)
         return hint
     hint = specialize_symnode(hint)
     if not hint.is_python_constant():
@@ -599,7 +605,7 @@ def pyobject_length_hint(
         return hint
     val = pylong_as_ssize_t(tx, hint)
     if val < 0:
-        raise_value_error(tx, "__length_hint__() should return >= 0")
+        raise_value_error(tx, negative_msg)
     return ConstantVariable.create(val)
 
 
