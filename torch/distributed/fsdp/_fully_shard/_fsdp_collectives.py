@@ -882,6 +882,8 @@ def foreach_reduce(
     # or reduce-dtype copies. So with the option off and no such gradients,
     # no state holds the existing gradients and no AllReduceState release
     # waits.
+    # Copies into current-stream buffers rely on nothing being queued on the
+    # current stream after reduce_scatter_stream.wait_stream(current_stream).
     # CPU offload keeps all of them on the comm streams.
     on_current_stream = reduce_buffers_in_current_stream and not any(
         fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
@@ -1242,14 +1244,15 @@ def _copy_to_new_buffer(
     tensor: torch.Tensor,
     dtype: torch.dtype | None,
     allocation_stream: torch.Stream,
-    current_stream: torch.Stream,
+    issuing_stream: torch.Stream,
     consumer_stream: torch.Stream,
 ) -> torch.Tensor:
     """Copies ``tensor`` into a contiguous buffer allocated from
-    ``allocation_stream``'s pool. If that is not ``current_stream``, the caller
-    makes ``current_stream`` wait on it first. See Note [Reduce buffers on the
-    current stream]."""
-    if allocation_stream is current_stream:
+    ``allocation_stream``'s pool. The copy runs on ``issuing_stream``, the
+    current stream at the call. If the two differ, the caller makes
+    ``issuing_stream`` wait on ``allocation_stream`` first. See Note [Reduce
+    buffers on the current stream]."""
+    if allocation_stream is issuing_stream:
         if dtype in (None, tensor.dtype):
             new_tensor = tensor.clone(memory_format=torch.contiguous_format)
         else:
