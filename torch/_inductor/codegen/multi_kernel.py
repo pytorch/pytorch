@@ -670,16 +670,6 @@ def merge_launch_workspaces(kernel: Any) -> None:
         MultiKernelBase.merge_workspaces_inplace(leaf_kernels(kernel))
 
 
-def _removed_buffers_of(kernel: Any) -> OrderedSet[str]:
-    """The buffers that kernel does not store to memory: its removed_buffers or, for
-    a combo kernel, those of its sub-kernels."""
-    from .triton_combo_kernel import ComboKernel
-
-    if isinstance(kernel, ComboKernel):
-        return OrderedSet[str]().union(*(k.removed_buffers for k in kernel.sub_kernels))
-    return kernel.removed_buffers
-
-
 class ConditionalMultiKernel(MultiKernelBase):
     """
     Launches the first sub-kernel whose condition holds.
@@ -718,7 +708,23 @@ class ConditionalMultiKernel(MultiKernelBase):
         # to memory. A later choice that stores one of those allocates it in its
         # branch, right before its launch, and frees it right after.
         removed = self.removed_buffers
-        self.branch_buffers = [removed - _removed_buffers_of(k) for k in self.kernels]
+        self.branch_buffers = [
+            removed - self._choice_buffers(k, "removed_buffers") for k in self.kernels
+        ]
+
+    @staticmethod
+    def _choice_buffers(kernel: Any, attr: str) -> OrderedSet[str]:
+        """The buffer names in attribute attr of one choice, where attr is
+        removed_buffers or inplaced_to_remove. A combo kernel keeps them on its
+        sub-kernels, not on itself, so for a combo kernel this is the union of its
+        sub-kernels' sets."""
+        from .triton_combo_kernel import ComboKernel
+
+        if isinstance(kernel, ComboKernel):
+            return OrderedSet[str]().union(
+                *(getattr(k, attr) for k in kernel.sub_kernels)
+            )
+        return getattr(kernel, attr)
 
     @property
     def removed_buffers(self):
@@ -728,7 +734,7 @@ class ConditionalMultiKernel(MultiKernelBase):
         # does not store to memory. A later choice that stores one of them allocates
         # and frees it in its own branch (branch_buffers), so the planning does not
         # need to see it.
-        return _removed_buffers_of(self.kernels[0])
+        return self._choice_buffers(self.kernels[0], "removed_buffers")
 
     @property
     def inplaced_to_remove(self):
@@ -736,7 +742,7 @@ class ConditionalMultiKernel(MultiKernelBase):
         # first choice does not store to memory. A later choice can still store one
         # of them: its storage is the input's, which the wrapper allocates before the
         # `if` either way.
-        return self.kernels[0].inplaced_to_remove
+        return self._choice_buffers(self.kernels[0], "inplaced_to_remove")
 
     @property
     def kernel_name(self) -> str:
