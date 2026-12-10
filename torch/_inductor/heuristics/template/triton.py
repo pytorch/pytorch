@@ -4918,7 +4918,7 @@ def _xpu_descriptor_tile_fits_shape(
     if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
         return True
     sizevars = V.graph.sizevars
-    if block_m <= 16 and sizevars.statically_known_geq(m, 256):
+    if block_m <= 32 and sizevars.statically_known_geq(m, 256):
         return False
     if block_m >= 128 and sizevars.statically_known_leq(m, 64):
         return False
@@ -5204,8 +5204,7 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
 ):
     """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
 
-    # TODO: set descriptor_store = True once the Triton pin includes
-    # intel/intel-xpu-backend-for-triton#9015 (fixes 1-D addmm bias loads, #8829).
+    descriptor_store = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -5406,14 +5405,6 @@ class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
     AddMMConfigMixin, XPUNonPersistentBMMTemplateConfigHeuristic
 ):
     """Baddbmm specific mixin for the XPU non-persistent bmm template"""
-
-    # TODO(intel/intel-xpu-backend-for-triton#9015): re-enable once the Triton
-    # pin includes #9015/#8829. Because baddbmm runs addmm_epilogue in fp32
-    # before casting to bf16/fp16, a rank-3 descriptor store falls back to SLM
-    # staging on pre-#9015 Triton, costing 4-19% on small/medium non-persistent
-    # shapes; persistent baddbmm still wins by 21-27% on large shapes and keeps
-    # descriptor_store = True.
-    descriptor_store = False
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")

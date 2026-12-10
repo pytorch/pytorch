@@ -647,7 +647,7 @@ class TestMaxAutotune(TestCase):
 
         large_m_small_n = collect_xpu_tiles(256, 128, 64)
         self.assertTrue(large_m_small_n)
-        self.assertFalse([bm for bm, _ in large_m_small_n if bm <= 16])
+        self.assertFalse([bm for bm, _ in large_m_small_n if bm <= 32])
         self.assertFalse([bn for _, bn in large_m_small_n if bn >= 256])
 
         small_m = collect_xpu_tiles(64, 256, 64)
