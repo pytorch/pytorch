@@ -1578,6 +1578,35 @@ class TestTorchDeviceType(TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
+    # Calls the aten op directly, so the native backward is checked for both
+    # memory formats without going through F.interpolate.
+    @onlyCUDA
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last],
+                 name_fn=lambda memory_format: str(memory_format).split(".")[-1])
+    def test_deterministic_upsample_bilinear2d_backward_native(self, device, memory_format):
+        input_size = (2, 8, 5, 6)
+        output_size = (17, 23)
+        grad_output = torch.randn(
+            2, 8, *output_size, device=device
+        ).contiguous(memory_format=memory_format)
+
+        def fn():
+            return torch.ops.aten.upsample_bilinear2d_backward(
+                grad_output, output_size, input_size, False)
+
+        self.check_nondeterministic_alert(
+            fn,
+            'upsample_bilinear2d_backward_out_cuda',
+            False)
+        with DeterministicGuard(True):
+            first = fn()
+            second = fn()
+        self.assertEqual(first, second, atol=0, rtol=0)
+        expected = torch.ops.aten.upsample_bilinear2d_backward(
+            grad_output.cpu(), output_size, input_size, False)
+        self.assertEqual(first, expected)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
@@ -1658,7 +1687,6 @@ class TestTorchDeviceType(TestCase):
     # including the scalar channels-last fallback. Keep dtype-specific vector
     # paths and scale-factor recomputation here.
     @onlyCUDA
-    @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
         {"name": "nhwc_vec_fp16", "shape": (1, 8, 4, 5),
@@ -1934,6 +1962,15 @@ class TestTorchDeviceType(TestCase):
 
     @onlyAccelerator
     @largeTensorTest('49GB')
+    # Under Inductor, autotuning the in-place cumsum kernel copies the 24GiB mutated
+    # buffer to pinned host memory (rounded up to a 32GiB block) while ~44GiB of device
+    # memory is reserved. On the Windows ROCm UMA iGPU device and pinned memory share
+    # system RAM and the commit limit, so the pinned allocation fails with
+    # hipErrorOutOfMemory unless nothing else is running. hipMemGetInfo over-reports
+    # free memory on this iGPU, so largeTensorTest does not skip it.
+    @skipIfTorchInductor("Inductor autotune pins a 32GiB host copy on top of ~44GiB reserved "
+                         "device memory, exceeding shared RAM on the UMA iGPU",
+                         condition=TEST_WITH_TORCHINDUCTOR and IS_WINDOWS and TEST_WITH_ROCM)
     def test_cumsum_64bit_indexing(self, device):
         b = torch.ones(2 * 4096 * 8, 100000, dtype=torch.float, device=device)
         b /= 100000
@@ -11381,6 +11418,7 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
             torch.float8_e8m0fnu: "f8e8m0fnu",
             torch.float8_e5m3fnu: "f8e5m3fnu",
             torch.float4_e2m1fn_x2: "f4e2m1fnx2",
+            torch.float6_e2m3fn_x4: "f6e2m3fnx4",
             torch.complex32: "c32",
             torch.bcomplex32: "bc32",
             torch.complex64: "c64",
@@ -11417,6 +11455,7 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
             torch.float8_e5m2, torch.float8_e4m3fn,
             torch.float8_e5m2fnuz, torch.float8_e4m3fnuz,
             torch.float8_e8m0fnu, torch.float8_e5m3fnu, torch.float4_e2m1fn_x2,
+            torch.float6_e2m3fn_x4,
             torch.bits1x8, torch.bits2x4, torch.bits4x2, torch.bits8, torch.bits16,
         }
         self.assertEqual(set(torch._C._get_all_dtypes()), expected)
@@ -11648,6 +11687,8 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
     @xfailIfS390X
     def test_qengine(self):
         qengines = torch.backends.quantized.supported_engines
+        if not qengines:
+            self.skipTest("No quantization engine is available in this build")
         original_qe = torch.backends.quantized.engine
         for qe in qengines:
             torch.backends.quantized.engine = qe

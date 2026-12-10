@@ -3,6 +3,7 @@
 
 import collections
 import contextlib
+import gc
 import io
 import itertools
 import os
@@ -90,11 +91,6 @@ device_type = (
 )
 
 
-def requires_compile(fun):
-    fun = unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")(fun)
-    return fun
-
-
 class AOTAutogradCopyNoIsPinnedWrapperSubclass(torch.Tensor):
     @staticmethod
     def __new__(cls, elem):
@@ -177,7 +173,6 @@ class CustomOpTestCaseBase(TestCase):
         return torch._custom_op.impl.get_op(qualname)
 
 
-@requires_compile
 class TestCustomOpTesting(CustomOpTestCaseBase):
     @parametrize("check_gradients", (False, "auto"))
     @parametrize("dynamic", (True, False))
@@ -1006,7 +1001,6 @@ TORCH_LIBRARY(_test_pyobject_dispatch_cpp_fallback_torch_function, m) {
         with RedispatchMode():
             self.assertEqual(op(x), torch.full((2,), 3.0))
 
-    @requires_compile
     def test_functionalize_error(self):
         with torch.library._scoped_library(self.test_ns, "FRAGMENT") as lib:
             lib.define("foo(Tensor(a!) x) -> Tensor(a!)")
@@ -2286,7 +2280,6 @@ def forward(self, x_1):
     return numpy_view_copy""",
         )
 
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work on windows")
     def test_data_dependent_compile(self):
         import torch._dynamo.testing
         from torch._dynamo.utils import counters
@@ -3175,6 +3168,21 @@ class MiniOpTest(CustomOpTestCaseBase):
 
 
 class TestCustomOpAPI(TestCase):
+    def test_custom_op_explicit_schema_rejects_unknown_mutates_args(self):
+        def f(x: Tensor) -> None:
+            x.add_(1)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            'mutates_args="unknown".*explicit schema.*names of the mutated arguments',
+        ):
+            torch.library.custom_op(
+                "_torch_testing::explicit_schema_unknown_mutates_args",
+                f,
+                mutates_args="unknown",
+                schema="(Tensor(a!) x) -> ()",
+            )
+
     @parametrize(
         "tags, opname",
         [
@@ -3194,6 +3202,28 @@ class TestCustomOpAPI(TestCase):
 
         self.assertIn(torch.Tag.pt2_compliant_tag, f._opoverload.tags)
         self.assertIn(torch.Tag.pointwise, f._opoverload.tags)
+
+    def test_collecting_a_redefined_ops_old_library_keeps_torch_ops(self):
+        def define():
+            @torch.library.custom_op("_torch_testing::destroy_gc_foo", mutates_args=())
+            def foo(x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+            return foo
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            old = define()
+            new = define()
+            op = torch.ops._torch_testing.destroy_gc_foo.default
+            del old
+            gc.collect()
+            self.assertIs(torch.ops._torch_testing.destroy_gc_foo.default, op)
+            self.assertIn("_torch_testing::destroy_gc_foo", torch.library._defs)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
 
     def test_custom_op_tags_dedup_pt2_compliant(self):
         @torch.library.custom_op(
@@ -3327,7 +3357,6 @@ class TestCustomOpAPI(TestCase):
             self.assertIsNot(f(fake_x), fake_x)
 
     @skipIfTorchDynamo("recursive dynamo")
-    @requires_compile
     @parametrize(
         "backend, fullgraph",
         [
@@ -3497,7 +3526,6 @@ class TestCustomOpAPI(TestCase):
             self.assertIs(fake_result, fake_out)
 
     @skipIfTorchDynamo("recursive dynamo")
-    @requires_compile
     @parametrize(
         "backend, fullgraph",
         [
@@ -4639,7 +4667,6 @@ class TestCustomOpAPI(TestCase):
             self.assertGreater(after, prev)
 
     @skipIfTorchDynamo("recursive dynamo")
-    @requires_compile
     def test_mutated_optional_list(self):
         @torch.library.custom_op(
             "_torch_testing::mutated_optional_list", mutates_args={"y"}
@@ -5483,7 +5510,6 @@ Please use `add.register_fake` to add an fake impl.""",
             self.assertTrue(abstract_called)
 
     @skipIfTorchDynamo("recursive dynamo")
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work on windows")
     def test_compile(self):
         called_impl = False
         called_abstract = False

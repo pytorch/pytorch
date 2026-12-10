@@ -1598,6 +1598,8 @@ def get_testing_overrides() -> dict[Callable, Callable]:
             torch.foreach.atan_: lambda inputs, /: -1,
             torch.foreach.ceil: lambda inputs, /: -1,
             torch.foreach.ceil_: lambda inputs, /: -1,
+            torch.foreach.clamp: lambda inputs, /, *, min=None, max=None: -1,
+            torch.foreach.clamp_: lambda inputs, /, *, min=None, max=None: -1,
             torch.foreach.clamp_max: lambda inputs, max, /: -1,
             torch.foreach.clamp_max_: lambda inputs, max, /: -1,
             torch.foreach.clamp_min: lambda inputs, min, /: -1,
