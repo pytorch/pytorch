@@ -1347,7 +1347,12 @@ struct CachingHostAllocatorImpl {
         ") is not a live HostMemPool");
     auto& pp = *it->second;
     if (!thread_routes_) {
-      (void)thread_routes_cleanup_; // registers the cleanup at thread exit
+      // Registers the cleanup at thread exit. A block-scope thread_local is
+      // registered when control first passes through it. A discarded-value
+      // use of a namespace- or class-scope one is not enough on Windows:
+      // MSVC and clang-cl drop it at /O2 and the destructor never runs.
+      static thread_local ThreadRoutesCleanup thread_routes_cleanup;
+      (void)thread_routes_cleanup;
       thread_routes_ = new std::vector<ThreadRoute>();
     }
     thread_routes_->push_back(
@@ -1822,14 +1827,14 @@ private:
   // alive while its route is open. All instances of this class share them
   // (e.g. in tests), so each route names its allocator, which must outlive
   // the thread's routes. Unlike a thread_local vector, the pointer stays
-  // valid in the destructors of other thread_locals, which run after the
-  // cleanup below and may allocate.
+  // valid in the destructors of other thread_locals, which run after
+  // ThreadRoutesCleanup and may allocate.
   static inline thread_local std::vector<ThreadRoute>* thread_routes_ = nullptr;
 
   // Ends the routes that a thread leaves open when it exits, so that their
-  // pools are not kept alive for good. Other thread_locals of a translation
-  // unit can construct it on threads that never had a route. Routes begun
-  // after it ran, from the destructor of another thread_local, are not ended.
+  // pools are not kept alive for good. begin_allocate_current_thread_to_pool
+  // constructs it on a thread's first route. Routes begun after it ran, from
+  // the destructor of another thread_local, are not ended.
   struct ThreadRoutesCleanup {
     ~ThreadRoutesCleanup() {
       auto* routes = thread_routes_;
@@ -1843,7 +1848,6 @@ private:
       delete routes;
     }
   };
-  static inline thread_local ThreadRoutesCleanup thread_routes_cleanup_;
 
   // Private pools for captures and host mem pools
   ska::flat_hash_map<c10::MempoolId_t, std::unique_ptr<PrivatePool>, c10::MempoolIdHash>
