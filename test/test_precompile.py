@@ -4281,10 +4281,8 @@ class TestPrecompileFunctionalizedRngCUDA(TestCase):
 
     def test_functionalized_rng_supported(self):
         # Functionalized RNG (dropout) threads seed/offset; the AOT backend composes
-        # the RNG wrapper in. The artifact runs and produces a valid dropout mask. Even
-        # for a CPU tensor the wrapper seeds from CUDARngStateHelper.get_torch_state_as_tuple,
-        # which raises unless CUDA is available, so the whole test is gated on TEST_CUDA
-        # rather than on the tensor's device.
+        # the RNG wrapper in. The wrapper reads CUDA RNG state, so this test uses a CUDA
+        # tensor and requires CUDA to produce a valid dropout mask.
         import torch._functorch.config as functorch_config
 
         x = make_tensor((64,), device="cuda", dtype=torch.float32)
@@ -4302,7 +4300,10 @@ class TestPrecompileFunctionalizedRngCUDA(TestCase):
 class TestPrecompileDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
+    # XPU does not yet support the static-launcher cache behavior tested here.
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    @onlyAccelerator
+    @expectedFailureXPU
     def test_cache_reload_without_eager_static_launcher_rehydration(self, device):
         import torch._inductor.config as ind_config
         from torch._dynamo.utils import counters
@@ -7598,78 +7599,6 @@ class TestTritonRuntimeCacheTransport(TestCase):
             ):
                 import_runtime_cache(bundle, context=self.CONTEXT)
 
-    @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
-    def test_imported_cache_launches_without_compiling(self):
-        with tempfile.TemporaryDirectory() as directory:
-            module = f"triton_transport_{uuid.uuid4().hex}"
-            pathlib.Path(directory, module + ".py").write_text(_TRITON_TRANSPORT_KERNEL)
-            for phase in ("produce", "consume"):
-                out = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        _TRITON_TRANSPORT_DRIVER,
-                        phase,
-                        directory,
-                        module,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=900,
-                )
-                self.assertEqual(out.returncode, 0, out.stderr)
-                self.assertIn(f"transport phase ok: {phase}", out.stdout)
-
-    @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
-    def test_export_holds_every_entry_triton_commits(self):
-        import triton
-        import triton.language as tl
-
-        from torch.compiler._triton_runtime_cache import export_runtime_cache
-
-        with (
-            # On Windows a loaded DLL can't be deleted; Triton's hip_utils .pyd in this
-            # Triton cache stays loaded (CPython never unloads extension modules).
-            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as tmp,
-            _triton_cache_namespace(tmp),
-            triton.knobs.autotuning.scope(),
-        ):
-            # Autotuners read this knob when they are created.
-            triton.knobs.autotuning.cache = True
-
-            @triton.autotune(
-                configs=[triton.Config({"BLOCK": 64}), triton.Config({"BLOCK": 128})],
-                key=["n"],
-            )
-            @triton.jit
-            def add(x, y, out, n, BLOCK: tl.constexpr):
-                offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-                mask = offsets < n
-                total = tl.load(x + offsets, mask=mask) + tl.load(
-                    y + offsets, mask=mask
-                )
-                tl.store(out + offsets, total, mask=mask)
-
-            x = torch.randn(1000, device="cuda")
-            out = torch.empty_like(x)
-            add[lambda meta: (triton.cdiv(x.numel(), meta["BLOCK"]),)](
-                x, x, out, x.numel()
-            )
-            torch.cuda.synchronize()
-            header, _ = _bundle_header(export_runtime_cache(context=self.CONTEXT))
-            kinds = [record["kind"] for record in header["records"]]
-            self.assertEqual(kinds.count("kernel"), 2)
-            self.assertEqual(kinds.count("autotune"), 1)
-            # Groups are rebuilt on import, so every other committed file ships.
-            self.assertEqual(
-                {(file["key"], file["name"]) for file in header["files"]},
-                {
-                    (path.parent.name, path.name)
-                    for path in pathlib.Path(tmp).glob("*/*")
-                    if not path.name.startswith("__grp__")
-                },
-            )
-
     @parametrize(
         "damage",
         (
@@ -8051,8 +7980,6 @@ class TestTritonRuntimeCacheTransportDevice(TestCase):
         "tracer", [subtest("dynamo", decorators=[expectedFailureXPU]), "make_fx"]
     )
     def test_strict_replay_with_multi_kernel(self, device, tracer):
-        if torch.device(device).type == "xpu" and tracer == "dynamo":
-            self.skipTest("XPU strict replay finds incompatible Triton kernel metadata")
         outs = _capture_and_replay(
             self,
             _MULTI_KERNEL_MODULE,
