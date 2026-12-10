@@ -380,6 +380,27 @@ class TestLocalizeContract(TestCase):
             m(torch.randn(4, 64, device="cuda"))
 
     @_requires_green_contexts
+    def test_localize_rejects_cuda_graph_capture(self):
+        m = nn.Linear(8, 8, bias=False, device="cuda")
+        weight = m.weight
+        original = weight.detach().clone()
+        x = torch.randn(2, 8, device="cuda")
+        error = "does not support CUDA graph capture"
+        with torch.inference_mode():
+            localized = torch.cuda.localize(nn.Linear(8, 8, bias=False, device="cuda"))
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    torch.cuda.localize(m)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    localized(x)
+                # Keep the capture nonempty after both calls are rejected.
+                _ = x + 1
+
+        self.assertIs(m.weight, weight)
+        self.assertFalse(_is_localized_tensor(m.weight))
+        self.assertEqual(m.weight, original, atol=0, rtol=0)
+
+    @_requires_green_contexts
     def test_localize_idempotent(self):
         """Re-localizing should be a no-op."""
         m = _OneLinear(64, 128).cuda()
