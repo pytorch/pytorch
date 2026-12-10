@@ -8,6 +8,7 @@
 #include <type_traits>
 
 namespace at::mkl {
+namespace {
 
 struct VSLStreamDeleter {
   void operator()(VSLStreamStatePtr stream) const noexcept {
@@ -28,4 +29,5 @@ inline VSLStream make_stream(uint32_t seed, int64_t offset) {
   return stream;
 }
 
+} // namespace
 } // namespace at::mkl

@@ -2,7 +2,6 @@
 #include <ATen/EmptyTensor.h>
 #include <ATen/core/MT19937RNGEngine.h>
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <limits>
 
@@ -46,6 +45,15 @@ struct CPUGeneratorImplState {
   float next_float_normal_sample;
   bool is_next_float_normal_sample_valid;
 };
+
+// Note [CPU generator MKL state layout]
+// The serialized MT19937 array stores each 32-bit word in a 64-bit slot. The
+// upper halves are unused by MT19937: its writers zero them and readers discard
+// them. After the first MKL reservation, pack_mkl_position stores a format tag
+// (0x4d4b4c01), the Philox seed, and the high and low offset words in the upper
+// halves of slots 0-3. The low halves and serialized state size are unchanged.
+// unpack_mkl_position recognizes the tag on both MKL and non-MKL builds. Loading
+// or cloning a checkpoint preserves this position without creating a VSL stream.
 
 /**
  * PyTorch maintains a collection of default generators that get
@@ -157,7 +165,7 @@ uint64_t CPUGeneratorImpl::seed() {
 
 /**
  * Sets the internal state of CPUGeneratorImpl. The new internal state
- * must be a strided CPU byte tensor in the current or pre-MKL state format.
+ * must be a strided CPU byte tensor in the fixed-size CPU state format.
  */
 void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
   using detail::CPUGeneratorImplState;
@@ -165,23 +173,21 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
 
   static_assert(std::is_standard_layout_v<CPUGeneratorImplState>, "CPUGeneratorImplState is not a PODType");
   constexpr size_t size = sizeof(CPUGeneratorImplState);
-  constexpr size_t extended_size = size + 2 * sizeof(uint64_t);
 
   detail::check_rng_state(new_state);
 
   at::mt19937 engine;
   auto new_state_size = new_state.numel();
 
-  TORCH_CHECK(new_state_size == size || new_state_size == extended_size,
-            "Expected a CPUGeneratorImplState of size ", size, " or ", extended_size,
+  TORCH_CHECK(new_state_size == size,
+            "Expected a CPUGeneratorImplState of size ", size,
             " but found the input RNG state size to be ", new_state_size);
 
   auto rng_state = new_state.data_ptr_impl<CPUGeneratorImplState>();
   auto legacy_pod = &(rng_state->legacy_pod);
   // construct engine_
-  // Note that CPUGeneratorImplStateLegacy stored a state array of 64 bit uints, whereas in our
-  // redefined mt19937, we have changed to a state array of 32 bit uints. Hence, we are
-  // doing a std::copy.
+  // The narrowing copy keeps the MT19937 low halves and intentionally discards
+  // the upper halves. See Note [CPU generator MKL state layout].
   at::mt19937_data_pod rng_data{};
   std::copy(std::begin(legacy_pod->state), std::end(legacy_pod->state), rng_data.state_.begin());
   rng_data.seed_ = legacy_pod->the_initial_seed;
@@ -193,11 +199,6 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
               legacy_pod->next + rng_data.left_ <= at::MERSENNE_STATE_N + 1,
               "Invalid mt19937 state");
   auto position = unpack_mkl_position(legacy_pod->state);
-  if (new_state_size == extended_size) {
-    std::array<uint64_t, 2> trailer{};
-    std::memcpy(trailer.data(), reinterpret_cast<const uint8_t*>(rng_state) + size, trailer.size() * sizeof(uint64_t));
-    position = detail::MKLStreamPosition{static_cast<uint32_t>(trailer[0]), static_cast<int64_t>(trailer[1])};
-  }
   TORCH_CHECK(!position || position->offset >= 0, "Invalid MKL stream offset");
   mkl_position_ = position;
   this->engine_ = engine;

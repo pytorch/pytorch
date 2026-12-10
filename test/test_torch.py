@@ -49,7 +49,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     AlwaysWarnTypedStorageRemoval, TEST_WITH_TORCHDYNAMO, xfailIfTorchDynamo,
     xfailIfS390X, set_warn_always_context, decorateIf, isRocmArchAnyOf,
     IS_MACOS, HardwareClassification, instantiate_parametrized_tests,
-    skipIfXpu,
+    skipIfXpu, TEST_MKL, run_concurrently,
 )
 from multiprocessing.reduction import ForkingPickler
 from torch.testing._internal.common_device_type import (
@@ -12985,6 +12985,25 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
 class TestCPUGenerator(TestCase):
     hw_classification = HardwareClassification.CPU
 
+    @dtypes(torch.float64)
+    @parametrize("rate", [0.5, 2.0])
+    @parametrize("advance_mkl", [False, True])
+    @parametrize("noncontiguous", [False, True])
+    def test_exponential_double_precision(self, device, dtype, rate, advance_mkl, noncontiguous):
+        generator = torch.Generator(device=device).manual_seed(123)
+        if advance_mkl:
+            self._sample(device, torch.float32, "bernoulli_", generator, 17)
+        reference = generator.clone_state()
+        uniform = torch.rand(1024, device=device, dtype=dtype, generator=reference)
+        expected = torch.tensor([(-1.0 / rate) * math.log1p(-value) for value in uniform.tolist()],
+                                device=device, dtype=dtype)
+        actual = torch.empty(2048 if noncontiguous else 1024, device=device, dtype=dtype)
+        if noncontiguous:
+            actual = actual[::2]
+        actual.exponential_(rate, generator=generator)
+        self.assertEqual(actual, expected, atol=1e-15, rtol=1e-15)
+        self.assertEqual(generator.get_state(), reference.get_state())
+
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize("rate", [1e-40, 1e46])
     def test_exponential_extreme_rates(self, device, dtype, rate):
@@ -13101,7 +13120,7 @@ class TestCPUGenerator(TestCase):
     def test_legacy_state(self, device, dtype, distribution):
         generator = torch.Generator(device=device).manual_seed(123)
         torch.randn(3, device=device, generator=generator)
-        # CPU states before the MKL extension contain 5056 bytes.
+        # get_state() preserves the 5056-byte CPU RNG state format.
         state = generator.get_state()
         self.assertEqual(state.numel(), 5056)
         expected = self._sample(device, dtype, distribution, generator)
@@ -13110,17 +13129,18 @@ class TestCPUGenerator(TestCase):
         self.assertEqual(self._sample(device, dtype, distribution, generator), expected, atol=0, rtol=0)
         self.assertEqual(torch.randn(3, device=device, generator=generator), expected_normal, atol=0, rtol=0)
 
-    def test_extended_state(self, device):
+    def test_packed_mkl_state(self, device):
         generator = torch.Generator(device=device).manual_seed(123)
         legacy = generator.get_state()
-        trailer = torch.tensor([456, 801], dtype=torch.int64).view(torch.uint8)
-        generator.set_state(torch.cat((legacy, trailer)))
-        packed = generator.get_state()
+        packed = legacy.clone()
+        # The first four serialized MT19937 slots follow the 24-byte header.
+        words = packed[24:56].view(torch.int64)
+        words |= torch.tensor([0x4d4b4c01, 456, 0, 801], dtype=torch.int64) << 32
         self.assertEqual(packed.numel(), legacy.numel())
         self.assertNotEqual(packed, legacy)
         generator.set_state(packed)
         self.assertEqual(generator.get_state(), packed)
-        if torch.backends.mkl.is_available():
+        if TEST_MKL:
             reference = torch.Generator(device=device).manual_seed(456)
             self._sample(device, torch.float32, "bernoulli_", reference, 801)
             self.assertEqual(self._sample(device, torch.float32, "bernoulli_", generator),
@@ -13128,12 +13148,12 @@ class TestCPUGenerator(TestCase):
         reference = torch.Generator(device=device).manual_seed(123)
         self.assertEqual(torch.rand(64, generator=generator), torch.rand(64, generator=reference))
         before = generator.get_state()
-        trailer = torch.tensor([456, -1], dtype=torch.int64).view(torch.uint8)
+        invalid = packed.clone()
+        invalid[24:56].view(torch.int64)[2] |= -(1 << 63)
         with self.assertRaisesRegex(RuntimeError, "MKL stream offset"):
-            generator.set_state(torch.cat((legacy, trailer)))
+            generator.set_state(invalid)
         self.assertEqual(generator.get_state(), before)
 
-    @unittest.skipUnless(torch.backends.mkl.is_available(), "Requires MKL Bernoulli")
     def test_advanced_legacy_state(self, device):
         generator = torch.Generator(device=device).manual_seed(123)
         first = generator.get_state()
@@ -13166,17 +13186,14 @@ class TestCPUGenerator(TestCase):
     @dtypes(torch.float32, torch.float64)
     @parametrize("distribution", ["exponential_", "bernoulli_"])
     def test_concurrent_stream_reservation(self, device, dtype, distribution):
-        from concurrent.futures import ThreadPoolExecutor
-
         generator = torch.Generator(device=device).manual_seed(123)
 
-        def sample(_):
+        def sample():
             return self._sample(device, dtype, distribution, generator).tolist()
 
-        expected = sorted(sample(i) for i in range(8))
+        expected = sorted(sample() for _ in range(8))
         generator.manual_seed(123)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            actual = sorted(pool.map(sample, range(8)))
+        actual = sorted(run_concurrently(sample, num_threads=8))
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
 

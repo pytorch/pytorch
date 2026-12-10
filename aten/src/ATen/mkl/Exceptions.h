@@ -19,7 +19,7 @@ static inline void MKL_DFTI_CHECK(MKL_INT status)
 
 namespace at::mkl {
 
-inline void check_vsl(int status, const char* operation) {
+static inline void check_vsl(int status, const char* operation) {
   TORCH_CHECK(status == VSL_STATUS_OK, operation, " failed with Intel MKL VSL status ", status);
 }
 

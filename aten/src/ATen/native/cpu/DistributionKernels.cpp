@@ -112,6 +112,11 @@ void fill_mkl_exponential(VSLStreamStatePtr stream, MKL_INT len, Sample* samples
 }
 
 void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<Generator> gen) {
+  // VSL Philox uses a 32-bit uniform source even for double outputs. Preserve
+  // the ordinary CPU implementation's 53-bit source for float64 sampling.
+  if (iter.dtype() == at::kDouble) {
+    return exponential_kernel_default(iter, lambda, gen);
+  }
   auto* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
   TORCH_CHECK(isFloatingType(iter.dtype()), "Exponential distribution is a continuous probability distribution. dtype must be a floating point but you specified ", iter.dtype());
   Tensor self = iter.tensor(0);

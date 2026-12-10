@@ -40,6 +40,10 @@ struct TORCH_API CPUGeneratorImpl : public c10::GeneratorImpl {
   void set_next_double_normal_sample(std::optional<double> randn);
   at::mt19937 engine();
   void set_engine(at::mt19937 engine);
+  // Acquires mutex_ internally; callers must not already hold it. Count and
+  // offset are in underlying Philox BRNG output units. A zero count does not
+  // initialize the position. Invalid counts and overflow leave state unchanged;
+  // a successful reservation remains consumed if subsequent sampling throws.
   detail::MKLStreamPosition reserve_mkl_stream(int64_t count);
 
  private:
