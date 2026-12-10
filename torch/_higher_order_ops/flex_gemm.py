@@ -775,7 +775,7 @@ def flex_gemm_proxy_torch_dispatch_mode(
         proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
         proxy_args = pytree.tree_map(
             proxy_mode.tracer.unwrap_proxy,
-            (gemm_op, body_graph, flat_args, kwargs, kernel_options),
+            (gemm_op, body_graph, flat_args, kwargs, effective_options),
         )
         out_proxy = proxy_mode.tracer.create_proxy(
             "call_function",

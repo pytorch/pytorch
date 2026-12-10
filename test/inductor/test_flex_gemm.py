@@ -11713,7 +11713,7 @@ class TestFlexGemmPublicAPI(TestCase):
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         # Public wrappers default backend to AUTO without querying CUDA
-        # capability at trace/eager time or mutating caller dicts.
+        # capability in eager mode or mutating caller dicts.
         with FakeTensorMode():
             a = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
             b = torch.empty(16, 12, device="cuda", dtype=torch.bfloat16)
@@ -11722,9 +11722,7 @@ class TestFlexGemmPublicAPI(TestCase):
                 mock.patch.object(
                     torch.cuda,
                     "get_device_capability",
-                    side_effect=AssertionError(
-                        "unexpected trace-time capability query"
-                    ),
+                    side_effect=AssertionError("unexpected eager capability query"),
                 ),
                 mock.patch.object(
                     torch._higher_order_ops,

@@ -7887,8 +7887,9 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     backend: _typing.Literal["AUTO", "QUACK", "TRITON"]
     r"""Execution backend for compiled FlexGEMM lowering.
 
-    Defaults to ``"AUTO"``, which resolves at Inductor lowering time to
-    ``"QUACK"`` on non-Windows Hopper+ (:math:`SM \ge 90`) NVIDIA CUDA
+    Defaults to ``"AUTO"``, which resolves during compilation (AOT tracing /
+    Inductor lowering) to ``"QUACK"`` on non-Windows Hopper+
+    (:math:`SM \ge 90`) NVIDIA CUDA
     devices and ``"TRITON"`` otherwise for :func:`flex_mm`, :func:`flex_bmm`,
     and :func:`flex_grouped_mm`, and always to ``"QUACK"`` for
     :func:`flex_scaled_mm`.
