@@ -9137,7 +9137,7 @@ Tensor philox_normal_params_jvp(
 
 } // namespace torch::autograd::generated::details
 
-namespace at::native {
+namespace torch::autograd::generated::details {
 
 // Forward-mode (JVP) for torch.prod. When the input has no zeros, fold
 // the tangent into the division before multiplying by the result, i.e.
@@ -9174,4 +9174,4 @@ Tensor prod_jvp(const Tensor& self_p, const Tensor& self_t, const Tensor& result
   return (prod_backward(at::ones({}, result.options()).expand_as(result), self_p, result, dim, keepdim) * self_t.conj()).sum(dim, keepdim).conj();
 }
 
-} // namespace at::native
+} // namespace torch::autograd::generated::details
