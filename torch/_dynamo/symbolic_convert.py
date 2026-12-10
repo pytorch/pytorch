@@ -177,7 +177,7 @@ from .variables.builder import (
     VariableBuilder,
     wrap_fx_proxy,
 )
-from .variables.builtin import BuiltinVariable, DictBuiltinVariable
+from .variables.builtin import DictBuiltinVariable
 from .variables.constant import ConstantVariable
 from .variables.ctx_manager import (
     ContextWrappingVariable,
@@ -3037,32 +3037,7 @@ class InstructionTranslatorBase(
         if not (len(self.stack) >= 2):
             raise AssertionError("expected len(self.stack) >= 2 to be true")
         expected_exc_types = self.pop()
-        # CHECK_EXC_MATCH (which is used from 3.11 onwards) does not pop.
-        # This is the description from the disassembly doc
-        #
-        # Performs exception matching for ``except``. Tests whether the ``STACK[-2]``
-        # is an exception matching ``STACK[-1]``. Pops ``STACK[-1]`` and pushes the boolean
-        # result of the test.
         exc_instance = self.stack[-1]
-
-        # Users can check exception in 3 ways
-        # 1) except NotImplementedError --> BuiltinVariable
-        # 2) except CustomException --> UserDefinedExceptionClassVariable
-        # 3) except (NotImplementedError, AttributeError) -> TupleVariable
-
-        if not isinstance(
-            expected_exc_types,
-            (
-                BuiltinVariable,
-                TupleVariable,
-                UserDefinedExceptionClassVariable,
-                UserDefinedExceptionObjectVariable,
-            ),
-        ):
-            exc.raise_type_error(
-                self,
-                "catching classes that do not inherit from BaseException is not allowed",
-            )
 
         if not pyexception_instance_check(exc_instance):
             unimplemented(
@@ -3072,42 +3047,25 @@ class InstructionTranslatorBase(
                 hints=[*graph_break_hints.USER_ERROR],
             )
 
-        if isinstance(expected_exc_types, TupleVariable):
-            expected_types = expected_exc_types.items
-        else:
-            expected_types = [
-                expected_exc_types,
-            ]
-
-        # _PyEval_CheckExceptTypeValid checks every entry before matching.
+        # CHECK_EXC_MATCH validates every target before testing for a match.
+        # https://github.com/python/cpython/blob/v3.13.0/Python/bytecodes.c#L2356-L2366
+        expected_types = (
+            expected_exc_types.items
+            if isinstance(expected_exc_types, TupleVariable)
+            else [expected_exc_types]
+        )
+        targets = []
         for expected_type in expected_types:
-            if not isinstance(
-                expected_type,
-                (
-                    BuiltinVariable,
-                    UserDefinedExceptionObjectVariable,
-                    UserDefinedExceptionClassVariable,
-                ),
-            ):
+            if not pyexception_class_check(expected_type):
                 exc.raise_type_error(
                     self,
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
+            targets.append(expected_type.as_python_constant())
 
-        for expected_type in expected_types:
-            if pyexception_instance_check(exc_instance) and issubclass(
-                exc_instance.python_type(),
-                expected_type.fn,  # type: ignore[attr-defined]
-            ):
-                return True
-            elif isinstance(exc_instance, variables.BuiltinVariable) and issubclass(
-                exc_instance.fn,
-                # pyrefly: ignore [invalid-argument, missing-attribute]
-                expected_type.fn,
-            ):
-                return True
-
-        return False
+        # PyErr_GivenExceptionMatches bypasses metaclass __subclasscheck__.
+        exc_type = exc_instance.python_type()
+        return any(type.__subclasscheck__(target, exc_type) for target in targets)
 
     def CHECK_EXC_MATCH(self, inst: Instruction) -> None:
         self.push(VariableTracker.build(self, self.check_if_exc_matches()))

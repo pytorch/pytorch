@@ -465,7 +465,11 @@ def pyexception_class_check(val: VariableTracker) -> TypeIs["ExceptionTypes"]:
     # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L60-L62
     if not issubclass(maybe_get_python_type(val), type):
         return False
-    return issubclass(val.as_python_constant(), BaseException)
+    try:
+        cls = val.as_python_constant()
+    except NotImplementedError:
+        return False
+    return issubclass(cls, BaseException)
 
 
 def pyexception_instance_check(val: VariableTracker) -> TypeIs["ExceptionVals"]:
