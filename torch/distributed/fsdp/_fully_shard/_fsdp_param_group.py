@@ -1242,6 +1242,13 @@ class FSDPParamGroup:
             return self._all_reduce_hook_stream
         return self.comm_ctx.all_reduce_stream
 
+    def _gradient_allocation_streams(self) -> tuple[torch.Stream, ...]:
+        # The post-reduce ops cast or copy the gradients on the all-reduce
+        # stream only with an all-reduce (HSDP, replicate) or an all-reduce hook
+        if isinstance(self.mesh_info, DDPMeshInfo) or self._all_reduce_hook is not None:
+            return (self.comm_ctx.reduce_scatter_stream, self._all_reduce_stream)
+        return (self.comm_ctx.reduce_scatter_stream,)
+
     @property
     def _all_gather_process_group(self) -> dist.ProcessGroup:
         # Post-forward shards are gathered over the mesh their parameters resharded
