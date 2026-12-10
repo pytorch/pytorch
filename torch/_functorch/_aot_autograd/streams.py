@@ -1,5 +1,6 @@
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Any, TYPE_CHECKING, TypeAlias
 
 import torch.fx
@@ -32,6 +33,7 @@ Partition: TypeAlias = bool
 FORWARD: Partition = False
 BACKWARD: Partition = True
 _EMPTY_LOCATIONS: frozenset[tuple[Partition, int]] = frozenset()
+_EMPTY_GETITEMS: Mapping[Node, OrderedSet[Node]] = MappingProxyType({})
 
 _SYNC_OPS = (
     torch.ops.streams.record_event.default,
@@ -587,7 +589,11 @@ def _update_event_passthroughs(
 
 def _collect_sync_forward_deps(
     graph: torch.fx.Graph,
-) -> tuple[dict[Node, OrderedSet[Node]], dict[Node, OrderedSet[Node]]]:
+) -> tuple[
+    dict[Node, OrderedSet[Node]],
+    dict[Node, OrderedSet[Node]],
+    dict[Node, dict[Node, OrderedSet[Node]]],
+]:
     """Collect values that must cross sync boundaries.
 
     ``live_inputs[partition][stream]`` tracks values whose passthrough can anchor
@@ -595,6 +601,11 @@ def _collect_sync_forward_deps(
     producers while each producer also seeds its own execution stream. This is a
     single reverse liveness traversal; the forward pass still handles sync/event
     state introduced while rewriting the graph.
+
+    The third result maps each wait_stream and full-barrier sync to the
+    getitems, defined after it, through which a container dep of it is live. Those getitems aren't deps themselves,
+    but an earlier sync may move one in front of itself and rewire its
+    consumers, and the later sync then has to thread that getitem's passthrough.
     """
     stream_sync_deps: dict[Node, OrderedSet[Node]] = {}
     full_barrier_deps: dict[Node, OrderedSet[Node]] = {}
@@ -603,6 +614,9 @@ def _collect_sync_forward_deps(
         BACKWARD: {},
     }
     locations: dict[Node, OrderedSet[tuple[Partition, int]]] = {}
+    # (partition, stream) -> container -> getitems it is live through there.
+    live_getitems: dict[tuple[Partition, int], dict[Node, OrderedSet[Node]]] = {}
+    late_getitems: dict[Node, dict[Node, OrderedSet[Node]]] = {}
     full_barriers = (
         torch.ops.streams.synchronize_device.default,
         torch.ops.streams.synchronize_event.default,
@@ -619,6 +633,19 @@ def _collect_sync_forward_deps(
             node_locations = locations[node] = OrderedSet()
         node_locations.add((partition, stream))
 
+    def _record_late_getitems(
+        sync: Node, locations_to_record: list[tuple[Partition, int]]
+    ) -> None:
+        # Every container in live_getitems at a location is also live there,
+        # so these are all deps of the sync.
+        for location in locations_to_record:
+            for container, getitems in live_getitems.get(
+                location, _EMPTY_GETITEMS
+            ).items():
+                late_getitems.setdefault(sync, {}).setdefault(
+                    container, OrderedSet()
+                ).update(getitems)
+
     for node in reversed(graph.nodes):
         # Reaching a node's definition ends its liveness. A sync's control_deps is
         # inserted at the sync, so a dep whose definition site is below that point
@@ -626,8 +653,17 @@ def _collect_sync_forward_deps(
         # kind, not just call_function: get_attr tensor constants are materialized
         # next to their first user, which can be after the sync.
         inherited_locations = locations.pop(node, _EMPTY_LOCATIONS)
+        # A getitem that is itself a container passes its own getitems on to
+        # its container, so lookups don't have to recurse.
+        own_getitems: dict[tuple[Partition, int], OrderedSet[Node]] | None = None
         for partition, stream in inherited_locations:
             live_inputs[partition][stream].discard(node)
+            by_container = live_getitems.get((partition, stream))
+            getitems = by_container.pop(node, None) if by_container else None
+            if getitems:
+                if own_getitems is None:
+                    own_getitems = {}
+                own_getitems[(partition, stream)] = getitems
 
         if node.op == "call_function" and node.target in full_barriers:
             deps = OrderedSet(
@@ -637,6 +673,10 @@ def _collect_sync_forward_deps(
             )
             if deps:
                 full_barrier_deps[node] = deps
+                partition = is_bwd_node(node)
+                _record_late_getitems(
+                    node, [loc for loc in live_getitems if loc[0] == partition]
+                )
             continue
         if (
             node.op == "call_function"
@@ -646,6 +686,7 @@ def _collect_sync_forward_deps(
             deps = live_inputs[is_bwd_node(node)].get(waiting_stream)
             if deps:
                 stream_sync_deps[node] = deps.copy()
+                _record_late_getitems(node, [(is_bwd_node(node), waiting_stream)])
             continue
         if (
             node.op == "call_function"
@@ -667,15 +708,24 @@ def _collect_sync_forward_deps(
             (*inherited_locations, (is_bwd_node(node), execution_stream))
         )
 
+        is_getitem = node.target is operator.getitem
+
         def _collect(n: Node) -> Node:
             if "val" in n.meta:
                 for partition, stream in target_locations:
                     _add_live(n, partition, stream)
+                    if is_getitem and n is node.args[0]:
+                        getitems = live_getitems.setdefault(
+                            (partition, stream), {}
+                        ).setdefault(n, OrderedSet())
+                        getitems.add(node)
+                        if own_getitems:
+                            getitems.update(own_getitems.get((partition, stream), ()))
             return n
 
         map_arg(node.args, _collect)
         map_arg(node.kwargs, _collect)
-    return stream_sync_deps, full_barrier_deps
+    return stream_sync_deps, full_barrier_deps, late_getitems
 
 
 def _collect_full_barrier_deps(
@@ -732,8 +782,8 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     # but the partitioned backward subgraph no longer returns them.
     dce_changed = graph.eliminate_dead_code()
 
-    stream_sync_forward_deps, full_barrier_forward_deps = _collect_sync_forward_deps(
-        graph
+    stream_sync_forward_deps, full_barrier_forward_deps, late_getitems = (
+        _collect_sync_forward_deps(graph)
     )
 
     stream_to_nodes: dict[int | None, list[Node]] = {}
@@ -796,9 +846,12 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
         # Keep the original too: consumers the earlier sync didn't rewire
         # still use it.
         deps: list[Node] = []
+        late = late_getitems.get(sync_node, _EMPTY_GETITEMS)
         for dep in deps_by_sync.get(sync_node, ()):
             deps.append(dep)
             deps.extend(_live_versions(dep))
+            for getitem in late.get(dep, ()):
+                deps.extend(_live_versions(getitem))
         return deps
 
     # Walk the node linked-list manually so we can mutate the graph
