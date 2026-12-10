@@ -15,6 +15,7 @@ from torch.utils._exposed_in import exposed_in
 
 from . import autograd, utils
 from .effects import EffectType
+from .opaque_object import _resolve_opaque_type_names_in_schema
 
 
 device_types_t: TypeAlias = str | Sequence[str] | None  # noqa: PYI042
@@ -243,7 +244,7 @@ def custom_op(
                 tags=normalized_tags,
             )
         else:
-            schema_str = schema
+            schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
         result = CustomOpDef(namespace, opname, schema_str, fn, normalized_tags)

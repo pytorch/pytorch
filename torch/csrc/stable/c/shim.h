@@ -30,6 +30,9 @@ extern "C" {
 // level.
 //
 // This API subsumed the even older aoti_torch_call_dispatcher.
+// SymInt schema values, including list/optional elements and returns, use
+// full-range int64_t integers. Symbolic native values are concretized by
+// guard_int (or error if unresolved). No SymInt references cross this API.
 AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     const char* opName,
     const char* overloadName,
@@ -656,6 +659,9 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 // TORCH_ABI_VERSION). The target version must be nonzero and <= build version.
 // Both version metadata help libtorch select necessary adapting
 // implementations at runtime.
+// For SymInt schema values (including list/optional elements and returns),
+// targets < 2.16 use full-range int64_t integers; targets >= 2.16 use owning
+// words boxed with from(stable::SymInt). Other schema encodings are unchanged.
 //
 // Returns AOTITorchError
 AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
@@ -671,12 +677,46 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
 // lifetime. The callback receives stack, input count, and output count (not
 // versions). It consumes owning input values and writes owning returns in the
 // same stack buffer; that buffer belongs to libtorch, not the callback.
+// SymInt schemas require stable::SymInt argument/return boxing for targets
+// >= 2.16, including list/optional elements. Lower targets use int64_t values;
+// raw torch_library_impl and aoti_torch_library_impl retain the integer
+// protocol.
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
     TorchLibraryHandle self,
     const char* name,
     void (*fn)(StableIValue*, uint64_t, uint64_t),
     uint64_t extension_build_version,
     uint64_t extension_target_version);
+
+// A SymInt word is the integer itself in [-2^62, 2^63-1]. Other words are
+// opaque references; only libtorch may interpret them.
+// Constructs an owning word, including for integers outside the inline range.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_symint_from_int(int64_t value, int64_t* ret_word);
+
+// Borrows a valid SymInt word from this runtime; the owner must keep it alive
+// for the call. Does not consume it, even on error. Writes the concrete value
+// to ret_value on success, guarding a symbolic value or failing if it cannot
+// be resolved. file and line identify the call site for guard diagnostics.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_guard_int(
+    int64_t word,
+    const char* file,
+    int64_t line,
+    int64_t* ret_value);
+
+// Borrows a valid SymInt word without consuming it, even on error. On success,
+// sets ret_has_value and writes ret_value only if the integer is known without
+// adding a guard. The owner must keep word alive for the call.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_maybe_as_int(
+    int64_t word,
+    int64_t* ret_value,
+    bool* ret_has_value);
+
+// Acquires one reference for an opaque word; no-op for inline integers.
+AOTI_TORCH_EXPORT AOTITorchError torch_incref_symint(int64_t word);
+
+// Releases one owned reference; no-op for inline integers.
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_symint(int64_t word);
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
