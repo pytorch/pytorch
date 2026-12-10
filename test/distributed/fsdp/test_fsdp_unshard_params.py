@@ -806,13 +806,22 @@ class TestUnshardParamsErrors(TestUnshardParamsBase):
 
 
 instantiate_device_type_tests(
-    TestUnshardParams, globals(), except_for="cpu", allow_xpu=True
+    TestUnshardParams,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestUnshardParamsNoShard, globals(), except_for="cpu", allow_xpu=True
+    TestUnshardParamsNoShard,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestUnshardParamsErrors, globals(), except_for="cpu", allow_xpu=True
+    TestUnshardParamsErrors,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()
