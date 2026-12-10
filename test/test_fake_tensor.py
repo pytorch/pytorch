@@ -3793,6 +3793,140 @@ class TestFakeTensorMoveModule(TestCase):
     # because the fake-only path has to stay reachable on a CUDA build with no GPU
     # present, where no cuda test variant would be generated.
 
+    def test_move_module_with_weakref(self):
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.param = torch.nn.Parameter(torch.empty(10).fill_(1.0))
+
+        old_overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+        try:
+            for overwrite in (False, True):
+                with self.subTest(overwrite=overwrite), FakeTensorMode():
+                    torch.__future__.set_overwrite_module_params_on_conversion(
+                        overwrite
+                    )
+                    module = Module()
+                    module.param.grad = torch.ones_like(module.param)
+                    old_param = module.param
+                    old_grad = module.param.grad
+                    param_ref = weakref.ref(module.param)
+
+                    module.to(dtype=torch.float16)
+
+                    self.assertEqual(module.param.dtype, torch.float16)
+                    self.assertEqual(module.param.grad.dtype, torch.float16)
+                    self.assertEqual(
+                        (module.param + module.param).dtype, torch.float16
+                    )
+                    if overwrite:
+                        self.assertIsNot(module.param, old_param)
+                        self.assertIsNot(param_ref(), module.param)
+                    else:
+                        self.assertIs(module.param, old_param)
+                        self.assertIs(module.param.grad, old_grad)
+                        self.assertIs(param_ref(), module.param)
+        finally:
+            torch.__future__.set_overwrite_module_params_on_conversion(old_overwrite)
+
+    def test_move_module_to_meta_with_weakref(self):
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.param = torch.nn.Parameter(torch.empty(10).fill_(1.0))
+
+        with FakeTensorMode() as mode:
+            mode.allow_meta = True
+            module = Module()
+            param_ref = weakref.ref(module.param)
+
+            module.to("meta")
+
+            self.assertIsNot(param_ref(), module.param)
+            self.assertEqual(module.param.device.type, "meta")
+            self.assertEqual((module.param + module.param).device.type, "meta")
+
+    def test_move_module_propagates_real_tensor(self):
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.param = torch.nn.Parameter(torch.empty(10).fill_(1.0))
+
+        with torch._functorch.config.patch(fake_tensor_propagate_real_tensors=True):
+            with FakeTensorMode():
+                module = Module()
+                old_param = module.param
+                param_ref = weakref.ref(module.param)
+
+                module.to(dtype=torch.float16)
+
+                self.assertIs(module.param, old_param)
+                self.assertIs(param_ref(), module.param)
+                self.assertEqual(module.param.real_tensor.dtype, torch.float16)
+
+    def test_set_data_updates_fake_tensor_state(self):
+        with FakeTensorMode() as mode:
+            target = torch.empty(2)
+            source = torch.empty(3, device=GPU_TYPE, dtype=torch.float16)
+            source.pytype = torch.Tensor
+            source.dispatch_keys = torch._C._dispatch_keys(torch.empty(3))
+            target_id = id(target)
+            target.nonzero_memo = 1
+            target.item_memo = 2
+            target.unique_memo = 3
+            target.unique_consecutive_memo = 4
+            target.nested_int_memo = 5
+
+            target.data = source
+
+            self.assertEqual(id(target), target_id)
+            self.assertIs(target.fake_mode, mode)
+            self.assertEqual(target.device, torch.device(GPU_TYPE, 0))
+            self.assertEqual(target.dtype, torch.float16)
+            self.assertEqual(target.shape, (3,))
+            self.assertIs(target.pytype, source.pytype)
+            self.assertEqual(target.dispatch_keys, source.dispatch_keys)
+            self.assertIsNone(target.nonzero_memo)
+            self.assertIsNone(target.item_memo)
+            self.assertIsNone(target.unique_memo)
+            self.assertIsNone(target.unique_consecutive_memo)
+            self.assertIsNone(target.nested_int_memo)
+            self.assertEqual((target + target).device, torch.device(GPU_TYPE, 0))
+
+    def test_set_data_rejects_incompatible_fake_tensor(self):
+        mode1 = FakeTensorMode()
+        mode2 = FakeTensorMode()
+        target = mode1.from_tensor(torch.ones(1))
+        other_mode = mode2.from_tensor(torch.ones(1))
+
+        with self.assertRaisesRegex(RuntimeError, "same FakeTensorMode"):
+            target.data = other_mode
+        with self.assertRaisesRegex(RuntimeError, "another FakeTensor"):
+            target.data = torch.ones(1)
+
+    def test_move_module_between_real_and_fake(self):
+        module = torch.nn.Linear(2, 2)
+        real_param = module.weight
+        real_grad = torch.ones_like(real_param)
+        module.weight.grad = real_grad
+        mode = FakeTensorMode()
+
+        module._apply(mode.from_tensor)
+
+        fake_param = module.weight
+        fake_grad = module.weight.grad
+        self.assertTrue(is_fake_tensor(fake_param))
+        self.assertTrue(is_fake_tensor(fake_grad))
+        self.assertIsNot(fake_param, real_param)
+        self.assertIsNot(fake_grad, real_grad)
+
+        module._apply(lambda tensor: torch.empty(tensor.shape, dtype=tensor.dtype))
+
+        self.assertFalse(is_fake_tensor(module.weight))
+        self.assertFalse(is_fake_tensor(module.weight.grad))
+        self.assertIsNot(module.weight, fake_param)
+        self.assertIsNot(module.weight.grad, fake_grad)
+
     @unittest.skipIf(
         not TEST_ACCELERATOR and not torch.backends.cuda.is_built(),
         "requires an accelerator, or a CUDA build for the fake-only path",
@@ -3817,6 +3951,15 @@ class TestFakeTensorMoveModule(TestCase):
             arg = input.to(device=gpu_device)
             out = m(arg)
 
+        with FakeTensorMode():
+            fake_m = Module()
+            fake_m.param.grad = torch.ones_like(fake_m.param)
+            old_param = fake_m.param
+            old_grad = fake_m.param.grad
+            param_ref = weakref.ref(fake_m.param)
+            fake_m.to(device=gpu_device)
+            fake_out = fake_m(torch.rand(2, 2, device=gpu_device))
+
         for p in m.parameters():
             self.assertTrue(is_fake_tensor(p))
             self.assertEqual(p.device, gpu_device)
@@ -3826,6 +3969,12 @@ class TestFakeTensorMoveModule(TestCase):
 
         self.assertTrue(is_fake_tensor(out))
         self.assertEqual(out.device, gpu_device)
+        self.assertIs(fake_m.param, old_param)
+        self.assertIs(fake_m.param.grad, old_grad)
+        self.assertIs(param_ref(), fake_m.param)
+        self.assertEqual(fake_m.param.device, gpu_device)
+        self.assertEqual(fake_m.param.grad.device, gpu_device)
+        self.assertEqual(fake_out.device, gpu_device)
 
 
 @instantiate_parametrized_tests
@@ -3894,6 +4043,22 @@ class TestFakeTensorConstHandling(TestCase):
             y = torch.rand([1])
             x.add_(y)
             self.assertNotConst(x)
+
+    def test_set_data_updates_constant_alias(self):
+        with FakeTensorMode() as mode:
+            target = torch.tensor(1.0)
+            source = torch.tensor(2.0)
+            old_constant = target.constant
+            new_constant = source.constant
+
+            target.data = source
+
+            self.assertIs(target.constant, new_constant)
+            mode.fake_tensor_converter.invalidate_constant_aliases(old_constant)
+            self.assertIs(target.constant, new_constant)
+            mode.fake_tensor_converter.invalidate_constant_aliases(new_constant)
+            self.assertIsNone(target.constant)
+            self.assertIsNone(source.constant)
 
     def test_inplace_view_invalidation(self):
         with FakeTensorMode():
@@ -4755,7 +4920,6 @@ class TestFakeTensorOperatorInvariantsDevice(TestCase):
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
         "https://github.com/pytorch/pytorch/issues/165387",
     )
-    @expectedFailurePropagateRealTensors
     def test_module_to(self, device):
         def _check_device(sd, expected):
             for v in sd.values():

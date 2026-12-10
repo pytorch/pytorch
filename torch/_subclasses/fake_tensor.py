@@ -1290,6 +1290,26 @@ class FakeTensorConverter:
             self.constant_storage_mapping[weak_st] = []
         self.constant_storage_mapping[weak_st].append(weakref.ref(fake_tensor))
 
+    def set_constant_alias(
+        self, fake_tensor: FakeTensor, constant: Tensor | None
+    ) -> None:
+        if fake_tensor.constant is not None:
+            weak_st = StorageWeakRef(fake_tensor.constant._typed_storage())
+            if weak_refs := self.constant_storage_mapping.get(weak_st):
+                live_refs = [
+                    ref
+                    for ref in weak_refs
+                    if (tensor := ref()) is not None and tensor is not fake_tensor
+                ]
+                if live_refs:
+                    self.constant_storage_mapping[weak_st] = live_refs
+                else:
+                    del self.constant_storage_mapping[weak_st]
+
+        fake_tensor.constant = constant
+        if constant is not None:
+            self.add_constant_storage_mapping(fake_tensor)
+
     def invalidate_constant_aliases(self, tensor: Tensor) -> None:
         if is_python_fake_tensor(tensor):
             raise AssertionError("Expected a real tensor, not a FakeTensor")
@@ -2025,6 +2045,30 @@ class FakeTensor(Tensor):
     @device.setter
     def device(self, _: torch.device) -> None:
         raise NotImplementedError
+
+    @property
+    # pyrefly: ignore [bad-override]
+    def data(self) -> Tensor:
+        return Tensor.data.__get__(self, type(self))
+
+    @data.setter
+    def data(self, value: Tensor) -> None:
+        if not isinstance(value, FakeTensor):
+            raise RuntimeError("FakeTensor.data must be set to another FakeTensor")
+        if self.fake_mode is not value.fake_mode:
+            raise RuntimeError("FakeTensor.data must use the same FakeTensorMode")
+
+        Tensor.data.__set__(self, value)
+        self.fake_device = value.fake_device
+        self.fake_mode.fake_tensor_converter.set_constant_alias(self, value.constant)
+        self.real_tensor = value.real_tensor
+        self.pytype = value.pytype
+        self.dispatch_keys = value.dispatch_keys
+        self.nonzero_memo = None
+        self.item_memo = None
+        self.unique_memo = None
+        self.unique_consecutive_memo = None
+        self.nested_int_memo = None
 
     @property
     def fake_device(self) -> torch.device:

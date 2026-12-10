@@ -932,15 +932,20 @@ class Module:
             for module in self.children():
                 module._apply(fn)
 
-        # Python FakeTensor needs its wrapper state preserved across conversion.
-        # Native fakes carry that state in TensorImpl and support the usual
-        # set_data path.
+        # Python FakeTensor preserves its wrapper state in its data setter.
         from torch._subclasses.fake_tensor import FakeTensor
 
         def compute_should_use_set_data(tensor, tensor_applied) -> bool:
-            if torch._has_compatible_shallow_copy_type(
-                tensor, tensor_applied
-            ) and not isinstance(tensor_applied, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+            tensor_is_fake = isinstance(
+                tensor, FakeTensor
+            )  # noqa: ISINSTANCE_FAKE_TENSOR
+            applied_is_fake = isinstance(
+                tensor_applied, FakeTensor
+            )  # noqa: ISINSTANCE_FAKE_TENSOR
+            if (
+                torch._has_compatible_shallow_copy_type(tensor, tensor_applied)
+                and tensor_is_fake == applied_is_fake
+            ):
                 # If the new tensor has compatible tensor type as the existing tensor,
                 # the current behavior is to change the tensor in-place using `.data =`,
                 # and the future behavior is to overwrite the existing tensor. However,
@@ -971,7 +976,6 @@ class Module:
             p_should_use_swap_tensors = (
                 should_use_swap_tensors
                 or is_traceable_wrapper_subclass(param_applied)
-                or isinstance(param, FakeTensor)  # noqa: ISINSTANCE_FAKE_TENSOR
             )
 
             param_grad = param.grad
