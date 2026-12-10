@@ -112,11 +112,7 @@ from .fx_utils import get_node_storage
 from .loop_body import LoopBody
 from .ops_handler import OpCounterCSE, OpCountResult, ReductionType, StoreMode
 from .runtime.benchmarking import benchmarker
-from .runtime.hints import (
-    DeviceProperties,
-    is_default_reduction_scheduling,
-    ReductionHint,
-)
+from .runtime.hints import DeviceProperties, ReductionHint
 from .sizevars import is_range_bound
 from .utils import (
     argsort,
@@ -1786,23 +1782,6 @@ class Reduction(Loops):
         return reduction_numel_hint >= 1024 and numel_hint < 2 * 128 * num_sm
 
     @staticmethod
-    def _is_experimental_large_output_outer_producer_profitable(
-        num_ops: int,
-        nontrivial_read_count: int,
-        has_partial_output_broadcast_read: bool,
-    ) -> bool:
-        """Whether the fused producer is heavy enough to pay for a split.
-
-        Structural OUTER pays for a workspace and a final reduction, so it is
-        used only for fused producers with enough work and read pressure to
-        amortize that cost, including partially broadcast reduction reads,
-        whose one-pass access pattern is particularly inefficient.
-        """
-        return num_ops >= 8 and (
-            nontrivial_read_count >= 4 or has_partial_output_broadcast_read
-        )
-
-    @staticmethod
     def num_splits(
         device: torch.device,
         dst_dtype: torch.dtype,
@@ -2018,8 +1997,8 @@ class Reduction(Loops):
                 for var in reduction_vars
                 if isinstance(var, Expr) and not isinstance(var, sympy.Number)
             ]
-            indices: list[Expr] = []
-            broadcasted_reduction_indices: list[Expr] = []
+            indices = []
+            broadcasted_reduction_indices = []
             source_dtypes: list[torch.dtype] = []
             has_partial_output_broadcast_read = False
             tiles_in_3d = False
@@ -2046,18 +2025,18 @@ class Reduction(Loops):
                 )
                 has_partial_output_broadcast_read |= is_partial_output_broadcast_read
                 if is_partial_output_broadcast_read:
-                    # Mirrors CandidateTiling.is_good_size: the read offers a
-                    # 3D (y, x, r) tiling that the scheduler keeps when the
-                    # output extent it varies over is a multiple of 32.
-                    extent = V.graph.sizevars.optimization_hint(
+                    # The read offers the tiler a 3D (y, x, r) tiling, which it
+                    # keeps when the output extent the read varies over is a
+                    # good tile size.
+                    from .codegen.simd import CandidateTiling
+
+                    tiles_in_3d |= CandidateTiling.is_good_size(
                         sympy_product(
                             var_ranges[var]
                             for var in pointwise_vars
                             if var in free_symbols
-                        ),
-                        fallback=8192,
+                        )
                     )
-                    tiles_in_3d |= extent >= 32 and extent % 32 == 0
                 if is_full_size_read:
                     indices.append(md.index)
                 elif is_broadcasted_reduction_read:
@@ -2128,11 +2107,12 @@ class Reduction(Loops):
             if large_output:
                 producer_profitable = False
                 if split_large_outer:
+                    # The plan pays for a workspace and a final reduction, so it
+                    # needs a fused producer with enough work and read pressure.
                     opcount = r.inner_fn_opcount()
-                    producer_profitable = Reduction._is_experimental_large_output_outer_producer_profitable(
-                        opcount.num_ops,
-                        opcount.nontrivial_read_count,
-                        has_partial_output_broadcast_read,
+                    producer_profitable = opcount.num_ops >= 8 and (
+                        opcount.nontrivial_read_count >= 4
+                        or has_partial_output_broadcast_read
                     )
                 if (
                     split_large_outer
@@ -2294,9 +2274,10 @@ class Reduction(Loops):
         strict_split = None
         strict_reduction_multirow = False
         strict_reduction_rblock = None
-        if strict_reduction and (
-            reduction_hint == ReductionHint.INNER
-            or is_default_reduction_scheduling(reduction_hint)
+        if strict_reduction and reduction_hint in (
+            ReductionHint.DEFAULT,
+            ReductionHint.INNER,
+            ReductionHint.OUTER_NO_SPLIT,
         ):
             num_outputs = sympy_product(ranges)
             if V.graph.sizevars.all_unbacked_explicitly_hinted(
