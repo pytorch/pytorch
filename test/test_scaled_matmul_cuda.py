@@ -584,25 +584,6 @@ def data_to_nvfp4_with_global_scale(x, block_size):
     return x_fp4, S_dec_b_e4m3, S_dec.float()
 
 
-def unpack_uint4(uint8_data) -> torch.Tensor:
-    # Take a packed uint8 tensor (i.e. nvfp4) and unpack into
-    # a tensor twice as wide. Useful for dequant operations.
-    shape = list(uint8_data.shape)
-    # 2x packed elements -> single non-packed => adjust shape
-    shape[-1] *= 2
-    out = torch.empty(
-        *shape,
-        device=uint8_data.device,
-        dtype=torch.uint8
-    ).view(-1)
-
-    uint8_data_as_uint8 = uint8_data.view(torch.uint8).view(-1)
-
-    out[1::2] = uint8_data_as_uint8[:] >> 4
-    out[::2] = uint8_data_as_uint8 & 15
-
-    return out.view(shape)
-
 def _convert_to_nvfp4_with_hp_ref(t):
     # Convert a tensor to nvfp4, returning:
     #   t_hp : reconstructed bf16 version of t_lp
@@ -613,30 +594,17 @@ def _convert_to_nvfp4_with_hp_ref(t):
         t,
         16,
     )
-    t_hp = from_blocked_format(
-        _floatx_unpacked_to_f32(
-            unpack_uint4(t_lp),
-            FP4_EBITS,
-            FP4_MBITS),
-        t_scale,
-        blocksize=16) * t_global_scale
+    t_hp = from_blocked_format(t_lp, t_scale, blocksize=16) * t_global_scale
 
     return t_hp, t_lp, t_scale, t_global_scale
 
 def _convert_to_mxfp4_with_hp_ref(t):
-    # Convert a tensor to mxfp8, returning:
+    # Convert a tensor to mxfp4, returning:
     #   t_hp : reconstructed bf16 version of t_lp
-    #   t_lp : fp8_e4m3 tensor
+    #   t_lp : fp4 tensor (2x elements packed into uint8)
     #   t_scale: fp8_e8m0 block-wise scaling factors (non-swizzled)
     t_scale, t_lp = to_mxfp(t, format="mxfp4")
-    t_hp = from_blocked_format(
-        _floatx_unpacked_to_f32(
-            unpack_uint4(t_lp),
-            FP4_EBITS,
-            FP4_MBITS),
-        t_scale,
-        blocksize=32
-    )
+    t_hp = from_blocked_format(t_lp, t_scale, blocksize=32)
 
     return t_hp, t_lp, t_scale
 

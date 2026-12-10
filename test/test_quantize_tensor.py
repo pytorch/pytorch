@@ -15,14 +15,13 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_quantized import (
     _f32_to_e8m0_rceil,
     _f32_to_floatx_unpacked,
-    _floatx_unpacked_to_f32,
     compute_error,
     FP4_EBITS,
     FP4_MBITS,
     from_blocked,
-    from_blocked_3d,
     from_blocked_format,
     mxfp8_32x32_swizzle_f,
+    to_blocked,
     to_mxfp as to_mxfp_reference,
 )
 from torch.testing._internal.common_utils import (
@@ -501,17 +500,6 @@ class TestMXFPReferenceNumerics(TestCase):
         _assert_bitwise_eq(qdata, qdata_ref)
         self.assertEqual(scales.shape, scales_ref.shape)
         self.assertEqual(scales, scales_ref)
-        dequant_qdata = qdata
-        if qdata_dtype == torch.float4_e2m1fn_x2:
-            # TODO(future PR): Extend from_blocked_format to dequantize 4-bit formats directly.
-            dequant_qdata = _floatx_unpacked_to_f32(
-                torch.stack(
-                    (qdata.view(torch.uint8) & 0xF, qdata.view(torch.uint8) >> 4),
-                    dim=-1,
-                ).flatten(-2),
-                2,
-                1,
-            )
         if len(shape) == 3:
             _, M, K = shape
             expected_shape = (
@@ -522,12 +510,9 @@ class TestMXFPReferenceNumerics(TestCase):
             self.assertEqual(
                 qdata.stride(), (M * expected_shape[-1], expected_shape[-1], 1)
             )
-            if swizzled:
-                scales = from_blocked_3d(dequant_qdata, scales, 32)
-        else:
-            if swizzled:
-                scales = from_blocked(dequant_qdata, scales.flatten(), 32)
-        dequantized = from_blocked_format(dequant_qdata, scales).float()
+        dequantized = from_blocked_format(
+            qdata, scales, swizzle_type=swizzle_type
+        ).float()
         sqnr = compute_error(data_hp.float(), dequantized)
         self.assertGreater(
             sqnr.item(), 10.0 if qdata_dtype == torch.float4_e2m1fn_x2 else 18.0
@@ -1645,6 +1630,36 @@ class TestQuantizeTensorReference(TestCase):
             _f32_to_floatx_unpacked(input, FP4_EBITS, FP4_MBITS),
             torch.tensor([0x7, 0x7], dtype=torch.uint8),
         )
+
+    @parametrize("blocksize", (16, 32))
+    @parametrize("batched", (False, True))
+    @parametrize(
+        "swizzle_type",
+        (SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4),
+        name_fn=lambda swizzle_type: swizzle_type.name,
+    )
+    def test_from_blocked_format_fp4(self, blocksize, batched, swizzle_type):
+        # Each byte holds the positive code first and its negative counterpart second.
+        packed_bytes = (torch.arange(8, dtype=torch.uint8) * 17 + 128).repeat(2)
+        qdata = packed_bytes.repeat(2, 1).view(torch.float4_e2m1fn_x2)
+        values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        expected = torch.stack((values, -values), dim=-1).flatten().repeat(2, 2)
+        scale_dtype = torch.float8_e4m3fn if blocksize == 16 else torch.float8_e8m0fnu
+        scales = torch.tensor([[1.0, 2.0], [4.0, 8.0]])[:, : 32 // blocksize]
+        expected = expected * scales.repeat_interleave(blocksize, dim=-1)
+        scales = scales.to(scale_dtype)
+        if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+            scales = to_blocked(scales).unsqueeze(0)
+        if batched:
+            qdata = torch.stack((qdata, qdata))
+            scales = torch.stack((scales, scales))
+            expected = torch.stack((expected, expected))
+
+        actual = from_blocked_format(
+            qdata, scales, blocksize=blocksize, swizzle_type=swizzle_type
+        )
+        self.assertEqual(actual.dtype, torch.bfloat16)
+        self.assertEqual(actual, expected.to(torch.bfloat16))
 
     @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
     def test_mxfp4_reference_rounding(self, dtype):
