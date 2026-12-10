@@ -875,6 +875,8 @@ class XPUReductionHeuristic(ReductionHeuristic):
 
         # XBLOCK=8 vs 1 depends on rnumel and register pressure in ways a static
         # rule has not captured. let autotune pick the best one to avoid regression.
+        # TODO(Intel): deterministic mode currently falls back to XBLOCK=1
+        # Need to design an XPU heuristic for persistent inner reductions.
         return [
             triton_config_reduction(
                 size_hints,
