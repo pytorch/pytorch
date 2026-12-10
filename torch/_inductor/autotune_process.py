@@ -131,6 +131,25 @@ class NonzeroWorkspaceNotSupportedError(Exception):
     pass
 
 
+# Markers of an error raised by the device runtime or driver: torch's runtime
+# and driver checks ("CUDA error: ... Search for `cudaErrorIllegalInstruction'",
+# "CUDA driver error: ... CUDA_ERROR_ILLEGAL_INSTRUCTION") and Triton's launcher
+# ("Triton Error [CUDA]: ..."), plus their HIP forms.
+_DEVICE_ERROR_MARKERS = (
+    "cudaError",
+    "CUDA error",
+    "CUDA driver error",
+    "CUDA_ERROR_",
+    "Triton Error [",
+    "hipError",
+    "HIP error",
+)
+
+
+def _is_device_error(error_msg: str) -> bool:
+    return any(marker in error_msg for marker in _DEVICE_ERROR_MARKERS)
+
+
 def _cache_env_for_subprocess() -> dict[str, str | None]:
     env_vars = [
         "TORCHINDUCTOR_CACHE_DIR",
@@ -551,18 +570,23 @@ class TuningProcessPool(TuningPoolBase):
             # Set to INF so this choice will be ignored
             return float("inf")
         except Exception as process_exception:
+            error_msg = str(process_exception)
+            first_line = (error_msg.strip().splitlines() or [""])[0][:300]
             warnings.warn(
-                f"Failed to benchmark choice '{choice}'. It will be ignored. "
+                f"Failed to benchmark choice '{choice}' "
+                f"({type(process_exception).__name__}: {first_line}). It will be ignored. "
                 "Please debug the root cause in case the choice can bring perf gains."
             )
-            # Sticky CUDA errors corrupt the context, making it unrecoverable.
-            # The process must be restarted to restore CUDA functionality.
-            error_msg = str(process_exception)
-            if (
-                "cudaErrorLaunchFailure" in error_msg
-                or "cudaErrorIllegalAddress" in error_msg
-            ):
-                process.restart()
+            # A device error can leave a sticky error in the subprocess's context
+            # (illegal address, illegal instruction, misaligned address, launch
+            # failure, ...). Every later benchmark in that context then fails, so
+            # restart the subprocess to restore device functionality.
+            if _is_device_error(error_msg):
+                try:
+                    process.restart()
+                except Exception:
+                    # put() starts a new subprocess once this one is gone.
+                    process.kill()
             # Set to INF so this choice will be ignored
             return float("inf")
         finally:
