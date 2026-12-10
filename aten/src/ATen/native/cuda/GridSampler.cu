@@ -12,6 +12,7 @@
 #include <ATen/Dispatch.h>
 #include <c10/macros/Macros.h>
 #include <cmath>
+#include <type_traits>
 
 namespace at::native {
 
@@ -533,11 +534,14 @@ namespace {
       const index_t grad_input_memory_span,
       const bool input_requires_grad) {
 
-#ifdef USE_ROCM
-    using acc_t = scalar_t;
-#else
     using acc_t = at::opmath_type<scalar_t>;
+#ifdef USE_ROCM
+    constexpr bool kRocmLowPrecision = !std::is_same_v<acc_t, scalar_t>;
+#else
+    constexpr bool kRocmLowPrecision = false;
 #endif
+    // Exclude FP32 and FP64 to preserve their instruction sequences and FMA contraction.
+    constexpr bool kOverlapBilinearLoads = kRocmLowPrecision;
 
     index_t C = input.sizes[1];
     index_t inp_H = input.sizes[2];
@@ -556,7 +560,6 @@ namespace {
     index_t gOut_sC = grad_output.strides[1];
     index_t gOut_sH = grad_output.strides[2];
     index_t gOut_sW = grad_output.strides[3];
-    // gInp_* (and NC_offset below) are not really needed if input_requires_grad is false.
     index_t gInp_sN;
     index_t gInp_sC;
     index_t gInp_sH;
@@ -566,6 +569,11 @@ namespace {
       gInp_sC = grad_input.strides[1];
       gInp_sH = grad_input.strides[2];
       gInp_sW = grad_input.strides[3];
+    } else if constexpr (kRocmLowPrecision) {
+      // Grid-only loops still advance NC_offset. Initializing these strides
+      // for every backend changes CUDA code generation.
+      gInp_sN = 0;
+      gInp_sC = 0;
     }
     index_t gGrid_sW = grad_grid.strides[2];
 
@@ -621,26 +629,47 @@ namespace {
             safe_add_2d(grad_input.data, iy_se, ix_se, gInp_sH, gInp_sW, inp_H, inp_W, se * gOut, NC_offset, grad_input_memory_span);
           }
 
-          // calculate grad_grid
-          if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
-            acc_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
-            gix -= nw_val * dy_s * gOut_acc;
-            giy -= nw_val * dx_e * gOut_acc;
-          }
-          if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
-            acc_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
-            gix += ne_val * dy_s * gOut_acc;
-            giy -= ne_val * dx_w * gOut_acc;
-          }
-          if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
-            acc_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
-            gix -= sw_val * dy_n * gOut_acc;
-            giy += sw_val * dx_e * gOut_acc;
-          }
-          if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
-            acc_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
-            gix += se_val * dy_n * gOut_acc;
-            giy += se_val * dx_w * gOut_acc;
+          if (kOverlapBilinearLoads && !input_requires_grad) {
+            // Issue all four loads together. Offset zero is valid for each input
+            // plane. Mask after multiplication so non-finite operands at invalid
+            // taps cannot enter the gradient.
+            const bool in_nw = within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W);
+            const bool in_ne = within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W);
+            const bool in_sw = within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W);
+            const bool in_se = within_bounds_2d(iy_se, ix_se, inp_H, inp_W);
+            const acc_t nw_val = inp_ptr_NC[in_nw ? iy_nw * inp_sH + ix_nw * inp_sW : 0];
+            const acc_t ne_val = inp_ptr_NC[in_ne ? iy_ne * inp_sH + ix_ne * inp_sW : 0];
+            const acc_t sw_val = inp_ptr_NC[in_sw ? iy_sw * inp_sH + ix_sw * inp_sW : 0];
+            const acc_t se_val = inp_ptr_NC[in_se ? iy_se * inp_sH + ix_se * inp_sW : 0];
+            gix -= in_nw ? nw_val * dy_s * gOut_acc : acc_t(0);
+            giy -= in_nw ? nw_val * dx_e * gOut_acc : acc_t(0);
+            gix += in_ne ? ne_val * dy_s * gOut_acc : acc_t(0);
+            giy -= in_ne ? ne_val * dx_w * gOut_acc : acc_t(0);
+            gix -= in_sw ? sw_val * dy_n * gOut_acc : acc_t(0);
+            giy += in_sw ? sw_val * dx_e * gOut_acc : acc_t(0);
+            gix += in_se ? se_val * dy_n * gOut_acc : acc_t(0);
+            giy += in_se ? se_val * dx_w * gOut_acc : acc_t(0);
+          } else {
+            if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
+              acc_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
+              gix -= nw_val * dy_s * gOut_acc;
+              giy -= nw_val * dx_e * gOut_acc;
+            }
+            if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
+              acc_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
+              gix += ne_val * dy_s * gOut_acc;
+              giy -= ne_val * dx_w * gOut_acc;
+            }
+            if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
+              acc_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
+              gix -= sw_val * dy_n * gOut_acc;
+              giy += sw_val * dx_e * gOut_acc;
+            }
+            if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
+              acc_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
+              gix += se_val * dy_n * gOut_acc;
+              giy += se_val * dx_w * gOut_acc;
+            }
           }
         }
 
