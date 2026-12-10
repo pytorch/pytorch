@@ -2198,9 +2198,12 @@ class Reduction(Loops):
                 strict_reduction=strict_reduction,
             )
 
-            # Find the reduction that get split
+            # Both mix-order fusion and template epilogues can undo this split.
             split_reduction = None
-            if config.triton.mix_order_reduction and isinstance(out, TensorBox):
+            if (
+                config.triton.mix_order_reduction
+                or config.triton.template_reduction_epilogue
+            ) and isinstance(out, TensorBox):
 
                 def _find_split_reduction(
                     cur_node: TensorBox,
