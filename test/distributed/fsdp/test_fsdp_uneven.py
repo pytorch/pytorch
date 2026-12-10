@@ -95,7 +95,10 @@ class TestUnevenParamShard(FSDPTestContinuous):
 
 
 instantiate_device_type_tests(
-    TestUnevenParamShard, globals(), except_for="cpu", allow_xpu=True
+    TestUnevenParamShard,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()
