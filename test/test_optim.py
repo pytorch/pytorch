@@ -2163,6 +2163,7 @@ class TestOptimRenewed(TestCase):
         def closure():
             return closure_loss if optim_info.step_requires_closure else None
 
+        cpu_counters = ("Adam", "AdamW", "RAdam", "Adamax", "Adagrad", "NAdam")
         for optim_input in cpu_optim_inputs:
             if (
                 "fused" in optim_input.kwargs
@@ -2195,6 +2196,10 @@ class TestOptimRenewed(TestCase):
 
             state_dict_cpu = deepcopy(optimizer.state_dict())
             state_dict_device = deepcopy(optimizer.state_dict())
+            if optim_cls.__name__ in cpu_counters:
+                state_dict_device = tree_map_only(
+                    torch.Tensor, lambda t: t.to(device), state_dict_device
+                )
             optimizer_device.load_state_dict(state_dict_device)
 
             # Make sure state_dict_device isn't modified by merely calling load_state_dict
@@ -2207,6 +2212,8 @@ class TestOptimRenewed(TestCase):
             for state_cpu, state_device in zip(
                 state_dict_cpu["state"].values(), new_state_dict["state"].values()
             ):
+                if optim_cls is torch.optim.NAdam:
+                    self.assertEqual(state_device["mu_product"].is_cpu, not capturable)
                 if "step" in state_cpu and torch.is_tensor(state_cpu["step"]):
                     self.assertEqual(
                         state_device["step"].device.type,
@@ -2715,14 +2722,6 @@ class TestOptimRenewed(TestCase):
             with patch.object(module, module_name) as mocked_foreach_impl:
                 optim.step()
                 self.assertTrue(mocked_foreach_impl.called)
-
-            if optim_cls is AdamW and inpt.is_cuda and not TEST_WITH_TORCHDYNAMO:
-                saved = optim.state_dict()
-                for state in saved["state"].values():
-                    state["step"] = state["step"].to(device)
-                optim.load_state_dict(saved)
-                with patch.object(torch.Tensor, "item", side_effect=AssertionError):
-                    optim.step()
 
     @optims(optim_db, dtypes=[torch.float32])
     def test_non_empty_state(self, device, dtype, optim_info):

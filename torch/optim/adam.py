@@ -769,17 +769,12 @@ def _multi_tensor_adam(
             # at this point, exp_avg_sq_sqrt = - (1 - beta^t) * [sqrt(exp_avg_sq / (1 - beta2^t)) + eps] / lr
             torch._foreach_addcdiv_(device_params, device_exp_avgs, exp_avg_sq_sqrt)
         else:
-            dtype = device_state_steps[0].dtype
-            batch = not torch.compiler.is_compiling() and len(device_state_steps) > 1
-            if batch and all(
-                type(s) is Tensor and s.is_cuda and s.ndim == 0 and s.dtype == dtype
-                for s in device_state_steps
-            ):
-                steps = torch.stack(device_state_steps).tolist()
-            else:
-                steps = [_get_value(s) for s in device_state_steps]
-            bias_correction1 = [1 - beta1**step for step in steps]
-            bias_correction2 = [1 - beta2**step for step in steps]
+            bias_correction1 = [
+                1 - beta1 ** _get_value(step) for step in device_state_steps
+            ]
+            bias_correction2 = [
+                1 - beta2 ** _get_value(step) for step in device_state_steps
+            ]
 
             step_size = _stack_if_compiling([(lr / bc) * -1 for bc in bias_correction1])
 

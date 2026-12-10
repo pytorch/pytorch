@@ -944,10 +944,10 @@ class Optimizer:
             as calling it beforehand will overwrite the loaded learning rates.
 
         .. note::
-            The ``step`` tensor keeps its saved dtype and device unless the parameter
-            group is fused or capturable, which moves it to the parameter's device as
-            ``torch.float32``. This behavior is independent of the dtype preservation
-            setting.
+            Fused or capturable groups load ``step`` on the parameter's device as
+            ``torch.float32``. Otherwise Adam, AdamW, Adamax, RAdam, Adagrad, and
+            NAdam restore float32 and float64 counters to CPU, including NAdam's
+            ``mu_product``. Other step tensors keep their saved dtype and device.
 
         .. note::
             The names of the parameters (if they exist under the "param_names" key of each param group
@@ -984,6 +984,8 @@ class Optimizer:
             >>> optimizer.load_state_dict(torch.load("./save_optim.pt"))
 
         """
+        from torch.optim import Adagrad, Adam, Adamax, NAdam, RAdam
+
         # shallow copy, to be consistent with module API
         state_dict = state_dict.copy()
 
@@ -1021,6 +1023,15 @@ class Optimizer:
             )
         )
 
+        cpu_ids = set()
+        if isinstance(self, (Adam, Adamax, Adagrad, NAdam, RAdam)):
+            cpu_ids = {
+                pid
+                for g in saved_groups
+                if not (g.get("fused") or g.get("capturable"))
+                for pid in g["params"]
+            }
+        cpu_keys = ("step", "mu_product") if isinstance(self, NAdam) else ("step",)
         warn_about_dtype_cast = False
 
         def _cast(
@@ -1029,6 +1040,7 @@ class Optimizer:
             param_id: int,
             param_groups: list[dict[str, Any]],
             key: str | None = None,
+            host_keys: tuple[str, ...] = (),
         ) -> _T:
             r"""Apply the current dtype, device, and step policies recursively."""
             nonlocal warn_about_dtype_cast
@@ -1043,12 +1055,16 @@ class Optimizer:
                 )
                 return cast(_T, casted_tensor)
             elif isinstance(value, dict):
-                casted = {
-                    k: _cast(
-                        param, v, param_id=param_id, param_groups=param_groups, key=k
-                    )
-                    for k, v in value.items()
-                }
+                casted = {}
+                for k, v in value.items():
+                    if (
+                        k in host_keys
+                        and isinstance(v, torch.Tensor)
+                        and (v.is_meta or v.dtype in (torch.float32, torch.float64))
+                    ):
+                        casted[k] = v if v.is_meta else v.cpu()
+                    else:
+                        casted[k] = _cast(param, v, param_id, param_groups, key=k)
                 return cast(_T, casted)
             elif isinstance(value, Iterable):
                 # pyrefly: ignore [bad-instantiation]
@@ -1067,9 +1083,8 @@ class Optimizer:
         for k, v in state_dict["state"].items():
             if k in id_map:
                 param = id_map[k]
-                state[param] = _cast(
-                    param, v, param_id=k, param_groups=state_dict["param_groups"]
-                )
+                keys = cpu_keys if k in cpu_ids else ()
+                state[param] = _cast(param, v, k, saved_groups, host_keys=keys)
             else:
                 state[k] = v
 
