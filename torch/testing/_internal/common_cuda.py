@@ -136,6 +136,8 @@ SM89OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_devic
 SM90OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0))
 SM100OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (10, 0))
 SM120OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (12, 0))
+# On ROCm the device capability is the gfx version, e.g. (9, 4) for gfx942.
+GFX12OrLater = LazyVal(lambda: TEST_WITH_ROCM and SM120OrLater)
 BF16X9_API_SUPPORTED = LazyVal(
     lambda: TEST_CUDA
     and not TEST_WITH_ROCM
@@ -534,23 +536,6 @@ if TEST_NUMBA:
         TEST_NUMBA = False
 else:
     TEST_NUMBA_CUDA = False
-
-# Used below in `initialize_cuda_context_rng` to ensure that CUDA context and
-# RNG have been initialized.
-__cuda_ctx_rng_initialized = False
-
-
-# after this call, CUDA context and RNG must have been initialized on each GPU
-def initialize_cuda_context_rng():
-    global __cuda_ctx_rng_initialized
-    if not TEST_CUDA:
-        raise AssertionError('CUDA must be available when calling initialize_cuda_context_rng')
-    if not __cuda_ctx_rng_initialized:
-        # initialize cuda context and rng for memory tests
-        for i in range(torch.cuda.device_count()):
-            torch.randn(1, device=f"cuda:{i}")
-        __cuda_ctx_rng_initialized = True
-
 
 _tf32_off_lock = threading.Lock()
 _tf32_off_depth = 0
