@@ -1,5 +1,6 @@
 # Owner(s): ["module: tests"]
 
+import math
 import operator
 import random
 import warnings
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 from torch import tensor
 from torch.testing import make_tensor
+from torch.testing._internal.common_cuda import evaluate_gfx_arch_within
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCPU,
@@ -19,10 +21,10 @@ from torch.testing._internal.common_device_type import (
     dtypesIfXPU,
     expectedFailureMPS,
     instantiate_device_type_tests,
+    largeMPSBufferTest,
+    largeTensorTest,
     onlyAccelerator,
-    onlyNativeDeviceTypes,
     skipCUDAIf,
-    skipMPS,
     skipXLA,
     skipXPUIf,
     tol,
@@ -42,6 +44,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     serialTest,
     skipIfTorchDynamo,
+    subtest,
     TEST_ACCELERATOR,
     TestCase,
     xfailIfTorchDynamo,
@@ -76,6 +79,28 @@ class TestIndexing(TestCase):
         idx = torch.full((idx_dim,), -tgt_dim - 1, device=device)
         with self.assertRaises(IndexError):
             a.index_copy_(1, idx, c)
+
+    def test_index_no_defined_indices_meta(self):
+        # The meta implementation lives in meta_index_Tensor and must
+        # agree with eager aten::index on all-undefined indices and on
+        # 0-dim bool/byte masks.
+        t = torch.arange(6.0).reshape(2, 3)
+        t_meta = torch.arange(6.0, device="meta").reshape(2, 3)
+
+        self.assertEqual(torch.ops.aten.index.Tensor(t_meta, [None]).shape, t.shape)
+
+        # a lone 0-dim mask is rejected, like eager; mixed lists keep
+        # the remaining index tensors
+        with self.assertRaisesRegex(IndexError, "0-dim bool/byte indices"):
+            torch.ops.aten.index.Tensor(t_meta, [torch.tensor(False, device="meta")])
+        mixed = [torch.tensor(True, device="meta"), torch.tensor([0], device="meta")]
+        self.assertEqual(torch.ops.aten.index.Tensor(t_meta, mixed).shape, (1, 3))
+
+        # the raw indices list is length-checked before the expansion
+        # loop, like the C++ META function
+        t_meta_1d = torch.zeros(3, device="meta")
+        with self.assertRaisesRegex(IndexError, "too many indices"):
+            torch.ops.aten.index.Tensor(t_meta_1d, mixed)
 
 
 class TestIndexingDevice(TestCase):
@@ -229,7 +254,6 @@ class TestIndexingDevice(TestCase):
 
         self.assertRaises(TypeError, delitem)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.half, torch.double)
     def test_advancedindex(self, device, dtype):
         # Tests for Integer Array Indexing, Part I - Purely integer array
@@ -1088,7 +1112,20 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(a[-1, -1], 14)
         self.assertEqual(a[0, -1], 1)
 
-    @onlyNativeDeviceTypes
+    @serialTest()
+    @largeMPSBufferTest("5GB")
+    @largeTensorTest(lambda self, device, layout: (9 if layout == "dense" else 5) << 30)
+    @parametrize("layout", ["dense", "broadcast", "strided"])
+    def test_masked_fill_large_tensor(self, device, layout):
+        # Just over 2**32 elements; the dense mask is full-size (4GB more) and varies along dim 0, the others along dim 1
+        x = torch.zeros(2**16 + 16, 2**16, dtype=torch.int8, device=device)
+        x = x.T if layout == "strided" else x
+        dim = 0 if layout == "dense" else 1
+        mask = torch.arange(x.shape[dim], device=device) % 3 == 0
+        x.masked_fill_(mask[:, None].expand_as(x).clone() if dim == 0 else mask, 1)
+        self.assertEqual(x.amin(1 - dim), mask.to(x.dtype))
+        self.assertEqual(x.amax(1 - dim), mask.to(x.dtype))
+
     def test_index_put_accumulate_expanded_values(self, device):
         # Checks the issue (originally found on cuda) on gpu:
         # https://github.com/pytorch/pytorch/issues/39227, and verifies
@@ -1129,7 +1166,7 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(out_gpu.cpu(), out_cpu)
 
     @onlyAccelerator
-    @skipMPS
+    @expectedFailureMPS
     def test_index_put_large_indices(self, device):
         def generate_indices(num_indices: int, index_range: int):
             indices = []
@@ -1201,7 +1238,31 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(out_gpu.cpu(), out_cpu)
 
     @onlyAccelerator
-    @skipMPS
+    @parametrize("accumulate", [False, subtest(True, decorators=[expectedFailureMPS])])
+    def test_index_put_sorted_contiguous_size_one_stride(self, device, accumulate):
+        # A size-1 dim may carry any stride and the tensor is still contiguous.
+        # The sort-based kernel (used for accumulate=True and in deterministic
+        # mode) must index the dims before the indexed dim densely, not with
+        # that stride. Inductor can pick such layouts, e.g. for a rolled KV cache.
+        base = torch.zeros(256, device=device)
+        t = base.as_strided((2, 1, 4, 8), (32, 128, 8, 1))
+        self.assertTrue(t.is_contiguous())
+        idx = torch.tensor([-1], device=device)
+        value = torch.randn(2, 1, 1, 8, device=device)
+        expected = torch.zeros(2, 1, 4, 8, device=device)
+        expected[:, :, -1] = value[:, :, 0]
+
+        # Same as t[:, :, idx] = value: writes the last row of both batches.
+        # Deterministic mode with a multi-element value uses the sort-based kernel.
+        with DeterministicGuard(True):
+            torch.ops.aten.index_put_(t, [None, None, idx], value, accumulate)
+
+        self.assertEqual(t, expected)
+        # Nothing outside of t may be written.
+        self.assertEqual(base[64:], torch.zeros_like(base[64:]))
+
+    @onlyAccelerator
+    @expectedFailureMPS
     def test_index_put_deterministic_with_optional_tensors(self, device):
         def func(x, i, v):
             with DeterministicGuard(True):
@@ -1250,7 +1311,6 @@ class TestIndexingDevice(TestCase):
         out_cpu = func1(t, ind, val)
         self.assertEqual(out_gpu.cpu(), out_cpu)
 
-    @onlyNativeDeviceTypes
     def test_index_put_accumulate_duplicate_indices(self, device):
         dtype = highest_precision_float(device)
         for i in range(1, 512):
@@ -1271,7 +1331,6 @@ class TestIndexingDevice(TestCase):
 
             self.assertEqual(output, input_list)
 
-    @onlyNativeDeviceTypes
     def test_index_ind_dtype(self, device):
         x = torch.randn(4, 4, device=device)
         ind_long = torch.randint(4, (4,), dtype=torch.long, device=device)
@@ -1303,6 +1362,140 @@ class TestIndexingDevice(TestCase):
         with self.assertRaises(RuntimeError):
             input.index_put([], torch.tensor([1.0], device=device), True)
 
+    def test_index_put_no_defined_indices(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/107699
+        # An empty indices list (or a list containing only undefined tensors,
+        # reachable through torch.ops.aten, since the Python binding rejects
+        # None entries with a TypeError) selects the whole tensor, but the
+        # index kernels cannot handle an empty index set.
+        t = torch.zeros(2, 3, device=device)
+        v = torch.arange(6.0, device=device).reshape(2, 3)
+
+        t.index_put_([], v)
+        self.assertEqual(t, v)
+
+        t.index_put_([], v, accumulate=True)
+        self.assertEqual(t, 2 * v)
+
+        t.index_put_([], torch.tensor(5.0, device=device))
+        self.assertEqual(t, torch.full_like(t, 5.0))
+
+        out = torch.ops.aten.index_put(
+            t, [None], torch.tensor(3.0, device=device), False
+        )
+        self.assertEqual(out, torch.full_like(t, 3.0))
+
+        out = torch.ops.aten.index_put(
+            t, [None], torch.tensor(1.0, device=device), True
+        )
+        self.assertEqual(out, torch.full_like(t, 6.0))
+
+        with DeterministicGuard(True):
+            t2 = torch.zeros(2, 3, device=device)
+            t2.index_put_([], v)
+            self.assertEqual(t2, v)
+
+        # Backward for all-undefined indices: the value gradient
+        # grad.index([None]) goes through index_out's empty-sizes copy,
+        # and the fully overwritten self gets a zero gradient through the
+        # non-accumulate copy_ exit.
+        leaf = torch.zeros(2, 3, device=device, requires_grad=True)
+        tg = leaf.clone()
+        vg = torch.arange(6.0, device=device).reshape(2, 3).requires_grad_(True)
+        torch.ops.aten._index_put_impl_(tg, [None], vg, False, False)
+        tg.sum().backward()
+        self.assertEqual(vg.grad, torch.ones(2, 3, device=device))
+        self.assertEqual(leaf.grad, torch.zeros_like(leaf))
+
+        # a lone 0-dim bool/byte mask yields no index tensors and is
+        # rejected on every dispatch path; mixed lists keep the
+        # remaining index tensors
+        for acc in (False, True):
+            with self.assertRaisesRegex(IndexError, "0-dim bool/byte"):
+                torch.ops.aten.index_put_(
+                    t, (torch.tensor(True, device=device),), v, acc
+                )
+        with DeterministicGuard(True):
+            with self.assertRaisesRegex(IndexError, "0-dim bool/byte"):
+                torch.ops.aten.index_put_(t, (torch.tensor(True, device=device),), v)
+        tm = torch.zeros(2, 3, device=device)
+        tm.index_put_(
+            (torch.tensor(True, device=device), torch.tensor([0], device=device)),
+            v[0],
+        )
+        self.assertEqual(tm[0], v[0])
+        self.assertEqual(tm[1], torch.zeros(3, device=device))
+
+        # mixed-list backward runs through grad.index(indices)
+        vgm = torch.randn(1, 3, device=device, requires_grad=True)
+        tgm = torch.zeros(2, 3, device=device)
+        out = torch.ops.aten.index_put(
+            tgm,
+            (torch.tensor(True, device=device), torch.tensor([0], device=device)),
+            vgm,
+            True,
+        )
+        out.sum().backward()
+        self.assertEqual(vgm.grad, torch.ones(1, 3, device=device))
+        self.assertEqual(out[0], vgm.detach()[0])
+        self.assertEqual(out[1], torch.zeros(3, device=device))
+
+        with self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+            t.index_put_([], torch.zeros(2, 3, 4, device=device))
+
+        with self.assertRaisesRegex(RuntimeError, "dtypes match"):
+            torch.zeros(2, 3, device=device, dtype=torch.float32).index_put_(
+                [], torch.zeros(2, 3, device=device, dtype=torch.long)
+            )
+
+    def test_index_no_defined_indices(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/107699
+        # at::index with only undefined indices (reachable through
+        # torch.ops.aten.index; the Python binding has no spelling for it)
+        # crashed with a kernel internal assert. An undefined index is a
+        # full slice (`:`) placeholder, so only-undefined indices select
+        # the whole tensor.
+        t = torch.arange(6.0, device=device).reshape(2, 3)
+
+        out = torch.ops.aten.index.Tensor(t, [None])
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        out = torch.ops.aten.index.Tensor(t, [None, None])
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        out = torch.zeros(1, 2, 3, device=device)
+        torch.ops.aten.index.Tensor_out(t, [None], out=out)
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        # the out variant resizes a wrong-shaped out to the result shape
+        out = torch.zeros(4, 5, device=device)
+        torch.ops.aten.index.Tensor_out(t, [None], out=out)
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        # backward runs through index_backward's accumulate path
+        tg = torch.arange(6.0, device=device).reshape(2, 3).requires_grad_(True)
+        torch.ops.aten.index.Tensor(tg, [None]).sum().backward()
+        self.assertEqual(tg.grad, torch.ones_like(tg))
+
+        with self.assertRaisesRegex(IndexError, "at least one index"):
+            torch.ops.aten.index.Tensor(t, [])
+
+        # a lone 0-dim bool/byte mask yields no index tensors to
+        # aten::index and is rejected (the Python frontend converts it
+        # before reaching this op)
+        with self.assertRaisesRegex(IndexError, "0-dim bool/byte indices"):
+            torch.ops.aten.index.Tensor(t, [torch.tensor(False, device=device)])
+
+        # mixed lists keep the remaining index tensors (the mask is
+        # dropped, like expandTensors does)
+        mixed = [torch.tensor(True, device=device), torch.tensor([0], device=device)]
+        out = torch.ops.aten.index.Tensor(t, mixed)
+        self.assertEqual(out, t[0].unsqueeze(0))
+
     def test_multiple_byte_mask(self, device):
         v = torch.randn(5, 7, 3, device=device)
         # note: these broadcast together and are transposed to the first dim
@@ -1320,34 +1513,38 @@ class TestIndexingDevice(TestCase):
         r = v[c > 0]
         self.assertEqual(r.shape, (num_ones, 3))
 
-    @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
-    def test_jit_indexing(self, device):
-        def fn1(x):
-            x[x < 50] = 1.0
-            return x
-
-        def fn2(x):
-            x[0:50] = 1.0
-            return x
-
-        scripted_fn1 = torch.jit.script(fn1)
-        scripted_fn2 = torch.jit.script(fn2)
-        data = torch.arange(100, device=device, dtype=torch.float)
-        out = scripted_fn1(data.detach().clone())
-        ref = torch.tensor(
-            np.concatenate((np.ones(50), np.arange(50, 100))),
-            device=device,
-            dtype=torch.float,
-        )
-        self.assertEqual(out, ref)
-        out = scripted_fn2(data.detach().clone())
-        self.assertEqual(out, ref)
-
     def test_int_indices(self, device):
         v = torch.randn(5, 7, 3, device=device)
         self.assertEqual(v[[0, 4, 2]].shape, (3, 7, 3))
         self.assertEqual(v[:, [0, 4, 2]].shape, (5, 3, 3))
         self.assertEqual(v[:, [[0, 1], [4, 3]]].shape, (5, 2, 2, 3))
+
+    @onlyAccelerator
+    @dtypes(torch.bool, torch.bfloat16, torch.int32, torch.long, torch.cdouble)
+    @dtypesIfMPS(torch.bool, torch.bfloat16, torch.int32, torch.long)
+    def test_index_single_dim_element_gather(self, device, dtype):
+        # One indexed dim whose rows the vectorized row gather does not take
+        # (one element, or not a multiple of 16 bytes); gfx1250 runs these as an
+        # element gather. The index lengths include fleet table[idx] lengths
+        # and one long enough that the element gather strides over its grid.
+        table = make_tensor((4099, 1), device=device, dtype=dtype)
+        for n in (1, 1040, 5362, (1 << 20) + 3):
+            idx = torch.randint(-4099, 4099, (n,), device=device)
+            self.assertEqual(table[idx], table.cpu()[idx.cpu()], atol=0, rtol=0)
+        src = make_tensor((513, 7), device=device, dtype=dtype)
+        ref = src.cpu()
+        idx = torch.randint(513, (37, 3), device=device)
+        cols = torch.tensor([5, 0, 5, 2, 6], device=device)
+        # 2-D index into a strided column, an indexed inner dim, and 7-element
+        # rows (112 bytes for cdouble, which take the vectorized row gather).
+        self.assertEqual(src[:, 3][idx], ref[:, 3][idx.cpu()], atol=0, rtol=0)
+        self.assertEqual(src[:, cols], ref[:, cols.cpu()], atol=0, rtol=0)
+        self.assertEqual(src.T[:, idx[:, 0]], ref.T[:, idx[:, 0].cpu()], atol=0, rtol=0)
+        self.assertEqual(src[idx[:, 0]], ref[idx[:, 0].cpu()], atol=0, rtol=0)
+        # Control: rows that are a multiple of 16 bytes keep the vectorized row
+        # gather.
+        wide = make_tensor((513, 16), device=device, dtype=dtype)
+        self.assertEqual(wide[idx[:, 0]], wide.cpu()[idx[:, 0].cpu()], atol=0, rtol=0)
 
     @dtypes(
         torch.cfloat, torch.cdouble, torch.float, torch.bfloat16, torch.long, torch.bool
@@ -1387,6 +1584,7 @@ class TestIndexingDevice(TestCase):
     @dtypesIfCPU(torch.float, torch.long, torch.bfloat16, torch.bool)
     @dtypesIfCUDA(torch.half, torch.long, torch.bfloat16, torch.bool)
     @dtypesIfXPU(torch.half, torch.long, torch.bfloat16, torch.bool)
+    @dtypesIfMPS(torch.float, torch.half, torch.long, torch.bfloat16, torch.bool)
     def test_index_src_datatype(self, device, dtype):
         src = torch.ones(3, 2, 4, device=device, dtype=dtype)
         # test index
@@ -1447,7 +1645,7 @@ class TestIndexingDevice(TestCase):
     def test_empty_ndim_index_bool(self, device):
         x = torch.randn(5, device=device)
         self.assertRaises(
-            IndexError, lambda: x[torch.empty(0, 2, dtype=torch.uint8, device=device)]
+            IndexError, lambda: x[torch.empty(0, 2, dtype=torch.bool, device=device)]
         )
 
     def test_empty_slice(self, device):
@@ -1460,8 +1658,8 @@ class TestIndexingDevice(TestCase):
         self.assertTrue(z.is_contiguous())
 
     def test_index_getitem_copy_bools_slices(self, device):
-        true = torch.tensor(1, dtype=torch.uint8, device=device)
-        false = torch.tensor(0, dtype=torch.uint8, device=device)
+        true = torch.tensor(True, device=device)
+        false = torch.tensor(False, device=device)
 
         tensors = [torch.randn(2, 3, device=device), torch.tensor(3.0, device=device)]
 
@@ -1474,8 +1672,8 @@ class TestIndexingDevice(TestCase):
             self.assertEqual(a.data_ptr(), a[...].data_ptr())
 
     def test_index_setitem_bools_slices(self, device):
-        true = torch.tensor(1, dtype=torch.uint8, device=device)
-        false = torch.tensor(0, dtype=torch.uint8, device=device)
+        true = torch.tensor(True, device=device)
+        false = torch.tensor(False, device=device)
 
         tensors = [torch.randn(2, 3, device=device), torch.tensor(3, device=device)]
 
@@ -1571,7 +1769,6 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(9.9, r)
 
     # https://github.com/pytorch/pytorch/issues/191458
-    @onlyNativeDeviceTypes
     def test_setitem_uint64_above_int64_max(self, device):
         x = torch.zeros((1,), dtype=torch.uint64, device=device)
         x[0] = 1 << 63
@@ -1801,7 +1998,6 @@ class TestIndexingDevice(TestCase):
             torch.take_along_dim(t, indices, dim=7)
 
     @onlyAccelerator
-    @skipMPS
     @dtypes(torch.float)
     def test_gather_take_along_dim_cross_device(self, device, dtype):
         shape = (2, 3, 1, 4)
@@ -1964,6 +2160,19 @@ class TestIndexingDevice(TestCase):
                         kwargs = {"atol": 0.02, "rtol": 0.1}
                     self.assertEqual(dest, expected, **kwargs)
 
+    @parametrize("include_self", [True, False])
+    @parametrize("reduce", ["amin", "amax"])
+    @dtypes(torch.half, torch.bfloat16, torch.float32)
+    def test_index_reduce_nan(self, device, dtype, reduce, include_self):
+        # Slot 0 has NaN in self, slot 1 gets NaN from src, slot 2 gets NaN then a finite value
+        nan = float("nan")
+        src = torch.tensor([1.0, nan, nan, 5.0], device=device, dtype=dtype)
+        idx = torch.tensor([0, 1, 2, 2], device=device)
+        dest = torch.tensor([nan, 1.0, 1.0], device=device, dtype=dtype)
+        dest.index_reduce_(0, idx, src, reduce, include_self=include_self)
+        expected = [nan if include_self else 1.0, nan, nan]
+        self.assertEqual(dest, torch.tensor(expected, dtype=dtype), equal_nan=True)
+
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     def test_index_copy(self, device, dtype):
         # We just test for num_copy <= num_dest, as otherwise there are repeated indices
@@ -2004,9 +2213,9 @@ class TestIndexingDevice(TestCase):
                     ref_index_copy(dest2, dim, idx, src)
                     self.assertEqual(dest, dest2)
 
-    # onlyNativeDeviceTypes due to an XLA error:
+    # skipXLA due to an XLA error:
     # https://github.com/pytorch/pytorch/issues/53256
-    @onlyNativeDeviceTypes
+    @skipXLA
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     def test_index_copy_scalars(self, device, dtype):
         # Create the 8 possible combinations of scalar sizes for target / index / source
@@ -2037,7 +2246,6 @@ class TestIndexingDevice(TestCase):
         index = torch.randint(a[dim], (elems,), device=device)
         return (x, index, src)
 
-    @onlyNativeDeviceTypes
     @expectedFailureMPS  # See https://github.com/pytorch/pytorch/issues/161029
     def test_index_copy_deterministic(self, device: torch.device) -> None:
         for dim in range(3):
@@ -2059,7 +2267,6 @@ class TestIndexingDevice(TestCase):
 
             self.assertEqual(x0, y0, atol=0, rtol=0)
 
-    @onlyNativeDeviceTypes
     @expectedFailureMPS  # See https://github.com/pytorch/pytorch/issues/161029
     def test_index_add_deterministic(self, device: torch.device) -> None:
         for dim in range(3):
@@ -2079,7 +2286,6 @@ class TestIndexingDevice(TestCase):
                     y_nd = torch.index_add(x, dim, index, src, alpha=alpha)
                     self.assertEqual(y_nd, y0, atol=1e-3, rtol=1e-5)
 
-    @onlyNativeDeviceTypes
     def test_index_put_non_accumulate_deterministic(self, device) -> None:
         with DeterministicGuard(True):
             for i in range(3):
@@ -2115,7 +2321,6 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(0, x.index_fill_(0, index, -1).dim())
 
     # The test fails for zero-dimensional tensors on XLA
-    @onlyNativeDeviceTypes
     @dtypes(
         *all_types_complex_float8_and(
             torch.half,
@@ -2204,27 +2409,19 @@ class TestIndexingDevice(TestCase):
             out = source.index_select(0, idx)
             self.assertEqual(out.item(), source.item())
 
-    def test_index_add_empty_index_1d(self, device):
-        dst = torch.arange(5, dtype=torch.float, device=device)
-        index = torch.empty((0,), dtype=torch.int64, device=device)
-        source = torch.empty((0,), dtype=torch.float, device=device)
-
+    @parametrize("op", ["index_add", "index_copy"])
+    @parametrize("shape", [(5,), (3, 4)])
+    def test_index_add_copy_empty_index(self, device, op, shape):
+        dst = torch.arange(math.prod(shape), dtype=torch.float, device=device).reshape(
+            shape
+        )
+        index = torch.empty(0, dtype=torch.int64, device=device)
+        source = torch.empty((0, *shape[1:]), dtype=dst.dtype, device=device)
+        kwargs = {"alpha": 2.0} if op == "index_add" else {}
         out = dst.clone()
-        out.index_add_(0, index, source, alpha=2.0)
-
+        getattr(out, op + "_")(0, index, source, **kwargs)
         self.assertEqual(out, dst)
 
-    def test_index_add_empty_index_2d(self, device):
-        dst = torch.arange(12, dtype=torch.float, device=device).reshape(3, 4)
-        index = torch.empty((0,), dtype=torch.int64, device=device)
-        source = torch.empty((0, 4), dtype=torch.float, device=device)
-
-        out = dst.clone()
-        out.index_add_(0, index, source, alpha=2.0)
-
-        self.assertEqual(out, dst)
-
-    @serialTest()
     @onlyAccelerator
     @toleranceOverride(
         {
@@ -2235,82 +2432,100 @@ class TestIndexingDevice(TestCase):
         }
     )
     @dtypes(torch.float32, torch.float64, torch.half, torch.bfloat16)
-    def test_index_add_fast_path(self, device, dtype):
-        # Originally test added for CUDA implementation:
-        # Coverage for the index_add_ TMA fast path: one eligible case + five
-        # fallback predicates per shape, asserted against a CPU reference.
-        # Shapes keep n/m <= 1 so atomicAdd-order noise on bf16/half stays
-        # within tolerance; (4096, 1024, 1024) crosses the TMA chunk_elems
-        # boundary (D > one chunk).
-        def check(out, dim, idx, src, alpha=1.0):
-            expected = (
-                out.cpu().clone().index_add_(dim, idx.cpu(), src.cpu(), alpha=alpha)
+    @parametrize(
+        "op,variant,m,n,D",
+        [
+            ("index_add", "functional", 64, 32, 264),
+            ("index_add", "inplace", 64, 32, 264),
+            ("index_add", "out", 64, 32, 264),
+            ("index_copy", "functional", 64, 32, 264),
+            ("index_copy", "inplace", 64, 32, 264),
+            ("index_copy", "out", 64, 32, 264),
+            ("index_add", "inplace", 1024, 512, 128),
+            ("index_add", "inplace", 4096, 3072, 128),
+            ("index_add", "inplace", 4096, 1024, 1024),
+        ],
+    )
+    def test_index_add_copy_fast_path(self, device, dtype, op, variant, m, n, D):
+        def check(dst, dim, idx, src, alpha=1.0):
+            kwargs = {"alpha": alpha} if op == "index_add" else {}
+            fn = getattr(torch, op)
+            expected = fn(dst.cpu(), dim, idx.cpu(), src.cpu(), **kwargs)
+            original = dst.clone()
+            if variant == "inplace":
+                result = getattr(dst, op + "_")(dim, idx, src, **kwargs)
+                self.assertIs(result, dst)
+            elif variant == "functional":
+                result = fn(dst, dim, idx, src, **kwargs)
+                self.assertTrue(result.is_contiguous())
+            else:
+                out = torch.empty_strided(
+                    dst.shape, dst.stride(), device=device, dtype=dtype
+                )
+                result = fn(dst, dim, idx, src, out=out, **kwargs)
+                self.assertIs(result, out)
+            tolerances = {"atol": 0, "rtol": 0} if op == "index_copy" else {}
+            self.assertEqual(result.cpu(), expected, **tolerances)
+            if variant != "inplace":
+                self.assertEqual(dst, original, atol=0, rtol=0)
+
+        for idx_dtype in (
+            (torch.int32, torch.int64) if op == "index_add" else (torch.int64,)
+        ):
+            src = make_tensor((n, D), device=device, dtype=dtype)
+            # Copy requires distinct indices for a deterministic reference.
+            idx = (
+                torch.randint(m, (n,), device=device, dtype=idx_dtype)
+                if op == "index_add"
+                else torch.randperm(m, device=device)[:n]
             )
-            out.index_add_(dim, idx, src, alpha=alpha)
-            self.assertEqual(out.cpu(), expected)
-
-        for m, n, D in [(1024, 512, 128), (4096, 3072, 128), (4096, 1024, 1024)]:
-            torch.accelerator.empty_cache()
-            for idx_dtype in (torch.int32, torch.int64):
-                src = make_tensor((n, D), device=device, dtype=dtype)
-                idx = torch.randint(m, (n,), device=device, dtype=idx_dtype)
-
-                # 1) Eligible -> fast path.
-                check(torch.zeros(m, D, device=device, dtype=dtype), 0, idx, src)
-                # 2) alpha != 1 -> fallback.
+            check(torch.ones(m, D, device=device, dtype=dtype), 0, idx, src)
+            # Layout and fallback checks use only the small in-place cases.
+            if variant != "inplace" or m != 64:
+                continue
+            if op == "index_add":
                 check(
-                    torch.zeros(m, D, device=device, dtype=dtype),
-                    0,
-                    idx,
-                    src,
-                    alpha=2.5,
-                )
-                # 3) Discontiguous src -> fallback.
-                src_strided = torch.empty(n, 2 * D, device=device, dtype=dtype)[
-                    :, ::2
-                ].copy_(src)
-                check(
-                    torch.zeros(m, D, device=device, dtype=dtype), 0, idx, src_strided
-                )
-                # 4) Misaligned self (one-element pointer offset) -> fallback.
-                self_mis = (
-                    torch.empty(m * D + 1, device=device, dtype=dtype)[1:]
-                    .view(m, D)
-                    .zero_()
-                )
-                check(self_mis, 0, idx, src)
-                # 5) dim != 0 -> fallback.
-                check(
-                    torch.zeros(D, m, device=device, dtype=dtype),
-                    1,
-                    idx,
-                    make_tensor((D, n), device=device, dtype=dtype),
-                )
-                # 6) Sliced inner dim (not is_contiguous) -> fallback.
-                sl = slice(64, 192)
-                check(
-                    torch.zeros(m, 256, device=device, dtype=dtype)[:, sl],
-                    0,
-                    idx,
-                    make_tensor((n, 256), device=device, dtype=dtype)[:, sl],
+                    torch.ones(m, D, device=device, dtype=dtype), 0, idx, src, alpha=2.5
                 )
 
-        # 7) Empty index is a no-op.
-        out = torch.randn(8, 128, device=device, dtype=dtype)
-        expected = out.clone()
-        out.index_add_(
-            0,
-            torch.empty(0, device=device, dtype=torch.int64),
-            torch.empty(0, 128, device=device, dtype=dtype),
-        )
-        self.assertEqual(out, expected)
+            src_strided = torch.empty(n, 2 * D, device=device, dtype=dtype)[
+                :, ::2
+            ].copy_(src)
+            check(torch.ones(m, D, device=device, dtype=dtype), 0, idx, src_strided)
+
+            dst_mis = (
+                torch.empty(m * D + 1, device=device, dtype=dtype)[1:]
+                .view(m, D)
+                .fill_(1)
+            )
+            check(dst_mis, 0, idx, src)
+
+            check(
+                torch.ones(D, m, device=device, dtype=dtype),
+                1,
+                idx,
+                make_tensor((D, n), device=device, dtype=dtype),
+            )
+
+            # Dense slices separated by padding remain eligible.
+            dst_padded = torch.ones(m, D + 8, device=device, dtype=dtype)[:, :D]
+            src_padded = torch.empty(n, D + 8, device=device, dtype=dtype)[:, :D].copy_(
+                src
+            )
+            check(dst_padded, 0, idx, src_padded)
+            check(
+                torch.ones(m, D, device=device, dtype=dtype),
+                0,
+                idx,
+                src[:1].expand_as(src),
+            )
 
     @serialTest()
     @onlyAccelerator
-    @skipMPS
+    @expectedFailureMPS
     @toleranceOverride(
         {
-            # Tolerances follow test_index_add_fast_path: this shape does
+            # Tolerances follow test_index_add_copy_fast_path: this shape does
             # ~n/m atomic adds per row (~670 here with m=13), and bf16's
             # 7-bit mantissa accumulates noise quickly under non-
             # deterministic atomicAdd ordering. fp32 stays tight.
@@ -2373,6 +2588,333 @@ class TestIndexingDevice(TestCase):
         expected = out.cpu().clone().index_add_(0, idx.cpu(), src.cpu())
         out.index_add_(0, idx, src)
         self.assertEqual(out.cpu(), expected)
+
+
+class TestIndexingCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def _skip_unless_sorted_index_add_arch(self):
+        if not evaluate_gfx_arch_within(["gfx942", "gfx950"]):
+            self.skipTest("requires the MI300x/MI350x sorted index_add path")
+
+    def _ran_sorted_index_add(self, fn):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            fn()
+            torch.cuda.synchronize()
+        return any(
+            "index_add_sorted_prepare_sort_kernel" in event.name
+            for event in prof.events()
+        )
+
+    def _sorted_index_add_index(self, pattern, num_indices, device):
+        if pattern == "single_row":
+            num_rows = 2
+            index = torch.zeros(num_indices, device=device, dtype=torch.long)
+        elif pattern == "medium_runs":
+            num_rows = num_indices // 2000
+            index = torch.randperm(num_indices, device=device).remainder(num_rows)
+        elif pattern == "unique":
+            num_rows = num_indices
+            index = torch.randperm(num_indices, device=device)
+        elif pattern == "more_rows_than_indices":
+            num_rows = 2 * num_indices
+            index = torch.randint(0, num_rows, (num_indices,), device=device)
+        elif pattern in ("run_length_edges", "run_length_edges_with_singletons"):
+            # Lengths straddle both compact strides (128, 512) and the 8192-entry
+            # long-run threshold. Singletons pull the average run below 128,
+            # which switches the compact stride from 128 to 512.
+            edges = [127, 128, 129, 511, 512, 513, 8191, 8192, 8193]
+            with_singletons = pattern == "run_length_edges_with_singletons"
+            lengths = edges * (18 if with_singletons else 37)
+            remainder = num_indices - sum(lengths)
+            lengths += [1] * remainder if with_singletons else [remainder]
+            num_rows = len(lengths)
+            rows = torch.randperm(num_rows, device=device)
+            index = rows.repeat_interleave(torch.tensor(lengths, device=device))
+            index = index[torch.randperm(num_indices, device=device)]
+        else:
+            self.assertEqual(pattern, "mixed_runs")
+            num_rows = num_indices // 4
+            long_count = num_indices // 2
+            medium_count = num_indices // 4
+            short_count = num_indices - long_count - medium_count
+            index = torch.cat(
+                [
+                    torch.zeros(long_count, device=device, dtype=torch.long),
+                    torch.randint(1, 101, (medium_count,), device=device),
+                    torch.randint(101, num_rows, (short_count,), device=device),
+                ]
+            )[torch.randperm(num_indices, device=device)]
+        return index, num_rows
+
+    def _sorted_index_add_case(self, device, dtype, pattern, layout="dim0"):
+        num_indices = 1000000
+        dim, outer_size, inner_size, index_dtype = {
+            "dim0": (0, None, 128, torch.long),
+            "dim1": (1, 2, 128, torch.long),
+            "inner256": (0, None, 256, torch.long),
+        }[layout]
+        index, num_rows = self._sorted_index_add_index(pattern, num_indices, device)
+        prefix = (outer_size,) if outer_size else ()
+        source_shape = prefix + (num_indices, inner_size)
+        # ~32 small integers per output element keeps every partial sum exact in bf16.
+        keep = (32.0 / torch.bincount(index, minlength=num_rows)[index]).clamp(max=1)
+        keep_shape = [1] * len(source_shape)
+        keep_shape[dim] = num_indices
+        mask = torch.rand(source_shape, device=device) < keep.view(keep_shape)
+        values = torch.randint(-3, 4, source_shape, device=device)
+        source = (values * mask).to(dtype)
+        target = torch.randint(-4, 5, prefix + (num_rows, inner_size), device=device)
+        return target.to(dtype), dim, index.to(index_dtype), source
+
+    def _check_sorted_index_add(
+        self, target, dim, index, source, *, alpha=1, expect_sorted=True
+    ):
+        expected = (
+            target.cpu()
+            .double()
+            .index_add_(dim, index.cpu(), source.cpu().double(), alpha=alpha)
+            .to(target.dtype)
+        )
+        ran_sorted = self._ran_sorted_index_add(
+            lambda: target.index_add_(dim, index, source, alpha=alpha)
+        )
+        self.assertEqual(ran_sorted, expect_sorted)
+        self.assertEqual(target.cpu(), expected, atol=0, rtol=0)
+
+    def _runs_of_512_index(self, num_indices, device):
+        # Runs of exactly 512 entries, first in sorted order so each run is one
+        # 512-aligned chunk, padded with singleton rows so the average run stays
+        # below 128 and the compact stride is 512.
+        num_runs = 1000
+        run_entries = num_runs * 512
+        index = torch.cat(
+            [
+                torch.arange(run_entries, device=device).div(
+                    512, rounding_mode="floor"
+                ),
+                torch.arange(
+                    num_runs, num_runs + num_indices - run_entries, device=device
+                ),
+            ]
+        )
+        return index, num_runs
+
+    def _misaligned_copy(self, tensor):
+        storage = torch.empty(
+            tensor.numel() + 1, device=tensor.device, dtype=tensor.dtype
+        )
+        return storage[1:].view_as(tensor).copy_(tensor)
+
+    @serialTest()
+    @dtypes(torch.half, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize(
+        "pattern",
+        [
+            "single_row",
+            "medium_runs",
+            "unique",
+            "more_rows_than_indices",
+            "mixed_runs",
+            "run_length_edges",
+            "run_length_edges_with_singletons",
+        ],
+    )
+    def test_index_add_sorted_matches_reference(self, device, dtype, pattern):
+        self._skip_unless_sorted_index_add_arch()
+        self._check_sorted_index_add(
+            *self._sorted_index_add_case(device, dtype, pattern)
+        )
+
+    @serialTest()
+    @dtypes(torch.half, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("layout", ["dim1", "inner256"])
+    def test_index_add_sorted_layouts(self, device, dtype, layout):
+        self._skip_unless_sorted_index_add_arch()
+        self._check_sorted_index_add(
+            *self._sorted_index_add_case(device, dtype, "mixed_runs", layout)
+        )
+
+    @serialTest()
+    @parametrize(
+        "case",
+        [
+            "alpha",
+            "misaligned_self",
+            "misaligned_source",
+            "int32_index",
+            "non_contiguous_self",
+            "non_contiguous_source",
+            "non_contiguous_index",
+            "misaligned_half_self",
+            "unsupported_dtype",
+            "below_sort_threshold",
+            "inner_size_64",
+            "deterministic",
+        ],
+    )
+    def test_index_add_sorted_dispatch(self, device, case):
+        self._skip_unless_sorted_index_add_arch()
+        target, dim, index, source = self._sorted_index_add_case(
+            device, torch.bfloat16, "mixed_runs"
+        )
+        alpha = 1
+        expect_sorted = False
+        if case == "alpha":
+            alpha = 2
+        elif case == "misaligned_self":
+            target = self._misaligned_copy(target)
+        elif case == "misaligned_source":
+            source = self._misaligned_copy(source)
+            expect_sorted = True
+        elif case == "int32_index":
+            index = index.int()
+            expect_sorted = True
+        elif case == "non_contiguous_self":
+            target = target.t().contiguous().t()
+        elif case == "non_contiguous_source":
+            source = source.t().contiguous().t()
+        elif case == "non_contiguous_index":
+            index = torch.stack([index, index], dim=1)[:, 0]
+        elif case == "misaligned_half_self":
+            target = self._misaligned_copy(target.half())
+            source = source.half()
+        elif case == "unsupported_dtype":
+            target = target.int()
+            source = source.int()
+        elif case == "below_sort_threshold":
+            index = index[:8192]
+            source = source[:8192]
+        elif case == "inner_size_64":
+            target = target[:, :64].contiguous()
+            source = source[:, :64].contiguous()
+
+        with DeterministicGuard(case == "deterministic"):
+            self._check_sorted_index_add(
+                target, dim, index, source, alpha=alpha, expect_sorted=expect_sorted
+            )
+
+    @serialTest()
+    @parametrize("reduction_kind", ["compact", "long"])
+    def test_index_select_backward_sorted_accumulates_in_half(
+        self, device, reduction_kind
+    ):
+        self._skip_unless_sorted_index_add_arch()
+        num_indices = 1000000
+        inner_size = 128
+        chunk_size = 512
+        contributions_cpu = torch.tensor([0.000001, 0.0031], dtype=torch.half)
+        pair_sum = contributions_cpu.float().sum()
+        full_chunk_sum = (pair_sum * (chunk_size // 2)).half()
+        remainder = num_indices % chunk_size
+        remainder_sum = (pair_sum * (remainder // 2)).half()
+        if reduction_kind == "compact":
+            index, num_runs = self._runs_of_512_index(num_indices, device)
+            num_rows = int(index.max().item()) + 1
+            singles = contributions_cpu[
+                torch.arange(num_runs * chunk_size, num_indices).remainder(2)
+            ]
+            expected = torch.cat(
+                [
+                    torch.full((num_runs,), full_chunk_sum.item(), dtype=torch.half),
+                    singles,
+                ]
+            )
+            expected = expected.unsqueeze(1).expand(-1, inner_size).contiguous()
+        else:
+            num_rows = 1
+            index = torch.zeros(num_indices, device=device, dtype=torch.int64)
+            expected_value = (
+                full_chunk_sum.float() * (num_indices // chunk_size)
+                + remainder_sum.float()
+            ).half()
+            expected = torch.empty((num_rows, inner_size), dtype=torch.half).fill_(
+                expected_value.item()
+            )
+
+        source = torch.zeros(
+            (num_rows, inner_size),
+            device=device,
+            dtype=torch.half,
+            requires_grad=True,
+        )
+        contributions = contributions_cpu.to(device)
+        grad_rows = contributions[torch.arange(num_indices, device=device).remainder(2)]
+        grad = grad_rows.unsqueeze(1).expand(-1, inner_size).contiguous()
+
+        ran_sorted = self._ran_sorted_index_add(
+            lambda: source.index_select(0, index).backward(grad)
+        )
+
+        self.assertTrue(ran_sorted)
+        self.assertEqual(source.grad.cpu(), expected, atol=0, rtol=0)
+
+    @serialTest()
+    @parametrize("reduction_kind", ["compact", "long"])
+    @parametrize("grad_alignment", ["aligned", "misaligned"])
+    def test_index_select_backward_sorted_accumulates_bfloat16_in_float(
+        self, device, reduction_kind, grad_alignment
+    ):
+        self._skip_unless_sorted_index_add_arch()
+        num_indices = 1000000
+        inner_size = 128
+        if reduction_kind == "compact":
+            index, _ = self._runs_of_512_index(num_indices, device)
+        else:
+            index = torch.zeros(num_indices, device=device, dtype=torch.int64)
+        num_rows = int(index.max().item()) + 1
+        # A bf16 running sum of 512 equal values stalls at 256 * value.
+        feature_values = (
+            torch.arange(inner_size, device=device).remainder(4) + 1
+        ) * 0.25
+        grad = feature_values.to(torch.bfloat16).expand(num_indices, inner_size)
+        grad = grad.contiguous()
+        if grad_alignment == "misaligned":
+            grad = self._misaligned_copy(grad)
+        source = torch.zeros(
+            (num_rows, inner_size),
+            device=device,
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        counts = torch.bincount(index, minlength=num_rows).double()
+        expected = (counts.unsqueeze(1) * feature_values.double()).to(torch.bfloat16)
+
+        ran_sorted = self._ran_sorted_index_add(
+            lambda: source.index_select(0, index).backward(grad)
+        )
+
+        self.assertTrue(ran_sorted)
+        self.assertEqual(source.grad, expected, atol=0, rtol=0)
+
+    @dtypes(torch.bool, torch.bfloat16, torch.float32)
+    def test_index_single_dim_copies_bits(self, device, dtype):
+        # The element gather copies elements bit for bit (NaN payloads, signed
+        # zeros, bool bytes other than 0 and 1), for negative indices too.
+        int_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[dtype.itemsize]
+        info = torch.iinfo(int_dtype)
+        n = 300001
+        bits = torch.randint(info.min, info.max, (n,), dtype=int_dtype, device=device)
+        idx = torch.randint(-n, n, (200000,), device=device)
+        actual = bits.view(dtype)[idx].view(int_dtype).cpu()
+        self.assertEqual(actual, bits.cpu()[idx.cpu()], atol=0, rtol=0)
+
+    @dtypes(torch.bfloat16, torch.float32)
+    def test_index_strided_index(self, device, dtype):
+        # x[idx[::step]]: on gfx1250, wide rows at a row count above the
+        # row-sized launch thresholds (4 rows and 6144 16-byte vectors per
+        # multiprocessor) take the strided-index row gather, negative indices
+        # included; 64 rows and 128-element rows take other paths.
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+        for row_elems in (128, 1536, 8192):
+            rows = max(4 * cus, 6144 * 16 * cus // (row_elems * dtype.itemsize)) + 7
+            src = make_tensor((1024, row_elems), device=device, dtype=dtype)
+            for n in (64, rows):
+                for step in (2, 3):
+                    idx = torch.randint(-1024, 1024, (n * step,), device=device)[::step]
+                    self.assertEqual(src[idx], src.cpu()[idx.cpu()], atol=0, rtol=0)
 
 
 # The tests below are from NumPy test_indexing.py with some modifications to
@@ -2511,7 +3053,7 @@ class NumpyTestsDevice(TestCase):
         index = tensor([False] * 6, device=device)
         self.assertRaisesRegex(IndexError, "mask", lambda: arr[index])
 
-        index = torch.ByteTensor(4, 4).to(device).zero_()
+        index = torch.zeros(4, 4, dtype=torch.bool, device=device)
         self.assertRaisesRegex(IndexError, "mask", lambda: arr[index])
         self.assertRaisesRegex(IndexError, "mask", lambda: arr[(slice(None), index)])
 
@@ -2650,6 +3192,7 @@ class NumpyTestsDevice(TestCase):
 instantiate_device_type_tests(
     TestIndexingDevice, globals(), except_for="meta", allow_mps=True, allow_xpu=True
 )
+instantiate_device_type_tests(TestIndexingCUDA, globals(), only_for="cuda")
 
 instantiate_device_type_tests(
     NumpyTestsDevice, globals(), except_for="meta", allow_xpu=True

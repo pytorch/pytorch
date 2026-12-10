@@ -41,8 +41,10 @@ A {class}`torch.dtype` is an object that represents the data type of a
 | `torch.float8_e5m2` [^shell] | 8-bit floating point, S-E-M 1-5-2, from <https://arxiv.org/abs/2209.05433> |
 | `torch.float8_e4m3fnuz` [^shell] [^1] | 8-bit floating point, S-E-M 1-4-3, from <https://arxiv.org/pdf/2206.02915> |
 | `torch.float8_e5m2fnuz` [^shell] [^1] | 8-bit floating point, S-E-M 1-5-2, from <https://arxiv.org/pdf/2206.02915> |
-| `torch.float8_e8m0fnu` [^shell] [^1] | 8-bit floating point, S-E-M 0-8-0, from <https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf> |
+| `torch.float8_e8m0fnu` [^shell] [^1] [^e8m0] | 8-bit floating point, S-E-M 0-8-0, from <https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf> |
+| `torch.float8_e5m3fnu` [^shell] [^1] [^4] | 8-bit unsigned floating point, S-E-M 0-5-3, block-scale format, from <https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#alternate-floating-point-data-formats> (`ue5m3`) |
 | `torch.float4_e2m1fn_x2` [^shell] [^1] [^3] | packed 4-bit floating point, S-E-M 1-2-1, from <https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf> |
+| `torch.float6_e2m3fn_x4` [^shell] [^1] [^5] | packed 6-bit floating point, S-E-M 1-2-3, from <https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf> |
 
 **Integer dtypes**
 
@@ -69,6 +71,7 @@ A {class}`torch.dtype` is an object that represents the data type of a
 [^1]: The "fn", "fnu" and "fnuz" dtype suffixes mean:
     "f" - finite value encodings only, no infinity;
     "n" - nan value encodings differ from the IEEE spec;
+    "u" - unsigned, i.e. no sign bit;
     "uz" - "unsigned zero" only, i.e. no negative zero encoding
 
 [^2]: Unsigned types asides from `uint8` are currently planned to only have
@@ -80,6 +83,30 @@ A {class}`torch.dtype` is an object that represents the data type of a
 [^3]: The `torch.float4_e2m1fn_x2` dtype represents two 4-bit values packed into a byte.
     Note that PyTorch operations which modify the shape/strides of a tensor (such as transposing)
     operate at the byte boundary and will **not** unpack/repack sub-byte values.
+
+[^4]: `torch.float8_e5m3fnu` has an exponent bias of 15 and supports subnormals.
+    All encodings are finite except `0xFF`, which is the only NaN; this includes
+    exponent 31 (`0xF8`..`0xFE`), so values range from `2**-17` (smallest subnormal)
+    to `114688` (`1.75 * 2**16`). Casting to this dtype rounds the absolute value
+    of the input to nearest, ties to even: the sign is ignored, values above the
+    max and infinities saturate to the max, and NaN maps to NaN.
+
+[^e8m0]: Casting to `torch.float8_e8m0fnu` rounds the absolute value of the
+    input to the nearest power of two, ties going up (there are no mantissa bits
+    to be even): the sign is ignored, values below `2**-127`, including 0,
+    become `2**-127` (the smallest value), and values from `1.5 * 2**127` up,
+    infinities and NaN map to NaN.
+
+[^5]: The `torch.float6_e2m3fn_x4` dtype represents four 6-bit values packed into
+    three bytes, so its element size is 3. The three bytes form a little-endian
+    24-bit word, and value `i` occupies bits `[6i, 6i + 6)` of it (the first
+    value is in the low 6 bits of the first byte). As with `torch.float4_e2m1fn_x2`,
+    operations which modify the shape/strides of a tensor operate on whole 3-byte
+    elements and will **not** unpack/repack the 6-bit values. DLPack exchanges it
+    as `kDLFloat6_e2m3fn` with `bits=6, lanes=4`, so shapes and strides count
+    3-byte elements; importing `lanes=1` or padded sub-byte tensors raises.
+    Printing shows each element as its three raw bytes (`uint8` values), not
+    decoded values, because the dtype has no casts.
 
 **Note**: legacy constructors such as `torch.*.FloatTensor`, `torch.*.DoubleTensor`, `torch.*.HalfTensor`,
 `torch.*.BFloat16Tensor`, `torch.*.ByteTensor`, `torch.*.CharTensor`, `torch.*.ShortTensor`, `torch.*.IntTensor`,
