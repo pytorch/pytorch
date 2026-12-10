@@ -252,14 +252,14 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             ("synchronize_event", (0,)),
         ],
         name_fn=lambda sync_name, sync_args: "_".join(
-            map(str, (sync_name, *sync_args[:2]))
+            map(str, (sync_name, *sync_args))
         ),
     )
     def test_control_deps_passthrough_across_syncs(self, sync_name, sync_args) -> None:
-        # The record_event passes mean through and rewires out to its
-        # passthrough after the later sync's deps were collected. out must
-        # still be ordered after the later sync, including a wait_stream(2, 3)
-        # that doesn't involve the record_event's stream.
+        # The record_event passes y through and rewires out to its passthrough
+        # after the later sync's deps were collected. out must still be ordered
+        # after the later sync, including a wait_stream(2, 3) that doesn't
+        # involve the record_event's stream.
         from torch._functorch._aot_autograd.streams import (
             set_stream,
             wrap_all_sync_nodes_with_control_deps,
@@ -269,15 +269,13 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
         inp.meta["val"] = torch.ones(2)
-        mean = graph.call_function(torch.ops.aten.sin.default, (inp,))
-        mean.meta["val"] = torch.ones(2)
-        set_stream(mean, 1)
+        y = graph.call_function(torch.ops.aten.sin.default, (inp,))
+        y.meta["val"] = torch.ones(2)
+        set_stream(y, 1)
         graph.call_function(torch.ops.streams.record_event.default, (0, 1))
-        # Nothing runs on stream 3, so this stays unwrapped.
-        graph.call_function(torch.ops.streams.record_event.default, (1, 3))
         graph.call_function(getattr(torch.ops.streams, sync_name).default, sync_args)
-        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
-        out.meta["val"] = mean.meta["val"]
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (y, 2))
+        out.meta["val"] = torch.ones(2)
         set_stream(out, 2)
         graph.output(out)
         gm = torch.fx.GraphModule({}, graph)
@@ -288,8 +286,55 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         record_ctrl, later_ctrl = graph.find_nodes(
             op="call_function", target=control_deps
         )
-        self.assertEqual(record_ctrl.args[2:], (mean,))
+        self.assertIn(sync_name, later_ctrl.args[1].name)
+        self.assertEqual(record_ctrl.args[2:], (y,))
         self.assertIs(out.args[0].args[0], later_ctrl)
+
+    def test_control_deps_passthrough_after_partial_rewrite(self) -> None:
+        # The unanchored wait_event rewires only p's forward consumers, so the
+        # wait_stream(1, 3) threads both p, for the backward consumer, and the
+        # wait_event's passthrough, for c1 and c2. c2 then reads the second
+        # one's newest passthrough, which wait_stream(2, 4) has to thread.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        p = graph.placeholder("p")
+        p.meta["val"] = torch.ones(2)
+        graph.call_function(torch.ops.streams.wait_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (1, 3))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 4))
+        c1 = graph.call_function(torch.ops.aten.sin.default, (p,))
+        c1.meta["val"] = torch.ones(2)
+        set_stream(c1, 1)
+        c2 = graph.call_function(torch.ops.aten.cos.default, (p,))
+        c2.meta["val"] = torch.ones(2)
+        set_stream(c2, 2)
+        bwd = graph.call_function(torch.ops.aten.mul.Tensor, (p, 2))
+        bwd.meta["val"] = torch.ones(2)
+        bwd.meta["partitioner_tag"] = "is_backward"
+        graph.output((c1, c2, bwd))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        wait_event_ctrl, first_wait_ctrl, last_wait_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(wait_event_ctrl.args[2:], (p,))
+        # The fork: both p and the wait_event's passthrough of it.
+        (wait_event_p,) = (
+            n for n in wait_event_ctrl.users if n.target is operator.getitem
+        )
+        self.assertEqual(set(first_wait_ctrl.args[2:]), {wait_event_p, p})
+        self.assertIs(c2.args[0].target, operator.getitem)
+        self.assertIs(c2.args[0].args[0], last_wait_ctrl)
 
     def test_registered_device_stream_event_in_graph_classes(self):
         class TestStream(torch.Stream):
