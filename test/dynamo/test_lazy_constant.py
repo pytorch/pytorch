@@ -3,6 +3,7 @@
 import keyword
 import operator
 import sys
+import unittest
 from unittest import mock
 
 import torch
@@ -231,6 +232,7 @@ class LazyCacheTests(TestCase):
                 self.assertIsNone(cache.source)
 
 
+@instantiate_parametrized_tests
 class LazyConstantVariableTests(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -251,6 +253,38 @@ class LazyConstantVariableTests(TestCase):
         result, keys = compiled(x, mapping)
         self.assertEqual(result, x + 2)
         self.assertIs(keys[1][0], key)
+
+    @unittest.skipIf(sys.version_info < (3, 14), "requires cached tuple hashes")
+    @parametrize("container_type", [dict, set])
+    def test_stored_tuple_key_uses_cached_hash(self, container_type):
+        class Key:
+            def __init__(self, value):
+                self.value = value
+                self.calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                if self.calls > 1:
+                    raise AssertionError("stored tuple key was rehashed")
+                return self.value
+
+            def __eq__(self, other):
+                return other == 0
+
+        def fn(x, container):
+            return x + (((0,), (0,)) in container)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for value in (0, 1, 0):
+            key = Key(value)
+            child = (key,)
+            container = (
+                {(child, child): 3} if container_type is dict else {(child, child)}
+            )
+            key.value = 0
+            self.assertEqual(compiled(x, container), fn(x, container))
+            self.assertEqual(key.calls, 1)
 
     def _assert_compile_count(self, fn, arg_sets, expected_frames):
         counter = CompileCounter()
