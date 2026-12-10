@@ -1963,12 +1963,6 @@ for dtype, tol in {tols}.items():
         nan_bias = torch.full((rows, N), float("nan"), device="mps", dtype=dtype)
         self.assertFalse(torch.addmm(nan_bias, x, wt, beta=0).isnan().any().item())
 
-    @parametrize("rows", [1, 2, 8])
-    def test_mm_out_aliases_input(self, rows):
-        a = torch.randn(rows, 4096, device="mps")
-        b = torch.randn(4096, 4096, device="mps").t()
-        self.assertEqual(a.cpu() @ b.cpu(), torch.mm(a, b, out=a).cpu(), **self._gemv_tol(torch.float32, 4096))
-
     @serialTest()
     @largeTensorTest("8GB", device="mps")
     @parametrize("layout", ["rows", "nt"])

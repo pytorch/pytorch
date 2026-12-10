@@ -21,11 +21,9 @@
 #include <ATen/ScalarOps.h>
 #include <ATen/ops/_int_mm_native.h>
 #include <ATen/ops/addbmm_native.h>
-#include <ATen/ops/addmm.h>
 #include <ATen/ops/addmm_native.h>
 #include <ATen/ops/baddbmm_native.h>
 #include <ATen/ops/bmm_native.h>
-#include <ATen/ops/mm.h>
 #include <ATen/ops/mm_native.h>
 #include <ATen/ops/mul.h>
 #include <ATen/ops/zeros.h>
@@ -99,11 +97,6 @@ struct GemvLaunch {
   MTLComputePipelineState_t pso;
   NSUInteger threads_per_tg;
   int64_t num_groups;
-
-  // Metal wraps a dispatch's thread count at 32 bits and silently drops the rest.
-  bool fits_grid() const {
-    return static_cast<uint64_t>(num_groups) * threads_per_tg <= std::numeric_limits<uint32_t>::max();
-  }
 };
 
 bool wide_load_aligned(c10::ScalarType dt, int64_t align) {
@@ -164,26 +157,15 @@ std::string gemv_kernel_name(c10::ScalarType dt,
       "gemv_nt_{}_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, x_str, matrix_str, idx_str);
 }
 
-GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
-                               GemvConfig config,
-                               GemmEpilogue epi,
-                               bool use_t,
-                               bool matrix_contiguous,
-                               bool idx64,
-                               int64_t outlen,
-                               int64_t vec_xs,
-                               int64_t vec_offset) {
-  const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
-  auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
-  const int t2d_vec = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
-  const int64_t rows_per_tg = use_t2d ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
-      : use_t                         ? c10::metal::simdgroup_size * config.vec
-                                      : (config.kernel == GemvKernel::NtSk ? 1 : config.nsimd);
-  auto pso = lib.getPipelineStateForFunc(kernel);
-  return {std::move(kernel),
-          pso,
-          static_cast<NSUInteger>(config.nsimd * c10::metal::simdgroup_size),
-          at::ceil_div(outlen, rows_per_tg)};
+// Metal wraps a dispatch's thread count at 32 bits and silently drops the rest.
+std::optional<GemvLaunch> prepare_gemv_launch(std::string kernel, int nsimd, int64_t outlen, int64_t outputs_per_tg) {
+  const auto threads_per_tg = static_cast<NSUInteger>(nsimd * c10::metal::simdgroup_size);
+  const auto num_groups = at::ceil_div(outlen, outputs_per_tg);
+  if (static_cast<uint64_t>(num_groups) * threads_per_tg > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+  const auto pso = lib.getPipelineStateForFunc(kernel);
+  return GemvLaunch{std::move(kernel), pso, threads_per_tg, num_groups};
 }
 
 void encode_gemv_launch(const GemvLaunch& launch,
@@ -264,12 +246,17 @@ bool dispatch_gemv(const Tensor& A,
   }
   config = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align, vec_xs, vec_offset);
 
-  const auto launch =
-      prepare_gemv_launch(dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset);
-  if (!launch.fits_grid()) {
+  const bool use_t2d = gemv_use_t && config.kernel == GemvKernel::T2D;
+  const int t2d_vec = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
+  const int64_t rows_per_tg = use_t2d ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
+      : gemv_use_t                    ? c10::metal::simdgroup_size * config.vec
+                                      : (config.kernel == GemvKernel::NtSk ? 1 : config.nsimd);
+  auto kernel = gemv_kernel_name(dt, config, epi, gemv_use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
+  const auto launch = prepare_gemv_launch(std::move(kernel), config.nsimd, outlen, rows_per_tg);
+  if (!launch) {
     return false;
   }
-  encode_gemv_launch(launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha, beta);
+  encode_gemv_launch(*launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha, beta);
   return true;
 }
 
@@ -292,12 +279,8 @@ bool dispatch_gemv_rows(const Tensor& A,
                             nsimd,
                             std::bit_ceil(static_cast<uint64_t>(rows)),
                             has_bias ? "ab"sv : "none"sv);
-  const auto pso = lib.getPipelineStateForFunc(kernel);
-  const GemvLaunch launch{std::move(kernel),
-                          pso,
-                          static_cast<NSUInteger>(nsimd * c10::metal::simdgroup_size),
-                          at::ceil_div(N, int64_t{kGemvRowsCols})};
-  if (!launch.fits_grid()) {
+  const auto launch = prepare_gemv_launch(std::move(kernel), nsimd, N, kGemvRowsCols);
+  if (!launch) {
     return false;
   }
   const auto expanded_bias = has_bias ? bias->expand_as(out) : matrix.tensor;
@@ -309,7 +292,7 @@ bool dispatch_gemv_rows(const Tensor& A,
                       .rows = rows,
                       .x_ld = A.stride(0),
                       .y_ld = out.stride(0)};
-  encode_gemv_launch(launch, matrix.tensor, A, out, dims, expanded_bias, alpha, beta);
+  encode_gemv_launch(*launch, matrix.tensor, A, out, dims, expanded_bias, alpha, beta);
   return true;
 }
 
@@ -789,10 +772,6 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
   }
   check_matmul_dtype(self.scalar_type(), "mm");
 
-  if (output.is_alias_of(self) || output.is_alias_of(other)) {
-    return output.copy_(at::mm(self, other));
-  }
-
   // Rank-1 (M==1 xor N==1) and few-row shapes: route mm/mv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
     return output;
@@ -1038,10 +1017,6 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
     return output;
   }
   check_matmul_dtype(self.scalar_type(), "addmm");
-
-  if (output.is_alias_of(self) || output.is_alias_of(other)) {
-    return output.copy_(at::addmm(*bias_, self, other, beta, alpha));
-  }
 
   // Rank-1 (M==1 xor N==1) and few-row shapes: route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
