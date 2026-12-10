@@ -670,13 +670,15 @@ class TestFullyShardWaitForGradientReads(FSDPTestContinuous):
         # stream. With expandable segments, releasing a free block unmaps it
         # after syncing only its allocation stream, so a release right after
         # zero_grad waits for the optimizer's pending reads on the current
-        # stream only if wait_for_gradient_reads ordered that stream after them.
+        # stream only if wait_for_gradient_reads, called explicitly or by the
+        # optimizer step post hook, ordered that stream after them.
         torch.cuda.memory._set_allocator_settings("expandable_segments:True")
         try:
             self.run_subtests(
                 {
                     "reduce_dtype": [None, torch.bfloat16],
                     "use_hsdp": [False, True] if self.world_size >= 4 else [False],
+                    "call_wait_explicitly": [True, False],
                 },
                 self._test_wait_for_gradient_reads,
             )
@@ -684,7 +686,10 @@ class TestFullyShardWaitForGradientReads(FSDPTestContinuous):
             torch.cuda.memory._set_allocator_settings("expandable_segments:False")
 
     def _test_wait_for_gradient_reads(
-        self, reduce_dtype: torch.dtype | None, use_hsdp: bool
+        self,
+        reduce_dtype: torch.dtype | None,
+        use_hsdp: bool,
+        call_wait_explicitly: bool,
     ):
         torch.manual_seed(42)
         if use_hsdp:
@@ -718,7 +723,8 @@ class TestFullyShardWaitForGradientReads(FSDPTestContinuous):
         grad_sums = torch.stack([grad.sum() for grad in grads])
         del grads
         optim.step()
-        model.wait_for_gradient_reads()
+        if call_wait_explicitly:
+            model.wait_for_gradient_reads()
         optim.zero_grad()
         torch.cuda.empty_cache()
         self.assertTrue(
@@ -726,6 +732,25 @@ class TestFullyShardWaitForGradientReads(FSDPTestContinuous):
             "empty_cache released the sharded gradients before their readers finished",
         )
         self.assertEqual(grad_sums, ref_sums)
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "Tests CUDA graph capture")
+    def test_optimizer_step_capture_with_fsdp_root(self):
+        # The optimizer step post hook runs for every optimizer, including a
+        # step captured in a CUDA graph, which it must not break
+        model = nn.Linear(16, 16, device=device_type)
+        fully_shard(model)
+        model(torch.randn(4, 16, device=device_type)).sum().backward()
+        param = torch.zeros(16, device=device_type, requires_grad=True)
+        param.grad = torch.ones_like(param)
+        optim = torch.optim.Adam([param], lr=1.0, capturable=True)
+        optim.step()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            optim.step()
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(optim.state[param]["step"].item(), 2)
 
 
 if __name__ == "__main__":

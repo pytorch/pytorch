@@ -909,13 +909,17 @@ class FSDPModule:
         :func:`torch.cuda.empty_cache` or the out-of-memory retry with
         ``expandable_segments:True``) syncs only the stream that allocated it,
         so freed gradients can be unmapped while a read on another stream is
-        still running. Call this after the last read of the gradients and
-        before freeing them when memory may be released before the next
-        forward:
+        still running. FSDP calls this after every
+        :meth:`torch.optim.Optimizer.step` that is not compiled. Call it
+        yourself after the last read of the gradients and before freeing them
+        if they are also read after the optimizer step, on another stream, or
+        by an optimizer that is not a :class:`torch.optim.Optimizer`, and
+        memory may be released before the next forward:
 
         .. code-block:: python
 
             optim.step()
+            grad_norms = [param.grad.norm() for param in model.parameters()]
             model.wait_for_gradient_reads()
             optim.zero_grad()
 
