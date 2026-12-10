@@ -1789,6 +1789,15 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       });
 
   m.def(
+      "_cuda_getPoolFreeBytes",
+      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
+        // Waits for the pool's blocks still used on other streams.
+        pybind11::gil_scoped_release no_gil;
+        return c10::cuda::CUDACachingAllocator::getPoolFreeBytes(
+            device, mempool_id);
+      });
+
+  m.def(
       "_host_beginAllocateCurrentThreadToPool",
       [](at::cuda::MempoolId_t mempool_id) {
         at::getHostAllocator(at::kCUDA)->begin_allocate_current_thread_to_pool(
@@ -1982,18 +1991,18 @@ static void registerCudaPluggableAllocator(PyObject* module) {
   // allocations on the tree's stream take the tree's pool's free blocks, and
   // one that finds none is allocated normally (beginAllocateToPool with
   // no_grow). The pool's blocks were allocated on the tree's stream, so only
-  // regions running on it can borrow. Returns false, doing nothing, if the
-  // current stream isn't the tree's or allocations are already routed to the
-  // pool.
+  // regions running on it can borrow. Returns the pool's free bytes, for
+  // _cuda_borrowEnd; or None, doing nothing, if the current stream isn't the
+  // tree's or allocations are already routed to the pool.
   m.def(
       "_cuda_borrowBegin",
       [](c10::DeviceIndex device,
          at::cuda::MempoolId_t pool,
-         uintptr_t tree_stream_ptr) {
+         uintptr_t tree_stream_ptr) -> std::optional<size_t> {
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         const auto stream = reinterpret_cast<cudaStream_t>(tree_stream_ptr);
         if (at::cuda::getCurrentCUDAStream(device).stream() != stream) {
-          return false;
+          return std::nullopt;
         }
         // With TORCH_CUBLAS_WORKSPACE_CACHE, cuBLAS keeps its workspaces per
         // (handle, stream) for good; create them outside the borrow so a
@@ -2003,6 +2012,13 @@ static void registerCudaPluggableAllocator(PyObject* module) {
           at::cuda::getCUDABlasLtWorkspace();
         }
         const auto tid = std::this_thread::get_id();
+        size_t free_bytes = 0;
+        {
+          // Waits for the pool's blocks still used on other streams.
+          pybind11::gil_scoped_release no_gil;
+          free_bytes =
+              c10::cuda::CUDACachingAllocator::getPoolFreeBytes(device, pool);
+        }
         try {
           c10::cuda::CUDACachingAllocator::beginAllocateToPool(
               device,
@@ -2014,19 +2030,41 @@ static void registerCudaPluggableAllocator(PyObject* module) {
               /*no_grow=*/true);
         } catch (const c10::Error&) {
           // Allocations are already routed to the pool: don't borrow.
-          return false;
+          return std::nullopt;
         }
-        return true;
+        return free_bytes;
       });
 
-  // Ends the borrow scope _cuda_borrowBegin started.
+  // Ends the borrow scope _cuda_borrowBegin started, given the free bytes it
+  // returned. Returns whether nothing allocated inside outlived it: during a
+  // scope only its allocations change the pool (the caller doesn't borrow
+  // while storages own blocks of the pool), so the pool's free bytes are back
+  // to what they were exactly when all were freed.
   m.def(
       "_cuda_borrowEnd",
-      [](c10::DeviceIndex device, at::cuda::MempoolId_t pool) {
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t pool,
+         uintptr_t tree_stream_ptr,
+         size_t free_bytes_at_begin) {
         auto release = c10::make_scope_exit([&]() {
           c10::cuda::CUDACachingAllocator::releasePool(device, pool);
         });
         c10::cuda::CUDACachingAllocator::endAllocateToPool(device, pool);
+        // Waits for borrowed blocks still used on another stream
+        // (recordStream), which the next replay would overwrite.
+        const auto free_bytes = [&]() {
+          pybind11::gil_scoped_release no_gil;
+          return c10::cuda::CUDACachingAllocator::getPoolFreeBytes(
+              device, pool);
+        };
+        if (free_bytes() == free_bytes_at_begin) {
+          return true;
+        }
+        // A cuBLAS workspace an op first cached inside the scope is borrowed.
+        at::cuda::clearCublasWorkspacesForStream(
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            reinterpret_cast<cudaStream_t>(tree_stream_ptr));
+        return free_bytes() == free_bytes_at_begin;
       });
 }
 

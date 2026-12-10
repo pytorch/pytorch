@@ -3414,6 +3414,29 @@ class DeviceCachingAllocator {
     no_split_pools.insert(mempool_id);
   }
 
+  // See CUDAAllocator::getPoolFreeBytes.
+  size_t getPoolFreeBytes(MempoolId_t mempool_id) {
+    auto context = maybeGatherContext(RecordContext::STATE);
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(it != graph_pools.end(), "getPoolFreeBytes: unknown pool");
+    PrivatePool* pool = it->second.get();
+    // Not while any capture is underway on the device: the sync drains
+    // deferred frees device-wide and would invalidate a global-mode capture.
+    // Pending blocks then just don't count as free.
+    if ((!cuda_events.empty() || !deferred_blocks.empty()) &&
+        !capture_tracker_.hasActiveCaptures()) {
+      synchronize_and_free_events(context, pool);
+    }
+    size_t free_bytes = 0;
+    for (const BlockPool* blocks : {&pool->small_blocks, &pool->large_blocks}) {
+      for (const Block* block : blocks->blocks) {
+        free_bytes += block->size;
+      }
+    }
+    return free_bytes;
+  }
+
   // See Note [Interaction with CUDA graph capture]
 
   // Routes allocations matching `filter` into the private mempool
@@ -5727,6 +5750,12 @@ class NativeCachingAllocator : public CUDAAllocator {
   void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) override {
     assertValidDevice(device);
     device_allocator[device]->setNoSplit(std::move(mempool_id));
+  }
+
+  size_t getPoolFreeBytes(c10::DeviceIndex device, MempoolId_t mempool_id)
+      override {
+    assertValidDevice(device);
+    return device_allocator[device]->getPoolFreeBytes(std::move(mempool_id));
   }
 
   // CUDAGraph interactions

@@ -13556,6 +13556,31 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         self.assertEqual(y, x * 2)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_get_pool_free_bytes(self):
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.use_mem_pool(pool):
+            t = torch.ones(nelem, device="cuda")
+        reserved = self._pool_reserved(pool)
+        self.assertEqual(
+            torch._C._cuda_getPoolFreeBytes(device, pool.id),
+            reserved - t.untyped_storage().nbytes(),
+        )
+
+        # A block freed while another stream still uses it (record_stream) is
+        # in no free list until that use is done; the query waits for it.
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(100_000_000)
+            t.sum()
+        t.record_stream(side)
+        del t
+        self.assertEqual(torch._C._cuda_getPoolFreeBytes(device, pool.id), reserved)
+        self.assertTrue(side.query())
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     @unittest.skipIf(EXPANDABLE_SEGMENTS, "not supported by expandable segments")
     @serialTest()
     def test_mempool_no_split_erased_on_release(self):
