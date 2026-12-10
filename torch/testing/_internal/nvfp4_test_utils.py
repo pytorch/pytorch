@@ -320,6 +320,9 @@ def make_nvfp4_outer_scale_cases(
         elif name == "tiny_positive_finite":
             # A zero block and a block of 2**-120 derive a positive outer scale whose reciprocal overflows.
             # Capping the reciprocal keeps the zero block zero; the tiny block uses scale 44 and FP4 6.
+            # Keep the cap to match Transformer Engine and keep the kernel logic simple.
+            # The tiny block reconstructs to about 10% of its input. This edge case is outside
+            # the backward compatibility guarantee, so we can revisit it in a future PR.
             inputs[idx].zero_()
             inputs[idx, :, 16:] = 2.0**-120
             expected_scales[idx, 0] = torch.tensor([0x00, 0x63], dtype=torch.uint8)
