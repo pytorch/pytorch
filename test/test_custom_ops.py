@@ -4880,6 +4880,24 @@ with warnings.catch_warnings(record=True) as w:
 
         self.assertEqual(called, 1)
 
+    @skipIfTorchDynamo("This test exercises eager tensor subclass dispatch")
+    def test_dispatch_from_optional_tensor_list(self):
+        with torch.library._scoped_library("_torch_testing", "FRAGMENT") as lib:
+            name = "dispatch_from_optional_tensor_list"
+            lib.define(f"{name}(Tensor x, Tensor[]? tensors=None) -> Tensor")
+            lib.impl(name, lambda x, tensors=None: x.clone(), "CPU")
+            lib._register_torch_dispatch_rule(
+                name, TwoTensor, lambda cls, func, types, args, kwargs: args[0].neg()
+            )
+            op = torch.ops._torch_testing.dispatch_from_optional_tensor_list.default
+
+            x = torch.ones(3)
+            self.assertEqual(op(x), x)
+            self.assertEqual(op(x, []), x)
+            self.assertEqual(op(x, [x]), x)
+            # The list is the only source of the Python dispatch key.
+            self.assertEqual(op(x, [TwoTensor(x, x)]), -x)
+
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_library_register_torch_dispatch_rule_mode(self):
         from torch.testing._internal.two_tensor import TwoTensorMode

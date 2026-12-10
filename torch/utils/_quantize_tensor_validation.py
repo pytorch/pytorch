@@ -112,7 +112,7 @@ def _validate_precalculated_scales(
 ) -> None:
     if quant_format != _TensorQuantFormat.NVFP4:
         torch._check_value(
-            scales is None, lambda: f"MXFP quantization does not use {name}"
+            scales is None, lambda: "MXFP quantization does not use precalculated_scale"
         )
         return
     if scales is None:

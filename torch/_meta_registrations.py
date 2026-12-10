@@ -50,6 +50,7 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
+    _TensorQuantFormat,
     _validate_precalculated_scales,
 )
 
@@ -7708,7 +7709,7 @@ def meta_quantize_tensor(
         False,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        scaling_algorithm=scaling_algorithm,
+        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
     )
 
 
@@ -7743,10 +7744,18 @@ def meta_quantize_tensor_dual(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
     _validate_precalculated_scales(
-        quant_format, input, axes, precalculated_scale0, name="precalculated_scale (forward)"
+        quant_format,
+        input,
+        axes,
+        precalculated_scale0,
+        name="precalculated_scale (first)",
     )
     _validate_precalculated_scales(
-        quant_format, input, axes, precalculated_scale1, name="precalculated_scale (reverse)"
+        quant_format,
+        input,
+        axes,
+        precalculated_scale1,
+        name="precalculated_scale (reverse)",
     )
 
     return infer_blockscaled_tma_outputs(
@@ -7757,7 +7766,7 @@ def meta_quantize_tensor_dual(
         True,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        scaling_algorithm=scaling_algorithm,
+        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
     )
 
 

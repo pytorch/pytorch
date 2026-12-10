@@ -7375,11 +7375,6 @@ def quantize_tensor(
       with shape ``(B, L, 1)`` and strides ``(L, 1, L)``, with ``L`` being
       swizzle-specific.
 
-    For NVFP4 with a finite positive decoding scale, a block containing a
-    NaN gets a NaN block scale and every value in the block quantizes to +6.
-    A block containing infinity and no NaNs gets a block scale of 448;
-    each infinity quantizes to +6 or -6 according to its sign.
-
     Automatic autograd is not supported for this op, users are encouraged to define
     their own derivative.
 
@@ -7428,15 +7423,7 @@ def quantize_tensor(
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
           The usual supplied scale is the maximum absolute value in the plane
-          divided by ``6 * 448``. For a supplied scale of zero, blocks of
-          finite values get zero block scales and quantize to signed zeros.
-          Blocks containing NaNs or infinities get a NaN block scale; only
-          nonfinite values in those blocks quantize to +6.
-          With a supplied scale of positive infinity, finite blocks get zero
-          block scales, and nonfinite blocks get NaN block scales. In either
-          case, every value in the plane quantizes to +6. A NaN supplied scale
-          produces NaN block scales and +6 throughout the plane. Behavior for
-          negative supplied scales is unspecified.
+          divided by ``6 * 448``. Zero is supported for all-zero planes.
           MXFP formats require ``None``. Default: ``None``.
 
     Returns:
@@ -7571,15 +7558,15 @@ def quantize_tensor_dual(
 
         precalculated_scale (list[Tensor] or tuple[list[Tensor], list[Tensor]], optional):
           Supplied decoding scales. For NVFP4, pass one list to share a scale
-          across both orientations, or a pair of lists in output orientation
-          order. Each list must contain one FP32 tensor.
+          across both orientations, or a pair of lists for the first and
+          reverse outputs, in that order. Each list must contain one FP32 tensor.
           Each tensor must be on the input device and broadcastable to ``input``,
           with singleton dimensions along both axes in ``dim``. For example,
           ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
-          See :func:`quantize_tensor` for supported values and special-value
-          behavior. MXFP formats require ``None``. Default: ``None``.
+          See :func:`quantize_tensor` for how to compute the supplied scale.
+          MXFP formats require ``None``. Default: ``None``.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
@@ -7633,11 +7620,19 @@ def quantize_tensor_dual(
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
-    if isinstance(precalculated_scale, list):
+    if precalculated_scale is None:
+        first_scales = reverse_scales = None
+    elif isinstance(precalculated_scale, list) and len(precalculated_scale) == 1:
         first_scales = reverse_scales = precalculated_scale
+    # FX supports unpacking a Proxy into a fixed number of values.
+    elif (
+        isinstance(precalculated_scale, tuple) and len(precalculated_scale) == 2
+    ) or isinstance(precalculated_scale, torch.fx.Proxy):
+        first_scales, reverse_scales = precalculated_scale
     else:
-        first_scales, reverse_scales = (
-            (None, None) if precalculated_scale is None else precalculated_scale
+        raise ValueError(
+            "precalculated_scale must be a single list [scale] shared by both "
+            "orientations or a pair of lists ([scale_first], [scale_reverse])"
         )
     outputs = torch.ops.aten._quantize_tensor_dual.default(
         input,

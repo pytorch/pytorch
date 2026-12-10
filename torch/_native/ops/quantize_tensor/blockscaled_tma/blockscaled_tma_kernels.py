@@ -21,7 +21,6 @@ else:
 
 from .blockscaled_tma_layout import _get_qdata_storage_dtype
 from .blockscaled_tma_plan import (
-    _NVFP4_SCALING_ALGORITHM,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
@@ -61,14 +60,14 @@ class _BlockscaledTma:
         is_batched: bool,
         quant_block_size: tuple[int, int],
         qdata_dtype: type[cutlass.Numeric],
-        scaling_algorithm: int,
+        is_nvfp4: bool,
     ) -> None:
         if quant_block_size not in ((1, 32), (1, 16)):
             raise AssertionError(
                 f"unsupported quantization block size: {quant_block_size}"
             )
         self.qdata_dtype = qdata_dtype
-        self.scaling_algorithm = scaling_algorithm
+        self.is_nvfp4 = is_nvfp4
         self.input_element_type = input_element_type
         self.tile_m_size = tile_m_size
         self.tile_k_size = tile_k_size
@@ -137,8 +136,7 @@ class _BlockscaledTma:
         is_square_scaling = cutlass.const_expr(self.is_square_scaling)
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
-        scaling_algorithm = cutlass.const_expr(self.scaling_algorithm)
-        is_nvfp4 = cutlass.const_expr(scaling_algorithm == _NVFP4_SCALING_ALGORITHM)
+        is_nvfp4 = cutlass.const_expr(self.is_nvfp4)
         qdata_dtype = self.qdata_dtype
         is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
         qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
@@ -393,7 +391,7 @@ class _BlockscaledTma:
                         scale_group_size,
                         is_square_scaling,
                         qdata_dtype,
-                        scaling_algorithm,
+                        is_nvfp4,
                         reciprocal_outer_m,
                         outer_scale_is_zero_m,
                     )
@@ -503,7 +501,7 @@ class _BlockscaledTma:
                     scale_group_size,
                     is_square_scaling,
                     qdata_dtype,
-                    scaling_algorithm,
+                    is_nvfp4,
                     reciprocal_outer_k,
                     outer_scale_is_zero_k,
                 )
@@ -701,8 +699,7 @@ class _BlockscaledTma:
         is_square_scaling = cutlass.const_expr(self.is_square_scaling)
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
-        scaling_algorithm = cutlass.const_expr(self.scaling_algorithm)
-        is_nvfp4 = cutlass.const_expr(scaling_algorithm == _NVFP4_SCALING_ALGORITHM)
+        is_nvfp4 = cutlass.const_expr(self.is_nvfp4)
         qdata_dtype = self.qdata_dtype
         is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
         qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
@@ -1155,7 +1152,7 @@ def _blockscaled_tma_compile_log_key(
     is_batched: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
-    scaling_algorithm: int,
+    is_nvfp4: bool,
     plane_scale_rank: int,
 ) -> str:
     return (
@@ -1164,7 +1161,7 @@ def _blockscaled_tma_compile_log_key(
         f"masking={needs_boundary_masking} rounding=RTNE "
         f"square={is_square_scaling} scale_swizzled={is_scale_swizzled} "
         f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype} "
-        f"scaling_algorithm={scaling_algorithm} plane_scale_rank={plane_scale_rank}"
+        f"is_nvfp4={is_nvfp4} plane_scale_rank={plane_scale_rank}"
     )
 
 
@@ -1184,7 +1181,7 @@ def _compile_blockscaled_tma(
     is_batched: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
-    scaling_algorithm: int,
+    is_nvfp4: bool,
     plane_scale_rank: int,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
@@ -1210,7 +1207,7 @@ def _compile_blockscaled_tma(
         is_batched,
         quant_block_size,
         qdata_element_type,
-        scaling_algorithm,
+        is_nvfp4,
     )
 
     mInput = _make_dynamic_matrix_fake(input_element_type, is_batched)
@@ -1243,7 +1240,6 @@ def _compile_blockscaled_tma(
             assumed_align=4,
         )
 
-    is_nvfp4 = scaling_algorithm == _NVFP4_SCALING_ALGORITHM
     mPlaneScaleK = plane_scale_fake() if is_nvfp4 and do_dim_k else None
     mPlaneScaleM = plane_scale_fake() if is_nvfp4 and do_dim_m else None
     return cute.compile(

@@ -6,7 +6,6 @@ from typing import cast, NamedTuple, TypeAlias
 import torch
 
 from .blockscaled_tma_plan import (
-    _NVFP4_SCALING_ALGORITHM,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
@@ -60,7 +59,7 @@ class _BlockscaledTmaSpec(NamedTuple):
     is_scale_swizzled: bool
     quant_block_size: tuple[int, int]
     qdata_dtype: torch.dtype
-    scaling_algorithm: int
+    is_nvfp4: bool
     scale_dtype: torch.dtype
     s_num_row_blk_k: int | None
     s_num_col_blk_k: int | None
@@ -207,7 +206,7 @@ def _plan_blockscaled_tma_launch(
         quant_orientation_id=spec.quant_orientation_id,
         is_square_scaling=spec.is_square_scaling,
         quant_block_size=spec.quant_block_size,
-        scaling_algorithm=spec.scaling_algorithm,
+        is_nvfp4=spec.is_nvfp4,
     )
     if plan.grid_k > _CUDA_GRID_X_MAX or plan.grid_m > _CUDA_GRID_Y_MAX:
         raise ValueError(
@@ -448,7 +447,7 @@ def _build_blockscaled_tma_spec(
     is_scale_swizzled: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    scaling_algorithm: int = 0,
+    is_nvfp4: bool = False,
 ) -> _BlockscaledTmaSpec:
     r"""Build a launch spec from the planned canonical 2D/4D layout."""
 
@@ -457,7 +456,6 @@ def _build_blockscaled_tma_spec(
     if qdata_dtype == torch.float4_e2m1fn_x2 and is_square_scaling:
         raise ValueError("MXFP4 does not support square scaling")
 
-    is_nvfp4 = scaling_algorithm == _NVFP4_SCALING_ALGORITHM
     if is_nvfp4 and (
         quant_block_size != (1, 16) or qdata_dtype != torch.float4_e2m1fn_x2
     ):
@@ -507,7 +505,7 @@ def _build_blockscaled_tma_spec(
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        scaling_algorithm=scaling_algorithm,
+        is_nvfp4=is_nvfp4,
         scale_dtype=torch.float8_e4m3fn if is_nvfp4 else torch.float8_e8m0fnu,
         s_num_row_blk_k=s_num_row_blk_k,
         s_num_col_blk_k=s_num_col_blk_k,
@@ -525,7 +523,7 @@ def infer_blockscaled_tma_outputs(
     *,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    scaling_algorithm: int = 0,
+    is_nvfp4: bool = False,
 ) -> list[torch.Tensor]:
     """Mirror kernel output allocation and layout without importing CuTeDSL."""
     ordered = (min(dim), max(dim))
@@ -545,7 +543,7 @@ def infer_blockscaled_tma_outputs(
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        scaling_algorithm=scaling_algorithm,
+        is_nvfp4=is_nvfp4,
     )
     pack_factor = spec.pack_factor
     batch = (spec.B_product,) if spec.is_batched else ()

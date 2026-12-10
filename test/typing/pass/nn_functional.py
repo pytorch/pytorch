@@ -37,3 +37,15 @@ def check_nvfp4_quantization(input: Tensor, plane_scale: Tensor) -> None:
         ),
         tuple[Tensor, Tensor, Tensor, Tensor],
     )
+    assert_type(
+        F.quantize_tensor_dual(
+            input,
+            dim=(-2, -1),
+            scaling_type=F.ScalingType.BlockWise1x16,
+            qdata_dtype=torch.float4_e2m1fn_x2,
+            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+            swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+            precalculated_scale=[plane_scale],
+        ),
+        tuple[Tensor, Tensor, Tensor, Tensor],
+    )

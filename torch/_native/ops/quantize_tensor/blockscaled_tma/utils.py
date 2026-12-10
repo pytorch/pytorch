@@ -8,8 +8,6 @@ from cutlass.cutlass_dsl import dsl_user_op, T
 
 from torch._vendor.quack.blockscaled.quantize_utils import FLT_MAX, QUANT_DTYPE_MAX
 
-from .blockscaled_tma_plan import _NVFP4_SCALING_ALGORITHM
-
 
 def _ceil_div(
     num: int | cutlass.Int32 | cutlass.Int64,
@@ -380,7 +378,7 @@ def _blockscaled_quantize_group(
     value_count: cutlass.Constexpr,
     is_square_scaling: cutlass.Constexpr,
     qdata_dtype: cutlass.Constexpr,
-    scaling_algorithm: cutlass.Constexpr = 0,
+    is_nvfp4: cutlass.Constexpr = False,
     reciprocal_outer: cutlass.Float32 | None = None,
     outer_scale_is_zero: cutlass.Boolean = False,
 ):
@@ -394,7 +392,7 @@ def _blockscaled_quantize_group(
         )
 
     if cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN):
-        if cutlass.const_expr(scaling_algorithm == _NVFP4_SCALING_ALGORITHM):
+        if cutlass.const_expr(is_nvfp4):
             reciprocal, scale = _nvfp4_scale_e4m3(
                 amax, reciprocal_outer, outer_scale_is_zero
             )

@@ -526,7 +526,9 @@ class TestNVFP4ReferenceNumerics(TestCase):
             subtest("leading_batch", name="leading_batch"),
             subtest("interleaved_batch", name="interleaved_batch"),
             subtest("partial_broadcast", name="partial_broadcast"),
-            "partial_broadcast_multi_batch",
+            subtest(
+                "partial_broadcast_multi_batch", name="partial_broadcast_multi_batch"
+            ),
             subtest("strided_scale", name="strided_scale"),
             subtest("transposed", name="transposed"),
             subtest("reversed_axes", name="reversed_axes"),
@@ -2094,7 +2096,7 @@ class TestQuantizeTensorMeta(TestCase):
         "orientation,case",
         [
             (orientation, case)
-            for orientation in ("single", "forward", "reverse")
+            for orientation in ("single", "first", "reverse")
             for case in (
                 "missing",
                 "empty",
@@ -2107,7 +2109,7 @@ class TestQuantizeTensorMeta(TestCase):
         ]
         + [
             (orientation, case)
-            for orientation in ("single", "forward")
+            for orientation in ("single", "first")
             for case in ("square", "matrix_size")
         ],
     )
@@ -2149,7 +2151,7 @@ class TestQuantizeTensorMeta(TestCase):
 
         if orientation == "single":
             fn, precalculated_scale = F.quantize_tensor, levels
-        elif orientation == "forward":
+        elif orientation == "first":
             fn, precalculated_scale = F.quantize_tensor_dual, (levels, [scale])
         else:
             fn, precalculated_scale = F.quantize_tensor_dual, ([scale], levels)
@@ -2163,6 +2165,41 @@ class TestQuantizeTensorMeta(TestCase):
                 swizzle_type=SwizzleType.SWIZZLE_32_4_4,
                 scaling_type_use_square_block_size=case == "square",
                 precalculated_scale=precalculated_scale,
+            )
+
+    @parametrize("case", ("empty_list", "two_scales", "short_tuple", "long_tuple"))
+    def test_nvfp4_dual_scale_structure(self, case):
+        input = torch.empty((64, 96), device="meta", dtype=torch.bfloat16)
+        scale = torch.empty((), device="meta")
+        scales = {
+            "empty_list": [],
+            "two_scales": [scale, scale],
+            "short_tuple": ([scale],),
+            "long_tuple": ([scale], [scale], [scale]),
+        }
+        with self.assertRaisesRegex(
+            ValueError,
+            "precalculated_scale must be a single list .* or a pair of lists",
+        ):
+            F.quantize_tensor_dual(
+                input,
+                **{
+                    **_NVFP4_NO_SWIZZLE_KWARGS,
+                    "swizzle_type": SwizzleType.SWIZZLE_32_4_4,
+                },
+                precalculated_scale=scales[case],
+            )
+
+    def test_mxfp8_dual_shared_scale_error(self):
+        input = torch.empty((64, 96), device="meta", dtype=torch.bfloat16)
+        with self.assertRaisesRegex(
+            ValueError, "^MXFP quantization does not use precalculated_scale$"
+        ):
+            F.quantize_tensor_dual(
+                input,
+                **_MXFP8_KWARGS,
+                swizzle_type=SwizzleType.SWIZZLE_32_4_4,
+                precalculated_scale=[torch.empty((), device="meta")],
             )
 
     def test_quantize_tensor_argument_names(self):

@@ -195,7 +195,7 @@ def _blockscaled_tma_impl_on_current_device(
     dual: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    scaling_algorithm: int = 0,
+    is_nvfp4: bool = False,
     plane_scales: tuple[torch.Tensor, ...] = (),
 ) -> _BlockscaledTmaOutput:
     layout = _plan_matrix_input(
@@ -213,7 +213,7 @@ def _blockscaled_tma_impl_on_current_device(
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        scaling_algorithm=scaling_algorithm,
+        is_nvfp4=is_nvfp4,
     )
     plan = _plan_blockscaled_tma_launch(input, layout, spec)
     launch = _prepare_blockscaled_tma_launch(input, spec, plan)
@@ -267,7 +267,7 @@ def _blockscaled_tma_impl_on_current_device(
         spec.is_batched,
         spec.quant_block_size,
         spec.qdata_dtype,
-        spec.scaling_algorithm,
+        spec.is_nvfp4,
         plane_scale_rank,
     )
     output_k, output_m = launch.output_k, launch.output_m
@@ -311,7 +311,7 @@ def _run_blockscaled_tma(
     dual: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    scaling_algorithm: int = 0,
+    is_nvfp4: bool = False,
     plane_scales: tuple[torch.Tensor, ...] = (),
     **kwargs: object,
 ) -> _BlockscaledTmaOutput:
@@ -340,7 +340,7 @@ def _run_blockscaled_tma(
             dual=dual,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            scaling_algorithm=scaling_algorithm,
+            is_nvfp4=is_nvfp4,
             plane_scales=plane_scales,
         )
 
@@ -358,11 +358,11 @@ def _blockscaled_tma_impl(
     *,
     quant_block_size: tuple[int, int] = (1, 32),
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    scaling_algorithm: int = 0,
+    is_nvfp4: bool = False,
     plane_scales: tuple[torch.Tensor, ...] = (),
     **kwargs: object,
 ) -> _TwoTensorOutput:
-    r"""_blockscaled_tma_impl(input, dim, is_square_scaling, is_scale_swizzled, *, quant_block_size, qdata_dtype=torch.float8_e4m3fn, scaling_algorithm=0, plane_scales=(), **kwargs) -> tuple[Tensor, Tensor]
+    r"""_blockscaled_tma_impl(input, dim, is_square_scaling, is_scale_swizzled, *, quant_block_size, qdata_dtype=torch.float8_e4m3fn, is_nvfp4=False, plane_scales=(), **kwargs) -> tuple[Tensor, Tensor]
 
     Quantize an N-D tensor to MXFP8, MXFP4, or NVFP4 along ``dim[-1]``.
 
@@ -402,8 +402,7 @@ def _blockscaled_tma_impl(
         qdata_dtype (torch.dtype, optional): Quantized data format, either
             ``torch.float8_e4m3fn`` or ``torch.float4_e2m1fn_x2``. FP4 does not
             support square scaling. Default: ``torch.float8_e4m3fn``.
-        scaling_algorithm (int, optional): Value of the selected
-            :class:`torch.nn.functional.ScalingAlgorithm`. Defaults to MXFP E8M0.
+        is_nvfp4 (bool, optional): Use NVFP4 E4M3 block scaling. Default: ``False``.
         plane_scales (tuple[Tensor, ...], optional): One FP32 decoding scale
             tensor for NVFP4, broadcastable across the batch axes and singleton
             on both matrix axes. MXFP uses the default empty tuple.
@@ -443,7 +442,7 @@ def _blockscaled_tma_impl(
             dual=False,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            scaling_algorithm=scaling_algorithm,
+            is_nvfp4=is_nvfp4,
             plane_scales=plane_scales,
             **kwargs,
         ),
@@ -457,10 +456,10 @@ def _blockscaled_tma_impl_dual(
     is_square_scaling: bool = False,
     quant_block_size: tuple[int, int] = (1, 32),
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    scaling_algorithm: int = 0,
+    is_nvfp4: bool = False,
     plane_scales: tuple[torch.Tensor, ...] = (),
 ) -> _FourTensorOutput:
-    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32), qdata_dtype=torch.float8_e4m3fn, scaling_algorithm=0, plane_scales=()) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32), qdata_dtype=torch.float8_e4m3fn, is_nvfp4=False, plane_scales=()) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Quantize both matrix axes of an N-D tensor in one kernel launch.
 
@@ -485,8 +484,7 @@ def _blockscaled_tma_impl_dual(
         qdata_dtype (torch.dtype, optional): Quantized data format, either
             ``torch.float8_e4m3fn`` or ``torch.float4_e2m1fn_x2``.
             Default: ``torch.float8_e4m3fn``.
-        scaling_algorithm (int, optional): Value of the selected
-            :class:`torch.nn.functional.ScalingAlgorithm`. Defaults to MXFP E8M0.
+        is_nvfp4 (bool, optional): Use NVFP4 E4M3 block scaling. Default: ``False``.
         plane_scales (tuple[Tensor, ...], optional): Two FP32 decoding scale
             tensors for NVFP4, one per orientation in output order. Each uses
             the same broadcast rules as in :func:`_blockscaled_tma_impl`.
@@ -517,7 +515,7 @@ def _blockscaled_tma_impl_dual(
             dual=True,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            scaling_algorithm=scaling_algorithm,
+            is_nvfp4=is_nvfp4,
             plane_scales=plane_scales,
         ),
     )
