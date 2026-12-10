@@ -5193,7 +5193,8 @@ class TestPrecompileDynamoCapture(TestCase):
             # A multi-kernel is refused either way.
             with self.assertRaisesRegex(PackageError, "always compiles with"):
                 check({**options, "triton.multi_kernel": 1})
-        # An ambient incremental_autotune is held; an option reaches each compile.
+        # An ambient incremental_autotune is held. One given as an option is not:
+        # the compile applies it.
         held = ambient if option is None else not ambient
         self.assertEqual(seen, [(not replay_tunes, held)])
 
@@ -8765,10 +8766,17 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
         self.assertIs(kernel.launchers, launchers)
         self.assertEqual(len(launchers), 3)
-        # A plugin that declines the kernel leaves it its first candidate.
+        # A plugin that declines the kernel leaves it refused, unless the capture
+        # left tuning to the replay: then it keeps its first candidate.
         kernel._plugins = [CachingAutotunerPlugin()]
+        with self.assertRaises(RuntimeError) as cm:
+            _freeze_triton_kernel("source", [kernel])
+        (instance,) = cm.exception.sources[0]["instances"]
+        self.assertEqual(instance["reason"], "launcher_count_not_one")
         with self.assertLogs("torch.compiler._runtime_cache", "WARNING") as logs:
-            payload, tuning = _freeze_triton_kernel("source", [kernel])
+            payload, tuning = _freeze_triton_kernel(
+                "source", [kernel], tunes_at_replay=True
+            )
         self.assertIn("first of its 3 candidate configs", logs.output[0])
         saved = pickle.loads(payload).kernel
         blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
@@ -8779,7 +8787,7 @@ class TestPrecompileRuntimeCache(TestCase):
         # A kernel compiled for no plugin stays refused.
         kernel._plugins = []
         with self.assertRaises(RuntimeError) as cm:
-            _freeze_triton_kernel("source", [kernel])
+            _freeze_triton_kernel("source", [kernel], tunes_at_replay=True)
         (instance,) = cm.exception.sources[0]["instances"]
         self.assertEqual(instance["reason"], "launcher_count_not_one")
 

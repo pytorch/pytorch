@@ -663,7 +663,9 @@ class CachingAutotunerPlugin:
 
         A kernel ``torch.compiler.precompile`` froze with several candidates
         keeps them all when it loads under such a plugin, and only the first
-        otherwise; ``holds_candidates`` is what made the capture freeze them.
+        otherwise. The capture asks too, of a kernel no captured call launched:
+        it freezes every candidate of one such a plugin tunes, as
+        ``holds_candidates`` makes it do for a kernel the plugin is timing.
         A plugin that returns True must then resolve ``autotuner.launchers``
         itself, in ``pre_dispatch`` or ``pre_autotune``: deferring leaves
         ``run()`` to ``autotune_to_one_config``, which ``no_compilation()``
