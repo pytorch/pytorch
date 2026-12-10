@@ -227,13 +227,13 @@ if [[ -d "${HF_CACHE}" ]]; then
 fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
-  if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
-    # Default shards include CUTLASS tests, but test jobs skip submodule checkout.
+  if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+    # Only the aarch64 CUDA (GB300) default jobs run the CUTLASS tests, but test jobs
+    # skip submodule checkout, so fetch CUTLASS here. Other CUDA default jobs are
+    # unchanged.
     git submodule update --init --depth 1 third_party/cutlass
     export TORCHINDUCTOR_CUTLASS_DIR
     TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass")
-  fi
-  if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
     # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs.
     # The pod has a 16-core CPU quota and a 200 GB memory limit, but the nested test
     # container sees the host CPU count (nproc=140), and a CPU quota is not reflected in
