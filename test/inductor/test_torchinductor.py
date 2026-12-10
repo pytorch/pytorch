@@ -17809,6 +17809,19 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             for right in [True, False]:
                 self.common(fn, (boundaries, out_int32, right), check_lowp=False)
 
+    def test_bucketize_searchsorted_scalar_float64_boundaries(self):
+        # 0.1 is not representable in float32. Truncating the Python float query
+        # makes it compare greater than the float64 boundary.
+        def fn(boundaries, scalar_val):
+            return (
+                torch.bucketize(scalar_val, boundaries),
+                torch.searchsorted(boundaries, scalar_val),
+            )
+
+        boundaries = torch.tensor([0.1, 0.5, 1.0], dtype=torch.float64)
+        for scalar_val in (0.1, 0.5, 1.0):
+            self.common(fn, (boundaries, scalar_val), check_lowp=False)
+
     @requires_gpu()
     @skip_if_gpu_halide
     @skip_if_not_triton
