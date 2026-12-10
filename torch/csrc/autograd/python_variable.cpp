@@ -1626,8 +1626,10 @@ py::object dispatchDTensorOp(
   const auto& operator_name = op.operator_name();
   const auto& schema = op.schema();
   const auto& schema_arguments = schema.arguments();
-  // Shift dunders end in '_' but do not write to self.
-  // Keep inplace/out precedence in sync with DTensor's Python OpSchema.
+  // Inplace ops end in '_' and have a writable first positional argument.
+  // Inplace takes precedence over writable keyword-only arguments.
+  // Keep in sync with OpSchema.is_inplace_op/is_out_variant_op in
+  // torch/distributed/tensor/_op_schema.py.
   const bool is_inplace_op = !operator_name.name.empty() &&
       operator_name.name.back() == '_' && !schema_arguments.empty() &&
       !schema_arguments.front().kwarg_only() &&

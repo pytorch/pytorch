@@ -605,8 +605,9 @@ def expand_to_full_mesh_op_strategy(
                 blocking_inplace_input_placements = self_spec.placements
             continue
 
-        # Kwargs are not redistributed in dispatch. Keep the existing output
-        # placement check for writable kwargs even when the op returns self.
+        # Kwargs are not redistributed in dispatch. Preserve the existing check.
+        # Known limitation: writable kwargs are matched to outputs by position,
+        # even when an inplace op returns self instead of a writable kwarg.
         if out_arguments:
             mismatched_out_arg = False
             for out_arg_idx, argument in enumerate(out_arguments):

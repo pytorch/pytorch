@@ -19,6 +19,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor._ops.single_dim_strategy import _ShardingPlaceholder
 from torch.overrides import resolve_name
 from torch.testing._internal.common_device_type import (
@@ -700,16 +701,28 @@ class TestMultiThreadedDTensorOps(DTensorOpTestBase, TestDTensorOps):
         mesh = self.build_device_mesh()
         value = torch.arange(-8, 9, device=device, dtype=torch.int32)
         dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        expected = getattr(value, op_name)(2)
 
         result = getattr(dt, op_name)(2)
 
         self.assertIsNot(result, dt)
-        self.assertEqual(result.full_tensor(), getattr(value, op_name)(2))
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        out_op = getattr(torch.ops.aten, op_name).Scalar_out
+        schema = OpSchema(out_op, (), {})
+        self.assertFalse(schema.is_inplace_op())
+        self.assertTrue(schema.is_out_variant_op())
+
+        output = distribute_tensor(torch.empty_like(value), mesh, [Shard(0)])
+        result = out_op(dt, 2, out=output)
+        self.assertIs(result, output)
+        self.assertEqual(output.full_tensor(), expected)
         self.assertEqual(dt.full_tensor(), value)
 
         result = getattr(dt, "__i" + op_name[2:])(2)
         self.assertIs(result, dt)
-        self.assertEqual(dt.full_tensor(), getattr(value, op_name)(2))
+        self.assertEqual(dt.full_tensor(), expected)
 
     def test_shift_dunder_broadcast(self, device):
         mesh = self.build_device_mesh()

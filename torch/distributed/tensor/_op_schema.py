@@ -580,8 +580,9 @@ class OpSchema:
         return mesh
 
     def is_inplace_op(self) -> bool:
-        # Shift dunders end in "_" but do not write to self.
-        # Keep inplace/out precedence in sync with C++ dispatchDTensorOp.
+        # Inplace ops end in "_" and have a writable first positional argument.
+        # Keep in sync with dispatchDTensorOp in
+        # torch/csrc/autograd/python_variable.cpp.
         schema = self.op._schema
         if not schema.name.endswith("_"):
             return False
@@ -589,6 +590,7 @@ class OpSchema:
         return bool(arguments) and not arguments[0].kwarg_only and arguments[0].is_write
 
     def is_out_variant_op(self) -> bool:
+        # Inplace takes precedence over writable keyword-only arguments.
         return not self.is_inplace_op() and any(
             argument.is_out for argument in self.op._schema.arguments
         )
