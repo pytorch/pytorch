@@ -815,7 +815,6 @@ class _open_zipfile_writer_file(_opener[torch._C.PyTorchFileWriter]):
         try:
             self.name.encode("ascii")
         except UnicodeEncodeError:
-            # PyTorchFileWriter only supports ascii filename.
             # For filenames with non-ascii characters, we rely on Python
             # for writing out the file.
             self.file_stream = open(self.name, mode="wb")  # noqa: SIM115
