@@ -460,14 +460,14 @@ test_editable() {
   python -m pip uninstall -y torch
   git submodule sync && git submodule update --init --recursive
   time WERROR=1 python -m pip install --no-build-isolation --no-deps -v -e .
-  sccache --show-stats || true
+  print_sccache_stats
   # From test/, where the checkout is not on sys.path: the Python sources must still come
   # from the checkout and the extension module from the install tree.
   (cd test && python -c 'import os, sys, torch; real = os.path.realpath; print(torch.__file__, torch._C.__file__); sys.exit(0 if real(torch.__file__) == real("../torch/__init__.py") and "/build/install/" in real(torch._C.__file__) else "torch is not installed editable")')
   # Suites that resolve installed files (helpers, cpp_extension, package data) plus the
-  # public-API import sweep. test_fx and test_license are here for #195891: the torchbind
-  # library is still found only through the build/lib fallback and the dist-info license
-  # test skips itself, so both start testing the layout once that issue is fixed.
+  # public-API import sweep. test_fx (torchbind test library) and test_license (dist-info
+  # licenses) exercise the lookups fixed for #195891 but would not fail if they regressed:
+  # find_library_location falls back to build/lib and the dist-info test skips itself.
   # The list is the point of the job, so TD must not trim it.
   export NO_TD=1
   time python test/run_test.py --include \
@@ -658,7 +658,8 @@ test_python_smoke_b200() {
   install_cutlass_operators
   (
     setup_cuda_smoke_compat
-    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator or rewrite_small_memsets" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda_graph_utils -k "memset" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   )
   time python test/run_test.py \
     --include \
@@ -826,6 +827,7 @@ test_h100_symm_mem() {
   # Disable NVLink Switch features (not available on AWS H100 instances)
   export NVSHMEM_DISABLE_NVLS=1
   export NCCL_NVLS_ENABLE=0
+  python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
   _run_fabric_handle_tests
 }
 
@@ -2212,6 +2214,8 @@ test_distributed() {
         MPICMD="${MPIEXEC} -np 2 $TORCH_BIN_DIR/ProcessGroupMPITest"
         eval "$MPICMD"
       fi
+      python test/run_test.py --cpp --verbose -i cpp/StoreExchangeTest
+      python test/run_test.py --cpp --verbose -i cpp/CUDASymmetricMemoryPeerSetupTest
     fi
     python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     python test/run_test.py --cpp --verbose -i cpp/NCCLDevCommManagerTest

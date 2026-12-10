@@ -164,7 +164,9 @@ def gen_single_dim_einsum_strategies(
                 broadcast_dims_map.append(-1)
             else:
                 bias_dim_idx = i - pad_size
-                if bias_shape[bias_dim_idx] == 1:
+                # Like eager broadcasting, take the non-broadcast path when an
+                # unbacked size may or may not be 1.
+                if guard_or_false(bias_shape[bias_dim_idx] == 1):
                     # Size-1 dimension (broadcasts)
                     broadcast_dims_map.append(-1)
                 else:
@@ -1433,8 +1435,6 @@ def grouped_mm_single_dim_strategy(
     return strategies
 
 
-# Registered by hand rather than generated from the rule above, because the generated
-# out rules do not carry the stride filter.
 @register_single_dim_strategy(
     aten._grouped_mm.out,
     full_mesh_strategy_filter=_valid_grouped_mm_strides,
