@@ -21,6 +21,7 @@
 #include <fmt/core.h>
 #include <nccl.h>
 #include <torch/csrc/cuda/CUDAPluggableAllocator.h>
+#include <torch/csrc/distributed/c10d/CoalescedPacking.hpp>
 #include <torch/csrc/distributed/c10d/NCCLCommRegistrationHook.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLBootstrap.hpp>
@@ -328,6 +329,7 @@ void ProcessGroupNCCL::initNcclResources() {
 
   is_high_priority_stream_ = options_c10d_->is_high_priority_stream ||
       getCvarBool(::c10d::TORCH_NCCL_HIGH_PRIORITY, false);
+  coalesced_packing_ = getCvarBool(::c10d::TORCH_NCCL_COALESCED_PACKING, false);
 
   if (!internal_stream_) {
     internal_stream_.emplace(
@@ -1524,18 +1526,30 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherCoalescedImpl(
 
   work->recordStart("allgather_into_tensor_coalesced", inputs);
 
+  // Optionally pack small collectives into staging buffers, on the operation
+  // stream so staging is stream-ordered with the collective.
+  const auto operation_stream =
+      at::cuda::getStreamFromExternal(stream, device_.index());
+  std::optional<::c10d::CoalescedPacking> packing;
+  if (coalesced_packing_) {
+    at::cuda::CUDAStreamGuard stream_guard(operation_stream);
+    packing.emplace(false, inputs, outputs, comm_size_);
+  }
+  const auto& nccl_inputs = packing ? packing->nccl_inputs : inputs;
+  const auto& nccl_outputs = packing ? packing->nccl_outputs : outputs;
+
   NCCL_CHECK(
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
   try {
-    for (const auto i : c10::irange(inputs.size())) {
+    for (const auto i : c10::irange(nccl_inputs.size())) {
       NCCL_CHECK_NONBLOCKING(
           nccl_api_,
           nccl_comm_,
           nccl_api_->allGather(
-              inputs[i].data_ptr(),
-              outputs[i].data_ptr(),
-              inputs[i].numel(),
-              getNcclDataType(inputs[i]),
+              nccl_inputs[i].data_ptr(),
+              nccl_outputs[i].data_ptr(),
+              nccl_inputs[i].numel(),
+              getNcclDataType(nccl_inputs[i]),
               nccl_comm_,
               stream,
               native_config),
@@ -1546,6 +1560,11 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherCoalescedImpl(
     throw;
   }
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+
+  if (packing) {
+    at::cuda::CUDAStreamGuard stream_guard(operation_stream);
+    packing->unpack();
+  }
 
   work->recordEnd();
   enqueueWork(work, stream);
@@ -1591,26 +1610,38 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterCoalescedImpl(
 
   work->recordStart("reduce_scatter_tensor_coalesced", inputs);
 
+  // Optionally pack small collectives into staging buffers, on the operation
+  // stream so staging is stream-ordered with the collective.
+  const auto operation_stream =
+      at::cuda::getStreamFromExternal(stream, device_.index());
+  std::optional<::c10d::CoalescedPacking> packing;
+  if (coalesced_packing_) {
+    at::cuda::CUDAStreamGuard stream_guard(operation_stream);
+    packing.emplace(true, inputs, outputs, comm_size_);
+  }
+  const auto& nccl_inputs = packing ? packing->nccl_inputs : inputs;
+  const auto& nccl_outputs = packing ? packing->nccl_outputs : outputs;
+
   // Premul-sum reduction ops are created per call and must outlive groupEnd,
   // which is when NCCL actually launches the grouped kernels.
   std::vector<RedOpRAII> red_ops;
-  red_ops.reserve(inputs.size());
-  for (const auto& input : inputs) {
+  red_ops.reserve(nccl_inputs.size());
+  for (const auto& input : nccl_inputs) {
     red_ops.push_back(getNcclReduceOp(op, nccl_comm_, input));
   }
 
   NCCL_CHECK(
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
   try {
-    for (const auto i : c10::irange(inputs.size())) {
+    for (const auto i : c10::irange(nccl_inputs.size())) {
       NCCL_CHECK_NONBLOCKING(
           nccl_api_,
           nccl_comm_,
           nccl_api_->reduceScatter(
-              inputs[i].data_ptr(),
-              outputs[i].data_ptr(),
-              outputs[i].numel(),
-              getNcclDataType(inputs[i]),
+              nccl_inputs[i].data_ptr(),
+              nccl_outputs[i].data_ptr(),
+              nccl_outputs[i].numel(),
+              getNcclDataType(nccl_inputs[i]),
               red_ops[i],
               nccl_comm_,
               stream,
@@ -1622,6 +1653,11 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterCoalescedImpl(
     throw;
   }
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+
+  if (packing) {
+    at::cuda::CUDAStreamGuard stream_guard(operation_stream);
+    packing->unpack();
+  }
 
   work->recordEnd();
   enqueueWork(work, stream);
