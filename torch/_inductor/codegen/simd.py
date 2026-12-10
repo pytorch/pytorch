@@ -5045,8 +5045,8 @@ class SIMDScheduling(BaseScheduling):
         node_schedule: list[NodeScheduleEntry],
         only_gen_src_code: bool,
     ) -> None:
-        """Apply what building kernel, one sub-kernel of a combo kernel or a
-        single-node partition, changes outside the kernel: mark_run writes the
+        """Apply the changes that building `kernel` makes outside it; `kernel` is one
+        sub-kernel of a combo kernel, or a single-node partition. mark_run writes the
         allocation of the nodes' outputs to the wrapper code, and V.graph records the
         kernel's removed buffers, so the wrapper does not allocate or free them.
 
