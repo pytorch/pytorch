@@ -968,15 +968,19 @@ def _avoid_device_init() -> bool:
 
 
 def _destination_backend_unavailable(func, args, kwargs) -> bool:
-    """Whether a device-changing op targets a backend this build cannot use.
+    """Whether a device-changing op targets a backend that reports itself unusable.
 
     FakeTensorMode's own avoid_device_init flag is global: it only reports that
     no accelerator at all is usable. A build can have one usable accelerator
     (say an out-of-tree backend) while the destination of a particular
     conversion is missing, and constant propagating such a conversion runs the
     real kernel instead of producing a fake tensor.
+
+    Only a backend that exposes ``is_available`` and answers False is reported
+    unavailable; when the answer cannot be determined the historical behavior
+    (const prop) is kept, so backends without that hook are unaffected.
     """
-    if func is torch.ops.aten._to_copy.default:
+    if func is aten._to_copy.default:
         device = kwargs.get("device")
     elif func is torch.ops.prims.device_put.default:
         device = args[1] if len(args) > 1 else kwargs.get("device")
@@ -992,7 +996,7 @@ def _destination_backend_unavailable(func, args, kwargs) -> bool:
     module = getattr(torch, device_type, None)
     is_available = getattr(module, "is_available", None)
     if is_available is None:
-        return True
+        return False
     return not bool(is_available())
 
 
@@ -3801,14 +3805,10 @@ class FakeTensorMode(TorchDispatchMode):
                 avoiding_device_init = True
             if func is torch.ops.prims.device_put.default:
                 avoiding_device_init = True
-        elif _destination_backend_unavailable(func, args, kwargs):
-            # One accelerator is usable but the destination of this conversion
-            # is not, so const prop would hit a kernel that cannot run here.
-            avoiding_device_init = True
 
         # skip const prop for aten._to_copy if
         # 1. input tensor is on "meta" device
-        # 2. destination device is unavailable, captured by `avoiding_device_init`
+        # 2. no accelerator at all is usable, captured by `avoiding_device_init`
         device_conversion_skip_const_prop = (
             func is torch.ops.aten._to_copy.default
             and isinstance(args[0], torch.Tensor)
@@ -3828,6 +3828,11 @@ class FakeTensorMode(TorchDispatchMode):
             and not has_symbolic_sizes
             and not flat_arg_fake_tensors
             and not device_conversion_skip_const_prop
+            # One accelerator may be usable while the destination of this
+            # conversion is not; const prop would then hit a kernel that cannot
+            # run here. Only consulted when const prop is about to happen, so
+            # ordinary conversions during tracing never probe `is_available()`.
+            and not _destination_backend_unavailable(func, args, kwargs)
         ):
             if not all(t.constant is not None for t in flat_arg_fake_tensors):
                 raise AssertionError(
@@ -3868,6 +3873,17 @@ class FakeTensorMode(TorchDispatchMode):
         (flat_args, flat_arg_fake_tensors) = self.validate_and_convert_non_fake_tensors(
             func, converter, flat_args, args_spec
         )
+        # A conversion may target a backend that reports itself unusable even
+        # though some accelerator is usable; constant propagating it would run
+        # a kernel that cannot execute here. Evaluated only when const
+        # propagation of fake inputs is possible, so ordinary conversions during
+        # tracing never probe `is_available()`.
+        const_prop_unavailable_destination = (
+            len(flat_arg_fake_tensors) != 0
+            and all(e.constant is not None for e in flat_arg_fake_tensors)
+            and not has_symbolic_sizes
+            and _destination_backend_unavailable(func, args, kwargs)
+        )
         del args, kwargs  # Invalidated
 
         # The current constant handling only support tracing systems
@@ -3895,6 +3911,7 @@ class FakeTensorMode(TorchDispatchMode):
             and len(flat_arg_fake_tensors) != 0
             and not has_symbolic_sizes
             and not avoiding_device_init
+            and not const_prop_unavailable_destination
             and func is not aten._nested_tensor_from_tensor_list.default
         ):
             const_flat_args = [
