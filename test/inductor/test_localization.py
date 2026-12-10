@@ -485,11 +485,9 @@ class TestLocalizeContract(TestCase):
         """On devices without locality-domain support, localize must leave
         the module untouched and warn once per process instead of raising.
         Runs on any CUDA device: support is mocked away."""
-        from torch._dynamo.utils import warn_once_cache
-
         m = _OneLinear(64, 128, bias=True).cuda()
-        warn_once_cache.clear()
         with (
+            mock.patch("torch.cuda._localized_tensor._WARNED_MESSAGES", set()),
             mock.patch(
                 "torch.cuda.green_contexts.is_localization_supported",
                 return_value=False,
@@ -683,11 +681,11 @@ class TestLocalizableOpRegistryCustomOp(TestCase):
             def forward(self, x):
                 return F.linear(x, self.weight, self.bias)
 
-        from torch._dynamo.utils import warn_once_cache
-
-        warn_once_cache.clear()
         m = nn.Sequential(*(_Overridden(64, 128) for _ in range(3))).cuda()
-        with warnings.catch_warnings(record=True) as caught:
+        with (
+            mock.patch("torch.cuda._localized_tensor._WARNED_MESSAGES", set()),
+            warnings.catch_warnings(record=True) as caught,
+        ):
             warnings.simplefilter("always")
             with torch.inference_mode():
                 torch.cuda.localize(m)

@@ -30,6 +30,8 @@ import warnings
 from typing import Any, NamedTuple, TYPE_CHECKING
 
 import torch
+from torch.cuda import green_contexts
+from torch.cuda.memory import LocalizedAllocator, MemPool
 
 
 # torch.nn is imported lazily inside the functions that need it; importing it
@@ -41,6 +43,16 @@ if TYPE_CHECKING:
     import torch.nn as nn
 
 __all__ = ["localize"]
+
+
+_WARNED_MESSAGES: set[str] = set()
+
+
+def _warn_once(message: str, stacklevel: int = 1) -> None:
+    if message in _WARNED_MESSAGES:
+        return
+    _WARNED_MESSAGES.add(message)
+    warnings.warn(message, stacklevel=stacklevel + 1)
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +101,6 @@ class _LocalizationContext:
         self.green_contexts = green_contexts
         self.mempools = mempools
         self.device = device
-        from torch.cuda.memory import LocalizedAllocator, MemPool
 
         # Long-lived weight halves get their own pools, separate from the per-call
         # branch outputs allocated in ``mempools``.
@@ -131,22 +142,15 @@ class _LocalizationContext:
         if cached is not None:
             return cached
 
-        from torch.cuda.green_contexts import (
-            get_num_locality_domains,
-            GreenContext,
-            is_localization_supported,
-        )
-        from torch.cuda.memory import LocalizedAllocator, MemPool
-
-        if not is_localization_supported(device):
+        if not green_contexts.is_localization_supported(device):
             raise RuntimeError(
                 f"CUDA device {device} does not support green-context "
                 "localization (requires CUDA 13.4+ and "
                 "num_locality_domains >= 2)."
             )
 
-        num_domains = get_num_locality_domains(device)
-        gcs = GreenContext.split(
+        num_domains = green_contexts.get_num_locality_domains(device)
+        gcs = green_contexts.GreenContext.split(
             locality_domain_ids=tuple(range(num_domains)), device_id=device
         )
         # Native pools belong to the current device, independently of allocator.device_id.
@@ -233,7 +237,9 @@ def _register_localizable_op(
     Re-registering an op overwrites the previous metadata.
     """
     if op in _LOCALIZABLE_OPS:
-        warnings.warn(f"Overwriting existing localization details on {str(op)}")
+        warnings.warn(
+            f"Overwriting existing localization details on {str(op)}", stacklevel=2
+        )
     if arg_names is None:
         schema = getattr(op, "_schema", None)
         arg_names = () if schema is None else tuple(a.name for a in schema.arguments)
@@ -550,16 +556,9 @@ def _localization_supported_or_warn(device: int) -> bool:
     """True if ``device`` supports green-context localization; otherwise
     warn (once per process per device) and return False so
     :func:`localize` can skip the parameter instead of raising."""
-    from torch.cuda.green_contexts import is_localization_supported
-
-    if is_localization_supported(device):
+    if green_contexts.is_localization_supported(device):
         return True
-    # Lazy import: torch._dynamo isn't importable at torch.cuda
-    # module-import time (circular via torch.cuda's place in torch/__init__),
-    # but is always available by the time this runs.
-    from torch._dynamo.utils import warn_once
-
-    warn_once(
+    _warn_once(
         f"CUDA device {device} does not support green-context "
         "localization (requires a CUDA 13.4+ driver and hardware with "
         ">= 2 locality domains); skipping localization.",
@@ -741,9 +740,7 @@ def localize(module: nn.Module) -> nn.Module:
         # live gradient here is silently discarded -- warn before we do.
         if p.grad is not None:
             if p.requires_grad:
-                from torch._dynamo.utils import warn_once
-
-                warn_once(
+                _warn_once(
                     "localize() is discarding a live .grad on a parameter with "
                     "requires_grad=True; localization is inference-only and does "
                     "not backprop through the fork/join split.",
@@ -802,12 +799,10 @@ def localize(module: nn.Module) -> nn.Module:
             break
         else:
             if overridden_type is not None:
-                from torch._dynamo.utils import warn_once
-
                 skipped_parameter_ids.update(
                     id(p) for p in child.parameters(recurse=False)
                 )
-                warn_once(
+                _warn_once(
                     f"localize() is skipping {type(child).__name__}: it overrides "
                     f"{overridden_type.__name__}.forward, so its parameters stay "
                     "unlocalized.",
@@ -816,8 +811,6 @@ def localize(module: nn.Module) -> nn.Module:
 
     # Validate every target before swapping any, so a rejected layer leaves the
     # module untouched.
-    from torch.cuda.green_contexts import get_num_locality_domains
-
     for device in {p.device for p in targets.values()}:
         with torch.cuda.device(device):
             _check_cuda_graph_capture()
@@ -833,7 +826,7 @@ def localize(module: nn.Module) -> nn.Module:
                 "a layer whose forward is overridden. Untie the parameter before "
                 "calling torch.cuda.localize()."
             )
-        num_domains = get_num_locality_domains(device)
+        num_domains = green_contexts.get_num_locality_domains(device)
         if p.shape[0] % num_domains != 0:
             raise ValueError(
                 f"tensor.shape[0] ({p.shape[0]}) must be divisible by the number "
