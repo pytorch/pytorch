@@ -46,7 +46,7 @@ class TestFakeTransport(TransportTestMixin, TestCase):
             with self.assertRaises(TypeError):
                 transport.connect("fake://peer")  # type: ignore[arg-type]
             with self.assertRaisesRegex(ValueError, "malformed"):
-                transport.connect(b"http://peer")
+                transport.connect(b"other://peer")
             with self.assertRaisesRegex(ValueError, "malformed"):
                 transport.connect(b"fake://")
             with self.assertRaisesRegex(ValueError, "unknown"):
