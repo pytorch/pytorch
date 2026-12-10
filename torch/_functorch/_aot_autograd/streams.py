@@ -579,6 +579,7 @@ def _wrap_sync_node(
                 user.op == "call_function"
                 and user.target is torch.ops.aten.copy_.default
                 and user.args[0] is dep
+                and dep.op == "placeholder"
                 and dep in partition_scoped_deps
             ):
                 # AOT functionalization leaves keep_input_mutations epilogue
@@ -774,15 +775,41 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     stream_sync_deps: dict[int | None, list[Node]] = {}
     visited: set[Node] = set()
     found_sync = False
-    # Maps a value to the passthrough that replaced it at the latest sync that
-    # threaded it. The forward deps were collected before any wrapping, but an
-    # earlier sync rewires their consumers to its passthrough, so a later sync
-    # has to thread that passthrough to stay ordered before the consumers.
-    latest_version: dict[Node, Node] = {}
+    # Maps a value to later versions of it: the passthroughs that replaced it
+    # at later syncs, or after a lookup, its versions that still had consumers.
+    # The forward deps were collected before any wrapping, but an earlier sync
+    # rewires their consumers to its passthrough, so a later sync has to thread
+    # that passthrough to stay ordered before the consumers. A value can have
+    # several: a partition-scoped wait_event rewrite leaves some consumers on
+    # the original, and a later sync then threads both versions.
+    successors: dict[Node, list[Node]] = {}
 
     def _record_replacements(replacements: dict[Node, Node]) -> None:
         _update_event_passthroughs(event_to_passthrough, replacements)
-        latest_version.update(replacements)
+        for dep, passthrough in replacements.items():
+            successors.setdefault(dep, []).append(passthrough)
+
+    def _live_versions(dep: Node) -> list[Node]:
+        """Later versions of dep that still have consumers after this point.
+
+        Also replaces dep's entry with them.
+        """
+        live: list[Node] = []
+        seen: set[Node] = set()
+        pending = list(successors.get(dep, ()))
+        while pending:
+            version = pending.pop()
+            if version in seen:
+                continue
+            seen.add(version)
+            pending.extend(successors.get(version, ()))
+            if any(user not in visited for user in version.users):
+                live.append(version)
+        # A version without consumers is never threaded again, so later
+        # lookups can start from the live ones.
+        if dep in successors:
+            successors[dep] = live
+        return live
 
     def _forward_deps(
         deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
@@ -792,11 +819,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
         deps: list[Node] = []
         for dep in deps_by_sync.get(sync_node, ()):
             deps.append(dep)
-            latest = dep
-            while latest in latest_version:
-                latest = latest_version[latest]
-            if latest is not dep:
-                deps.append(latest)
+            deps.extend(_live_versions(dep))
         return deps
 
     # Walk the node linked-list manually so we can mutate the graph
