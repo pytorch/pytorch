@@ -2,7 +2,7 @@
 import argparse
 import os
 from enum import Enum
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -55,6 +55,17 @@ class BroadcastingTorchSaveReader(StorageReader):
     >>>    checkpoint_id="path_to_model.pt"
     >>> )
     """
+
+    _requires_global_plan: bool = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if (
+            "_requires_global_plan" not in cls.__dict__
+            and cls.prepare_global_plan
+            is not BroadcastingTorchSaveReader.prepare_global_plan
+        ):
+            cls._requires_global_plan = True
 
     def __init__(
         self,

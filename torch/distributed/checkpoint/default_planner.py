@@ -310,6 +310,7 @@ class DefaultLoadPlanner(LoadPlanner):
     original_state_dict: STATE_DICT_TYPE
     mappings: FLATTEN_MAPPING
     supports_batched_resolve: bool = True
+    _requires_global_plan: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -318,6 +319,11 @@ class DefaultLoadPlanner(LoadPlanner):
             or cls.commit_tensor is not DefaultLoadPlanner.commit_tensor
         ):
             cls.supports_batched_resolve = False
+        if (
+            "_requires_global_plan" not in cls.__dict__
+            and cls.create_global_plan is not DefaultLoadPlanner.create_global_plan
+        ):
+            cls._requires_global_plan = True
 
     def __init__(
         self,

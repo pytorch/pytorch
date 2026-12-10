@@ -183,6 +183,8 @@ class StorageReader(abc.ABC):
     5) (all ranks) read_data()
     """
 
+    _requires_global_plan: bool = True
+
     @abc.abstractmethod
     def reset(self, checkpoint_id: str | os.PathLike | None = None) -> None:
         """

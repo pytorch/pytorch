@@ -200,6 +200,17 @@ def load(
                 state_dict[key] = stateful_sd[key]
 
 
+def _needs_global_load_plan(
+    planner: LoadPlanner, storage_reader: StorageReader
+) -> bool:
+    return bool(
+        getattr(planner, "_requires_global_plan", True)
+        or "create_global_plan" in getattr(planner, "__dict__", {})
+        or getattr(storage_reader, "_requires_global_plan", True)
+        or "prepare_global_plan" in getattr(storage_reader, "__dict__", {})
+    )
+
+
 def _load_state_dict(
     state_dict: dict[str, Any],
     storage_reader: StorageReader,
@@ -292,7 +303,10 @@ def _load_state_dict(
 
     central_plan: LoadPlan | None = None
     if use_collectives:
-        central_plan = distW.reduce_scatter("plan", local_step, global_step)
+        if _needs_global_load_plan(planner, storage_reader):
+            central_plan = distW.reduce_scatter("plan", local_step, global_step)
+        else:
+            central_plan = distW.all_execute("plan", local_step)
     else:
         local_plan: LoadPlan = local_step()
         global_plan: list[LoadPlan] = global_step([local_plan])
@@ -311,7 +325,7 @@ def _load_state_dict(
         return None
 
     if use_collectives:
-        _ = distW.all_gather("read", read_data)
+        distW.all_execute("read", read_data)
     else:
         read_data()
         distW.barrier()

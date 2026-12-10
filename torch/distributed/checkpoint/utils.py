@@ -1,11 +1,12 @@
 # mypy: allow-untyped-defs
 import cProfile
+import hashlib
 import inspect
 import io
 import itertools
 import os
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from functools import wraps
 from pstats import Stats
@@ -15,6 +16,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed._shard.sharded_tensor.shard import Shard
+from torch.distributed.distributed_c10d import _get_object_coll_device
 
 from .api import (
     _is_wrapped_exception,
@@ -52,6 +54,32 @@ def _all_gather_keys(
     return set(itertools.chain.from_iterable(gathered_keys))
 
 
+def _keys_digest_tensor(keys: Iterable[Any], device: str) -> torch.Tensor:
+    """Encode a 5-lane int64 digest ``[non_str_flag, d0, d1, d2, d3]`` for keys.
+
+    When all keys are ``str``, ``non_str_flag`` is ``0`` and ``d0..d3`` hold the
+    length-prefixed SHA-256 digest of the sorted keys. Otherwise ``non_str_flag``
+    is ``1`` so every rank falls back collectively to ``_all_gather_keys``.
+    """
+    key_list = list(keys)
+    if not all(isinstance(k, str) for k in key_list):
+        return torch.tensor([1, 0, 0, 0, 0], dtype=torch.int64, device=device)
+    h = hashlib.sha256()
+    for key in sorted(key_list):
+        encoded = key.encode("utf-8")
+        h.update(len(encoded).to_bytes(8, "little"))
+        h.update(encoded)
+    digest = h.digest()
+    lanes = [
+        0,
+        *(
+            int.from_bytes(digest[i : i + 8], "little", signed=True)
+            for i in range(0, 32, 8)
+        ),
+    ]
+    return torch.tensor(lanes, dtype=torch.int64, device=device)
+
+
 def _assert_same_keys(
     state_dict: dict[str, Any], process_group: dist.ProcessGroup | None = None
 ) -> None:
@@ -62,6 +90,15 @@ def _assert_same_keys(
     """
 
     if dist.get_world_size(process_group) == 1:
+        return
+
+    coll_device = _get_object_coll_device(process_group)
+    digest = _keys_digest_tensor(state_dict.keys(), coll_device)
+    min_digest = digest.clone()
+    max_digest = digest.clone()
+    dist.all_reduce(min_digest, op=dist.ReduceOp.MIN, group=process_group)
+    dist.all_reduce(max_digest, op=dist.ReduceOp.MAX, group=process_group)
+    if max_digest[0].item() == 0 and torch.equal(min_digest, max_digest):
         return
 
     all_keys = _all_gather_keys(state_dict, process_group)
@@ -264,6 +301,45 @@ class _DistWrapper:
             raise final_result
         # pyrefly: ignore [redundant-cast]
         return cast(R, final_result)
+
+    def _any_rank_failed(self, local_failed: bool) -> bool:
+        """Check via a 1-element int64 all_reduce whether any rank failed."""
+        if not self.use_dist or self.get_world_size() == 1:
+            return local_failed
+        coll_device = _get_object_coll_device(self.group)
+        flag = torch.tensor(
+            [1 if local_failed else 0], dtype=torch.int64, device=coll_device
+        )
+        dist.all_reduce(flag, op=dist.ReduceOp.SUM, group=self.group)
+        return bool(flag.item() > 0)
+
+    def all_execute(
+        self,
+        step: str,
+        map_fun: Callable[[], T],
+    ) -> T:
+        """
+        Execute ``map_fun`` on every rank and synchronize exceptions without
+        exchanging return values across ranks.
+
+        On the happy path (zero failures), only a single 1-element int64
+        ``all_reduce`` is performed (O(1) bytes per rank, zero pickling).
+        If any rank raises, falls back to ``all_gather_object`` of the wrapped
+        exceptions so every rank raises the same ``CheckpointException``.
+        """
+        local_result: T | None = None
+        local_err: WRAPPED_EXCEPTION | None = None
+        try:
+            local_result = map_fun()
+        except BaseException as e:
+            local_err = _wrap_exception(e)
+
+        if self._any_rank_failed(local_err is not None):
+            all_errors = self.all_gather_object(local_err)
+            node_failures = _get_failure_dict(all_errors)
+            raise CheckpointException(step, node_failures)
+
+        return cast(T, local_result)
 
     def all_gather(
         self,

@@ -378,6 +378,7 @@ class LoadPlanner:
     """
 
     supports_batched_resolve: bool = False
+    _requires_global_plan: bool = True
 
     @abc.abstractmethod
     def set_up_planner(
