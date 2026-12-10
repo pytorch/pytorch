@@ -3205,14 +3205,29 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     return _xpu_descriptor_operands_compatible(matrices)
 
 
-def use_host_side_tma(kernel_inputs: KernelInputs | None = None) -> bool:
+def use_host_side_tma(
+    kernel_inputs: KernelInputs | None = None, clc: bool = False
+) -> bool:
     """Whether the Blackwell persistent GEMM templates should take host-side TMA
-    descriptors: config.triton.enable_host_side_tma, or a graph compiled for CUDA
-    graphs with config.triton.host_side_tma_with_cudagraphs (descriptors are
-    baked into the captured kernel params, so replay pays no host cost)."""
+    descriptors: config.triton.enable_host_side_tma; a CLC-scheduled config
+    (clc) with config.triton.host_side_tma_with_clc in the Python wrapper (the
+    static launcher caches the descriptors, while device-side ones need
+    per-tile scratch on every launch); or a graph compiled for CUDA graphs with
+    config.triton.host_side_tma_with_cudagraphs (descriptors are baked into the
+    captured kernel params, so replay pays no host cost)."""
     from .virtualized import V
 
     if config.triton.enable_host_side_tma:
+        return True
+    if (
+        clc
+        and config.triton.host_side_tma_with_clc
+        # The C++ wrapper encodes the descriptors on every launch, and the FX
+        # wrapper's Triton HOP only carries from_tensor descriptors.
+        and not getattr(V.graph, "cpp_wrapper", False)
+        and not getattr(V.graph, "aot_mode", False)
+        and not config.fx_wrapper
+    ):
         return True
     if not (
         config.triton.host_side_tma_with_cudagraphs
