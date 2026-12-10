@@ -28,12 +28,16 @@ from torch.testing._internal.common_cuda import (
     rocm_mx_swizzle,
 )
 from torch.testing._internal.common_device_type import (
+    Capability,
     instantiate_device_type_tests,
-    onlyCUDA,
     onlyOn,
     preserves_device_selection,
+    requires_capabilities,
+    skipCPUIf,
     skipCUDAIf,
+    skipIf,
     skipMPS,
+    skipMPSIf,
 )
 from torch.testing._internal.common_quantized import (
     ceil_div,
@@ -42,6 +46,7 @@ from torch.testing._internal.common_quantized import (
 )
 from torch.testing._internal.common_utils import (
     decorateIf,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     random_matrix_with_scaled_reduction_dim,
@@ -54,9 +59,10 @@ from torch.testing._internal.inductor_utils import (
     _quantize_rowwise,
     _quantize_tensorwise,
     _to_fp8_saturated,
-    GPU_TYPE,
     HAS_CPU,
     HAS_CUDA_AND_TRITON,
+    HAS_TRITON,
+    is_big_gpu,
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._triton import has_triton_tma_device
@@ -181,61 +187,10 @@ def _simulate_float8_e4m3fn_uint8_storage():
         yield
 
 
-class TestFP8Types(TestCase):
+class TestFP8TypesAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     setUp = preserves_device_selection(TestCase.setUp)
     setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
-
-    @onlyCUDA
-    @skipIfRocm
-    @config.patch({"force_disable_caches": True})
-    @unittest.skip(
-        "Disabled due to CI failures; see "
-        "https://github.com/pytorch/pytorch/issues/189560"
-    )
-    def test_float8_e4m3fn_uint8_decode_codegen(self, device):
-        from torch._inductor.graph import GraphLowering
-
-        def fn(t):
-            return t.float()
-
-        bits = torch.arange(256, device=device, dtype=torch.uint8)
-        t = bits.view(torch.float8_e4m3fn)
-        expected = fn(t)
-        source_codes = []
-
-        def save_output_code(code):
-            source_codes.append(code)
-
-        with (
-            _simulate_float8_e4m3fn_uint8_storage(),
-            mock.patch.object(GraphLowering, "save_output_code", save_output_code),
-        ):
-            torch._dynamo.reset()
-            actual = torch.compile(fn, fullgraph=True)(t)
-
-        self.assertEqual(actual.view(torch.uint32), expected.view(torch.uint32))
-        self.assertEqual(torch.signbit(actual), torch.signbit(expected))
-
-        self.assertTrue(source_codes)
-        code = "\n".join(source_codes)
-        self.assertIn("'in_ptr0': '*u8'", code)
-        self.assertIn("triton_helpers.fp8e4m3fn_to_float32", code)
-        self.assertNotIn("'in_ptr0': '*fp8e4nv'", code)
-
-    @onlyCUDA
-    @config.patch({"force_disable_caches": True})
-    def test_float8_e4m3fn_uint8_storage_arithmetic_falls_back(self, device):
-        bits = torch.arange(256, device=device, dtype=torch.uint8)
-        t = bits.view(torch.float8_e4m3fn)
-
-        def fn(x):
-            return x == x
-
-        with _simulate_float8_e4m3fn_uint8_storage():
-            torch._dynamo.reset()
-            actual = torch.compile(fn, fullgraph=True)(t)
-        expected = fn(t)
-        self.assertEqual(actual, expected)
 
     @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("float8_dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
@@ -326,34 +281,7 @@ class TestFP8Types(TestCase):
         torch.testing.assert_close(y0_fp8, x, rtol=5e-1, atol=5e-1)
         torch.testing.assert_close(y1_fp8, x, rtol=5e-1, atol=5e-1)
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "Requires CUDA + Triton")
-    @skipIfRocm
-    @onlyCUDA
-    def test_cuda_fp8_cast_fallback_for_unsupported_triton_dtype(self, device):
-        def fp8_cast(x, dtype):
-            return x.to(dtype=dtype)
-
-        fp8_dtypes = [torch.float8_e4m3fnuz, torch.float8_e5m2fnuz]
-        if not utils.is_triton_fp8_dtype_supported(torch.float8_e4m3fn, device):
-            fp8_dtypes.append(torch.float8_e4m3fn)
-
-        x = torch.tensor(
-            [-32.0, -16.0, -1.0, -0.25, 0.0, 0.25, 1.0, 16.0],
-            device=device,
-            dtype=torch.float32,
-        )
-        compiled_fp8_cast = torch.compile(fp8_cast, backend="inductor", fullgraph=True)
-
-        for fp8_dtype in fp8_dtypes:
-            torch._dynamo.reset()
-            expected = fp8_cast(x, fp8_dtype)
-            actual, code = run_and_get_code(compiled_fp8_cast, x, fp8_dtype)
-
-            self.assertEqual(actual.dtype, fp8_dtype)
-            torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
-            self.assertNotIn(utils.triton_type(fp8_dtype), "\n".join(code))
-
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize(
         "src_dtype",
         (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64),
@@ -381,34 +309,7 @@ class TestFP8Types(TestCase):
         self.assertEqual(actual.dtype, dst_dtype)
         torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
 
-    @onlyCUDA
-    @skipCUDAIf(not torch.version.hip, "fnuz fp8 Triton types are only used on ROCm")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @parametrize(
-        "src_dtype",
-        (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64),
-    )
-    @parametrize("dst_dtype", (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz))
-    def test_int_to_float8_fnuz_cast(
-        self, src_dtype: torch.dtype, dst_dtype: torch.dtype, device: torch.device
-    ):
-        def fp8_cast(x):
-            return x.to(dtype=dst_dtype)
-
-        if src_dtype == torch.bool:
-            x = torch.tensor([False, True, False, True], device=device)
-        elif src_dtype == torch.uint8:
-            x = torch.tensor([0, 1, 2, 16], dtype=src_dtype, device=device)
-        else:
-            x = torch.tensor([-16, -2, 0, 16], dtype=src_dtype, device=device)
-
-        expected = fp8_cast(x)
-        actual = torch.compile(fp8_cast, backend="inductor", fullgraph=True)(x)
-
-        self.assertEqual(actual.dtype, dst_dtype)
-        torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
-
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @skipMPS
     def test_bad_cast(self, device):
         def fp8_cast(x, dtype):
@@ -417,7 +318,7 @@ class TestFP8Types(TestCase):
         compiled_fp8_cast = torch.compile(fp8_cast, backend="inductor", dynamic=True)
         x_shape = (16, 16, 16)
 
-        if "cuda" in device or "xpu" in device:
+        if torch.device(device).type in ("cuda", "xpu"):
             with self.assertRaisesRegex(
                 torch._dynamo.exc.BackendCompilerFailed,
                 "Conversions between float8_e5m2 and float8_e4m3fn is not supported!",
@@ -576,8 +477,9 @@ class TestFP8Types(TestCase):
             amax_buffer_compiled, amax_buffer, rtol=1e-2, atol=1e-2
         )
 
-    @onlyOn(("cuda", "xpu"))
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipCPUIf(True, "benchmark test requires GPU")
+    @skipMPSIf(True, "benchmark test requires GPU")
+    @skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("float8_dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
     @parametrize("shape", ("4,2048,4096",))
     @parametrize("keepdim", (False, True))
@@ -586,8 +488,9 @@ class TestFP8Types(TestCase):
         float8_dtype: torch.dtype,
         shape: str,
         keepdim: bool,
+        device,
     ):
-        float8_dtype = _fix_fp8_dtype_for_rocm(float8_dtype, device=GPU_TYPE)
+        float8_dtype = _fix_fp8_dtype_for_rocm(float8_dtype, device=device)
         shape = [int(dim) for dim in shape.split(",")]
         batch_size, sequence_length, hidden_size = shape
 
@@ -618,11 +521,11 @@ class TestFP8Types(TestCase):
         compiled_ln_fp8_quant = torch.compile(ln_fp8, backend="inductor")
 
         x_shape = (batch_size, sequence_length, hidden_size)
-        x = torch.rand(*x_shape, device=GPU_TYPE, dtype=torch.half)
-        scale = torch.tensor(0.2, device=GPU_TYPE, dtype=torch.float)
+        x = torch.rand(*x_shape, device=device, dtype=torch.half)
+        scale = torch.tensor(0.2, device=device, dtype=torch.float)
 
-        amax_buffer_compiled = torch.zeros((1), device=GPU_TYPE, dtype=torch.half)
-        amax_buffer = torch.zeros((1), device=GPU_TYPE, dtype=torch.half)
+        amax_buffer_compiled = torch.zeros((1), device=device, dtype=torch.half)
+        amax_buffer = torch.zeros((1), device=device, dtype=torch.half)
         _ = compiled_ln_fp8_quant(x, scale, amax_buffer_compiled)
         compiled_latency = utils.do_bench_using_profiling(
             functools.partial(compiled_ln_fp8_quant, x, scale, amax_buffer_compiled)
@@ -641,8 +544,8 @@ class TestFP8Types(TestCase):
             f"LN only Inductor: {ln_latency}ms."
         )
 
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cuda", "xpu", "cpu"])
+    @requires_capabilities(Capability.dtype.fp8)
+    @skipMPSIf(True, "not supported on mps")
     def test_scaled_mm_pdl_handles_none_bias(self, device):
         dtype_float8 = _fix_fp8_dtype_for_rocm(torch.float8_e4m3fn, device)
         M, K, N = 32, 64, 32
@@ -672,6 +575,114 @@ class TestFP8Types(TestCase):
             actual = compiled(a, b, scale_a, scale_b, scale_r)
 
         self.assertEqual(expected, actual, rtol=5e-2, atol=0.07)
+
+
+class TestFP8TypesCuda(TestCase):
+    hw_classification = HardwareClassification.CUDA
+    setUp = preserves_device_selection(TestCase.setUp)
+    setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
+
+    @skipIfRocm
+    @config.patch({"force_disable_caches": True})
+    @unittest.skip(
+        "Disabled due to CI failures; see "
+        "https://github.com/pytorch/pytorch/issues/189560"
+    )
+    def test_float8_e4m3fn_uint8_decode_codegen(self, device):
+        from torch._inductor.graph import GraphLowering
+
+        def fn(t):
+            return t.float()
+
+        bits = torch.arange(256, device=device, dtype=torch.uint8)
+        t = bits.view(torch.float8_e4m3fn)
+        expected = fn(t)
+        source_codes = []
+
+        def save_output_code(code):
+            source_codes.append(code)
+
+        with (
+            _simulate_float8_e4m3fn_uint8_storage(),
+            mock.patch.object(GraphLowering, "save_output_code", save_output_code),
+        ):
+            torch._dynamo.reset()
+            actual = torch.compile(fn, fullgraph=True)(t)
+
+        self.assertEqual(actual.view(torch.uint32), expected.view(torch.uint32))
+        self.assertEqual(torch.signbit(actual), torch.signbit(expected))
+
+        self.assertTrue(source_codes)
+        code = "\n".join(source_codes)
+        self.assertIn("'in_ptr0': '*u8'", code)
+        self.assertIn("triton_helpers.fp8e4m3fn_to_float32", code)
+        self.assertNotIn("'in_ptr0': '*fp8e4nv'", code)
+
+    @config.patch({"force_disable_caches": True})
+    def test_float8_e4m3fn_uint8_storage_arithmetic_falls_back(self, device):
+        bits = torch.arange(256, device=device, dtype=torch.uint8)
+        t = bits.view(torch.float8_e4m3fn)
+
+        def fn(x):
+            return x == x
+
+        with _simulate_float8_e4m3fn_uint8_storage():
+            torch._dynamo.reset()
+            actual = torch.compile(fn, fullgraph=True)(t)
+        expected = fn(t)
+        self.assertEqual(actual, expected)
+
+    @skipIf(not HAS_TRITON, "requires triton")
+    @skipIfRocm
+    def test_cuda_fp8_cast_fallback_for_unsupported_triton_dtype(self, device):
+        def fp8_cast(x, dtype):
+            return x.to(dtype=dtype)
+
+        fp8_dtypes = [torch.float8_e4m3fnuz, torch.float8_e5m2fnuz]
+        if not utils.is_triton_fp8_dtype_supported(torch.float8_e4m3fn, device):
+            fp8_dtypes.append(torch.float8_e4m3fn)
+
+        x = torch.tensor(
+            [-32.0, -16.0, -1.0, -0.25, 0.0, 0.25, 1.0, 16.0],
+            device=device,
+            dtype=torch.float32,
+        )
+        compiled_fp8_cast = torch.compile(fp8_cast, backend="inductor", fullgraph=True)
+
+        for fp8_dtype in fp8_dtypes:
+            torch._dynamo.reset()
+            expected = fp8_cast(x, fp8_dtype)
+            actual, code = run_and_get_code(compiled_fp8_cast, x, fp8_dtype)
+
+            self.assertEqual(actual.dtype, fp8_dtype)
+            torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
+            self.assertNotIn(utils.triton_type(fp8_dtype), "\n".join(code))
+
+    @skipCUDAIf(not torch.version.hip, "fnuz fp8 Triton types are only used on ROCm")
+    @requires_capabilities(Capability.dtype.fp8)
+    @parametrize(
+        "src_dtype",
+        (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64),
+    )
+    @parametrize("dst_dtype", (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz))
+    def test_int_to_float8_fnuz_cast(
+        self, src_dtype: torch.dtype, dst_dtype: torch.dtype, device: torch.device
+    ):
+        def fp8_cast(x):
+            return x.to(dtype=dst_dtype)
+
+        if src_dtype == torch.bool:
+            x = torch.tensor([False, True, False, True], device=device)
+        elif src_dtype == torch.uint8:
+            x = torch.tensor([0, 1, 2, 16], dtype=src_dtype, device=device)
+        else:
+            x = torch.tensor([-16, -2, 0, 16], dtype=src_dtype, device=device)
+
+        expected = fp8_cast(x)
+        actual = torch.compile(fp8_cast, backend="inductor", fullgraph=True)(x)
+
+        self.assertEqual(actual.dtype, dst_dtype)
+        torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
 
 
 class TestScaledMMNativeChoice(TestCase):
@@ -947,205 +958,6 @@ instantiate_parametrized_tests(TestScaledMMLayoutConstraint)
 class TestFP8Lowering(TestCase):
     setUp = preserves_device_selection(TestCase.setUp)
     setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
-
-    @onlyCUDA
-    @skipIfRocm
-    @unittest.skipIf(not has_triton_tma_device(), "Requires device-side TMA")
-    @parametrize("scale_side", ["a", "b"])
-    @parametrize("native_layout", [False, True])
-    @parametrize("scale_producer", [False, True])
-    @config.patch(
-        {
-            "max_autotune": True,
-            "max_autotune_gemm_backends": "TRITON",
-            "max_autotune_gemm_min_sms": 0,
-            "triton.enable_persistent_tma_matmul": True,
-            "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma_main_loop_scaling",
-            "test_configs.max_mm_configs": 1,
-            "force_disable_caches": True,
-        }
-    )
-    def test_deepseek_v2_square_scale_orientation(
-        self, device, scale_side, native_layout, scale_producer
-    ):
-        m, n, k = (512, 80, 512) if scale_side == "a" else (80, 512, 512)
-        a = (torch.randint(-4, 5, (m, k), device=device).float() / 8).to(
-            torch.float8_e4m3fn
-        )
-        b = (torch.randint(-4, 5, (n, k), device=device).float() / 8).to(
-            torch.float8_e4m3fn
-        )
-        square = torch.arange(1, 17, device=device, dtype=torch.float32).reshape(4, 4)
-        other = torch.randint(1, 5, (80, 4), device=device).float()
-        other = _prepare_blockwise_scale(other, 1, 128)
-        sa, sb = (square, other) if scale_side == "a" else (other, square)
-        sa_expanded = sa.double().repeat_interleave(128, 1)
-        sb_expanded = sb.double().repeat_interleave(128, 1)
-        if scale_side == "a":
-            sa_expanded = sa_expanded.repeat_interleave(128, 0)
-            ra, rb = ScalingType.BlockWise128x128, ScalingType.BlockWise1x128
-        else:
-            sb_expanded = sb_expanded.repeat_interleave(128, 0)
-            ra, rb = ScalingType.BlockWise1x128, ScalingType.BlockWise128x128
-        # Dyadic inputs keep FP32 accumulation exact against this FP64 reference.
-        reference = (a.double() * sa_expanded) @ (b.double() * sb_expanded).t()
-        if scale_producer:
-            reference *= 6
-        square = square.t() if native_layout else square
-        sa, sb = (square, other) if scale_side == "a" else (other, square)
-
-        def fn(a, b, sa, sb):
-            if scale_producer:
-                sa, sb = sa * 2, sb * 3
-            return scaled_mm(a, b, sa, ra, sb, rb, output_dtype=torch.float32)
-
-        actual, code = run_and_get_code(
-            torch.compile(fn, fullgraph=True), a, b.t(), sa, sb
-        )
-        self.assertEqual(actual.double(), reference, atol=0, rtol=0)
-        self.assertIn("def blockwise128x128_scaling", code[0])
-
-    @onlyCUDA
-    @skipIfRocm
-    @unittest.skipIf(not has_triton_tma_device(), "Requires device-side TMA")
-    @parametrize(
-        "scale_a_size,scale_b_size",
-        [((11, 3), (128, 10)), ((384, 10), (128, 10)), ((12, 3), (10, 128))],
-    )
-    @config.patch(
-        {
-            "max_autotune": True,
-            "max_autotune_gemm_backends": "TRITON",
-            "max_autotune_gemm_min_sms": 0,
-            "triton.enable_persistent_tma_matmul": True,
-        }
-    )
-    def test_deepseek_v2_invalid_scale_extents(
-        self, device, scale_a_size, scale_b_size
-    ):
-        a = torch.empty(384, 1280, device=device, dtype=torch.float8_e4m3fn)
-        b = torch.empty(128, 1280, device=device, dtype=torch.float8_e4m3fn).t()
-        sa = torch.empty(scale_a_size, device=device)
-        sb = torch.empty(scale_b_size, device=device)
-
-        def fn(a, b, sa, sb):
-            return scaled_mm(
-                a,
-                b,
-                sa,
-                ScalingType.BlockWise128x128,
-                sb,
-                ScalingType.BlockWise1x128,
-                output_dtype=torch.float32,
-            )
-
-        with self.assertRaisesRegex(RuntimeError, "DeepSeek scale|expect_true"):
-            torch.compile(fn, fullgraph=True, dynamic=False)(a, b, sa, sb)
-
-    @onlyCUDA
-    @skipIfRocm
-    @unittest.skipIf(not has_triton_tma_device(), "Requires device-side TMA")
-    @parametrize("use_out", [False, True])
-    @config.patch(
-        {
-            "max_autotune": True,
-            "max_autotune_gemm_backends": "TRITON",
-            "max_autotune_gemm_min_sms": 0,
-            "triton.enable_persistent_tma_matmul": True,
-            "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma_main_loop_scaling",
-            "test_configs.max_mm_configs": 1,
-            "force_disable_caches": True,
-        }
-    )
-    def test_deepseek_v2_single_k_block(self, device, use_out):
-        m, n, k = 80, 112, 128
-        a = (torch.randint(-4, 5, (m, k), device=device).float() / 8).to(
-            torch.float8_e4m3fn
-        )
-        b = (torch.randint(-4, 5, (n, k), device=device).float() / 8).to(
-            torch.float8_e4m3fn
-        )
-        sa = torch.randint(1, 5, (m, 1), device=device).float()
-        sb = torch.full((1, 1), 3.0, device=device)
-        # Dyadic values keep FP32 accumulation exact against this FP64 reference.
-        reference = ((a.double() * sa.double()) @ (b.double() * sb.double()).t()) * 6
-        out = torch.empty(m, n, device=device, dtype=torch.float32)
-        op = (
-            torch.ops.aten._scaled_mm_v2.out
-            if use_out
-            else torch.ops.aten._scaled_mm_v2.default
-        )
-
-        def fn(a, b, sa, sb, out):
-            sa, sb = sa * 2, sb * 3
-            return op(
-                a,
-                b,
-                [sa],
-                [ScalingType.BlockWise1x128.value],
-                [0],
-                [sb],
-                [ScalingType.BlockWise128x128.value],
-                [0],
-                None,
-                torch.float32,
-                **({"out": out} if use_out else {}),
-            )
-
-        actual, code = run_and_get_code(
-            torch.compile(fn, fullgraph=True), a, b.t(), sa, sb, out
-        )
-        self.assertEqual(actual.double(), reference, atol=0, rtol=0)
-        if use_out:
-            self.assertIs(actual, out)
-        self.assertIn("def blockwise128x128_scaling", code[0])
-
-    @onlyCUDA
-    @skipIfRocm
-    @unittest.skipIf(not IS_SM90, "cuBLAS DeepSeek scaling requires SM90")
-    @unittest.skipIf(
-        _get_torch_cuda_version() < (12, 9),
-        "cuBLAS blockwise scaling added in CUDA 12.9",
-    )
-    @config.patch({"max_autotune": True, "max_autotune_gemm_backends": "ATEN"})
-    def test_deepseek_v2_aten_routing(self, device):
-        m, n, k = 384, 128, 1280
-        # Dyadic inputs and integer scales make this product exact in FP32.
-        a = (torch.randint(-4, 5, (m, k), device=device).float() / 8).to(
-            torch.float8_e4m3fn
-        )
-        b = (torch.randint(-4, 5, (n, k), device=device).float() / 8).to(
-            torch.float8_e4m3fn
-        )
-        sa = torch.randint(1, 5, (m // 128, k // 128), device=device).float()
-        sb = torch.randint(1, 5, (n, k // 128), device=device).float()
-        reference = (
-            a.double() * sa.double().repeat_interleave(128, 0).repeat_interleave(128, 1)
-        ) @ (b.double() * sb.double().repeat_interleave(128, 1)).t()
-        sa = _prepare_blockwise_scale(sa, 128, 128)
-        # V2 RHS scales are [N, K/128], unlike v1's [K/128, N].
-        sb = _prepare_blockwise_scale(sb, 1, 128)
-
-        def fn(a, b, sa, sb):
-            return scaled_mm(
-                a,
-                b,
-                sa,
-                ScalingType.BlockWise128x128,
-                sb,
-                ScalingType.BlockWise1x128,
-                output_dtype=torch.float32,
-            )
-
-        expected = fn(a, b.t(), sa, sb)
-        actual, code = run_and_get_code(
-            torch.compile(fn, fullgraph=True), a, b.t(), sa, sb
-        )
-        self.assertEqual(actual, expected, atol=0, rtol=0)
-        self.assertEqual(actual.double(), reference, atol=0, rtol=0)
-        FileCheck().check("torch.ops.aten._scaled_mm_v2.default(").check_not(
-            "extern_kernels._scaled_mm("
-        ).run(code[0])
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @onlyOn(["cpu", "cuda", "xpu"])
@@ -1524,7 +1336,8 @@ class TestFP8Lowering(TestCase):
     @skipIfXpu(msg="torch-xpu-ops/issues/4852")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @unittest.skipIf(
-        not has_triton_tma_device(), "Need device-side TMA support in Triton"
+        not has_triton_tma_device() or not is_big_gpu(),
+        "Need device-side TMA support in Triton and max-autotune",
     )
     @parametrize("dtype", (torch.bfloat16, torch.float32))
     @parametrize("shape", ("16,32,32", "1024,1024,512"))
@@ -1580,7 +1393,6 @@ class TestFP8Lowering(TestCase):
                 "triton.enable_persistent_tma_matmul": True,
                 "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
                 "max_autotune_gemm_backends": "TRITON",
-                "max_autotune_gemm_min_sms": 0,
                 "max_autotune": True,
             }
         ):
@@ -1685,7 +1497,8 @@ class TestFP8Lowering(TestCase):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @unittest.skipIf(
-        not has_triton_tma_device(), "Need device-side TMA support in Triton"
+        not has_triton_tma_device() or not is_big_gpu(),
+        "Need device-side TMA support in Triton and max-autotune",
     )
     @onlyOn(("cuda", "xpu"))
     @skipIfXpu(msg="torch-xpu-ops/issues/4852")
@@ -1742,7 +1555,6 @@ class TestFP8Lowering(TestCase):
                 "triton.enable_persistent_tma_matmul": True,
                 "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
                 "max_autotune_gemm_backends": "TRITON",
-                "max_autotune_gemm_min_sms": 0,
                 "max_autotune": True,
             }
         ):
@@ -1922,89 +1734,6 @@ class TestFP8Lowering(TestCase):
         if not use_fast_accum:
             self.assertEqual(y_eager.dtype, dtype)
             torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.05)
-
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyCUDA
-    @unittest.skipIf(
-        torch.version.hip is not None
-        or (torch.cuda.is_available() and torch.cuda.get_device_capability() < (9, 0)),
-        "main loop scaling template is registered for CUDA CC 9.0+ only",
-    )
-    @parametrize(
-        "shape",
-        (
-            (256, 256, 256),  # ceil(K/128) == ceil(N/128): scale_b is square
-            (256, 256, 640),  # ceil(K/128) % 4 != 0 and not square
-            (1024, 512, 1024),
-        ),
-    )
-    @parametrize(
-        "scaling_block_sizes",
-        ((1, 128, 128, 128), (1, 128, 1, 128), (128, 128, 1, 128)),
-    )
-    def test_scaled_mm_v1_blockwise(
-        self,
-        shape: tuple[int, int, int],
-        scaling_block_sizes: tuple[int, int, int, int],
-        device,
-    ):
-        # torch._scaled_mm takes scale_b in the transposed, unpadded layout, which
-        # the Triton template has to convert. Checked against a dequantized fp32
-        # matmul rather than against eager: ATen accepts a scale_b whose row stride
-        # is ceil(K/128) floats, but cuBLAS needs that stride 16-byte aligned, so
-        # eager returns garbage whenever ceil(K/128) % 4 != 0.
-        M, N, K = shape
-        am, ak, bn, bk = scaling_block_sizes
-        dtype_float8 = torch.float8_e4m3fn
-
-        x = torch.randn(M, K, dtype=torch.bfloat16, device=device)
-        w = torch.randn(N, K, dtype=torch.bfloat16, device=device)
-        # Give each scale block a distinct magnitude. With uniform input every
-        # block's amax is nearly equal, so a transposed scale read is invisible.
-        for i in range((N + bn - 1) // bn):
-            for j in range((K + bk - 1) // bk):
-                w[i * bn : (i + 1) * bn, j * bk : (j + 1) * bk] *= 2.0 ** (
-                    (i + 2 * j) % 7
-                )
-
-        x_fp8, x_scale = _quantize_blockwise(x, dtype_float8, am, ak)
-        w_fp8, w_scale = _quantize_blockwise(w, dtype_float8, bn, bk)
-
-        def expand(scale, rows, cols, outer, inner):
-            return (
-                scale.float()
-                .repeat_interleave(outer, 0)[:rows]
-                .repeat_interleave(inner, 1)[:, :cols]
-            )
-
-        ref = (x_fp8.float() * expand(x_scale, M, K, am, ak)) @ (
-            w_fp8.float() * expand(w_scale, N, K, bn, bk)
-        ).t()
-
-        # v1 layouts: scale_a outer-dim-major, scale_b the transpose of scale_w.
-        x_scale_v1 = x_scale.t().contiguous().t() if (am, ak) == (1, 128) else x_scale
-        w_scale_v1 = w_scale.t().contiguous() if (bn, bk) == (1, 128) else w_scale.t()
-
-        def linear(x_fp8, w_t_fp8, x_scale, w_scale):
-            return torch._scaled_mm(
-                x_fp8, w_t_fp8, x_scale, w_scale, out_dtype=torch.float32
-            )
-
-        with config.patch(
-            {
-                "triton.enable_persistent_tma_matmul": True,
-                "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
-                "max_autotune_gemm_backends": "TRITON",
-                "max_autotune_gemm_min_sms": 0,
-                "max_autotune": True,
-            }
-        ):
-            y_compiled = torch.compile(linear, backend="inductor", mode="max-autotune")(
-                x_fp8, w_fp8.t(), x_scale_v1, w_scale_v1
-            )
-
-        rel = ((y_compiled - ref).abs().sum() / ref.abs().sum()).item()
-        self.assertLess(rel, 1e-3, f"relative error {rel} against fp32 reference")
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @onlyOn(["cuda", "xpu", "cpu"])
@@ -2492,83 +2221,6 @@ class TestFP8Lowering(TestCase):
         )
         self.assertEqual(out_no_swizzle, out_explicit)
 
-    @onlyCUDA
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, "Not supported on non B200")
-    @parametrize("strided_scales", [False, True])
-    def test_scaled_mm_v2_swizzle_compile(self, device, strided_scales):
-        """Swizzled scales are not supported by any inductor template; the
-        lowering must fall back to the ATen kernel instead of failing compile.
-        gfx950 requests SWIZZLE_32_8. gfx1250 requests SWIZZLE_128."""
-        from torch.nn.functional import SwizzleType
-
-        # SWIZZLE_32_4_4 has no ROCm scale mode. Older ROCm and other archs stay skipped.
-        use_32_8 = rocm_mx_swizzle(torch.float8_e4m3fn)
-        if torch.version.hip and not use_32_8:
-            raise unittest.SkipTest(
-                "MX FP8 block swizzle requires gfx950 or gfx1250 and ROCm 7.14"
-            )
-        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
-            swizzle = SwizzleType.SWIZZLE_128
-        elif use_32_8:
-            swizzle = SwizzleType.SWIZZLE_32_8
-        else:
-            swizzle = SwizzleType.SWIZZLE_32_4_4
-
-        M, K, N = 128, 128, 128
-        BLOCK_SIZE = 32
-        A = torch.randn(M, K, device=device).to(torch.float8_e4m3fn)
-        B = torch.randn(N, K, device=device).to(torch.float8_e4m3fn)
-        A_scale = (2.0 ** torch.randint(-2, 3, (M, K // BLOCK_SIZE), device=device)).to(
-            torch.float8_e8m0fnu
-        )
-        B_scale = (2.0 ** torch.randint(-2, 3, (N, K // BLOCK_SIZE), device=device)).to(
-            torch.float8_e8m0fnu
-        )
-        reference = (A.double() * A_scale.double().repeat_interleave(BLOCK_SIZE, 1)) @ (
-            B.double() * B_scale.double().repeat_interleave(BLOCK_SIZE, 1)
-        ).t()
-        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
-            A_scale = to_mx_swizzled_gfx1250(A_scale)
-            B_scale = to_mx_swizzled_gfx1250(B_scale)
-        else:
-            A_scale = to_blocked(A_scale, swizzle_32_8=use_32_8)
-            B_scale = to_blocked(B_scale, swizzle_32_8=use_32_8)
-
-        def fn(A, B, A_scale, B_scale):
-            return scaled_mm(
-                A,
-                B.t(),
-                A_scale,
-                ScalingType.BlockWise1x32,
-                B_scale,
-                ScalingType.BlockWise1x32,
-                swizzle_a=swizzle,
-                swizzle_b=swizzle,
-                output_dtype=torch.bfloat16,
-            )
-
-        y_eager = fn(A, B, A_scale, B_scale)
-        if strided_scales:
-
-            def strided_copy(scale):
-                result = torch.empty_strided(
-                    scale.shape, (2,), dtype=scale.dtype, device=device
-                )
-                return result.copy_(scale)
-
-            A_scale, B_scale = strided_copy(A_scale), strided_copy(B_scale)
-        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
-        y_compiled, (code,) = run_and_get_code(compiled, A, B, A_scale, B_scale)
-        self.assertTrue(torch.isfinite(y_compiled).all())
-        eager_error = (y_eager.double() - reference).abs()
-        actual_error = (y_compiled.double() - reference).abs()
-        rounding = torch.finfo(torch.bfloat16).eps * reference.abs()
-        self.assertTrue(torch.all(actual_error <= eager_error + rounding + 1e-5))
-        # The swizzled path must use the ATen fallback, not a generated kernel
-        FileCheck().check("_scaled_mm_v2").run(code)
-        with self.assertRaisesRegex((ValueError, RuntimeError), "scale_a.*elements"):
-            compiled(A, B, A_scale[:-1], B_scale)
-
     @onlyOn(("cuda", "xpu"))
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, "Not supported on non B200")
     def test_mx_fp8_max_autotune(self, device):
@@ -2576,9 +2228,7 @@ class TestFP8Lowering(TestCase):
         # using a smaller K would size the MX 1x32 scales for fewer K-blocks
         # than the data has (XPU rejects this; CUDA only masks it via the
         # to_blocked() zero-padding below).
-        if torch.version.hip and evaluate_gfx_arch_within(
-            ["gfx1250", "gfx1250-strict"]
-        ):
+        if torch.version.hip and evaluate_gfx_arch_within(["gfx1250"]):
             raise unittest.SkipTest(
                 "gfx1250 MX scaling requires SWIZZLE_128, which v1 _scaled_mm cannot express"
             )
@@ -2707,6 +2357,365 @@ class TestFP8Lowering(TestCase):
                 bias,
             )
         self.assertTrue("Invalid scaling configuration." in str(cm.exception))
+
+
+class TestFP8LoweringCuda(TestCase):
+    hw_classification = HardwareClassification.CUDA
+    setUp = preserves_device_selection(TestCase.setUp)
+    setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
+
+    @skipIfRocm
+    @skipIf(not has_triton_tma_device(), "Requires device-side TMA")
+    @parametrize("scale_side", ["a", "b"])
+    @parametrize("native_layout", [False, True])
+    @parametrize("scale_producer", [False, True])
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "max_autotune_gemm_min_sms": 0,
+            "triton.enable_persistent_tma_matmul": True,
+            "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma_main_loop_scaling",
+            "test_configs.max_mm_configs": 1,
+            "force_disable_caches": True,
+        }
+    )
+    def test_deepseek_v2_square_scale_orientation(
+        self, device, scale_side, native_layout, scale_producer
+    ):
+        m, n, k = (512, 80, 512) if scale_side == "a" else (80, 512, 512)
+        a = (torch.randint(-4, 5, (m, k), device=device).float() / 8).to(
+            torch.float8_e4m3fn
+        )
+        b = (torch.randint(-4, 5, (n, k), device=device).float() / 8).to(
+            torch.float8_e4m3fn
+        )
+        square = torch.arange(1, 17, device=device, dtype=torch.float32).reshape(4, 4)
+        other = torch.randint(1, 5, (80, 4), device=device).float()
+        other = _prepare_blockwise_scale(other, 1, 128)
+        sa, sb = (square, other) if scale_side == "a" else (other, square)
+        sa_expanded = sa.double().repeat_interleave(128, 1)
+        sb_expanded = sb.double().repeat_interleave(128, 1)
+        if scale_side == "a":
+            sa_expanded = sa_expanded.repeat_interleave(128, 0)
+            ra, rb = ScalingType.BlockWise128x128, ScalingType.BlockWise1x128
+        else:
+            sb_expanded = sb_expanded.repeat_interleave(128, 0)
+            ra, rb = ScalingType.BlockWise1x128, ScalingType.BlockWise128x128
+        # Dyadic inputs keep FP32 accumulation exact against this FP64 reference.
+        reference = (a.double() * sa_expanded) @ (b.double() * sb_expanded).t()
+        if scale_producer:
+            reference *= 6
+        square = square.t() if native_layout else square
+        sa, sb = (square, other) if scale_side == "a" else (other, square)
+
+        def fn(a, b, sa, sb):
+            if scale_producer:
+                sa, sb = sa * 2, sb * 3
+            return scaled_mm(a, b, sa, ra, sb, rb, output_dtype=torch.float32)
+
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), a, b.t(), sa, sb
+        )
+        self.assertEqual(actual.double(), reference, atol=0, rtol=0)
+        self.assertIn("def blockwise128x128_scaling", code[0])
+
+    @skipIfRocm
+    @skipIf(not has_triton_tma_device(), "Requires device-side TMA")
+    @parametrize(
+        "scale_a_size,scale_b_size",
+        [((11, 3), (128, 10)), ((384, 10), (128, 10)), ((12, 3), (10, 128))],
+    )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "max_autotune_gemm_min_sms": 0,
+            "triton.enable_persistent_tma_matmul": True,
+        }
+    )
+    def test_deepseek_v2_invalid_scale_extents(
+        self, device, scale_a_size, scale_b_size
+    ):
+        a = torch.empty(384, 1280, device=device, dtype=torch.float8_e4m3fn)
+        b = torch.empty(128, 1280, device=device, dtype=torch.float8_e4m3fn).t()
+        sa = torch.empty(scale_a_size, device=device)
+        sb = torch.empty(scale_b_size, device=device)
+
+        def fn(a, b, sa, sb):
+            return scaled_mm(
+                a,
+                b,
+                sa,
+                ScalingType.BlockWise128x128,
+                sb,
+                ScalingType.BlockWise1x128,
+                output_dtype=torch.float32,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "DeepSeek scale|expect_true"):
+            torch.compile(fn, fullgraph=True, dynamic=False)(a, b, sa, sb)
+
+    @skipIfRocm
+    @skipIf(not has_triton_tma_device(), "Requires device-side TMA")
+    @parametrize("use_out", [False, True])
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "max_autotune_gemm_min_sms": 0,
+            "triton.enable_persistent_tma_matmul": True,
+            "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma_main_loop_scaling",
+            "test_configs.max_mm_configs": 1,
+            "force_disable_caches": True,
+        }
+    )
+    def test_deepseek_v2_single_k_block(self, device, use_out):
+        m, n, k = 80, 112, 128
+        a = (torch.randint(-4, 5, (m, k), device=device).float() / 8).to(
+            torch.float8_e4m3fn
+        )
+        b = (torch.randint(-4, 5, (n, k), device=device).float() / 8).to(
+            torch.float8_e4m3fn
+        )
+        sa = torch.randint(1, 5, (m, 1), device=device).float()
+        sb = torch.full((1, 1), 3.0, device=device)
+        # Dyadic values keep FP32 accumulation exact against this FP64 reference.
+        reference = ((a.double() * sa.double()) @ (b.double() * sb.double()).t()) * 6
+        out = torch.empty(m, n, device=device, dtype=torch.float32)
+        op = (
+            torch.ops.aten._scaled_mm_v2.out
+            if use_out
+            else torch.ops.aten._scaled_mm_v2.default
+        )
+
+        def fn(a, b, sa, sb, out):
+            sa, sb = sa * 2, sb * 3
+            return op(
+                a,
+                b,
+                [sa],
+                [ScalingType.BlockWise1x128.value],
+                [0],
+                [sb],
+                [ScalingType.BlockWise128x128.value],
+                [0],
+                None,
+                torch.float32,
+                **({"out": out} if use_out else {}),
+            )
+
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), a, b.t(), sa, sb, out
+        )
+        self.assertEqual(actual.double(), reference, atol=0, rtol=0)
+        if use_out:
+            self.assertIs(actual, out)
+        self.assertIn("def blockwise128x128_scaling", code[0])
+
+    @skipIfRocm
+    @skipIf(not IS_SM90, "cuBLAS DeepSeek scaling requires SM90")
+    @skipIf(
+        _get_torch_cuda_version() < (12, 9),
+        "cuBLAS blockwise scaling added in CUDA 12.9",
+    )
+    @config.patch({"max_autotune": True, "max_autotune_gemm_backends": "ATEN"})
+    def test_deepseek_v2_aten_routing(self, device):
+        m, n, k = 384, 128, 1280
+        # Dyadic inputs and integer scales make this product exact in FP32.
+        a = (torch.randint(-4, 5, (m, k), device=device).float() / 8).to(
+            torch.float8_e4m3fn
+        )
+        b = (torch.randint(-4, 5, (n, k), device=device).float() / 8).to(
+            torch.float8_e4m3fn
+        )
+        sa = torch.randint(1, 5, (m // 128, k // 128), device=device).float()
+        sb = torch.randint(1, 5, (n, k // 128), device=device).float()
+        reference = (
+            a.double() * sa.double().repeat_interleave(128, 0).repeat_interleave(128, 1)
+        ) @ (b.double() * sb.double().repeat_interleave(128, 1)).t()
+        sa = _prepare_blockwise_scale(sa, 128, 128)
+        # V2 RHS scales are [N, K/128], unlike v1's [K/128, N].
+        sb = _prepare_blockwise_scale(sb, 1, 128)
+
+        def fn(a, b, sa, sb):
+            return scaled_mm(
+                a,
+                b,
+                sa,
+                ScalingType.BlockWise128x128,
+                sb,
+                ScalingType.BlockWise1x128,
+                output_dtype=torch.float32,
+            )
+
+        expected = fn(a, b.t(), sa, sb)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), a, b.t(), sa, sb
+        )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(actual.double(), reference, atol=0, rtol=0)
+        FileCheck().check("torch.ops.aten._scaled_mm_v2.default(").check_not(
+            "extern_kernels._scaled_mm("
+        ).run(code[0])
+
+    @requires_capabilities(Capability.dtype.fp8)
+    @skipIf(
+        torch.version.hip is not None
+        or (torch.cuda.is_available() and torch.cuda.get_device_capability() < (9, 0)),
+        "main loop scaling template is registered for CUDA CC 9.0+ only",
+    )
+    @parametrize(
+        "shape",
+        (
+            (256, 256, 256),  # ceil(K/128) == ceil(N/128): scale_b is square
+            (256, 256, 640),  # ceil(K/128) % 4 != 0 and not square
+            (1024, 512, 1024),
+        ),
+    )
+    @parametrize(
+        "scaling_block_sizes",
+        ((1, 128, 128, 128), (1, 128, 1, 128), (128, 128, 1, 128)),
+    )
+    def test_scaled_mm_v1_blockwise(
+        self,
+        shape: tuple[int, int, int],
+        scaling_block_sizes: tuple[int, int, int, int],
+        device,
+    ):
+        # torch._scaled_mm takes scale_b in the transposed, unpadded layout, which
+        # the Triton template has to convert. Checked against a dequantized fp32
+        # matmul rather than against eager: ATen accepts a scale_b whose row stride
+        # is ceil(K/128) floats, but cuBLAS needs that stride 16-byte aligned, so
+        # eager returns garbage whenever ceil(K/128) % 4 != 0.
+        M, N, K = shape
+        am, ak, bn, bk = scaling_block_sizes
+        dtype_float8 = torch.float8_e4m3fn
+
+        x = torch.randn(M, K, dtype=torch.bfloat16, device=device)
+        w = torch.randn(N, K, dtype=torch.bfloat16, device=device)
+        # Give each scale block a distinct magnitude. With uniform input every
+        # block's amax is nearly equal, so a transposed scale read is invisible.
+        for i in range((N + bn - 1) // bn):
+            for j in range((K + bk - 1) // bk):
+                w[i * bn : (i + 1) * bn, j * bk : (j + 1) * bk] *= 2.0 ** (
+                    (i + 2 * j) % 7
+                )
+
+        x_fp8, x_scale = _quantize_blockwise(x, dtype_float8, am, ak)
+        w_fp8, w_scale = _quantize_blockwise(w, dtype_float8, bn, bk)
+
+        def expand(scale, rows, cols, outer, inner):
+            return (
+                scale.float()
+                .repeat_interleave(outer, 0)[:rows]
+                .repeat_interleave(inner, 1)[:, :cols]
+            )
+
+        ref = (x_fp8.float() * expand(x_scale, M, K, am, ak)) @ (
+            w_fp8.float() * expand(w_scale, N, K, bn, bk)
+        ).t()
+
+        # v1 layouts: scale_a outer-dim-major, scale_b the transpose of scale_w.
+        x_scale_v1 = x_scale.t().contiguous().t() if (am, ak) == (1, 128) else x_scale
+        w_scale_v1 = w_scale.t().contiguous() if (bn, bk) == (1, 128) else w_scale.t()
+
+        def linear(x_fp8, w_t_fp8, x_scale, w_scale):
+            return torch._scaled_mm(
+                x_fp8, w_t_fp8, x_scale, w_scale, out_dtype=torch.float32
+            )
+
+        with config.patch(
+            {
+                "triton.enable_persistent_tma_matmul": True,
+                "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
+                "max_autotune_gemm_backends": "TRITON",
+                "max_autotune_gemm_min_sms": 0,
+                "max_autotune": True,
+            }
+        ):
+            y_compiled = torch.compile(linear, backend="inductor", mode="max-autotune")(
+                x_fp8, w_fp8.t(), x_scale_v1, w_scale_v1
+            )
+
+        rel = ((y_compiled - ref).abs().sum() / ref.abs().sum()).item()
+        self.assertLess(rel, 1e-3, f"relative error {rel} against fp32 reference")
+
+    @skipIf(not PLATFORM_SUPPORTS_MX_GEMM, "Not supported on non B200")
+    @parametrize("strided_scales", [False, True])
+    def test_scaled_mm_v2_swizzle_compile(self, device, strided_scales):
+        """Swizzled scales are not supported by any inductor template; the
+        lowering must fall back to the ATen kernel instead of failing compile.
+        gfx950 requests SWIZZLE_32_8. gfx1250 requests SWIZZLE_128."""
+        from torch.nn.functional import SwizzleType
+
+        # SWIZZLE_32_4_4 has no ROCm scale mode. Older ROCm and other archs stay skipped.
+        use_32_8 = rocm_mx_swizzle(torch.float8_e4m3fn)
+        if torch.version.hip and not use_32_8:
+            raise unittest.SkipTest(
+                "MX FP8 block swizzle requires gfx950 or gfx1250 and ROCm 7.14"
+            )
+        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
+            swizzle = SwizzleType.SWIZZLE_128
+        elif use_32_8:
+            swizzle = SwizzleType.SWIZZLE_32_8
+        else:
+            swizzle = SwizzleType.SWIZZLE_32_4_4
+
+        M, K, N = 128, 128, 128
+        BLOCK_SIZE = 32
+        A = torch.randn(M, K, device=device).to(torch.float8_e4m3fn)
+        B = torch.randn(N, K, device=device).to(torch.float8_e4m3fn)
+        A_scale = (2.0 ** torch.randint(-2, 3, (M, K // BLOCK_SIZE), device=device)).to(
+            torch.float8_e8m0fnu
+        )
+        B_scale = (2.0 ** torch.randint(-2, 3, (N, K // BLOCK_SIZE), device=device)).to(
+            torch.float8_e8m0fnu
+        )
+        reference = (A.double() * A_scale.double().repeat_interleave(BLOCK_SIZE, 1)) @ (
+            B.double() * B_scale.double().repeat_interleave(BLOCK_SIZE, 1)
+        ).t()
+        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
+            A_scale = to_mx_swizzled_gfx1250(A_scale)
+            B_scale = to_mx_swizzled_gfx1250(B_scale)
+        else:
+            A_scale = to_blocked(A_scale, swizzle_32_8=use_32_8)
+            B_scale = to_blocked(B_scale, swizzle_32_8=use_32_8)
+
+        def fn(A, B, A_scale, B_scale):
+            return scaled_mm(
+                A,
+                B.t(),
+                A_scale,
+                ScalingType.BlockWise1x32,
+                B_scale,
+                ScalingType.BlockWise1x32,
+                swizzle_a=swizzle,
+                swizzle_b=swizzle,
+                output_dtype=torch.bfloat16,
+            )
+
+        y_eager = fn(A, B, A_scale, B_scale)
+        if strided_scales:
+
+            def strided_copy(scale):
+                result = torch.empty_strided(
+                    scale.shape, (2,), dtype=scale.dtype, device=device
+                )
+                return result.copy_(scale)
+
+            A_scale, B_scale = strided_copy(A_scale), strided_copy(B_scale)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        y_compiled, (code,) = run_and_get_code(compiled, A, B, A_scale, B_scale)
+        self.assertTrue(torch.isfinite(y_compiled).all())
+        eager_error = (y_eager.double() - reference).abs()
+        actual_error = (y_compiled.double() - reference).abs()
+        rounding = torch.finfo(torch.bfloat16).eps * reference.abs()
+        self.assertTrue(torch.all(actual_error <= eager_error + rounding + 1e-5))
+        # The swizzled path must use the ATen fallback, not a generated kernel
+        FileCheck().check("_scaled_mm_v2").run(code)
+        with self.assertRaisesRegex((ValueError, RuntimeError), "scale_a.*elements"):
+            compiled(A, B, A_scale[:-1], B_scale)
 
 
 class TestE8M0ToFloat(TestCase):
@@ -2998,11 +3007,19 @@ class TestE8M0Log2PatternBitManip(TestCase):
         )
 
 
-instantiate_device_type_tests(TestFP8Types, globals(), allow_xpu=True, allow_mps=True)
+instantiate_device_type_tests(
+    TestFP8TypesAccelerator, globals(), allow_xpu=True, allow_mps=True
+)
+instantiate_device_type_tests(TestFP8TypesCuda, globals(), only_for="cuda")
 instantiate_device_type_tests(TestFP8Lowering, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
 
 
+instantiate_device_type_tests(TestFP8LoweringCuda, globals(), only_for="cuda")
+
+
 if __name__ == "__main__":
-    if HAS_CUDA_AND_TRITON or HAS_CPU:
+    from torch.utils._triton import has_triton
+
+    if HAS_CPU or has_triton():
         run_tests()
