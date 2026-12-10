@@ -195,6 +195,16 @@ at::Tensor prod_backward(
     at::Tensor result,
     int64_t dim,
     bool keepdim);
+at::Tensor prod_jvp(
+const at::Tensor& self_p,
+const at::Tensor& self_t,
+const at::Tensor& result);
+at::Tensor prod_jvp(
+const at::Tensor& self_p,
+const at::Tensor& self_t,
+const at::Tensor& result,
+    int64_t dim,
+    bool keepdim);
 at::Tensor solve_backward_A(
     const at::Tensor& grad,
     const at::Tensor& self,
