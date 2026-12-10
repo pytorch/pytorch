@@ -8556,10 +8556,10 @@ print(json.dumps({
         large = [s for s in saved["segments"] if s["segment_type"] == "large"]
         self.assertEqual(len(large), 2)
         self.assertEqual(len({s["expandable_segment_base"] for s in large}), 1)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
-            restored = self._run(self._RESTORE, f.name)["tensors"]
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
+            restored = self._run(self._RESTORE, filename)["tensors"]
 
         self.assertEqual(len(restored), len(saved["tensors"]))
         for i, (want, got) in enumerate(zip(saved["tensors"], restored)):
@@ -8627,10 +8627,10 @@ torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
 print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
 """
         saved = self._run(self._SAVE)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
-            first, restored = self._run(script, f.name)
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
+            first, restored = self._run(script, filename)
         self.assertEqual(first, "out of memory")
 
         def runs(segments):
@@ -8644,10 +8644,10 @@ print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
         # under default settings must recreate both as saved.
         conf = "expandable_segments:True,expandable_segments_reserve:0.05,large_segment_size_mb:40"
         saved = self._run(self._SAVE, conf=conf)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
-            restored = self._run(self._RESTORE, f.name)["segments"]
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
+            restored = self._run(self._RESTORE, filename)["segments"]
 
         def reservations(segments):
             return {
