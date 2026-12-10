@@ -101,6 +101,17 @@ class MicroPipelineTPTestBase(TestCase):
             store=store,
         )
 
+    def _init_fake_pg(self, device_type):
+        # Bare "fake" covers only the device types hardcoded in
+        # Backend.backend_capability, so qualify it with the test's device.
+        dist.destroy_process_group()
+        dist.init_process_group(
+            backend=f"{device_type}:fake",
+            world_size=self.world_size,
+            rank=self.rank,
+            store=FakeStore(),
+        )
+
     def tearDown(self):
         dist.destroy_process_group()
 
@@ -216,6 +227,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_find_all_gather_patterns(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(
@@ -300,6 +312,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_find_reduce_scatter_patterns(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(
@@ -351,6 +364,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_get_unexposed_collectives(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(inp: torch.Tensor) -> torch.Tensor:
@@ -380,6 +394,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_all_gather_matmul(self, device, A_dims, gather_dim, return_A):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         if gather_dim >= A_dims:
             return
 
@@ -426,6 +441,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
         (no data movement), so the all_gather is optimized away entirely and
         there is no all_gather+matmul pattern to fuse."""
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -448,6 +464,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_all_gather_matmul_slice_cat(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -479,6 +496,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_all_gather_matmul_slice_cat_trim(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -514,6 +532,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_all_gather_scaled_matmul(self, device, A_dims, gather_dim, return_A):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         if gather_dim >= A_dims:
             return
 
@@ -585,6 +604,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_matmul_reduce_scatter(self, device, A_dims, scatter_dim):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         if scatter_dim >= A_dims:
             return
 
@@ -612,6 +632,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_matmul_reduce_scatter_slice_cat(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def func(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -644,6 +665,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_fuse_scaled_matmul_reduce_scatter(self, device, A_dims, scatter_dim):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         if scatter_dim >= A_dims - 1:
             return
 
@@ -697,6 +719,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
         self, device, scatter_dim
     ):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def reshape_mm_reshape(
@@ -763,6 +786,7 @@ class MicroPipelineTPTest(MicroPipelineTPTestBase):
     @fresh_cache()
     def test_dtensor_seq_par(self, device, shard_dim: int):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         model: torch.nn.Module = MLPModule(device=device_type, bias=False)
         device_mesh = DeviceMesh(
             device_type,
@@ -799,6 +823,7 @@ class MicroPipelineTP4GPUTest(MicroPipelineTPTestBase):
     @torch._inductor.config.patch(shape_padding=False)
     def test_extra_collectives(self, device):
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         device_mesh = DeviceMesh(
             device_type,
             torch.arange(0, self.world_size).view(2, -1),
@@ -831,6 +856,7 @@ class MicroPipelineTP4GPUTest(MicroPipelineTPTestBase):
         # Fusion must not require the deprecated enable_symm_mem_for_group
         # (https://github.com/pytorch/pytorch/issues/193027), so no _test_mode here.
         device_type = torch.device(device).type
+        self._init_fake_pg(device_type)
         group = dist.group.WORLD
 
         def ag_mm(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -858,10 +884,10 @@ class MicroPipelineTP4GPUTest(MicroPipelineTPTestBase):
 
 
 instantiate_device_type_tests(
-    MicroPipelineTPTest, globals(), except_for="cpu", allow_xpu=True
+    MicroPipelineTPTest, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(
-    MicroPipelineTP4GPUTest, globals(), except_for="cpu", allow_xpu=True
+    MicroPipelineTP4GPUTest, globals(), except_for=["cpu"], allow_xpu=True
 )
 
 if __name__ == "__main__":
