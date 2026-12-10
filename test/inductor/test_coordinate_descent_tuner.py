@@ -13,11 +13,13 @@ from torch._inductor.runtime.hints import (
     TRITON_MAX_TENSOR_NUMEL,
 )
 from torch._inductor.test_case import run_tests, TestCase
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 try:
@@ -58,6 +60,8 @@ def mock_compare_config_prefer_larger_XBLOCK(
 
 @instantiate_parametrized_tests
 class TestCoordinateDescentTuner(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "max_tiles,expected",
         [
@@ -228,23 +232,6 @@ class TestCoordinateDescentTuner(TestCase):
         self.assertEqual(set(neighbours), {1, 3, 4})
         neighbours = tuner.get_neighbour_values("num_warps", 2, radius=2)
         self.assertEqual(set(neighbours), {1, 4, 8})
-
-    def test_persistent_reduction(self):
-        def f(x):
-            return x / x.sum(dim=-1, keepdim=True)
-
-        with mock.patch.object(
-            CoordescTuner, "compare_config", mock_compare_config_prefer_larger_XBLOCK
-        ):
-            x = torch.ones(2, 256).to(GPU_TYPE)
-            expected = f(x)
-            # the first call get correct result when cache miss. Don't know why yet
-            _ = torch.compile(f)(x)
-            actual = torch.compile(f)(x)
-            self.assertTrue(
-                torch.allclose(expected, actual, atol=1e-4, rtol=1e-4),
-                lambda msg: f"{msg}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
 
     def test_value_too_large(self):
         # Simulate a reduction
@@ -673,14 +660,35 @@ class TestCoordinateDescentTuner(TestCase):
             [8],
         )
 
+
+class TestCoordinateDescentTunerDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_persistent_reduction(self, device):
+        def f(x):
+            return x / x.sum(dim=-1, keepdim=True)
+
+        with mock.patch.object(
+            CoordescTuner, "compare_config", mock_compare_config_prefer_larger_XBLOCK
+        ):
+            x = torch.ones(2, 256).to(device)
+            expected = f(x)
+            # the first call get correct result when cache miss. Don't know why yet
+            _ = torch.compile(f)(x)
+            actual = torch.compile(f)(x)
+            self.assertTrue(
+                torch.allclose(expected, actual, atol=1e-4, rtol=1e-4),
+                lambda msg: f"{msg}\nExpected:\n{expected}\nActual:\n{actual}",
+            )
+
     @config.patch({"coordinate_descent_tuning": True})
-    def test_split_scan_respects_min_split_scan_rblock(self):
+    def test_split_scan_respects_min_split_scan_rblock(self, device):
         def fn(x):
             return torch.cumsum(x, dim=-1)
 
         # A single long row is split across blocks on every GPU, whatever its
         # SM/CU count. Small integers keep the float32 cumsum exact.
-        x = torch.randint(0, 4, (2**20,), device=GPU_TYPE).to(torch.float32)
+        x = torch.randint(0, 4, (2**20,), device=device).to(torch.float32)
         ref = fn(x)
         min_rblock = config.triton.min_split_scan_rblock
         observed_min_rblocks = []
@@ -706,6 +714,10 @@ class TestCoordinateDescentTuner(TestCase):
             self.assertEqual(meta_min_rblock, min_rblock)
 
 
+instantiate_device_type_tests(
+    TestCoordinateDescentTunerDevice, globals(), allow_xpu=True, except_for="cpu"
+)
+
 if __name__ == "__main__":
-    if HAS_GPU:
+    if HAS_TRITON:
         run_tests()
