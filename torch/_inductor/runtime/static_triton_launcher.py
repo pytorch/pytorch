@@ -59,35 +59,21 @@ def _triton_allocator_var():
 _HOST_TMA_CACHE_ENTRIES = 4
 
 
-@functools.cache
-def _tensormap_replace_address_fn():
-    """The driver's cuTensorMapReplaceAddress(CUtensorMap*, void*) as a ctypes
-    function, or None if it is missing. Re-pointing an encoded descriptor at a
-    new address takes well under a microsecond, vs about 3 us to construct and
-    encode a new one. PyDLL keeps the GIL held across the short call."""
-    import ctypes
-
+def _native_tma_cache():
+    """(new, lookup, insert) of the C++ static launcher's host-side TMA
+    descriptor cache, or None if this build doesn't have it."""
     try:
-        fn = ctypes.PyDLL("libcuda.so.1").cuTensorMapReplaceAddress
-    except (OSError, AttributeError):
+        from torch._C import _StaticCudaLauncher
+    except ImportError:
         return None
-    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    fn.restype = ctypes.c_int
-    return fn
-
-
-def _tensormap_offset(cls: type) -> int | None:
-    """Byte offset of the CUtensorMap inside a triton PyCUtensorMap object: the
-    static launcher's getTmaDescPtr rule (the 128-byte map is the trailing,
-    64-byte-aligned field), or None for any other type."""
-    if (
-        cls.__name__ != "PyCUtensorMap"
-        or cls.__module__ != "triton.backends.nvidia"
-        or cls.__basicsize__ < 128
-        or (cls.__basicsize__ - 128) % 64
-    ):
+    lookup = getattr(_StaticCudaLauncher, "_tma_cache_lookup", None)
+    if lookup is None:
         return None
-    return cls.__basicsize__ - 128
+    return (
+        _StaticCudaLauncher._tma_cache_new,
+        lookup,
+        _StaticCudaLauncher._tma_cache_insert,
+    )
 
 
 def make_host_tma_expander():
@@ -105,15 +91,16 @@ def make_host_tma_expander():
     address/shape/strides match; shape and strides can change between launches
     when they are dynamic sizes read at launch.
 
-    On a miss with a full cache, the least recently used entry, if it has the
-    same shape and strides, is re-pointed at the new address in place with
-    cuTensorMapReplaceAddress instead of being evicted and re-encoded, so
-    buffers that rotate through more addresses than the cache holds (one
-    compiled region called on many layers' weights) stay cheap. The block
-    shape and descriptor metadata are fixed per position. Each thread has its
-    own entries, and a launch copies the CUtensorMap into its kernel params
-    before the thread expands its next launch, so no descriptor is changed
-    between its expansion and its launch.
+    The cache lives in the C++ static launcher (_tma_cache_lookup/insert). On a
+    miss with a full cache, it re-points the least recently used entry, if it
+    has the same shape and strides, at the new address in place with
+    cuTensorMapReplaceAddress instead of encoding a new descriptor, so buffers
+    that rotate through more addresses than the cache holds (one compiled
+    region called on many layers' weights) stay cheap. The block shape and
+    descriptor metadata are fixed per position. Each thread has its own
+    entries, and a launch copies the CUtensorMap into its kernel params before
+    the thread expands its next launch, so no descriptor is changed between its
+    expansion and its launch.
 
     `tensor` must already be TMA-aligned; the launcher calls _host_tma_aligned
     and keeps the (possibly cloned) result alive across the launch, since the
@@ -121,43 +108,41 @@ def make_host_tma_expander():
     call cloned, because the clone is transient.
     """
     make_tensordesc_arg, TensorDescriptor = _tma_arg_helpers()
-    replace_address = _tensormap_replace_address_fn()
-    offsets: dict[type, int | None] = {}
+    native = _native_tma_cache()
+    if native is not None:
+        new_cache, lookup, insert = native
 
-    def expand_host_tma_descriptor(
+        def expand_host_tma_descriptor(
+            cache, pos, tensor, cacheable, shape, strides, block, meta
+        ):
+            entries = None
+            address = tensor.data_ptr()
+            if cacheable:
+                thread_cache = cache.get(get_ident())
+                if thread_cache is None:
+                    thread_cache = cache[get_ident()] = {}
+                entries = thread_cache.get(pos)
+                if entries is None:
+                    entries = thread_cache[pos] = new_cache(_HOST_TMA_CACHE_ENTRIES)
+                expanded = lookup(entries, address, shape, strides)
+                if expanded is not None:
+                    return expanded
+            desc = TensorDescriptor(tensor, shape, strides, block)
+            expanded = tuple(make_tensordesc_arg(desc, meta))
+            if entries is not None:
+                insert(entries, address, shape, strides, expanded)
+            return expanded
+
+        return expand_host_tma_descriptor
+
+    def expand_host_tma_descriptor_py(
         cache, pos, tensor, cacheable, shape, strides, block, meta
     ):
-        address = tensor.data_ptr()
-        key = (address, tuple(shape), tuple(strides))
-        entries = None
-        if cacheable:
-            thread_cache = cache.get(get_ident())
-            if thread_cache is None:
-                thread_cache = cache[get_ident()] = {}
-            entries = thread_cache.get(pos)
-            if entries is None:
-                entries = thread_cache[pos] = OrderedDict()
-            expanded = entries.get(key)
-            if expanded is not None:
-                entries.move_to_end(key)
-                return expanded
-            if replace_address is not None and len(entries) >= _HOST_TMA_CACHE_ENTRIES:
-                # Recycle the least recently used entry if it has this geometry
-                # (always, for static shapes).
-                old_key = next(iter(entries))
-                if old_key[1] == key[1] and old_key[2] == key[2]:
-                    expanded = entries.pop(old_key)
-                    tensormap = expanded[0]
-                    cls = type(tensormap)
-                    offset = offsets.get(cls, -1)
-                    if offset == -1:
-                        offset = offsets[cls] = _tensormap_offset(cls)
-                    if (
-                        offset is not None
-                        and replace_address(id(tensormap) + offset, address) == 0
-                    ):
-                        entries[key] = expanded
-                        return expanded
+        key = (tensor.data_ptr(), tuple(shape), tuple(strides))
+        entries = cache.setdefault(pos, OrderedDict()) if cacheable else None
+        if entries is not None and key in entries:
+            entries.move_to_end(key)
+            return entries[key]
         desc = TensorDescriptor(tensor, shape, strides, block)
         expanded = tuple(make_tensordesc_arg(desc, meta))
         if entries is not None:
@@ -166,7 +151,7 @@ def make_host_tma_expander():
                 entries.popitem(last=False)
         return expanded
 
-    return expand_host_tma_descriptor
+    return expand_host_tma_descriptor_py
 
 
 class StaticallyLaunchedTritonKernel:
