@@ -88,13 +88,14 @@ struct ConstantBufferSet {
     fold_state = ConstantState::NONE;
     blob.reset();
     aux_cpu_blob.reset();
+    // Folding creates the folded constants again. Until then the buffer holds
+    // none, as before its first fold: a later update rebuilds the array from
+    // the map and must not find null handles there.
     int num_constants = static_cast<int>(model->num_constants());
     for (int i = 0; i < num_constants; i++) {
       if (model->constant_from_folded(i)) {
-        auto it = map->find(model->constant_name(i));
-        if (it != map->end()) {
-          it->second.reset();
-        }
+        map->erase(model->constant_name(i));
+        array->at(i) = ConstantHandle();
       }
     }
   }

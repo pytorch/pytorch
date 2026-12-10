@@ -47,7 +47,12 @@
 #include <ATen/native/mtia/EmptyTensor.h>
 #endif
 
+#ifdef USE_MPS
+#include <ATen/mps/EmptyTensor.h>
+#endif
+
 #include <c10/util/irange.h>
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -273,12 +278,13 @@ bool TensorCheck::deviceIndexMatches(const c10::Device& device) const {
 // See note in guards.py [Note - On Export Tensor Guards]
 // Logic parallel to here must be maintained in python
 bool TensorCheck::check(const LocalState& state, const at::Tensor& v) {
-  // In terms of a sparse_csr tensor, it does not support strides information
-  c10::SymIntArrayRef sym_strides(std::vector<SymInt>(v.ndimension(), -1));
-  bool does_not_support_stride = v.layout() == c10::kSparseCsr ||
-      v.layout() == c10::kSparseCsc || v.layout() == c10::kSparseBsc ||
-      v.layout() == c10::kSparseBsr;
-  if (!does_not_support_stride) {
+  // Compressed sparse layouts don't support strides; compare against -1s.
+  std::vector<SymInt> no_strides;
+  c10::SymIntArrayRef sym_strides;
+  if (at::sparse_csr::is_sparse_compressed(v)) {
+    no_strides.assign(v.ndimension(), -1);
+    sym_strides = no_strides;
+  } else {
     sym_strides = v.sym_strides();
   }
 
@@ -314,17 +320,13 @@ bool TensorCheck::check(
   const auto& sizes = sym_sizes;
   const auto& strides = sym_strides;
   for (auto i : c10::irange(ndim)) {
-    auto known_size = sizes_[i];
-    auto known_stride = strides_[i];
-    if (known_size.has_value()) {
-      if (known_size.value() != sizes[i]) {
-        return false;
-      }
+    const auto& known_size = sizes_[i];
+    const auto& known_stride = strides_[i];
+    if (known_size && *known_size != sizes[i]) {
+      return false;
     }
-    if (known_stride.has_value()) {
-      if (known_stride.value() != strides[i]) {
-        return false;
-      }
+    if (known_stride && *known_stride != strides[i]) {
+      return false;
     }
   }
   return true;
@@ -768,6 +770,11 @@ struct GlobalStateGuard {
     _torch_function_all_disabled = at::impl::torch_function_all_disabled();
     _deterministic_algorithms = ctx.deterministicAlgorithms();
     _deterministic_algorithms_warn_only = ctx.deterministicAlgorithmsWarnOnly();
+    // Under an override, the global setter does not change the resolved
+    // setting, so a traced setter-then-getter is only valid for the same
+    // override state.
+    _deterministic_algorithms_override_set =
+        at::getDeterministicAlgorithmsOverride().has_value();
     _cuda_matmul_precision =
         ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
     _uses_legacy_allow_tf32 = false;
@@ -797,6 +804,8 @@ struct GlobalStateGuard {
             _deterministic_algorithms == ctx.deterministicAlgorithms() &&
             _deterministic_algorithms_warn_only ==
                 ctx.deterministicAlgorithmsWarnOnly() &&
+            _deterministic_algorithms_override_set ==
+                at::getDeterministicAlgorithmsOverride().has_value() &&
             cudaMatmulPrecisionMatches(ctx) &&
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
@@ -818,6 +827,9 @@ struct GlobalStateGuard {
     if (_deterministic_algorithms_warn_only !=
         ctx.deterministicAlgorithmsWarnOnly())
       os << "deterministic_algorithms_warn_only ";
+    if (_deterministic_algorithms_override_set !=
+        at::getDeterministicAlgorithmsOverride().has_value())
+      os << "deterministic_algorithms_override ";
     if (!cudaMatmulPrecisionMatches(ctx))
       os << "cuda_matmul_precision ";
     if (_allow_fp16_reduce != ctx.allowFP16ReductionCuBLAS())
@@ -840,6 +852,8 @@ struct GlobalStateGuard {
     json_j["deterministic_algorithms"] = json_t._deterministic_algorithms;
     json_j["deterministic_algorithms_warn_only"] =
         json_t._deterministic_algorithms_warn_only;
+    json_j["deterministic_algorithms_override_set"] =
+        json_t._deterministic_algorithms_override_set;
     if (json_t._uses_legacy_allow_tf32) {
       json_j["allow_tf32"] =
           json_t._cuda_matmul_precision == at::Float32Precision::TF32;
@@ -871,6 +885,9 @@ struct GlobalStateGuard {
     json_t._deterministic_algorithms = json_j.at("deterministic_algorithms");
     json_t._deterministic_algorithms_warn_only =
         json_j.at("deterministic_algorithms_warn_only");
+    json_t._deterministic_algorithms_override_set =
+        json_j.contains("deterministic_algorithms_override_set") &&
+        json_j.at("deterministic_algorithms_override_set").template get<bool>();
     if (json_j.contains("cuda_matmul_precision")) {
       json_t._cuda_matmul_precision = static_cast<at::Float32Precision>(
           static_cast<int64_t>(json_j.at("cuda_matmul_precision")));
@@ -896,6 +913,7 @@ struct GlobalStateGuard {
   bool _torch_function_all_disabled;
   bool _deterministic_algorithms;
   bool _deterministic_algorithms_warn_only;
+  bool _deterministic_algorithms_override_set;
   at::Float32Precision _cuda_matmul_precision;
   bool _uses_legacy_allow_tf32;
   at::CuBLASReductionOption _allow_fp16_reduce;
@@ -1402,6 +1420,12 @@ static PyObject* _empty_strided_device(
         sizes, strides, dtype, c10::DeviceType::MTIA));
   }
 #endif
+#ifdef USE_MPS
+  else if constexpr (device_type == c10::DeviceType::MPS) {
+    return THPVariable_Wrap(at::detail::empty_strided_mps(
+        sizes, strides, dtype, c10::DeviceType::MPS));
+  }
+#endif
   else {
     TORCH_CHECK(
         false, "PyTorch compiled without support for the specified device.");
@@ -1450,6 +1474,40 @@ static PyObject* _empty_strided_mtia(
     PyObject* const* args,
     Py_ssize_t nargs) {
   return _empty_strided_device<c10::DeviceType::MTIA>(args, nargs);
+}
+
+static PyObject* _empty_strided_mps(
+    PyObject* /*self*/,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  return _empty_strided_device<c10::DeviceType::MPS>(args, nargs);
+}
+
+static PyObject* _alloc_from_pool(
+    PyObject* /*self*/,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  HANDLE_TH_ERRORS;
+  TORCH_CHECK(
+      nargs == 5, "expects 5 args: pool, offset_bytes, dtype, size, stride");
+
+  TORCH_CHECK(THPVariable_Check(args[0]));
+  const auto& pool{THPVariable_Unpack(args[0])};
+
+  auto offset_bytes{PyLong_AsLongLong(args[1])};
+  if (offset_bytes == -1 && PyErr_Occurred()) {
+    return nullptr;
+  }
+
+  TORCH_CHECK(THPDtype_Check(args[2]));
+  auto dtype{reinterpret_cast<THPDtype*>(args[2])->scalar_type};
+
+  auto sizes{unwrap_size_tuple(args[3])};
+  auto strides{unwrap_size_tuple(args[4])};
+
+  return THPVariable_Wrap(torch::inductor::_alloc_from_pool(
+      pool, offset_bytes, dtype, sizes, strides));
+  END_HANDLE_TH_ERRORS;
 }
 
 static PyObject* _reinterpret_tensor(
@@ -2313,11 +2371,13 @@ class LAMBDA_GUARD : public LeafGuard {
       RootGuardManager* root_guard_manager,
       py::object guard_check_fn,
       py::object verbose_code_parts,
-      py::object user_stack)
+      py::object user_stack,
+      bool takes_value = true)
       : LeafGuard(
             root_guard_manager,
             std::move(verbose_code_parts),
-            std::move(user_stack)) {
+            std::move(user_stack)),
+        _takes_value(takes_value) {
     if (py::isinstance<py::function>(guard_check_fn)) {
       _guard_check_fn = py::cast<py::function>(std::move(guard_check_fn));
     } else {
@@ -2327,7 +2387,7 @@ class LAMBDA_GUARD : public LeafGuard {
 
   // Runs the lambda function with the current f_locals value.
   bool check_nopybind(PyObject* value) override { // borrowed ref
-    PyObject* x = PyObject_CallOneArg(_guard_check_fn.ptr(), value); // new ref
+    PyObject* x = call(value); // new ref
     if (x == nullptr) {
       // An exception is caught in the lambda function.
       PyErr_Clear();
@@ -2338,8 +2398,14 @@ class LAMBDA_GUARD : public LeafGuard {
     return result;
   }
 
+  // Only materialize f_locals as a dict for a lambda that reads them.
+  bool check_nopybind(FrameLocalsMapping* map) override {
+    PyDictObject* f_locals = _takes_value ? map->to_dict() : nullptr;
+    return check_nopybind(reinterpret_cast<PyObject*>(f_locals));
+  }
+
   GuardDebugInfo check_verbose_nopybind(PyObject* value) override {
-    PyObject* x = PyObject_CallOneArg(_guard_check_fn.ptr(), value); // new ref
+    PyObject* x = call(value); // new ref
     if (x == nullptr) {
       // An exception is caught in the lambda function.
       std::string exc_message = get_exception_message();
@@ -2355,8 +2421,14 @@ class LAMBDA_GUARD : public LeafGuard {
   }
 
  private:
+  PyObject* call(PyObject* value) {
+    return _takes_value ? PyObject_CallOneArg(_guard_check_fn.ptr(), value)
+                        : PyObject_CallNoArgs(_guard_check_fn.ptr());
+  }
+
   // The user provided lambda function for check_fn.
   py::function _guard_check_fn;
+  bool _takes_value;
 };
 
 // Prefixes of CPython's private structs in Objects/odictobject.c, unchanged
@@ -2948,6 +3020,69 @@ class DEFAULT_DEVICE : public LeafGuard {
   py::object _device;
 };
 
+// Checks torch.fx.traceback._get_current_annotation() == expected without
+// calling into Python. That function returns None when current_meta["custom"]
+// is missing or empty, and a copy of it otherwise.
+class FX_ANNOTATION : public LeafGuard {
+ public:
+  FX_ANNOTATION(
+      RootGuardManager* root_guard_manager,
+      py::object expected,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        // traceback.py rebinds current_meta, so keep its module dict instead.
+        _traceback_dict(
+            py::module::import("torch.fx.traceback").attr("__dict__")),
+        _expected(std::move(expected)) {}
+
+  template <typename T>
+  bool check_nopybind_template(T* value) { // borrowed ref
+    static PyObject* current_meta_str = THPUtils_internString("current_meta");
+    py::object meta = get_item(_traceback_dict.ptr(), current_meta_str);
+    if (!meta || !PyDict_Check(meta.ptr())) {
+      return false;
+    }
+
+    static PyObject* custom_str = THPUtils_internString("custom");
+    py::object custom_ref = get_item(meta.ptr(), custom_str);
+    PyObject* custom = custom_ref.ptr();
+    if (!custom || (PyDict_Check(custom) && !PyDict_GET_SIZE(custom))) {
+      return _expected.is_none();
+    }
+
+    // If == raises (e.g. multi-element tensor values), the guard fails, so the
+    // frame recompiles.
+    return py_equals(custom, _expected.ptr(), /*false_on_error=*/true);
+  }
+
+  bool check_nopybind(PyObject* value) override {
+    return check_nopybind_template(value);
+  }
+
+  bool check_nopybind(FrameLocalsMapping* value) override {
+    return check_nopybind_template(value);
+  }
+
+ private:
+  // Returns an owned reference, or an empty object if key is missing. Owning it
+  // keeps a free-threaded build safe when another thread rebinds current_meta
+  // or custom mid-check.
+  static py::object get_item(PyObject* dict, PyObject* key) {
+    PyObject* item = nullptr;
+    if (PyDict_GetItemRef(dict, key, &item) < 0) {
+      PyErr_Clear();
+    }
+    return py::reinterpret_steal<py::object>(item);
+  }
+
+  py::object _traceback_dict;
+  py::object _expected;
+};
+
 class GLOBAL_STATE : public LeafGuard {
  public:
   GLOBAL_STATE(
@@ -3176,8 +3311,11 @@ class DUAL_LEVEL_MATCH : public LeafGuard {
   }
 
   bool _check() {
-    PyObject* current_level = PyObject_GetAttrString(
-        forward_ad_module.ptr(), "_current_level"); // new ref
+    // Interned once; PyObject_GetAttrString builds a new string every call.
+    static PyObject* current_level_name =
+        THPUtils_internString("_current_level");
+    PyObject* current_level = PyObject_GetAttr(
+        forward_ad_module.ptr(), current_level_name); // new ref
     if (current_level == nullptr) {
       // Attribute absent, clear the exception and return false.
       PyErr_Clear();
@@ -4345,18 +4483,18 @@ class GuardAccessor {
  *     int y = 2;
  *
  * At compile time
- * >> guard_mananger = GuardManager()
- * >> guard_mananger.x.add_lambda_guard(
+ * >> guard_manager = GuardManager()
+ * >> guard_manager.x.add_lambda_guard(
  *        lambda x: isinstance(x, Pair),
  *        lambda x: f"expected Pair, found {type(x)}"
  *    )
- * >> guard_mananger.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
+ * >> guard_manager.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
  * {x}, expected 1")
- * >> guard_mananger.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
+ * >> guard_manager.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
  * {x}, expected 2")
  *
  * At runtime
- * >> guard_mananger.check(Pair())
+ * >> guard_manager.check(Pair())
  *
  * At compile time we build the tree structure. When we do `guard_manager.x`,
  * it creates an AttrGuardAccessorNode, initializes a child guard manager with
@@ -5383,12 +5521,7 @@ class RootGuardManager : public GuardManager {
   // Fast check function.
   template <typename T>
   bool check_nopybind_template(T* value) { // borrowed ref
-    // Check [Note on GIL interaction with mutex lock] for details on why we
-    // need mutex and its interactions with GIL.
-    PyThreadState* _save = nullptr;
-    Py_UNBLOCK_THREADS; // ; is added to avoid clang-formatting
-    std::lock_guard<std::mutex> lock_guard(_lock);
-    Py_BLOCK_THREADS; // ; is added to avoid clang-formatting
+    auto lock_guard = acquire_lock();
 
     // Clean up dict pointer recording for tag safe roots
     reset_dict_tag_recording_variables();
@@ -5448,12 +5581,7 @@ class RootGuardManager : public GuardManager {
   // Fast check_verbose function.
   GuardDebugInfo check_verbose_nopybind(
       PyObject* value) override { // borrowed ref
-    // Check [Note on GIL interaction with mutex lock] for details on why we
-    // need mutex and its interactions with GIL.
-    PyThreadState* _save = nullptr;
-    Py_UNBLOCK_THREADS; // ; is added to avoid clang-formatting
-    std::lock_guard<std::mutex> lock_guard(_lock);
-    Py_BLOCK_THREADS; // ; is added to avoid clang-formatting
+    auto lock_guard = acquire_lock();
 
     // Get the local state. This will be used for TENSOR_MATCH guards.
     if (_init_local_state) {
@@ -5563,6 +5691,17 @@ class RootGuardManager : public GuardManager {
   // }
 
  private:
+  // Check [Note on GIL interaction with mutex lock] for details on why we
+  // need mutex and its interactions with GIL.
+  std::unique_lock<std::mutex> acquire_lock() {
+    std::unique_lock<std::mutex> lock(_lock, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      py::gil_scoped_release no_gil;
+      lock.lock();
+    }
+    return lock;
+  }
+
   // Reset the state of all the relational guards on failure.
   void _reset_relational_guard_state() {
     for (auto& guard : _relational_guard_resetters) {
@@ -5677,9 +5816,10 @@ class RootGuardManager : public GuardManager {
   // instructions). Thread 2 here can decide to release the GIL. Thread 1 can
   // acquire GIL and reach the mutex, where it will wait forever.
   //
-  // To avoid this, each thread releases the GIL before acquiring the mutex and
-  // then acquires the GIL again after acquiring the mutex lock by using
-  // Py_BLOCK_THREADS and Py_UNBLOCK_THREADS. This avoids the deadlock.
+  // To avoid this, a thread that finds the mutex held releases the GIL while
+  // waiting for it, and acquires the GIL again after acquiring the mutex. An
+  // uncontended try_lock never blocks, so it can keep the GIL. This avoids the
+  // deadlock without a GIL handoff on every check.
   std::mutex _lock;
 
   // We init LocalState only when this flag it set. This flag is set during
@@ -6196,8 +6336,7 @@ class TORCH_FUNCTION_MODE_STACK : public LeafGuard {
     }
 
     for (int64_t idx = 0; (size_t)idx < len; idx++) {
-      std::shared_ptr<c10::SafePyObject> mode =
-          at::impl::PythonTorchFunctionTLS::get_stack_at(idx);
+      const auto& mode = at::impl::PythonTorchFunctionTLS::get_stack_at(idx);
 
       PyTypeObject* mode_type = Py_TYPE(mode->ptr(getPyInterpreter()));
       if (mode_type != _ref_stack.at(idx)) {
@@ -7164,7 +7303,7 @@ class TensorPropertyGuardAccessor : public GuardAccessor {
     if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
       return false;
     }
-    at::Tensor tensor = THPVariable_Unpack(obj);
+    const at::Tensor& tensor = THPVariable_Unpack(obj);
     std::optional<int64_t> opt_value;
     if (_prop == TensorProperty::SIZE) {
       if (_index >= tensor.dim()) {
@@ -7199,7 +7338,7 @@ class TensorPropertyGuardAccessor : public GuardAccessor {
     if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
       return GuardDebugInfo(false, "not a tensor" + get_source(), 0);
     }
-    at::Tensor tensor = THPVariable_Unpack(obj);
+    const at::Tensor& tensor = THPVariable_Unpack(obj);
     std::optional<int64_t> opt_value;
     if (_prop == TensorProperty::SIZE) {
       if (_index >= tensor.dim()) {
@@ -8670,7 +8809,7 @@ PyObject* torch_c_dynamo_guards_init() {
   if (PyType_Ready(&GlobalStateGuardType) < 0)
     return nullptr;
 
-  static std::array<PyMethodDef, 14> _methods{
+  static std::array<PyMethodDef, 16> _methods{
       {{"check_type_id",
         castPyCFunctionFast(check_type_id),
         METH_FASTCALL,
@@ -8711,6 +8850,14 @@ PyObject* torch_c_dynamo_guards_init() {
         nullptr},
        {"_empty_strided_mtia",
         castPyCFunctionFast(_empty_strided_mtia),
+        METH_FASTCALL,
+        nullptr},
+       {"_empty_strided_mps",
+        castPyCFunctionFast(_empty_strided_mps),
+        METH_FASTCALL,
+        nullptr},
+       {"_alloc_from_pool",
+        castPyCFunctionFast(_alloc_from_pool),
         METH_FASTCALL,
         nullptr},
        {"_reinterpret_tensor",
@@ -9200,6 +9347,19 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(user_stack)));
           })
       .def(
+          "add_lambda_guard_no_args",
+          [](GuardManager& self,
+             py::object lambda,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            self.add_leaf_guard(std::make_shared<LAMBDA_GUARD>(
+                self.get_root(),
+                std::move(lambda),
+                std::move(verbose_code_parts),
+                std::move(user_stack),
+                /*takes_value=*/false));
+          })
+      .def(
           "add_type_match_guard",
           [](GuardManager& self,
              py::object value,
@@ -9379,6 +9539,18 @@ PyObject* torch_c_dynamo_guards_init() {
              py::object user_stack) -> void {
             self.add_leaf_guard(std::make_shared<DEFAULT_DEVICE>(
                 self.get_root(),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_fx_annotation_guard",
+          [](GuardManager& self,
+             py::object expected,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            self.add_leaf_guard(std::make_shared<FX_ANNOTATION>(
+                self.get_root(),
+                std::move(expected),
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })
