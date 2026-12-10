@@ -1683,6 +1683,33 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                 gm = make_fx(make_f(size_fn), tracing_mode="symbolic")(torch.randn(4))
                 self.assertEqual(gm(torch.randn(5)).shape, (5,))
 
+    def test_build_proxy_untracked_symint_rounding(self):
+        """
+        A size computed with proxy tracing disabled (as DTensor sharding
+        propagation does) from int / int and a rounding function, e.g. the
+        efficient-attention meta padding the logsumexp to
+        math.ceil(s0 / 32) * 32, is rebuilt from its sympy expression
+        (CeilToInt(IntTrueDiv(s0, 32))) when it is used under tracing.
+        """
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        for name, size_fn in [
+            ("ceil", lambda n: math.ceil(n / 32) * 32),
+            ("floor", lambda n: math.floor(n / 32) * 32 + 32),
+            ("trunc", lambda n: math.trunc(n / 32) * 32 + 32),
+            ("round", lambda n: round(n / 32) * 32 + 32),
+        ]:
+            with self.subTest(name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        size = size_fn(x.shape[0])
+                    return x.new_zeros(size)
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(40))
+                for n in (40, 64, 65, 100):
+                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
+
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
         """
         p == s1 is computed from an untracked a == s0 and q == s0 from an

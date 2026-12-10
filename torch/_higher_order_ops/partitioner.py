@@ -369,12 +369,10 @@ def create_hop_joint_graph(
         )
     example_grads = tuple(torch.zeros_like(val) for val in fw_gm_output_vals)
 
-    # Interpret graph modules so re-traced nodes keep their meta (e.g. recompute
-    # tags). A plain fw_fn sets its meta again when re-run. fw_gm can't replace
-    # fw_fn: it dropped the body's no_grad regions.
-    joint_fn = create_bw_fn(
-        _maybe_run_with_interpreter(fw_fn), fw_args, return_fw_outputs=True
-    )
+    # fw_gm can't replace fw_fn: it dropped the body's no_grad regions.
+    # create_bw_fn interprets GraphModules; a wrapper that holds one must
+    # interpret that graph itself, as _VmapCombineFnWrapper does.
+    joint_fn = create_bw_fn(fw_fn, fw_args, return_fw_outputs=True)
     joint_gm = materialize_as_graph(
         joint_fn, fw_args + example_grads, force_enable_grad=True
     )
