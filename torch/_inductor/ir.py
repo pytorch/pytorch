@@ -1526,6 +1526,8 @@ class _ReductionReads(NamedTuple):
     source_dtypes: list[torch.dtype]
     # whether a read indexes some but not all output dims plus a reduction dim
     has_partial_output_broadcast_read: bool
+    # whether such a read lets the one-pass kernel tile in 3D (y, x, r)
+    tiles_in_3d: bool
 
 
 class AlignedSplit(NamedTuple):
@@ -1952,8 +1954,8 @@ class Reduction(Loops):
                 for var in read_writes.range_vars
                 if isinstance(var, Expr) and not isinstance(var, sympy.Number)
             ]
-            (pointwise_vars, reduction_vars), _ = dependencies.index_vars_squeeze(
-                r.get_size(), r.get_reduction_size()
+            (pointwise_vars, reduction_vars), var_ranges = (
+                dependencies.index_vars_squeeze(r.get_size(), r.get_reduction_size())
             )
             pointwise_vars = [
                 var
@@ -1969,6 +1971,7 @@ class Reduction(Loops):
             broadcasted_reduction_indices: list[Expr] = []
             source_dtypes: list[torch.dtype] = []
             has_partial_output_broadcast_read = False
+            tiles_in_3d = False
             changed = False
             for md in sorted(read_writes.reads, key=lambda x: x.name):
                 free_symbols = md.index.free_symbols
@@ -1985,11 +1988,25 @@ class Reduction(Loops):
                 has_all_pointwise_vars = all(
                     var in free_symbols for var in pointwise_vars
                 )
-                has_partial_output_broadcast_read |= (
+                is_partial_output_broadcast_read = (
                     has_any_pointwise_var
                     and not has_all_pointwise_vars
                     and any(var in free_symbols for var in reduction_vars)
                 )
+                has_partial_output_broadcast_read |= is_partial_output_broadcast_read
+                if is_partial_output_broadcast_read:
+                    # Mirrors CandidateTiling.is_good_size: the read offers a
+                    # 3D (y, x, r) tiling that the scheduler keeps when the
+                    # output extent it varies over is a multiple of 32.
+                    extent = V.graph.sizevars.optimization_hint(
+                        sympy_product(
+                            var_ranges[var]
+                            for var in pointwise_vars
+                            if var in free_symbols
+                        ),
+                        fallback=8192,
+                    )
+                    tiles_in_3d |= extent >= 32 and extent % 32 == 0
                 if is_full_size_read:
                     indices.append(md.index)
                 elif is_broadcasted_reduction_read:
@@ -2008,6 +2025,7 @@ class Reduction(Loops):
                 changed,
                 source_dtypes,
                 has_partial_output_broadcast_read,
+                tiles_in_3d,
             )
 
         reads = get_read_indices(r)
@@ -2016,6 +2034,7 @@ class Reduction(Loops):
         indices = reads.indices
         source_dtypes = reads.source_dtypes
         has_partial_output_broadcast_read = reads.has_partial_output_broadcast_read
+        tiles_in_3d = reads.tiles_in_3d
 
         if len(indices) == 0:
             # TODO determine splits when all inputs are broadcast
@@ -2072,12 +2091,14 @@ class Reduction(Loops):
                         for dtype in source_dtypes
                     )
                     # The direct structural mode keeps the conservative
-                    # producer guard.  Whole-plan autotuning can safely admit
-                    # the broader shape-eligible family because it benchmarks
-                    # the complete structural sequence against one-pass.
+                    # producer guard and splits only 2D (x, r) kernels: a
+                    # one-pass kernel tiled in 3D (y, x, r) keeps up once its
+                    # reduction block grows.  Whole-plan autotuning can safely
+                    # admit the broader shape-eligible family because it
+                    # benchmarks the complete structural sequence against one-pass.
                     and (
                         config.triton.autotune_experimental_large_output_outer_reductions
-                        or producer_profitable
+                        or (producer_profitable and not tiles_in_3d)
                     )
                 ):
                     split = Reduction._experimental_large_output_outer_split_factor(
