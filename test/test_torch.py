@@ -4838,6 +4838,41 @@ class TestTorchDeviceType(TestCase):
         actual = torch.narrow_copy(inp, 1, 0, 10)
         self.assertEqual(expected, actual)
 
+    # The CPU kernel copies with raw memcpys, so an out that aliases the input
+    # used to silently produce corrupted values instead of raising.
+    @onlyCPU
+    def test_narrow_copy_out_overlap(self, device):
+        x = torch.arange(12.0, device=device).reshape(3, 4)
+        expected = torch.narrow_copy(x.clone(), 1, 1, 2)
+
+        # out partially overlaps self
+        out = x.view(-1)[6:12].view(3, 2)
+        with self.assertRaisesRegex(RuntimeError, "unsupported operation"):
+            torch.narrow_copy(x, 1, 1, 2, out=out)
+        x = torch.arange(12.0, device=device).reshape(6, 2)
+        with self.assertRaisesRegex(RuntimeError, "unsupported operation"):
+            torch.narrow_copy(x, 0, 1, 3, out=x[0:3])
+
+        # out is self; a rejected out must not be resized
+        x = torch.arange(12.0, device=device).reshape(3, 4)
+        with self.assertRaisesRegex(RuntimeError, "unsupported operation"):
+            torch.narrow_copy(x, 1, 1, 2, out=x)
+        self.assertEqual(x, torch.arange(12.0, device=device).reshape(3, 4))
+
+        # empty out that would alias self once resized
+        with self.assertRaisesRegex(RuntimeError, "unsupported operation"):
+            torch.narrow_copy(x, 1, 1, 2, out=x.view(-1)[6:6])
+
+        # out has internal overlap
+        out = torch.empty(1, 2, device=device).expand(3, 2)
+        with self.assertRaisesRegex(RuntimeError, "unsupported operation"):
+            torch.narrow_copy(x, 1, 1, 2, out=out)
+
+        # non-overlapping out still works
+        out = torch.empty(3, 2, device=device)
+        torch.narrow_copy(x, 1, 1, 2, out=out)
+        self.assertEqual(out, expected)
+
     # FIXME: find a test suite for the take operator
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @slowTestIf(IS_WINDOWS)
