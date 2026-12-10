@@ -549,7 +549,6 @@ class TestMaxAutotune(TestCase):
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("dtype", (torch.bfloat16, torch.float16))
     def test_max_autotune_xpu_mm_templates_prune_triton_mm(self, dtype: torch.dtype):
-        # Every companion tile fits these sizes, so shape scaling leaves them as is.
         M, N, K = 168, 248, 88
         a = torch.randn((M, K), dtype=dtype, device=GPU_TYPE)
         b = torch.randn((K, N), dtype=dtype, device=GPU_TYPE)
@@ -572,20 +571,92 @@ class TestMaxAutotune(TestCase):
 
         self._compile_mm_with_xpu_templates_toggled(a, b, record_choice)
 
-        # tile_shape is logged as str((BLOCK_M, BLOCK_K, BLOCK_N)).
-        companion_configs = {
-            (str((c.block_m, c.block_k, c.block_n)), c.num_stages, c.num_warps)
-            for c in XPUMMTemplateConfigHeuristic.xpu_template_companion_configs
-        }
         self.assertEqual(
             xpu_template_names[True],
             {"triton_mm_xpu_persistent", "triton_mm_xpu_non_persistent"},
         )
         self.assertFalse(xpu_template_names[False])
-        # With the XPU templates, triton_mm keeps exactly the companion configs.
-        self.assertEqual(triton_mm_configs[True], companion_configs)
-        # Without them, the default pool is untouched and strictly larger.
-        self.assertTrue(companion_configs < triton_mm_configs[False])
+        # With the XPU descriptor templates admitted and K >= 16, generic
+        # triton_mm companion configs are skipped.
+        self.assertFalse(triton_mm_configs[True])
+        # Without them, the default triton_mm pool is untouched.
+        self.assertTrue(triton_mm_configs[False])
+
+        # When K < 16 (smaller than the narrowest descriptor BLOCK_K), generic
+        # triton_mm remains offered as a fallback.
+        small_k_triton_mm: list[str] = []
+        a_small = torch.randn((M, 8), dtype=dtype, device=GPU_TYPE)
+        b_small = torch.randn((8, N), dtype=dtype, device=GPU_TYPE)
+
+        def record_small_k(enabled, choice):
+            if (
+                enabled
+                and choice.name.startswith("triton_mm")
+                and "mm_xpu_" not in choice.name
+            ):
+                small_k_triton_mm.append(choice.name)
+
+        self._compile_mm_with_xpu_templates_toggled(a_small, b_small, record_small_k)
+        self.assertTrue(small_k_triton_mm)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_descriptor_shape_pruning(self):
+        from torch.xpu._utils import XPUArch
+
+        def collect_xpu_tiles(
+            m: int, n: int, k: int, search_space: str = "DEFAULT"
+        ) -> list[tuple[int, int]]:
+            a = torch.randn((m, k), dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn((k, n), dtype=torch.bfloat16, device=GPU_TYPE)
+            tiles: list[tuple[int, int]] = []
+
+            def record_choices(choices):
+                for choice in choices:
+                    if "mm_xpu_" in choice.name:
+                        bm_match = re.search(r"BLOCK_M=(\d+)", choice.description)
+                        bn_match = re.search(r"BLOCK_N=(\d+)", choice.description)
+                        if bm_match and bn_match:
+                            tiles.append(
+                                (int(bm_match.group(1)), int(bn_match.group(1)))
+                            )
+                return choices[:1]
+
+            add_preprocessing_fn(record_choices)
+            try:
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    mock.patch(
+                        "torch.xpu._utils.get_xpu_arch",
+                        return_value=XPUArch.Xe2,
+                    ),
+                    config.patch(
+                        {
+                            "max_autotune": True,
+                            "triton.native_matmul": False,
+                            "max_autotune_gemm_search_space": search_space,
+                        }
+                    ),
+                ):
+                    out = torch.compile(lambda x, y: torch.mm(x, y))(a, b)
+                    torch.testing.assert_close(out, a @ b, atol=1e-2, rtol=1e-2)
+            finally:
+                clear_preprocessing_fns(clear_defaults=False)
+            return tiles
+
+        large_m_small_n = collect_xpu_tiles(256, 128, 64)
+        self.assertTrue(large_m_small_n)
+        self.assertFalse([bm for bm, _ in large_m_small_n if bm <= 16])
+        self.assertFalse([bn for _, bn in large_m_small_n if bn >= 256])
+
+        small_m = collect_xpu_tiles(64, 256, 64)
+        self.assertTrue(small_m)
+        self.assertFalse([bm for bm, _ in small_m if bm >= 128])
+
+        exhaustive = collect_xpu_tiles(256, 128, 64, search_space="EXHAUSTIVE")
+        self.assertTrue(any(bm <= 16 for bm, _ in exhaustive))
+        self.assertTrue(any(bn >= 256 for _, bn in exhaustive))
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
@@ -1103,6 +1174,58 @@ class TestMaxAutotune(TestCase):
             f"offered BLOCK_K wider than K={K}: {sorted(set(block_ks))}",
         )
         torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_bmm_persistent_batch_pruning(self):
+        from torch.xpu._utils import XPUArch
+
+        def collect_bmm_templates(batch: int) -> set[str]:
+            a = torch.randn((batch, 128, 64), dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn((batch, 64, 256), dtype=torch.bfloat16, device=GPU_TYPE)
+            templates: set[str] = set()
+
+            def record_choices(choices):
+                for choice in choices:
+                    if choice.name.startswith("triton_bmm"):
+                        templates.add(choice.name.rsplit("_", 1)[0])
+                return choices[:1]
+
+            add_preprocessing_fn(record_choices)
+            try:
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    mock.patch(
+                        "torch.xpu._utils.get_xpu_arch",
+                        return_value=XPUArch.Xe2,
+                    ),
+                    config.patch(
+                        {
+                            "max_autotune": True,
+                            "triton.native_matmul": False,
+                        }
+                    ),
+                ):
+                    out = torch.compile(lambda x, y: torch.bmm(x, y))(a, b)
+                    torch.testing.assert_close(
+                        out, torch.bmm(a, b), atol=1e-2, rtol=1e-2
+                    )
+            finally:
+                clear_preprocessing_fns(clear_defaults=False)
+            return templates
+
+        # B <= 32 keeps both persistent and non-persistent XPU BMM templates and
+        # skips generic triton_bmm.
+        self.assertEqual(
+            collect_bmm_templates(32),
+            {"triton_bmm_xpu_persistent", "triton_bmm_xpu_non_persistent"},
+        )
+        # B > 32 skips persistent BMM while keeping non-persistent BMM.
+        self.assertEqual(
+            collect_bmm_templates(64),
+            {"triton_bmm_xpu_non_persistent"},
+        )
 
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
