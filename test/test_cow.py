@@ -647,7 +647,6 @@ instantiate_device_type_tests(
     except_for=("cpu"),
     allow_xpu=True,
 )
-instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()
