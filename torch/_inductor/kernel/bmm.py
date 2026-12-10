@@ -2,7 +2,6 @@
 import dataclasses
 import itertools
 import logging
-import numbers
 from typing import TYPE_CHECKING
 
 import torch
@@ -49,6 +48,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 aten = torch.ops.aten
+prims = torch.ops.prims
 
 
 @SymbolicGridFn
@@ -617,15 +617,15 @@ def tuned_baddbmm_dtype(inp, mat1, mat2, out_dtype, *, alpha=1, beta=1, layout=N
             )
         else:
             result = lowerings[aten.bmm](mat1, mat2, out_dtype, layout=layout)
-            if not isinstance(alpha, numbers.Number) or alpha != 1:
+            if alpha != 1:
                 result = lowerings[aten.mul](alpha, result)
 
         # beta == 0 ignores inp, NaN and inf included.
-        if isinstance(beta, numbers.Number) and beta == 0:
+        if beta == 0:
             return result
 
-        inp = L.to_dtype(inp, out_dtype)
-        if not isinstance(beta, numbers.Number) or beta != 1:
+        inp = lowerings[prims.convert_element_type](inp, out_dtype)
+        if beta != 1:
             inp = lowerings[aten.mul](beta, inp)
         return lowerings[aten.add](result, inp)
 

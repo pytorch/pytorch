@@ -1673,8 +1673,10 @@ def addmm(self: Tensor, mat1: Tensor, mat2: Tensor, beta: int = 1, alpha: int = 
     if not self.is_floating_point() and not self.is_complex():
         beta = int(beta)
         alpha = int(alpha)
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     out = alpha * torch.mm(mat1, mat2)
-    if isinstance(beta, numbers.Number) and beta == 0:
+    if guard_or_false(beta == 0):
         return out
 
     # The output of aten.addmm is contiguous, we need to match this behavior in the decomposition.
@@ -1712,8 +1714,13 @@ def addmm_dtype(
     if not isinstance(alpha, numbers.Number) or alpha != 1:
         out = out * alpha
 
-    # A SymFloat beta adds the bias: no guard on its value.
-    if isinstance(beta, numbers.Number) and beta == 0:
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    # Unbacked beta returns False without guarding; backed beta == 0 specializes.
+    if guard_or_false(beta == 0):
+        if self.device.type == "cpu":
+            # CPU eager checks self's shape for every beta; CUDA does not.
+            self.expand_as(out)
         return out
 
     self.expand_as(out)
@@ -6118,10 +6125,12 @@ def baddbmm(self, batch1, batch2, beta=1, alpha=1):
     if not self.is_floating_point() and not self.is_complex():
         beta = int(beta)
         alpha = int(alpha)
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     result = torch.bmm(batch1, batch2)
     if not isinstance(alpha, numbers.Number) or alpha != 1:
         result = result * alpha
-    if isinstance(beta, numbers.Number) and beta == 0:
+    if guard_or_false(beta == 0):
         return result
     if not isinstance(beta, numbers.Number) or beta != 1:
         self = self * beta
@@ -6129,18 +6138,22 @@ def baddbmm(self, batch1, batch2, beta=1, alpha=1):
 
 
 def _gemm_skipped_at_alpha_zero(alpha: NumberType, device: torch.device) -> bool:
-    """Whether eager `baddbmm.dtype` skips the GEMM when `alpha` is constant 0.
+    """Whether `baddbmm.dtype` skips the GEMM when `alpha` is 0.
 
     CUDA's cuBLAS batched GEMM does not read `batch1` and `batch2` when
     `alpha == 0`, so inf and NaN in them do not reach the output:
 
-        alpha=0 on CUDA         True
-        alpha=0 on CPU          False: eager skips it only where a BLAS GEMM
-                                serves the dtype; its fallback loop gives NaN
-        alpha=0 on XPU          False: computes 0 * (batch1 @ batch2)
-        alpha a SymFloat        False: no guard on its value
+        alpha=0 on CUDA (non-ROCm)  True
+        alpha=0 elsewhere           False (ROCm, CPU, XPU run the GEMM)
+        unbacked SymFloat alpha     False (no guard on its value)
     """
-    return isinstance(alpha, numbers.Number) and alpha == 0 and device.type == "cuda"
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    return (
+        device.type == "cuda"
+        and torch.version.hip is None
+        and guard_or_false(alpha == 0)
+    )
 
 
 @register_decomposition([aten.baddbmm.dtype, aten.baddbmm.dtype_out])
@@ -6178,8 +6191,10 @@ def baddbmm_dtype(
     # Like eager, check self's shape even when beta == 0 ignores its values.
     self.expand_as(result)
 
-    # A SymFloat beta adds the bias: no guard on its value.
-    if isinstance(beta, numbers.Number) and beta == 0:
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    # Unbacked beta returns False without guarding; backed beta == 0 specializes.
+    if guard_or_false(beta == 0):
         return result
 
     self = self.to(out_dtype)

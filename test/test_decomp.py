@@ -21,8 +21,8 @@ from torch._ops import DispatchKey
 from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_TRITON,
-    SM80OrLater,
     TEST_CUDA,
     tf32_off,
 )
@@ -37,6 +37,7 @@ from torch.testing._internal.common_device_type import (
     ops,
     skip,
     skipCUDAIf,
+    skipCUDAIfRocm,
     skipOps,
     xfail,
 )
@@ -54,6 +55,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     suppress_warnings,
     TEST_WITH_ASAN,
+    TEST_WITH_ROCM,
     TEST_WITH_SLOW,
     TestCase,
     unMarkDynamoStrictTest,
@@ -1995,7 +1997,6 @@ class DecompOneOffTests(TestCase):
             self.assertEqual(res, ref)
 
     @onlyOn(["cpu", "cuda", "xpu"])
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
     @skipIfCrossRef
     def test_addmm_out_dtype_decomp_same_dtype_and_errors(self, device):
         # 200 * 200 * 8 overflows fp16 (max 65504) unless alpha scales it first.
@@ -2027,7 +2028,7 @@ class DecompOneOffTests(TestCase):
                 )
 
     @onlyOn(["cpu", "cuda", "xpu"])
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
     @skipIfCrossRef
     @parametrize(
         "input_dtype,out_dtype,bias_dtype,bias_shape,beta,alpha",
@@ -2065,7 +2066,7 @@ class DecompOneOffTests(TestCase):
             batch1 = make_tensor((2, 4, 8), dtype=input_dtype, device=device)
             batch2 = make_tensor((2, 8, 4), dtype=input_dtype, device=device)
 
-        if alpha == 0 and self.device_type == "cuda":
+        if alpha == 0 and self.device_type == "cuda" and not TEST_WITH_ROCM:
             # cuBLAS skips the product at alpha == 0, so inf in a batch gives no NaN.
             batch1[0, 0, 0] = float("inf")
 
@@ -2083,7 +2084,7 @@ class DecompOneOffTests(TestCase):
         self.assertEqual(res, ref)
 
     @onlyOn(["cpu", "cuda", "xpu"])
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
     @skipIfCrossRef
     def test_baddbmm_out_dtype_decomp_noncontiguous_bias_strides(self, device):
         batch1 = make_tensor((2, 4, 8), dtype=torch.bfloat16, device=device)
@@ -2100,7 +2101,7 @@ class DecompOneOffTests(TestCase):
         self.assertEqual(res, ref)
 
     @onlyCUDA
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIfRocm
     @skipIfCrossRef
     def test_baddbmm_out_dtype_decomp_alpha_zero_no_gemm_or_temp(self, device):
         from torch.fx.experimental.proxy_tensor import make_fx

@@ -95,7 +95,6 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
     PLATFORM_SUPPORTS_INT_MM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM80OrLater,
     SM90OrLater,
     TEST_CUDNN,
     tf32_on_and_off,
@@ -12438,7 +12437,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         lambda device: device not in ("cpu", "cuda", "xpu"),
         "out_dtype requires CPU, CUDA, or XPU",
     )
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
     @config.patch(cpp_wrapper=True)
     @skip_if_halide
     def test_baddbmm_out_dtype_cpp_wrapper(self):
@@ -12448,7 +12447,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # alpha == 0 skips the GEMM on CUDA, like cuBLAS: inf in a batch gives no
         # NaN. CPU skips it only with a BLAS GEMM for the dtype.
         alpha_zero_lhs = lhs.clone()
-        if self.device == "cuda":
+        if self.device == "cuda" and not torch.version.hip:
             alpha_zero_lhs[0, 0, 0] = float("inf")
 
         # 2 * 200 * 200 * 7 overflows fp16 (max 65504) unless alpha scales it first.
@@ -12480,14 +12479,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                     torch.compile(fn, fullgraph=True), bias, batch1, batch2
                 )
                 self.assertEqual(actual, expected)
-                if alpha == 0 and self.device == "cuda":
+                if alpha == 0 and self.device == "cuda" and not torch.version.hip:
                     self.assertNotIn("bmm_dtype", code)
 
     @skip_if_device(
         lambda device: device not in ("cpu", "cuda", "xpu"),
         "out_dtype requires CPU, CUDA, or XPU",
     )
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_addmm_baddbmm_out_dtype_symbolic_beta(self):
         bias = make_tensor((3,), dtype=torch.float32, device=self.device)
@@ -12514,6 +12513,24 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 expected = fn(*args)
                 actual = torch.compile(fn, fullgraph=True)(*args)
                 self.assertEqual(actual, expected)
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_addmm_dynamic_beta_zero_ignores_nan_bias(self):
+        # GPU K == 1 and CPU M == N == 1 take Inductor's pointwise addmm rewrite.
+        m, k, n = (1, 8, 1) if self.device == "cpu" else (64, 1, 32)
+        mat1 = torch.randn(m, k, device=self.device)
+        mat2 = torch.randn(k, n, device=self.device)
+        nan_bias = torch.full((m, n), float("nan"), device=self.device)
+
+        def fn(bias, a, b, beta):
+            return torch.addmm(bias, a, b, beta=beta)
+
+        compiled = torch.compile(fn, dynamic=True)
+        for beta in (0.0, 0.5):
+            self.assertEqual(
+                compiled(nan_bias, mat1, mat2, beta),
+                fn(nan_bias, mat1, mat2, beta),
+            )
 
     @skip_if_device(
         lambda device: device not in ("cpu", "cuda", "xpu"),

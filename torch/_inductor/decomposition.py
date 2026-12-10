@@ -2,7 +2,6 @@
 import functools
 import logging
 import math
-import numbers
 import operator
 import sys
 from collections.abc import Callable, Sequence
@@ -635,7 +634,7 @@ def addmm(
     beta: torch.types.Number = 1,
     alpha: torch.types.Number = 1,
 ) -> torch.Tensor:
-    if isinstance(beta, numbers.Number) and beta == 0 and mat1.device.type != "cuda":
+    if mat1.device.type != "cuda" and guard_or_false(beta == 0):
         # CPU and MPS eager check that self expands to the output even though
         # beta == 0 ignores its values, XPU checks a looser broadcast and CUDA
         # doesn't check. tuned_addmm drops self, so check here.
@@ -652,16 +651,12 @@ def addmm(
     def add_input(out: torch.Tensor) -> torch.Tensor:
         # Unconditional: `if alpha != 1` would guard on an unbacked alpha.
         out = alpha * out
-        if isinstance(beta, numbers.Number) and beta == 0:
+        if guard_or_false(beta == 0):
             return out
         return out + beta * self.expand(out.shape)
 
     if mat1.device.type not in ["cpu", "mps"]:
-        if (
-            isinstance(beta, numbers.Number)
-            and beta == 0
-            and mat1.device.type == "cuda"
-        ):
+        if mat1.device.type == "cuda" and guard_or_false(beta == 0):
             return NotImplemented
         if (
             statically_known_true(mat1.size(-1) == 1)

@@ -34,7 +34,6 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM80OrLater,
     SM90OrLater,
     TEST_MULTIGPU,
     tf32_on_and_off,
@@ -169,7 +168,7 @@ class CudaReproTests(TestCase):
         if not cpp_wrapper:
             FileCheck().check("extern_kernels.addmm_dtype").run(code)
 
-    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bf16 GEMMs need bfloat16 support")
     @parametrize("self_dtype", [torch.float32, torch.bfloat16])
     @parametrize("inp_shape", [(4, 64, 32), (32,), ()])
     @parametrize("beta", [0.0, 1.0, 2.0])
