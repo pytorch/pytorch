@@ -1055,26 +1055,19 @@ def _dict_items_and_order(
             skip_frame=True,
             apply_to_code=False,
         )
-    hashes = tuple(h for _, h in pairs)
-    layout = torch._C._dynamo.dict_lookup_layout(value)
-    install_guard(
-        source.make_guard(
-            functools.partial(
-                GuardBuilder.ORDERED_DICT_STORED_HASHES, expected=(hashes, layout)
-            )
-        )
-    )
     return snapshot, reordered, {id(k): h for k, h in pairs if id(k) in sensitive_keys}
 
 
 def _check_ordered_dict_layout(value: object, mapping: ConstDictVariable) -> None:
-    # Deletion can leave two tables with identical entries but different collision probes.
+    if not isinstance(mapping, OrderedDictVariable):
+        raise AssertionError("expected an OrderedDict tracker")
+    # Raw dict iteration needs no lookup guards. A probe needs the original hash table.
     layout = torch._C._dynamo.dict_lookup_layout(value)
-    if layout is None or layout != torch._C._dynamo.dict_lookup_layout(mapping.items):
-        if not isinstance(mapping, OrderedDictVariable):
-            raise AssertionError("expected an OrderedDict tracker")
-        mapping.storage_only_items = mapping.items
-        del mapping.items
+    storage = mapping.items
+    if layout is not None and layout == torch._C._dynamo.dict_lookup_layout(storage):
+        mapping.lookup_snapshot = tuple(k._hash for k in dict.keys(storage)), layout
+    mapping.storage_only_items = storage
+    del mapping.items
 
 
 def _build_dict_items(
@@ -1889,7 +1882,9 @@ class VariableBuilder:
             items = [
                 LazyVariableTracker.create(
                     v,
-                    source=NonSerializableSetGetItemSource(self.source, i),
+                    source=NonSerializableSetGetItemSource(
+                        self.source, i, from_set_storage=set_var_cls is SetVariable
+                    ),
                     tx=self.tx,
                 )
                 for i, v in enumerate(L)
