@@ -305,6 +305,7 @@ def _try_is_cow_tensor(value: object) -> bool | object:
 class FunctionCodeMetadata(NamedTuple):
     code: types.CodeType
     globals_module: str
+    is_namedtuple_new: bool = False
 
     def qualified_name(self) -> str:
         # co_qualname is new in Python 3.11.
@@ -312,22 +313,52 @@ class FunctionCodeMetadata(NamedTuple):
         return f"{self.globals_module}.{name}"
 
 
+def _namedtuple_new_globals_name(value: types.FunctionType) -> str | None:
+    # collections.namedtuple / typing.NamedTuple builds __new__ via eval into a
+    # private dict with {"_tuple_new": tuple.__new__, "__builtins__": {},
+    # "__name__": f"namedtuple_{typename}"}.
+    g = value.__globals__
+    if type(g) is not dict or len(g) != 3:
+        return None
+    name = g.get("__name__")
+    if not isinstance(name, str) or not name.startswith("namedtuple_"):
+        return None
+    builtins_dict = g.get("__builtins__")
+    if (
+        type(builtins_dict) is not dict
+        or builtins_dict
+        or value.__builtins__ is not builtins_dict
+    ):
+        return None
+    tuple_new = g.get("_tuple_new")
+    if not (
+        tuple_new is tuple.__new__
+        or (type(tuple_new) is type(tuple.__new__) and tuple_new == tuple.__new__)
+    ):
+        return None
+    return name
+
+
 def _function_code_metadata(value: object) -> FunctionCodeMetadata | None:
     if type(value) is not types.FunctionType:
         return None
     module = _globals_module(value.__globals__)
-    if module is None or value.__builtins__ is not builtins.__dict__:
-        return None
-    return FunctionCodeMetadata(value.__code__, module.__name__)
+    if module is not None and value.__builtins__ is builtins.__dict__:
+        return FunctionCodeMetadata(value.__code__, module.__name__)
+    if (nt_name := _namedtuple_new_globals_name(value)) is not None:
+        return FunctionCodeMetadata(value.__code__, nt_name, is_namedtuple_new=True)
+    return None
 
 
 def _function_code_matches(value: object, expected: FunctionCodeMetadata) -> bool:
     # The code first: a different function fails there, before the globals
     # module is resolved.
+    if type(value) is not types.FunctionType or value.__code__ != expected.code:
+        return False
+    if expected.is_namedtuple_new:
+        return _namedtuple_new_globals_name(value) == expected.globals_module
     return (
-        type(value) is types.FunctionType
-        and value.__code__ == expected.code
-        and value.__builtins__ is builtins.__dict__
+        value.__builtins__ is builtins.__dict__
         and getattr(_globals_module(value.__globals__), "__name__", None)
         == expected.globals_module
     )
@@ -3556,13 +3587,15 @@ class GuardBuilder(GuardBuilderBase):
         def guard_fn(value: object) -> bool:
             if type(value) is not types.FunctionType:
                 return False
-            if (
-                last_match
-                and value.__code__ is last_match[0][0]
-                and value.__globals__ is last_match[0][1]
-                and value.__builtins__ is builtins.__dict__
-            ):
-                return True
+            if last_match and value.__code__ is last_match[0][0]:
+                if expected.is_namedtuple_new:
+                    if _namedtuple_new_globals_name(value) == expected.globals_module:
+                        return True
+                elif (
+                    value.__globals__ is last_match[0][1]
+                    and value.__builtins__ is builtins.__dict__
+                ):
+                    return True
             if not _function_code_matches(value, expected):
                 return False
             # Holding both keeps their ids from being reused.

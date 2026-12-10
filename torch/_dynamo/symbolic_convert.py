@@ -124,6 +124,7 @@ from .output_graph import (
     OutputGraph,
     StackLocalsMetadata,
 )
+from .package import FunctionPicklerBase
 from .polyfills import (
     impl_IS_MAPPING,
     impl_MATCH_CLASS,
@@ -6635,9 +6636,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             return None
         cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
         if isinstance(cls_var, LazyVariableTracker):
-            if not cls_var.is_realized():
-                return None
-            cls_var = cls_var.realize()
+            cls_var = cls_var.unwrap()
         if not isinstance(cls_var, UserDefinedClassVariable):
             return None
         cls = cls_var.value
@@ -6647,19 +6646,11 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             not isinstance(mod_name, str)
             or "torch_package" in mod_name
             or not isinstance(qualname, str)
-            or "<locals>" in qualname.split(".")
+            or not FunctionPicklerBase._fqn_resolves(cls)
         ):
             return None
         mod = sys.modules.get(mod_name)
         if not isinstance(mod, types.ModuleType):
-            return None
-        obj: Any = mod
-        try:
-            for attr in qualname.split("."):
-                obj = getattr(obj, attr)
-        except AttributeError:
-            return None
-        if obj is not cls:
             return None
         if (
             getattr(getattr(cls, "__new__", None), "__globals__", None)
