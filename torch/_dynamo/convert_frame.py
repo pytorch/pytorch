@@ -1640,11 +1640,15 @@ def _compile(
         dynamo_config_override = get_dynamo_config_override_for_compile_id(
             compile_id, config.debug_dynamo_config_override
         )
+        backend = innermost_backend(compiler_fn)
         try:
             with (
                 config.patch(dynamo_config_override)
                 if dynamo_config_override
-                else contextlib.nullcontext()
+                else contextlib.nullcontext(),
+                backend.tracing_config_patch()
+                if isinstance(backend, torch._TorchCompileInductorWrapper)
+                else contextlib.nullcontext(),
             ):
                 dynamo_output = compile_frame(
                     code,
