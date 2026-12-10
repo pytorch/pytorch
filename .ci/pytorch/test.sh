@@ -277,10 +277,11 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda* || "$BUILD_ENVIRONMENT" == *rocm* ]]; then
 elif [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   export PYTORCH_TESTING_DEVICE_ONLY_FOR="xpu"
   # setting PYTHON_TEST_EXTRA_OPTION
-  # XPU runners have no S3 write access
-  export PYTHON_TEST_EXTRA_OPTION="--xpu --no-upload-artifacts-while-running"
+  export PYTHON_TEST_EXTRA_OPTION="--xpu"
   # disable timeout due to shard not balance for xpu
   export NO_TEST_TIMEOUT=True
+  # The XPU test container has no S3 write credentials for gha-artifacts
+  export PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING=1
 elif [[ "$BUILD_ENVIRONMENT" == *pallas-tpu* ]]; then
   export PYTORCH_TESTING_DEVICE_ONLY_FOR="tpu"
 fi

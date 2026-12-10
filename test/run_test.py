@@ -2015,11 +2015,6 @@ def parse_args():
         action="store_true",
         default=IS_CI,
     )
-    parser.add_argument(
-        "--no-upload-artifacts-while-running",
-        action="store_true",
-        help="Disable uploading artifacts while running, regardless of --upload-artifacts-while-running",
-    )
 
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -2037,7 +2032,8 @@ def parse_args():
     if "--" in extra:
         extra.remove("--")
     args.additional_args = extra
-    if args.no_upload_artifacts_while_running:
+    # Overrides an explicit --upload-artifacts-while-running for the whole runner
+    if os.environ.get("PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING") == "1":
         args.upload_artifacts_while_running = False
     return args
 

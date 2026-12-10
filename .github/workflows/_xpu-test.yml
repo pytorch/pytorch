@@ -325,6 +325,9 @@ jobs:
         uses: ./.github/actions/upload-test-artifacts
         if: always() && steps.test.conclusion && steps.test.conclusion != 'skipped'
         with:
+          # The XPU test container has no S3 write credentials for gha-artifacts,
+          # so upload directly to GHA. Run reports are uploaded to S3 below with
+          # a dedicated write role.
           skip-s3: true
           file-suffix: ${{ github.job }}-${{ matrix.config }}-${{ matrix.shard }}-${{ matrix.num_shards }}-${{ matrix.runner }}_${{ steps.get-job-id.outputs.job-id }}
 
