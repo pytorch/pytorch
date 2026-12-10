@@ -1690,6 +1690,7 @@ class Reduction(Loops):
         reduction_numel_hint: int,
         numel_hint: int,
         num_sm: int,
+        reduction_numel_is_static: bool = True,
     ) -> int:
         """Choose one bounded split for the experimental large-output OUTER plan.
 
@@ -1710,17 +1711,26 @@ class Reduction(Loops):
 
         # Writing and rereading S FP32 partials costs 8*S*X bytes. Relative to
         # the BF16 input's 2*R*X bytes, S <= R/64 keeps this below 6.25%.
-        traffic_limited_splits = reduction_numel_hint // 64
+        # When R/64 is itself a legal split, it leaves 64 rows per split and the
+        # first stage becomes a slower persistent reduction, so keep at least
+        # 128 rows; depths of 1024-2047 still split eight ways.
+        rows_per_split_aligned = (
+            reduction_numel_is_static
+            and reduction_numel_hint % (64 * split_quantum) == 0
+        )
+        traffic_limited_splits = reduction_numel_hint // (
+            128 if rows_per_split_aligned else 64
+        )
         workspace_limited_splits = (
             Reduction.EXPERIMENTAL_LARGE_OUTPUT_OUTER_MAX_WORKSPACE_BYTES
             // (4 * max(numel_hint, 1))
         )
         legal_max = min(max_splits, traffic_limited_splits, workspace_limited_splits)
         legal_max = (legal_max // split_quantum) * split_quantum
-        if legal_max < min_splits:
+        if legal_max < (split_quantum if rows_per_split_aligned else min_splits):
             return 1
 
-        return max(min_splits, min(target_splits, legal_max))
+        return max(min(min_splits, legal_max), min(target_splits, legal_max))
 
     @staticmethod
     def _should_use_experimental_large_output_outer_plan(
@@ -1728,25 +1738,48 @@ class Reduction(Loops):
         numel_hint: int,
         split: int,
         reduction_numel_is_static: bool = True,
+        num_sm: int | None = None,
     ) -> bool:
         """Whether a split of ``split`` beats the one-pass plan for this shape.
 
         The normal one-pass Blackwell plan uses R0_BLOCK=64. Runtime-matched
         production sweeps show a sharp schedule cliff when a deep leading
         reduction has a tail at that granularity, while aligned depths favor
-        the one-pass plan. Output tails and shallow reductions stay on the
-        one-pass path; the split and workspace bounds come from
-        _experimental_large_output_outer_split_factor. A symbolic depth cannot be
-        known to be aligned at runtime, so it is treated as having a tail
-        instead of deciding from its hint.
+        the one-pass plan unless there are few outputs (see
+        _is_experimental_large_output_outer_few_outputs). Output tails and
+        shallow reductions stay on the one-pass path; the split and workspace
+        bounds come from _experimental_large_output_outer_split_factor. A
+        symbolic depth cannot be known to be aligned at runtime, so it is
+        treated as having a tail instead of deciding from its hint.
         """
+        few_outputs = (
+            num_sm is not None
+            and Reduction._is_experimental_large_output_outer_few_outputs(
+                reduction_numel_hint, numel_hint, num_sm
+            )
+        )
         return (
-            reduction_numel_hint >= 4096
-            and (not reduction_numel_is_static or reduction_numel_hint % 64 != 0)
+            (
+                (
+                    reduction_numel_hint >= 4096
+                    and (
+                        not reduction_numel_is_static or reduction_numel_hint % 64 != 0
+                    )
+                )
+                or few_outputs
+            )
             and numel_hint >= 8192
             and numel_hint % 128 == 0
             and split > 1
         )
+
+    @staticmethod
+    def _is_experimental_large_output_outer_few_outputs(
+        reduction_numel_hint: int, numel_hint: int, num_sm: int
+    ) -> bool:
+        """Under two 128-wide one-pass CTAs per SM: the one-pass plan is
+        latency-bound, so a split wins at any depth of at least 1024."""
+        return reduction_numel_hint >= 1024 and numel_hint < 2 * 128 * num_sm
 
     @staticmethod
     def num_splits(
@@ -1874,8 +1907,18 @@ class Reduction(Loops):
         numel_static = _is_static(numel) or V.graph.sizevars.statically_known_equals(
             numel, numel_hint
         )
+        structural_plan_allowed = (
+            should_split
+            and (
+                not config.triton.autotune_experimental_large_output_outer_reductions
+                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
+            )
+            and not config.deterministic
+            and not config.batch_invariant
+            and not torch.are_deterministic_algorithms_enabled()
+        )
         preserve_large_outer_hint = (
-            config.max_autotune
+            (config.max_autotune or structural_plan_allowed)
             and reduction_type == "sum"
             and src_dtype in (torch.float16, torch.bfloat16, torch.float32)
             and dst_dtype == torch.float32
@@ -1883,7 +1926,12 @@ class Reduction(Loops):
             and torch.version.hip is None
             and props.major is not None
             and props.major >= 10
-            and reduction_numel_hint >= 2048
+            and (
+                reduction_numel_hint >= 2048
+                or Reduction._is_experimental_large_output_outer_few_outputs(
+                    reduction_numel_hint, numel_hint, num_sm
+                )
+            )
             and (
                 (reduction_numel_static and numel_static)
                 # Backed symbolic sizes are eligible too: the plan is chosen from
@@ -1897,17 +1945,7 @@ class Reduction(Loops):
                 )
             )
         )
-        split_large_outer = (
-            preserve_large_outer_hint
-            and should_split
-            and (
-                not config.triton.autotune_experimental_large_output_outer_reductions
-                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
-            )
-            and not config.deterministic
-            and not config.batch_invariant
-            and not torch.are_deterministic_algorithms_enabled()
-        )
+        split_large_outer = preserve_large_outer_hint and structural_plan_allowed
         if large_output and not preserve_large_outer_hint:
             return ReductionHint.DEFAULT, 1
 
@@ -2095,13 +2133,17 @@ class Reduction(Loops):
                     )
                 ):
                     split = Reduction._experimental_large_output_outer_split_factor(
-                        reduction_numel_hint, numel_hint, num_sm
+                        reduction_numel_hint,
+                        numel_hint,
+                        num_sm,
+                        reduction_numel_is_static=reduction_numel_static,
                     )
                     if Reduction._should_use_experimental_large_output_outer_plan(
                         reduction_numel_hint,
                         numel_hint,
                         split,
                         reduction_numel_is_static=reduction_numel_static,
+                        num_sm=num_sm,
                     ):
                         return ReductionHint.OUTER, split
                 return ReductionHint.OUTER_NO_SPLIT, 1
@@ -2485,13 +2527,15 @@ class Reduction(Loops):
                     ) or V.graph.sizevars.statically_known_equals(
                         reduction_numel, reduction_numel_hint
                     )
+                    num_sm = DeviceProperties.create(device).multi_processor_count
                     split_reduction._whole_plan_outer_reduction = (
-                        numel_hint
-                        >= DeviceProperties.create(device).multi_processor_count
-                        * 2
-                        * 32
+                        numel_hint >= num_sm * 2 * 32
                         and Reduction._should_use_experimental_large_output_outer_plan(
-                            reduction_numel_hint, numel_hint, int(split), static_depth
+                            reduction_numel_hint,
+                            numel_hint,
+                            int(split),
+                            static_depth,
+                            num_sm=num_sm,
                         )
                     )
             return out
