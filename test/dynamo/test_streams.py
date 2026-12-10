@@ -379,6 +379,132 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
         self.assertEqual(ctrl.args[2:], (mean,))
 
+    def test_control_deps_getitem_defined_after_later_sync(self) -> None:
+        # mean is defined after the wait_stream, so the wait's forward dep is
+        # var_mean. The record_event still moves mean in front of itself and
+        # rewires out to its passthrough, which the wait has to thread. Stream 1
+        # isn't part of wait_stream(2, 3), so nothing else orders out after it.
+        # var is defined after the wait too, but it is read on stream 5, not the
+        # waiting stream, so y must not be ordered after the wait.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 3))
+        var = graph.call_function(operator.getitem, (var_mean, 0))
+        var.meta["val"] = torch.ones(())
+        set_stream(var, 1)
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        y = graph.call_function(torch.ops.aten.add.Tensor, (var, 1))
+        y.meta["val"] = torch.ones(())
+        set_stream(y, 5)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 2)
+        graph.output((y, out))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertIn("wait_stream", later_ctrl.args[1].name)
+        self.assertEqual(set(record_ctrl.args[2:]), {var, mean})
+        self.assertIs(out.args[0].args[0], later_ctrl)
+        self.assertIs(y.args[0].args[0], record_ctrl)
+
+    def test_control_deps_nested_getitem_defined_after_later_sync(self) -> None:
+        # Like test_control_deps_getitem_defined_after_later_sync, but the late
+        # getitem reads a nested tuple, so the wait's forward dep is the outer
+        # container and leaf has to be found through inner.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        def nested(x):
+            return (x, x), x
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        outer = graph.call_function(nested, (inp,))
+        outer.meta["val"] = ((torch.ones(2), torch.ones(2)), torch.ones(2))
+        set_stream(outer, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.call_function(torch.ops.streams.wait_stream.default, (2, 3))
+        inner = graph.call_function(operator.getitem, (outer, 0))
+        inner.meta["val"] = (torch.ones(2), torch.ones(2))
+        set_stream(inner, 1)
+        leaf = graph.call_function(operator.getitem, (inner, 0))
+        leaf.meta["val"] = torch.ones(2)
+        set_stream(leaf, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (leaf, 2))
+        out.meta["val"] = torch.ones(2)
+        set_stream(out, 2)
+        graph.output(out)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        graph.lint()
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(record_ctrl.args[2:], (leaf,))
+        self.assertIs(out.args[0].args[0], later_ctrl)
+
+    def test_full_barrier_records_late_getitems(self) -> None:
+        # A getitem defined after a full barrier and read in the same partition
+        # is recorded for it, keyed by the container.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            _collect_sync_forward_deps,
+            set_stream,
+        )
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(2)
+        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        set_stream(var_mean, 1)
+        barrier = graph.call_function(
+            torch.ops.streams.synchronize_stream.default, (1,)
+        )
+        mean = graph.call_function(operator.getitem, (var_mean, 1))
+        mean.meta["val"] = torch.ones(())
+        set_stream(mean, 1)
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
+        out.meta["val"] = torch.ones(())
+        set_stream(out, 2)
+        graph.output(out)
+
+        _, full_barrier_deps, late_getitems = _collect_sync_forward_deps(graph)
+
+        self.assertIn(var_mean, full_barrier_deps[barrier])
+        self.assertEqual(list(late_getitems[barrier]), [var_mean])
+        self.assertEqual(list(late_getitems[barrier][var_mean]), [mean])
+
     def test_expand_multi_output_deps_nested_and_other_users(self) -> None:
         import operator
 
@@ -472,7 +598,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         bw_node.meta["partitioner_tag"] = "is_backward"
         graph.output((fw_node, bw_node))
 
-        _, deps = _collect_sync_forward_deps(graph)
+        _, deps, _ = _collect_sync_forward_deps(graph)
         self.assertEqual(list(deps[barrier]), [fw_input])
 
     def test_backward_full_barrier_filters_forward_sync_deps(self) -> None:
@@ -509,7 +635,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         set_stream(consumer, 1)
         graph.output(consumer)
 
-        wait_deps, _ = _collect_sync_forward_deps(graph)
+        wait_deps, _, _ = _collect_sync_forward_deps(graph)
         self.assertEqual(list(wait_deps[wait]), [inp])
 
     def test_wait_stream_forward_deps_respect_partition(self) -> None:
@@ -535,7 +661,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         set_stream(bw_node, 1)
         graph.output((fw_node, bw_node))
 
-        wait_deps, _ = _collect_sync_forward_deps(graph)
+        wait_deps, _, _ = _collect_sync_forward_deps(graph)
         self.assertEqual(list(wait_deps[fw_wait]), [fw_input])
         self.assertEqual(list(wait_deps[bw_wait]), [bw_input])
 
