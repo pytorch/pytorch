@@ -1981,6 +1981,41 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         )
 
     @with_comms
+    @parametrize("ord", [-1, -2.5, float("-inf"), float("inf")])
+    def test_norm_without_identity_empty_shard(self, ord):
+        # The norm kernels raise on an empty reduced dim for ord = inf and every
+        # negative ord: these norms have no identity. Shard splits like
+        # torch.chunk, so 2 * world_size - 2 rows leave the last rank none (6
+        # rows on 4 ranks are split 2, 2, 2, 0). Such shards are gathered
+        # first, while a reduction over the other dim stays sharded.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        torch.manual_seed(0)
+        x = torch.randn(2 * ws - 2 if ws > 2 else 1, 5, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        norms = [
+            lambda t: torch.linalg.vector_norm(t, ord),
+            lambda t: torch.linalg.vector_norm(t, ord, dim=0),
+            lambda t: torch.linalg.norm(t, ord, dim=0),
+            lambda t: torch.norm(t, ord),
+            lambda t: torch._foreach_norm([t], ord)[0],
+        ]
+        for fn in norms:
+            self.assertEqual(fn(dx).full_tensor(), fn(x))
+        out = torch.linalg.vector_norm(dx, ord, dim=1)
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(out.full_tensor(), torch.linalg.vector_norm(x, ord, dim=1))
+
+        # Uneven but non-empty shards keep the sharded strategy.
+        y = torch.randn(2 * ws - 1, 5, device=self.device_type)
+        dy = distribute_tensor(y, device_mesh, [Shard(0)])
+        with CommDebugMode() as comm_mode:
+            out = torch.linalg.vector_norm(dy, ord)
+        self.assertTrue(out.placements[0].is_partial())
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(out.full_tensor(), torch.linalg.vector_norm(y, ord))
+
+    @with_comms
     def test_foreach_powsum_sharded(self):
         """Test that _foreach_powsum produces correct values and placements for sharded input."""
         device_mesh = self.build_device_mesh()
