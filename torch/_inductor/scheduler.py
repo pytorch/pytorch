@@ -8977,8 +8977,11 @@ class Scheduler:
                             break
                         elif res and fusible_choice:
                             choice.precompile()
+                            # XPU's static launcher reports n_regs == 0 (Level Zero
+                            # cannot query a register count); _fuse_epilogue
+                            # already treats missing register info as "allow".
                             # pyrefly: ignore [missing-attribute]
-                            if not (res.launchers and choice.n_regs):
+                            if not res.launchers or choice.n_regs is None:
                                 raise AssertionError(
                                     "expected res.launchers and choice.n_regs to be set"
                                 )
@@ -14181,7 +14184,7 @@ class Scheduler:
                 V.graph.wrapper_code.codegen_cuda_mempool_exit()
 
             if all(isinstance(n, SchedulerNode) for n in node.get_nodes()):
-                from .codegen.multi_kernel import MultiKernel
+                from .codegen.multi_kernel import leaf_kernels
                 from .codegen.triton import TritonKernel
 
                 waited = isinstance(kernel, TritonKernel) and kernel._pdl_has_wait
@@ -14198,12 +14201,18 @@ class Scheduler:
                     previous_nodes_by_stream[stream_key] = []
                 if stream_key in previous_nodes_by_stream:
                     previous_nodes_by_stream[stream_key].append(node)
-                if isinstance(kernel, MultiKernel):
-                    kernel = kernel.kernels[0]
-                if isinstance(kernel, TritonKernel) and kernel.args.workspace_args:
+                if any(
+                    isinstance(k, TritonKernel) and k.args.workspace_args
+                    for k in leaf_kernels(kernel)
+                ):
                     previous_nodes_by_stream.pop(stream_key, None)
             else:
                 previous_nodes_by_stream.pop(stream_key, None)
+
+        if self.current_stream_idx is not None:
+            # Close the stream context inside the device guard, so the guard's
+            # finally: stays outermost.
+            self.generate_stream_ctx_exit()
 
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen
