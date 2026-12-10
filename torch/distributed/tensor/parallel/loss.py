@@ -466,13 +466,13 @@ def _nll_loss_and_log_softmax_backward(
         grad_output = grad_output / total_weight
 
     target = target.unsqueeze(channel_dim)
-    safe_target = torch.where(target != ignore_index, target, 0)
+    safe_target_ = torch.where(target != ignore_index, target, 0)
     grad_input = torch.zeros_like(x)
 
     # The following code block is a distributed version of
     # grad_input = torch.scatter(grad_input, channel_dim, safe_target, -1.0)
     partial_placement = _MaskPartial(offset_shape=input_shape, offset_dim=channel_dim)
-    safe_target = safe_target.squeeze(channel_dim).flatten()
+    safe_target = safe_target_.squeeze(channel_dim).flatten()
     masked_safe_target = partial_placement._partition_value(safe_target, mesh, mesh_dim)
     # only update grad_input to -1 if not masked
     if partial_placement.mask_buffer.data is None:
@@ -506,9 +506,7 @@ def _nll_loss_and_log_softmax_backward(
         new_shape = list(x.shape)
         new_shape[channel_dim] = -1
         w = weight.expand(new_shape)
-        w_target = torch.gather(
-            w, channel_dim, torch.where(target != ignore_index, target, 0)
-        )
+        w_target = torch.gather(w, channel_dim, safe_target_)
         grad_output = grad_output * w_target
 
     grad_output = torch.where(target != ignore_index, grad_output, 0)
