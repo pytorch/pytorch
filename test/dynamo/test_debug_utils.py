@@ -157,7 +157,7 @@ class TestDebugUtils(TestCase):
 
         with patch.object(torch.ops, "loaded_libraries", set()):
             source = generate_compiler_repro_string(gm, args)
-        self.assertNotIn("torch.ops.load_library(", source)
+        self.assertIn("import torch\nfrom torch import tensor, device", source)
 
         libraries = {"/tmp/libb.so", "/tmp/liba.so"}
         with patch.object(torch.ops, "loaded_libraries", libraries):
@@ -167,13 +167,19 @@ class TestDebugUtils(TestCase):
             )
 
         self.assertIn(
-            """import torch
-torch.ops.load_library('/tmp/liba.so')
-torch.ops.load_library('/tmp/libb.so')
-from torch import tensor, device""",
+            """import warnings
+for _lib in ['/tmp/liba.so', '/tmp/libb.so']:
+    try:
+        torch.ops.load_library(_lib)
+    except OSError as exc:
+        warnings.warn(f"Could not load custom op library {_lib!r}: {exc}")""",
             source,
         )
-        self.assertNotIn("torch.ops.load_library(", stable_source)
+        self.assertIn(
+            "# custom op libraries omitted due to stable_output=True", stable_source
+        )
+        for path in libraries:
+            self.assertNotIn(path, stable_source)
 
     def test_cast_model_to_fp64_dtype_args(self):
         # Test that dtype arguments are converted to fp64
