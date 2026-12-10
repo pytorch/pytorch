@@ -43,7 +43,7 @@ class TestFakeTransport(TransportTestMixin, TestCase):
 
     def test_connect_and_register_validation(self):
         with FakeTransport() as transport:
-            with self.assertRaises(TypeError):
+            with self.assertRaisesRegex(TypeError, "must be bytes"):
                 transport.connect("fake://peer")  # type: ignore[arg-type]
             with self.assertRaisesRegex(ValueError, "malformed"):
                 transport.connect(b"other://peer")

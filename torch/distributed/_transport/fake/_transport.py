@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 import threading
 import time
+import weakref
 from concurrent.futures import Future as _ThreadFuture
 from dataclasses import dataclass, replace
 from typing import Any, cast, Literal, Self, TYPE_CHECKING
@@ -34,7 +35,9 @@ _URL_PREFIX = "fake://"
 _DEFAULT_MAX_NOTIFICATION_SIZE = 4 << 10
 
 _endpoints_lock = threading.Lock()
-_endpoints: dict[str, FakeTransport] = {}
+_endpoints: weakref.WeakValueDictionary[str, FakeTransport] = (
+    weakref.WeakValueDictionary()
+)
 _next_id = itertools.count()
 
 
@@ -427,6 +430,11 @@ class FakeTransport(Transport):
                     local_slice.copy_(remote_slice[:size])
                 else:
                     remote_slice[:size].copy_(local_slice)
+            for dev in {local_slice.device, remote_slice.device}:
+                if dev.type != "cpu":
+                    event = torch.Event(device=dev)
+                    event.record()
+                    event.synchronize()
         if notification is not None:
             peer._deliver_notification(self._peer_id, notification)
         effective_timeout = self._default_timeout if timeout is None else timeout
