@@ -273,6 +273,12 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         )
 
         reduction_hint = inductor_meta.get("reduction_hint")
+        # OUTER_NO_SPLIT is scheduled like DEFAULT.
+        config_reduction_hint = (
+            ReductionHint.DEFAULT
+            if reduction_hint == ReductionHint.OUTER_NO_SPLIT
+            else reduction_hint
+        )
         rnumel = get_total_reduction_numel(size_hints)
 
         max_autotune_enabled = _max_autotune_reduction_enabled(inductor_meta)
@@ -319,6 +325,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive=False,
             dynamic_scale_rblock=True,
             waves_per_eu=None,
+            min_num_warps=None,
         ):
             if "y" in size_hints:
                 tiling_scores = _get_tiling_scores(inductor_meta, size_hints)
@@ -344,7 +351,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     register_intensive=register_intensive,
                     waves_per_eu=waves_per_eu,
                     dynamic_scale_rblock=dynamic_scale_rblock,
-                    reduction_hint=reduction_hint,
+                    reduction_hint=config_reduction_hint,
+                    min_num_warps=min_num_warps,
                     warp_size=warp_size,
                 )
 
@@ -496,6 +504,39 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             ]
             + scalar_acc_configs
         )
+
+        # Coordinate descent can reach this neighbor from (64, 64), but
+        # max-autotune only benchmarks explicitly enumerated configurations.
+        if (
+            inductor_meta.get("max_autotune")
+            and reduction_hint == ReductionHint.OUTER_NO_SPLIT
+            and triton_meta["device"].type == "cuda"
+            and torch.version.hip is None
+            and device_major is not None
+            and device_major >= 10
+            and "y" not in size_hints
+            and size_hints["x"] >= 8192
+            and rnumel >= 2048
+        ):
+            result_configs.append(make_config(64, 128, num_warps=16))
+
+        # The structural plan's first stage is deliberately represented
+        # by one extra configuration. Its split heuristic is derived from this
+        # X128/R8/one-warp geometry, so do not independently grow either search
+        # dimension here.
+        if (
+            inductor_meta.get("max_autotune")
+            and not inductor_meta.get("deterministic")
+            and reduction_hint == ReductionHint.OUTER
+            and triton_meta["device"].type == "cuda"
+            and torch.version.hip is None
+            and device_major is not None
+            and device_major >= 10
+            and "y" not in size_hints
+            and size_hints["x"] >= 8192
+            and rnumel >= 128
+        ):
+            result_configs.append(make_config(128, 8, num_warps=1, min_num_warps=1))
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta
