@@ -2233,11 +2233,6 @@ _temp_remove_pre_dispatch_torch_function_mode = _make_temp_remove_mode_context_m
 
 
 class ProxyTorchDispatchMode(TorchDispatchMode):
-    # Ensure this is read-only; this exists only for legacy reasons
-    @property
-    def enable_tracing(self) -> bool:
-        return True
-
     def __init__(
         self,
         tracer: _ProxyTracer,

@@ -704,39 +704,37 @@ def flex_gemm_functionalize(ctx, gemm_op, body_fn, args, kwargs, kernel_options)
 def flex_gemm_proxy_torch_dispatch_mode(
     proxy_mode, gemm_op, body_fn, args, kwargs, kernel_options
 ):
-    if proxy_mode.enable_tracing:
-        flat_args = tuple(args)
+    flat_args = tuple(args)
 
-        def tracing_body_fn(*flat_body_args):
-            return body_fn(*flat_body_args)
+    def tracing_body_fn(*flat_body_args):
+        return body_fn(*flat_body_args)
 
-        body_graph = reenter_make_fx(
-            tracing_body_fn,
-            subgraph_decomp_table=flex_gemm_body_decomposition_table(
-                kernel_options, proxy_mode.decomposition_table
-            ),
-        )(*flat_args)
-        if kernel_options.get("backend") == "QUACK":
-            apply_flex_gemm_body_graph_passes(
-                body_graph, flex_gemm_body_gemm_op(gemm_op, kwargs)
-            )
-        _, body_graph_name = unique_graph_id(proxy_mode, prefix="flex_gemm_body_graph")
-        proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
-        proxy_args = pytree.tree_map(
-            proxy_mode.tracer.unwrap_proxy,
-            (gemm_op, body_graph, flat_args, kwargs, kernel_options),
+    body_graph = reenter_make_fx(
+        tracing_body_fn,
+        subgraph_decomp_table=flex_gemm_body_decomposition_table(
+            kernel_options, proxy_mode.decomposition_table
+        ),
+    )(*flat_args)
+    if kernel_options.get("backend") == "QUACK":
+        apply_flex_gemm_body_graph_passes(
+            body_graph, flex_gemm_body_gemm_op(gemm_op, kwargs)
         )
-        out_proxy = proxy_mode.tracer.create_proxy(
-            "call_function",
-            flex_gemm_hop,
-            proxy_args,
-            {},
-            name="flex_gemm",
-        )
-        return track_tensor_tree(
-            body_fn(*flat_args),
-            out_proxy,
-            constant=None,
-            tracer=proxy_mode.tracer,
-        )
-    return flex_gemm_hop(gemm_op, body_fn, args, kwargs, kernel_options)
+    _, body_graph_name = unique_graph_id(proxy_mode, prefix="flex_gemm_body_graph")
+    proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
+    proxy_args = pytree.tree_map(
+        proxy_mode.tracer.unwrap_proxy,
+        (gemm_op, body_graph, flat_args, kwargs, kernel_options),
+    )
+    out_proxy = proxy_mode.tracer.create_proxy(
+        "call_function",
+        flex_gemm_hop,
+        proxy_args,
+        {},
+        name="flex_gemm",
+    )
+    return track_tensor_tree(
+        body_fn(*flat_args),
+        out_proxy,
+        constant=None,
+        tracer=proxy_mode.tracer,
+    )
