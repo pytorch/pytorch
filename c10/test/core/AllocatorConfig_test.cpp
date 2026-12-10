@@ -135,3 +135,38 @@ TEST(AllocatorConfigTest, allocator_config_test) {
   env = "foo:123,bar:456";
   ASSERT_THROW(c10::CachingAllocator::setAllocatorSettings(env), c10::Error);
 }
+
+TEST(AllocatorConfigTest, parse_config_entries) {
+  auto entries = parseConfigEntries(
+      " max_split_size_mb : 40, roundup_power2_divisions:[64:8,>:1],"
+      "expandable_segments:True,");
+  ASSERT_EQ(entries.size(), 3);
+  EXPECT_EQ(entries[0].key, "max_split_size_mb");
+  EXPECT_EQ(entries[0].toSizeT(), 40);
+  EXPECT_FALSE(entries[0].items);
+  EXPECT_EQ(entries[1].key, "roundup_power2_divisions");
+  using Items = std::vector<std::pair<std::string, std::string>>;
+  EXPECT_EQ(entries[1].items, (Items{{"64", "8"}, {">", "1"}}));
+  EXPECT_TRUE(entries[2].toBool());
+  EXPECT_THROW(entries[0].toBool(), c10::ValueError);
+  EXPECT_EQ(parseConfigEntries("a:[]")[0].items, Items{});
+  EXPECT_EQ(
+      parseConfigEntries("a:[1,2]")[0].items, (Items{{"1", ""}, {"2", ""}}));
+  EXPECT_EQ(parseConfigEntries("a:[64:8,]")[0].items, (Items{{"64", "8"}}));
+  EXPECT_TRUE(parseConfigEntries("").empty());
+  for (const char* env :
+       {"a", "a:1,b:", "a:,", "a:[1,2", "a:[,]", "a:[64:8,,>:2]", "a:[1:]"}) {
+    EXPECT_THROW(parseConfigEntries(env), c10::ValueError) << env;
+  }
+
+  // Syntax errors leave the settings unchanged.
+  setAllocatorSettings("max_split_size_mb:40");
+  for (const char* env :
+       {"max_split_size_mb:,", "roundup_power2_divisions:[,]"}) {
+    EXPECT_THROW(setAllocatorSettings(env), c10::ValueError) << env;
+    EXPECT_EQ(getAllocatorSettings(), "max_split_size_mb:40");
+    EXPECT_EQ(AcceleratorAllocatorConfig::max_split_size(), 40 * kMB);
+  }
+  EXPECT_THROW(
+      setAllocatorSettings("roundup_power2_divisions:[64,2]"), c10::ValueError);
+}
