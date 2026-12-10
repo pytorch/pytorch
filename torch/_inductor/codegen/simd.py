@@ -5769,6 +5769,36 @@ class SIMDScheduling(BaseScheduling):
     def codegen_sync(self):
         V.graph.wrapper_code.generate_debug_sync(V.graph.wrapper_code)
 
+    def _create_combo_versions(
+        self,
+        int64_hints: dict[sympy.Symbol, int] | None,
+        create: Callable[[torch.dtype, dict[sympy.Symbol, int] | None], Any],
+        leaves: Callable[[Any], list[Any]],
+    ) -> tuple[list[Any], list[dict[sympy.Symbol, int] | None]]:
+        """Create the int32 version of a combo partition's kernel with the example's
+        hints and the int64 version with int64_hints, by calling create(index_dtype,
+        hints), which changes nothing outside the kernel. leaves(kernel) lists the
+        kernels whose in-place updates must agree between the two versions: the
+        kernel itself, or each sub-kernel of a combo kernel. Returns the two kernels,
+        int32 first, and the hints each was created with."""
+        versions: list[tuple[torch.dtype, dict[sympy.Symbol, int] | None]] = [
+            (torch.int32, None),
+            (torch.int64, int64_hints),
+        ]
+        kernels = [create(*version) for version in versions]
+        pairs = zip(leaves(kernels[0]), leaves(kernels[1]), strict=True)
+        if not all(self._same_inplace_updates(list(pair)) for pair in pairs):
+            # Not expected to happen, see _same_inplace_updates; kept as a safety net.
+            # Rebuild the int64 version from the example's hints, like the int32
+            # version. A discarded build is not a generated kernel.
+            versions[1] = (torch.int64, None)
+            kernels[1] = create(*versions[1])
+            # pyrefly: ignore [bad-assignment]
+            metrics.generated_kernel_count -= 1
+            for pair in zip(leaves(kernels[0]), leaves(kernels[1]), strict=True):
+                self._check_same_graph_effects(list(pair))
+        return kernels, [hints for _, hints in versions]
+
     def _codegen_standalone_kernel(
         self,
         node_info: NodeInfo,
@@ -5781,9 +5811,9 @@ class SIMDScheduling(BaseScheduling):
         ConditionalMultiKernel, which launches an int32 or an int64 version after a
         size check; the source code of both is returned."""
 
-        # create only makes the kernel object, with its settings: index dtype and size
-        # hints. The kernel has no code yet.
-        def create(
+        # new_kernel only makes the kernel object, with its settings: index dtype and
+        # size hints. The kernel has no code yet.
+        def new_kernel(
             index_dtype: torch.dtype | None = None,
             hints: dict[sympy.Symbol, int] | None = None,
         ) -> Any:
@@ -5821,37 +5851,29 @@ class SIMDScheduling(BaseScheduling):
         if not int32_conditions or only_gen_src_code:
             # Code built only to be benchmarked has one version: the int32 one, which is
             # what the example's sizes launch, built without the int32 guard.
-            kernel = create(torch.int32 if int32_conditions else None)
+            kernel = new_kernel(torch.int32 if int32_conditions else None)
             self.process_kernel(kernel, node_info.node_schedule, only_gen_src_code)
             with V.set_kernel_handler(kernel):
                 return [kernel.codegen_kernel()], kernel
 
         sizevars = V.graph.sizevars
-        int64_hints = _int64_kernel_hint_overrides(int32_conditions)
-        versions = [(torch.int32, None), (torch.int64, int64_hints)]
 
-        # build makes one version: create with that version's index dtype and size
-        # hints, then generate its body. It changes nothing outside the kernel;
-        # _apply_combo_kernel_graph_effects does that once, after both are built.
-        def build(version: tuple[torch.dtype, dict[sympy.Symbol, int] | None]) -> Any:
-            index_dtype, hints = version
+        # create makes one version: the kernel object, with that version's index dtype
+        # and size hints, and its body. It changes nothing outside the kernel;
+        # _apply_combo_kernel_graph_effects does that once, after both are created.
+        def create(
+            index_dtype: torch.dtype, hints: dict[sympy.Symbol, int] | None
+        ) -> Any:
             with sizevars.optimization_hint_overrides(hints):
-                kernel = create(index_dtype, hints)
+                kernel = new_kernel(index_dtype, hints)
                 self.codegen_node_schedule_with_kernel(node_info.node_schedule, kernel)
             return kernel
 
-        kernels = [build(version) for version in versions]
-        if not self._same_inplace_updates(kernels):
-            # Not expected to happen, see _same_inplace_updates; kept as a safety net.
-            # Rebuild the int64 version from the example's hints, like the int32
-            # version. A discarded build is not a generated kernel.
-            versions[1] = (torch.int64, None)
-            kernels[1] = build(versions[1])
-            # pyrefly: ignore [bad-assignment]
-            metrics.generated_kernel_count -= 1
-            self._check_same_graph_effects(kernels)
+        kernels, versions_hints = self._create_combo_versions(
+            _int64_kernel_hint_overrides(int32_conditions), create, lambda k: [k]
+        )
         src_codes = []
-        for kernel, (_, hints) in zip(kernels, versions, strict=True):
+        for kernel, hints in zip(kernels, versions_hints, strict=True):
             with (
                 V.set_kernel_handler(kernel),
                 sizevars.optimization_hint_overrides(hints),
@@ -6181,7 +6203,7 @@ class SIMDScheduling(BaseScheduling):
         index_dtypes: list[torch.dtype | None] | None = None,
         hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> Any:
-        """Build a ComboKernel with a sub-kernel for each node of fusion_pns, changing
+        """Create a ComboKernel with a sub-kernel for each node of fusion_pns, changing
         nothing outside it.
         - index_dtypes: each sub-kernel's index dtype, or None to choose it from its
           sizes.
@@ -6293,14 +6315,12 @@ class SIMDScheduling(BaseScheduling):
             plan says, with the partition and tilings picked from the example's sizes, and
             return their source code and a ConditionalMultiKernel that launches one of them
             after the size check."""
-            versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
 
-            # build makes one version of the combo kernel, with that version's index
+            # create makes one version of the combo kernel, with that version's index
             # dtypes and size hints. It changes nothing outside the kernel.
-            def build(
-                version: tuple[torch.dtype, dict[sympy.Symbol, int] | None],
+            def create(
+                dtype: torch.dtype, hints: dict[sympy.Symbol, int] | None
             ) -> Any:
-                dtype, hints = version
                 return self._create_combo_kernel(
                     fusion_pns,
                     node_schedule_map,
@@ -6311,22 +6331,11 @@ class SIMDScheduling(BaseScheduling):
                     hint_overrides=hints,
                 )
 
-            kernels = [build(version) for version in versions]
-            if not all(
-                self._same_inplace_updates([k.sub_kernels[i] for k in kernels])
-                for i in range(len(fusion_pns))
-            ):
-                # Not expected to happen, see _same_inplace_updates; kept as a safety
-                # net. Rebuild the int64 version from the example's hints, like the
-                # int32 version. A discarded build is not a generated kernel.
-                versions[1] = (torch.int64, None)
-                kernels[1] = build(versions[1])
-                # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count -= 1
-                for i in range(len(fusion_pns)):
-                    self._check_same_graph_effects([k.sub_kernels[i] for k in kernels])
+            kernels, versions_hints = self._create_combo_versions(
+                plan.int64_hints, create, lambda k: k.sub_kernels
+            )
             src_codes = []
-            for kernel, (_, hints) in zip(kernels, versions, strict=True):
+            for kernel, hints in zip(kernels, versions_hints, strict=True):
                 with V.graph.sizevars.optimization_hint_overrides(hints):
                     src_codes.append(kernel.codegen_kernel())
             for i, pn in enumerate(fusion_pns):
