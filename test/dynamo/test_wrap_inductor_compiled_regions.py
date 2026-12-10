@@ -5,6 +5,7 @@ import unittest
 import weakref
 
 import torch
+import torch._dynamo.test_case
 from functorch.compile import min_cut_rematerialization_partition
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters

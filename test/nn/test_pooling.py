@@ -2838,7 +2838,6 @@ torch.{device_type}.synchronize()
         self.assertEqual(xg.grad, ref.grad)
 
 
-
 class TestPoolingNNMpsOnly(NNTestCase):
     hw_classification = HardwareClassification.MPS
 

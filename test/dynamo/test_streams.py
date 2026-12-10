@@ -3860,7 +3860,10 @@ class <lambda>(torch.nn.Module):
         device_type = torch.device(device).type
 
         def f():
-            torch.accelerator.synchronize()
+            # Call the device module rather than torch.accelerator.synchronize:
+            # the test mocks the latter, and Dynamo refuses to trace into a
+            # unittest.mock object.
+            torch.get_device_module(device_type).synchronize(torch.device(device_type))
             return 1
 
         def emitted():
@@ -3900,7 +3903,8 @@ class <lambda>(torch.nn.Module):
         device_type = torch.device(device).type
 
         def f(x):
-            torch.accelerator.synchronize()
+            # See the note in test_synchronize_indexless_device_resolves_current_device.
+            torch.get_device_module(device_type).synchronize(torch.device(device_type))
             return x + 1
 
         torch._dynamo.reset()
