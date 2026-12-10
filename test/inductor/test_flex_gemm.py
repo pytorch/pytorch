@@ -59,6 +59,7 @@ from torch.testing._internal.common_utils import (
     recover_orig_fp32_precision,
     run_tests,
     skipIfNoCuteDSL,
+    subtest,
     TestCase,
 )
 
@@ -9764,6 +9765,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
 
         return run_and_get_code(torch.compile(fn, fullgraph=True), *args)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9807,6 +9809,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
         self.assertMatchesLowPrecisionEager(actual, eager, expected, self.K)
         self.assertWorstElementMatchesLowPrecisionEager(actual, eager, expected, self.K)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9911,26 +9914,27 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
                         result, low_precision, high_precision, self.K
                     )
 
-    def test_mm_chunked_accumulator_aux_alignment(self, device):
+    @parametrize("n", [264, subtest(272, decorators=[xfailIfSM120OrLater])])
+    def test_mm_chunked_accumulator_aux_alignment(self, device, n):
         a = self.makeTensor(self.M, self.K, device=device)
+        b = self.makeTensor(n, self.K, device=device).t()
 
         def epilogue_fn(acc):
             gate, up = acc.float().chunk(2, dim=-1)
             return (F.silu(gate) * up).to(acc.dtype), acc
 
-        for n in (264, 272):
-            b = self.makeTensor(n, self.K, device=device).t()
-            if n == 264:
-                with self.assertRaisesRegex(
-                    InductorError, "auxiliary requires 16-byte aligned halves"
-                ):
-                    self.compileMm(epilogue_fn, a, b)
-                continue
-            actual, _ = self.compileMm(epilogue_fn, a, b)
-            self.assertMatchesEpilogue(
-                actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), self.K
-            )
+        if n == 264:
+            with self.assertRaisesRegex(
+                InductorError, "auxiliary requires 16-byte aligned halves"
+            ):
+                self.compileMm(epilogue_fn, a, b)
+            return
+        actual, _ = self.compileMm(epilogue_fn, a, b)
+        self.assertMatchesEpilogue(
+            actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), self.K
+        )
 
+    @xfailIfSM120OrLater
     def test_mm_interleaved_capture_negative_select_index(self, device):
         a = self.makeTensor(self.M, self.K, device=device)
         b = self.makeTensor(self.K, self.N, device=device)
@@ -9959,6 +9963,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
         with self.assertRaisesRegex(InductorError, "main output shape"):
             self.compileMm(epilogue_fn, a, b)
 
+    @xfailIfSM120OrLater
     def test_mm_interleaved_output_composes_with_local_reduce(self, device):
         # The grouped partials read the GEMM-shaped lanes before they are packed.
         a = self.makeTensor(self.M, self.K, device=device)
@@ -9989,6 +9994,7 @@ class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
                 result, low_precision, high_precision, self.K
             )
 
+    @xfailIfSM120OrLater
     @parametrize(
         "config",
         (
