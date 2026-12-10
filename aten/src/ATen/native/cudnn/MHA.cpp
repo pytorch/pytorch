@@ -180,11 +180,13 @@ void run_cudnn_SDP_bprop_nestedtensor(
 #include <ATen/native/utils/ParamsHash.h>
 
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/util/env.h>
 #include <c10/util/safe_conv.h>
 #include <cudnn.h>
 
 #include <cstdint>
 #include <iostream>
+#include <list>
 
 #if CUDNN_FRONTEND_VERSION >= 12500 && CUDNN_VERSION >= 92400
 #define AT_CUDNN_HAS_CUMULATIVE_SEQUENCE_LENGTHS 1
@@ -570,28 +572,86 @@ struct MHACacheKeyWrapper : ParamsWrapper<MHAParams> {
   }
 };
 
+constexpr int64_t kDefaultMHAGraphCacheMaxSize = 128;
+
+int64_t getMHAGraphCacheMaxSize() {
+  static const int64_t max_size = []() -> int64_t {
+    auto env = c10::utils::get_env("TORCH_CUDNN_SDPA_CACHE_MAX_SIZE");
+    if (!env.has_value() || env->empty()) {
+      return kDefaultMHAGraphCacheMaxSize;
+    }
+    try {
+      size_t pos = 0;
+      int64_t parsed = std::stoll(*env, &pos);
+      if (pos != env->size()) {
+        TORCH_WARN(
+            "Invalid TORCH_CUDNN_SDPA_CACHE_MAX_SIZE='",
+            *env,
+            "'; falling back to default ",
+            kDefaultMHAGraphCacheMaxSize);
+        return kDefaultMHAGraphCacheMaxSize;
+      }
+      return parsed;
+    } catch (...) {
+      TORCH_WARN(
+          "Invalid TORCH_CUDNN_SDPA_CACHE_MAX_SIZE='",
+          *env,
+          "'; falling back to default ",
+          kDefaultMHAGraphCacheMaxSize);
+      return kDefaultMHAGraphCacheMaxSize;
+    }
+  }();
+  return max_size;
+}
+
 struct MHAGraphCache {
   using KeyType = MHACacheKeyWrapper;
   using ValueType = std::unique_ptr<fe::graph::Graph>;
+  using EntryType = std::pair<KeyType, ValueType>;
+  using ListType = std::list<EntryType>;
+  using iterator = typename ListType::iterator;
+  using const_iterator = typename ListType::const_iterator;
   using MapType =
-      std::unordered_map<KeyType, ValueType, ParamsWrapperHash<KeyType>>;
-  using iterator = typename MapType::iterator;
-  using const_iterator = typename MapType::const_iterator;
+      std::unordered_map<KeyType, iterator, ParamsWrapperHash<KeyType>>;
 
-  explicit MHAGraphCache(const char* direction) : direction(direction) {}
+  explicit MHAGraphCache(
+      const char* direction,
+      int64_t max_size = getMHAGraphCacheMaxSize())
+      : direction(direction), max_size(max_size) {}
 
   const char* direction;
+  int64_t max_size;
+  ListType lru_list;
   MapType engine_cache;
   uint64_t hits = 0;
   uint64_t misses = 0;
+  uint64_t evictions = 0;
+
+  void evict_if_needed() {
+    if (max_size < 0) {
+      return;
+    }
+    // Keep at least 1 entry alive so the iterator returned by get_or_build()
+    // remains valid for the current execute() call even when max_size == 0.
+    const size_t limit = max_size == 0 ? 1 : static_cast<size_t>(max_size);
+    while (lru_list.size() > limit) {
+      auto& oldest = lru_list.back();
+      engine_cache.erase(oldest.first);
+      lru_list.pop_back();
+      evictions++;
+    }
+  }
 
   // no mutexes here as caches are now thread local for v8, can also return a
   // pointer to the Execution Plan if we know it will not be invalidated by
   // another thread
   iterator find(const KeyType& key) {
-    auto it = engine_cache.find(key);
-    if (it != engine_cache.end()) {
+    auto map_it = engine_cache.find(key);
+    iterator it = lru_list.end();
+    if (map_it != engine_cache.end()) {
       hits++;
+      it = map_it->second;
+      lru_list.splice(lru_list.begin(), lru_list, it);
     } else {
       misses++;
     }
@@ -601,10 +661,14 @@ struct MHAGraphCache {
       TORCH_WARN(
           "cuDNN SDPA cache: size=",
           engine_cache.size(),
+          " max_size=",
+          max_size,
           " hits=",
           hits,
           " misses=",
           misses,
+          " evictions=",
+          evictions,
           " direction=",
           direction,
           " mode=",
@@ -617,22 +681,44 @@ struct MHAGraphCache {
 
   template <typename Builder>
   iterator get_or_build(const KeyType& key, Builder&& builder) {
+    if (max_size == 0) {
+      // Caching disabled: clear previous entry before building so only the
+      // active graph is retained during execute().
+      engine_cache.clear();
+      lru_list.clear();
+    }
     auto it = find(key);
     if (it == end()) {
       // A failed build must not leave a null cache entry behind.
       auto graph = builder();
-      it = engine_cache.try_emplace(key, std::move(graph)).first;
+      it = try_emplace(key, std::move(graph)).first;
     }
     return it;
   }
 
+  iterator end() {
+    return lru_list.end();
+  }
+
   const_iterator end() const {
-    return engine_cache.end();
+    return lru_list.end();
   }
 
   template <typename... Args>
   std::pair<iterator, bool> try_emplace(const KeyType& key, Args&&... args) {
-    return engine_cache.try_emplace(key, std::forward<Args>(args)...);
+    auto map_it = engine_cache.find(key);
+    if (map_it != engine_cache.end()) {
+      lru_list.splice(lru_list.begin(), lru_list, map_it->second);
+      return {map_it->second, false};
+    }
+    lru_list.emplace_front(
+        std::piecewise_construct,
+        std::forward_as_tuple(key),
+        std::forward_as_tuple(std::forward<Args>(args)...));
+    auto list_it = lru_list.begin();
+    engine_cache.emplace(key, list_it);
+    evict_if_needed();
+    return {list_it, true};
   }
 };
 
