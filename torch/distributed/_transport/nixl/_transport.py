@@ -9,6 +9,7 @@ from concurrent.futures import Future as _ThreadFuture
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from importlib import import_module
+from queue import Empty, SimpleQueue
 from threading import Condition, current_thread, Lock, Thread
 from typing import Any, cast, Literal, TYPE_CHECKING
 
@@ -124,12 +125,11 @@ class _NIXLBatchState:
                 raise
             self._transport._transfers.pop(id(handle), None)
             self._groups.pop()
-        with self._transport._abandoned_lock:
-            finalizer = self._finalizer
-            self._finalizer = None
-            self._released = True
+        finalizer = self._finalizer
+        self._finalizer = None
         if finalizer is not None:
             finalizer.detach()
+        self._released = True
         self._registrations = ()
         self._active_works = []
         self._active_remaining = 0
@@ -145,13 +145,7 @@ class _NIXLBatchState:
 
 def _finalize_batch(state: _NIXLBatchState) -> None:
     transport = state._transport
-    with transport._abandoned_lock:
-        finalizer = state._finalizer
-        state._finalizer = None
-        if state._released:
-            return
-        transport._abandoned_batches.append(state)
-    del finalizer
+    transport._abandoned_batches.put(state)
     transport._try_drain_abandoned_batches()
 
 
@@ -240,8 +234,7 @@ class NIXLTransport(Transport):
         self._transfers: dict[int, Any] = {}
         self._pending: dict[int, _NIXLWork] = {}
         self._prepared_batches: set[_NIXLBatchState] = set()
-        self._abandoned_batches: list[_NIXLBatchState] = []
-        self._abandoned_lock = Lock()
+        self._abandoned_batches: SimpleQueue[_NIXLBatchState] = SimpleQueue()
         self._operation_lock = Lock()
         self._name: str = self._agent.name
         # Notification state, guarded by _operation_lock.
@@ -296,19 +289,12 @@ class NIXLTransport(Transport):
         finally:
             self._release_operation_lock()
 
-    def _pop_abandoned_batches(self) -> list[_NIXLBatchState] | None:
-        with self._abandoned_lock:
-            if not self._abandoned_batches:
-                return None
-        # Allocate outside _abandoned_lock so cyclic GC cannot re-enter
-        # _finalize_batch and self-deadlock on _abandoned_lock.
-        replacement: list[_NIXLBatchState] = []
-        with self._abandoned_lock:
-            if not self._abandoned_batches:
-                return None
-            pending = self._abandoned_batches
-            self._abandoned_batches = replacement
-            return pending
+    def _discard_abandoned_batches(self) -> None:
+        while True:
+            try:
+                self._abandoned_batches.get_nowait()
+            except Empty:
+                return
 
     def _release_abandoned_locked(self, state: _NIXLBatchState) -> None:
         if state._released or self._closed or self._closing:
@@ -325,38 +311,40 @@ class NIXLTransport(Transport):
             )
 
     def _drain_abandoned_batches_locked(self) -> None:
-        if self._closed or self._closing:
-            return
-        while pending := self._pop_abandoned_batches():
-            for state in pending:
-                if state._released:
-                    continue
-                if self._closed or self._closing:
-                    return
-                state._abandoned = True
-                if state._can_release_locked() and not state._released:
-                    self._release_abandoned_locked(state)
+        while True:
+            if self._closed or self._closing:
+                return
+            try:
+                state = self._abandoned_batches.get_nowait()
+            except Empty:
+                return
+            if state._released:
+                continue
+            state._abandoned = True
+            if state._can_release_locked() and not state._released:
+                self._release_abandoned_locked(state)
 
     def _release_operation_lock(self) -> None:
-        try:
-            self._drain_abandoned_batches_locked()
-        finally:
-            self._operation_lock.release()
-        self._try_drain_abandoned_batches()
+        self._operation_lock.release()
+        if not self._abandoned_batches.empty():
+            self._try_drain_abandoned_batches()
 
     def _try_drain_abandoned_batches(self) -> None:
-        while True:
-            with self._abandoned_lock:
-                if not self._abandoned_batches:
-                    return
+        while not self._abandoned_batches.empty():
+            if self._closed:
+                self._discard_abandoned_batches()
+                return
+            if self._closing:
+                return
             if not self._operation_lock.acquire(blocking=False):
                 return
             try:
-                if self._closed or self._closing:
+                if self._closed:
+                    self._discard_abandoned_batches()
+                    return
+                if self._closing:
                     return
                 self._drain_abandoned_batches_locked()
-                if self._closed or self._closing:
-                    return
             finally:
                 self._operation_lock.release()
 
@@ -478,11 +466,13 @@ class NIXLTransport(Transport):
                         self._progress_thread = None
                         return
                     notifying = list(self._notifying)
-                self._try_drain_abandoned_batches()
+                if not self._abandoned_batches.empty():
+                    self._try_drain_abandoned_batches()
                 done = [work for work in notifying if work._poll()]
                 with self._operation_lock:
                     self._notifying.difference_update(done)
-                self._try_drain_abandoned_batches()
+                if not self._abandoned_batches.empty():
+                    self._try_drain_abandoned_batches()
                 # Outside the lock: completion runs Work callbacks, which may
                 # call back into this transport.
                 for work in done:
@@ -492,7 +482,8 @@ class NIXLTransport(Transport):
             with self._operation_lock:
                 if self._progress_thread is current_thread():
                     self._progress_thread = None
-            self._try_drain_abandoned_batches()
+            if not self._abandoned_batches.empty():
+                self._try_drain_abandoned_batches()
 
     def register_memory(
         self, tensor: torch.Tensor, *, timeout: float | None = None
@@ -1105,10 +1096,6 @@ class NIXLTransport(Transport):
         self._notifying.clear()
         self._agent = None
         self._closed = True
-        replacement: list[_NIXLBatchState] = []
-        with self._abandoned_lock:
-            abandoned = self._abandoned_batches
-            self._abandoned_batches = replacement
-        abandoned.clear()
+        self._discard_abandoned_batches()
         _live_transports.discard(self)
         return 0

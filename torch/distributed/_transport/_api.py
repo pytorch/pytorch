@@ -169,7 +169,8 @@ class Batch:
     :meth:`Transport.prepare_read_batch` and pass it to
     :meth:`Transport.write_batch` / :meth:`Transport.write_batch_async` or
     :meth:`Transport.read_batch` / :meth:`Transport.read_batch_async`.
-    At most one submission may be in flight per batch, and a failed submission
+    At most one submission may be in flight per batch (after a wait timeout the
+    batch stays busy until its transfers settle), and a failed transfer
     invalidates the batch (prepare a new batch after failure). Prepared
     resources are managed by the backend and released automatically when the
     batch is garbage collected, when a referenced local registration is
@@ -534,11 +535,13 @@ class Transport(ABC):
         ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
         or a :class:`Batch` returned by :meth:`prepare_write_batch`.
         Backends with native batching may override ``write_batch``/``read_batch``
-        directly (for example, to return a single backend-specific ``Work``), or
-        override ``_submit_batch`` (and ``_submit_prepared_batch`` when
-        supporting :class:`Batch`) to reuse ``_BatchWork``. Overrides must
-        validate every pair before starting any, honor ``timeout``, and follow
-        the non-atomic batch contract on ``Transport``.
+        directly (for example, to return a single backend-specific ``Work``;
+        overrides receive ``Sequence | Batch`` and should reject unsupported
+        ``Batch`` handles with ``TypeError``), or override ``_submit_batch``
+        (and ``_submit_prepared_batch`` when supporting :class:`Batch`) to reuse
+        ``_BatchWork``. Overrides must validate every pair before starting any,
+        honor ``timeout``, and follow the non-atomic batch contract on
+        ``Transport``.
         """
         return self._transfer_batch(
             "WRITE", transfers, async_op=async_op, timeout=timeout
@@ -571,9 +574,10 @@ class Transport(ABC):
 
         Validates every ``(local_view, remote_buffer)`` pair up front and
         bounds preparation by ``timeout`` (``None`` uses the transport default).
-        At most one submission may be in flight per returned :class:`Batch`,
-        and a failed submission invalidates it. Raises ``NotImplementedError``
-        on backends without prepared-batch support.
+        At most one submission may be in flight per returned :class:`Batch`
+        (after a wait timeout it stays busy until its transfers settle), and a
+        failed transfer invalidates it. Raises ``NotImplementedError`` on
+        backends without prepared-batch support.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support prepared batches"
@@ -631,7 +635,13 @@ class Transport(ABC):
         batch: Batch,
         deadline: float | None,
     ) -> tuple[list[Work], Exception | None]:
-        """Submit a backend-prepared :class:`Batch` before ``deadline``."""
+        """Submit a backend-prepared :class:`Batch` before ``deadline``.
+
+        Implementations must reject foreign and wrong-operation batches with
+        ``TypeError``, enforce at most one submission in flight, re-validate
+        local registrations before posting, honor ``deadline``, and raise when
+        nothing was started.
+        """
         raise TypeError("batch does not belong to this transport")
 
     def _submit_batch(

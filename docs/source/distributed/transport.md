@@ -37,13 +37,14 @@ Backends that support reusable request handles (such as NIXL) implement
 `prepare_write_batch` and `prepare_read_batch`, returning a `Batch`
 handle that can be passed repeatedly to `write_batch`/`write_batch_async` or
 `read_batch`/`read_batch_async`; other backends raise `NotImplementedError`.
-At most one submission may be in flight per `Batch`, and a failed submission
-invalidates the batch (prepare a new batch after failure). Wait for any
-in-flight submission before unregistering a referenced local registration;
-unregistering while a submission is in flight raises `RuntimeError`. Backend
-resources are released automatically when the batch is garbage collected, when
-a referenced local registration is unregistered while idle (invalidating the
-batch), or when the transport closes.
+At most one submission may be in flight per `Batch` (after a wait timeout the
+batch stays busy until its transfers settle), and a failed transfer invalidates
+the batch (prepare a new batch after failure). Wait for any in-flight
+submission before unregistering a referenced local registration; unregistering
+while a submission is in flight raises `RuntimeError`. Backend resources are
+released automatically when the batch is garbage collected, when a referenced
+local registration is unregistered while idle (invalidating the batch), or when
+the transport closes.
 
 Ordinary reads and writes are not ordered on CUDA streams. The API does not
 provide tracing. Views and remote buffers support `slice(offset, length)`
@@ -139,10 +140,11 @@ including previously created views, exported descriptors, their slices, and
 prepared batches referencing it, become invalid.
 Register again and exchange fresh descriptors before resuming transfers.
 
-NIXL transfers return Work objects that retain their request handles until
-completion. `wait_all` and the `*_async` methods await Work futures.
-The NIXL adapter resolves those futures by checking native transfer status.
-Each live transfer owns a distinct request handle.
+Ordinary NIXL transfers return Work objects that retain their request handles
+until completion; prepared `Batch` transfers reuse the batch's handles instead
+of releasing them on Work completion. `wait_all` and the `*_async` methods
+await Work futures. The NIXL adapter resolves those futures by checking native
+transfer status. Each live transfer owns a distinct request handle.
 Independent requests may overlap; explicitly wait before issuing dependent or
 overlapping reads/writes. Completion ordering is not implicit.
 
@@ -160,7 +162,7 @@ close to finish cleanup. Registrations keep the transport alive even after its l
 because peers may still access exposed memory. Forgotten registrations may retain
 resources indefinitely:
 call `unregister_memory` or `close` after coordinating with peers.
-Checking `is_completed` also releases completed requests.
+Checking `is_completed` also releases completed non-prepared requests.
 For pending NIXL work, `get_future` requires a running asyncio loop; the loop
 must remain running to drive that future. Completed work needs no event loop.
 
