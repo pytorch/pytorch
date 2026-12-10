@@ -188,14 +188,16 @@ class RuntimeEstimator(TorchDispatchMode):
             try:
                 event_time = start_event.elapsed_time(end_event)
             except RuntimeError:
-                # Not every backend can report a duration for an event pair.
-                # Treat the operator as unmeasurable instead of failing the run.
+                # Not every backend can report a duration for an event pair. Fall
+                # back to the fake dispatch in the caller: it records 0.0 for this
+                # operator and keeps the autograd graph, which the materialized
+                # tensors above do not (they are created without grad).
                 warning_once(
                     logger,
-                    "Event timing is unavailable for %s; reporting zero runtime",
+                    "Event timing is unavailable for %s; recording zero runtime",
                     func._overloadpacket,
                 )
-                event_time = 0.0
+                raise orig_not_implemented_exception from None
             mean_op_time = event_time / actual_iters
 
         storages = set()

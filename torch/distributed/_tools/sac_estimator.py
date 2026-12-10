@@ -403,32 +403,34 @@ class SACEstimator(TorchDispatchMode):
         # 1. Get the runtime estimate
         out, op_time = self._estimate_runtime(func, args, kwargs)
         flat_outs, _ = tree_flatten(out)
-        out_storages_cuda: set[UntypedStorage] = set()
+        out_storages_accel: set[UntypedStorage] = set()
         out_storages_cpu: set[UntypedStorage] = set()
-        cuda_devices: set[torch.device] = set()
+        accel_devices: set[torch.device] = set()
         for o in flat_outs:
             if isinstance(o, torch.Tensor):
-                if o.device.type == "cuda":
-                    out_storages_cuda.update(get_untyped_storages(o))
-                    cuda_devices.add(o.device)
-                else:
+                # meta tensors have no accelerator storage; account them with CPU.
+                if o.device.type in ("cpu", "meta"):
                     out_storages_cpu.update(get_untyped_storages(o))
+                else:
+                    out_storages_accel.update(get_untyped_storages(o))
+                    accel_devices.add(o.device)
 
-        # Check if there's more than 1 CUDA device
-        if len(cuda_devices) > 1:
+        # The estimator accounts one accelerator allocator at a time.
+        if len(accel_devices) > 1:
             raise AssertionError(
-                f"{func.__name__}'s output has more than 1 CUDA devices {cuda_devices}"
+                f"{func.__name__}'s output is on more than one accelerator device: "
+                f"{accel_devices}"
             )
 
         # 2. Get the memory consumed by output
-        nbytes_cuda = sum(
+        nbytes_accel = sum(
             math.ceil(st.nbytes() / _PYTORCH_MIN_ALLOCATE) * _PYTORCH_MIN_ALLOCATE
-            for st in out_storages_cuda
+            for st in out_storages_accel
         )
         nbytes_cpu = sum(st.nbytes() for st in out_storages_cpu)
-        nbytes = nbytes_cuda + nbytes_cpu
+        nbytes = nbytes_accel + nbytes_cpu
         # 3. Get the current operator index, output storage identifiers and inplace metadata
-        out_storages = out_storages_cuda | out_storages_cpu
+        out_storages = out_storages_accel | out_storages_cpu
         curr_idx, output_ids, mod_inplace_info = self._get_inplace_metadata(
             func, out_storages
         )
