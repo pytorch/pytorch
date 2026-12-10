@@ -4147,9 +4147,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             name = self.value.__name__
             # Guard against inplace view op on input tensor (not supported)
             if args and name.endswith("_") and hasattr(torch.ops.aten, name):
-                _inplace_view_op_on_input(
-                    tx, getattr(torch.ops.aten, name), args[0]
-                )
+                _inplace_view_op_on_input(tx, getattr(torch.ops.aten, name), args[0])
             # call_tensor_method records `x.<name>(...)`, which resolves on
             # type(x) when the graph runs. If a tensor subclass overrides the
             # method, fall through so the graph calls the descriptor itself.
@@ -4170,9 +4168,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         # graph input's fake tensor shape, and guard creation later raises
         # IndexError while indexing the size list of the input with its
         # original rank.
-        if isinstance(
-            self.value, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)
-        ):
+        if isinstance(self.value, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
             # OpOverload/OpOverloadPacket.__call__ is (self, /, *args, **kwargs),
             # so a keyword form like `torch.ops.aten.unsqueeze_.default(self=x, dim=0)`
             # arrives with empty args.
