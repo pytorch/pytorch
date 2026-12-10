@@ -1193,6 +1193,38 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
             f(*eager_args)
             self.assertEqual(compiled_args, eager_args)
 
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_auto_functionalize_optional_tensorlist_with_none_v2(self, backend):
+        with (
+            inductor_config.patch(enable_auto_functionalized_v2=True),
+            torch.library._scoped_library("mylib", "FRAGMENT") as lib,
+        ):
+            torch.library.define(
+                "mylib::foo",
+                "(Tensor(a!)?[] xs) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+                lib=lib,
+            )
+
+            @torch.library.impl("mylib::foo", "cpu", lib=lib)
+            @torch._dynamo.disable
+            def foo_impl(xs):
+                for i, x in enumerate(xs):
+                    if x is not None:
+                        x.add_(i + 1)
+
+            def f(x, y):
+                torch.ops.mylib.foo([None, x, None, y])
+
+            orig_args = (torch.randn(3), torch.randn(3))
+
+            compiled_args = pytree.tree_map_only(torch.Tensor, torch.clone, orig_args)
+            torch.compile(f, backend=backend, fullgraph=True)(*compiled_args)
+
+            eager_args = pytree.tree_map_only(torch.Tensor, torch.clone, orig_args)
+            f(*eager_args)
+            self.assertEqual(compiled_args, eager_args)
+
     @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
     def test_inference_mode1_v2(self):
         with torch.inference_mode():
