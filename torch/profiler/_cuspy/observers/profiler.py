@@ -827,7 +827,7 @@ def _demangle_column(names: Any) -> Any:
 
 def _source_gnid(cols, cat, gnid: Any) -> Any:
     """Per-row source (capture-graph) node id, 0 where CUPTI reports none -- either this ABI
-    predates the field or the kind has none of its own (MEMCPY2, GRAPH_HOST_NODE). A node id
+    predates the field or the kind lacks it (e.g. GRAPH_HOST_NODE). A node id
     is never 0 (its graph id occupies the high word and starts at 1), so the column says
     which rows carry a real source id rather than quietly repeating the exec one."""
     field = getattr(cat, "SOURCE_GRAPH_NODE_ID", None)
