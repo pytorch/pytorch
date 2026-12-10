@@ -330,11 +330,7 @@ def _namedtuple_new_globals_name(value: types.FunctionType) -> str | None:
         or value.__builtins__ is not builtins_dict
     ):
         return None
-    tuple_new = g.get("_tuple_new")
-    if not (
-        tuple_new is tuple.__new__
-        or (type(tuple_new) is type(tuple.__new__) and tuple_new == tuple.__new__)
-    ):
+    if g.get("_tuple_new") is not tuple.__new__:
         return None
     return name
 
@@ -3584,23 +3580,38 @@ class GuardBuilder(GuardBuilderBase):
 
         last_match: list[tuple[types.CodeType, dict[str, object]]] = []
 
-        def guard_fn(value: object) -> bool:
-            if type(value) is not types.FunctionType:
-                return False
-            if last_match and value.__code__ is last_match[0][0]:
-                if expected.is_namedtuple_new:
-                    if _namedtuple_new_globals_name(value) == expected.globals_module:
-                        return True
-                elif (
-                    value.__globals__ is last_match[0][1]
+        if expected.is_namedtuple_new:
+
+            def guard_fn(value: object) -> bool:
+                if type(value) is not types.FunctionType:
+                    return False
+                if (
+                    last_match
+                    and value.__code__ is last_match[0][0]
+                    and _namedtuple_new_globals_name(value) == expected.globals_module
+                ):
+                    return True
+                if not _function_code_matches(value, expected):
+                    return False
+                last_match[:] = [(value.__code__, value.__globals__)]
+                return True
+        else:
+
+            def guard_fn(value: object) -> bool:
+                if type(value) is not types.FunctionType:
+                    return False
+                if (
+                    last_match
+                    and value.__code__ is last_match[0][0]
+                    and value.__globals__ is last_match[0][1]
                     and value.__builtins__ is builtins.__dict__
                 ):
                     return True
-            if not _function_code_matches(value, expected):
-                return False
-            # Holding both keeps their ids from being reused.
-            last_match[:] = [(value.__code__, value.__globals__)]
-            return True
+                if not _function_code_matches(value, expected):
+                    return False
+                # Holding both keeps their ids from being reused.
+                last_match[:] = [(value.__code__, value.__globals__)]
+                return True
 
         code = (
             f"___check_function_code({self.arg_ref(guard)}, "

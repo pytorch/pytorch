@@ -329,6 +329,18 @@ def _make_pkg_nt_closure_fn(cls):
 
 _pkg_nt_closure_fn = _make_pkg_nt_closure_fn(PkgRecord)
 
+_PKG_NON_GLOBAL_NT_CASES = (
+    ("local_arg", (_pkg_nt_local_arg_fn, PkgRecord, (PkgRecord,))),
+    ("attr", (_pkg_nt_attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),))),
+    ("closure", (_pkg_nt_closure_fn, PkgRecord, ())),
+    (
+        "typing_namedtuple",
+        (_pkg_nt_local_arg_fn, PkgTypingRecord, (PkgTypingRecord,)),
+    ),
+    ("nested", (_pkg_nt_local_arg_fn, PkgOuter.Inner, (PkgOuter.Inner,))),
+    ("direct_new", (_pkg_nt_direct_new_fn, PkgRecord, (PkgRecord,))),
+)
+
 
 PKG_LOG_SCOPE = {"log": []}
 exec("def scale(self, x):\n    log.append(1)\n    return x * 3\n", PKG_LOG_SCOPE)
@@ -1563,25 +1575,7 @@ print(eval(f"bbmod.{name}.{path}") is code)
 
     @parametrize(
         "fn,record_cls,extra_args",
-        [
-            subtest((_pkg_nt_local_arg_fn, PkgRecord, (PkgRecord,)), name="local_arg"),
-            subtest(
-                (_pkg_nt_attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),)),
-                name="attr",
-            ),
-            subtest((_pkg_nt_closure_fn, PkgRecord, ()), name="closure"),
-            subtest(
-                (_pkg_nt_local_arg_fn, PkgTypingRecord, (PkgTypingRecord,)),
-                name="typing_namedtuple",
-            ),
-            subtest(
-                (_pkg_nt_local_arg_fn, PkgOuter.Inner, (PkgOuter.Inner,)),
-                name="nested",
-            ),
-            subtest(
-                (_pkg_nt_direct_new_fn, PkgRecord, (PkgRecord,)), name="direct_new"
-            ),
-        ],
+        [subtest(args, name=name) for name, args in _PKG_NON_GLOBAL_NT_CASES],
     )
     def test_install_seeds_unnamed_scope_for_non_global_namedtuple(
         self, fn, record_cls, extra_args
@@ -1610,23 +1604,7 @@ print(eval(f"bbmod.{name}.{path}") is code)
         "fn,record_cls,extra_args",
         [
             subtest((_pkg_nt_global_fn, PkgRecord, ()), name="global"),
-            subtest((_pkg_nt_local_arg_fn, PkgRecord, (PkgRecord,)), name="local_arg"),
-            subtest(
-                (_pkg_nt_attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),)),
-                name="attr",
-            ),
-            subtest((_pkg_nt_closure_fn, PkgRecord, ()), name="closure"),
-            subtest(
-                (_pkg_nt_local_arg_fn, PkgTypingRecord, (PkgTypingRecord,)),
-                name="typing_namedtuple",
-            ),
-            subtest(
-                (_pkg_nt_local_arg_fn, PkgOuter.Inner, (PkgOuter.Inner,)),
-                name="nested",
-            ),
-            subtest(
-                (_pkg_nt_direct_new_fn, PkgRecord, (PkgRecord,)), name="direct_new"
-            ),
+            *(subtest(args, name=name) for name, args in _PKG_NON_GLOBAL_NT_CASES),
         ],
     )
     def test_caching_precompile_namedtuple_constructors(

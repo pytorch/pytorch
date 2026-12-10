@@ -4645,6 +4645,11 @@ class TestGuardSerialization(TestGuardSerializationBase):
             self._test_check_fn(ref, loaded, {"cls": other, "x": x}, False)
             self.assertFalse(saved.check({"cls": other, "x": x}))
 
+            # Re-populate last_match with cls so the mutation checks below
+            # exercise the fast-path branch as well.
+            self.assertTrue(loaded.check({"cls": cls, "x": x}))
+            self.assertTrue(saved.check({"cls": cls, "x": x}))
+
             # In-place mutation of __new__.__globals__ must invalidate the
             # rewritten guard even after last_match has been populated.
             with mock.patch.dict(cls.__new__.__globals__, {"extra": 1}):
