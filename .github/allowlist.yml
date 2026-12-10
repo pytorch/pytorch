@@ -40,12 +40,14 @@ L1:
   - riseproject-dev/pytorch-ci
   - NVIDIA-dev/pytorch-oot-internal
   - RBLN-SW/torch-rbln
-  - ROCm/pytorch-windows-ci
   - versi379/pytorch-tccl-ci:
       events:
         - nightly
 
 L2:
+  - ROCm/pytorch-windows-ci:
+      events:
+        - pull_request
   - NVIDIA/pytorch-windows-ci:
       events:
         - nightly

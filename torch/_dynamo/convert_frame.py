@@ -74,6 +74,7 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
 )
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
+from torch.utils._typing_utils import not_none
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
 from ._cprofile import maybe_cprofile
@@ -122,6 +123,7 @@ from .exc import (
     Unsupported,
     UserError,
 )
+from .graph_bytecode_inputs import install_captured_registry
 from .guards import CheckFunctionManager, GuardedCode
 from .hooks import Hooks
 from .output_graph import CodeOptions, DynamoTracerOutput, OutputGraphCommon
@@ -1300,10 +1302,14 @@ def _fullgraph_capture_frame(
 
         raise e.with_traceback(None) from e.__cause__  # User compiler error
 
-    return CaptureOutput(
-        dynamo_output.graph_capture_output(frame.argdefs, frame.kwdefaults),
-        backend_input,
+    graph_capture_output = dynamo_output.graph_capture_output(
+        frame.argdefs, frame.kwdefaults
     )
+    # Callers run the captured graph without the pre-graph bytecode that fills
+    # the user object table, which compilation has just reset.
+    output_graph = not_none(dynamo_output.tracer_output.output_graph)
+    install_captured_registry(output_graph.user_objects)
+    return CaptureOutput(graph_capture_output, backend_input)
 
 
 # Called by eval_frame_cpp.cpp in order to raise an error if Dynamo attempts to compile_frame
