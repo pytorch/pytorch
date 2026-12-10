@@ -3270,6 +3270,20 @@ class _StaticCudaLauncher:
         args: tuple[Any, ...],
         stream: _int,
     ) -> None: ...
+    @staticmethod
+    def _tma_cache_new(capacity: _int) -> object: ...
+    @staticmethod
+    def _tma_cache_lookup(
+        cache: object, address: _int, shape: list[Any], strides: list[Any]
+    ) -> tuple[Any, ...] | None: ...
+    @staticmethod
+    def _tma_cache_insert(
+        cache: object,
+        address: _int,
+        shape: list[Any],
+        strides: list[Any],
+        expanded: tuple[Any, ...],
+    ) -> None: ...
 
 # Defined in torch/csrc/inductor/static_launcher/xpu.cpp
 class _StaticXpuLauncher(_StaticCudaLauncher): ...
