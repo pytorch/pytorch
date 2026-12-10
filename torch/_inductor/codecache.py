@@ -2825,6 +2825,7 @@ class CpuTritonKernelCache:
         launcher_bytes: bytes,
         kernel_symbol: str,
         signature: dict[str, Any],
+        num_cpu_threads: int = 1,
     ) -> None:
         out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
         _, kernel_so_path = write(
@@ -2838,6 +2839,7 @@ class CpuTritonKernelCache:
             "launcher_so_path": launcher_so_path,
             "kernel_symbol": kernel_symbol,
             "signature": signature,
+            "num_cpu_threads": num_cpu_threads,
         }
 
     @classmethod
