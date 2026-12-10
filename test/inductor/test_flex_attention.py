@@ -3998,6 +3998,59 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
 
     @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @common_utils.parametrize("with_grad_lse", [False, True])
+    @common_utils.parametrize("seq_major_lse", [False, True])
+    def test_backward_hop_strided_logsumexp(self, device, with_grad_lse, seq_major_lse):
+        # Calling the backward HOP on a sequence shard of full-length tensors (as
+        # ring context parallelism does) passes logsumexp as a strided view.
+        # seq_major_lse also stores LSE as [B, S, H], so its sequence stride is H.
+        B, H, S, D, shard = 1, 4, 512, 64, 128
+        q, k, v, grad_out = (
+            torch.randn(B, H, S, D, device=device, dtype=torch.bfloat16)
+            for _ in range(4)
+        )
+        full_mask = create_block_mask(noop_mask, None, None, S, S, device=device)
+        out, lse = flex_attention_fwd(q, k, v, _identity, full_mask, D**-0.5)
+        if seq_major_lse:
+            lse = lse.transpose(1, 2).contiguous().transpose(1, 2)
+        grad_lse = torch.randn_like(lse)
+        block_mask = create_block_mask(
+            noop_mask, None, None, shard, shard, device=device
+        )
+
+        def backward(q, k, v, out, lse, grad_out, grad_lse):
+            return torch.ops.higher_order.flex_attention_backward(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad_out,
+                grad_lse if with_grad_lse else None,
+                _identity,
+                None,
+                block_mask.as_tuple(),
+                D**-0.5,
+                {},
+                (),
+                (),
+            )[:3]
+
+        inputs = [
+            t[:, :, shard : 2 * shard] for t in (q, k, v, out, lse, grad_out, grad_lse)
+        ]
+        self.assertFalse(inputs[4].is_contiguous())
+        compiled = torch.compile(backward, fullgraph=True)
+        expected = compiled(*(t.contiguous() for t in inputs))
+        # Same values, only the input layout differs. Not bitwise: the delta
+        # reduction may fuse differently (ROCm differs by 1 ulp); a wrong LSE
+        # offset is off by ~6e-2.
+        for grad, grad_expected in zip(compiled(*inputs), expected):
+            self.assertEqual(grad, grad_expected, atol=1e-4, rtol=1e-2)
+
+    @supported_platform
     @skip_on_mps
     def test_out_dtype_hop_kwarg(self, device):
         from torch._dynamo.testing import EagerAndRecordGraphs
