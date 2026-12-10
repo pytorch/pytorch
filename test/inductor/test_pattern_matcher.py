@@ -4092,6 +4092,49 @@ class TestPatternMatcher(TestCase):
         compiled_fn(x, y)
         self.assertEqual(counter, 1)
 
+    def test_replace_with_graph_multi_output_insertion_point(self):
+        class DummyMatch:
+            def __init__(self, outputs):
+                self.nodes = outputs
+                self._outputs = outputs
+
+            def output_nodes(self):
+                return self._outputs
+
+            def erase_nodes(self):
+                pass
+
+        for reorder in (False, True):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            n1 = graph.call_function(aten.sin.default, (x,))
+            mid = graph.call_function(aten.abs.default, (x,))
+            n2 = graph.call_function(aten.cos.default, (x,))
+            if reorder:
+                # Graph order now differs from creation order: x, n2, n1, mid.
+                n1.prepend(n2)
+            out = graph.call_function(aten.add.Tensor, (n1, n2))
+            graph.output(graph.call_function(aten.add.Tensor, (out, mid)))
+            gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+            rg = torch.fx.Graph()
+            rx = rg.placeholder("x")
+            r1 = rg.call_function(aten.add.Tensor, (rx, 1.0))
+            r2 = rg.call_function(aten.add.Tensor, (rx, 2.0))
+            rg.output((r1, r2))
+            repl = torch.fx.GraphModule(torch.nn.Module(), rg)
+
+            # Output order differs from graph order; replacement must be
+            # inserted before the earliest output in graph order.
+            added = ReplacementPatternEntry.replace_with_graph(
+                DummyMatch([n2, n1]), gm.graph, repl, args=[x]
+            )
+            gm.graph.lint()
+            gm.recompile()
+            self.assertIs(added[0].prev, x)
+            inp = torch.randn(4)
+            self.assertEqual(gm(inp), (inp + 2.0) + (inp + 1.0) + inp.abs())
+
 
 @inductor_config.patch(fx_graph_cache=False)
 class TestPatternMatcherLogging(LoggingTestCase):
