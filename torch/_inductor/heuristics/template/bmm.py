@@ -11,7 +11,7 @@ import torch
 from torch._inductor.heuristics.registry import register_template_heuristic
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
-from ... import config
+from ... import config, ir
 from ...autows_utils import has_two_ctas, meta_ws_enabled
 from ...kernel.bmm import (
     BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS,
@@ -93,9 +93,10 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
 
         # Ordinary operands use rank-3 TMA descriptors; stride-zero broadcast
         # operands use one shared rank-2 descriptor. In either case every
-        # matrix-leading stride and batch base must retain TMA's 16-byte
-        # alignment.
-        if not can_use_tma(mat1, mat2):
+        # matrix-leading stride and batch base, including a slice's storage
+        # offset, must retain TMA's 16-byte alignment. can_use_tma checks the
+        # strides and is_unaligned the offset.
+        if not can_use_tma(mat1, mat2) or ir.is_unaligned(mat1) or ir.is_unaligned(mat2):
             return
 
         if (static_batch and batch != batch_b) or k != k_b:
