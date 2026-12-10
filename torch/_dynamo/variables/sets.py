@@ -738,16 +738,16 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # Choose an item at random and pop it
         try:
-            result: VariableTracker = self.set_items.pop().vt  # type: ignore[assignment]
+            key = self.set_items.pop()
         except KeyError as e:
             raise_observed_exception(KeyError, tx, args=list(e.args))
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
-        self.items.pop(HashableTracker(result))
+        # Reuse the selected key's cached hash for deletion.
+        self.items.pop(key)
         invalidate_key_summary(self.items)
-        return result
+        return key.vt
 
     def intersection_update(
         self,

@@ -86,8 +86,7 @@ def _summarize(
     ``bypassed`` and ``uncovered_frames`` are read off the entry, one bare
     ``co_name`` per frame, so a repeated name is two frames and both lists are
     subsets of ``frames`` by construction. Uncovered is the coverage gap: the
-    frame entered Dynamo (``has_compile_id``, or ``eager_fallback`` for a
-    generator entry, flagged before ``_compile``), holds no guarded code, and
+    frame saw an input-specific eager fallback or entered Dynamo but holds no guarded code, and
     was neither bypassed nor served as an ``eager_fallback`` (Dynamo gave up on
     it, so a load serves any variants it has and runs a call they miss
     eagerly; those are ``eager_fallbacks``). ``install()`` ``skip_code()``s
@@ -115,8 +114,10 @@ def _summarize(
         uncovered_frames=tuple(
             c.python_code.co_name
             for c in entry.codes
-            if (c.has_compile_id or c.eager_fallback)
-            and not c.guarded_codes
+            if (
+                c.has_unrecorded_fallback
+                or ((c.has_compile_id or c.eager_fallback) and not c.guarded_codes)
+            )
             and not c.bypassed
             and _frame_key(c.python_code) not in served_eagerly
             and not _served_as_eager_fallback(entry, c)
@@ -148,8 +149,8 @@ def _check_no_risky_drops(
     if summary.risky_dropped_guards:
         risky = set(summary.risky_dropped_guards)
         class_advice = (
-            " Keep guarded classes, including mutable MRO bases and classes reached through "
-            "assume_constant_result, importable under stable qualified names, with module-level metaclasses."
+            " Keep guarded classes, including mutable MRO bases, importable under "
+            "stable qualified names, with module-level metaclasses."
             if any(("CLASS_MATCH", name) in risky for name in nonportable_classes)
             else ""
         )
@@ -190,8 +191,8 @@ def _check_complete(summary: PrecompileSummary) -> None:
         )
     if summary.uncovered_frames:
         raise PackageError(
-            f"Precompilation exercised frame(s) that produced NO guarded code "
-            f"at all: {list(summary.uncovered_frames)}. Those paths are absent "
+            f"Precompilation exercised paths without saved guarded code in "
+            f"{list(summary.uncovered_frames)}. Those paths are absent "
             f"from the artifact. This is expected for a frame that only "
             f"dispatches to covered submodules; it also looks exactly like a "
             f"frame whose compile error was suppressed (suppress_errors=True; "
