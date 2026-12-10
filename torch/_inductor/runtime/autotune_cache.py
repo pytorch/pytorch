@@ -220,7 +220,7 @@ class AutotuneCache:
     ) -> Config | None:
         if best := self._read():
             return _load_cached_autotuning(
-                best, self.configs_hash, configs, inductor_meta
+                dict(best), self.configs_hash, configs, inductor_meta
             )
         return None
 
