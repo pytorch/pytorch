@@ -899,14 +899,30 @@ def lift(self: torch.Tensor) -> torch.Tensor:
     return self
 
 
+def _order_signed_zeros(self: torch.Tensor, other: torch.Tensor) -> bool:
+    # GPU eager fmin/fmax order -0.0 below +0.0. CPU eager breaks ties by
+    # operand position, so the CPU decomposition is left as is.
+    return (
+        config.strict_signed_zero
+        and (self.device.type != "cpu" or other.device.type != "cpu")
+        and (self.is_floating_point() or other.is_floating_point())
+    )
+
+
 @register_decomposition([aten.fmin, prims.fmin])
 def fmin(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    return torch.where(torch.isnan(other) | (other > self), self, other)
+    take_self = torch.isnan(other) | (other > self)
+    if _order_signed_zeros(self, other):
+        take_self = take_self | ((other == self) & torch.signbit(self))
+    return torch.where(take_self, self, other)
 
 
 @register_decomposition([aten.fmax, prims.fmax])
 def fmax(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    return torch.where(torch.isnan(other) | (other < self), self, other)
+    take_self = torch.isnan(other) | (other < self)
+    if _order_signed_zeros(self, other):
+        take_self = take_self | ((other == self) & torch.signbit(other))
+    return torch.where(take_self, self, other)
 
 
 @register_decomposition(prims.normal)
