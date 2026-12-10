@@ -29,15 +29,17 @@ from torch.nested._internal.nested_tensor import (
     ViewNestedFromBuffer,
 )
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FUSED_ATTENTION,
-    SM70OrLater,
-    SM80OrLater,
+    PLATFORM_SUPPORTS_TRITON,
     tf32_on_and_off,
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
+    dtypesIfXPU,
     instantiate_device_type_tests,
+    onlyAccelerator,
     onlyCPU,
     onlyCUDA,
     ops,
@@ -51,6 +53,7 @@ from torch.testing._internal.common_utils import (
     decorateIf,
     freeze_rng_state,
     gradcheck,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     markDynamoStrictTest,
@@ -63,6 +66,7 @@ from torch.testing._internal.common_utils import (
     skipIfSlowGradcheckEnv,
     skipIfTorchDynamo,
     subtest,
+    TEST_XPU,
     xfailIfTorchDynamo,
     xfailIfWindows,
 )
@@ -913,6 +917,8 @@ class TestNestedTensor(NestedTensorTestCase):
 @markDynamoStrictTest
 @skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorDeviceType(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Helper function to generate a pair of random nested tensors
     # the 2 nested tensors have same shapes
     def random_nt_pair(self, device, dtype, num_tensors, max_dims):
@@ -1025,6 +1031,7 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.half)
+    @dtypesIfXPU(torch.float, torch.half)
     @skipMeta
     @torch.inference_mode()
     def test_layer_norm(self, device, dtype):
@@ -1086,6 +1093,7 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.half)
+    @dtypesIfXPU(torch.float, torch.half)
     @skipMeta
     @torch.inference_mode()
     def test_layer_norm_breaking(self, device, dtype):
@@ -2204,6 +2212,14 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
             torch.nn.functional.softmax(nt_noncontiguous, -1),
         )
 
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_softmax_dtype_float(self, device, dtype):
+        nt = random_nt(device, dtype, 4, (4, 4))
+        y = torch.nn.functional.softmax(nt, -1, dtype=torch.float)
+        self.assertEqual(y.dtype, torch.float)
+        self.assertEqual(y, torch.nn.functional.softmax(nt.to(torch.float), -1))
+
     def _test_bmm(self, device, dtype):
         # error case: not 3D tensors
         nt0 = torch.nested.nested_tensor([], device=device, dtype=dtype)
@@ -3148,6 +3164,8 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
 @markDynamoStrictTest
 @skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorAutograd(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Note [Gradcheck args check_batched_grad=False] the common_utils testing version of gradcheck
     # includes the default parameters used for testing ops with gradcheck. However nested tensor
     # does not support the stack op therefore we turn it off for these tests
@@ -3971,6 +3989,8 @@ def get_tolerances(
 @markDynamoStrictTest
 @skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorSubclass(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # TODO: consolidate with the below
     def _get_list_for_jagged_tensor(self, nested_size, device, requires_grad=True):
         Ds = nested_size[1:]
@@ -6837,7 +6857,7 @@ torch.cuda.synchronize()
         check_size(nt1_t, nt2_t, nt3_t, nt4_t)
 
     @skipIfTorchDynamo("compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_specialize_dynamic_shape(self, device):
         values = torch.randn((18, 16), device=device)
         offsets = torch.tensor([0, 2, 3, 6, 15, 18], device=device)
@@ -6858,7 +6878,7 @@ torch.cuda.synchronize()
         )
 
     @skipIfTorchDynamo("compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_specialize_dynamic_shape_recompile(self, device):
         def generate_inp(total_len):
             values = torch.randn((total_len, 16), device=device)
@@ -6896,10 +6916,11 @@ torch.cuda.synchronize()
 
     # Note: Math fallback doesn't work with bfloat16 on CUDA
     @tf32_on_and_off(0.005)
+    @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
-            if SM80OrLater
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
             else [torch.float16, torch.float32]
         )
     )
@@ -7164,13 +7185,14 @@ torch.cuda.synchronize()
                     check_forward_backward(skip_backward=True)
 
     @skipIfTorchDynamo("SDPA test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @xfailIfWindows
-    @onlyCUDA
+    @onlyAccelerator
+    @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
-            if SM80OrLater
+            if PLATFORM_SUPPORTS_BF16
             else [torch.float16, torch.float32]
         )
     )
@@ -7300,7 +7322,7 @@ torch.cuda.synchronize()
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
-            if SM80OrLater
+            if PLATFORM_SUPPORTS_BF16
             else [torch.float16, torch.float32]
         )
     )
@@ -7351,12 +7373,13 @@ torch.cuda.synchronize()
 
     @decorateIf(xfailIfWindows, lambda params: params["dtype"] == torch.float32)
     @skipIfTorchDynamo("SDPA test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-    @onlyCUDA
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
+    @onlyAccelerator
+    @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
-            if SM80OrLater
+            if PLATFORM_SUPPORTS_BF16
             else [torch.float16, torch.float32]
         )
     )
@@ -7381,7 +7404,7 @@ torch.cuda.synchronize()
         not PLATFORM_SUPPORTS_FUSED_ATTENTION,
         "Platform doesn't support flash or mem-efficient attention",
     )
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @onlyCUDA
     @skipIfTorchDynamo()
     def test_sdpa_autocast(self, device):
@@ -7463,7 +7486,7 @@ torch.cuda.synchronize()
         not PLATFORM_SUPPORTS_FUSED_ATTENTION,
         "Platform doesn't support flash or mem-efficient attention",
     )
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @onlyCUDA
     @skipIfTorchDynamo()
     def test_sdpa_flop_counter(self, device):
@@ -7512,7 +7535,7 @@ torch.cuda.synchronize()
     # Internally-defined NT use cases are lifted to here for maximum test realism.
     # TODO: Remove these when ViewNestedFromBuffer, etc. are deprecated.
     @skipIfTorchDynamo("compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @parametrize("use_legacy_api", [True, False])
     @skipCPUIf(True, "SDPA Math NT fallback causes failure: see issue #133644")
     @unittest.skipIf(
@@ -7535,6 +7558,15 @@ torch.cuda.synchronize()
         max_seqlen_value = 28
 
         torch.manual_seed(0)
+
+        # XPU has no fused SDPA kernel for nested inputs
+        if torch.device(device).type == "xpu":
+            sdp_backends = [torch.nn.attention.SDPBackend.MATH]
+        else:
+            sdp_backends = [
+                torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+                torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+            ]
 
         class mha(torch.nn.Module):
             def __init__(self, use_legacy_api) -> None:
@@ -7565,12 +7597,7 @@ torch.cuda.synchronize()
                 k = key.view(bs, -1, n_heads, d_head).transpose(1, 2)
                 v = value.view(bs, -1, n_heads, d_head).transpose(1, 2)
 
-                with torch.nn.attention.sdpa_kernel(
-                    [
-                        torch.nn.attention.SDPBackend.FLASH_ATTENTION,
-                        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
-                    ]
-                ):
+                with torch.nn.attention.sdpa_kernel(sdp_backends):
                     attn_output = torch.nn.functional.scaled_dot_product_attention(
                         q,
                         k,
@@ -7878,7 +7905,7 @@ torch.cuda.synchronize()
 
     @dtypes(torch.float32)
     @skipIfTorchDynamo("Test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_compile_preserves_metadata_cache(self, device, dtype):
         # shape (B, *, D)
         nt = random_nt_from_dims(
@@ -7904,7 +7931,7 @@ torch.cuda.synchronize()
 
     @dtypes(torch.float32)
     @skipIfTorchDynamo("Test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_compile_with_dynamic_max_seq_len(self, device, dtype):
         # shape (B, *, D)
         # max seq len: 18
@@ -7936,7 +7963,7 @@ torch.cuda.synchronize()
 
     @dtypes(torch.float32)
     @skipIfTorchDynamo("Test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_compile_with_dynamic_min_seq_len(self, device, dtype):
         # shape (B, *, D)
         # min seq len: 7
@@ -7968,7 +7995,7 @@ torch.cuda.synchronize()
 
     @dtypes(torch.float32)
     @skipIfTorchDynamo("Test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_compile_with_propagated_dynamic_max_seq_len(self, device, dtype):
         # shape (B, *, D)
         # max seq len: 18
@@ -8094,7 +8121,7 @@ torch.cuda.synchronize()
     # blows up due to test parametrization otherwise
     @torch._dynamo.utils.disable_cache_limit()
     @skipIfTorchDynamo("SDPA test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @dtypes(torch.float32, torch.double, torch.half)
     @parametrize("nt_dim", [2, 3, 4])
     @parametrize("requires_grad", [False, True])
@@ -8320,7 +8347,7 @@ torch.cuda.synchronize()
 
     @dtypes(torch.float32)
     @skipIfTorchDynamo("Test compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     def test_compile_padded_dense_conversion_preserves_metadata_cache(
         self, device, dtype
     ):
@@ -8408,7 +8435,7 @@ torch.cuda.synchronize()
         self.assertEqual(res.shape, (4, nt.shape[1], 6))
 
     @skipIfTorchDynamo("compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @dtypes(torch.float32)
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -8443,7 +8470,7 @@ torch.cuda.synchronize()
             self.assertEqual(nt_component.shape, output_component.shape)
 
     @skipIfTorchDynamo("compiles internally")
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @dtypes(torch.float32)
     @parametrize("scalar_input", ["self", "other"])
     def test_where_scalar_broadcast_on_in_graph_constructed_njt(
@@ -9062,6 +9089,8 @@ COMPARE_TENSOR_COMPONENT_EQUALITY = {
 @periodic
 @skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorOpInfo(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # TODO: move this
     def _gen_grad_outputs(self, out_val):
         if isinstance(out_val, (list, tuple)):
@@ -9310,6 +9339,8 @@ from torch.nested._internal.nested_int import NestedIntNode
 
 @skipIfCppFakeTensor("no nested tensor support")
 class TestNestedInt(torch.testing._internal.common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_comparisons(self):
         a = torch.SymInt(NestedIntNode(1, 1))
         b = torch.SymInt(NestedIntNode(1, 1))
@@ -9402,10 +9433,10 @@ class TestNestedInt(torch.testing._internal.common_utils.TestCase):
 
 
 instantiate_parametrized_tests(TestNestedTensor)
-instantiate_device_type_tests(TestNestedTensorDeviceType, globals())
-instantiate_device_type_tests(TestNestedTensorAutograd, globals())
-instantiate_device_type_tests(TestNestedTensorSubclass, globals())
-instantiate_device_type_tests(TestNestedTensorOpInfo, globals())
+instantiate_device_type_tests(TestNestedTensorDeviceType, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNestedTensorAutograd, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNestedTensorSubclass, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNestedTensorOpInfo, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

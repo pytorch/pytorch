@@ -98,17 +98,26 @@ struct GemvLaunch {
   int64_t num_groups;
 };
 
-std::optional<GemvConfig> normalize_gemv_config(GemvConfig config,
-                                                c10::ScalarType dt,
-                                                bool use_t,
-                                                bool matrix_contiguous,
-                                                int64_t align) {
+GemvConfig normalize_gemv_config(GemvConfig config,
+                                 c10::ScalarType dt,
+                                 bool use_t,
+                                 bool matrix_contiguous,
+                                 int64_t align,
+                                 int64_t vec_xs,
+                                 int64_t vec_offset) {
+  const int vec16 = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
+  const bool matrix_16byte_aligned = matrix_contiguous && (align & (vec16 - 1)) == 0;
   if (config.kernel == GemvKernel::T2D) {
-    const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-    if (!use_t || !matrix_contiguous || (align & (t2d_vec - 1))) {
-      return std::nullopt;
+    // T2D loads a full 16 bytes per lane; a misaligned matrix falls back to the scalar-column (vec 1)
+    // standard kernel, and a strided one, which loads per element, to vec 2.
+    return use_t && matrix_16byte_aligned ? config : GemvConfig{config.nsimd, matrix_contiguous ? 1 : 2};
+  }
+  if (config.kernel == GemvKernel::NtSk) {
+    if (!use_t && matrix_16byte_aligned && vec_xs == 1 && (vec_offset % vec16) == 0) {
+      return config;
     }
-    return config;
+    const GemvTuning t = gemv_tuning(dt, true);
+    config = {t.nt_nsimd_lo, t.nt_vec};
   }
   return GemvPolicy::clamp_vec(config, align);
 }
@@ -134,6 +143,9 @@ std::string gemv_kernel_name(c10::ScalarType dt,
   if (use_t2d) {
     return fmt::format("gemv_t2d_{}_{}_{}_{}", dt_str, config.nsimd, config.kq, epi_str);
   }
+  if (!use_t && config.kernel == GemvKernel::NtSk) {
+    return fmt::format("gemv_nt_sk_{}_{}_{}", dt_str, config.nsimd, epi_str);
+  }
   if (use_t) {
     return fmt::format("gemv_t_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, matrix_str, idx_str);
   }
@@ -152,10 +164,10 @@ GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
                                int64_t vec_offset) {
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
   auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
-  const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
+  const int t2d_vec = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
   const int64_t rows_per_tg = use_t2d ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
       : use_t                         ? c10::metal::simdgroup_size * config.vec
-                                      : config.nsimd;
+                                      : (config.kernel == GemvKernel::NtSk ? 1 : config.nsimd);
   auto pso = lib.getPipelineStateForFunc(kernel);
   return {std::move(kernel),
           pso,
@@ -235,15 +247,7 @@ void dispatch_gemv(const Tensor& A,
   } else {
     config = gemv_use_t ? policy.pick_t(dt, outlen, K, align) : policy.pick_nt(dt, outlen, K, align);
   }
-  // T2D loads a full 16 bytes per lane; misaligned matrices fall back to the
-  // scalar-column standard kernel.
-  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align);
-  if (normalized.has_value()) {
-    config = *normalized;
-  } else {
-    config.kernel = GemvKernel::Standard;
-    config.vec = matrix_contiguous ? 1 : 2;
-  }
+  config = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align, vec_xs, vec_offset);
 
   auto stream = getCurrentMPSStream();
   const auto launch =
@@ -283,8 +287,11 @@ bool try_mps_gemv(const Tensor& A,
     return false;
   }
   const auto matrix = resolve_matrix(m_is_one ? B : A);
-  // Dispatch 64-bit-index variants when numel or storage offsets exceed int32.
-  const bool idx64 = !offsetsFitIn<int32_t>(A, B, out) || (bias.has_value() && !offsetsFitIn<int32_t>(*bias));
+  // Dispatch 64-bit-index variants when numel or storage offsets exceed int32,
+  // or K is close enough to INT32_MAX for a 32-bit K loop to step past it.
+  const bool k_fits = K <= std::numeric_limits<int32_t>::max() - kGemvMaxKOvershoot;
+  const bool bias_fits = !bias.has_value() || offsetsFitIn<int32_t>(*bias);
+  const bool idx64 = !(k_fits && bias_fits && offsetsFitIn<int32_t>(A, B, out));
   const GemvPolicy policy = GemvPolicy::current();
   dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
   return true;
@@ -690,6 +697,16 @@ void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out) {
   });
 }
 
+void check_matmul_dtype(ScalarType dtype, std::string_view op_name) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      supportedFloatingOrComplexType(dtype) || (isIntegralType(dtype, false) && !isBarebonesUnsignedType(dtype)),
+      "\"",
+      op_name,
+      "\" not implemented for '",
+      dtype,
+      "'");
+}
+
 static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output) {
   using namespace mps;
   using CachedGraph = MPSBinaryCachedGraph;
@@ -699,17 +716,13 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
               self.dtype(),
               " != ",
               other.dtype())
-  TensorArg args[]{{output, "out", 0}, {self, "mat1", 1}, {other, "mat2", 2}};
-  checkAllSameGPU("mm", args);
-
-  TORCH_CHECK(output.is_mps());
-
   // Edge case behaviors must match _int_mm_out_cpu CPU implementation
   // Transpose inputs if needed
   // Outer or inner dimension is 0
   if (output.numel() == 0 || self.size(1) == 0) {
     return output.zero_();
   }
+  check_matmul_dtype(self.scalar_type(), "mm");
 
   // Rank-1 (M==1 xor N==1): route mm/mv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
@@ -771,14 +784,6 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
                                               LinearAlgebraOpType opType) {
   using namespace mps;
 
-  TORCH_CHECK(input.is_mps());
-  TORCH_CHECK(batch1.is_mps());
-  TORCH_CHECK(batch2.is_mps());
-  TORCH_CHECK(result.is_mps());
-
-  TORCH_CHECK(supportedFloatingOrComplexType(batch1) || c10::isIntegralType(batch1.scalar_type(), true),
-              "MPS device does not support addbmm or baddbmm for this input type");
-
   // Reject what the reference rejects; MPSGraph would abort rather than raise. baddbmm is already
   // covered by its meta function.
   TORCH_CHECK(batch1.scalar_type() == batch2.scalar_type(),
@@ -834,6 +839,7 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
     }
     return result;
   }
+  check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
 
   // Use Metal kernels for integer and complex types
   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
@@ -919,11 +925,7 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
                                   Tensor& output) {
   using namespace mps;
 
-  TORCH_CHECK(output.is_mps());
   TORCH_CHECK(self.dim() == 2 && other.dim() == 2, "tensors must be 2-D");
-
-  TensorArg args[]{{output, "out", 0}, {bias, "self", 1}, {self, "mat1", 2}, {other, "mat2", 3}};
-  checkAllSameGPU(__func__, args);
 
   IntArrayRef mat1_sizes = self.sizes();
   IntArrayRef mat2_sizes = other.sizes();
@@ -957,6 +959,7 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
     }
     return output;
   }
+  check_matmul_dtype(self.scalar_type(), "addmm");
 
   // Rank-1 (M==1 xor N==1): route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
@@ -1177,6 +1180,7 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     result.zero_();
     return result;
   }
+  check_matmul_dtype(batch1.scalar_type(), "bmm");
 
   if (c10::isIntegralType(batch1.scalar_type(), true)) {
     return do_metal_bmm(batch1, batch2, result);

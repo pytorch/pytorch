@@ -437,13 +437,13 @@ See :class:`~torch.nn.AvgPool3d` for details and output shape.
 
 Args:
     input: input tensor :math:`(\text{minibatch} , \text{in\_channels} , iT \times iH , iW)`
-    kernel_size: size of the pooling region. Can be a single number or a
+    kernel_size: size of the pooling region. Can be a single number, a single-element tuple or a
       tuple `(kT, kH, kW)`
-    stride: stride of the pooling operation. Can be a single number or a
+    stride: stride of the pooling operation. Can be a single number, a single-element tuple or a
       tuple `(sT, sH, sW)`. Default: :attr:`kernel_size`
     padding: implicit zero paddings on both sides of the input. Can be a
-      single number or a tuple `(padT, padH, padW)`. Should be at most half
-      of effective kernel size, that is :math:`((kernelSize - 1) * dilation + 1) / 2`.
+      single number, a single-element tuple or a tuple `(padT, padH, padW)`.
+      Should be at most half of effective kernel size, that is :math:`((kernelSize - 1) * dilation + 1) / 2`.
       Default: 0
     ceil_mode: when True, will use `ceil` instead of `floor` in the formula
         to compute the output shape
@@ -914,7 +914,11 @@ def max_pool3d_with_indices(
     if stride is None:
         stride = torch.jit.annotate(list[int], [])
     if not torch.jit.is_scripting():
-        if input.is_cuda and torch.are_deterministic_algorithms_enabled():
+        # Check the device first; FX functional-tracing tests expect bool() on a
+        # Proxy here to raise a control-flow error.
+        if (input.is_cuda or input.is_xpu) and (
+            torch.are_deterministic_algorithms_enabled()
+        ):
             return importlib.import_module(
                 "torch._decomp.decompositions"
             ).max_pool3d_with_indices(
@@ -4299,7 +4303,7 @@ def l1_loss(
     Returns:
         Tensor: L1 loss (optionally weighted).
     """
-    if has_torch_function_variadic(input, target):
+    if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
             l1_loss,
             (input, target, weight),
@@ -4308,6 +4312,7 @@ def l1_loss(
             size_average=size_average,
             reduce=reduce,
             reduction=reduction,
+            weight=weight,
         )
     if target.size() != input.size():
         warnings.warn(
@@ -4542,7 +4547,7 @@ def multilabel_margin_loss(
                                   Default: 'mean'.
 
     Returns:
-       Tensor: Mutilabel margin loss.
+       Tensor: Multilabel margin loss.
     """
     if has_torch_function_variadic(input, target):
         return handle_torch_function(
@@ -4619,6 +4624,9 @@ def multilabel_soft_margin_loss(
     Args:
        input (Tensor): Predicted values.
        target (Tensor): Ground truth values.
+       weight (Tensor, optional): a manual rescaling weight given to each
+                               class. If given, it has to be a Tensor of size `C`. Otherwise, it is
+                               treated as if having all ones.
        size_average (bool, optional): Deprecated (see :attr:`reduction`).
        reduce (bool, optional): Deprecated (see :attr:`reduction`).
        reduction (str, optional): Specifies the reduction to apply to the output:
@@ -4627,7 +4635,7 @@ def multilabel_soft_margin_loss(
                                   Default: 'mean'.
 
     Returns:
-       Tensor: Mutilabel soft margin loss.
+       Tensor: Multilabel soft margin loss.
     """
     if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
@@ -5102,7 +5110,8 @@ def interpolate(  # noqa: F811
     `mini-batch x channels x [optional depth] x [optional height] x width`.
 
     The modes available for resizing are: `nearest`, `linear` (3D-only),
-    `bilinear`, `bicubic` (4D-only), `trilinear` (5D-only), `lanczos` (4D-only, CPU only), `area`, `nearest-exact`
+    `bilinear`, `bicubic` (4D-only), `trilinear` (5D-only), `lanczos` (4D-only, CPU only), `area`, `nearest-exact`,
+    `inter-area` (4D-only, CPU only)
 
     Args:
         input (Tensor): the input tensor
@@ -5112,7 +5121,8 @@ def interpolate(  # noqa: F811
             its length has to match the number of spatial dimensions; `input.dim() - 2`.
         mode (str): algorithm used for upsampling:
             ``'nearest'`` | ``'linear'`` | ``'bilinear'`` | ``'bicubic'`` |
-            ``'trilinear'`` | ``'lanczos'`` | ``'area'`` | ``'nearest-exact'``. Default: ``'nearest'``
+            ``'trilinear'`` | ``'lanczos'`` | ``'area'`` | ``'nearest-exact'`` | ``'inter-area'``.
+            Default: ``'nearest'``
         align_corners (bool, optional): Geometrically, we consider the pixels of the
             input and output as squares rather than points.
             If set to ``True``, the input and output tensors are aligned by the
@@ -5149,6 +5159,15 @@ def interpolate(  # noqa: F811
         and ``align_corners=False``, the result matches PIL's ``Image.LANCZOS`` resampling filter.
 
     .. note::
+        Mode ``mode='inter-area'`` matches OpenCV's ``cv2.resize`` with ``interpolation=cv2.INTER_AREA``.
+        With ``size``, it matches ``cv2.resize(x, (w, h))``. With ``scale_factor``, it is used like OpenCV's
+        ``fx`` / ``fy`` (unless ``recompute_scale_factor=True``), but the output size is
+        ``floor(input_size * scale_factor)`` as for the other modes, where OpenCV rounds to the nearest.
+        It only supports 4-D input and CPU, and doesn't support ``align_corners``, ``antialias``,
+        or autograd (backward or forward-mode AD).
+        For ``uint8`` inputs, rounding can cause differences from OpenCV.
+
+    .. note::
         Mode ``mode='nearest-exact'`` matches Scikit-Image and PIL nearest neighbours interpolation
         algorithms and fixes known issues with ``mode='nearest'``. This mode is introduced to keep
         backward compatibility.
@@ -5176,7 +5195,7 @@ def interpolate(  # noqa: F811
             antialias=antialias,
         )
 
-    if mode in ("nearest", "area", "nearest-exact"):
+    if mode in ("nearest", "area", "nearest-exact", "inter-area"):
         if align_corners is not None:
             raise ValueError(
                 "align_corners option can only be set with the "
@@ -5304,6 +5323,10 @@ def interpolate(  # noqa: F811
     if input.dim() == 5 and mode == "nearest-exact":
         # pyrefly: ignore [bad-argument-type]
         return torch._C._nn._upsample_nearest_exact3d(input, output_size, scale_factors)
+
+    if input.dim() == 4 and mode == "inter-area":
+        # pyrefly: ignore [bad-argument-type]
+        return torch._C._nn._upsample_inter_area2d(input, output_size, scale_factors)
 
     if input.dim() == 3 and mode == "area":
         if output_size is None:
@@ -5446,10 +5469,15 @@ def interpolate(  # noqa: F811
         raise NotImplementedError("Got 5D input, but linear mode needs 3D input")
     if input.dim() == 5 and mode == "bilinear":
         raise NotImplementedError("Got 5D input, but bilinear mode needs 4D input")
+    if input.dim() == 3 and mode == "inter-area":
+        raise NotImplementedError("Got 3D input, but inter-area mode needs 4D input")
+    if input.dim() == 5 and mode == "inter-area":
+        raise NotImplementedError("Got 5D input, but inter-area mode needs 4D input")
 
     raise NotImplementedError(
         "Input Error: Only 3D, 4D and 5D input Tensors supported"
         f" (got {input.dim()}D) for the modes: nearest | linear | bilinear | bicubic | trilinear | lanczos | area | nearest-exact"
+        " | inter-area (4D only)"
         f" (got {mode})"
     )
 
@@ -6549,8 +6577,8 @@ scaled_dot_product_attention = _add_docstr(
             - `Memory-Efficient Attention`_
             - A PyTorch implementation defined in C++ matching the above formulation
 
-        The function may call optimized kernels for improved performance when using the CUDA backend.
-        For all other backends, the PyTorch implementation will be used.
+        The function may call optimized kernels for improved performance when using the CUDA, XPU, CPU or MPS backends,
+        and falls back to the PyTorch implementation otherwise.
 
         All implementations are enabled by default. Scaled dot product attention attempts to automatically select the
         most optimal implementation based on the inputs. In order to provide more fine-grained control over what implementation
@@ -6561,6 +6589,11 @@ scaled_dot_product_attention = _add_docstr(
             - :func:`torch.backends.cuda.enable_flash_sdp`: Globally enables or disables FlashAttention.
             - :func:`torch.backends.cuda.enable_mem_efficient_sdp`: Globally enables or disables  Memory-Efficient Attention.
             - :func:`torch.backends.cuda.enable_math_sdp`: Globally enables or disables  the PyTorch C++ implementation.
+
+        Despite their ``torch.backends.cuda`` namespace, these global toggles also affect CPU, XPU and MPS.
+        CPU only implements FlashAttention and the C++ implementation, and MPS only Memory-Efficient Attention
+        (which also serves FlashAttention requests) and the C++ implementation, so the other toggles have no
+        effect there.
 
         Each of the fused kernels has specific input limitations. If the user requires the use of a specific fused implementation,
         disable the PyTorch C++ implementation using :func:`torch.nn.attention.sdpa_kernel`.
@@ -7530,6 +7563,21 @@ def scaled_mm(
     Applies a scaled matrix-multiply, mm(mat_a, mat_b) where the scaling of mat_a and mat_b are described by
     scale_recipe_a and scale_recipe_b respectively.
 
+    Packed MNxK4 scaling uses matching ``BlockWise1x32`` or ``BlockWise1x128`` recipes
+    with ``SWIZZLE_MN_K4`` on both inputs. Inputs must be ``float8_e4m3fn`` or
+    ``float8_e5m2``, with at least one ``float8_e4m3fn`` input.
+    It requires cuBLASLt 13.8.1 or later
+    (bundled with CUDA 13.4) on SM10.x/SM11.x, and supports bfloat16, float16, and
+    float32 outputs. Bias requires bfloat16 or float16 output with matching dtype.
+    ``use_fast_accum`` is forwarded to cuBLASLt for MNxK4.
+    MNxK4 requires row-major ``mat_a`` and column-major ``mat_b``.
+    Scales are contiguous ``float8_e8m0fnu`` tensors with 16-byte-aligned data pointers.
+    For block size ``B`` (32 or 128) and outer extent ``O`` (M for A, N for B),
+    the physical row-major byte order is ``[ceil(K / (4 * B)), round_up(O, 4), 4]``:
+    four consecutive K-block scales are packed together for each outer position.
+    Each scale buffer has ``16 * ceil(O / 4) * ceil(K / (4 * B))`` elements.
+    M need not be a multiple of four; K and N must be divisible by 16. Padding entries are ignored.
+
     Args:
         scale_a: Tensor containing decoding scaling factors for mat_a
         scale_recipe_a: Enum describing how mat_a has been scaled
@@ -7541,7 +7589,19 @@ def scaled_mm(
         output_dtype: dtype used for the output tensor
         contraction_dim: Must be empty or ``(1, 0)`` (equivalent negative
             dimensions are also accepted).
-        use_fast_accum: enable/disable tensor-core fast accumulation (Hopper-GPUs only)
+        use_fast_accum: Request tensor-core fast accumulation for supported recipes.
+            Hopper ``BlockWise1x128``/``BlockWise128x128`` require ``False``;
+            MNxK4 forwards the flag to cuBLASLt.
+
+    .. note::
+        ``SwizzleType.SWIZZLE_128`` is the gfx1250 layout for MX (block 32)
+        and NVFP4 (block 16). Each block scale has
+        ``rows * round_up(K / block, 128 / block)`` elements: K-groups of
+        ``128 / block`` scales, stored group-major. When ``K`` is a multiple
+        of 128 and ``K > 128``, linear scales have that same count, so passing
+        them with ``SWIZZLE_128`` is accepted and the result is wrong. Reorder
+        the scales. ``torch._scaled_mm`` cannot name a swizzle; on gfx1250 use
+        this function and pass ``SWIZZLE_128``.
     """
 
     scale_a = _expand_single_value(scale_a)
@@ -7598,7 +7658,8 @@ def scaled_addmm(
     matrix with shape ``(mat1.size(0), mat2.size(1))`` and dtype ``float16``, ``bfloat16``, or
     ``float32``. The result has the dtype of ``input``; there is no separate
     output dtype. CUDA recipes are supported when their selected implementation
-    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported.
+    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported. XPU is also
+    supported, with MX and NVFP4 scales in ``SwizzleType.NO_SWIZZLE`` layout.
 
     Args:
         input: Matrix accumulated into the scaled matrix product.
@@ -7738,7 +7799,20 @@ def scaled_grouped_mm(
     of 4. These recipes support bfloat16, float16, and float32 outputs and require
     ``use_fast_accum=False``. Swizzle metadata must be omitted or ``NO_SWIZZLE``.
 
-    Other scaling recipes require bfloat16 output.
+    Packed MNxK4 scaling uses the recipes, byte order, element count, and alignment
+    described in :func:`scaled_mm`, independently for each group. A 3D operand uses
+    scale shape ``(groups, elements_per_group)``; a 2D operand concatenates each
+    group's flattened scale buffer in offset order. Each group starts at a 16-byte
+    boundary. Per-group M need not be a multiple of four. K and the total N
+    dimension must be divisible by 16, including when ``offs`` splits N. Group output
+    starts must be 16-byte aligned: starting N offsets must be multiples of 8
+    for bfloat16/float16 output or 4 for float32 output. Invalid group output
+    alignment triggers a device assertion. It requires
+    cuBLASLt 13.8.1 or later (bundled with CUDA 13.4) on SM10.x/SM11.x and accepts
+    bfloat16, float16, and float32 outputs. ``use_fast_accum`` is forwarded to cuBLASLt
+    for MNxK4.
+
+    Other recipes require bfloat16 output.
 
     Args:
         scale_a: Tensor containing decoding scaling factors for mat_a
@@ -7749,11 +7823,13 @@ def scaled_grouped_mm(
         swizzle_b: Enum describing the swizzling pattern (if any) of scale_b
         bias: optional bias term to be added to the output
         offs: optional offsets into the source tensors denoting group start indices
-        output_dtype: output dtype; single-recipe TensorWise on both inputs and Hopper block
-          scaling accept bfloat16, float16, or float32; other recipes require bfloat16
+        output_dtype: output dtype; the cuBLASLt recipes described above (including ``TensorWise``
+          alone on both inputs) accept bfloat16, float16, or float32; other recipes require bfloat16
         contraction_dim: describe which dimensions are :math:`K` in the matmul.
-        use_fast_accum: enable/disable tensor-core fast accumulation for cuBLASLt
-            recipes and CUDA RowWise scaling. MSLK recipes and ROCm ignore this flag.
+        use_fast_accum: Request tensor-core fast accumulation for cuBLASLt recipes
+            (including MNxK4) and CUDA RowWise scaling. Hopper
+            ``BlockWise1x128``/``BlockWise128x128`` require ``False``.
+            MSLK recipes and ROCm ignore this flag.
     """
 
     scale_a = _expand_single_value(scale_a)

@@ -6,6 +6,7 @@ import collections
 import copy
 import functools
 import io
+import pickle
 import threading
 import warnings
 from typing import Any, cast, Self, TYPE_CHECKING, TypeVar
@@ -230,11 +231,7 @@ class _StorageBase:
         raise NotImplementedError
 
     def __repr__(self):
-        info_str = f"[{torch.typename(self)}(device={self.device}) of size {len(self)}]"
-        if self.device.type == "meta":
-            return "...\n" + info_str
-        data_str = " " + "\n ".join(str(self[i]) for i in range(self.size()))
-        return data_str + "\n" + info_str
+        return f"[{torch.typename(self)}(device={self.device}) of size {len(self)}]"
 
     def __iter__(self):
         return iter(self[i] for i in range(self.size()))
@@ -540,7 +537,12 @@ class UntypedStorage(torch._C.StorageBase, _StorageBase):
 
 
 def _load_from_bytes(b):
-    return torch.load(io.BytesIO(b), weights_only=False)
+    # Called while unpickling Storage.__reduce__ output, so the enclosing pickle is
+    # already trusted. Bypass torch.load so TORCH_FORCE_WEIGHTS_ONLY_LOAD does not
+    # reject the legacy-format payload.
+    return torch.serialization._legacy_load(
+        io.BytesIO(b), None, pickle, encoding="utf-8"
+    )
 
 
 @functools.cache
@@ -1123,21 +1125,12 @@ class TypedStorage:
         _warn_typed_storage_removal()
         return self._untyped_storage.get_device()
 
-    def __str__(self):
+    def __repr__(self):
         _warn_typed_storage_removal()
-        info_str = (
+        return (
             f"[{torch.typename(self)}(dtype={self.dtype}, "
             f"device={self.device}) of size {len(self)}]"
         )
-        if self.device.type == "meta":
-            return "...\n" + info_str
-        else:
-            data_str = " " + "\n ".join(str(self[i]) for i in range(self.size()))
-            return data_str + "\n" + info_str
-
-    def __repr__(self):
-        _warn_typed_storage_removal()
-        return str(self)
 
     def __iter__(self):
         _warn_typed_storage_removal()

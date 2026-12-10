@@ -5,6 +5,7 @@ from functools import cache, partial
 from collections import namedtuple
 import os
 import pickle
+import subprocess
 import sys
 import torch
 import torch.nn as nn
@@ -38,8 +39,11 @@ from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
     isRocmArchAnyOf,
+    MI350_ARCH,
     NAVI4_ARCH,
+    skipIfCppFakeTensor,
     skipIfRocm,
+    skipIfRocmArch,
     skipIfTorchDynamo,
     run_tests,
     decorateIf,
@@ -67,12 +71,14 @@ from torch.testing._internal.common_methods_invocations import wrapper_set_seed
 from torch.testing._internal.common_cuda import (
     IS_JETSON,
     SM80OrLater,
+    GFX12OrLater,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
     PLATFORM_SUPPORTS_FUSED_ATTENTION,
     PLATFORM_SUPPORTS_CUDNN_ATTENTION,
     PLATFORM_SUPPORTS_CK_SDPA,
     PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512,
+    PLATFORM_SUPPORTS_BF16,
     tf32_off,
     tf32_on_and_off,
     tf32_enabled,
@@ -101,6 +107,8 @@ def use_deterministic_algorithims(mode: bool, warn_only: bool):
 # Found in torch/testing/_comparison.py
 default_atol = {torch.float16: 1e-3, torch.bfloat16: 1e-3, torch.float32: 1e-5}
 default_rtol = {torch.float16: 1e-3, torch.bfloat16: 1.6e-2, torch.float32: 1.3e-6}
+# Smallest batch size/num_heads past the grid.y/z limit: 65535 on CUDA, 65536 on ROCm gfx12+.
+LARGE_GRID_SIZE = 2**16 + (1 if TEST_WITH_ROCM else 0)
 
 isSM8XDevice = torch.cuda.is_available() and torch.cuda.get_device_capability() in [(8, 6), (8, 7), (8, 9)]
 isSM90Device = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
@@ -510,6 +518,11 @@ class TestTransformersGeneric(NNTestCase):
                 for call_args, _ in fastpath_mock.call_args_list:
                     self.assertEqual(call_args[0].is_nested, nested_tensors)
 
+        @skipIfCppFakeTensor("no nested tensor support")
+        def _test_nested_fastpath(model, key_padding_mask):
+            nt = torch.nested.nested_tensor([torch.ones((2, 2), dtype=torch.float)])
+            _test_fastpath(model, key_padding_mask, nt, nested_tensors=True)
+
         encoder_layer = torch.nn.TransformerEncoderLayer(d_model=2, nhead=2, dim_feedforward=8, batch_first=True)
 
         model = torch.nn.TransformerEncoder(encoder_layer, num_layers=2, enable_nested_tensor=True, mask_check=True)
@@ -518,11 +531,11 @@ class TestTransformersGeneric(NNTestCase):
         aligned_key_padding_mask = torch.Tensor([[0, 0, 1]]).to(torch.bool)
         not_aligned_key_padding_mask = torch.Tensor([[1, 0, 1]]).to(torch.bool)
         attn_mask = torch.Tensor([[1, 0, 1], [0, 1, 0], [1, 0, 1]]).to(torch.bool)
-        nested_tensor_return_value = torch.nested.nested_tensor([torch.ones((2, 2), dtype=torch.float)])
         tensor_return_value = torch.ones((1, 3, 2), dtype=torch.float)
 
         # Left aligned mask results in sparsity fastpath
-        _test_fastpath(model, aligned_key_padding_mask, nested_tensor_return_value, nested_tensors=True)
+        with self.subTest(nested_tensor=True, mask_check=True):
+            _test_nested_fastpath(model, aligned_key_padding_mask)
 
         # Not aligned mask results in fastpath
         _test_fastpath(model, not_aligned_key_padding_mask, tensor_return_value, nested_tensors=False)
@@ -540,8 +553,9 @@ class TestTransformersGeneric(NNTestCase):
         model.eval()
 
         # Mask check disabled results in sparisty fastpath, independently of the mask
-        _test_fastpath(model, aligned_key_padding_mask, nested_tensor_return_value, nested_tensors=True)
-        _test_fastpath(model, not_aligned_key_padding_mask, nested_tensor_return_value, nested_tensors=True)
+        with self.subTest(nested_tensor=True, mask_check=False):
+            _test_nested_fastpath(model, aligned_key_padding_mask)
+            _test_nested_fastpath(model, not_aligned_key_padding_mask)
 
     # Test failing MHA when bias was NoneType
     def test_bias_is_none(self):
@@ -692,12 +706,25 @@ class TestTransformersAccelerator(NNTestCase):
                 device=device,
             )
             x = torch.randn(8, 32, 96, device=device, dtype=torch.float16) * 238.15560380049612
+            uses_fused_sdpa = True
+            if torch.device(device).type == "cuda":
+                q = x.view(x.size(0), -1, mha.num_heads, mha.head_dim).transpose(1, 2)
+                fused = (SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION)
+                uses_fused_sdpa = torch._fused_sdp_choice(q, q, q) in [b.value for b in fused]
             with torch.no_grad():
                 torch.backends.mha.set_fastpath_enabled(True)
                 mha.eval()
                 out, _ = mha(x, x, x, need_weights=False)
                 torch.backends.mha.set_fastpath_enabled(False)
                 out_ref, _ = mha(x, x, x, need_weights=False)
+            if not uses_fused_sdpa:
+                # When no fused SDPA backend is selected for these inputs the fast path
+                # falls back to fp16 bmm/softmax, whose scores overflow:
+                # https://github.com/pytorch/pytorch/issues/204062
+                self.assertTrue(torch.isfinite(out_ref).all())
+                msg = "fast path is finite now; #204062 may be fixed, remove this branch"
+                self.assertFalse(torch.isfinite(out).all(), msg=msg)
+                return
             self.assertTrue(torch.isfinite(out).all())
             self.assertEqual(out, out_ref, atol=2e-2, rtol=8e-2)
         finally:
@@ -837,6 +864,12 @@ class TestTransformersAccelerator(NNTestCase):
 
         maybe_autocast = torch.autocast("cuda", dtype=torch.float16) if use_autocast else contextlib.nullcontext()
         with maybe_autocast:
+            if (
+                torch._dynamo.config.use_cpp_fake_tensor
+                and enable_nested_tensor
+                and not torch.is_autocast_enabled()
+            ):
+                self.skipTest("no nested tensor support")
             for input, src_key_padding_mask in input_mask_pairs:
                 with torch.no_grad():
                     fastpath_output = model(input, src_key_padding_mask=src_key_padding_mask)
@@ -982,9 +1015,17 @@ class TestTransformersAccelerator(NNTestCase):
 
             # all 0
             mask = torch.zeros([2, 5]).to(device) == 1
-            result = model(encoder_input, src_key_padding_mask=mask)
-            self.assertEqual(tuple(result.shape), tuple(ref_output.shape))
-            torch.testing.assert_close(result, ref_output, rtol=1e-7, atol=1e-5)
+            with self.subTest(mask="all_false"):
+                if (
+                    torch._dynamo.config.use_cpp_fake_tensor
+                    and enable_nested_tensor
+                    and batch_first
+                    and not training
+                ):
+                    self.skipTest("no nested tensor support")
+                result = model(encoder_input, src_key_padding_mask=mask)
+                self.assertEqual(tuple(result.shape), tuple(ref_output.shape))
+                torch.testing.assert_close(result, ref_output, rtol=1e-7, atol=1e-5)
 
             mask[0, 1] = 1
             mask[1, 3] = 1
@@ -1094,6 +1135,7 @@ class TestTransformersAccelerator(NNTestCase):
             with cm:
                 _test(batch_first, training, enable_nested_tensor)
 
+    @xfailIfNoAcceleratorTriton
     @tf32_off()
     def test_transformer_encoder_layer_fwd_fake(self, device):
         model = torch.nn.TransformerEncoder(
@@ -1152,6 +1194,7 @@ class TestTransformersAccelerator(NNTestCase):
         # Without the fix this raises GuardOnDataDependentSymNode while tracing.
         make_fx(fn, tracing_mode="symbolic")(torch.tensor(3, device=device))
 
+    @xfailIfNoAcceleratorTriton
     def test_transformer_encoder_layer_fwd_noncontiguous(self, device):
         # The fused kernel always returns a contiguous tensor, so its meta rule
         # must not hand back the strides of a non-contiguous src: inductor asserts
@@ -1272,6 +1315,7 @@ class TestTransformersAccelerator(NNTestCase):
 
     # CPU unit test has_torch_functions in test environment,
     #   preventing successful completion
+    @skipIfCppFakeTensor("no nested tensor support")
     @onlyAccelerator
     def test_with_nested_tensor_input(self, device):
         encoder_layer = nn.TransformerEncoderLayer(
@@ -2130,7 +2174,6 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support fused SDPA or pre-SM80 hardware")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3126")
     def test_flash_fail_fp32(self, device):
         dtype = torch.float
         size = SdpaShape(16, 16, 32, 32)
@@ -2198,6 +2241,7 @@ class TestSDPAFailureModes(NNTestCase):
             value = torch.randn(shape, dtype=torch.float16, device=device)
             self.assertRaises(RuntimeError, lambda: F.scaled_dot_product_attention(query, key, value))
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     def test_fused_kernels_nested_broadcasting_error_cases(self, device):
@@ -2220,6 +2264,7 @@ class TestSDPAFailureModes(NNTestCase):
                 torch.nn.functional.scaled_dot_product_attention(
                     query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Fused SDPA was not built for this system")
@@ -2262,6 +2307,7 @@ class TestSDPAFailureModes(NNTestCase):
 
         self.assertFalse(torch.isnan(out).any(), "Output should not contain NaNs!")
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
@@ -2290,6 +2336,7 @@ class TestSDPAFailureModes(NNTestCase):
                 torch.nn.functional.scaled_dot_product_attention(
                     query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Fused SDPA was not built for this system")
@@ -2320,7 +2367,6 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support flash attention")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3126")
     def test_flash_attention_fail_with_non_square_causal_attention(self, device):
         dtype = torch.bfloat16
         q_shape = SdpaShape(1, 1, 8, 16)
@@ -2358,8 +2404,13 @@ class TestSDPAFailureModes(NNTestCase):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
-    @unittest.skipIf(not TEST_WITH_ROCM, "CUDA chunks launches without splitting the RNG state")
+    @unittest.skipIf(not TEST_WITH_ROCM or not PLATFORM_SUPPORTS_CK_SDPA,
+                     "CUDA and AOTriton chunk launches without splitting the RNG state")
+    @setSdpaBackendsToDefaultFinally
     def test_mem_eff_attention_fail_with_batch_size_geq_65536_error(self, device):
+        torch.backends.cuda.preferred_rocm_fa_library("ck")
+        if torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
+            self.skipTest("CK SDPA backend not available")
         query = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
         key = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
         value = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
@@ -2371,25 +2422,33 @@ class TestSDPAFailureModes(NNTestCase):
                                                           dropout_p=0.01)
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @setSdpaBackendsToDefaultFinally
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @parametrize("batch,heads,kv_heads,with_bias,dropout_p,backend", [
         (65536, 2, 2, False, 0.0, None),
         (2, 65536, 65536, False, 0.0, None),
         (65536, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
         (2, 65536, 65536, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        # gfx12+ caps grid.y/z at 65536, so these exercise its chunked dropout.
+        (65537, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        (2, 65537, 65537, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
         (1, 65538, 32769, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
         (1, 131071, 1, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
     ])
     @tf32_off()
     @decorateIf(
         unittest.skip('bfloat16 requires SM80 or later'),
-        lambda p: p['dtype'] == torch.bfloat16 and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_sdpa_large_batch_or_heads(self, device, dtype, batch, heads, kv_heads, with_bias, dropout_p, backend):
-        if dtype == torch.bfloat16 and not SM80OrLater:
+        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bfloat16 requires SM80 or later")
+        if TEST_WITH_ROCM and dtype == torch.float32 and heads // kv_heads > 65536:
+            # Also fails on gfx942, where nothing is chunked.
+            self.skipTest("AOTriton's fp32 dK accumulation over one huge GQA group exceeds the tolerance")
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         seq_len, head_dim = 4, 8
         query = torch.randn(batch, heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
         key = torch.randn(batch, kv_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
@@ -2405,7 +2464,8 @@ class TestSDPAFailureModes(NNTestCase):
             # Flatten batch/heads so the test-only mask generator's grid.y fits.
             mask = torch.empty(batch * heads, 1, seq_len, seq_len, device=device)
             torch._fill_mem_eff_dropout_mask_(mask, dropout_p, 42, 0)
-            dropout_mask = (mask > dropout_p).view(batch, heads, seq_len, seq_len)
+            # On ROCm the mask holds 0.5 for kept elements and -0.5 otherwise.
+            dropout_mask = (mask > (0.0 if TEST_WITH_ROCM else dropout_p)).view(batch, heads, seq_len, seq_len)
 
         def reference(ref_dtype):
             ref_inputs = tuple(t.detach().to(ref_dtype).requires_grad_() for t in inputs)
@@ -2428,15 +2488,52 @@ class TestSDPAFailureModes(NNTestCase):
         check_out_and_grad(*zip(golden, low_precision, actual))
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
-    @parametrize("batch,heads", [(65536, 1), (1, 65536)])
+    @unittest.skipIf(TEST_WITH_ROCM and not GFX12OrLater, "Only gfx12+ limits grid.y/z on ROCm")
+    @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
     def test_flash_attention_rejects_large_grid(self, device, batch, heads):
         query = torch.randn(batch, heads, 4, 8, device=device, dtype=torch.float16)
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             with self.assertWarnsRegex(UserWarning, "Flash attention does not support batch size or num_heads"):
                 with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                     F.scaled_dot_product_attention(query, query, query)
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
+    @tf32_off()
+    def test_mem_eff_attention_large_grid_dropout_cuda_graph(self, device, batch, heads):
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+        seq_len, head_dim, dropout_p = 4, 8, 0.3
+        q, k, v = (torch.randn(batch, heads, seq_len, head_dim, device=device) for _ in range(3))
+
+        def run():
+            return torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, False, dropout_p)
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            run()
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            # Consume RNG first so attention runs at a non-zero intragraph Philox offset.
+            torch.rand(1, device=device)
+            out, _, seed, offset = run()
+        # Each replay draws fresh RNG; the reported seed/offset must reproduce every chunk's mask.
+        replay_offsets = []
+        for _ in range(2):
+            g.replay()
+            replay_offsets.append(offset.item())
+            mask = torch.empty(batch * heads, 1, seq_len, seq_len, device=device)
+            torch._fill_mem_eff_dropout_mask_(mask, dropout_p, seed.item(), offset.item())
+            dropout_mask = (mask > (0.0 if TEST_WITH_ROCM else dropout_p)).view(batch, heads, seq_len, seq_len)
+            expected = torch.ops.aten._scaled_dot_product_attention_math(
+                q, k, v, dropout_p=dropout_p, dropout_mask=dropout_mask)[0]
+            self.assertEqual(out, expected, atol=1e-4, rtol=1e-4)
+        self.assertNotEqual(replay_offsets[0], replay_offsets[1])
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
@@ -3109,6 +3206,10 @@ class TestSDPACPU(NNTestCase):
     """ Used to test CPU only functionality of scaled_dot_product_attention """
     hw_classification = HardwareClassification.CPU
 
+    @decorateIf(
+        skipIfCppFakeTensor("no nested tensor support"),
+        lambda p: p["type"] == "nested",
+    )
     @parametrize("type", ["dense", "nested"])
     @parametrize("dropout", [0.0, 0.7])
     @parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16, torch.half])
@@ -3610,6 +3711,44 @@ class TestSDPAAccelerator(NNTestCase):
             if prev_fa_library is not None:
                 torch.backends.cuda.preferred_rocm_fa_library(prev_fa_library)
 
+    @unittest.skipIf(not TEST_WITH_ROCM or not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is ROCm-only")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Efficient Attention is not supported on this system")
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("causal_variant", [CausalVariant.UPPER_LEFT, CausalVariant.LOWER_RIGHT])
+    @parametrize("seq_lens", [(256, 1024), (1024, 256), (1, 128), (512, 512)])
+    def test_mem_eff_attention_causal_variants_ck(self, device, causal_variant, seq_lens):
+        # CK used to build a bottom-right mask for every causal variant, so the
+        # top-left is_causal=True was wrong whenever seq_len_q != seq_len_k.
+        seq_len_q, seq_len_k = seq_lens
+        if causal_variant == CausalVariant.LOWER_RIGHT and seq_len_q > seq_len_k:
+            self.skipTest("Lower right causal mask has fully masked rows when seq_len_q > seq_len_k")
+        torch.backends.cuda.preferred_rocm_fa_library("ck")
+        if torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
+            self.skipTest("CK SDPA backend not available")
+        dtype = torch.float16
+        q = torch.randn(2, 4, seq_len_q, 64, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(2, 4, seq_len_k, 64, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(2, 4, seq_len_k, 64, device=device, dtype=dtype, requires_grad=True)
+        grad_out = torch.randn(2, 4, seq_len_q, 64, device=device, dtype=dtype)
+
+        def sdpa(q, k, v):
+            if causal_variant == CausalVariant.UPPER_LEFT:
+                return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=causal_lower_right(seq_len_q, seq_len_k))
+
+        q_ref, k_ref, v_ref = (t.detach().float().requires_grad_() for t in (q, k, v))
+        with sdpa_kernel(SDPBackend.MATH):
+            out_ref = sdpa(q_ref, k_ref, v_ref)
+        out_ref.backward(grad_out.float())
+
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            out = sdpa(q, k, v)
+        out.backward(grad_out)
+
+        self.assertEqual(out, out_ref.to(dtype), atol=2e-3, rtol=2e-3)
+        for t, t_ref in ((q, q_ref), (k, k_ref), (v, v_ref)):
+            self.assertEqual(t.grad, t_ref.grad.to(dtype), atol=1e-2, rtol=1e-2)
+
     @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
     def test_cudnn_attention_sm107_runtime_version(self, device):
@@ -3871,12 +4010,15 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1e-3, rtol=1e-2)
 
     @tf32_off()
-    @skipIfRocm
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
+    @setSdpaBackendsToDefaultFinally
     @parametrize("enable_gqa", [False, True])
     def test_mqa_singleton_head_broadcast(self, device, enable_gqa):
         """Singleton KV heads should use fused attention with either GQA mode."""
+        if TEST_WITH_ROCM:
+            # TODO: Enable GQA/MQA for CK backend
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         make_tensor = partial(
             torch.randn, device=device, dtype=torch.float32, requires_grad=True
         )
@@ -3906,9 +4048,9 @@ class TestSDPAAccelerator(NNTestCase):
             self.assertEqual(actual_grad, expected_grad, atol=1e-4, rtol=1e-4)
 
     @tf32_off()
-    @skipIfRocm
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
+    @setSdpaBackendsToDefaultFinally
     @parametrize("dtype", [torch.float32, torch.float16])
     @parametrize(
         "num_query_heads,num_kv_heads,is_causal,use_attn_mask,q_layout,k_layout,v_layout",
@@ -3931,6 +4073,9 @@ class TestSDPAAccelerator(NNTestCase):
         v_layout,
     ):
         """Map query heads to KV groups while keeping masks query-head indexed."""
+        if TEST_WITH_ROCM:
+            # TODO: Enable GQA/MQA for CK backend
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         query = make_strided_sdpa_input(
             (2, num_query_heads, 16, 32), q_layout, device, dtype
         )
@@ -3990,11 +4135,14 @@ class TestSDPAAccelerator(NNTestCase):
                 rtol=grad_tolerance,
             )
 
-    @skipIfRocm
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
+    @setSdpaBackendsToDefaultFinally
     def test_mem_efficient_attention_gqa_dropout(self, device):
         """GQA should preserve query-head dropout and mask semantics."""
+        if TEST_WITH_ROCM:
+            # TODO: Enable GQA/MQA for CK backend
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         batch, num_query_heads, num_kv_heads = 2, 6, 2
         group_size = num_query_heads // num_kv_heads
         query = make_strided_sdpa_input(
@@ -4145,7 +4293,6 @@ class TestSDPAAccelerator(NNTestCase):
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             self.assertEqual(actual_grad, expected_grad, atol=5e-4, rtol=4e-4)
 
-    @skipIfRocm(msg="AOTriton bottom-right causal attention writes NaN into fully masked rows when another process shares the GPU")
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
@@ -4223,12 +4370,12 @@ class TestSDPAAccelerator(NNTestCase):
         )
 
     @tf32_off()
-    @skipIfRocm(msg="ROCm mem-efficient attention does not support window_size")
     @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_forward'")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Memory efficient attention is not supported on this system",
     )
+    @setSdpaBackendsToDefaultFinally
     @parametrize(
         "causal_variant", [CausalVariant.UPPER_LEFT, CausalVariant.LOWER_RIGHT]
     )
@@ -4238,6 +4385,9 @@ class TestSDPAAccelerator(NNTestCase):
         lambda p: p['head_dim'] > 64 and (not MEM_EFF_CAPABILITY_MATCHES_SM80),
     )
     def test_mem_efficient_causal_window(self, device, causal_variant, head_dim):
+        if TEST_WITH_ROCM:
+            # CK mem-efficient attention does not support window_size; pin AOTriton.
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         if head_dim > 64 and not MEM_EFF_CAPABILITY_MATCHES_SM80:
             self.skipTest("large head dimensions require SM80 or later")
         torch.manual_seed(42)
@@ -4408,7 +4558,6 @@ class TestSDPAAccelerator(NNTestCase):
         )
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @tf32_off()
     def test_mem_efficient_varlen_large_batch(self, device):
@@ -4936,6 +5085,42 @@ class TestSDPAAccelerator(NNTestCase):
             out.backward(grad)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
+    @onlyCUDA
+    def test_cudnn_attention_seqlen_kv_1(self, device):
+        q = torch.randn(2, 8, 16, 64, device=device, dtype=torch.bfloat16)
+        k = torch.randn(2, 8, 1, 64, device=device, dtype=torch.bfloat16)
+        v = torch.randn(2, 8, 1, 64, device=device, dtype=torch.bfloat16)
+        bwd_params = SDPAParams(q.clone().requires_grad_(True), k, v, None, 0.0, False, False)
+
+        if (torch.backends.cudnn.version() or 0) >= 91400:
+            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+                out = F.scaled_dot_product_attention(q, k, v)
+            with sdpa_kernel([SDPBackend.MATH]):
+                ref = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
+            self.assertEqual(out, ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+            with torch.no_grad():
+                self.assertTrue(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
+
+            # TORCH_CUDNN_SDPA_AVOID_RECOMPILE is cached in a C++ static bool.
+            script = f"""
+import torch, torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+q = torch.randn(4, 16, 8, 64, device={str(device)!r}, dtype=torch.bfloat16).transpose(1, 2)
+k = torch.randn(4, 8, 1, 64, device={str(device)!r}, dtype=torch.bfloat16)
+v = torch.randn(4, 8, 1, 64, device={str(device)!r}, dtype=torch.bfloat16)
+with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+    torch.testing.assert_close(F.scaled_dot_product_attention(q, k, v), v.expand_as(q), atol=2e-2, rtol=2e-2)
+"""
+            env = {**os.environ, "TORCH_CUDNN_SDPA_AVOID_RECOMPILE": "1"}
+            proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        else:
+            fwd_params = SDPAParams(q, k, v, None, 0.0, False, False)
+            self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(fwd_params))
+
+        self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_low_dropout(self):
         q = torch.randn(2, 8, 128, 128, dtype=torch.half, device='cuda')
         dropout_p = 0.00000000001
@@ -5033,6 +5218,52 @@ class TestSDPAAccelerator(NNTestCase):
         with backend_context:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         grads = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
+
+        for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
+            self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported on this system")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("mask_type", ["bool", "additive"])
+    @parametrize("seq_len_kv", [2, 127])
+    def test_cudnn_attention_short_kv_mask_grad_206817(self, device, dtype, mask_type, seq_len_kv):
+        if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)) or not _cudnn_supports_d256_attention():
+            self.skipTest("requires SM100/SM103 with cuDNN > 9.22.0")
+
+        q = torch.randn(1, 1, 129, 256, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(1, 1, 128, 256, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        mask = torch.ones(129, 128, device=device, dtype=torch.bool)
+        mask[:, 1::2] = False
+        if mask_type == "additive":
+            mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, float("-inf"))
+
+        def can_use(query, key, value, attn_mask):
+            params = SDPAParams(query, key, value, attn_mask, 0.0, False, False)
+            return torch.backends.cuda.can_use_cudnn_attention(params)
+
+        short_k = k[..., :seq_len_kv, :]
+        short_v = v[..., :seq_len_kv, :]
+        short_mask = mask[:, :seq_len_kv]
+        backends = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+        with sdpa_kernel(backends, set_priority=True):
+            if not can_use(q, k, v, None):
+                self.skipTest("head_dim=256 cuDNN attention requires cuDNN frontend support")
+
+            self.assertTrue(can_use(q, k, v, mask))
+            self.assertTrue(can_use(q, short_k, short_v, None))
+            self.assertTrue(can_use(q.detach(), short_k, short_v, short_mask))
+            self.assertTrue(can_use(q[..., :128], short_k[..., :128], short_v[..., :128], short_mask))
+            with torch.no_grad():
+                self.assertTrue(can_use(q, short_k, short_v, short_mask))
+
+            self.assertFalse(can_use(q, short_k, short_v, short_mask))
+            self.assertFalse(can_use(q, short_k.detach(), short_v.detach(), short_mask))
+            backend = torch._fused_sdp_choice(q, short_k, short_v, short_mask)
+            self.assertNotEqual(backend, SDPBackend.CUDNN_ATTENTION.value)
+            out = F.scaled_dot_product_attention(q, short_k, short_v, short_mask)
+            grads = torch.autograd.grad(out, (q, short_k, short_v), torch.randn_like(out))
 
         for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
             self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
@@ -5255,11 +5486,14 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(actual_grad, expected_grad)
 
-    @skipIfRocm
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    @setSdpaBackendsToDefaultFinally
     def test_mem_efficient_attention_vmap_gqa_backward(self, device):
         """Exercise GQA backward with a per-query-head mask under vmap."""
+        if TEST_WITH_ROCM:
+            # TODO: Enable GQA/MQA for CK backend
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         vmap_batch, batch, num_query_heads, num_kv_heads = 3, 2, 6, 2
         make_tensor = partial(
             torch.randn,
@@ -5382,9 +5616,9 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertEqual(actual, expected, atol=2e-2, rtol=2e-2)
 
     @unittest.skipIf(not PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512, "hdim=512 fused attention is unsupported.")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     @parametrize("kv_len,num_heads,is_causal", [(289, 40, False), (400, 16, True)])
     def test_mem_eff_attention_single_query_tail(self, device, kv_len, num_heads, is_causal):
         # head_dim > 128 gives 32 queries per block, so 289 queries leave a single-query
@@ -5405,7 +5639,7 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertEqual(actual, expected, atol=2e-2, rtol=2e-2)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     def test_mem_eff_attention_dropout_rng_offset_no_wraparound(self, device):
         # num_queries * num_keys == 2^32, which wraps a 32-bit offset so that head 1
         # replays head 0's mask. Inputs are identical per head, so a shared mask shows
@@ -5420,7 +5654,7 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertFalse(torch.equal(out[0, 0], out[0, 1]))
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     def test_mem_eff_attention_dropout_single_query_tail(self, device):
         # The tail remap makes rows heads while the RNG offset still treats them as
         # queries, so head h's tail row would replay head 1's row h - 1. kv_len == 1
@@ -5481,6 +5715,10 @@ class TestSDPAAccelerator(NNTestCase):
         with torch.backends.cuda.sdp_kernel(enable_math=False, enable_flash=True, enable_mem_efficient=False):
             scaled_dot_product_attention(query, key, value)
 
+    @decorateIf(
+        skipIfCppFakeTensor("no nested tensor support"),
+        lambda p: p["type"] == "nested",
+    )
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("type", ["dense", "nested"])
     @parametrize("is_contiguous", [True, False])
@@ -5519,6 +5757,7 @@ class TestSDPAAccelerator(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous(), atol=2e-3, rtol=1e-2)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "Fused SDPA was not built for this system")
     @unittest.skipIf("TORCH_CUDNN_SDPA_NESTED_TENSOR_ENABLED" not in os.environ, "cuDNN Nested Tensor support not enabled")
     @parametrize("type", ["nested"])
@@ -5551,6 +5790,10 @@ class TestSDPAAccelerator(NNTestCase):
                 attn_mask=None, dropout_p=0.0, is_causal=False)
         self.assertEqual(actual.contiguous(), math_ref.contiguous(), atol=2e-3, rtol=1e-2)
 
+    @decorateIf(
+        skipIfCppFakeTensor("no nested tensor support"),
+        lambda p: p["type"] == "nested",
+    )
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("type", ["dense",] if TEST_XPU else ["dense", "nested"])  # https://github.com/intel/torch-xpu-ops/issues/3132
@@ -5719,6 +5962,10 @@ class TestSDPAAccelerator(NNTestCase):
             atol = 9e-4 if dtype == torch.float16 else 9e-3
         self.assertEqual(qkv.grad, qkv_lp.grad.to(torch.float64), atol=atol, rtol=rtol)
 
+    @decorateIf(
+        skipIfCppFakeTensor("no nested tensor support"),
+        lambda p: p["type"] == "nested",
+    )
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Platform does not support fused SDPA")
     @skipIfXpu(msg="XPU backend choice / NestedTensorXPU dispatch not aligned; tracked in torch-xpu-ops")
     @parametrize("type", ["dense", "nested"])
@@ -5862,9 +6109,14 @@ class TestSDPAAccelerator(NNTestCase):
                                           torch.nn.functional.scaled_dot_product_attention(query, key, value).sum().backward())
 
     @onlyCUDA
-    @skipIfRocm  # CK's mem-efficient backward ignores deterministic mode
+    # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
+    @skipIfRocmArch(MI350_ARCH)
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Platform does not support fused SDPA")
+    @setSdpaBackendsToDefaultFinally
     def test_mem_eff_backwards_determinism(self, device):
+        if TEST_WITH_ROCM:
+            # CK's mem-efficient backward ignores deterministic mode; pin AOTriton.
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         # Without deterministic mode this shape uses num_splits_key > 1, whose grad_q accumulation order is racy
         shape = (1, 1, 4096, 64)
         query, key, value = (torch.rand(shape, device=device, requires_grad=True) for _ in range(3))
@@ -5991,7 +6243,7 @@ class TestSDPAAccelerator(NNTestCase):
                 fudge_factors['grad_query'] = 670.0
             if dtype == torch.float32:
                 fudge_factors['grad_key'] = 90.0
-            if "gfx95" in torch.cuda.get_device_properties(0).gcnArchName:
+            if isRocmArchAnyOf(MI350_ARCH + NAVI4_ARCH):
                 fudge_factors['grad_value'] = 16.0
 
         check_out_and_grad(
@@ -6123,7 +6375,7 @@ class TestSDPAAccelerator(NNTestCase):
                 fudge_factors['grad_query'] = 670.0  # gfx90a
             if dtype == torch.float32:
                 fudge_factors['grad_key'] = 90.0
-                if "gfx95" in torch.cuda.get_device_properties(0).gcnArchName:
+                if isRocmArchAnyOf(MI350_ARCH + NAVI4_ARCH):
                     fudge_factors['grad_value'] = 16.0
 
         check_out_and_grad(
@@ -6132,11 +6384,54 @@ class TestSDPAAccelerator(NNTestCase):
             fudge_factors=fudge_factors,
         )
 
+    @onlyCUDA
+    @unittest.skipIf(not TEST_WITH_ROCM, "ROCm CK SDPA regression")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is not available")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("head_dim", [32, 64, 80, 96, 128, 160, 192, 256])
+    @parametrize("is_causal", [False, True])
+    def test_flash_attention_ck_head_dims_gradients(
+        self, device, dtype: torch.dtype, head_dim: int, is_causal: bool
+    ):
+        previous_library = torch.backends.cuda.preferred_rocm_fa_library()
+        try:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
+            self.assertEqual(
+                torch.backends.cuda.preferred_rocm_fa_library(),
+                torch._C._ROCmFABackend.Ck,
+            )
+            seqlen_q, seqlen_k = 129, 129 if is_causal else 145
+            shapes = (
+                (2, 2, seqlen_q, head_dim),
+                (2, 2, seqlen_k, head_dim),
+                (2, 2, seqlen_k, head_dim),
+            )
+            q, k, v = (
+                torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+                for shape in shapes
+            )
+            refs = query_key_value_clones(q, k, v, dtype=torch.float32)
+            grad_out = torch.randn_like(q)
+            with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads = torch.autograd.grad(out, (q, k, v), grad_out)
+            with sdpa_kernel(backends=[SDPBackend.MATH]), tf32_off():
+                ref_out = F.scaled_dot_product_attention(*refs, is_causal=is_causal)
+                ref_grads = torch.autograd.grad(ref_out, refs, grad_out.float())
+            # The flash backward computes rowsum(dO * O) from the bf16 forward output, so dq/dk
+            # near the start of a causal mask carry O's rounding error where fp32 cancels to 0.
+            atol, rtol = (8e-2, 1.6e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+            for name, actual, expected in zip(
+                ("out", "dq", "dk", "dv"), (out, *grads), (ref_out, *ref_grads)
+            ):
+                with self.subTest(tensor=name):
+                    self.assertTrue(torch.isfinite(actual).all())
+                    self.assertTrue(torch.isfinite(expected).all())
+                    self.assertEqual(actual.float(), expected, atol=atol, rtol=rtol)
+        finally:
+            torch.backends.cuda.preferred_rocm_fa_library(previous_library)
+
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Does not support SDPA or pre-SM80 hardware",
-    )
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_CK_SDPA,
         "Regression is specific to the ROCm CK SDPA backend",
@@ -6236,10 +6531,6 @@ class TestSDPAAccelerator(NNTestCase):
             self.assertEqual(actual.float(), expected, atol=tol * expected.abs().max().item(), rtol=0, msg=name)
 
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Does not support SDPA or pre-SM80 hardware",
-    )
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_CK_SDPA,
         "Regression is specific to the ROCm CK SDPA backend",
@@ -6344,9 +6635,35 @@ class TestSDPAAccelerator(NNTestCase):
                 _check_equal(golden, lp_ref, out, 4.0, f"out[{name}]")
 
     @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Does not support SDPA or pre-SM80 hardware",
+        not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
+        "Does not support Efficient Attention",
     )
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_CK_SDPA,
+        "Regression is specific to the ROCm CK SDPA backend",
+    )
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_mem_eff_attention_ck_dropout_fwd_bwd_same_mask(self, device, dtype: torch.dtype):
+        # The backward must replay the dropout mask of the forward, using the
+        # seed/offset the forward returns. With seq_len == head_dim, v = I gives
+        # out = dropout(P) and grad_out = I gives grad_v = dropout(P)^T, so the
+        # zeros of both are the elements each pass dropped.
+        torch.backends.cuda.preferred_rocm_fa_library("ck")
+        if torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
+            self.skipTest("CK SDPA backend not available")
+        batch, heads, n = 2, 4, 64
+        q = torch.randn(batch, heads, n, n, device=device, dtype=dtype)
+        k = torch.randn(batch, heads, n, n, device=device, dtype=dtype)
+        eye = torch.eye(n, device=device, dtype=dtype).expand(batch, heads, n, n)
+        v = eye.clone().requires_grad_()
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.5)
+        (grad_v,) = torch.autograd.grad(out, v, eye)
+        kept = out != 0
+        self.assertTrue(0.4 < kept.float().mean().item() < 0.6)
+        self.assertEqual(kept, grad_v.transpose(-2, -1) != 0)
+
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_CK_SDPA,
         "Regression is specific to the ROCm CK SDPA backend",
@@ -6414,10 +6731,6 @@ class TestSDPAAccelerator(NNTestCase):
                 _check_equal(golden, lp_ref, out, 4.0, f"out[{name}]")
 
     @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Does not support SDPA or pre-SM80 hardware",
-    )
-    @unittest.skipIf(
         not PLATFORM_SUPPORTS_CK_SDPA,
         "Regression is specific to the ROCm CK SDPA backend",
     )
@@ -6430,7 +6743,7 @@ class TestSDPAAccelerator(NNTestCase):
         # The shape from D108947199: 4000 query heads over 2 kv heads at
         # seqlen_q == 1, which mha_fwd_ck.hip:314 rewrites into a seqlen_q == 2000
         # launch (ngroups becomes the query length). test_flash_attention_ck_gqa_
-        # seqlen_q_1 above only reaches ngroups 4 and 8, so nothing else covers a
+        # seqlen_q_1 above only reaches ngroups 4 and 2, so nothing else covers a
         # post-swap query length in the thousands. D108947199 itself is a separate
         # accepted-but-unlanded follow-up; this pins the numerics of the swapped
         # launch, it is not a fail-before repro for that diff.
@@ -6516,7 +6829,6 @@ class TestSDPAAccelerator(NNTestCase):
     @parametrize("enable_gqa,n_heads", [(True, [16, 8]), (True, [10, 2]), (False, [4, 4])])
     @parametrize("sdpa_backend", ["aotriton", "ck"] if PLATFORM_SUPPORTS_CK_SDPA else ["aotriton"])
     @tf32_enabled()
-    @skipIfXpu(msg="Flash backend variants (aotriton/ck) and head_dim>=192 paths not supported on XPU; tracked in torch-xpu-ops")
     @decorateIf(
         unittest.skip('Flash attention on SM86-SM89 and SM120-SM121 for head_dim > 192 is currently disabled'),
         lambda p: not TEST_WITH_ROCM and (isSM8XDevice or isSM120Device) and (p['head_dim'] in range(193, 256 + 1)),
@@ -6677,9 +6989,6 @@ class TestSDPAAccelerator(NNTestCase):
                         fudge_factors['grad_query'] = 1100.0
                 if dtype == torch.float32:
                     fudge_factors['grad_key'] = 90.0
-                # AOTriton bf16 grad_query error on gfx120x is ~6x gfx110x/gfx1151: ROCm/aotriton#259
-                if dtype == torch.bfloat16 and isRocmArchAnyOf(NAVI4_ARCH):
-                    fudge_factors['grad_query'] = max(fudge_factors['grad_query'], 520.0)
 
         check_out_and_grad(
             (out_ref, out_lp_ref, out),
@@ -6704,10 +7013,6 @@ class TestSDPAAccelerator(NNTestCase):
     @decorateIf(
         unittest.skip('Flash V2 does not accept is_casual when seq_len_q != seq_len_k'),
         lambda p: p['fused_kernel'] == SDPBackend.FLASH_ATTENTION and p['is_causal'] and (p['seq_len_q'] != p['seq_len_k']),
-    )
-    @decorateIf(
-        unittest.skip('XPU flash kernel limits (head_dim/dropout/graph-capture) not supported'),
-        lambda p: torch.device(p['device']).type == 'xpu' and p['fused_kernel'] == SDPBackend.FLASH_ATTENTION,
     )
     def test_fused_attention_vs_math_ref_grads_cudagraph(self, device, batch_size: int,
                                                          seq_len_q: int, seq_len_k: int,
@@ -6747,11 +7052,6 @@ class TestSDPAAccelerator(NNTestCase):
 
         if fused_kernel == SDPBackend.FLASH_ATTENTION and is_causal and seq_len_q != seq_len_k:
             self.skipTest("Flash V2 does not accept is_casual when seq_len_q != seq_len_k")
-
-        if torch.device(device).type == "xpu" and fused_kernel == SDPBackend.FLASH_ATTENTION:
-            # XPU flash kernel: head_dim restricted to {64,96,128,192}, dropout > 0 unsupported,
-            # and work_group_scratch_memory unavailable under SYCL Graph extension (XPUGraph).
-            self.skipTest("XPU flash kernel limits (head_dim/dropout/graph-capture) not supported")
 
         seed = 42
         n_heads = 4
@@ -6897,6 +7197,7 @@ class TestSDPAAccelerator(NNTestCase):
         g_bwd.replay()
         self.assertEqual(grads[:3], grads_ref[:3])
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION] if
@@ -6932,6 +7233,7 @@ class TestSDPAAccelerator(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(torch.float16), atol=1e-3, rtol=1e-2)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("kernel", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION] if
@@ -7022,6 +7324,7 @@ class TestSDPAAccelerator(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1.5e-3, rtol=1e-2)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
     def test_fused_kernels_nested_broadcasting_query_dense(self, device):
@@ -7057,6 +7360,7 @@ class TestSDPAAccelerator(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous(), atol=1e-3, rtol=1e-2)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support SDPA or pre-SM80 hardware")
     @parametrize("batch_size", [8, 32])
@@ -7185,12 +7489,21 @@ class TestSDPAXpuOnly(NNTestCase):
         make_tensor = partial(rand_sdpa_tensor, type=type, device=device, dtype=dtype)
         size = SdpaShape(2, 8, 128, 64)
         q, k, v = make_tensor(size), make_tensor(size), make_tensor(size)
-        if dropout > 0.0 or dtype not in [torch.float32, torch.bfloat16, torch.float16]:
-            if torch._fused_sdp_choice(q, k, v, dropout_p=dropout) != SDPBackend.MATH.value:
-                raise AssertionError("expected MATH backend")
+        if dtype not in [torch.float32, torch.bfloat16, torch.float16]:
+            # only MATH support FP64
+            expected = SDPBackend.MATH
+        elif dropout == 0.0:
+            # OVERRIDEABLE does not support dropout
+            expected = SDPBackend.OVERRIDEABLE
+        elif dtype in [torch.bfloat16, torch.float16] and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
+            expected = SDPBackend.FLASH_ATTENTION
         else:
-            if torch._fused_sdp_choice(q, k, v, dropout_p=dropout) != SDPBackend.OVERRIDEABLE.value:
-                raise AssertionError("expected OVERRIDEABLE backend")
+            expected = SDPBackend.MATH
+        self.assertEqual(
+            torch._fused_sdp_choice(q, k, v, dropout_p=dropout),
+            expected.value,
+            f"expected {expected.name} backend",
+        )
 
     def test_fused_inputs_dim_3_xpu(self, device):
         size = (2, 3, 8)
@@ -7385,105 +7698,63 @@ class TestSDPAXpuOnly(NNTestCase):
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous(), atol=2e-3, rtol=1e-2)
 
-    @parametrize("dtype", [torch.half, torch.bfloat16])
-    @parametrize("batch_size,n_head,n_head_kv,q_size,kv_size,head_dim", [
-        (2, 64, 16, 9216, 77, 64),
-        (2, 32, 4, 2304, 2304, 64),
-        (2, 32, 2, 2304, 77, 64),
-        (2, 20, 2, 576, 576, 64),
-        (2, 20, 2, 576, 77, 64),
-        (2, 20, 2, 144, 144, 64),
-        (2, 20, 2, 144, 77, 64),
-        (1, 32, 2, 1, 32, 128),
-        (4, 32, 4, 1, 32, 128),
-        (1, 32, 2, 32, 32, 128),
-        (4, 32, 4, 32, 32, 128),
-        (1, 32, 2, 2016, 2016, 128),
-        (4, 32, 4, 2016, 2016, 128),
-    ])
-    @parametrize("is_causal", [True, False])
-    def test_onednn_attention_gqa_vs_math(self, device, dtype, batch_size, n_head, n_head_kv, q_size, kv_size, head_dim, is_causal):
-        tol = Tolerances(1e-5, 5e-6)
-        if dtype is torch.bfloat16:
-            tol = Tolerances(5e-2, 5e-2)
-        if dtype is torch.float16:
-            tol = Tolerances(1e-2, 1e-2)
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
-        q_shape = SdpaShape(batch_size, n_head, q_size, head_dim)
-        k_shape = SdpaShape(batch_size, n_head_kv, kv_size, head_dim)
-        v_shape = SdpaShape(batch_size, n_head_kv, kv_size, head_dim)
-        query, key, value = make_tensor(q_shape), make_tensor(k_shape), make_tensor(v_shape)
-
-        with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE]):
-            actual = F.scaled_dot_product_attention(
-                query, key, value, attn_mask=None, dropout_p=0.0, is_causal=is_causal, enable_gqa=True)
-
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            math_ref = F.scaled_dot_product_attention(
-                query.float(), key.float(), value.float(), attn_mask=None, dropout_p=0.0, is_causal=is_causal, enable_gqa=True)
-
-        self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=tol.atol, rtol=tol.rtol)
-
     @parametrize("fused_kernel", [SDPBackend.OVERRIDEABLE])
     @parametrize("dtype", [torch.half, torch.bfloat16, torch.float32])
-    @parametrize("batch_size,n_head,q_size,kv_size,head_dim", [
-        (2, 5, 9216, 9216, 64),
-        (2, 5, 9216, 77, 64),
-        (2, 10, 2304, 2304, 64),
-        (2, 10, 2304, 77, 64),
-        (2, 20, 576, 576, 64),
-        (2, 20, 576, 77, 64),
-        (2, 20, 144, 144, 64),
-        (2, 20, 144, 77, 64),
-        (1, 32, 1, 32, 128),
-        (4, 32, 1, 32, 128),
-        (1, 32, 32, 32, 128),
-        (4, 32, 32, 32, 128),
-        (1, 32, 2016, 2016, 128),
-        (4, 32, 2016, 2016, 128),
-    ])
-    @parametrize("mask_type", ["float", "causal"])
-    @parametrize("train", [False])
-    def test_onednn_attention_mask_vs_math(
+    @parametrize("batch_size", [1])
+    @parametrize("n_head", [[3, 1], [4, 2]])
+    @parametrize("q_size", [1, 32, 77, 128, 144, 512])
+    @parametrize("kv_size", [32, 77, 128, 144, 512])
+    @parametrize("head_dim", [64])
+    @parametrize("mask_type", [None, "causal", "float"])
+    @parametrize("train", [True])
+    @parametrize("layout", ["bshd", "bhsd"])
+    @parametrize("enable_gqa", [True, False])
+    def test_onednn_attention_vs_math(
         self,
         device,
         fused_kernel,
         dtype,
         batch_size,
+        n_head,
         q_size,
         kv_size,
-        n_head,
         head_dim,
         mask_type,
         train,
+        layout,
+        enable_gqa,
     ):
-        # Migrate from TestSDPACPU
         tol = Tolerances(1e-5, 5e-6)
         if dtype is torch.bfloat16:
             tol = Tolerances(5e-2, 5e-2)
         if dtype is torch.float16:
             tol = Tolerances(1e-2, 1e-2)
-        mask_shape = [batch_size, 1, 1, kv_size]
+
         make_tensor = partial(rand_sdpa_tensor, type="dense", device=device, dtype=dtype, requires_grad=False)
-        q_shape = SdpaShape(batch_size, n_head, q_size, head_dim)
-        kv_shape = SdpaShape(batch_size, n_head, kv_size, head_dim)
+
+        if enable_gqa:
+            n_head_q, n_head_kv = n_head[0], n_head[1]
+        else:
+            n_head_q = n_head_kv = n_head[0]
+
+        q_shape = SdpaShape(batch_size, n_head_q, q_size, head_dim)
+        kv_shape = SdpaShape(batch_size, n_head_kv, kv_size, head_dim)
         q = make_tensor(q_shape)
         k = make_tensor(kv_shape)
         v = make_tensor(kv_shape)
-        q2, k2, v2 = q.clone(), k.clone(), v.clone()
 
-        if train:
-            q.requires_grad_(True)
-            k.requires_grad_(True)
-            v.requires_grad_(True)
-            q2.requires_grad_(True)
-            k2.requires_grad_(True)
-            v2.requires_grad_(True)
+        # (B, S, H, D) by default
+        q = q.view(batch_size, q_size, n_head_q, head_dim).transpose(1, 2)
+        k = k.view(batch_size, kv_size, n_head_kv, head_dim).transpose(1, 2)
+        v = v.view(batch_size, kv_size, n_head_kv, head_dim).transpose(1, 2)
+        if layout == "bhsd":
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
 
-        # (B, nh, T, hs)
-        q = q.view(batch_size, q_size, n_head, head_dim).transpose(1, 2)
-        k = k.view(batch_size, kv_size, n_head, head_dim).transpose(1, 2)
-        v = v.view(batch_size, kv_size, n_head, head_dim).transpose(1, 2)
+        q2, k2, v2 = q.float(), k.float(), v.float()
+
+        mask_shape = [batch_size, 1, q_size, kv_size]
         attn_mask = None
         is_causal = False
         if mask_type == "bool":
@@ -7493,23 +7764,87 @@ class TestSDPAXpuOnly(NNTestCase):
         elif mask_type == "causal":
             is_causal = True
 
-        q2, k2, v2 = q2.float(), k2.float(), v2.float()
-        q2 = q2.view(batch_size, q_size, n_head, head_dim).transpose(1, 2)
-        k2 = k2.view(batch_size, kv_size, n_head, head_dim).transpose(1, 2)
-        v2 = v2.view(batch_size, kv_size, n_head, head_dim).transpose(1, 2)
         attn_mask2 = attn_mask.float() if attn_mask is not None else None
 
-        if fused_kernel == SDPBackend.MATH:
-            actual = torch.ops.aten._scaled_dot_product_attention_math(
-                q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal)[0]
-        elif fused_kernel == SDPBackend.OVERRIDEABLE:
-            actual = torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
-                q, k, v, attn_bias=attn_mask, dropout_p=0.0, is_causal=is_causal)[0]
+        if train:
+            q = q.detach().clone().requires_grad_(True)
+            k = k.detach().clone().requires_grad_(True)
+            v = v.detach().clone().requires_grad_(True)
+            q2 = q2.detach().clone().requires_grad_(True)
+            k2 = k2.detach().clone().requires_grad_(True)
+            v2 = v2.detach().clone().requires_grad_(True)
 
-        math_ref = torch.ops.aten._scaled_dot_product_attention_math(
-            q2, k2, v2, attn_mask=attn_mask2, dropout_p=0.0, is_causal=is_causal)[0]
+        with sdpa_kernel(backends=[fused_kernel]):
+            actual = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal, enable_gqa=enable_gqa)
 
-        self.assertEqual(actual.float(), math_ref, atol=tol.atol, rtol=tol.rtol)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            math_ref = F.scaled_dot_product_attention(
+                q2, k2, v2, attn_mask=attn_mask2, dropout_p=0.0, is_causal=is_causal, enable_gqa=enable_gqa)
+
+        if dtype in [torch.float16, torch.bfloat16]:
+            math_ref = math_ref.to(dtype)
+
+        self.assertEqual(actual, math_ref, atol=tol.atol, rtol=tol.rtol)
+
+        if train:
+            grad_out = torch.randn(
+                batch_size, q_size, n_head_q, head_dim, device=device, dtype=dtype).transpose(1, 2)
+            if layout == "bhsd":
+                grad_out = grad_out.contiguous()
+            actual.backward(grad_out)
+            math_ref.backward(grad_out)
+
+            grad_q_actual, grad_k_actual, grad_v_actual = q.grad, k.grad, v.grad
+            grad_q_ref, grad_k_ref, grad_v_ref = q2.grad, k2.grad, v2.grad
+            if dtype in [torch.float16, torch.bfloat16]:
+                grad_q_ref = grad_q_ref.to(dtype)
+                grad_k_ref = grad_k_ref.to(dtype)
+                grad_v_ref = grad_v_ref.to(dtype)
+
+            tol = Tolerances(3e-5, 5e-6)
+            if dtype is torch.bfloat16:
+                tol = Tolerances(5e-2, 5e-2)
+            if dtype is torch.float16:
+                tol = Tolerances(1e-2, 1e-2)
+
+            self.assertEqual(grad_q_actual, grad_q_ref, atol=tol.atol, rtol=tol.rtol)
+            self.assertEqual(grad_k_actual, grad_k_ref, atol=tol.atol, rtol=tol.rtol)
+            self.assertEqual(grad_v_actual, grad_v_ref, atol=tol.atol, rtol=tol.rtol)
+
+    @parametrize("dtype", [torch.half, torch.bfloat16, torch.float32])
+    @parametrize("enable_gqa", [True, False])
+    @parametrize("grad_out_type", ["sum", "head_broadcast"])
+    def test_onednn_attention_backward_expanded_grad_out(self, device, dtype, enable_gqa, grad_out_type):
+        tol = Tolerances(1.5e-5, 5e-6)
+        if dtype is torch.bfloat16:
+            tol = Tolerances(5e-2, 5e-2)
+        if dtype is torch.float16:
+            tol = Tolerances(1e-2, 1e-2)
+
+        batch_size, n_head_q, seq_len, head_dim = 2, 4, 32, 64
+        n_head_kv = 2 if enable_gqa else n_head_q
+        make_tensor = partial(torch.randn, device=device, dtype=dtype)
+        q = make_tensor(batch_size, n_head_q, seq_len, head_dim).requires_grad_(True)
+        k = make_tensor(batch_size, n_head_kv, seq_len, head_dim).requires_grad_(True)
+        v = make_tensor(batch_size, n_head_kv, seq_len, head_dim).requires_grad_(True)
+        q2, k2, v2 = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+
+        with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE]):
+            actual = F.scaled_dot_product_attention(q, k, v, enable_gqa=enable_gqa)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            math_ref = F.scaled_dot_product_attention(q2, k2, v2, enable_gqa=enable_gqa).to(dtype)
+
+        if grad_out_type == "sum":
+            actual.sum().backward()
+            math_ref.sum().backward()
+        else:
+            grad_out = make_tensor(batch_size, 1, seq_len, head_dim).expand(-1, n_head_q, -1, -1)
+            actual.backward(grad_out)
+            math_ref.backward(grad_out)
+
+        for grad, grad_ref in zip((q.grad, k.grad, v.grad), (q2.grad, k2.grad, v2.grad)):
+            self.assertEqual(grad, grad_ref.to(dtype), atol=tol.atol, rtol=tol.rtol)
 
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @parametrize("dtype", [torch.float32, torch.float64])
@@ -7528,24 +7863,6 @@ class TestSDPAXpuOnly(NNTestCase):
         with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
             with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v)
-
-    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    def test_flash_attention_unsupport_dropout(self, device):
-        dtype = torch.bfloat16
-        make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=False)
-        batch, num_heads, seqlen, head_dim = 32, 16, 32, 64
-        q_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
-        k_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
-        v_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
-        q, k, v = make_tensor(q_shape), make_tensor(k_shape), make_tensor(v_shape)
-
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                F.scaled_dot_product_attention(q, k, v, dropout_p=0.1)
 
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     def test_flash_attention_headdim_size(self, device):
@@ -7572,31 +7889,18 @@ class TestSDPAXpuOnly(NNTestCase):
                 F.scaled_dot_product_attention(q, k, v)
 
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    def test_flash_attention_fail_with_non_square_causal_attention(self, device):
-        dtype = torch.bfloat16
-        q_shape = SdpaShape(1, 1, 8, 16)
-        kv_shape = SdpaShape(1, 1, 12, 16)
-        make_q = partial(torch.rand, q_shape, device=device, dtype=dtype)
-        make_kv = partial(torch.rand, kv_shape, device=device, dtype=dtype)
-        q, k, v = make_q(), make_kv(), make_kv()
-        warning_str = "Flash attention XPU does not support the is_causal flag when seqlen_q != seqlen_k."
-        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertWarnsRegex(UserWarning, warning_str):
-                self.assertRaises(RuntimeError, lambda: torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, None, 0.0, is_causal=True))
-
-    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION])
     @parametrize("dtype", [torch.half, torch.bfloat16])
-    @parametrize("batch_size", [1, 2, 4])
-    @parametrize("n_head", [[3, 1], [4, 2], [10, 2]])
-    @parametrize("q_size", [1, 32, 77, 128, 144, 512, 576])
-    @parametrize("kv_size", [1, 32, 77, 128, 144, 512, 576])
-    @parametrize("head_dim", [64, 96, 128, 160, 192])
+    @parametrize("batch_size", [1, 4])
+    @parametrize("n_head", [[3, 1], [10, 2]])
+    @parametrize("q_size", [1, 32, 77, 128, 144, 512])
+    @parametrize("kv_size", [32, 77, 128, 144, 512])
+    @parametrize("head_dim", [64, 128, 192])
     @parametrize("mask_type", [None, "causal"])
     @parametrize("train", [True, False])
     @parametrize("layout", ["bshd", "bhsd"])
     @parametrize("enable_gqa", [True, False])
+    @parametrize("dropout_p", [0.0, 0.5])
     @decorateIf(
         unittest.skip('Flash Attention V2 does not accept is_causal when seq_len_q != seq_len_k'),
         lambda p: p['mask_type'] == 'causal' and p['q_size'] != p['kv_size'],
@@ -7615,6 +7919,7 @@ class TestSDPAXpuOnly(NNTestCase):
         train,
         layout,
         enable_gqa,
+        dropout_p,
     ):
         if mask_type == "causal" and q_size != kv_size:
             self.skipTest("Flash Attention V2 does not accept is_causal when seq_len_q != seq_len_k")
@@ -7661,18 +7966,46 @@ class TestSDPAXpuOnly(NNTestCase):
             k2 = k2.detach().clone().requires_grad_(True)
             v2 = v2.detach().clone().requires_grad_(True)
 
-        with sdpa_kernel(backends=[fused_kernel]):
-            actual = F.scaled_dot_product_attention(
-                q, k, v, dropout_p=0.0, is_causal=is_causal, enable_gqa=enable_gqa)
+        is_dropout = dropout_p > 0.0
 
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            if is_causal:
-                bottom_right_mask = causal_lower_right(q_size, kv_size)
+        if not is_dropout:
+            with sdpa_kernel(backends=[fused_kernel]):
+                actual = F.scaled_dot_product_attention(
+                    q, k, v, dropout_p=0.0, is_causal=is_causal, enable_gqa=enable_gqa
+                )
+
+            with sdpa_kernel(backends=[SDPBackend.MATH]):
                 math_ref = F.scaled_dot_product_attention(
-                    q2, k2, v2, dropout_p=0.0, attn_mask=bottom_right_mask, enable_gqa=enable_gqa)
-            else:
-                math_ref = F.scaled_dot_product_attention(
-                    q2, k2, v2, dropout_p=0.0, is_causal=is_causal, enable_gqa=enable_gqa)
+                    q2,
+                    k2,
+                    v2,
+                    dropout_p=0.0,
+                    is_causal=is_causal,
+                    enable_gqa=enable_gqa,
+                )
+        else:
+            output_tuple = torch.ops.aten._scaled_dot_product_flash_attention(
+                q,
+                k,
+                v,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                return_debug_mask=is_dropout,
+            )
+            actual = output_tuple[0]
+            dbug_mask = output_tuple[-1]
+            dropout_mask = dbug_mask >= 0
+
+            # High Precision Math Reference
+            math_ref = torch.ops.aten._scaled_dot_product_attention_math(
+                q2,
+                k2,
+                v2,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                dropout_mask=dropout_mask,
+                enable_gqa=enable_gqa,
+            )[0]
 
         if dtype in [torch.float16, torch.bfloat16]:
             math_ref = math_ref.to(dtype)
@@ -7680,10 +8013,9 @@ class TestSDPAXpuOnly(NNTestCase):
         self.assertEqual(actual, math_ref, atol=tol.atol, rtol=tol.rtol)
 
         if train:
-            loss = torch.mean(actual)
-            loss_ref = torch.mean(math_ref)
-            loss.backward()
-            loss_ref.backward()
+            grad = torch.randn_like(actual, requires_grad=False)
+            actual.backward(grad)
+            math_ref.backward(grad)
 
             grad_q_actual, grad_k_actual, grad_v_actual = q.grad, k.grad, v.grad
             grad_q_ref, grad_k_ref, grad_v_ref = q2.grad, k2.grad, v2.grad
@@ -7692,9 +8024,46 @@ class TestSDPAXpuOnly(NNTestCase):
                 grad_k_ref = grad_k_ref.to(dtype)
                 grad_v_ref = grad_v_ref.to(dtype)
 
-            self.assertEqual(grad_q_actual, grad_q_ref, atol=tol.atol, rtol=tol.rtol)
-            self.assertEqual(grad_k_actual, grad_k_ref, atol=tol.atol, rtol=tol.rtol)
-            self.assertEqual(grad_v_actual, grad_v_ref, atol=tol.atol, rtol=tol.rtol)
+            # Backward gradients have different numerical sensitivities;
+            # apply per-gradient tolerances (cf. CUDA's fudge_factors).
+            # dK and dV go through bf16 intermediate + GQA sum reduction;
+            # dQ does not, so only relax those.
+            _grad_tol_q = Tolerances(tol.atol, tol.rtol)
+            _grad_tol_kv = Tolerances(tol.atol, tol.rtol)
+            if dtype in (torch.float16, torch.bfloat16) and enable_gqa:
+                _grad_tol_kv = Tolerances(tol.atol * 2, tol.rtol)
+            self.assertEqual(
+                grad_q_actual, grad_q_ref, atol=_grad_tol_q.atol, rtol=_grad_tol_q.rtol
+            )
+            self.assertEqual(
+                grad_k_actual,
+                grad_k_ref,
+                atol=_grad_tol_kv.atol,
+                rtol=_grad_tol_kv.rtol,
+            )
+            self.assertEqual(
+                grad_v_actual,
+                grad_v_ref,
+                atol=_grad_tol_kv.atol,
+                rtol=_grad_tol_kv.rtol,
+            )
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+    @parametrize("backend", [SDPBackend.OVERRIDEABLE, SDPBackend.MATH], name_fn=lambda b: b.name.lower())
+    @parametrize("batch", [4, 64, 512, 18432])
+    def test_sdpa_single_kv_token(self, device, batch, backend, dtype):
+        # https://github.com/pytorch/pytorch/issues/203509: with a single key/value token,
+        # SDPA returned NaN/Inf from finite fp16/bf16 inputs at large batch sizes.
+        # The softmax over one key is exactly 1, so the output must equal v broadcast over the queries.
+        torch.manual_seed(0)
+        heads, seq_q, head_dim = 5, 14, 64
+        q = torch.randn(batch, heads, seq_q, head_dim, device=device, dtype=dtype)
+        k = torch.randn(batch, heads, 1, head_dim, device=device, dtype=dtype)
+        v = torch.randn(batch, heads, 1, head_dim, device=device, dtype=dtype)
+        with sdpa_kernel(backends=[backend]):
+            out = F.scaled_dot_product_attention(q, k, v)
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertEqual(out, v.expand_as(out))
 
 class TestAttnBias(NNTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
