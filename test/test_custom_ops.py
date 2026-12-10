@@ -4160,6 +4160,14 @@ class TestCustomOpAPI(TestCase):
         self.assertEqual(x.grad, x.cos() * 3.0)
         self.assertEqual(y.grad, y.cos() * 3.0)
 
+        # The dispatcher lifts a keyword-passed defaulted arg to a positional
+        # one; the arg flags must stay aligned with it.
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        f([x, y], scale=3.0).sum().backward()
+        self.assertEqual(x.grad, x.cos() * 3.0)
+        self.assertEqual(y.grad, y.cos() * 3.0)
+
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_register_autograd_tensorlist_return_defaulted_input(self):
         @torch.library.custom_op(
@@ -4197,6 +4205,291 @@ class TestCustomOpAPI(TestCase):
         y0, y1 = f(x)
         (y0.sum() + y1.sum()).backward()
         self.assertEqual(x.grad, (x.cos() - x.sin()) * 2.0)
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_tensorlist_optional_elements(self):
+        @torch.library.custom_op(
+            "_torch_testing::tensorlist_optional_elements", mutates_args=()
+        )
+        def f(xs: list[Optional[Tensor]]) -> Tensor:
+            return torch.stack([x for x in xs if x is not None]).sum(dim=0)
+
+        def setup_context(ctx, inputs, output):
+            (xs,) = inputs
+            ctx.none_mask = [x is None for x in xs]
+
+        def backward(ctx, grad_output):
+            self.assertEqual(ctx.needs_input_grad, ([not n for n in ctx.none_mask],))
+            return [None if is_none else grad_output for is_none in ctx.none_mask]
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        x = torch.randn(3, requires_grad=True)
+        y = f([x, None])
+        self.assertTrue(y.requires_grad)
+        self.assertIsNotNone(y.grad_fn)
+        self.assertEqual(y, x)
+        y.sum().backward()
+        self.assertEqual(x.grad, torch.ones(3))
+
+        # A non-uniform upstream gradient is routed to the Tensor element.
+        x = torch.randn(3, requires_grad=True)
+        grad_out = torch.tensor([1.0, 2.0, 3.0])
+        (x_grad,) = torch.autograd.grad(f([x, None]), x, grad_out)
+        self.assertEqual(x_grad, grad_out)
+
+        # Regression test: an all-Tensor tensorlist keeps working.
+        x = torch.randn(3, requires_grad=True)
+        f([x, x]).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 2.0))
+
+        # Multiple Tensor elements mixed with None, checked against eager.
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        y_ref = y.detach().clone().requires_grad_()
+        torch.stack([x_ref, y_ref]).sum(dim=0).sum().backward()
+        f([x, None, y]).sum().backward()
+        self.assertEqual(x.grad, x_ref.grad)
+        self.assertEqual(y.grad, y_ref.grad)
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_tensorlist_all_none(self):
+        @torch.library.custom_op("_torch_testing::tensorlist_all_none", mutates_args=())
+        def f(xs: list[Optional[Tensor]], y: Tensor) -> Tensor:
+            return y.cos()
+
+        def setup_context(ctx, inputs, output):
+            (xs, y) = inputs
+            self.assertEqual(xs, [None, None])
+            ctx.save_for_backward(y)
+
+        def backward(ctx, grad_output):
+            self.assertEqual(ctx.needs_input_grad, ([False, False], True))
+            (y,) = ctx.saved_tensors
+            return [None, None], -grad_output * y.sin()
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        y = torch.randn(3, requires_grad=True)
+        z = f([None, None], y)
+        self.assertTrue(z.requires_grad)
+        z.sum().backward()
+        self.assertEqual(y.grad, -y.sin())
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_tensorlist_optional_elements_non_tensorlist_args(self):
+        @torch.library.custom_op(
+            "_torch_testing::tensorlist_optional_elements_non_tensorlist_args",
+            mutates_args=(),
+        )
+        def f(xs: list[Optional[Tensor]], dims: list[int], scale: float) -> Tensor:
+            return torch.stack([x for x in xs if x is not None]).sum(dim=0) * scale
+
+        def setup_context(ctx, inputs, output):
+            (xs, dims, scale) = inputs
+            self.assertEqual([int(d) for d in dims], [0, 1])
+            ctx.none_mask = [x is None for x in xs]
+            ctx.scale = scale
+
+        def backward(ctx, grad_output):
+            self.assertEqual(ctx.needs_input_grad, ([True, False], False, False))
+            return (
+                [
+                    None if is_none else grad_output * ctx.scale
+                    for is_none in ctx.none_mask
+                ],
+                None,
+                None,
+            )
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        x = torch.randn(3, requires_grad=True)
+        f([x, None], [0, 1], 2.0).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 2.0))
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_tensorlist_with_non_tensorlist_none_list_arg(self):
+        # A non-tensorlist arg that happens to hold None is one opaque value:
+        # only the args the schema declares tensorlist-like are split up.
+        @torch.library.custom_op(
+            "_torch_testing::tensorlist_with_config",
+            mutates_args=(),
+            schema="(Tensor[] xs, Any[] config) -> Tensor",
+        )
+        def f(xs, config):
+            return torch.stack(xs).sum(dim=0)
+
+        def setup_context(ctx, inputs, output):
+            (xs, config) = inputs
+            ctx.num_xs = len(xs)
+
+        def backward(ctx, grad_output):
+            self.assertEqual(ctx.needs_input_grad, ([True] * ctx.num_xs, False))
+            return [grad_output] * ctx.num_xs, None
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        x = torch.randn(3, requires_grad=True)
+        y = f([x], [None, None])
+        self.assertTrue(y.requires_grad)
+        y.sum().backward()
+        self.assertEqual(x.grad, torch.ones(3))
+
+        # A config with real (non-Tensor) values keeps the same convention.
+        x = torch.randn(3, requires_grad=True)
+        grad_out = torch.tensor([1.0, 2.0, 3.0])
+        (x_grad,) = torch.autograd.grad(f([x], [1, 2, 3]), x, grad_out)
+        self.assertEqual(x_grad, grad_out)
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_non_tensorlist_tensor_arg(self):
+        # The schema only relaxes None elements: an Any[] that holds Tensors is
+        # still split into them, exactly as before.
+        @torch.library.custom_op(
+            "_torch_testing::tensorlist_with_tensor_config",
+            mutates_args=(),
+            schema="(Tensor[] xs, Any[] extra) -> Tensor",
+        )
+        def f(xs, extra):
+            return torch.stack(xs).sum(dim=0) + torch.stack(extra).sum(dim=0)
+
+        def setup_context(ctx, inputs, output):
+            (xs, extra) = inputs
+            self.assertEqual(len(extra), 1)
+
+        def backward(ctx, grad_output):
+            self.assertEqual(ctx.needs_input_grad, ([True], [True]))
+            return [grad_output], [grad_output]
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        f([x], [y]).sum().backward()
+        self.assertEqual(x.grad, torch.ones(3))
+        self.assertEqual(y.grad, torch.ones(3))
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_non_tensorlist_tensor_arg_partial_grads(self):
+        # Backward is matched against the saved input structure, so an element
+        # the forward expanded may receive a None grad.
+        def make_op(qualname, extra_grads):
+            @torch.library.custom_op(
+                qualname,
+                mutates_args=(),
+                schema="(Tensor[] xs, Any[] extra) -> Tensor",
+            )
+            def f(xs, extra):
+                return xs[0] + extra[0]
+
+            def setup_context(ctx, inputs, output):
+                (xs, extra) = inputs
+                ctx.num_xs = len(xs)
+
+            def backward(ctx, grad_output):
+                self.assertEqual(ctx.needs_input_grad, ([True], [True, True]))
+                return [grad_output] * ctx.num_xs, extra_grads(grad_output)
+
+            f.register_autograd(backward, setup_context=setup_context)
+            return f
+
+        # One element of the expanded list gets a grad, the other one is None.
+        f = make_op("_torch_testing::tensor_arg_partial_grads", lambda g: [g, None])
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        z = torch.randn(3, requires_grad=True)
+        f([x], [y, z]).sum().backward()
+        self.assertEqual(x.grad, torch.ones(3))
+        self.assertEqual(y.grad, torch.ones(3))
+        self.assertIsNone(z.grad)
+
+        # All-None grads for the same list are accepted as well.
+        f = make_op("_torch_testing::tensor_arg_all_none_grads", lambda g: [None, None])
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        z = torch.randn(3, requires_grad=True)
+        f([x], [y, z]).sum().backward()
+        self.assertEqual(x.grad, torch.ones(3))
+        self.assertIsNone(y.grad)
+        self.assertIsNone(z.grad)
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_tensorlist_optional_elements_output(self):
+        @torch.library.custom_op(
+            "_torch_testing::tensorlist_optional_elements_output",
+            mutates_args=(),
+            schema="(Tensor x) -> Tensor?[]",
+        )
+        def f(x):
+            return [x.sin(), None]
+
+        def setup_context(ctx, inputs, output):
+            (x,) = inputs
+            self.assertEqual(output[0], x.sin())
+            self.assertIsNone(output[1])
+            ctx.save_for_backward(x)
+
+        def backward(ctx, grad_outputs):
+            self.assertEqual(ctx.needs_input_grad, (True,))
+            self.assertIsNone(grad_outputs[1])
+            (x,) = ctx.saved_tensors
+            return grad_outputs[0] * x.cos()
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        x = torch.randn(3, requires_grad=True)
+        y = f(x)
+        self.assertEqual(len(y), 2)
+        self.assertTrue(y[0].requires_grad)
+        self.assertIsNotNone(y[0].grad_fn)
+        self.assertEqual(y[0], x.sin())
+        self.assertIsNone(y[1])
+
+        grad_out = torch.tensor([1.0, 2.0, 3.0])
+        (x_grad,) = torch.autograd.grad(y[0], x, grad_out)
+        self.assertEqual(x_grad, grad_out * x.cos())
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_autograd_optional_tensorlist(self):
+        @torch.library.custom_op("_torch_testing::optional_tensorlist", mutates_args=())
+        def f(xs: Optional[list[Optional[Tensor]]], y: Tensor) -> Tensor:
+            if xs is None:
+                return y.sin()
+            return y.sin() + sum(x for x in xs if x is not None)
+
+        def setup_context(ctx, inputs, output):
+            (xs, y) = inputs
+            ctx.xs_is_none = xs is None
+            ctx.none_mask = None if xs is None else [x is None for x in xs]
+            ctx.save_for_backward(y)
+
+        def backward(ctx, grad_output):
+            (y,) = ctx.saved_tensors
+            grad_y = grad_output * y.cos()
+            if ctx.xs_is_none:
+                self.assertEqual(ctx.needs_input_grad, (False, True))
+                return None, grad_y
+            self.assertEqual(ctx.needs_input_grad, ([True, False], True))
+            grad_xs = [None if is_none else grad_output for is_none in ctx.none_mask]
+            return grad_xs, grad_y
+
+        f.register_autograd(backward, setup_context=setup_context)
+
+        # A list containing a None element.
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        grad_out = torch.tensor([1.0, 2.0, 3.0])
+        x_grad, y_grad = torch.autograd.grad(f([x, None], y), (x, y), grad_out)
+        self.assertEqual(x_grad, grad_out)
+        self.assertEqual(y_grad, grad_out * y.cos())
+
+        # None for the Optional[Tensor[]] argument itself.
+        y = torch.randn(3, requires_grad=True)
+        grad_out = torch.tensor([1.0, 2.0, 3.0])
+        (y_grad,) = torch.autograd.grad(f(None, y), y, grad_out)
+        self.assertEqual(y_grad, grad_out * y.cos())
 
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_manual_schema(self):
@@ -4531,6 +4824,27 @@ class TestCustomOpAPI(TestCase):
         sum(ys).backward()
         result = [xi.grad for xi in xs]
         self.assertEqual(result, torch.tensor([1.0, 2, 1, 2, 3]).unbind(0))
+
+    def test_supports_tensorlist_opaque_list_arg(self):
+        # Without a schema the legacy rule applies: a list holding None is one
+        # opaque value, and backward returns None for it.
+        @torch._library.autograd.supports_tensorlist
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, xs, config):
+                ctx.num_xs = len(xs)
+                ctx.save_for_backward(xs[0])
+                return xs[0].sin()
+
+            @staticmethod
+            def backward(ctx, grad):
+                self.assertEqual(ctx.needs_input_grad, ([True], False))
+                (x,) = ctx.saved_tensors
+                return [grad * x.cos()] * ctx.num_xs, None
+
+        x = torch.randn(3, requires_grad=True)
+        Fn.apply([x], [None, None]).sum().backward()
+        self.assertEqual(x.grad, x.cos())
 
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_default_values(self):
@@ -6113,9 +6427,16 @@ Please use `add.register_fake` to add an fake impl.""",
                 [torch.zeros(1, requires_grad=True), torch.ones(1, requires_grad=True)]
             )
         )
-        # _C_any_requires_grad supports only List[Tensor] in args, not List[List[Tensor]]
+        # _C_any_requires_grad supports List[Tensor] and List[Optional[Tensor]]
+        # in args, not List[List[Tensor]]
         self.assertFalse(test_fn([[torch.zeros(1, requires_grad=True)]], torch.ones(1)))
         self.assertFalse(test_fn([torch.zeros(1), torch.ones(1)]))
+        self.assertFalse(test_fn([torch.zeros(1), None]))
+        self.assertFalse(test_fn([None, None]))
+        self.assertTrue(test_fn([torch.zeros(1, requires_grad=True), None]))
+        # A list with a non-Tensor, non-None element is skipped as a whole:
+        # the requires_grad Tensor inside it must not be found.
+        self.assertFalse(test_fn([torch.zeros(1, requires_grad=True), "not a tensor"]))
         self.assertTrue(test_fn(torch.zeros(1), a=torch.ones(1, requires_grad=True)))
         self.assertFalse(test_fn(torch.zeros(1), a=torch.ones(1)))
         self.assertTrue(
