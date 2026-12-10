@@ -36,6 +36,12 @@ void THP_PyThreadState_PopFrame(
 extern "C" {
 #endif
 
+int THP_PyDict_NextKeyMatches(
+    PyObject* obj,
+    Py_ssize_t* pos,
+    PyObject* key,
+    Py_hash_t hash);
+PyObject* THP_PyDict_HasUnicodeKeyTable(PyObject* self, PyObject* obj);
 PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj);
 
 extern const uint8_t* THP_PyOpcode_Caches;

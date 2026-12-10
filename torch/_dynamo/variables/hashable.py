@@ -855,6 +855,13 @@ class HashableTracker:
         # odictiter hashes the key again to find its node. Calls made by
         # user callbacks have their own dictionary lookup semantics.
         with ordered_key_iteration(None):
+            if isinstance(key, variables.FrozenDataClassVariable):
+                from ..symbolic_convert import InstructionTranslator
+
+                # Trace the actual hash, including a user-supplied or exec-generated implementation.
+                return variables.UserDefinedObjectVariable.tp_hash_impl(
+                    key, InstructionTranslator.current_tx()
+                )[0]
             # CPython 3.14+ caches the tuple's first successful hash.
             if sys.version_info >= (3, 14) and isinstance(key, variables.TupleVariable):
                 if (

@@ -98,6 +98,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._source_range_format import get_instruction_source_311
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_transformation import (
     create_binary_slice,
@@ -168,7 +169,6 @@ from .utils import (
     counters,
     dynamo_timed,
     get_chromium_event_logger,
-    get_instruction_source_311,
     get_locals_to_steal,
     get_static_address_type,
     get_unique_name_wrt,
@@ -500,8 +500,6 @@ class OutputGraphGuardsState:
     compile_on_one_rank: bool = False
     # torch.fx.traceback annotation active when the frame started tracing
     fx_annotation: dict[str, Any] | None = None
-    # Names Dynamo minted for constant results, which a loading process lacks.
-    constant_result_names: set[str] = dc_field(default_factory=set)
     # ___unnamed_scope_* key -> source of the namespace it was minted for
     unnamed_scope_sources: dict[str, Source] = dc_field(default_factory=dict)
     # Importable classes can change before loading. Rebuild MRO guards from their captured values.
@@ -533,7 +531,6 @@ class OutputGraphGuardsState:
             global_state_guard=self.global_state_guard,
             fx_annotation=self.fx_annotation,
             unnamed_scope_sources=self.unnamed_scope_sources,
-            constant_result_names=self.constant_result_names,
             mro_guard_values=self.mro_guard_values,
             name_of_builtins_dict_key_in_fglobals=self.name_of_builtins_dict_key_in_fglobals,
             export=self.export,
@@ -691,7 +688,6 @@ class OutputGraphCommon(OutputGraphGuardsState):
             output_graph_guards_state.compile_on_one_rank,
             fx_annotation=output_graph_guards_state.fx_annotation,
             unnamed_scope_sources=output_graph_guards_state.unnamed_scope_sources,
-            constant_result_names=output_graph_guards_state.constant_result_names,
             mro_guard_values=output_graph_guards_state.mro_guard_values,
         )
 
@@ -919,10 +915,7 @@ class OutputGraph(OutputGraphCommon):
         # are same, we don't want OBJECT_ALIASING guards on them. For these
         # objects, we have DICT_CONTAINS absent guards on the mro walk, so there
         # is no need of the OBJECT_ALIASING guards.
-        # Keyed on the owner rather than the descriptor: one descriptor object
-        # can sit in several unrelated classes, and a source through one of
-        # them does not notice the attribute being reassigned on another.
-        self.mro_source_cache: dict[tuple[int, str], DictGetItemSource] = {}
+        self.mro_source_cache: dict[tuple[int, int, str], DictGetItemSource] = {}
         # Tracks (id(klass), mro_index, attr_name) for the DICT_NOT_CONTAINS
         # absent guards installed while walking klass.__mro__. Keyed on the
         # walked class rather than the entry: the caller's guards pin klass but
@@ -930,6 +923,7 @@ class OutputGraph(OutputGraphCommon):
         # each, since either can reassign __bases__.
         self.guarded_mro_absent_keys: set[tuple[int, int, str]] = set()
         self.guarded_mro_type_ids: set[int] = set()
+        self.guarded_mro_lookup_ids: set[int] = set()
         # Cache for inspect.signature results: function -> VariableTracker
         self.signature_cache: dict[Any, VariableTracker] = {}
         self.unique_var_id = itertools.count()
@@ -2089,7 +2083,6 @@ class OutputGraph(OutputGraphCommon):
             def wrap_name(module_key: str) -> VariableTracker:
                 self.output.update_co_names(module_key)
                 self.global_scope[module_key] = target
-                self.constant_result_names.add(module_key)
                 return VariableTracker.build(
                     self,  # type: ignore[arg-type]
                     target,
@@ -3192,7 +3185,7 @@ class OutputGraph(OutputGraphCommon):
         is enabled, otherwise None.
         """
         with torch._guards.TracingContext.clear_frame():
-            from .decorators import disable
+            from .eval_frame import _disable_compiled_graph
 
             if not self.should_exit:
                 raise AssertionError(
@@ -3449,7 +3442,7 @@ class OutputGraph(OutputGraphCommon):
 
                 compiled_fn = _tf_subclass_disabled_wrapper
 
-            compiled_fn = disable(
+            compiled_fn = _disable_compiled_graph(
                 compiled_fn, reason="do not trace Dynamo-compiled graph"
             )
 
@@ -3465,7 +3458,7 @@ class OutputGraph(OutputGraphCommon):
                     check_fn_source = inspect.getsource(specialization.check_fn).strip()
                     # Required because the LABDA_GUARD API requires a root guard manager
                     unused_root_guard_manager = RootGuardManager()
-                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]
+                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]  # noqa: LAMBDA_GUARD
                         unused_root_guard_manager,
                         specialization.check_fn,
                         [check_fn_source],
@@ -4012,6 +4005,7 @@ class OutputGraph(OutputGraphCommon):
         self.mro_source_cache.clear()
         self.guarded_mro_absent_keys.clear()
         self.guarded_mro_type_ids.clear()
+        self.guarded_mro_lookup_ids.clear()
         self.signature_cache.clear()
         self.register_finalizer_fns.clear()
         self.dynamo_flat_name_to_original_fqn.clear()
