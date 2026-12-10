@@ -223,7 +223,8 @@ class AllReduceState(NamedTuple):
     # sharded gradient buffers, see Note [Reduce buffers on the current stream].
     all_reduce_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # all-reduce event
-    # The current stream when the state holds buffers allocated on it, else None
+    # The current stream with reduce_buffers_in_current_stream or held
+    # gradients, else None. See Note [Reduce buffers on the current stream].
     allocation_stream: torch.Stream | None
 
 
