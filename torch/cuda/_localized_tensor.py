@@ -93,22 +93,16 @@ class _LocalizationContext:
         self,
         green_contexts: Sequence[Any],
         mempools: list[Any],
+        weight_pools: list[Any],
         device: int,
     ) -> None:
         n = len(green_contexts)
-        if len(mempools) != n:
+        if len(mempools) != n or len(weight_pools) != n:
             raise ValueError("partition counts must match across all lists")
         self.green_contexts = green_contexts
         self.mempools = mempools
+        self.weight_pools = weight_pools
         self.device = device
-
-        # Long-lived weight halves get their own pools, separate from the per-call
-        # branch outputs allocated in ``mempools``.
-        with torch.cuda.device(device):
-            self.weight_pools = [
-                MemPool(LocalizedAllocator(i, device=device).allocator())
-                for i in range(n)
-            ]
 
     @property
     def num_partitions(self) -> int:
@@ -159,8 +153,13 @@ class _LocalizationContext:
                 MemPool(LocalizedAllocator(i, device=device).allocator())
                 for i in range(num_domains)
             ]
+            # Keep long-lived parameters separate from temporary branch outputs.
+            weight_pools = [
+                MemPool(LocalizedAllocator(i, device=device).allocator())
+                for i in range(num_domains)
+            ]
 
-        ctx = _LocalizationContext(gcs, pools, device)
+        ctx = _LocalizationContext(gcs, pools, weight_pools, device)
         _LOCALIZATION_CONTEXT_CACHE[device] = ctx
         return ctx
 
@@ -825,6 +824,11 @@ def localize(module: nn.Module) -> nn.Module:
                 "localize() cannot localize a layer that shares a parameter with "
                 "a layer whose forward is overridden. Untie the parameter before "
                 "calling torch.cuda.localize()."
+            )
+        if p.ndim == 0:
+            raise ValueError(
+                "localize() requires parameters with at least one dimension "
+                "to split across locality domains."
             )
         num_domains = green_contexts.get_num_locality_domains(device)
         if p.shape[0] % num_domains != 0:
