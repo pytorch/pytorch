@@ -588,6 +588,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Issue one all-gather / reduce-scatter per tensor pair inside a single
   // ncclGroupStart/End on one stream, tracked by one WorkNCCL. Backs the
   // *_coalesced entry points (and so _coalescing_manager / funcol coalesced).
+  // With TORCH_NCCL_COALESCED_PACKING=1, small collectives are packed into
+  // staging buffers first (see c10d/CoalescedPacking.hpp).
   c10::intrusive_ptr<WorkNCCL> allGatherCoalescedImpl(
       std::vector<at::Tensor>& outputs,
       const std::vector<at::Tensor>& inputs,
@@ -713,6 +715,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::mutex timeout_mutex_;
 
   bool is_high_priority_stream_{false};
+  // Size-aware packing of coalesced all-gather / reduce-scatter.
+  bool coalesced_packing_{false};
   std::string name_;
   // Backs the default commName; NCCL keeps the pointer for the comm's lifetime.
   std::string comm_name_;
