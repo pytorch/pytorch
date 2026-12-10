@@ -413,7 +413,10 @@ class TestCreatePinnedCpuStateDictStorageOffset(_CpuStateDictStorageOffsetBase):
 instantiate_parametrized_tests(TestCreateCpuStateDictStorageOffset)
 instantiate_parametrized_tests(TestCreatePinnedCpuStateDictStorageOffset)
 instantiate_device_type_tests(
-    TestStateDictUtils, globals(), except_for=["cpu"], allow_xpu=True
+    TestStateDictUtils,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()
