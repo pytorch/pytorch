@@ -1428,8 +1428,7 @@ class CppWrapperGpu(CppWrapperCpu):
         self._triton_call_wrappers: dict[str, DeferredTritonCallWrapper] = {}
         self.autotune_input_prefix = "_REAL_AUTOTUNE_INPUT"
         self._lazy_kernel_names: list[str] = []
-        self._declared_aux_stream_slots: OrderedSet[int] = OrderedSet()
-        self._aoti_current_stream_guard_declared = False
+        self._declared_aux_stream_slots: list[OrderedSet[int]] = [OrderedSet()]
         self._aoti_stream_helpers_emitted = False
         self._tma_descriptor_helpers_written = False
 
@@ -1494,14 +1493,24 @@ class CppWrapperGpu(CppWrapperCpu):
         else:
             self.header.splice(kernel_driver)
 
+    def push_codegened_graph(self, graph):
+        super().push_codegened_graph(graph)
+        # Inlined HOP bodies have their own C++ scope. A branch must shadow
+        # the parent's stream guard so replacing it cannot restore the caller
+        # stream while the parent is still executing on a side stream.
+        self._declared_aux_stream_slots.append(OrderedSet())
+
+    def pop_codegened_graph(self):
+        self._declared_aux_stream_slots.pop()
+        return super().pop_codegened_graph()
+
     def _generate(self, is_inference):
         # Per-Run()-function state, reset each generation. Do NOT reset
         # _aoti_stream_helpers_emitted here: the helper structs are spliced into
         # the file-level header once per instance, and _generate can run more
         # than once against the same header (resetting it re-splices and yields
         # a C++ redefinition).
-        self._declared_aux_stream_slots.clear()
-        self._aoti_current_stream_guard_declared = False
+        self._declared_aux_stream_slots[-1].clear()
         return super()._generate(is_inference)
 
     def write_tma_descriptor_helpers_once(
@@ -1570,16 +1579,16 @@ class CppWrapperGpu(CppWrapperCpu):
         code.writeline(
             f"_aoti_aux_stream_cache.ensure({num_streams}, this->device_idx_, stream);"
         )
-        if not self._aoti_current_stream_guard_declared:
+        declared_slots = self._declared_aux_stream_slots[-1]
+        if not declared_slots:
             code.writeline(
                 f"std::unique_ptr<{V.graph.device_ops.cpp_aoti_stream_guard()}> "
                 "_aoti_current_stream_guard;"
             )
-            self._aoti_current_stream_guard_declared = True
 
         stream_type = self.device_codegen.cpp_stream_type()
         for i in range(1, num_streams):
-            if i in self._declared_aux_stream_slots:
+            if i in declared_slots:
                 continue
             code.writeline(
                 maybe_hipify_code_wrapper(
@@ -1587,7 +1596,7 @@ class CppWrapperGpu(CppWrapperCpu):
                     f"_aoti_aux_stream_cache.get({i}, this->device_idx_, stream);"
                 )
             )
-            self._declared_aux_stream_slots.add(i)
+            declared_slots.add(i)
 
     def codegen_enter_cuda_stream_context(
         self, code: IndentedBuffer, stream_idx: int

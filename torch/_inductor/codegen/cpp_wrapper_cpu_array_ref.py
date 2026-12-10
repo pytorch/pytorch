@@ -1077,6 +1077,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         body_outer_outputs = body_outer_inputs[: len(outer_carried_inputs)]
 
         self.writeline("while (1) {")
+        self.writeline("{")
         self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
         self.codegen_subgraph(
             while_loop.cond_subgraph, cond_outer_inputs, cond_outer_outputs
@@ -1090,11 +1091,14 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         self.writeline(f"if (!{cond_result}) break;")
 
         self.writeline(ExitSubgraphLine(self))
+        self.writeline("}")
+        self.writeline("{")
         self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
         self.codegen_subgraph(
             while_loop.body_subgraph, body_outer_inputs, body_outer_outputs
         )
         self.writeline(ExitSubgraphLine(self))
+        self.writeline("}")
         self.writeline("}")
 
     def generate_c_shim_extern_kernel_call(

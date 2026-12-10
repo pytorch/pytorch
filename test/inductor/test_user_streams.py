@@ -2992,6 +2992,87 @@ class TestAOTIUserStreams(InductorTestCase):
             result = loaded(*inputs)
         return result, code
 
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    def test_cond_preserves_parent_stream(self):
+        caller = torch.cuda.current_stream().cuda_stream
+
+        @torch.library.custom_op("aoti_stream_test::on_side_stream", mutates_args=())
+        def on_side_stream(x: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(x, torch.cuda.current_stream().cuda_stream != caller)
+
+        @on_side_stream.register_fake
+        def _(x):
+            return torch.empty_like(x)
+
+        class Model(torch.nn.Module):
+            def forward(self, x, pred):
+                side = torch.cuda.Stream()
+                ready = torch.cuda.current_stream().record_event()
+                with torch.cuda.stream(side):
+                    side.wait_event(ready)
+                    y = torch.cond(pred, torch.sin, torch.cos, (x,))
+                    result = on_side_stream(y)
+                    done = side.record_event()
+                done.wait()
+                return result
+
+        inputs = (torch.randn(32, device="cuda"), torch.tensor(True, device="cuda"))
+        result, _ = self._compile_and_run(Model(), inputs)
+        self.assertEqual(result, torch.ones_like(inputs[0]))
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    def test_while_loop_preserves_parent_stream(self):
+        caller = torch.cuda.current_stream().cuda_stream
+
+        @torch.library.custom_op(
+            "aoti_stream_test::on_side_stream_while", mutates_args=()
+        )
+        def on_side_stream_while(x: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(x, torch.cuda.current_stream().cuda_stream != caller)
+
+        @on_side_stream_while.register_fake
+        def _(x):
+            return torch.empty_like(x)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                side = torch.cuda.Stream()
+                ready = torch.cuda.current_stream().record_event()
+                with torch.cuda.stream(side):
+                    side.wait_event(ready)
+                    (y,) = torch.while_loop(
+                        lambda t: (t.sum() < 10.0),
+                        lambda t: (t + 1.0,),
+                        (x,),
+                    )
+                    result = on_side_stream_while(y)
+                    done = side.record_event()
+                done.wait()
+                return y, result
+
+        inputs = (torch.zeros(4, device="cuda"),)
+        (y, result), code = self._compile_and_run(Model(), inputs)
+        self.assertIn("_aoti_current_stream_guard", code)
+        self.assertEqual(y, torch.full_like(inputs[0], 3.0))
+        self.assertEqual(result, torch.ones_like(inputs[0]))
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    @inductor_config.patch({"triton.autotune_at_compile_time": False})
+    def test_while_loop_mixed_device_guard_scope(self):
+        class Model(torch.nn.Module):
+            def forward(self, count, x):
+                # The CPU operand comes first so each subgraph enters CUDA itself.
+                return torch.while_loop(
+                    lambda count, x: x.sum() < 10.0,
+                    lambda count, x: (count + 1, x + 1.0),
+                    (count, x),
+                )
+
+        inputs = (torch.tensor(0, device="cpu"), torch.zeros(4, device="cuda"))
+        (count, y), _ = self._compile_and_run(Model(), inputs)
+        self.assertEqual(count, torch.full_like(inputs[0], 3))
+        self.assertEqual(y, torch.full_like(inputs[1], 3.0))
+
     @skipIfXpu(msg="intel/torch-xpu-ops/issues/5177")
     def test_record_wait_event_basic(self):
         class Model(torch.nn.Module):

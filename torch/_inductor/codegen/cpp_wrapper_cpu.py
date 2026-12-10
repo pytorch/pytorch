@@ -3185,6 +3185,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         def codegen_original_while_loop() -> None:
             self.writeline("while (1) {")
+            # Each subgraph owns its stream and device guards.
+            self.writeline("{")
             with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
                 self.codegen_subgraph(
@@ -3199,12 +3201,16 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 self.writeline(f"if (!{cond_result}) break;")
 
                 self.writeline(ExitSubgraphLine(self))
+            self.writeline("}")
+            self.writeline("{")
+            with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
                 self.codegen_subgraph(
                     while_loop.body_subgraph, body_outer_inputs, body_outer_outputs
                 )
                 self.writeline(ExitSubgraphLine(self))
-                self.writeline("}")
+            self.writeline("}")
+            self.writeline("}")
 
         if not V.graph.is_dual_wrapper_mode:
             return codegen_original_while_loop()
@@ -3220,17 +3226,22 @@ class CppWrapperCpu(PythonWrapperCodegen):
             self.set_writeline(jit_code, jit_code.writeline_jit),
         ):
             self.writeline("{")
+            self.writeline("{")
             with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
                 self.codegen_subgraph(
                     while_loop.cond_subgraph, cond_outer_inputs, cond_outer_outputs
                 )
                 self.writeline(ExitSubgraphLine(self))
+            self.writeline("}")
+            self.writeline("{")
+            with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
                 self.codegen_subgraph(
                     while_loop.body_subgraph, body_outer_inputs, body_outer_outputs
                 )
                 self.writeline(ExitSubgraphLine(self))
+            self.writeline("}")
             self.writeline("}")
 
         aot_code = AotOnlyBuffer(initial_indent=self.wrapper_call._indent)
