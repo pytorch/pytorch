@@ -1219,6 +1219,9 @@ class TestFlattenOptimNestedState(TestCase):
         new_optim = NestedStateOptimizer(model.parameters(), {"lr": 0.1})
         set_optimizer_state_dict(model, new_optim, osd, options=options)
         self.assertEqual(new_optim.state_dict(), optim.state_dict())
+        # step() looks up the nested state by its original int keys.
+        model(torch.rand(2)).sum().backward()
+        new_optim.step()
 
 
 if __name__ == "__main__":
