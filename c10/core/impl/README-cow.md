@@ -27,13 +27,13 @@ reference can steal the allocation safely. Concurrent CPU materializations may b
 
 Accelerator streams and graph capture
 -------------------------------------
-A lazy clone can share memory in eager execution or within one graph capture (such as CUDA or XPU
-Graph) when created on the allocation stream, where its input must already be
-ready. The allocation stream remains the stream on which the allocator can reuse
-memory. Cloning on another stream or with unknown allocation metadata
-(cudaMallocAsync, pluggable allocators) immediately copies. Private-pool
-allocations, including MemPool allocations, immediately copy unless created in
-the current capture.
+A lazy clone can share memory in eager execution or within one graph capture
+(such as CUDA or XPU Graph) when created on the allocation stream, where its
+input must already be ready. The allocation stream remains the stream on which
+the allocator can reuse memory. Cloning on another stream or with unknown
+allocation metadata (cudaMallocAsync, pluggable allocators) immediately copies.
+Private-pool allocations, including MemPool allocations, immediately copy
+unless created in the current capture.
 
 To materialize on operation stream B, allocate and copy on allocation stream A, then make B wait for
 A. Both allocations belong to A; the immutable source lets the copy overlap earlier reads on B.
