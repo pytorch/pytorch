@@ -7317,11 +7317,12 @@ class DistributedTest:
             # additionally check the specific collectives in this test case
             allreduce = nccl_meta["allreduce" if is_legacy else "all_reduce"]
             self.assertEqual(len(allreduce), 2)
-            # nccl2 skips the wait record if the work already completed.
+            # nccl2 and xccl2 skip the wait record if the work already completed,
+            # so anything from none to one per collective is valid.
             if is_legacy:
                 self.assertEqual(len(nccl_meta["wait"]), 1)
             else:
-                self.assertLessEqual(len(nccl_meta["wait"]), 1)
+                self.assertLessEqual(len(nccl_meta["wait"]), len(allreduce))
 
             # check allreduce message sizes
             a0 = allreduce[0]
