@@ -3035,7 +3035,7 @@ class _ModuleStackTracerForGraphModuleDeserialization(_ModuleStackTracer):
 def _capture_cuda_graph(
     args: tuple[object, ...], *, allow_missing_kernels: bool
 ) -> Generator[None, None, None]:
-    from torch.cuda import graph_annotations
+    from torch.cuda import _graph_node_callbacks, graph_annotations
 
     if torch._guards.detect_fake_mode(args) is not None:
         raise ValueError("make_fx(tracing_mode='cuda_graph') requires real tensors")
@@ -3062,6 +3062,7 @@ def _capture_cuda_graph(
                 "or cuda-compat package supporting cudaGraphNodeGetToolsId (13.1+).",
                 allow_missing_kernels,
             )
+        record_py_stacks = check_launches and _graph_node_callbacks.is_available()
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         try:
             with torch.cuda.graph(
@@ -3069,7 +3070,7 @@ def _capture_cuda_graph(
                 stream=torch.cuda.Stream(),
                 capture_error_mode="relaxed",
                 enable_annotations=check_launches,
-                annotation_config={"record_py_stacks": True},
+                annotation_config={"record_py_stacks": record_py_stacks},
             ):
                 yield
             if check_launches:
@@ -3701,7 +3702,7 @@ def make_fx(
           GraphModule with the usual make_fx stream semantics.
           CUDA graph annotations (cuda-bindings and driver or cuda-compat 13.1+)
           check whether FX recorded the captured kernel and memory launches.
-          Launch checking uses CUPTI to record Python launch sites.
+          Python launch sites are included when Cuspy already holds a CUPTI subscription.
           TODO: attribute CUDA launches to higher-order operators. Until then,
           a higher-order operator present in the FX graph can still report an unassigned launch.
           By default a failed coverage check emits a RuntimeWarning and returns

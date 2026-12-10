@@ -2593,10 +2593,10 @@ class TestCudaGraphTracing(TestCase):
 
     def setUp(self):
         super().setUp()
-        from torch.testing._internal.common_cuda import TEST_CUDA_GRAPH_TOOLS_ID, TEST_CUPTI_V13_5
+        from torch.testing._internal.common_cuda import TEST_CUDA_GRAPH_TOOLS_ID
 
-        if not (TEST_CUDA_GRAPH_TOOLS_ID and TEST_CUPTI_V13_5):
-            self.skipTest("requires CUDA graph annotations and CUPTI 13.5+")
+        if not TEST_CUDA_GRAPH_TOOLS_ID:
+            self.skipTest("requires CUDA graph annotations")
 
     @parametrize("record_stack_traces", [False, True])
     def test_custom_op_without_fake(self, device, record_stack_traces):
@@ -2640,7 +2640,11 @@ class TestCudaGraphTracing(TestCase):
         message = r"(?s)missing from the make_fx graph.*add_kernel.*torch\.library\.custom_op"
         with self.assertRaisesRegex(RuntimeError, message):
             make_fx(raw, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
-        with self.assertWarnsRegex(RuntimeWarning, message):
+        with (
+            unittest.mock.patch("torch.cuda._graph_node_callbacks.is_available", return_value=False),
+            unittest.mock.patch("torch.cuda._graph_node_callbacks.register", return_value=False),
+            self.assertWarnsRegex(RuntimeWarning, message),
+        ):
             partial = make_fx(raw, tracing_mode="cuda_graph")(x)
         self.assertEqual(partial(x), x.sin())
         self.assertEqual(x, torch.ones_like(x))
@@ -2677,6 +2681,16 @@ class TestCudaGraphTracing(TestCase):
     def test_untraced_launch_site(self, device):
         from cuda.bindings import runtime
         from torch.cuda._utils import _check_cuda_bindings
+        from torch.testing._internal.common_cuda import TEST_CUPTI_V13_5
+
+        if not TEST_CUPTI_V13_5:
+            self.skipTest("requires CUDA and CUPTI 13.5+")
+        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+
+        observer = NodeTimerObserver()
+        self.addCleanup(observer.close)
+        if not observer.available:
+            self.skipTest("requires an active Cuspy subscription")
 
         def raw_memset(x):
             _check_cuda_bindings(
