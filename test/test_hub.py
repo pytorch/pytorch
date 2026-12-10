@@ -1,5 +1,6 @@
 # Owner(s): ["module: hub"]
 
+import io
 import os
 import tempfile
 import unittest
@@ -396,6 +397,27 @@ class TestHub(TestCase):
                 hub._legacy_zip_load(malicious_zip, model_dir, None, False)
 
             self.assertIn("directory traversal", str(cm.exception))
+
+    def test_legacy_zip_load_does_not_overwrite_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = os.path.join(tmpdir, "models")
+            os.makedirs(model_dir)
+            victim = os.path.join(model_dir, "victim.pth")
+            torch.save({"a": torch.ones(2)}, victim)
+            with open(victim, "rb") as f:
+                victim_bytes = f.read()
+
+            malicious_zip = os.path.join(tmpdir, "malicious.zip")
+            buf = io.BytesIO()
+            torch.save({"a": torch.zeros(2)}, buf)
+            with zipfile.ZipFile(malicious_zip, "w") as zf:
+                zf.writestr("victim.pth", buf.getvalue())
+
+            loaded = hub._legacy_zip_load(malicious_zip, model_dir, None, True)
+            self.assertEqual(loaded["a"], torch.zeros(2))
+            with open(victim, "rb") as f:
+                self.assertEqual(f.read(), victim_bytes)
+            self.assertEqual(os.listdir(model_dir), ["victim.pth"])
 
     def test_get_cache_or_reload_zipslip_protection(self):
         """Test that repository zip extraction is protected against zipslip attacks."""

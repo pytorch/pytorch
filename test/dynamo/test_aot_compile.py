@@ -38,12 +38,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx.operators
 import torch.utils.cpp_extension
+from torch._dynamo._aot_guard_failures import _names_a_missing_global
+from torch._dynamo._aot_guard_scope import _GuardScope, _resolve_guard_scope
 from torch._dynamo.aot_compile import (
     _AOT_COMPILE_FORMAT_VERSION,
     _AOT_COMPILE_MAGIC,
-    _GuardScope,
-    _names_a_missing_global,
-    _resolve_guard_scope,
     _warn_dropped_module_dispatch,
     AOTCompiledFunction,
     AOTCompiledModel,
@@ -69,6 +68,7 @@ from torch._functorch.aot_autograd import (
     aot_export_joint_with_descriptors,
 )
 from torch._guards import tracing, TracingContext
+from torch._inductor.codecache import WritableTempFile
 from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import GraphPickler
@@ -10607,6 +10607,25 @@ from user code:
             self.assertEqual(expected, actual)
 
     @unittest.skipIf(not HAS_GPU, "requires gpu")
+    def test_aot_compile_with_user_stream(self):
+        # The backend runs after capture, which resets the user object table.
+        device_module = torch.get_device_module(GPU_TYPE)
+        stream = device_module.Stream()
+
+        def fn(x):
+            with stream:
+                y = x + 1
+            device_module.current_stream().wait_stream(stream)
+            return y * 2
+
+        x = torch.randn(4, device=GPU_TYPE)
+        # A guard on the stream could not be serialized
+        opts = {"guard_filter_fn": torch.compiler.keep_tensor_guards_unsafe}
+        compiled = torch.compile(fn, fullgraph=True, backend="aot_eager", options=opts)
+        compiled_fn = compiled.aot_compile(((x,), {}))
+        self.assertEqual(compiled_fn(x), fn(x))
+
+    @unittest.skipIf(not HAS_GPU, "requires gpu")
     def test_aot_compile_with_aoti_module(self):
         with torch.device(GPU_TYPE):
             from torch._dynamo.hooks import Hooks
@@ -11368,7 +11387,7 @@ from user code:
 
             # Pre-create a temp file path and remove delete=False since we control cleanup
             with (
-                tempfile.NamedTemporaryFile(suffix=".pt") as f,
+                WritableTempFile("wb", suffix=".pt") as f,
                 torch._functorch.config.patch(force_autograd_cache=True),
             ):
                 serialization_path = f.name
