@@ -56,6 +56,23 @@ class DeviceInterface:
         return False
 
     @staticmethod
+    def supports_decompose_mm(device: torch.types.Device = None) -> bool:
+        """Whether the decompose_mm_pass should apply its GPU thresholds to
+        mm/bmm on this device.
+
+        Receives the operand torch.device (same convention as
+        supports_pad_mm). Returning True routes mm/bmm through the GPU
+        thresholds (the exact shape rules differ between mm and bmm -- see
+        torch/_inductor/fx_passes/decompose_mem_bound_mm.py); these
+        thresholds are shared with cuda/xpu and read once at import from
+        config.post_grad_fusion_options, so an opting-in backend cannot tune
+        them separately. Returning False, the default, keeps mm/bmm out of
+        the GPU decomposition branch; CPU decomposition is gated separately
+        and does not consult this hook.
+        """
+        return False
+
+    @staticmethod
     def get_cpp_device_options(
         aot_mode: bool, compile_only: bool
     ) -> (
@@ -412,6 +429,10 @@ class CudaInterface(DeviceInterface):
         return True
 
     @staticmethod
+    def supports_decompose_mm(device: torch.types.Device = None) -> bool:
+        return True
+
+    @staticmethod
     def is_gpu() -> bool:
         return True
 
@@ -680,6 +701,10 @@ class XpuInterface(DeviceInterface):
 
     @staticmethod
     def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        return True
+
+    @staticmethod
+    def supports_decompose_mm(device: torch.types.Device = None) -> bool:
         return True
 
     @staticmethod
