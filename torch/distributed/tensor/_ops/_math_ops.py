@@ -2113,9 +2113,10 @@ def linalg_batch_dim_strategy(
     return strategies
 
 
-# linalg_pinv has optional tensor kwargs atol, rtol (scalar tensors when present).
-# Schema: (Tensor self, *, Tensor? atol=None, Tensor? rtol=None, bool hermitian) -> Tensor
-# When atol/rtol are None, num_inputs=1; when present, they add to num_inputs.
+# linalg_pinv(A, *, atol, rtol) cuts singular values below max(atol, rtol * sigma_max)
+# per matrix. The optional atol/rtol tensors broadcast against A's batch dims, so
+# the output batch shape is broadcast(A.shape[:-2], atol.shape, rtol.shape). Shard
+# any dim of that batch shape; an input that broadcasts along it stays Replicate.
 @register_single_dim_strategy(
     [aten.linalg_pinv.atol_rtol_tensor],
     schema_info=RuntimeSchemaInfo(1),
@@ -2126,21 +2127,23 @@ def linalg_pinv_strategy(
     args_schema: tuple[Any, ...],
     kwargs_schema: dict[str, Any],
 ) -> list[list[Placement | _ShardingPlaceholder]]:
-    ndim = _get_ndim(args_schema[0])
-    # Count optional tensor kwargs that are actually present
-    extra_tensors = sum(
-        isinstance(kwargs_schema.get(k), TensorMeta) for k in ("atol", "rtol")
-    )
-    strategies: list[list[Placement | _ShardingPlaceholder]] = []
-    for dim in range(ndim - 2):
-        s: list[Placement | _ShardingPlaceholder] = [
-            _ShardingPlaceholder(dim),
-            _ShardingPlaceholder(dim),
-        ]
-        # atol, rtol are scalar tensors — always Replicate
-        s.extend([Replicate()] * extra_tensors)
-        strategies.append(s)
-    return strategies
+    # Each strategy lists tensor kwargs after A, in kwargs_schema order.
+    tols = [
+        v
+        for k, v in kwargs_schema.items()
+        if k in ("atol", "rtol") and isinstance(v, TensorMeta)
+    ]
+    shapes = [args_schema[0].shape[:-2], *(t.shape for t in tols)]
+    batch_shape = torch.broadcast_shapes(*shapes)
+    dims_maps = [infer_broadcast_dims_map(batch_shape, shape) for shape in shapes]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
+    return [
+        [_ShardingPlaceholder(dim), *(place(m[dim]) for m in dims_maps)]
+        for dim in range(len(batch_shape))
+    ]
 
 
 # linalg_cross is pointwise on every dim except the cross-product dim (which
