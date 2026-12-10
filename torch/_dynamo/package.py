@@ -145,6 +145,9 @@ class _GuardedCodeCacheEntry:
 
     guards_state: bytes
     dynamo_code: SerializedCode
+    # OutputGraph.compile_on_one_rank of the trace. With it off the graph bakes
+    # in values of the rank that traced it.
+    compile_on_one_rank: bool = False
 
 
 class _GuardsStateUnpickler(pickle.Unpickler):
@@ -166,8 +169,6 @@ class _GuardsStateUnpickler(pickle.Unpickler):
 def load_guards_state(guards_state: bytes) -> Any:
     from torch._subclasses.fake_tensor import unset_fake_temporarily
 
-    from .guards import GuardsState
-
     try:
         import torch.distributed.fsdp._fully_shard._fully_shard as _fully_shard
 
@@ -178,13 +179,7 @@ def load_guards_state(guards_state: bytes) -> Any:
     # tensors; from_meta_and_device rejects fakes. Other active dispatch modes
     # still apply.
     with ctx, unset_fake_temporarily():
-        state = _GuardsStateUnpickler(io.BytesIO(guards_state)).load()
-        # Earlier artifacts recorded no constant-result globals to restore.
-        if isinstance(state, GuardsState) and not hasattr(
-            state.output_graph, "constant_result_names"
-        ):
-            state.output_graph.constant_result_names = set()
-        return state
+        return _GuardsStateUnpickler(io.BytesIO(guards_state)).load()
 
 
 def load_guard_manager(
@@ -872,12 +867,14 @@ class CompilePackage:
         self,
         guards_state: bytes,
         dynamo_code: types.CodeType,
+        compile_on_one_rank: bool = False,
     ) -> None:
         if self._current_entry is None:
             raise AssertionError("_current_entry is not set in add_guarded_code")
         guarded_code_entry = _GuardedCodeCacheEntry(
             guards_state=guards_state,
             dynamo_code=SerializedCode.from_code_object(dynamo_code),
+            compile_on_one_rank=compile_on_one_rank,
         )
         self._current_entry.guarded_codes.append(guarded_code_entry)
         self._current_entry.bypassed = False
@@ -1008,10 +1005,6 @@ class CompilePackage:
             guards_state = load_guards_state(guarded_code.guards_state)
         runtime_global_scope = sys.modules[python_module].__dict__
         output_graph = guards_state.output_graph
-        # Leave pre-existing constants under their original owner when uninstalling.
-        for name in output_graph.constant_result_names:
-            if name not in runtime_global_scope:
-                self._installation.bind(module, name, output_graph.global_scope[name])
         if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
             _seed_builtins_dict(runtime_global_scope, builtin_dict_name)
         # After the builtins dict above, which a recorded source can be rooted at.
@@ -1317,8 +1310,11 @@ class DiskDynamoCache(DiskDynamoStore):
     def load(self, fn: Callable[..., Any]) -> PrecompileCacheEntry | None:
         """
         Loads the cache entry saved under fn's source id, or returns None if there
-        is none or it fails to load
+        is none, it holds code traced under the other compile_on_one_rank setting,
+        or it fails to load
         """
+        from torch._dynamo.precompile_context import PrecompileContext
+
         key = CompilePackage.source_id_from_fn(fn)
         logger.info("Loading CompilePackage for %s", key)
         path = self._entry_dir(key)
@@ -1327,7 +1323,19 @@ class DiskDynamoCache(DiskDynamoStore):
             counters["dynamo_cache"]["dynamo_cache_miss"] += 1
             return None
         try:
-            result = self.load_cache_entry(key)
+            result = self.read(key)
+            # FxGraphCache and AOTAutogradCache key on compile_on_one_rank. This
+            # cache keys on the function alone, so a mismatch is a miss here.
+            # The setting is read when torch.compile wraps the function, which
+            # is when this runs; a later change to it is not seen.
+            current = torch.compiler.config.compile_on_one_rank
+            variants = [g for c in result.dynamo.codes for g in c.guarded_codes]
+            if any(g.compile_on_one_rank != current for g in variants):
+                msg = "Package for %s has code traced with compile_on_one_rank=%s"
+                logger.info(msg, key, not current)
+                counters["dynamo_cache"]["dynamo_cache_miss"] += 1
+                return None
+            PrecompileContext.record_artifacts(result.backends.values())
         except Exception:
             counters["dynamo_cache"]["dynamo_cache_error"] += 1
             logger.warning("Failed to load package from path %s", path, exc_info=True)

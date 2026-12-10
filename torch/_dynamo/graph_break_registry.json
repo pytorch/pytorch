@@ -367,18 +367,6 @@
       "Hints": []
     }
   ],
-  "GB1108": [
-    {
-      "Gb_type": "Descriptor mutation on a constant-source object",
-      "Context": "name={name}, class_source={cls_source.name}",
-      "Explanation": "Dynamo does not track descriptor mutations on an object returned by a constant-result function.",
-      "Hints": [
-        "Pass the object as an input instead of returning it from a function ",
-        "marked with `torch._dynamo.assume_constant_result`.",
-        "Move the descriptor mutation outside the compiled region."
-      ]
-    }
-  ],
   "GB1273": [
     {
       "Gb_type": "Unsupported attribute assignment on traceback object",
@@ -692,6 +680,18 @@
       "Hints": [
         "Consider using the debug context to change user code to avoid mutation.",
         "Please open an issue."
+      ]
+    }
+  ],
+  "GB6328": [
+    {
+      "Gb_type": "numpy.dtype with non-native byte order",
+      "Context": "as_proxy {dtype}",
+      "Explanation": "torch.compile cannot preserve numpy.dtype byte order when lowering {dtype} into the FX graph. Using the scalar type name would silently change results for endian-sensitive ops such as astype/view.",
+      "Hints": [
+        "Use a native-endian dtype inside the compiled region.",
+        "Move the endian-sensitive cast/view outside torch.compile.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
@@ -1646,6 +1646,16 @@
       "Context": "TOS type: {typestr(tos)}",
       "Explanation": "Attempted to SEND with unsupported type {typestr(tos)}.",
       "Hints": []
+    }
+  ],
+  "GB8455": [
+    {
+      "Gb_type": "method-wrapper comparison with undecidable identity",
+      "Context": "{self} {op} {other}",
+      "Explanation": "Dynamo cannot tell at trace time whether the two method-wrappers share the descriptor and the bound object.",
+      "Hints": [
+        "This graph break may be difficult to debug. Please report an issue to PyTorch for assistance."
+      ]
     }
   ],
   "GB0095": [
@@ -5427,6 +5437,14 @@
     }
   ],
   "GB0279": [
+    {
+      "Gb_type": "torch.fx.traceback.annotate escaped from compiled region",
+      "Context": "str(self)",
+      "Explanation": "Dynamo can only reconstruct an escaped torch.fx.traceback.annotate context when every annotation value is a constant it can embed in bytecode.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
     {
       "Gb_type": "torch.fx.traceback.annotate escaped from compiled region",
       "Context": "str(self)",
