@@ -3934,7 +3934,9 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         x = torch.arange(24).reshape(4, 6)
         ref_x, opt_x = x.clone(), x.clone()
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(opt_x), fn(ref_x))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(opt_x), fn(ref_x)
+        )
         self.assertEqual(opt_x, ref_x)
 
     def test_inplace_unsqueeze_input(self):
