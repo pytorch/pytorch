@@ -2131,16 +2131,17 @@ def sample_inputs_logcumsumexp(self, device, dtype, requires_grad, **kwargs):
         ((), 0),
     )
 
-    for large_number in (True, False):
+    for large_number in (None, "first", "last"):
         for shape, dim in inputs:
             t = make_tensor(shape, dtype=dtype, device=device,
                             low=None, high=None,
                             requires_grad=requires_grad)
 
-            # Place the large value at the *end* of `dim` so early prefixes
-            # do not contain the global max (regresses #196705). Putting it
-            # first makes every prefix safe under a naive global-max JVP.
-            if large_number and t.dim() > 0 and t.size(dim) > 0:
+            if large_number == "first" and t.dim() > 0:
+                t[0] = 10000
+            # Large value only at the end of `dim`, so early prefixes do not
+            # contain the max (regression test for #196705).
+            elif large_number == "last" and t.dim() > 0:
                 t.select(dim, -1).fill_(10000)
             yield SampleInput(t, dim)
 

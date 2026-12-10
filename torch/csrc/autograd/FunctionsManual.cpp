@@ -1199,10 +1199,15 @@ Tensor logcumsumexp_jvp(
   // logcumsumexp_backward) so early prefixes stay well scaled vs a later max.
   //
   // Note: where(t>0, log|t|, ...) means this JVP is not differentiable w.r.t.
-  // the tangent at t==0 (0/0 into log|t| under reverse-over-forward). The old
-  // linear-in-t formula avoided that; logcumsumexp_backward has the same trap.
+  // the tangent at t==0 (0/0 into log|t| under reverse-over-forward);
+  // logcumsumexp_backward has the same trap.
 
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
+
+  // All -inf prefixes give result=-inf; center them on 0 so they yield
+  // exp(-inf - 0) = 0 instead of exp(-inf - (-inf)) = NaN. at::real because
+  // complex results can be -inf+i*y.
+  auto center = at::where(at::real(result).isneginf(), 0, result);
 
   if (!at::is_complex(self_p)) {
     auto scalar_min = AT_DISPATCH_FLOATING_TYPES_AND2(
@@ -1217,16 +1222,13 @@ Tensor logcumsumexp_jvp(
     // Use >= so NaN tangents take the log_abs_t branch and propagate (t>0 and
     // t<0 are both false for NaN, which would otherwise drop them into t_min).
     auto log_t_neg = at::where(self_t >= 0, t_min, log_abs_t);
-    auto pos = (at::logcumsumexp(self_p + log_t_pos, dim) - result).exp();
-    auto neg = (at::logcumsumexp(self_p + log_t_neg, dim) - result).exp();
-    // All -inf prefixes yield result=-inf and exp((-inf)-(-inf))=NaN; JVP is 0.
-    auto out = pos - neg;
-    return at::where(result.isneginf(), at::zeros_like(out), out);
+    auto pos = (at::logcumsumexp(self_p + log_t_pos, dim) - center).exp();
+    auto neg = (at::logcumsumexp(self_p + log_t_neg, dim) - center).exp();
+    return pos - neg;
   } else {
     // Centered on the forward result so prefixes do not depend on a global max.
     auto log_t = self_t.log();
-    auto out = (at::logcumsumexp(self_p + log_t, dim) - result).exp();
-    return at::where(result.isneginf(), at::zeros_like(out), out);
+    return (at::logcumsumexp(self_p + log_t, dim) - center).exp();
   }
 }
 

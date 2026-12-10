@@ -6,6 +6,7 @@ from unittest import skipIf as skipif
 
 import torch
 from torch.testing._internal.common_device_type import (
+    dtypes,
     instantiate_device_type_tests,
     OpDTypes,
     ops,
@@ -77,7 +78,6 @@ class TestFwdGradients(TestGradients):
             skip("svd_lowrank", dtypes=(torch.complex128,)),
             skip("pca_lowrank", dtypes=(torch.complex128,)),
             xfail("polar"),
-            xfail("logcumsumexp", dtypes=(torch.complex128,)),
             xfail("scatter_reduce", variant_name="prod"),
             xfail("linalg.norm", variant_name="subgradients_at_zero"),
         }
@@ -192,12 +192,21 @@ class TestFwdGradients(TestGradients):
         self.assertEqual(actual, torch.tensor(-5.0, dtype=dtype, device=device))
 
     def test_logcumsumexp_jvp_nan_tangent(self, device):
-        # Pos/neg log-domain split must not drop NaN tangents (review on #196741).
+        # Pos/neg log-domain split must not drop NaN tangents.
         dtype = torch.float64
         x = torch.zeros(3, dtype=dtype, device=device)
         t = torch.tensor([float("nan"), 1.0, 1.0], dtype=dtype, device=device)
         _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (t,))
-        self.assertTrue(torch.isnan(j).all())
+        self.assertEqual(j, torch.full_like(j, float("nan")))
+
+    @dtypes(torch.float64, torch.complex128)
+    def test_logcumsumexp_jvp_neginf_prefix(self, device, dtype):
+        # An all -inf prefix has result -inf; its JVP must be 0, not NaN.
+        inf = float("inf")
+        x = torch.tensor([-inf, -inf, 0.0, 1.0], dtype=dtype, device=device)
+        _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (torch.ones_like(x),))
+        expected = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=dtype, device=device)
+        self.assertEqual(j, expected)
 
 
 instantiate_device_type_tests(TestFwdGradients, globals(), allow_xpu=True)
