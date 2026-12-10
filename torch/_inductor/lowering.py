@@ -37,6 +37,7 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._library.utils import get_layout_constraint_tag
 from torch._prims_common import (
+    _packed_shell_float_dtypes,
     canonicalize_dim,
     canonicalize_dims,
     check,
@@ -3028,9 +3029,10 @@ def _warn_complex_not_supported():
     )
 
 
-# There are some types (CPU) which we accept as input but not as
-# output.
-def unsupported_input_tensor(t: torch.Tensor, node=None):
+# There are some types (CPU) which we accept as input but not as output.
+def unsupported_input_tensor(
+    t: torch.Tensor, node: torch.fx.Node | None = None
+) -> bool:
     "Do not support reading or writing to this tensor"
     if t.is_complex():
         # Complex views are supported with IR ComplexView
@@ -3072,11 +3074,12 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
-    if t.dtype == torch.float6_e2m3fn_x4:
-        # No backend has a type for the 3-byte element, so every op on it runs
-        # as an ATen fallback. That includes views: some view lowerings (unfold,
-        # dynamic reshapes) can still emit a copy kernel.
-        return True
+    if t.dtype in _packed_shell_float_dtypes:
+        # Triton and MPS store fp4x2 as uint8 bytes, but C++ has no fp4x2 type
+        # and no backend has a type for fp6x4's 3-byte element. Where there is
+        # no type, every op runs as an ATen fallback. That includes views: some
+        # view lowerings (unfold, dynamic reshapes) can still emit a copy kernel.
+        return t.dtype != torch.float4_e2m1fn_x2 or t.device.type == "cpu"
 
     if t.dtype == torch.float8_e8m0fnu:
         if not node:
