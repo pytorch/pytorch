@@ -12324,6 +12324,40 @@ class GraphModule(torch.nn.Module):
         (grad,) = torch.autograd.grad(fn(x, s).sum(), (x,))
         self.assertEqual(grad, torch.full_like(x, 4.0))
 
+    def test_while_loop_autograd_carry_gets_grad_after_several_steps(self):
+        # a depends on x only through b, so the replay needs two fixpoint rounds to
+        # find that a requires grad.
+        def step(x, b, a):
+            return x * 2, b + x, a + b
+
+        def body_fn(i, x, b, a):
+            return i + 1, *step(x, b, a)
+
+        x = torch.randn(3, requires_grad=True)
+        b, a = torch.randn(3), torch.randn(3)
+        out = torch._higher_order_ops.while_loop(
+            lambda i, x, b, a: i < 3, body_fn, (torch.tensor(0), x, b, a)
+        )[3]
+        (grad,) = torch.autograd.grad(out.sum(), (x,))
+
+        x_exp, b_exp, a_exp = x, b, a
+        for _ in range(3):
+            x_exp, b_exp, a_exp = step(x_exp, b_exp, a_exp)
+        (grad_exp,) = torch.autograd.grad(a_exp.sum(), (x,))
+        self.assertEqual(grad, grad_exp)
+
+    def test_while_loop_autograd_backward_outside_autocast(self):
+        # The forward ran under autocast; backward outside it replays the body
+        # with the forward's dispatch keys, so the bf16 @ fp32 matmul is cast.
+        W = torch.randn(4, 4, requires_grad=True)
+        h = torch.randn(2, 4, dtype=torch.bfloat16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            out = torch._higher_order_ops.while_loop(
+                lambda i, h: i < 2, lambda i, h: (i + 1, h @ W), (torch.tensor(0), h)
+            )[1]
+        (grad,) = torch.autograd.grad(out.float().sum(), (W,))
+        self.assertEqual(grad.shape, W.shape)
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_autograd_simple(self):
         backend = torch._dynamo.testing.AotEagerAndRecordGraphs()

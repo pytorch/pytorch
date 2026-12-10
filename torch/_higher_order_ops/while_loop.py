@@ -883,18 +883,31 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         # an additional input) after some iterations, and its gradient has to flow
         # through the replay. Find those carries as a fixpoint over one body step,
         # so carries that never reach anything with grad keep requires_grad=False.
+        # The probe runs with the forward's dispatch keys (e.g. autocast), and only
+        # while some differentiable carry still lacks grad.
         carry_needs_grad = [carry.requires_grad for carry in ctx.carries]
-        while True:
+        while any(
+            differentiable and not needs_grad
+            for differentiable, needs_grad in zip(
+                carries_tensor_masks, carry_needs_grad
+            )
+        ):
             probe = [
                 carry.detach().requires_grad_(needs_grad)
                 for carry, needs_grad in zip(ctx.carries, carry_needs_grad)
             ]
-            with torch.enable_grad():
+            with (
+                torch._C._ForceDispatchKeyGuard(
+                    ctx._fw_include_key_set, ctx._fw_exclude_key_set
+                ),
+                torch.enable_grad(),
+            ):
                 outs = ctx.fw_body_fn(*probe, *ctx.additional_inputs)
             updated = [
                 needs_grad or (isinstance(out, torch.Tensor) and out.requires_grad)
                 for needs_grad, out in zip(carry_needs_grad, outs)
             ]
+            del probe, outs
             if updated == carry_needs_grad:
                 break
             carry_needs_grad = updated
