@@ -96,6 +96,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TemporaryFileName,
     TEST_ACCELERATOR,
+    TEST_PRIVATEUSE1_DEVICE_TYPE,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
     TEST_WITH_TORCHDYNAMO,
@@ -209,6 +210,50 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertTrue(is_fake_tensor(z))
             self.assertIs(maybe_get_fake_mode(z), mode)
 
+    @parametrize("op_name", ["addcdiv", "addcmul"])
+    @parametrize("inplace", [False, True])
+    @parametrize(
+        "input_devices,scalar_device",
+        [
+            (
+                (f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+            ),
+            (
+                (f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:1",
+            ),
+            (
+                (
+                    f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+                    f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:1",
+                ),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+            ),
+            (("cpu",), f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0"),
+            (("cpu",), "meta"),
+            (("cuda:0",), "cuda:0"),
+            (("meta",), "meta"),
+        ],
+    )
+    def test_foreach_pointwise_tensor_scalar_device_mismatch(
+        self,
+        op_name: str,
+        inplace: bool,
+        input_devices: tuple[str, ...],
+        scalar_device: str,
+    ) -> None:
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors requires real accelerator tensors")
+        with FakeTensorMode():
+            inputs = [torch.empty(2, 3, device=device) for device in input_devices]
+            scalars = torch.empty(len(inputs), device=scalar_device)
+            message = f"Expected scalars to be on CPU, got {scalar_device} instead."
+            with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                getattr(aten, f"_foreach_{op_name}{'_' if inplace else ''}").Tensor(
+                    self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
+                )
+
     def test_sparse_compressed_tensor_creation(self):
         def csr():
             crow = torch.tensor([0, 2, 4])
@@ -244,6 +289,53 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 self.assertTrue(is_fake_tensor(d))
                 self.assertEqual(d.shape, ref.shape)
                 self.assertEqual(d.layout, torch.strided)
+
+    def test_sparse_mask_sparse_compressed(self):
+        def masks(index_dtype):
+            idx = torch.tensor([0, 1, 2], dtype=index_dtype)
+            plain = torch.tensor([0, 1], dtype=index_dtype)
+            blocks = torch.ones(2, 2, 2)
+            return [
+                torch.sparse_csr_tensor(idx, plain, torch.ones(2), (2, 2)),
+                torch.sparse_csc_tensor(idx, plain, torch.ones(2), (2, 2)),
+                torch.sparse_bsr_tensor(idx, plain, blocks, (4, 4)),
+                torch.sparse_bsc_tensor(idx, plain, blocks, (4, 4)),
+                torch.sparse_csr_tensor(
+                    idx.repeat(2, 1), plain.repeat(2, 1), torch.ones(2, 2), (2, 2, 2)
+                ),
+            ]
+
+        def meta(t):
+            if t.layout in (torch.sparse_csr, torch.sparse_bsr):
+                compressed, plain = t.crow_indices(), t.col_indices()
+            else:
+                compressed, plain = t.ccol_indices(), t.row_indices()
+            index_meta = [
+                (i.shape, i.stride(), i.storage_offset(), i.dtype)
+                for i in (compressed, plain)
+            ]
+            t_meta = (t.layout, t.shape, t.dtype, t.device, t._nnz())
+            return t_meta, t.values().shape, index_meta
+
+        for index_dtype in (torch.int64, torch.int32):
+            refs = [
+                meta(torch.ones(m.shape, dtype=torch.float64).sparse_mask(m))
+                for m in masks(index_dtype)
+            ]
+            with FakeTensorMode():
+                for ref, mask in zip(refs, masks(index_dtype)):
+                    out = torch.ones(mask.shape, dtype=torch.float64).sparse_mask(mask)
+                    self.assertTrue(is_fake_tensor(out))
+                    self.assertEqual(meta(out), ref)
+
+    def test_sparse_mask_sparse_compressed_device_mismatch(self):
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("real cuda tensors need an accelerator")
+        with FakeTensorMode():
+            mask = torch.sparse_csr_tensor([0, 1, 2], [0, 1], torch.ones(2), (2, 2))
+            self_cuda = torch.ones(2, 2, device="cuda")
+            with self.assertRaisesRegex(RuntimeError, "same device"):
+                self_cuda.sparse_mask(mask)
 
     def test_sparse_compressed_tensor_creation_pin_memory(self):
         if torch._functorch.config.fake_tensor_propagate_real_tensors:
@@ -1268,6 +1360,24 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             out = torch.stack([t, t], dim=1)
             self.assertEqual(out.dim(), 3)
             self.assertEqual(out.size(1), 2)
+
+    def test_to_copy_keeps_symbolic_sizes(self):
+        # bmm's out_dtype meta converts its output with .to(), which runs the
+        # C++ _to_copy kernel; it must not specialize symbolic sizes.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            u0_expr = u0.node.expr
+            u1_expr = u1.node.expr
+            a = torch.empty(4, u0, 8, dtype=torch.float16, device="cpu")
+            b = torch.empty(4, 8, u1, dtype=torch.float16, device="cpu")
+            out = torch.bmm(a, b, torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out.size(1).node.expr, u0_expr)
+        self.assertEqual(out.size(2).node.expr, u1_expr)
+        self.assertNotIn(u0_expr, shape_env.replacements)
+        self.assertNotIn(u1_expr, shape_env.replacements)
 
     def test_batch_tensor(self):
         x = torch.rand((3, 4, 5))
@@ -2463,6 +2573,21 @@ def forward(self, x_1):
         self.assertEqual(out[1].dtype, eye.dtype)
         self.assertEqual(out[2].dtype, eye.dtype)
 
+    def test_out_overloads_return_out(self):
+        with FakeTensorMode():
+            x = torch.rand(4, 4)
+            y = torch.rand(2, 4)
+            out = torch.empty(4, 4)
+            copy_result = torch.ops.aten.copy.out(x, y[0], out=out)
+            scatter_result = torch.ops.aten.slice_scatter.out(x, y, out=out, start=2)
+            z = torch.rand(4, 4, dtype=torch.complex64)
+            # The math-bits fallback asserts that out= returns its cloned out.
+            conj_out = torch.empty_like(z).conj()
+            conj_result = torch.ops.aten.copy.out(z, z, out=conj_out)
+        self.assertIs(copy_result, out)
+        self.assertIs(scatter_result, out)
+        self.assertIs(conj_result, conj_out)
+
     @unittest.skipIf(
         TEST_ACCELERATOR, "Only execute when an accelerator is not present"
     )
@@ -2993,6 +3118,27 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             self.assertIs(maybe_get_fake_mode(z), mode)
             self.assertEqual(z.shape, x.shape)
 
+    @parametrize("op_name", ["upsample_bilinear2d", "upsample_trilinear3d"])
+    @parametrize("channels", [3, 15, 16])
+    @parametrize("align_corners", [False, True])
+    def test_upsample_channels_last_small_channels(
+        self, device, op_name, channels, align_corners
+    ):
+        spatial = (4, 5) if op_name == "upsample_bilinear2d" else (4, 5, 6)
+        memory_format = (
+            torch.channels_last if len(spatial) == 2 else torch.channels_last_3d
+        )
+        x = torch.randn(2, channels, *spatial, device=device).contiguous(
+            memory_format=memory_format
+        )
+        op = getattr(torch.ops.aten, op_name).default
+        args = ([3] * len(spatial), align_corners)
+        expected = op(x, *args)
+        with FakeTensorMode() as mode:
+            actual = op(mode.from_tensor(x), *args)
+        self.assertTrue(expected.is_contiguous(memory_format=memory_format))
+        self.checkMetaProps(expected, actual)
+
     def test_upsample_bilinear_small_channels(self, device):
         out = []
         mode = FakeTensorMode()
@@ -3047,6 +3193,28 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                 x = torch.empty(*spatial, 3, dtype=dtype, device=device)
                 x = x.movedim(-1, 0)[None]
                 out.append(op(x, *args))
+        self.checkMetaProps(out[0], out[1])
+
+    @parametrize(
+        "op_name",
+        [
+            "upsample_nearest1d",
+            "_upsample_nearest_exact1d",
+            "upsample_nearest2d",
+            "_upsample_nearest_exact2d",
+            "upsample_nearest3d",
+            "_upsample_nearest_exact3d",
+        ],
+    )
+    def test_upsample_nearest_empty_batch(self, device, op_name):
+        op = getattr(torch.ops.aten, op_name).default
+        spatial_rank = int(op_name[-2])
+        out = []
+        mode = FakeTensorMode()
+        for context in [contextlib.nullcontext, lambda: mode]:
+            with context():
+                x = torch.empty((0, 4) + (8,) * spatial_rank, device=device)
+                out.append(op(x, [4] * spatial_rank))
         self.checkMetaProps(out[0], out[1])
 
     @parametrize(
@@ -3176,7 +3344,8 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             copy1 = torch.ops.aten.copy.default(x1, x2)
             copy2 = torch.ops.aten.copy.default(x2, x1)
             out = torch.empty(4, device="cpu")
-            torch.ops.aten.copy.out(x1, x2, out=out)
+            copy3 = torch.ops.aten.copy.out(x1, x2, out=out)
+        self.assertIs(copy3, out)
         self.checkType(copy1, "cpu", (4,))
         self.checkType(copy2, self.device_type, (4,))
         self.checkType(out, "cpu", (4,))
@@ -3223,7 +3392,7 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             r3 = torch.ops.aten.slice_scatter.out(x1, y1, out=out, start=2)
         self.checkType(r1, "cpu", (4, 4))
         self.checkType(r2, self.device_type, (4, 4))
-        self.checkType(r3, "cpu", (4, 4))
+        self.assertIs(r3, out)
         self.checkType(out, "cpu", (4, 4))
 
     @unittest.skipIf(

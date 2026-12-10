@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._aot_guard_failures import _BUILTINS_DICT_PREFIX
 from ._library_modules import _owning_module
-from .aot_compile import _BUILTINS_DICT_PREFIX
 from .guards import CheckFunctionManager
 
 
@@ -94,9 +94,10 @@ _SAVED_HOOK_IDS = re.compile(r"(?<=top_saved_tensors_hooks ids == )\(\d+(?:, \d+
 # Dynamo appends a per-process counter to the builtins dict it installs, so the
 # same guard reads __builtins_dict___6 in one compilation and ___8 in the next.
 # Of the globals Dynamo mints, only the three families in
-# aot_compile._MINTED_GLOBAL_PREFIXES can root a serializable guard: this one and
-# the two install_global_by_id shapes the pattern below covers. __compiled_fn_*
-# and __resume_at_* are codegen-only LOAD_GLOBAL targets, never guard subjects.
+# _aot_guard_failures._MINTED_GLOBAL_PREFIXES can root a serializable guard: this
+# one and the two install_global_by_id shapes the pattern below covers.
+# __compiled_fn_* and __resume_at_* are codegen-only LOAD_GLOBAL targets, never
+# guard subjects.
 _DYNAMO_COUNTER = re.compile(re.escape(_BUILTINS_DICT_PREFIX) + r"_\d+")
 # OutputGraph.install_global_by_id names a global "<prefix>_<id(value)>_c<n>",
 # so a guard reading one carries BOTH an address and a compile counter inside

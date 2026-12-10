@@ -73,7 +73,11 @@ from torch.distributed.tensor.experimental import implicit_replication
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
 from torch.profiler import profile, ProfilerActivity
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA, TEST_MULTIGPU
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FSDP_SYMM_MEM,
+    TEST_CUDA,
+    TEST_MULTIGPU,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -3870,7 +3874,7 @@ class TestFullyShardAllocFromPGValidation(FSDPTestMultiThread):
     not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this platform"
 )
 @requires_nccl_version((2, 28), "Need NCCL 2.28+ for CE collectives")
-@skipCUDAIf(not SM90OrLater, "requires sm90+")
+@skipCUDAIf(not PLATFORM_SUPPORTS_FSDP_SYMM_MEM, "requires sm90+")
 class TestFullyShardSymmMem(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls, device) -> str | None:
@@ -3952,7 +3956,9 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         cls.nccl_log_dir = tempfile.TemporaryDirectory()
         os.environ["NCCL_DEBUG"] = "INFO"
         os.environ["NCCL_DEBUG_SUBSYS"] = "COLL"
-        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log"
+        # NCCL expands %p to the pid. Ranks sharing one file would each open it
+        # with "w" and overwrite each other's lines at their own offsets.
+        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log.%p"
         super().setUpClass()
 
     @classmethod
@@ -3967,8 +3973,12 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
                     os.environ[k] = v
             cls.nccl_log_dir.cleanup()
 
+    @staticmethod
+    def _nccl_log_path() -> str:
+        return os.environ["NCCL_DEBUG_FILE"].replace("%p", str(os.getpid()))
+
     def _read_nccl_logs(self, offset: int) -> str:
-        with open(os.environ["NCCL_DEBUG_FILE"]) as f:
+        with open(self._nccl_log_path()) as f:
             f.seek(offset)
             return f.read()
 
@@ -3979,7 +3989,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_reduce_scatter(self):
-        log_path = os.environ["NCCL_DEBUG_FILE"]
+        log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         torch.manual_seed(42)
         model_args = ModelArgs()
@@ -4035,7 +4045,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_both_reductions(self):
-        log_path = os.environ["NCCL_DEBUG_FILE"]
+        log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         mesh = init_device_mesh(
             device.type, (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
