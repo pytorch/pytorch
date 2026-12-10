@@ -18,7 +18,7 @@ from torch._inductor.virtualized import V
 from torch._logging import warning_once
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
-from torch.utils._sympy.functions import CeilDiv, FloorDiv, Max
+from torch.utils._sympy.functions import CeilDiv, Max
 
 from ...ir import (
     ComputedBuffer,
@@ -53,6 +53,7 @@ from .common import (
     create_placeholder,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
+    get_gqa_shared_heads,
     infer_dense_strides,
     is_tensor_ir_node,
     load_flex_template,
@@ -548,8 +549,7 @@ def flex_attention(
     kernel_options.setdefault("SM_SCALE", scale)
 
     # Determine GQA broadcast factor.
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
-    kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
+    kernel_options.setdefault("GQA_SHARED_HEADS", get_gqa_shared_heads(Hq, Hkv))
 
     # Inside of Triton kernel, only apply partial masking if partial blocks are computed.
     # full_kv_num_blocks is None if partial blocks are not computed
@@ -818,7 +818,7 @@ def flex_attention(
 
 @SymbolicGridFn
 def flex_attention_backward_grid(
-    batch_size, q_heads, num_queries, d_model, kv_heads, num_key_value, meta, *, cdiv
+    batch_size, _q_heads, num_queries, d_model, kv_heads, num_key_value, meta, *, cdiv
 ):
     """How is this kernel parallelized?
     We create a grid of (ceil_div(n_queries, query_block_size) * heads_ratio + ceil_div(n_kv, kv_block_size), batch_size, kv_heads)
@@ -827,7 +827,7 @@ def flex_attention_backward_grid(
     To do this will either require atomic updates to some grad values or to have a two pass kernel design.
     With NUM_XCCS the grid is flattened so the kernel can remap programs across XCCs.
     """
-    q_pids = cdiv(num_queries, meta["BLOCK_M2"]) * (q_heads // kv_heads)
+    q_pids = cdiv(num_queries, meta["BLOCK_M2"]) * meta["GQA_SHARED_HEADS"]
     num_pids = q_pids + cdiv(num_key_value, meta["BLOCK_N1"])
     if "NUM_XCCS" in meta:
         return (num_pids * batch_size * kv_heads, 1, 1)
@@ -1284,7 +1284,7 @@ def flex_attention_backward(*args, **kwargs):
     kernel_options.setdefault("SM_SCALE", scale)
 
     # Determine GQA factor
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
+    gqa_shared_heads = get_gqa_shared_heads(Hq, Hkv)
     kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
 
     # Inside of Triton kernel, only apply partial masking if partial blocks are computed.
