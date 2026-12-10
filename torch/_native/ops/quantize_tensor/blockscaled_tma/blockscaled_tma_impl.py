@@ -233,7 +233,8 @@ def _blockscaled_tma_impl_on_current_device(
         # CuTe linearizes the first mode fastest. Reverse the canonical batch axes
         # to map grid.z to the original scale strides, including broadcast strides.
         batch_axes = tuple(
-            axis for axis in reversed(layout.input_permutation)
+            axis
+            for axis in reversed(layout.input_permutation)
             if axis not in layout.matrix_axes
         )
         scales = tuple(

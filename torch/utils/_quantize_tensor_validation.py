@@ -118,7 +118,9 @@ def _validate_precalculated_scales(
     if scales is None:
         raise ValueError(f"NVFP4 requires {name} to be supplied")
     if len(scales) != 1:
-        raise ValueError(f"{name} must contain exactly one tensor for NVFP4; got {len(scales)}")
+        raise ValueError(
+            f"{name} must contain exactly one tensor for NVFP4; got {len(scales)}"
+        )
     scale = scales[0]
     if not isinstance(scale, torch.Tensor):
         raise ValueError(f"{name} must contain a tensor")
