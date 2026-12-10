@@ -50,10 +50,10 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCUDA,
-    expectedFailureXPU,
 )
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
@@ -66,9 +66,9 @@ from torch.testing._internal.common_utils import (
     skipIfCppFakeTensor,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    subtest,
     TEST_WITH_CROSSREF,
     TestCase,
-    subtest,
 )
 from torch.testing._internal.inductor_utils import HAS_TRITON, IS_BIG_GPU
 from torch.utils._triton import has_triton_package
@@ -7598,8 +7598,6 @@ class TestTritonRuntimeCacheTransport(TestCase):
             ):
                 import_runtime_cache(bundle, context=self.CONTEXT)
 
-<<<<<<< HEAD
-=======
     @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
     def test_imported_cache_launches_without_compiling(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -7672,7 +7670,6 @@ class TestTritonRuntimeCacheTransport(TestCase):
                 },
             )
 
->>>>>>> origin/main
     @parametrize(
         "damage",
         (
@@ -8050,7 +8047,9 @@ class TestTritonRuntimeCacheTransportDevice(TestCase):
     @skipIfCrossRef
     @unittest.skipUnless(HAS_TRITON, "requires Triton")
     @onlyAccelerator
-    @parametrize("tracer", [subtest("dynamo", decorators=[expectedFailureXPU]), "make_fx"])
+    @parametrize(
+        "tracer", [subtest("dynamo", decorators=[expectedFailureXPU]), "make_fx"]
+    )
     def test_strict_replay_with_multi_kernel(self, device, tracer):
         if torch.device(device).type == "xpu" and tracer == "dynamo":
             self.skipTest("XPU strict replay finds incompatible Triton kernel metadata")
@@ -8759,9 +8758,7 @@ def _multi_kernel_hints_gemm(a, b):
     return (a @ b).relu()
 
 
-def _capture_and_replay(
-    test, module_source, driver, marker, *extra_args, device
-):
+def _capture_and_replay(test, module_source, driver, marker, *extra_args, device):
     from torch.compiler._runtime_cache import _triton_runtime_cache
 
     if _triton_runtime_cache() is None:
@@ -10409,7 +10406,11 @@ class TestPrecompileRuntimeCache(TestCase):
     @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires Triton")
     def test_strict_replay_in_fresh_process(self):
         _capture_and_replay(
-            self, _RUNTIME_CACHE_MODULE, _RUNTIME_CACHE_DRIVER, "runtime cache phase ok", device="cuda",
+            self,
+            _RUNTIME_CACHE_MODULE,
+            _RUNTIME_CACHE_DRIVER,
+            "runtime cache phase ok",
+            device="cuda",
         )
 
     @skipIfCrossRef
@@ -11559,9 +11560,7 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_a_single_graph_capture_warns_once_about_an_unrecorded_op(self, backend):
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
-        op._backend_fn_callers.update(
-            dict.fromkeys(op._backend_fn_callers, "__main__")
-        )
+        op._backend_fn_callers.update(dict.fromkeys(op._backend_fn_callers, "__main__"))
         op.register_fake(torch.empty_like)
         inputs, tracer = [(torch.ones(4),)], MakeFxTracer()
         with self.assertLogs("torch._precompile", level="WARNING") as logs:
@@ -11808,9 +11807,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
-        op._backend_fn_callers.update(
-            dict.fromkeys(op._backend_fn_callers, "__main__")
-        )
+        op._backend_fn_callers.update(dict.fromkeys(op._backend_fn_callers, "__main__"))
         recorded, _ = self._op("recorded")
         module = types.ModuleType(f"precompile_registering_{uuid.uuid4().hex}")
         module.__spec__ = importlib.machinery.ModuleSpec(module.__name__, None)
@@ -12179,9 +12176,7 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_an_unrecorded_op_warns_once_and_imports_the_frame_modules(self):
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
-        op._backend_fn_callers.update(
-            dict.fromkeys(op._backend_fn_callers, "__main__")
-        )
+        op._backend_fn_callers.update(dict.fromkeys(op._backend_fn_callers, "__main__"))
         with self.assertLogs("torch._precompile", level="WARNING") as logs:
             line, name, _ = self._render_with_ops([(qualname, "")])
         self.assertEqual(line, f"CUSTOM_OP_MODULES = {(name,)!r}")
@@ -12191,9 +12186,7 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_each_save_warns_only_about_new_unrecorded_ops(self):
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
-        op._backend_fn_callers.update(
-            dict.fromkeys(op._backend_fn_callers, "__main__")
-        )
+        op._backend_fn_callers.update(dict.fromkeys(op._backend_fn_callers, "__main__"))
         fn = importlib.import_module(self._module("def fn(x):\n    return x + 1\n")).fn
         d = self.enterContext(tempfile.TemporaryDirectory())
         paths = {"artifact_path": f"{d}/a.py", "cache_path": f"{d}/a.cache"}
