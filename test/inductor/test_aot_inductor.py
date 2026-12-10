@@ -11449,18 +11449,18 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         lambda device: device != GPU_TYPE or device == "mps", "requires GPU"
     )
     @requires_gpu
+    @parametrize("autotune_with_sample_inputs", [False, True])
     @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
-    def test_triton_data_dependent_gather_autotune(self):
+    def test_triton_data_dependent_gather_autotune(self, autotune_with_sample_inputs):
         # A user-defined Triton kernel that uses tensor data as indices, with
         # TRITON_DEBUG=1 turning an out-of-range offset into a device assert. On
         # the generated inputs of compile-time autotuning, the stacked counts (more
         # than max_pointwise_cat_inputs) share backing storage and the second
         # cumsum reuses the first scan kernel, so the offsets can go negative.
-        # Until compile-time autotuning stops launching the kernel on them, run
-        # only with autotuning on the example inputs.
-        if config.triton.autotune_at_compile_time is not False:
+        lazy = config.triton.autotune_at_compile_time is False
+        if lazy and autotune_with_sample_inputs:
             raise unittest.SkipTest(
-                "compile-time autotuning launches the kernel on generated offsets"
+                "autotune_with_sample_inputs requires autotune_at_compile_time"
             )
 
         @triton.jit
@@ -11513,12 +11513,39 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             "base": {1: Dim("cols", min=2, max=16)},
             "parts": part_dims,
         }
-        with config.patch({"max_autotune": True, "force_disable_caches": True}):
+        inputs = [(dummy, base_a, *parts_a), (dummy, base_b, *parts_b)]
+        sample_counts = torch.tensor(
+            [t.numel() for t in parts_a], dtype=torch.int64, device=self.device
+        )
+        sample_starts = torch.cumsum(sample_counts, 0) - sample_counts
+        sample_offsets = (base_a + sample_starts[:, None]).reshape(-1)
+        original_run = CachingAutotuner.run
+        tuning_runs = 0
+
+        def check_tuning_inputs(autotuner, *args, **kwargs):
+            nonlocal tuning_runs
+            if autotuner.fn.__name__ == gather_by_offset_kernel.__name__:
+                tuning_runs += 1
+                self.assertEqual(args[1], sample_offsets)
+            return original_run(autotuner, *args, **kwargs)
+
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "force_disable_caches": True,
+                    "triton.autotune_with_sample_inputs": autotune_with_sample_inputs,
+                }
+            ),
+            patch.object(CachingAutotuner, "run", new=check_tuning_inputs),
+        ):
             self.check_model_with_multiple_inputs(
-                Model(),
-                [(dummy, base_a, *parts_a), (dummy, base_b, *parts_b)],
-                dynamic_shapes=dynamic_shapes,
+                Model(), inputs, dynamic_shapes=dynamic_shapes
             )
+        # The kernel is tuned only on real offsets: at its first launch on the
+        # example inputs, or at compile time on the sample inputs. Compile-time
+        # autotuning without sample inputs keeps its first config.
+        self.assertEqual(tuning_runs > 0, lazy or autotune_with_sample_inputs)
 
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @patch.dict(os.environ, {"TRITON_DEBUG": "1"})

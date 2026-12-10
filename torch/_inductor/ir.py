@@ -9798,6 +9798,15 @@ class UserDefinedTritonKernel(ExternKernel):
                 raise NotImplementedError(f"Unsupported arg type: {type(arg)}: {arg}")
 
         self.codegen_comment(wrapper, new_name)
+        # The compile-time autotune block runs the kernel on generated inputs, unless
+        # it captured sample inputs for it.
+        sample_inputs = V.graph.autotuning_mapping or {}
+        if (
+            config.triton.autotune_at_compile_time
+            and self.fx_node.name not in sample_inputs
+            and self.needs_real_inputs()
+        ):
+            inductor_meta = {**inductor_meta, "asserts_need_real_inputs": True}
         wrapper.generate_kernel_call(
             new_name,
             args,
@@ -9809,6 +9818,21 @@ class UserDefinedTritonKernel(ExternKernel):
             triton=True,
             device=self.get_device(),
             original_fxnode_name=self.fx_node.name,
+        )
+
+    @cache_on_self
+    def needs_real_inputs(self) -> bool:
+        """Whether the kernel can fault when it runs on generated inputs."""
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            identify_needs_real_inputs,
+            kernel_side_table,
+        )
+
+        # An autotuner's first config fills in its tuned arguments.
+        return identify_needs_real_inputs(
+            kernel_side_table.get_kernel(self.kernel_idx),
+            self.kernel_args,
+            self.tma_descriptor_metadata,
         )
 
     @cache_on_self_and_args("UserDefinedTritonKernel")
@@ -9888,6 +9912,7 @@ class UserDefinedTritonKernel(ExternKernel):
         self.kernel_ast = ast.parse(self.kernel_src)
         self.kernel_stores = identify_triton_stores(self.kernel_src)
         self.kernel_args = kernel_args
+        self.tma_descriptor_metadata = tma_descriptor_metadata
         # names in `arg_accesses.read_writes` are names of formal arguments in the kernel's prototype
         self.arg_accesses = identify_accessed_tensors(
             kernel,
