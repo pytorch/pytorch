@@ -96,6 +96,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TemporaryFileName,
     TEST_ACCELERATOR,
+    TEST_PRIVATEUSE1_DEVICE_TYPE,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
     TEST_WITH_TORCHDYNAMO,
@@ -208,6 +209,50 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.checkMetaProps(z, expected)
             self.assertTrue(is_fake_tensor(z))
             self.assertIs(maybe_get_fake_mode(z), mode)
+
+    @parametrize("op_name", ["addcdiv", "addcmul"])
+    @parametrize("inplace", [False, True])
+    @parametrize(
+        "input_devices,scalar_device",
+        [
+            (
+                (f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+            ),
+            (
+                (f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:1",
+            ),
+            (
+                (
+                    f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+                    f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:1",
+                ),
+                f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0",
+            ),
+            (("cpu",), f"{TEST_PRIVATEUSE1_DEVICE_TYPE}:0"),
+            (("cpu",), "meta"),
+            (("cuda:0",), "cuda:0"),
+            (("meta",), "meta"),
+        ],
+    )
+    def test_foreach_pointwise_tensor_scalar_device_mismatch(
+        self,
+        op_name: str,
+        inplace: bool,
+        input_devices: tuple[str, ...],
+        scalar_device: str,
+    ) -> None:
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors requires real accelerator tensors")
+        with FakeTensorMode():
+            inputs = [torch.empty(2, 3, device=device) for device in input_devices]
+            scalars = torch.empty(len(inputs), device=scalar_device)
+            message = f"Expected scalars to be on CPU, got {scalar_device} instead."
+            with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                getattr(aten, f"_foreach_{op_name}{'_' if inplace else ''}").Tensor(
+                    self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
+                )
 
     def test_sparse_compressed_tensor_creation(self):
         def csr():
@@ -4873,6 +4918,42 @@ class TestFakeTensorProp(TestCase):
         r = torch.ones(5).nonzero()
 
         self.assertEqual(fake_r.T.is_contiguous(), r.T.is_contiguous())
+
+    def test_masked_select_broadcast_mask(self):
+        # https://github.com/pytorch/pytorch/issues/207888
+        # masked_select broadcasts self against mask, so the output can
+        # hold more elements than self.numel()
+        def fn(x, mask):
+            return torch.masked_select(x, mask)
+
+        torch.manual_seed(0)
+        x = torch.randn(10)
+        mask = torch.ones(3, 10, dtype=torch.bool)
+        eager_out = fn(x, mask)
+        self.assertEqual(eager_out.shape, torch.Size([30]))
+        compiled_out = torch.compile(fn, backend="eager", fullgraph=True)(x, mask)
+        self.assertEqual(compiled_out, eager_out)
+
+    def test_masked_select_broadcast_mask_symbolic(self):
+        # https://github.com/pytorch/pytorch/issues/207888
+        # The symbolic branch of the masked_select fake impl must bound
+        # the output by the broadcasted shape, not just self.numel():
+        # x has symbolic dim s0 in [2, 10] and mask (3, s0), so the
+        # output can hold up to 3 * 10 = 30 elements.
+        from torch.fx.experimental.symbolic_shapes import _constrain_range_for_size
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            s0 = shape_env.create_unbacked_symint()
+            _constrain_range_for_size(s0, min=2, max=10)
+            x = torch.empty(s0, dtype=torch.float32)
+            mask = torch.empty(3, s0, dtype=torch.bool)
+            out = torch.masked_select(x, mask)
+
+        nnz = out.shape[0]
+        nnz_range = shape_env.var_to_range[nnz.node.expr]
+        self.assertEqual(nnz_range.lower, 0)
+        self.assertEqual(nnz_range.upper, 30)
 
     def test_nonzero_numpy_arity_matches_eager(self):
         # Normal dispatch decomposes this CIA op before fake mode sees it; the

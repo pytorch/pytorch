@@ -335,6 +335,7 @@ class TestScaledMmMXFP6CPU(TestCase):
 class TestScaledMmMXFP6Generic(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @skipIfTorchDynamo("Dynamo rewraps the meta's ValueError as TorchRuntimeError")
     def test_invalid_calls_raise(self):
         # _scaled_mm_v2's meta rejects these before any kernel runs.
         a, b, scale_a, scale_b = _zero_operands()

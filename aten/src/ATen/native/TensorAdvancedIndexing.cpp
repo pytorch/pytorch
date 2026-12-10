@@ -731,6 +731,19 @@ static void check_index_put_device(const Tensor& dst, const Tensor& value) {
       " for value tensor");
 }
 
+// expandTensors drops 0-dim bool/byte masks, so only the other defined
+// indices reach the index kernels, which cannot handle an empty index set.
+static bool has_index_tensors(
+    const torch::List<std::optional<Tensor>>& indices) {
+  return std::any_of(
+      indices.begin(), indices.end(), [](const std::optional<Tensor>& index) {
+        return index.has_value() && index->defined() &&
+            !(index->dim() == 0 &&
+              (index->scalar_type() == at::kBool ||
+               index->scalar_type() == at::kByte));
+      });
+}
+
 static void check_index_put_value(const Tensor& dst, const Tensor& value) {
   TORCH_CHECK(
       is_expandable_to(value.sizes(), dst.sizes()),
@@ -1059,7 +1072,10 @@ Tensor& _index_put_impl_(
         as_element_bytes(value.dim() == 0 ? value.to(self.device()) : value);
     auto self_bytes = as_element_bytes(self);
     const auto device = self.device().type();
+    // With no index tensors left, the recursive call below copies the whole
+    // tensor or rejects a lone 0-dim mask; the sorted kernel cannot.
     if (hasNonPowerOfTwoElementSize(self.scalar_type()) &&
+        has_index_tensors(indices) &&
         (device == DeviceType::CUDA || device == DeviceType::XPU ||
          device == DeviceType::PrivateUse1) &&
         at::has_internal_overlap(self) != MemOverlap::Yes) {
@@ -1104,22 +1120,12 @@ Tensor& _index_put_impl_(
       return self.masked_fill_(std::get<1>(masked_fill_dispatch), value.item());
     }
   }
-  if (has_defined_indices) {
-    // expandTensors drops 0-dim bool/byte masks, so a list whose only
-    // defined entries are such masks yields no index tensors, which the
-    // index kernels cannot handle. Reject it before every dispatch;
-    // mixed lists that keep another index tensor work as before.
-    const bool has_index_tensors = std::any_of(
-        indices.begin(), indices.end(), [](const std::optional<Tensor>& index) {
-          return index.has_value() && index->defined() &&
-              !(index->dim() == 0 &&
-                (index->scalar_type() == at::kBool ||
-                 index->scalar_type() == at::kByte));
-        });
-    TORCH_CHECK_INDEX(
-        has_index_tensors,
-        "0-dim bool/byte indices are not supported by aten::index_put");
-  }
+  // A list whose only defined entries are 0-dim masks yields no index
+  // tensors. Reject it before every dispatch; mixed lists that keep another
+  // index tensor work as before.
+  TORCH_CHECK_INDEX(
+      !has_defined_indices || has_index_tensors(indices),
+      "0-dim bool/byte indices are not supported by aten::index_put");
   auto value_ = value;
   if (value.device() != self.device() && value.numel() == 1 &&
       value.dim() == 0) {
