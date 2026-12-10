@@ -73,6 +73,7 @@ from . import (
     variables,
 )
 from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
+from ._function_pickler import FunctionPicklerBase
 from ._source_range_format import get_instruction_source_311
 from .bytecode_analysis import (
     get_indexof,
@@ -119,14 +120,18 @@ from .exc import (
     UserError,
 )
 from .funcname_cache import get_funcname
-from .guards import GuardBuilder, install_guard, strip_local_scope
+from .guards import (
+    _namedtuple_new_globals_name,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
     OutputGraph,
     StackLocalsMetadata,
 )
-from .package import FunctionPicklerBase
 from .polyfills import impl_MATCH_CLASS, impl_MATCH_KEYS
 from .replay_record import ExecutionRecorder
 from .resume_execution import (
@@ -6435,9 +6440,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         raise ReturnValueOp
 
     def _unnamed_scope_source_from_new_cls(self) -> Source | None:
-        # Target namedtuple's exec-built __new__(_cls, ...): skip unrealized lazies
-        # so no guards are added, and accept a path only if it resolves back to
-        # these exact globals.
+        # The inlined frame is a namedtuple's exec-built __new__(_cls, ...)
+        # (collections.namedtuple or typing.NamedTuple), whose globals belong to
+        # no module. Find them again from the class: import its module, walk
+        # __qualname__, then .__new__.__globals__. Only for a class a loading
+        # process can import by name, and only from an already-realized
+        # tracker, so no guards are added here.
         if self.f_code.co_argcount < 1 or not self.f_code.co_varnames:
             return None
         cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
@@ -6448,21 +6456,31 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         if not isinstance(cls_var, UserDefinedClassVariable):
             return None
         cls = cls_var.value
+        new_fn = getattr(cls, "__new__", None)
+        if (
+            type(new_fn) is not types.FunctionType
+            or new_fn.__globals__ is not self.f_globals
+            or _namedtuple_new_globals_name(new_fn) is None
+        ):
+            return None
         mod_name = getattr(cls, "__module__", None)
         qualname = getattr(cls, "__qualname__", None)
         if (
             not isinstance(mod_name, str)
+            # A loading process's __main__ is a different program.
+            or mod_name == "__main__"
             or "torch_package" in mod_name
             or not isinstance(qualname, str)
             or not FunctionPicklerBase._fqn_resolves(cls)
         ):
             return None
         mod = sys.modules.get(mod_name)
-        if not isinstance(mod, types.ModuleType):
-            return None
+        # install() imports the module by name and raises if it cannot, so
+        # skip one the import system did not load (no __spec__), such as a
+        # types.ModuleType registered in sys.modules by hand.
         if (
-            getattr(getattr(cls, "__new__", None), "__globals__", None)
-            is not self.f_globals
+            not isinstance(mod, types.ModuleType)
+            or getattr(mod, "__spec__", None) is None
         ):
             return None
         src: Source = self.import_source(mod_name, mod)

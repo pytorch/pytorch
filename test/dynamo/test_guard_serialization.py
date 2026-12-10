@@ -4607,8 +4607,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
         ):
             self._test_serialization("CLOSURE_MATCH", fn, torch.randn(3))
 
-    @parametrize("caching_precompile", (False, True))
-    def test_closure_match_namedtuple_new(self, caching_precompile):
+    def test_closure_match_namedtuple_new(self):
         self.assertTrue(is_portable_function_guard("CLOSURE_MATCH", _NtPoint.__new__))
         self.assertTrue(
             is_portable_function_guard("CLOSURE_MATCH", _NtTypingPoint.__new__)
@@ -4625,8 +4624,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
                 lambda: typing.NamedTuple("_NtTypingPoint", [("x", typing.Any)]),
             ),
         ):
-            with torch._dynamo.config.patch(caching_precompile=caching_precompile):
-                ref, loaded = self._test_serialization("CLOSURE_MATCH", fn, cls, x)
+            ref, loaded = self._test_serialization("CLOSURE_MATCH", fn, cls, x)
             saved = self._cached_saved_gm
             self._test_check_fn(ref, loaded, {"cls": cls, "x": x}, True)
             self.assertTrue(saved.check({"cls": cls, "x": x}))

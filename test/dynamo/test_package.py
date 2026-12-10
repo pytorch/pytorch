@@ -1453,11 +1453,20 @@ print(eval(f"bbmod.{name}.{path}") is code)
 
         return self._save_unnamed_scope_package(ctx, fn)
 
-    def _save_unnamed_scope_package(self, ctx, fn, *args):
+    def _save_unnamed_scope_package(
+        self, ctx, fn, *args, guard_filter_fn=default_guard_filter_fn, packaged=None
+    ):
+        # packaged=True asserts fn's entry was packaged (not bypassed) with one
+        # guarded code; None skips the check.
         package = CompilePackage(fn)
-        torch._dynamo.optimize(
-            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
-        )(fn)(*(args or (torch.randn(4),)))
+        optimize_kwargs = {"backend": "eager", "package": package}
+        if guard_filter_fn is not None:
+            optimize_kwargs["guard_filter_fn"] = guard_filter_fn
+        torch._dynamo.optimize(**optimize_kwargs)(fn)(*(args or (torch.randn(4),)))
+        if packaged:
+            entry = package._codes[fn.__code__]
+            self.assertFalse(entry.bypassed)
+            self.assertEqual(len(entry.guarded_codes), 1)
         names = {
             name
             for entry in package.cache_entry().codes
@@ -1742,25 +1751,9 @@ print(eval(f"bbmod.{name}.{path}") is code)
         # bypassing packaging, so reloading hits the cache without recompiling.
         ctx = DiskDynamoStore()
         x = torch.randn(4)
-        package = CompilePackage(fn)
-        compiled = torch._dynamo.optimize("eager", package=package)(fn)
-        self.assertEqual(compiled(*extra_args, x), fn(*extra_args, x))
-        entry = package._codes[fn.__code__]
-        self.assertFalse(entry.bypassed)
-        self.assertEqual(len(entry.guarded_codes), 1)
-        names = {
-            name
-            for guarded in entry.guarded_codes
-            for name in load_guards_state(
-                guarded.guards_state
-            ).output_graph.global_scope
-            if name.startswith(UNNAMED_SCOPE_PREFIX)
-        }
-        self.assertTrue(names)
-        for backend_id, backend in package.cached_backends.items():
-            ctx.record_eager_backend(backend_id, backend)
-        ctx.save_package(package, self.path())
-
+        fn, names = self._save_unnamed_scope_package(
+            ctx, fn, *extra_args, x, guard_filter_fn=None, packaged=True
+        )
         package, _, compiled_fn = self._install_unnamed_scope_package(
             ctx, fn, names, pop_import_sources=True
         )
@@ -1771,6 +1764,46 @@ print(eval(f"bbmod.{name}.{path}") is code)
             self.assertEqual(compiled_fn(*extra_args, x2), fn(*extra_args, x2))
         package.uninstall()
         self.assertFalse(names & fn.__globals__.keys())
+
+    @parametrize("case", ["locals_namedtuple", "locals_typing", "specless_module"])
+    def test_non_importable_namedtuple_leaves_unnamed_scope_unbound(self, case):
+        # A loading process cannot import these classes by name, so no
+        # import-rooted source is recorded and the key stays unbound rather
+        # than failing install().
+        if case == "locals_namedtuple":
+            # __module__ is this module, but no module-level name reaches it.
+            record_cls = collections.namedtuple("PkgLocalRecord", ("value", "weight"))
+        elif case == "locals_typing":
+
+            class PkgLocalTypingRecord(typing.NamedTuple):
+                value: typing.Any
+                weight: int
+
+            record_cls = PkgLocalTypingRecord
+        else:
+            # Resolves by name in this process, but the import system never
+            # loaded the module (no __spec__), so a fresh process cannot.
+            mod_name = "_pkg_nt_specless_module"
+            mod = types.ModuleType(mod_name)
+            record_cls = collections.namedtuple(
+                "PkgSpeclessRecord", ("value", "weight"), module=mod_name
+            )
+            mod.PkgSpeclessRecord = record_cls
+            sys.modules[mod_name] = mod
+            self.addCleanup(sys.modules.pop, mod_name, None)
+
+        ctx = DiskDynamoStore()
+        fn, names = self._save_unnamed_scope_package(
+            ctx, _pkg_nt_local_arg_fn, record_cls, torch.randn(4)
+        )
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        self.assertFalse(self._recorded_unnamed_scope_sources(package))
+        self.assertFalse(names & fn.__globals__.keys())
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(record_cls, torch.randn(4))
 
     def test_install_records_no_source_rooted_at_an_unnamed_scope_key(self):
         # scale is reached through the frame's argument and helper through

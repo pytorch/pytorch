@@ -299,6 +299,9 @@ def _try_is_cow_tensor(value: object) -> bool | object:
 
 class FunctionCodeMetadata(NamedTuple):
     code: types.CodeType
+    # The __name__ of the function's globals: a module's name, or, when
+    # is_namedtuple_new, the "namedtuple_<typename>" name of the private
+    # namespace collections.namedtuple builds __new__ in (no such module).
     globals_module: str
     is_namedtuple_new: bool = False
 
@@ -2832,43 +2835,32 @@ class GuardBuilder(GuardBuilderBase):
         eval_fn=_function_code_matches,
     )
     def FUNCTION_CODE_MATCH(self, guard: Guard, expected: FunctionCodeMetadata) -> None:
-        """A function by its code and globals module, compared by value so the
-        check survives serialization; defaults and cells keep their own guards."""
+        """A function by its code and globals module (for a namedtuple's
+        exec-built __new__, the name and contents of its private namespace),
+        compared by value so the check survives serialization; defaults and
+        cells keep their own guards."""
 
         last_match: list[tuple[types.CodeType, dict[str, object]]] = []
 
-        if expected.is_namedtuple_new:
-
-            def guard_fn(value: object) -> bool:
-                if type(value) is not types.FunctionType:
-                    return False
-                if (
-                    last_match
-                    and value.__code__ is last_match[0][0]
-                    and _namedtuple_new_globals_name(value) == expected.globals_module
-                ):
-                    return True
-                if not _function_code_matches(value, expected):
-                    return False
-                last_match[:] = [(value.__code__, value.__globals__)]
-                return True
-        else:
-
-            def guard_fn(value: object) -> bool:
-                if type(value) is not types.FunctionType:
-                    return False
-                if (
-                    last_match
-                    and value.__code__ is last_match[0][0]
-                    and value.__globals__ is last_match[0][1]
+        def guard_fn(value: object) -> bool:
+            if type(value) is not types.FunctionType:
+                return False
+            if last_match and value.__code__ is last_match[0][0]:
+                if expected.is_namedtuple_new:
+                    # Re-check the contents: an in-place change to the private
+                    # namespace keeps its identity.
+                    if _namedtuple_new_globals_name(value) == expected.globals_module:
+                        return True
+                elif (
+                    value.__globals__ is last_match[0][1]
                     and value.__builtins__ is builtins.__dict__
                 ):
                     return True
-                if not _function_code_matches(value, expected):
-                    return False
-                # Holding both keeps their ids from being reused.
-                last_match[:] = [(value.__code__, value.__globals__)]
-                return True
+            if not _function_code_matches(value, expected):
+                return False
+            # Holding both keeps their ids from being reused.
+            last_match[:] = [(value.__code__, value.__globals__)]
+            return True
 
         code = (
             f"___check_function_code({self.arg_ref(guard)}, "
