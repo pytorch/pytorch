@@ -737,7 +737,8 @@ class TestFullyShardWaitForGradientReads(FSDPTestContinuous):
     @unittest.skipIf(not TEST_CUDA, "Tests CUDA graph capture")
     def test_optimizer_step_capture_with_fsdp_root(self):
         # The optimizer step post hook runs for every optimizer, including a
-        # step captured in a CUDA graph, which it must not break
+        # step captured in a CUDA graph, where its stream waits must not break
+        # the capture
         model = nn.Linear(16, 16, device=device_type)
         fully_shard(model)
         model(torch.randn(4, 16, device=device_type)).sum().backward()

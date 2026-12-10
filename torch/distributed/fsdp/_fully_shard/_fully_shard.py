@@ -923,8 +923,9 @@ class FSDPModule:
             model.wait_for_gradient_reads()
             optim.zero_grad()
 
-        This is a no-op before the first forward and during CUDA graph capture,
-        where it should be called after replaying the graph instead.
+        This is a no-op before the first forward. A wait issued during CUDA
+        graph capture orders nothing at replay, so a loop that replays a
+        captured step should call this after the replay.
 
         Args:
             event (Optional[torch.Event]): Event recorded after the last read

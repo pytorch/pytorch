@@ -213,10 +213,7 @@ class FSDPState(_State):
         return args, kwargs
 
     def _wait_for_gradient_reads(self, event: torch.Event | None) -> None:
-        # Reads captured in a CUDA graph run only at replay
-        if self._is_root is None or (
-            self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-        ):
+        if self._is_root is None:
             return
         streams = {
             stream
