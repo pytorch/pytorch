@@ -49,12 +49,38 @@ def _get_tiling_scores(
     return inductor_meta.get("tiling_scores") or dict.fromkeys(size_hints, 1)
 
 
+# Bytes the leading pointwise dim must span before the reduction block grows.
+_COALESCE_BYTES = 64
+
+
+_TRITON_PTR_ITEMSIZE = {
+    "i1": 1,
+    "i8": 1,
+    "u8": 1,
+    "fp8e4nv": 1,
+    "fp8e5": 1,
+    "fp8e4b15": 1,
+}
+_TRITON_PTR_ITEMSIZE |= {"i16": 2, "fp16": 2, "bf16": 2, "i64": 8, "fp64": 8}
+
+
+def _coalesce_width(triton_meta: dict[str, Any] | None) -> int:
+    """Elements of the narrowest loaded dtype that span _COALESCE_BYTES."""
+    itemsizes = [
+        _TRITON_PTR_ITEMSIZE.get(t[1:], 4)
+        for t in (triton_meta or {}).get("signature", {}).values()
+        if isinstance(t, str) and t.startswith("*")
+    ]
+    return max(_COALESCE_BYTES // min(itemsizes, default=4), 1)
+
+
 def _match_target_block_product(
     size_hints,
     tiling_scores,
     target_block_product,
     min_block_size=1,
     min_red_block: int | None = 4,
+    coalesce_width: int = 32,
 ):
     """
     Distribute block sizes across dimensions according to tiling scores,
@@ -84,13 +110,30 @@ def _match_target_block_product(
         curr_block_product *= size
         relative_scores[dim] = score / total_score
 
-    while curr_block_product < target_block_product and relative_scores:
-        dim, score = max(relative_scores.items(), key=lambda item: item[1])
+    def dim_limit(dim: str) -> int:
+        return min(get_max_block(dim, TRITON_MAX_BLOCK), size_hints[dim])
 
-        if (
-            block_sizes[dim] >= get_max_block(dim, TRITON_MAX_BLOCK)
-            or block_sizes[dim] >= size_hints[dim]
-        ):
+    # Coalescing only needs the best pointwise dim to be about one memory
+    # transaction wide. Past that, prefer growing the reduction block: an
+    # uncoalesced (outer) reduction dim scores 0 but still sets bytes in flight.
+    pointwise_scores = {
+        d: s for d, s in tiling_scores.items() if "r" not in d and s > 0
+    }
+    lead_dim = max(pointwise_scores, key=pointwise_scores.__getitem__, default=None)
+
+    while curr_block_product < target_block_product and relative_scores:
+        growable_red = [
+            d for d in relative_scores if "r" in d and block_sizes[d] < dim_limit(d)
+        ]
+        lead_is_wide = lead_dim is None or block_sizes[lead_dim] >= min(
+            coalesce_width, dim_limit(lead_dim)
+        )
+        if growable_red and lead_is_wide:
+            dim = growable_red[0]
+        else:
+            dim, score = max(relative_scores.items(), key=lambda item: item[1])
+
+        if block_sizes[dim] >= dim_limit(dim):
             del relative_scores[dim]
             continue
 
@@ -113,6 +156,7 @@ def _adapt_config_for_tiling(
     waves_per_eu=None,
     *,
     warp_size: int = 32,
+    coalesce_width: int = 32,
 ) -> Config:
     """
     Create an adapted configuration based on tiling scores,
@@ -126,7 +170,7 @@ def _adapt_config_for_tiling(
         )
     target_block_product = original_x * original_r
     block_sizes = _match_target_block_product(
-        size_hints, tiling_scores, target_block_product
+        size_hints, tiling_scores, target_block_product, coalesce_width=coalesce_width
     )
 
     return triton_config_tiled_reduction(
@@ -289,6 +333,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     register_intensive=register_intensive,
                     waves_per_eu=waves_per_eu,
                     warp_size=warp_size,
+                    coalesce_width=_coalesce_width(triton_meta),
                 )
             else:
                 return triton_config_reduction(
