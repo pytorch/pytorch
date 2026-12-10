@@ -68,6 +68,9 @@ class TestFakeTransport(TransportTestMixin, TestCase):
             second.close()
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 first.write(mem.to_view(), remote)
+            work = first.write(mem.to_view(), remote, async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                work.wait()
 
     def test_storage_offset_and_scalar_tensors(self):
         first, second = self.make_transport_pair()

@@ -57,10 +57,15 @@ def _as_uint8_bytes(tensor: torch.Tensor) -> torch.Tensor:
         )
 
 
-def _completed_work(timeout: float | None) -> _FutureWork:
-    """Return an already-completed ``Work`` handle (e.g. ``_completed_work(5.0).is_completed()`` -> ``True``)."""
+def _completed_work(
+    timeout: float | None, error: BaseException | None = None
+) -> _FutureWork:
+    """Return an already-settled ``Work`` handle (resolved, or failed with ``error``)."""
     future: _ThreadFuture[None] = _ThreadFuture()
-    future.set_result(None)
+    if error is None:
+        future.set_result(None)
+    else:
+        future.set_exception(error)
     return _FutureWork(future, timeout)
 
 
@@ -396,9 +401,10 @@ class FakeTransport(Transport):
             local_buffer._memory._registration.ensure_active()
             if not isinstance(remote_buffer, FakeRemoteBuffer):
                 raise TypeError("remote buffer must be a FakeRemoteBuffer")
+            if remote_buffer.peer_id not in self._peers:
+                raise ValueError(f"not connected to peer {remote_buffer.peer_id!r}")
             if local_buffer.size() > remote_buffer.length:
                 raise ValueError("local view does not fit in remote buffer")
-        self._connected_peer(remote_buffer.peer_id)._remote_slice(remote_buffer)
 
     def _transfer(
         self,
@@ -418,40 +424,45 @@ class FakeTransport(Transport):
         self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
         local_view = cast(FakeMemoryView, local_buffer)
         remote_buf = cast(FakeRemoteBuffer, remote_buffer)
-        peer = self._connected_peer(remote_buf.peer_id)
         size = local_view.size()
         local_reg = local_view._memory._registration
-        locks = (
-            (self._lock,)
-            if peer is self
-            else (self._lock, peer._lock)
-            if id(self) < id(peer)
-            else (peer._lock, self._lock)
-        )
-        with contextlib.ExitStack() as stack:
-            for lock in locks:
-                stack.enter_context(lock)
-            self._ensure_open()
-            local_reg.ensure_active()
-            remote_slice = peer._remote_slice_locked(remote_buf)
-            if size > 0:
-                local_slice = local_reg.byte_view[
-                    local_view._offset : local_view._offset + size
-                ]
-                with torch.inference_mode():
-                    if mutable:
-                        local_slice.copy_(remote_slice[:size])
-                    else:
-                        remote_slice[:size].copy_(local_slice)
-                acc = torch.accelerator.current_accelerator()
-                for dev in {local_slice.device, remote_slice.device}:
-                    if acc is not None and dev.type == acc.type:
-                        event = torch.Event(device=dev)
-                        event.record(torch.accelerator.current_stream(dev))
-                        event.synchronize()
-        if notification is not None:
-            peer._deliver_notification(self._peer_id, notification)
         effective_timeout = self._default_timeout if timeout is None else timeout
+        try:
+            peer = self._connected_peer(remote_buf.peer_id)
+            locks = (
+                (self._lock,)
+                if peer is self
+                else (self._lock, peer._lock)
+                if id(self) < id(peer)
+                else (peer._lock, self._lock)
+            )
+            with contextlib.ExitStack() as stack:
+                for lock in locks:
+                    stack.enter_context(lock)
+                self._ensure_open()
+                local_reg.ensure_active()
+                remote_slice = peer._remote_slice_locked(remote_buf)
+                if size > 0:
+                    local_slice = local_reg.byte_view[
+                        local_view._offset : local_view._offset + size
+                    ]
+                    with torch.inference_mode():
+                        if mutable:
+                            local_slice.copy_(remote_slice[:size])
+                        else:
+                            remote_slice[:size].copy_(local_slice)
+                    acc = torch.accelerator.current_accelerator()
+                    for dev in {local_slice.device, remote_slice.device}:
+                        if acc is not None and dev.type == acc.type:
+                            event = torch.Event(device=dev)
+                            event.record(torch.accelerator.current_stream(dev))
+                            event.synchronize()
+            if notification is not None:
+                peer._deliver_notification(self._peer_id, notification)
+        except Exception as exc:
+            if async_op:
+                return _completed_work(effective_timeout, exc)
+            raise
         return _completed_work(effective_timeout) if async_op else 0
 
     def write(
