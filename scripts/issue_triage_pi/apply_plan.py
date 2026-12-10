@@ -71,12 +71,16 @@ STORAGE_HOSTS = (
 
 
 def gh_api(args: list[str], *, read: bool = False, retry: bool = True) -> str:
-    r"""Run a GitHub API request and return its output.
+    """Run a GitHub API request and return its output.
 
-    ``read=True`` forces a GET and uses the App token when available;
-    otherwise the workflow token is used. ``retry=False`` makes one attempt;
-    use it for writes derived from a mutable snapshot to avoid replaying them
-    against stale data.
+    ``read=True`` forces a GET and uses ``TRIAGE_READ_GH_TOKEN`` if non-empty.
+    Otherwise, use the inherited ``GH_TOKEN``. Always remove
+    ``TRIAGE_READ_GH_TOKEN`` from the subprocess environment so writes cannot
+    access the App token.
+
+    ``retry=False`` makes one attempt instead of three. Use it for optional
+    reads that should fail fast and for writes that must not be replayed
+    against a stale snapshot.
     """
     env = os.environ.copy()
     read_token = env.pop("TRIAGE_READ_GH_TOKEN", "")
