@@ -1684,6 +1684,43 @@ else:
             )
 
     @onlyAccelerator
+    def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):
+        """The int64 version of a dual kernel is not compiled with the graph's other
+        kernels but by its first launch, so a graph whose sizes stay within int32
+        never compiles it."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        compiled_kernels = []
+        precompile = CachingAutotuner.precompile
+
+        def recording_precompile(self, warm_cache_only=False, *args, **kwargs):
+            if not warm_cache_only:
+                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
+            return precompile(self, warm_cache_only, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        compiled = torch.compile(fn, dynamic=True)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                CachingAutotuner, "precompile", recording_precompile
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            self.assertIn("'compile_on_first_launch': True", code)
+            self.assertTrue(any("_i32_" in name for name in compiled_kernels))
+            self.assertFalse(any("_i64_" in name for name in compiled_kernels))
+            # Past the lowered int32 limit: the int64 version is compiled and runs.
+            y = torch.randn(256, 512, device=device)
+            self._assert_dual_launch(compiled, fn, (y,), y.numel())
+            self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+
+    @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
         """dual_index_dtype_kernels with triton.multi_kernel: each side of the
         int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),

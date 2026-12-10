@@ -2540,6 +2540,14 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         # tlparse show which version ran.
         self.dual_index_dtype_version: str | None = None
 
+    @property
+    def compile_on_first_launch(self) -> bool:
+        """Whether the Triton backend compiles this kernel on its first launch rather
+        than with the rest of the graph's kernels. True for the int64 version of a
+        dual kernel: it only runs once a size passes int32, which most graphs never
+        see, so compiling it up front would only add compile time."""
+        return self.dual_index_dtype_version == "i64"
+
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:
         prior = self.current_node
