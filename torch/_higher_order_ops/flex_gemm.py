@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import dataclasses
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from functools import partial
@@ -49,6 +50,33 @@ FLEX_GEMM_OP_ALIASES = {
     torch._grouped_mm: torch.ops.aten._grouped_mm.default,
 }
 _SUPPORTED_BACKENDS = {"AUTO", "NVGEMM", "QUACK", "TRITON"}
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def resolve_flex_gemm_auto_backend(
+    body_gemm_op: torch._ops.OpOverload,
+    mat1_device: torch.device | None,
+) -> str:
+    """Resolve ``backend="AUTO"`` from the target GEMM op and operand device."""
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
+        return "QUACK"
+    if (
+        body_gemm_op not in FLEX_GEMM_OP_SPECS
+        or mat1_device is None
+        or _is_windows()
+        or torch.version.hip is not None
+        or mat1_device.type != "cuda"
+        or not torch.cuda.is_available()
+    ):
+        return "TRITON"
+    try:
+        major = torch.cuda.get_device_capability(mat1_device)[0]
+    except AssertionError:
+        return "TRITON"
+    return "QUACK" if major >= 9 else "TRITON"
 
 
 _SUPPORTED_FLEX_GEMM_OP_NAMES = "/".join(
@@ -120,7 +148,7 @@ def flex_gemm_body_decomposition_table(
 ) -> dict[torch._ops.OpOverload, Callable[..., Any]] | None:
     """Override composite body decompositions enabled by QUACK fast math."""
     if (
-        kernel_options.get("backend") not in ("AUTO", "QUACK")
+        kernel_options.get("backend") != "QUACK"
         or kernel_options.get("fast_math") is not True
     ):
         return None
@@ -710,16 +738,34 @@ def flex_gemm_proxy_torch_dispatch_mode(
         def tracing_body_fn(*flat_body_args):
             return body_fn(*flat_body_args)
 
+        body_gemm_op = flex_gemm_body_gemm_op(gemm_op, kwargs)
+        backend = kernel_options.get("backend", "TRITON")
+        if backend == "AUTO":
+            spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
+            mat1 = (
+                flat_args[spec.mat1_index]
+                if spec is not None and spec.mat1_index < len(flat_args)
+                else None
+            )
+            mat1_device = mat1.device if isinstance(mat1, torch.Tensor) else None
+            effective_backend = resolve_flex_gemm_auto_backend(
+                body_gemm_op, mat1_device
+            )
+        else:
+            effective_backend = backend
+        effective_options = (
+            kernel_options
+            if effective_backend == backend
+            else {**kernel_options, "backend": effective_backend}
+        )
         body_graph = reenter_make_fx(
             tracing_body_fn,
             subgraph_decomp_table=flex_gemm_body_decomposition_table(
-                kernel_options, proxy_mode.decomposition_table
+                effective_options, proxy_mode.decomposition_table
             ),
         )(*flat_args)
-        if kernel_options.get("backend") in ("AUTO", "QUACK"):
-            apply_flex_gemm_body_graph_passes(
-                body_graph, flex_gemm_body_gemm_op(gemm_op, kwargs)
-            )
+        if effective_backend == "QUACK":
+            apply_flex_gemm_body_graph_passes(body_graph, body_gemm_op)
         _, body_graph_name = unique_graph_id(proxy_mode, prefix="flex_gemm_body_graph")
         proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
         proxy_args = pytree.tree_map(

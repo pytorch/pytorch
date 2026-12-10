@@ -11709,7 +11709,7 @@ class TestFlexGemmPublicAPI(TestCase):
         self.assertEqual(empty_opts, {})
 
     def test_default_backend_selection(self):
-        from torch._inductor import ir
+        flex_gemm_hop_mod = importlib.import_module("torch._higher_order_ops.flex_gemm")
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         # Public wrappers default backend to AUTO without querying CUDA
@@ -11742,16 +11742,8 @@ class TestFlexGemmPublicAPI(TestCase):
                     {"backend": "AUTO", "config": {"tile_m": 128}},
                 )
 
-        def make_box(dev: str) -> ir.TensorBox:
-            return ir.TensorBox.create(
-                ir.Buffer(
-                    name="a",
-                    layout=ir.FixedLayout(torch.device(dev), torch.bfloat16, [8, 16]),
-                )
-            )
-
-        # Lowering resolves AUTO to QUACK on non-Windows Hopper+ NVIDIA CUDA
-        # (and unconditionally for _scaled_mm_v2), and TRITON otherwise.
+        # AUTO resolves to QUACK on non-Windows Hopper+ NVIDIA CUDA (and
+        # unconditionally for _scaled_mm_v2), and TRITON otherwise.
         for op, dev, win, avail, hip, cap, expected in (
             (torch.ops.aten.mm.default, "cpu", False, True, None, (9, 0), "TRITON"),
             (torch.ops.aten.mm.default, "cuda", False, False, None, None, "TRITON"),
@@ -11785,19 +11777,46 @@ class TestFlexGemmPublicAPI(TestCase):
                     else {"return_value": cap}
                 )
                 with (
-                    mock.patch.object(lowering, "is_windows", return_value=win),
+                    mock.patch.object(
+                        flex_gemm_hop_mod, "_is_windows", return_value=win
+                    ),
                     mock.patch.object(torch.cuda, "is_available", return_value=avail),
                     mock.patch.object(torch.version, "hip", hip),
                     mock.patch.object(
                         torch.cuda, "get_device_capability", **cap_kwargs
                     ) as cap_mock,
                 ):
-                    resolved = lowering._resolve_auto_flex_gemm_backend(
-                        op, (make_box(dev),)
+                    resolved = flex_gemm_hop_mod.resolve_flex_gemm_auto_backend(
+                        op, torch.device(dev)
                     )
                     self.assertEqual(resolved, expected)
                     if not avail or dev == "cpu":
                         cap_mock.assert_not_called()
+
+        # When AUTO resolves to TRITON (e.g. CPU), QUACK-only fast_math
+        # decompositions must not rewrite exact GELU into tanh GELU.
+        torch._dynamo.reset()
+        ca = torch.randn(16, 16, dtype=torch.float32)
+        cb = torch.randn(16, 16, dtype=torch.float32)
+        auto_out = torch.compile(
+            lambda x, y: F.flex_mm(
+                x, y, epilogue_fn=F.gelu, kernel_options={"fast_math": True}
+            ),
+            backend="inductor",
+            fullgraph=True,
+        )(ca, cb)
+        triton_out = torch.compile(
+            lambda x, y: F.flex_mm(
+                x,
+                y,
+                epilogue_fn=F.gelu,
+                kernel_options={"backend": "TRITON", "fast_math": True},
+            ),
+            backend="inductor",
+            fullgraph=True,
+        )(ca, cb)
+        self.assertEqual(auto_out, F.gelu(torch.mm(ca, cb)), rtol=1e-5, atol=1e-5)
+        self.assertEqual(auto_out, triton_out, rtol=1e-5, atol=1e-5)
 
     def test_quack_unavailable_and_windows_errors(self):
         a = torch.randn(32, 32, dtype=torch.bfloat16)
