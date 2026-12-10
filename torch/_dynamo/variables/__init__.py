@@ -81,11 +81,11 @@ from .descriptors import (
     WrapperDescriptorVariable,
 )
 from .dicts import (
+    BaseDictViewVariable,
     ConstDictVariable,
     DictItemsVariable,
     DictKeysVariable,
     DictValuesVariable,
-    DictViewVariable,
     DunderDictVariable,
     FrozenDictVariable,
     MappingProxyVariable,
@@ -250,6 +250,7 @@ __all__ = [
     "AutogradFunctionContextVariable",
     "AutogradFunctionVariable",
     "BackwardHookVariable",
+    "BaseDictViewVariable",
     "BaseListVariable",
     "TypeVariable",
     "IntBuiltinVariable",

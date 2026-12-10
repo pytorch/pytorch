@@ -149,7 +149,14 @@ def _infer_reduction_dims(
     if dims_arg is None:
         return None
     dims = cast(list[int], as_list(dims_arg))
-    if not dims and op.namespace != "prims" and op not in NON_LINEAR_BOOL_REDUCTION_OPS:
+    if not dims and op not in NON_LINEAR_BOOL_REDUCTION_OPS:
+        if op.namespace == "prims" and ndim > 0:
+            # Using meta functions to deduce semantic of empty dims:
+            # sum,amax,amin,var - reduce all dims
+            # prod - none
+            inp = torch.empty((1,) * ndim, device="meta")
+            if op(inp, []).ndim == ndim:
+                return dims
         return None
     dims = cast(list[int], normalize_dims(dims, ndim))
     if ndim == 0 and dims_arg in ([0], [-1]):
@@ -744,12 +751,17 @@ def _argmax_argmin_full_mesh_strategy_filter(
     """
     Filter strategies to match the custom nonlinear-redux handler.
 
-    argminmax_handler computes from the runtime DTensor placements instead of
-    applying the normal redistribute_schema. It only materializes Partial inputs
-    and reduction-dim shards to Replicate, so sharding propagation must not pick
-    a target input spec that would require retargeting those placements to a
-    non-reduction shard.
+    The handler follows the target input layout on non-reduction dims and
+    materializes Partial inputs. On nonempty, backed reduction Shards it gathers
+    local extrema and indices into Replicate instead of gathering the full input,
+    so those mesh dims must not be retargeted to a non-reduction shard. Empty or
+    unbacked reduction shards and _StridedShard use full-input redistribution.
     """
+    if op_schema.op not in ARGMAX_ARGMIN_OPS:
+        # The handler is only registered for the default overloads, so e.g.
+        # argmax.out takes the normal redistribute path.
+        return True
+
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
     if not isinstance(input_strategy, OpStrategy):
@@ -1019,7 +1031,9 @@ def _get_norm_reduction_op(norm_type: int | float | str) -> ReductionOpType:
 
 
 def _dim_keepdim_from_schema(
-    op: torch._ops.OpOverload, args_schema: tuple[Any, ...]
+    op: torch._ops.OpOverload,
+    args_schema: tuple[Any, ...],
+    kwargs_schema: dict[str, Any],
 ) -> tuple[Any, bool]:
     """Read dim and keepdim from the positions op's schema gives them.
 
@@ -1027,8 +1041,8 @@ def _dim_keepdim_from_schema(
     their schema is (self, ord, dtype), so a positional read would take dtype for dim.
     """
     names = [arg.name for arg in op._schema.arguments]
-    dim = None
-    keepdim = False
+    dim = kwargs_schema.get("dim")
+    keepdim = kwargs_schema.get("keepdim", False)
     if "dim" in names and len(args_schema) > names.index("dim"):
         dim = args_schema[names.index("dim")]
     if "keepdim" in names and len(args_schema) > names.index("keepdim"):
@@ -1062,7 +1076,7 @@ def vector_norm_single_dim_strategy(
     norm_type = args_schema[1] if len(args_schema) > 1 else 2
     if not isinstance(norm_type, (int, float, str)):
         raise AssertionError(f"Expected int, float, or str, got {type(norm_type)}")
-    dim, keepdim = _dim_keepdim_from_schema(op, args_schema)
+    dim, keepdim = _dim_keepdim_from_schema(op, args_schema, kwargs_schema)
     dims = _infer_reduction_dims(dim, ndim, op)
 
     return _reduction_single_dim_strategy(
@@ -1099,7 +1113,7 @@ def powsum_single_dim_strategy(
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
 
-    dim, keepdim = _dim_keepdim_from_schema(op, args_schema)
+    dim, keepdim = _dim_keepdim_from_schema(op, args_schema, kwargs_schema)
     dims = _infer_reduction_dims(dim, ndim, op)
 
     strategies = _reduction_single_dim_strategy(
@@ -1224,7 +1238,7 @@ def _pool_full_mesh_strategy_filter(
     decision: fractional pooling's ``_random_samples`` is 3-D either way.
     Upsampling inputs, which are not in POOL_SPATIAL_RANK, are always batched.
     """
-    spatial_rank = POOL_SPATIAL_RANK.get(op_schema.op)
+    spatial_rank = POOL_SPATIAL_RANK.get(op_schema.op.overloadpacket.default)
     unbatched = spatial_rank is not None and input_specs[0].ndim == spatial_rank + 1
     first = 0 if unbatched else 1
     return not any(has_empty_shard(s, range(first, s.ndim)) for s in input_specs)
@@ -1493,8 +1507,6 @@ def nll_loss_backward_single_dim_strategy(
     return strategies
 
 
-# Overloads are listed explicitly: autogen-derived .out strategies would drop the
-# full-mesh filter below (autogen's _clone_strategy_info doesn't copy it).
 _POINTWISE_LOSS_OPS = [
     aten.binary_cross_entropy.default,
     aten.binary_cross_entropy.out,
@@ -1903,12 +1915,12 @@ def logsumexp_single_dim_strategy(
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
 
-    dims = _infer_reduction_dims(args_schema[1], ndim, op)
-    keep_dim = cast(bool, kwargs_schema.get("keepdim", False))
+    dim, keepdim = _dim_keepdim_from_schema(op, args_schema, kwargs_schema)
+    dims = _infer_reduction_dims(dim, ndim, op)
     return _reduction_single_dim_strategy(
         args_schema,
         reduction_dims=dims,
-        keep_dim=keep_dim,
+        keep_dim=keepdim,
         reduction_linear=False,
         reduction_op="sum",
     )
@@ -2248,7 +2260,7 @@ def _pixel_shuffle_input_granularity(
     op: torch._ops.OpOverload, factor: int
 ) -> list[int]:
     """Per-rank block size each of (C, H, W) must be a multiple of for the local op."""
-    if op == aten.pixel_shuffle.default:
+    if op.overloadpacket == aten.pixel_shuffle:
         return [factor * factor, 1, 1]
     return [1, factor, factor]
 

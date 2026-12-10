@@ -1129,7 +1129,33 @@ Tensor logsumexp_backward(
     grad = unsqueeze_multiple(grad, dim, self.dim());
     result = unsqueeze_multiple(result, dim, self.dim());
   }
-  return grad * (self - result).exp().conj();
+  // The gradient is grad * softmax(self). exp(self - result) is softmax(self)
+  // only if result is exact; rounding result scales every entry of a slice by
+  // the same factor, which is far from 1 when |result| is large. A slice whose
+  // result is not finite gets 0 if every input is finite (the forward
+  // overflowed) and NaN otherwise.
+  //
+  // softmax is fused over the last dim. Its backward has no legacy vmap
+  // batching rule, so when this gradient will itself be differentiated,
+  // normalize exp(self - result) by its sum instead. On CPU the softmax kernel
+  // is slower than that formula for rows narrower than about 64 elements in
+  // float32 and 128 in other dtypes.
+  const int64_t min_cpu_softmax_width =
+      self.scalar_type() == at::kFloat ? 64 : 128;
+  if (!at::GradMode::is_enabled() && self.dim() > 0 && dim.size() == 1 &&
+      at::maybe_wrap_dim(dim[0], self.dim()) == self.dim() - 1 &&
+      !self.is_complex() && !at::isTensorSubclassLike(self) &&
+      (!self.is_cpu() || self.sym_size(-1) >= min_cpu_softmax_width)) {
+    return at::_softmax(self, self.dim() - 1, /*half_to_float=*/false) *
+        (grad * result.isfinite());
+  }
+  // The sum is 0 when the forward overflowed or every exponential underflowed,
+  // and adding 1 keeps those gradients 0. It is NaN for the other non-finite
+  // results. The sum can be well below 1, so normalize before multiplying by
+  // grad, or grad / sums can overflow in float16.
+  auto exps = (self - result).exp();
+  auto sums = exps.sum(dim, /*keepdim=*/true);
+  return grad * (exps / (sums + (sums == 0))).conj();
 }
 
 Tensor logcumsumexp_backward(

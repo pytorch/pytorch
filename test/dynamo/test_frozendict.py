@@ -734,12 +734,18 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
-    @parametrize("instance", [False, True])
-    def test_new_diagnostic_tracks_type_rename(self, instance):
+    @parametrize("kind", ["instance", "class", "constant_class"])
+    def test_new_diagnostic_tracks_type_rename(self, kind):
         class Other:
             pass
 
+        @torch.compiler.assume_constant_result
+        def get_cls():
+            return Other
+
         def fn(x, receiver, cls, rename):
+            if kind == "constant_class":
+                receiver = get_cls()
             if rename:
                 cls.__name__ = "DuringCall"
             try:
@@ -749,7 +755,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return x - 1, None
 
         x = torch.ones(1)
-        receiver = Other() if instance else Other
+        receiver = Other() if kind == "instance" else Other
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         for name, rename in (("Before", False), ("After", False), ("Before", True)):
             Other.__name__ = name

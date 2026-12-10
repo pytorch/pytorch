@@ -21,13 +21,20 @@ from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
 from .. import graph_break_hints, variables
 from ..exc import raise_observed_exception, unimplemented
-from ..guards import GuardBuilder, install_builtin_method_guard, install_guard
+from ..guards import (
+    _method_identity_guards_filtered,
+    GuardBuilder,
+    install_builtin_method_guard,
+    install_guard,
+)
 from ..source import (
     AttrSource,
+    CallFunctionNoArgsSource,
     ConstDictKeySource,
     GetItemSource,
     is_from_optimizer_source,
     is_from_skip_guard_source,
+    NonSerializableSetGetItemSource,
     Source,
     TypeSource,
 )
@@ -530,6 +537,7 @@ class HashableTracker:
         vt: VariableTracker,
         *,
         _pure_tuples: dict[int, tuple[object, "HashableTracker"]] | None = None,
+        _inside_cached_key: bool = False,
         _literal_key: tuple[tuple[object, ...], int] | None = None,
     ) -> None:
         if _literal_key is not None:
@@ -643,7 +651,9 @@ class HashableTracker:
             kind = vt.python_type()
         except NotImplementedError:
             kind = None
-        if isinstance(vt, variables.UserDefinedTupleVariable):
+        if not _inside_cached_key and isinstance(
+            vt, variables.UserDefinedTupleVariable
+        ):
             if (pending := vt.hash_pending_slot(tx)) is not None:
                 self.has_custom_equality = True
                 self._hash, self._hash_is_identity = pending
@@ -672,30 +682,26 @@ class HashableTracker:
         ):
             if tuple_storage:
                 tup = cast(variables.TupleVariable, vt)
-                if sys.version_info >= (3, 14) and tup.source is not None:
-                    # Each nested exact tuple checks its own children. Expanding lazy tuple
-                    # subtrees here would defeat sharing before the key tracker sees them.
-                    tup.check_hash_cache(
-                        [
-                            item
-                            for item in tup.items
-                            if not (
-                                isinstance(item, variables.LazyVariableTracker)
-                                and not item.is_realized()
-                                and item.peek_type() is tuple
-                            )
-                        ]
-                    )
+                stored_hash = None
+                if (
+                    sys.version_info >= (3, 14)
+                    and tup.source
+                    and not _inside_cached_key
+                ):
+                    stored_hash = self._sourced_tuple_hash(tx, tup, tup.source)
                 items = tup.cached_key_items
                 if items is None:
-                    if _pure_tuples is None:
+                    if _pure_tuples is None or stored_hash is not None:
                         _pure_tuples = {}
+                    cached = _inside_cached_key or stored_hash is not None
                     items = [
-                        self._tuple_child(item, _pure_tuples) for item in tup.items
+                        self._tuple_child(item, _pure_tuples, cached)
+                        for item in tup.items
                     ]
                     if (
                         sys.version_info >= (3, 14)
                         and tup.source is None
+                        and not _inside_cached_key
                         and type(tup) is variables.TupleVariable
                     ):
                         tup.cached_key_items = items
@@ -703,7 +709,14 @@ class HashableTracker:
                     item._literal_value is not None for item in items
                 ):
                     self._literal_value = tuple(item._literal_value for item in items)
-                self._hash = hash(tuple(RawHash(item._hash) for item in items))
+                self._hash = (
+                    stored_hash
+                    if stored_hash is not None
+                    else hash(tuple(RawHash(item._hash) for item in items))
+                )
+                if _inside_cached_key or stored_hash is not None:
+                    # A shared subtree carries the same comparison guards through each alias.
+                    items = list({id(item): item for item in items}.values())
             else:
                 items = list(cast(variables.FrozensetVariable, vt).items)
                 self._hash = hash(frozenset(RawHash(item._hash) for item in items))
@@ -737,7 +750,11 @@ class HashableTracker:
             and not any(kind is builtin for builtin in (tuple, frozenset, torch.Size))
         ):
             self.has_custom_equality = True
-        self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
+        if _inside_cached_key:
+            # Only equality and method-receiver metadata are needed under a cached hash.
+            self._hash, self._hash_is_identity = 0, False
+        else:
+            self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
 
     def is_guarded_literal_tuple(self) -> bool:
         # A lazy dictionary key can carry a literal hash before its children are guarded.
@@ -746,8 +763,46 @@ class HashableTracker:
         )
 
     @staticmethod
+    def _sourced_tuple_hash(
+        tx: "InstructionTranslatorBase", tup: "variables.TupleVariable", source: Source
+    ) -> int | None:
+        value = tup.original_tuple
+        if (
+            type(tup) is variables.TupleVariable
+            and (
+                isinstance(source, ConstDictKeySource)
+                or isinstance(source, NonSerializableSetGetItemSource)
+                and source.from_set_storage
+            )
+            and value is not None
+            and variables.FrozenDictVariable._has_unsafe_hash(value)
+            and not _method_identity_guards_filtered(tx)
+        ):
+            # Dict or set insertion cached this hash. Pickle can rebuild the tuple
+            # after its children's hashes change, so only use this guard in-process.
+            getter = CallFunctionNoArgsSource(AttrSource(source, "__hash__"))
+            install_guard(getter.make_guard(GuardBuilder.EQUALS_MATCH))
+            return hash(value)
+        # Each nested exact tuple checks its own children. Expanding lazy tuple
+        # subtrees here would defeat sharing before the key tracker sees them.
+        tup.check_hash_cache(
+            [
+                item
+                for item in tup.items
+                if not (
+                    isinstance(item, variables.LazyVariableTracker)
+                    and not item.is_realized()
+                    and item.peek_type() is tuple
+                )
+            ]
+        )
+        return None
+
+    @staticmethod
     def _tuple_child(
-        item: VariableTracker, memo: dict[int, tuple[object, "HashableTracker"]]
+        item: VariableTracker,
+        memo: dict[int, tuple[object, "HashableTracker"]],
+        inside_cached_key: bool,
     ) -> "HashableTracker":
         from ..guards import make_dupe_guard
 
@@ -773,8 +828,12 @@ class HashableTracker:
                 if guard := make_dupe_guard(source, key.vt.source):
                     install_guard(source.make_guard(guard))
                     return key
-        key = HashableTracker(item, _pure_tuples=memo)
-        if key.is_guarded_literal_tuple():
+        key = HashableTracker(
+            item, _pure_tuples=memo, _inside_cached_key=inside_cached_key
+        )
+        if key.is_guarded_literal_tuple() or (
+            inside_cached_key and type(key.vt) is variables.TupleVariable
+        ):
             memo[id(token)] = (token, key)
         return key
 
@@ -885,6 +944,13 @@ class HashableTracker:
         # odictiter hashes the key again to find its node. Calls made by
         # user callbacks have their own dictionary lookup semantics.
         with ordered_key_iteration(None):
+            if isinstance(key, variables.FrozenDataClassVariable):
+                from ..symbolic_convert import InstructionTranslator
+
+                # Trace the actual hash, including a user-supplied or exec-generated implementation.
+                return variables.UserDefinedObjectVariable.tp_hash_impl(
+                    key, InstructionTranslator.current_tx()
+                )[0]
             # CPython 3.14+ caches the tuple's first successful hash.
             if sys.version_info >= (3, 14) and isinstance(key, variables.TupleVariable):
                 if (
