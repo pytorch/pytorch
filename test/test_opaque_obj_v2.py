@@ -458,6 +458,11 @@ class TensorWithCounter(torch.Tensor):
         return self._counter
 
 
+class Shift(enum.Enum):
+    UP = 1
+    DOWN = -1
+
+
 class TestOpaqueObject(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -3914,6 +3919,50 @@ class GraphModule(torch.nn.Module):
         return (add_color_default,)
 """,
         )
+
+    def test_enum_subclass_in_library_define(self):
+        # https://github.com/pytorch/pytorch/issues/183957
+        shift_name = f"{Shift.__module__}.Shift"
+        self.lib.define(f"shift(Tensor x, {shift_name} s) -> Tensor")
+        self.lib.impl("shift", lambda x, s: x + s.value, "CompositeExplicitAutograd")
+        self.lib._register_fake("shift", lambda x, s: torch.empty_like(x))
+        # Parsed as its registered base, enum.Enum; Shift itself isn't registered.
+        self.assertNotIn(Shift, _OPAQUE_TYPES)
+
+        def fn(x):
+            return torch.ops._TestOpaqueObject.shift(x, Shift.DOWN)
+
+        x = torch.zeros(3)
+        self.assertEqual(fn(x), x - 1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), x - 1)
+
+        # Names inside string defaults are left alone.
+        self.lib.define(f'tag(Tensor x, str t="{shift_name}") -> Tensor')
+        tag_schema = torch.ops._TestOpaqueObject.tag.default._schema
+        self.assertEqual(tag_schema.arguments[1].default_value, shift_name)
+
+        # Dotted names of classes that aren't opaque types are still rejected.
+        with self.assertRaisesRegex(RuntimeError, "unknown type specifier"):
+            self.lib.define(f"bad(Tensor x, {__name__}.TestOpaqueObject s) -> Tensor")
+
+        # So are dotted names of objects that aren't classes, even unhashable ones.
+        from unittest.mock import patch
+
+        with patch(f"{__name__}.shifts", {Shift.UP}, create=True):
+            with self.assertRaisesRegex(RuntimeError, "unknown type specifier"):
+                self.lib.define(f"bad2(Tensor x, {__name__}.shifts s) -> Tensor")
+
+    def test_enum_subclass_in_custom_op_schema(self):
+        @torch.library.custom_op(
+            "_TestOpaqueObject::shift_op",
+            mutates_args=(),
+            schema=f"(Tensor x, {Shift.__module__}.Shift s) -> Tensor",
+        )
+        def shift_op(x, s):
+            return x + s.value
+
+        x = torch.zeros(3)
+        self.assertEqual(shift_op(x, Shift.DOWN), x - 1)
 
     def test_subclass_parametrization_with_opaque_attrs(self):
         """unwrap_tensor_subclass_parameters should handle non-tensor attrs."""
