@@ -1,15 +1,12 @@
 #include <vector>
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/ATen_fwd.h>
-#include <ATen/core/interned_strings.h>
-#include <ATen/native/ConvUtils.h>
 #include <ATen/native/mkldnn/xpu/Conv.h>
 #include <ATen/native/mkldnn/xpu/FusionUtils.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
 #include <ATen/native/utils/ParamUtils.h>
-#include <ATen/ops/full.h>
-#include <ATen/ops/neg.h>
-#include <c10/core/Scalar.h>
+#include <ATen/ops/empty.h>
 #include <c10/util/Exception.h>
 #include <torch/library.h>
 #include <optional>
@@ -331,10 +328,15 @@ Tensor _convolution_out(
   weight = make_contiguous_and_aligned(weight, mfmt);
   check_shape_forward(input, weight, bias, params);
 
+  // a caller-supplied output is described to oneDNN by its own strides and
+  // written in place; callers must ensure it does not overlap the inputs
   Tensor output;
+  if (output_r.defined()) {
+    output = ndim == 3 ? view4d(output_r) : output_r;
+  }
   if (transposed_) {
     // create output and propagate memory format
-    if (!output_r.defined()) {
+    if (!output.defined()) {
       auto dst_tz = deconv_dst_size(
           input.sizes(),
           weight.sizes(),
@@ -344,8 +346,6 @@ Tensor _convolution_out(
           params.output_padding,
           params.groups);
       output = at::empty(dst_tz, input.options(), mfmt);
-    } else {
-      output = output_r;
     }
 
     onednn::deconvolution(
@@ -378,7 +378,7 @@ Tensor _convolution_out(
     }
 
     // create output and propagate memory format
-    if (!output_r.defined()) {
+    if (!output.defined()) {
       auto dst_tz = conv_dst_size(
           input.ndimension(),
           input.sizes(),
@@ -388,8 +388,6 @@ Tensor _convolution_out(
           params.stride,
           params.dilation);
       output = at::empty(dst_tz, input.options(), mfmt);
-    } else {
-      output = output_r;
     }
     onednn::convolution(
         output,
@@ -404,13 +402,8 @@ Tensor _convolution_out(
         attr);
   }
 
-  if (ndim == 3) {
-    output = view3d(output);
-  }
-  if (output_r.defined() && !output_r.is_same(output)) {
-    output_r.copy_(output);
-  } else {
-    output_r = output;
+  if (!output_r.defined()) {
+    output_r = ndim == 3 ? view3d(output) : output;
   }
   return output_r;
 }
@@ -493,8 +486,6 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable(
       "so far only support float, bfloat16, half and double convolution backward in XPU backend, your data type is ",
       grad_output.scalar_type());
 
-  bool is_channels_last_suggested = use_channels_last_for_conv(input, weight);
-
   Tensor grad_output_, input_, weight_;
   IntArrayRef stride_, padding_, dilation_, output_padding_;
   bool transposed_ = false;
@@ -528,6 +519,8 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable(
     output_padding_ = output_padding;
     groups_ = groups;
   }
+
+  bool is_channels_last_suggested = use_channels_last_for_conv(input_, weight_);
 
   // ensure the tensors are contiguous
   auto mfmt = is_channels_last_suggested
@@ -709,7 +702,13 @@ Tensor& convolution_pointwise_binary_(
     torch::List<std::optional<at::Scalar>> unary_scalars,
     std::optional<std::string_view> unary_algorithm) {
   c10::DeviceGuard device_guard(input_t.device());
+  at::assert_no_internal_overlap(other_t);
+  at::assert_no_overlap(other_t, input_t);
+  at::assert_no_overlap(other_t, weight_t);
   Tensor bias = bias_opt.has_value() ? bias_opt.value() : at::Tensor();
+  if (bias.defined()) {
+    at::assert_no_overlap(other_t, bias);
+  }
   // Step1: Construct binary attr
   Attr attr;
   attr = construct_binary_attr(attr, binary_attr, other_t);

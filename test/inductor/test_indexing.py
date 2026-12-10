@@ -17,6 +17,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.sizevars import (
+    join_dimensions,
     simplify_index_in_vec_range,
     SizeVarAllocator,
     stride_at_vec_range,
@@ -27,6 +28,7 @@ from torch._inductor.utils import (
     run_and_get_kernels,
     run_and_get_triton_code,
 )
+from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -63,6 +65,7 @@ DENSE_X_INDEX_LOAD = r"tl\.load\([^\n]*tl\.broadcast_to\(x\d+, \[XBLOCK, R0_BLOC
 REDUCTION_DEPENDENT_LOAD = r"tl\.load\([^\n]*r0_"
 
 
+@instantiate_parametrized_tests
 class TestIndexingSimplification(InductorTestCase):
     def test_simplify_index_in_vec_range(self):
         i = sympy.Symbol("i", integer=True, nonnegative=True)
@@ -92,6 +95,31 @@ class TestIndexingSimplification(InductorTestCase):
         self.assertIsNotNone(result)
         result2 = stride_at_vec_range(index, i, 16)
         self.assertIsNotNone(result2)
+
+    def test_simplify_index_in_vec_range_skips_full_simplify(self):
+        """Regression test for https://github.com/pytorch/pytorch/issues/133734"""
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        s1 = sympy.Symbol("s1", integer=True, positive=True)
+        base = 2 * s0 + 3 * s1
+        deep_expr = base
+        for k in range(1, 5):
+            deep_expr = FloorDiv((k + 3) * deep_expr * (base + k), k + 5)
+
+        index = deep_expr + ModularIndexing(i, 1, 16)
+        expected = deep_expr + i + sympy.Symbol("i_mod_c0")
+        original_simplify = sympy.simplify
+
+        def fail_simplify(expr):
+            raise AssertionError(f"unexpected sympy.simplify({expr})")
+
+        simplify_index_in_vec_range.cache_clear()
+        try:
+            sympy.simplify = fail_simplify
+            self.assertEqual(simplify_index_in_vec_range(index, i, 16), expected)
+        finally:
+            sympy.simplify = original_simplify
+            simplify_index_in_vec_range.cache_clear()
 
     def test_analyze_lane_contiguity(self):
         sizevars = SizeVarAllocator()
@@ -397,6 +425,17 @@ class TestIndexingSimplification(InductorTestCase):
         self.assertEqual(simplified, FloorDiv(i0, 3))
         self.assertEqual(expr6.subs({i0: 39485}), simplified.subs({i0: 39485}))
 
+        # terms without ModularIndexing or FloorDiv are left alone
+        expr7 = expr1 + 7 * i1 + 3
+        self.assertEqual(
+            join_dimensions(expr7), ModularIndexing(i0, 1, 128) + 7 * i1 + 3
+        )
+
+        # the FloorDiv pattern can simplify away: FloorDiv(64 * i0, 64) is i0, so
+        # the matching term has no FloorDiv
+        expr8 = ModularIndexing(64 * i0, 1, 64, evaluate=False) + 64 * i0
+        self.assertEqual(join_dimensions(expr8), 64 * i0)
+
     def test_modular_indexing_pairs_merged(self):
         sizevars = SizeVarAllocator()
         x = sympy.Symbol("x", integer=True, positive=True)
@@ -421,6 +460,64 @@ class TestIndexingSimplification(InductorTestCase):
         actual = sizevars.combine_modular_indexing_pairs(expr2)
         self.assertEqual(expr2, actual)
         self.assertNotEqual(ModularIndexing(x, 1, b), actual)
+
+    def test_modular_indexing_symbolic_whole_period(self):
+        w = sympy.Symbol("w", integer=True, positive=True)
+        self.assertEqual(ModularIndexing(w, 1, w), 0)
+
+    @parametrize("divisor", [2, 3])
+    def test_modular_indexing_factored_period(self, divisor):
+        s, x, y = sympy.symbols("s x y", integer=True, positive=True)
+        expr = ModularIndexing(divisor * x * (s + 1) + y, divisor, s + 1)
+
+        self.assertEqual(expr, ModularIndexing(y, divisor, s + 1))
+
+    def test_modular_indexing_cancel_fractional_period(self):
+        s, x = sympy.symbols("s x", integer=True, positive=True)
+        expr = ModularIndexing(x * (s**2 + s) / 2, 1, s + 1)
+
+        self.assertEqual(expr.subs({x: 1, s: 3}), 2)
+
+    def test_modular_indexing_cancel_fractional_even_period(self):
+        s = sympy.Symbol("s", integer=True, positive=True)
+        e = sympy.Symbol("e", even=True, positive=True)
+        expr = ModularIndexing(e * (s**2 + 2 * s + 1) / 18, 1, s + 1)
+
+        self.assertEqual(expr.subs({s: 2, e: 2}), 1)
+
+    def test_modular_indexing_fractional_period(self):
+        w = sympy.Symbol("w", integer=True, positive=True)
+        expr = ModularIndexing(w * (w + 1) / 2 + 1, 1, w)
+
+        self.assertEqual(expr.subs(w, 4), 3)
+
+    @parametrize("value", [2, 4, 22, 44])
+    @parametrize("offset", [0, 1])
+    def test_modular_indexing_fractional_even_period(self, value, offset):
+        w = sympy.Symbol("w", integer=True, positive=True)
+        e = sympy.Symbol("e", even=True, positive=True)
+        expr = ModularIndexing(w * e / 22 + offset, 1, w)
+
+        self.assertEqual(expr.subs({w: 22, e: value}), (value + offset) % 22)
+
+    @parametrize("divisor", [1, 2])
+    @parametrize("whole_period", [False, True])
+    def test_modular_indexing_piecewise_base(self, divisor, whole_period):
+        x = sympy.Symbol("x", integer=True, positive=True)
+        scale = 1024 * divisor if whole_period else 1
+        base = scale * sympy.Piecewise((x, x < 10), (x + 1, True))
+        expr = ModularIndexing(base, divisor, 1024)
+
+        self.assertEqual(expr.subs(x, 5), (scale * 5 // divisor) % 1024)
+        self.assertEqual(expr.subs(x, 15), (scale * 16 // divisor) % 1024)
+
+    def test_modular_indexing_piecewise_modulus(self):
+        x = sympy.Symbol("x", integer=True, positive=True)
+        modulus = sympy.Piecewise((x, x < 10), (x + 1, True)) + 1
+        expr = ModularIndexing(x * modulus + 1, 1, modulus)
+
+        self.assertEqual(expr.subs(x, 5), 1)
+        self.assertEqual(expr.subs(x, 15), 1)
 
     def test_modular_indexing_positive(self):
         x = sympy.Symbol("x", integer=True, positive=True)
@@ -487,7 +584,15 @@ class TestIndexingSimplification(InductorTestCase):
         triton_code = run_and_get_triton_code(f, x)
         # Make sure the 2 load uses simplified indexing rather than something like
         # tl.load(in_ptr0 + ((5504*x1) + (x0 // 2)),
-        self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        numel = 2 * x.numel()
+        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        else:
+            # Where indices must be affine the stacked halves are realized and
+            # multiplied in place by the same kernel, which iterates them as
+            # [x1, x0] with x1 = xindex // 2.
+            self.assertIn("x1 = xindex // 2", triton_code)
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x1),"))
         if DO_PERF_TEST:
             ms = benchmarker.benchmark_gpu(lambda: f(x))
             print(f"{ms=:.03f}")
@@ -508,7 +613,9 @@ class TestIndexingSimplification(InductorTestCase):
         triton_code = run_and_get_triton_code(f, x)
         # Dynamic shape coefficients should still be coalesced through the
         # pointwise-cat view instead of loading from s*x1 + x0//2.
-        self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        numel = 2 * x.numel()
+        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
 
     @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
     def test_floordiv_div_sympy_is_integer_bug(self):
@@ -615,7 +722,7 @@ class ExprPrinterTests(InductorTestCase):
                 self.assertExpectedInline(pexpr(expr), """math.floor((1/2)*s1)""")
                 self.assertExpectedInline(
                     texpr(expr),
-                    """libdevice.floor((1/2)*s1).to(tl.int64)""",
+                    """triton_helpers.rounding_to_int((1/2)*s1, tl.int64, 'floor')""",
                 )
                 self.assertExpectedInline(cexpr(expr), """std::floor((1.0/2.0)*s1)""")
 
@@ -1020,6 +1127,27 @@ class TestPrecomputedSizeHinting(InductorTestCase):
         hint = sizevars.optimization_hint(expr)
         self.assertEqual(hint, 53)
 
+    def test_optimization_hint_overrides_replaced_symbol(self):
+        """An override of a symbol also applies to a symbol the shape env has since
+        replaced with an expression of it."""
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        a, b = (
+            shape_env.create_symbol(
+                v, ConstantSource(n), dynamic_dim=DimDynamic.DYNAMIC
+            )
+            for n, v in (("a", 64), ("b", 65))
+        )
+        shape_env.evaluate_expr(sympy.Eq(a, b - 1))
+        ((replaced, expr),) = shape_env.replacements.items()
+        (canonical,) = expr.free_symbols
+        sizevars = SizeVarAllocator(shape_env)
+        with sizevars.optimization_hint_overrides({canonical: 1000}):
+            self.assertEqual(
+                sizevars.optimization_hint(replaced), int(expr.subs(canonical, 1000))
+            )
+
 
 class TestHintDisproves(InductorTestCase):
     """Tests for hint-disproves fast-path in statically_known_true."""
@@ -1410,6 +1538,41 @@ class ReductionInvariantIndexingTests(InductorTestCase):
     @config.patch(
         {
             "force_disable_caches": True,
+            "triton.persistent_reductions": False,
+        }
+    )
+    def test_loop_epilogue_indirect_load_scope(self):
+        def fn(x, source, index):
+            index = index.unsqueeze(-1)
+            selected = torch.gather(source, -2, index)
+            updated = selected + x.mean(dim=-1, keepdim=True)
+            return x / updated, source.scatter(-2, index, updated)
+
+        x = torch.ones(2, 2, 8, device=GPU_TYPE)
+        source = torch.arange(1, 17, device=GPU_TYPE, dtype=torch.float32).reshape(
+            2, 8, 1
+        )
+        index = torch.arange(2, device=GPU_TYPE).repeat(2, 1)
+        actual, kernels = run_and_get_kernels(
+            torch.compile(fn, fullgraph=True, dynamic=True),
+            x,
+            source,
+            index,
+            remove_quote=True,
+        )
+
+        self.assertEqual(fn(x, source, index), actual)
+        reduction_kernels = [kernel for kernel in kernels if "tl.sum(" in kernel]
+        self.assertEqual(1, len(reduction_kernels))
+        indirect_load = r"tl\.load\([^\n]*\+ \(tmp\d+"
+        FileCheck().check("for r0_offset in tl.range").check_regex(indirect_load).check(
+            "tl.store"
+        ).check_regex(indirect_load).run(reduction_kernels[0])
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch(
+        {
+            "force_disable_caches": True,
             "triton.prefer_nd_tiling": True,
             "triton.tile_reductions": True,
         }
@@ -1724,13 +1887,14 @@ class ReductionInvariantIndexingTests(InductorTestCase):
         FileCheck().check_regex(DENSE_X_INDEX_LOAD).run(kernels[0])
 
     @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @parametrize("dense_indexing", [False, True])
     @config.patch(
         {
             "force_disable_caches": True,
             "triton.persistent_reductions": False,
         }
     )
-    def test_loop_epilogue_masked_index_load_scope(self):
+    def test_loop_epilogue_masked_index_load_scope(self, dense_indexing):
         def fn(index, mask, value):
             positions = torch.arange(index.numel(), device=index.device)
             masked_index = torch.ops.aten._unsafe_masked_index(
@@ -1744,16 +1908,20 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             torch.tensor([True, False] * 8, device=GPU_TYPE),
             torch.randn(16, 64, device=GPU_TYPE),
         )
-        actual, kernels = run_and_get_kernels(
-            torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
-        )
+        with config.patch("triton.dense_indexing", dense_indexing):
+            actual, kernels = run_and_get_kernels(
+                torch.compile(fn, fullgraph=True), *inputs, remove_quote=True
+            )
 
         self.assertEqual(fn(*inputs), actual)
         self.assertEqual(1, len(kernels))
         kernel = kernels[0]
-        FileCheck().check("for r0_offset in tl.range").check_regex(
-            REDUCTION_INVARIANT_X_LOAD
-        ).check("tl.sum").check_regex(r"tl\.load\(").run(kernel)
+        check = FileCheck().check("for r0_offset in tl.range")
+        if dense_indexing:
+            check.check_regex(DENSE_X_INDEX_LOAD)
+        else:
+            check.check_regex(REDUCTION_INVARIANT_X_LOAD)
+        check.check("tl.sum").check_regex(r"tl\.load\(").run(kernel)
 
 
 class TestOptimizationHintIdentityExpansion(InductorTestCase):
@@ -1765,12 +1933,9 @@ class TestOptimizationHintIdentityExpansion(InductorTestCase):
         sizevars = SizeVarAllocator()
         u0 = sizevars.shape_env.create_unbacked_symint().node.expr
 
-        # Mirrors the real bug: -u0 * (-Identity(1) + Identity(0))
-        # simplifies to -u0 * (0 - 1) = u0.
-        # Without expand(identity=True) after _sub_unbacked_exprs,
-        # subs({u0: fallback}) leaves -Identity(1) + Identity(0) unexpanded,
-        # causing RuntimeError("Failed to realize expression to int").
-        expr = -u0 * (-Identity(sympy.Integer(1)) + Identity(sympy.Integer(0)))
+        one = Identity(sympy.Integer(1), evaluate=False)
+        zero = Identity(sympy.Integer(0), evaluate=False)
+        expr = -u0 * (-one + zero)
         hint = sizevars.optimization_hint(expr, fallback=42)
         self.assertEqual(hint, 42)
 

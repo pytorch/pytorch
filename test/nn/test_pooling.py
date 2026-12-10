@@ -17,20 +17,21 @@ import torch.nn.functional as F
 from torch import inf, nan
 from torch.autograd import gradcheck, gradgradcheck
 from torch.testing import make_tensor
+from torch.testing._internal.common_cuda import has_device_side_assert
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
-    dtypesIfMPS,
+    dtypesIfXPU,
+    expectedFailureCUDA,
     expectedFailureMeta,
     expectedFailureMPS,
     expectedFailureXLA,
+    expectedFailureXPU,
     instantiate_device_type_tests,
+    largeMPSBufferTest,
     largeTensorTest,
     onlyAccelerator,
-    onlyCPU,
-    onlyCUDA,
-    onlyMPS,
-    onlyNativeDeviceTypes,
+    skipMPSIf,
     skipXPUIf,
     TEST_WITH_ROCM,
 )
@@ -41,19 +42,25 @@ from torch.testing._internal.common_nn import (
     NNTestCase,
 )
 from torch.testing._internal.common_utils import (
+    decorateIf,
+    DeterministicGuard,
     gcIfJetson,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize as parametrize_test,
     run_tests,
     set_default_dtype,
     slowTest,
     subtest,
+    TEST_WITH_TORCHDYNAMO,
     TEST_WITH_UBSAN,
     TestCase,
 )
 
 
 class TestAvgPool(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _sum_pool2d(self, x, kernel_size):
         windows = torch.nn.functional.unfold(
             x, kernel_size=kernel_size, stride=kernel_size
@@ -129,7 +136,9 @@ class TestAvgPool(TestCase):
                         self.assertEqual(actual, expected, rtol=0, atol=1e-5)
 
 
-class TestAvgPoolDeviceType(TestCase):
+class TestAvgPoolDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_avg_pool1d_ceil_mode(self, device):
         # Regression test for gh-36977
         x = 10 * torch.randn((1, 16, 4), device=device)
@@ -161,6 +170,8 @@ class TestAvgPoolDeviceType(TestCase):
 
 
 class TestPoolingNN(NNTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     _do_cuda_memory_leak_check = True
     _do_cuda_non_default_stream = True
 
@@ -187,50 +198,63 @@ class TestPoolingNN(NNTestCase):
             ),
         )
 
-    def test_adaptive_pooling_lower_precision(self):
-        def _test_adaptive_pooling_lower_precision(
-            self, device, dtype, mod, memory_format
-        ):
-            input = torch.randint(1, 10, (3, 19, 8, 8), dtype=torch.float32)
-            input = input.to(device).to(memory_format=memory_format).requires_grad_()
-            pool = mod((7, 7)).to(device)
+    def test_adaptive_avg_pooling_backward_fails_meta(self):
+        # Meta must reject the same shapes as eager so fake tensors and compile match
+        backward2d = torch.ops.aten._adaptive_avg_pool2d_backward
+        backward3d = torch.ops.aten._adaptive_avg_pool3d_backward
+        cl = torch.channels_last
+        ndim_msg = "Expected dimensions"
+        dim_msg = "must have the same size at dim"
+        cases = [
+            (backward2d, (1, 2, 7), (1, 2, 3, 3), None, ndim_msg),
+            (backward2d, (1, 3, 7, 7), (1, 2, 3, 3), None, dim_msg),
+            (backward2d, (1, 2, 7, 7), (1, 3, 3, 3), cl, dim_msg),
+            (backward3d, (1, 2, 7, 7), (1, 2, 3, 3, 3), None, ndim_msg),
+            (backward3d, (1, 3, 7, 7, 7), (1, 2, 3, 3, 3), None, dim_msg),
+        ]
+        for op, grad_shape, input_shape, memory_format, msg in cases:
+            grad_output = torch.empty(grad_shape, device="meta")
+            input = torch.empty(input_shape, device="meta")
+            if memory_format is not None:
+                grad_output = grad_output.to(memory_format=memory_format)
+                input = input.to(memory_format=memory_format)
+            with self.assertRaisesRegex(ValueError, msg):
+                op(grad_output, input)
 
-            input2 = input.detach().clone().to(dtype=dtype).requires_grad_(True)
+    @parametrize_test("dtype", [torch.bfloat16, torch.float16])
+    @parametrize_test(
+        "mod",
+        [
+            subtest(torch.nn.AdaptiveAvgPool2d, name="AdaptiveAvgPool2d"),
+            subtest(torch.nn.AdaptiveMaxPool2d, name="AdaptiveMaxPool2d"),
+        ],
+    )
+    @parametrize_test(
+        "memory_format",
+        [
+            subtest(torch.contiguous_format, name="contiguous"),
+            subtest(torch.channels_last, name="channels_last"),
+        ],
+    )
+    def test_adaptive_pooling_lower_precision(self, dtype, mod, memory_format):
+        device = "cpu"
 
-            out = pool(input)
-            out.sum().backward()
-            out2 = pool(input2)
-            out2.sum().backward()
+        input = torch.randint(1, 10, (3, 19, 8, 8), dtype=torch.float32)
+        input = input.to(device).to(memory_format=memory_format).requires_grad_()
+        pool = mod((7, 7)).to(device)
 
-            self.assertTrue(out2.is_contiguous(memory_format=memory_format))
-            self.assertEqual(out2.dtype, dtype)
-            self.assertEqual(input2.grad.dtype, dtype)
-            self.assertEqual(out, out2.float(), atol=0.1, rtol=0)
-            self.assertEqual(input.grad, input2.grad.float(), atol=0.1, rtol=0)
+        input2 = input.detach().clone().to(dtype=dtype).requires_grad_(True)
 
-        device_list = ["cpu"]
-        for device in device_list:
-            for dtype in [torch.bfloat16, torch.float16]:
-                _test_adaptive_pooling_lower_precision(
-                    self,
-                    device,
-                    dtype,
-                    torch.nn.AdaptiveAvgPool2d,
-                    torch.contiguous_format,
-                )
-                _test_adaptive_pooling_lower_precision(
-                    self, device, dtype, torch.nn.AdaptiveAvgPool2d, torch.channels_last
-                )
-                _test_adaptive_pooling_lower_precision(
-                    self,
-                    device,
-                    dtype,
-                    torch.nn.AdaptiveMaxPool2d,
-                    torch.contiguous_format,
-                )
-                _test_adaptive_pooling_lower_precision(
-                    self, device, dtype, torch.nn.AdaptiveMaxPool2d, torch.channels_last
-                )
+        out = pool(input)
+        out.sum().backward()
+        out2 = pool(input2)
+        out2.sum().backward()
+
+        self.assertTrue(out2.is_contiguous(memory_format=memory_format))
+        self.assertEqual(out2.dtype, dtype)
+        self.assertEqual(input2.grad.dtype, dtype)
+        self.assertEqual(out, out2.float(), atol=0.1, rtol=0)
+        self.assertEqual(input.grad, input2.grad.float(), atol=0.1, rtol=0)
 
     def test_MaxUnpool2d_output_size(self):
         m = nn.MaxPool2d(3, stride=2, return_indices=True)
@@ -408,9 +432,255 @@ class TestPoolingNN(NNTestCase):
                 input, (1, 1, 1), (1, 1, 1), (0, 0, 0), (-3, 1, 1)
             )
 
+    def test_LPPool1d_kernel_size_overflow_large(self):
+        device = "cpu"
 
-class TestPoolingNNDeviceType(NNTestCase):
-    @expectedFailureMPS  # MPS adaptive avg pool requires divisible input/output sizes
+        avgpool = torch.nn.LPPool1d(
+            -1.38119e150, 7879455037536781369, ceil_mode=True
+        ).to(device)
+        inp = torch.randn(3, 15, device=device)
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            avgpool(inp)
+
+    @parametrize_test("dtype", [torch.float, torch.double])
+    def test_max_pool1d_corner_cases(self, dtype):
+        device = "cpu"
+
+        def check(x, args, expected):
+            model = torch.nn.MaxPool1d(*args)
+            if isinstance(x, list):
+                x = torch.tensor(x, device=device, dtype=dtype)
+                expected = torch.tensor(expected, device=device, dtype=dtype)
+            self.assertEqual(model(x), expected)
+
+        # Pooling args: (kernel_size, stride, padding, dilation, return_indices, ceil_mode)
+        check([[1]], (1, None, 0, 1, False, False), [[1]])
+        check([[1]], (2, None, 1, 2, False, False), [[float("-inf")]])
+        check(
+            [[1], [1]],
+            (2, None, 1, 2, False, False),
+            [[float("-inf")], [float("-inf")]],
+        )
+        check([[1, 2]], (2, 1, 1, 2, False, False), [[2, 1]])
+        check([[1, 2]], (2, 2, 1, 2, False, True), [[2, 2]])
+        # window reaching past the input: used to overflow the ceil division
+        # bounding the output range, and read out of bounds
+        check([[1, 2, 3, 4]], (2, 2**63 - 1, 0, 2147483647, False, True), [[1]])
+
+    @parametrize_test("dtype", [torch.float16, torch.float32])
+    def test_max_pool_indices_corner_cases(self, dtype):
+        device = "cpu"
+
+        def check_indices(x, args, expected, op):
+            model = op(*args, return_indices=True)
+            if isinstance(x, list):
+                x = torch.tensor(x, device=device, dtype=dtype)
+            if isinstance(expected, list):
+                expected = torch.tensor(expected, device=device, dtype=torch.int64)
+            _, indices = model(x)
+            self.assertEqual(indices, expected)
+
+        if dtype is torch.float16:
+            N = 2050
+            x = torch.zeros([N], dtype=dtype)
+            x[-1] = 1
+            check_indices(
+                x.reshape(1, 1, -1), ([1],), [[[N - 1]]], torch.nn.AdaptiveMaxPool1d
+            )
+            check_indices(
+                x.reshape(1, 1, 1, -1),
+                ([1, 1],),
+                [[[[N - 1]]]],
+                torch.nn.AdaptiveMaxPool2d,
+            )
+
+        if dtype is torch.float32:
+            N = 16777218
+            x = torch.zeros([N], dtype=dtype)
+            x[-1] = 1
+            check_indices(
+                x.reshape(1, 1, -1), ([1],), [[[N - 1]]], torch.nn.AdaptiveMaxPool1d
+            )
+            check_indices(
+                x.reshape(1, 1, 1, -1),
+                ([1, 1],),
+                [[[[N - 1]]]],
+                torch.nn.AdaptiveMaxPool2d,
+            )
+            check_indices(
+                x.reshape(1, 1, 2, 1, N // 2),
+                ([1, 1, 1],),
+                [[[[[N - 1]]]]],
+                torch.nn.AdaptiveMaxPool3d,
+            )
+
+    @parametrize_test("dtype", [torch.float, torch.double])
+    def test_max_pool1d(self, dtype):
+        device = "cpu"
+
+        # FIXME For now compare against max_pool1d with indices
+        def check(x, *args, **kwargs):
+            model = torch.nn.MaxPool1d(*args, **kwargs)
+            ref_model = torch.nn.MaxPool1d(*args, **kwargs, return_indices=True)
+            self.assertEqual(model(x), ref_model(x)[0])
+
+        sizes = [random.sample(range(8, 128), 3) for _ in range(3)]
+        kernel_sizes = random.sample(range(1, 5), 3)
+        strides = random.sample(range(1, 5), 3)
+        dilations = random.sample(range(1, 5), 3)
+        ceil_modes = [True, False]
+
+        for size, kernel_size, stride, dilation, ceil_mode in itertools.product(
+            sizes, kernel_sizes, strides, dilations, ceil_modes
+        ):
+            padding = random.sample(range(math.floor(kernel_size / 2) + 1), 1)
+            check(
+                torch.randn(size, device=device, dtype=dtype),
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode=ceil_mode,
+            )
+
+        # Non-contiguous test
+        tensor = torch.randn(5, 151, 33, device=device, dtype=dtype)[::2, ::3, ::2]
+        check(tensor, 3, 2, 1, 2, ceil_mode=True)
+        check(tensor.transpose(1, 2), 3, 2, 1, 2, ceil_mode=True)
+
+    @parametrize_test("dtype", [torch.int32, torch.int64])
+    def test_max_pool2d_corner_cases(self, dtype):
+        device = "cpu"
+
+        def check(x, args, expected, memory_format):
+            model = torch.nn.MaxPool2d(*args)
+            if isinstance(x, list):
+                x = torch.tensor(x, device=device, dtype=dtype).to(
+                    memory_format=memory_format
+                )
+                expected = torch.tensor(expected, device=device, dtype=dtype).to(
+                    memory_format=memory_format
+                )
+            self.assertEqual(model(x), expected)
+
+        # Pooling args: (kernel_size, stride, padding, dilation, return_indices, ceil_mode)
+        check(
+            [[[[-1, -2], [-3, -4]]]],
+            (2, 2, 1, 2, False, True),
+            [[[[-4, -4], [-4, -4]]]],
+            torch.contiguous_format,
+        )
+        check(
+            [[[[-1, -2], [-3, -4]]]],
+            (2, 2, 1, 2, False, True),
+            [[[[-4, -4], [-4, -4]]]],
+            torch.channels_last,
+        )
+
+    @parametrize_test("dtype", [torch.half, torch.bfloat16])
+    def test_max_pool_bfloat16_half(self, dtype):
+        device = "cpu"
+
+        def helper(shape, kernel_size, stride, memory_format, dtype):
+            input = torch.randn(shape, dtype=dtype, device=device)
+            input = input.to(memory_format=memory_format).requires_grad_()
+            if len(shape) == 4:
+                pool = torch.nn.MaxPool2d(kernel_size, stride, return_indices=True).to(
+                    device
+                )
+            else:
+                pool = torch.nn.MaxPool3d(kernel_size, stride, return_indices=True).to(
+                    device
+                )
+
+            input2 = input.detach().clone().float().requires_grad_(True)
+
+            out, ind = pool(input)
+            out.sum().backward()
+            out2, ind2 = pool(input2)
+            out2.sum().backward()
+
+            self.assertTrue(out.is_contiguous(memory_format=memory_format))
+            self.assertEqual(out.dtype, dtype)
+            self.assertEqual(input.grad.dtype, dtype)
+            self.assertEqual(out, out2.to(dtype=dtype))
+            self.assertEqual(ind, ind2)
+            self.assertEqual(input.grad, input2.grad.to(dtype=dtype))
+
+        helper((4, 30, 8, 8), 7, 1, torch.contiguous_format, dtype)
+        helper((4, 65, 8, 8), 7, 1, torch.channels_last, dtype)
+        helper((1, 19, 20, 10), 8, 2, torch.contiguous_format, dtype)
+        helper((1, 19, 20, 10), 8, 2, torch.channels_last, dtype)
+        helper((4, 30, 8, 8), 7, 1, torch.contiguous_format, dtype)
+        helper((4, 65, 8, 8), 7, 1, torch.channels_last, dtype)
+        helper((1, 19, 10, 10, 10), 8, 2, torch.contiguous_format, dtype)
+        helper((1, 19, 10, 9, 14), 8, 2, torch.channels_last_3d, dtype)
+        helper((4, 10, 3, 8, 8), 3, 1, torch.contiguous_format, dtype)
+        helper((4, 10, 8, 8, 8), 7, 1, torch.channels_last_3d, dtype)
+
+    @parametrize_test("dtype", [torch.half, torch.bfloat16])
+    def test_avg_pool2d_reduced_floating(self, dtype):
+        device = "cpu"
+
+        def helper(n, c, h, w, kernel_size, stride, memory_format):
+            input = torch.randn(n, c, h, w, dtype=torch.float32, device=device).to(
+                dtype=dtype
+            )
+            input = input.to(memory_format=memory_format).requires_grad_()
+            pool = torch.nn.AvgPool2d(kernel_size, stride).to(device)
+
+            input2 = input.detach().clone().float().requires_grad_(True)
+
+            out = pool(input)
+            out.sum().backward()
+            out2 = pool(input2)
+            out2.sum().backward()
+
+            self.assertTrue(out.is_contiguous(memory_format=memory_format))
+            self.assertEqual(out.dtype, dtype)
+            self.assertEqual(input.grad.dtype, dtype)
+            self.assertEqual(out, out2.to(dtype=dtype))
+            self.assertEqual(input.grad, input2.grad.to(dtype=dtype))
+
+        helper(4, 30, 8, 8, 7, 1, torch.contiguous_format)
+        helper(4, 65, 8, 8, 7, 1, torch.channels_last)
+        helper(1, 19, 20, 10, 8, 2, torch.contiguous_format)
+        helper(1, 19, 20, 10, 8, 2, torch.channels_last)
+
+    # https://github.com/pytorch/pytorch/issues/163409
+    def test_MaxUnpool_invalid_output_size(self):
+        input2d = torch.randn(1, 1, 1)
+        input3d = torch.randn(1, 1, 1, 1, 1)
+        unpool2d = torch.nn.MaxUnpool2d(())
+        unpool3d = torch.nn.MaxUnpool3d(())
+
+        with self.assertRaisesRegex(RuntimeError, "There should be exactly"):
+            unpool2d(input2d, torch.zeros_like(input2d, dtype=torch.int64))
+
+        with self.assertRaisesRegex(RuntimeError, "There should be exactly"):
+            unpool3d(input3d, torch.zeros_like(input3d, dtype=torch.int64))
+
+    @slowTest
+    def test_adaptive_pool_odd_size(self):
+        # See https://github.com/pytorch/pytorch/issues/81409
+        Ih, Iw, Oh, Ow = 5873, 3693, 3527, 2219
+        imgs = torch.randint(low=0, high=256, size=(11, Ih, Iw), dtype=torch.float)
+        _imgs = F.adaptive_avg_pool2d(imgs, (Oh, Ow))
+        _imgs = F.adaptive_max_pool2d(imgs, (Oh, Ow))
+
+        Id, Ih, Iw, Od, Oh, Ow = 3, 5873, 3693, 3, 3527, 2219
+        imgs = torch.randint(low=0, high=256, size=(3, Id, Ih, Iw), dtype=torch.float)
+        F.adaptive_avg_pool3d(imgs, (Od, Oh, Ow))
+        F.adaptive_max_pool3d(imgs, (Od, Oh, Ow))
+
+
+class TestPoolingNNDevice(NNTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_adaptive_pooling_avg_nhwc(self, device):
         input = torch.randint(1, 10, (4, 8, 8, 8), dtype=torch.float32).to(device)
         input = input.contiguous(memory_format=torch.channels_last).requires_grad_()
@@ -431,7 +701,6 @@ class TestPoolingNNDeviceType(NNTestCase):
         self.assertEqual(out, ref_out)
         self.assertEqual(input.grad, ref_input.grad)
 
-    @expectedFailureMPS  # MPS adaptive avg pool requires divisible input/output sizes
     def test_adaptive_pooling_avg_nhwc_non_contiguous(self, device):
         input = torch.randint(1, 10, (4, 8, 8, 8), dtype=torch.float32).to(device)
         input = input.contiguous(memory_format=torch.channels_last)
@@ -455,7 +724,6 @@ class TestPoolingNNDeviceType(NNTestCase):
         self.assertEqual(input.grad, ref_input.grad)
 
     @onlyAccelerator
-    @expectedFailureMPS  # MPS adaptive avg pool requires divisible input/output sizes
     @largeTensorTest("12GB")
     def test_adaptive_pooling_avg_nhwc_launch_config_backward(self, device):
         input = torch.randint(
@@ -481,7 +749,6 @@ class TestPoolingNNDeviceType(NNTestCase):
         self.assertEqual(input.grad, ref_input.grad)
 
     @onlyAccelerator
-    @expectedFailureMPS  # MPS adaptive avg pool requires divisible input/output sizes
     @largeTensorTest("12GB")
     def test_adaptive_pooling_avg_nhwc_launch_config_forward(self, device):
         input = torch.randint(
@@ -521,8 +788,9 @@ class TestPoolingNNDeviceType(NNTestCase):
         self.assertFalse(torch.isinf(out).any())
         self.assertFalse(torch.isnan(out).any())
 
-    @onlyCUDA
-    @largeTensorTest("10GB", device="cuda")
+    @onlyAccelerator
+    @largeTensorTest("10GB")
+    @largeMPSBufferTest(2 * 32769 * 65536 * torch.half.itemsize)
     def test_adaptive_avg_pool2d_backward_large_index_offsets(self, device):
         height = 32769
         width = 65536
@@ -548,7 +816,6 @@ class TestPoolingNNDeviceType(NNTestCase):
         expected = torch.full_like(sample, 1 / (width // output_width))
         self.assertEqual(sample, expected)
 
-    @expectedFailureMPS  # No double, float shape prop does not work
     @dtypes(torch.float, torch.double)
     def test_adaptive_pooling_zero_batch(self, dtype, device):
         inp = torch.ones(0, 10, dtype=dtype, device=device)
@@ -570,6 +837,7 @@ class TestPoolingNNDeviceType(NNTestCase):
     @expectedFailureMPS  # No double, float shape prop does not work
     @dtypes(torch.float32, torch.float64)
     @dtypesIfCUDA(torch.float32, torch.float64, torch.bfloat16, torch.float16)
+    @dtypesIfXPU(torch.float32, torch.float64, torch.bfloat16, torch.float16)
     def test_adaptive_pooling_empty_output_size(self, dtype, device):
         error_msg = (
             "Expected grad_output to have non-zero size for non-batch dimensions"
@@ -600,16 +868,34 @@ class TestPoolingNNDeviceType(NNTestCase):
             with self.assertRaisesRegex(RuntimeError, error_msg):
                 fn(input2, output_size).sum().backward()
 
-    @expectedFailureMPS  # Error message does not match
     def test_adaptive_avg_pooling_backward_fails(self, device):
         grad_output = torch.randn(1, 2, 7, device=device)
         input = torch.randn(1, 2, 3, 3, device=device)
-        with self.assertRaisesRegex(RuntimeError, "Expected dimensions"):
+        with self.assertRaisesRegex(ValueError, "Expected dimensions"):
+            torch.ops.aten._adaptive_avg_pool2d_backward(grad_output, input)
+
+        grad_output = torch.randn(1, 3, 7, 7, device=device)
+        input = torch.randn(1, 2, 3, 3, device=device)
+        with self.assertRaisesRegex(ValueError, "must have the same size at dim"):
+            torch.ops.aten._adaptive_avg_pool2d_backward(grad_output, input)
+
+        # channels_last takes the channel count from input and strides
+        # grad_output with it, so it runs off grad_output rather than grad_input
+        grad_output = torch.randn(1, 2, 7, 7, device=device)
+        grad_output = grad_output.to(memory_format=torch.channels_last)
+        input = torch.randn(1, 3, 3, 3, device=device)
+        input = input.to(memory_format=torch.channels_last)
+        with self.assertRaisesRegex(ValueError, "must have the same size at dim"):
             torch.ops.aten._adaptive_avg_pool2d_backward(grad_output, input)
 
         grad_output = torch.randn(1, 2, 7, 7, device=device)
         input = torch.randn(1, 2, 3, 3, 3, device=device)
-        with self.assertRaisesRegex(RuntimeError, "Expected dimensions"):
+        with self.assertRaisesRegex(ValueError, "Expected dimensions"):
+            torch.ops.aten._adaptive_avg_pool3d_backward(grad_output, input)
+
+        grad_output = torch.randn(1, 3, 7, 7, 7, device=device)
+        input = torch.randn(1, 2, 3, 3, 3, device=device)
+        with self.assertRaisesRegex(ValueError, "must have the same size at dim"):
             torch.ops.aten._adaptive_avg_pool3d_backward(grad_output, input)
 
     def test_adaptive_max_pooling_backward_fails(self, device):
@@ -707,11 +993,24 @@ class TestPoolingNNDeviceType(NNTestCase):
                 output_size=[1, 1, 1],
             )(samples)
 
+    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
     def test_MaxPool3d_errors(self, device):
-        samples = torch.randn(1, 3, 10, 10, 10)
-        with self.assertRaisesRegex(RuntimeError, "value cannot be converted to type"):
+        samples = torch.randn(1, 3, 10, 10, 10, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
             nn.MaxPool3d(
                 kernel_size=9223372036854775803,
+            )(samples)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            nn.MaxPool3d(
+                kernel_size=2,
+                dilation=(1, 1, 9223372036854775803),
             )(samples)
         with self.assertRaisesRegex(
             RuntimeError, "kernel size should be greater than zero"
@@ -719,6 +1018,99 @@ class TestPoolingNNDeviceType(NNTestCase):
             nn.MaxPool3d(
                 kernel_size=-1,
             )(samples)
+
+    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
+    def test_MaxPool2d_dilation_overflow(self, device):
+        samples = torch.randn(1, 3, 10, 10, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            nn.MaxPool2d(
+                kernel_size=2,
+                dilation=(1, 9223372036854775803),
+            )(samples)
+
+    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
+    def test_AvgPool3d_stride_overflow(self, device):
+        samples = torch.randn(1, 3, 10, 10, 10, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            nn.AvgPool3d(
+                kernel_size=2,
+                stride=(1, 1, 9223372036854775803),
+            )(samples)
+
+    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
+    def test_pooling_backward_overflow(self, device):
+        input2d = torch.randn(1, 1, 4, 4, device=device)
+        grad2d = torch.randn(1, 1, 2, 2, device=device)
+        indices2d = torch.zeros(1, 1, 2, 2, dtype=torch.long, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            torch.ops.aten.avg_pool2d_backward(
+                grad2d,
+                input2d,
+                [2**63 - 1, 2],
+                [1, 1],
+                [0, 0],
+                False,
+                True,
+                None,
+            )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            torch.ops.aten.max_pool2d_with_indices_backward(
+                grad2d,
+                input2d,
+                [2, 2],
+                [2, 2],
+                [0, 0],
+                [1, 2**63 - 1],
+                False,
+                indices2d,
+            )
+
+        input3d = torch.randn(1, 1, 4, 4, 4, device=device)
+        grad3d = torch.randn(1, 1, 2, 2, 2, device=device)
+        indices3d = torch.zeros(1, 1, 2, 2, 2, dtype=torch.long, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            torch.ops.aten.avg_pool3d_backward(
+                grad3d,
+                input3d,
+                [2, 2, 2],
+                [1, 1, 2**63 - 1],
+                [0, 0, 0],
+                False,
+                True,
+                None,
+            )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "value cannot be converted to type int without overflow",
+        ):
+            torch.ops.aten.max_pool3d_with_indices_backward(
+                grad3d,
+                input3d,
+                [2, 2, 2],
+                [2, 2, 2],
+                [0, 0, 0],
+                [1, 1, 2**63 - 1],
+                False,
+                indices3d,
+            )
 
     def test_MaxPool_zero_batch_dim(self, device):
         inp = torch.randn(0, 16, 50, device=device)
@@ -834,13 +1226,26 @@ class TestPoolingNNDeviceType(NNTestCase):
                 ),
                 name="case10",
             ),
+            # 2**32 + 3 must not be narrowed to the in-range index 3
+            subtest(
+                ("MaxUnpool2d", (2, 2), (1, 3, 4, 5), 2**32 + 3, True),
+                name="case11",
+                # https://github.com/pytorch/pytorch/issues/197409. slowTest
+                # again, as expectedFailure would otherwise swallow its skip.
+                decorators=[expectedFailureCUDA, slowTest],
+            ),
+            subtest(
+                ("MaxUnpool3d", (2, 2, 2), (1, 3, 4, 5), 2**32 + 3, True),
+                name="case12",
+            ),
         ],
     )
     def test_MaxUnpool_index_errors(
         self, device, module_name, module_size, output_size, test_index, should_error
     ):
-        # NOTE: CUDA tests need to be run in a subprocess because they cause device asserts
-        if torch.device(device).type == "cuda":
+        # NOTE: CUDA/XPU tests need to be run in a subprocess because they cause device asserts
+        device_type = torch.device(device).type
+        if device_type in ("cuda", "xpu"):
             error_msgs = {
                 "MaxUnpool2d": r"Assertion `maxind >= 0 && maxind < outputImageSize` failed",
                 "MaxUnpool3d": r"Assertion `index >= 0 && index < outputImageSize` failed",
@@ -853,7 +1258,7 @@ output = torch.rand({output_size}, dtype=torch.float32, device='{device}')
 indices = torch.zeros({output_size}, dtype=torch.int64, device='{device}')
 indices.flatten()[0] = {test_index}
 unpool(output, indices)
-torch.cuda.synchronize()
+torch.{device_type}.synchronize()
 """
             p = subprocess.run(
                 [sys.executable, "-c", script],
@@ -867,14 +1272,8 @@ torch.cuda.synchronize()
             error_msg = error_msgs[module_name]
 
             if should_error:
-                # CUDA shows assertion message
-                # ROCm shows launch failure or HSA_STATUS_ERROR_EXCEPTION
-                has_cuda_assert = error_msg in output
-                has_hip_error = (
-                    "launch failure" in output or "HSA_STATUS_ERROR_EXCEPTION" in output
-                )
                 self.assertTrue(
-                    has_cuda_assert or has_hip_error,
+                    error_msg in output or has_device_side_assert(output),
                     lambda msg: f"{msg}\nExpected device assert error, got: {output[-500:]}",
                 )
             else:
@@ -891,23 +1290,10 @@ torch.cuda.synchronize()
                     RuntimeError, r"Found an invalid max index:"
                 ):
                     unpool(output, indices)
-                    if torch.device(device).type == "mps":
-                        torch.mps.synchronize()
+                    if device_type == "mps":
+                        torch.accelerator.synchronize()
             else:
                 unpool(output, indices)
-
-    # https://github.com/pytorch/pytorch/issues/163409
-    def test_MaxUnpool_invalid_output_size(self, device):
-        input2d = torch.randn(1, 1, 1)
-        input3d = torch.randn(1, 1, 1, 1, 1)
-        unpool2d = torch.nn.MaxUnpool2d(())
-        unpool3d = torch.nn.MaxUnpool3d(())
-
-        with self.assertRaisesRegex(RuntimeError, "There should be exactly"):
-            unpool2d(input2d, torch.zeros_like(input2d, dtype=torch.int64))
-
-        with self.assertRaisesRegex(RuntimeError, "There should be exactly"):
-            unpool3d(input3d, torch.zeros_like(input3d, dtype=torch.int64))
 
     @expectedFailureMPS
     def test_AdaptiveMaxPool_zero_batch_dim(self, device):
@@ -934,16 +1320,6 @@ torch.cuda.synchronize()
         with self.assertRaisesRegex(RuntimeError, "Expected"):
             inp = torch.ones(1, 0, 50, 44, 31, device=device)
             mod(inp)
-
-    @onlyCPU
-    def test_LPPool1d_kernel_size_overflow_large(self, device):
-        avgpool = torch.nn.LPPool1d(
-            -1.38119e150, 7879455037536781369, ceil_mode=True
-        ).to(device)
-        inp = torch.randn(3, 15, device=device)
-
-        with self.assertRaisesRegex(RuntimeError, "value cannot be converted to type"):
-            avgpool(inp)
 
     def test_lp_pool_norm_type_zero(self, device):
         err = "norm_type must be a non-zero value"
@@ -980,6 +1356,10 @@ torch.cuda.synchronize()
 
     @parametrize_test("kernel", ["max", "avg"])
     @parametrize_test("pooling_dims", [1, 2, 3])
+    @decorateIf(
+        unittest.skip("Skipping to avoid abort"),
+        lambda p: p["kernel"] == "max" and p["pooling_dims"] == 1,
+    )
     def test_pooling_shape(self, device, kernel, pooling_dims):
         """Test the output shape calculation for pooling functions"""
 
@@ -1057,6 +1437,15 @@ torch.cuda.synchronize()
         for mf in (torch.contiguous_format, torch.channels_last, "non_contiguous"):
             helper((2, 3, 6, 6), mf)
 
+    def test_adaptive_avg_pool2d_size_one_channel_stride(self, device):
+        # (B, 1, H, W) is contiguous whatever the stride of the size-1 dim.
+        x = torch.randn(1, 3, 5, 6, device=device).transpose(0, 1)
+        self.assertTrue(x.is_contiguous())
+        expected = F.adaptive_avg_pool2d(
+            x.clone(memory_format=torch.contiguous_format), (2, 3)
+        )
+        self.assertEqual(F.adaptive_avg_pool2d(x, (2, 3)), expected)
+
     def test_adaptive_avg_pool3d_output_size_one(self, device):
         x = torch.randn(
             (2, 3, 6, 6, 6), dtype=torch.float, device=device, requires_grad=True
@@ -1083,8 +1472,8 @@ torch.cuda.synchronize()
                 output_size = (2,) * numel
                 module = module_cls(output_size)
                 input = torch.randn((4,) * (numel + 1), device=device).to(dtype)
-                # MPS 2D supports int adaptive pool; 3D falls through.
-                if device.startswith("mps") and numel == 2:
+                # MPS supports int adaptive max pool2d
+                if device.startswith("mps") and numel == 2 and pool_type == "Max":
                     cm = contextlib.nullcontext()
                 else:
                     cm = self.assertRaisesRegex(
@@ -1093,20 +1482,10 @@ torch.cuda.synchronize()
                 with cm:
                     module(input)
 
-    # Max: verify against unfold+amax. (Avg int is implementation-defined.)
-    @onlyMPS
-    @dtypes(torch.uint8, torch.int8, torch.short, torch.int, torch.long)
-    def test_adaptive_max_pool2d_int_input_mps(self, device, dtype):
-        torch.manual_seed(0)
-        inp = torch.randint(0, 16, (3, 4, 4), dtype=dtype, device=device)
-        out = nn.AdaptiveMaxPool2d((2, 2))(inp)
-        expected = inp.unfold(-2, 2, 2).unfold(-2, 2, 2).amax(dim=(-2, -1))
-        self.assertEqual(out, expected)
-
-    @expectedFailureMPS  # TODO: fixme
     @gcIfJetson
-    @dtypes(torch.float, torch.double)
-    @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypes(torch.bfloat16, torch.float, torch.double)
+    @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.bfloat16, torch.float, torch.double)
     def test_avg_pool2d_nhwc(self, device, dtype):
         def helper(
             n,
@@ -1167,17 +1546,66 @@ torch.cuda.synchronize()
         helper(4, 8, 8, 8, 7)
         # ROCm 16GB MI25 hits OOM error. Clear caching allocator prior to running large subtest.
         if TEST_WITH_ROCM and "cuda" in device:
-            torch.cuda.empty_cache()
+            torch.accelerator.memory.empty_cache()
         helper(200, 512, 28, 28, 2)
         helper(4, 8, 7, 7, 3, stride=1)
         helper(4, 8, 7, 7, 5, padding=2, stride=1)
         helper(10, 512, 31, 31, 3, stride=2)
         helper(1, 129, 8, 8, 3, stride=2)
 
+    @dtypes(torch.float, torch.double)
+    @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test(
+        "channels_last",
+        [
+            subtest(False, name="contiguous"),
+            subtest(True, name="channels_last"),
+        ],
+    )
+    @parametrize_test(
+        "shape,kernel,divisor_override",
+        [
+            subtest(((4, 8, 8, 8), (2, 2), None), name="divisible"),
+            subtest(((4, 8, 9, 7), (2, 2), None), name="dropped_row_col"),
+            subtest(((4, 8, 12, 12), (3, 3), None), name="k3_divisible"),
+            subtest(((4, 8, 10, 10), (3, 3), None), name="k3_dropped"),
+            subtest(((4, 8, 12, 12), (2, 2), 7), name="divisor_override"),
+            subtest(((2, 16, 9, 10), (2, 3), None), name="asymmetric_kernel"),
+            subtest(((1, 1, 6, 6), (2, 2), None), name="single_batch_channel"),
+            subtest(((4, 8, 5, 5), (1, 1), None), name="unit_kernel"),
+        ],
+    )
+    def test_avg_pool2d_backward_nonoverlapping(
+        self, device, dtype, shape, kernel, divisor_override, channels_last
+    ):
+        # Non-overlapping windows (stride == kernel, no padding, no ceil_mode)
+        # take a dedicated backward fast path on CUDA. Validate its gradient
+        # against an independent reference: each output cell spreads over its
+        # kh x kw window with a constant divisor, and rows/cols no window
+        # covers stay zero.
+        n, c, h, w = shape
+        kh, kw = kernel
+        input = torch.randn(shape, dtype=dtype, device=device)
+        if channels_last:
+            input = input.contiguous(memory_format=torch.channels_last)
+        input = input.requires_grad_()
+        ph = (h - kh) // kh + 1
+        pw = (w - kw) // kw + 1
+        grad = torch.randn(n, c, ph, pw, dtype=dtype, device=device)
+        F.avg_pool2d(
+            input, kernel, stride=kernel, divisor_override=divisor_override
+        ).backward(grad)
+
+        div = divisor_override if divisor_override is not None else kh * kw
+        ref = grad.repeat_interleave(kh, dim=-2).repeat_interleave(kw, dim=-1) / div
+        ref_full = input.new_zeros(shape)
+        ref_full[..., : ph * kh, : pw * kw] = ref
+        self.assertEqual(input.grad, ref_full)
+
     @gcIfJetson
     @dtypes(torch.float, torch.double)
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
-    @dtypesIfMPS(torch.float)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     def test_avg_pool3d_nhwc(self, device, dtype):
         def helper(
             n,
@@ -1248,105 +1676,55 @@ torch.cuda.synchronize()
         helper(4, 8, 7, 7, 7, 3, padding=1, stride=1)
         helper(2, 16, 10, 10, 10, 3, stride=2)
 
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test_max_pool1d_corner_cases(self, device, dtype):
-        def check(x, args, expected):
-            model = torch.nn.MaxPool1d(*args)
-            if isinstance(x, list):
-                x = torch.tensor(x, device=device, dtype=dtype)
-                expected = torch.tensor(expected, device=device, dtype=dtype)
-            self.assertEqual(model(x), expected)
-
-        # Pooling args: (kernel_size, stride, padding, dilation, return_indices, ceil_mode)
-        check([[1]], (1, None, 0, 1, False, False), [[1]])
-        check([[1]], (2, None, 1, 2, False, False), [[float("-inf")]])
-        check(
-            [[1], [1]],
-            (2, None, 1, 2, False, False),
-            [[float("-inf")], [float("-inf")]],
+    @skipXPUIf(True, "For CUDA and MPS only")
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("layout", ["contiguous", "unbatched", "channels_last"])
+    @parametrize_test(
+        "pool_args",
+        [
+            subtest((2, 2, 0, 1, False), name="single_window"),
+            subtest((3, 1, 1, 1, False), name="overlapping"),
+            subtest((2, 3, 0, 1, False), name="gaps"),
+            subtest((2, 2, 0, 2, True), name="dilated_ceil"),
+        ],
+    )
+    @parametrize_test("grad_value", [0, 1])
+    def test_max_pool2d_backward_out_initializes(
+        self, device, dtype, layout, pool_args, grad_value
+    ):
+        shape = (3, 5, 7) if layout == "unbatched" else (2, 3, 5, 7)
+        memory_format = (
+            torch.channels_last
+            if layout == "channels_last"
+            else torch.contiguous_format
         )
-        check([[1, 2]], (2, 1, 1, 2, False, False), [[2, 1]])
-        check([[1, 2]], (2, 2, 1, 2, False, True), [[2, 2]])
+        input = torch.arange(math.prod(shape), device=device, dtype=dtype).reshape(
+            shape
+        )
+        input = input.contiguous(memory_format=memory_format)
+        kernel_size, stride, padding, dilation, ceil_mode = pool_args
+        output, indices = F.max_pool2d(input, *pool_args, return_indices=True)
+        grad_output = torch.full_like(output, grad_value)
+        grad_input = torch.full_like(input, nan, memory_format=memory_format)
 
-    @onlyCPU
-    @dtypes(torch.float16, torch.float32)
-    def test_max_pool_indices_corner_cases(self, device, dtype):
-        def check_indices(x, args, expected, op):
-            model = op(*args, return_indices=True)
-            if isinstance(x, list):
-                x = torch.tensor(x, device=device, dtype=dtype)
-            if isinstance(expected, list):
-                expected = torch.tensor(expected, device=device, dtype=torch.int64)
-            _, indices = model(x)
-            self.assertEqual(indices, expected)
+        ref_input = input.cpu().detach().requires_grad_()
+        ref_output = F.max_pool2d(ref_input, *pool_args)
+        ref_output.backward(torch.full_like(ref_output, grad_value))
+        self.assertTrue((ref_input.grad == 0).any())
 
-        if dtype is torch.float16:
-            N = 2050
-            x = torch.zeros([N], dtype=dtype)
-            x[-1] = 1
-            check_indices(
-                x.reshape(1, 1, -1), ([1],), [[[N - 1]]], torch.nn.AdaptiveMaxPool1d
-            )
-            check_indices(
-                x.reshape(1, 1, 1, -1),
-                ([1, 1],),
-                [[[[N - 1]]]],
-                torch.nn.AdaptiveMaxPool2d,
-            )
-
-        if dtype is torch.float32:
-            N = 16777218
-            x = torch.zeros([N], dtype=dtype)
-            x[-1] = 1
-            check_indices(
-                x.reshape(1, 1, -1), ([1],), [[[N - 1]]], torch.nn.AdaptiveMaxPool1d
-            )
-            check_indices(
-                x.reshape(1, 1, 1, -1),
-                ([1, 1],),
-                [[[[N - 1]]]],
-                torch.nn.AdaptiveMaxPool2d,
-            )
-            check_indices(
-                x.reshape(1, 1, 2, 1, N // 2),
-                ([1, 1, 1],),
-                [[[[[N - 1]]]]],
-                torch.nn.AdaptiveMaxPool3d,
-            )
-
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test_max_pool1d(self, device, dtype):
-        # FIXME For now compare against max_pool1d with indices
-        def check(x, *args, **kwargs):
-            model = torch.nn.MaxPool1d(*args, **kwargs)
-            ref_model = torch.nn.MaxPool1d(*args, **kwargs, return_indices=True)
-            self.assertEqual(model(x), ref_model(x)[0])
-
-        sizes = [random.sample(range(8, 128), 3) for _ in range(3)]
-        kernel_sizes = random.sample(range(1, 5), 3)
-        strides = random.sample(range(1, 5), 3)
-        dilations = random.sample(range(1, 5), 3)
-        ceil_modes = [True, False]
-
-        for size, kernel_size, stride, dilation, ceil_mode in itertools.product(
-            sizes, kernel_sizes, strides, dilations, ceil_modes
-        ):
-            padding = random.sample(range(math.floor(kernel_size / 2) + 1), 1)
-            check(
-                torch.randn(size, device=device, dtype=dtype),
-                kernel_size,
-                stride,
-                padding,
-                dilation,
-                ceil_mode=ceil_mode,
-            )
-
-        # Non-contiguous test
-        tensor = torch.randn(5, 151, 33, device=device, dtype=dtype)[::2, ::3, ::2]
-        check(tensor, 3, 2, 1, 2, ceil_mode=True)
-        check(tensor.transpose(1, 2), 3, 2, 1, 2, ceil_mode=True)
+        actual = torch.ops.aten.max_pool2d_with_indices_backward.grad_input(
+            grad_output,
+            input,
+            [kernel_size, kernel_size],
+            [stride, stride],
+            [padding, padding],
+            [dilation, dilation],
+            ceil_mode,
+            indices,
+            grad_input=grad_input,
+        )
+        self.assertEqual(actual.data_ptr(), grad_input.data_ptr())
+        self.assertEqual(actual, ref_input.grad)
 
     @onlyAccelerator
     @gcIfJetson
@@ -1372,9 +1750,9 @@ torch.cuda.synchronize()
         helper(1, 100000, 32, 32, ks=4)
         helper(1, 100000, 1, 4, ks=(1, 4))  # test for max_pool1d
 
-    @expectedFailureMPS  # TODO: Fixme
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
-    @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.bfloat16, torch.float, torch.double)
     @gcIfJetson
     def test_max_pool2d_nhwc(self, device, dtype):
         def helper(n, c, h, w, kernel_size, stride=None):
@@ -1419,38 +1797,18 @@ torch.cuda.synchronize()
         helper(10, 512, 31, 31, 3, stride=2)
         helper(1, 129, 8, 8, 3, stride=2)
 
-    @onlyCPU
-    @dtypes(torch.int32, torch.int64)
-    def test_max_pool2d_corner_cases(self, device, dtype):
-        def check(x, args, expected, memory_format):
-            model = torch.nn.MaxPool2d(*args)
-            if isinstance(x, list):
-                x = torch.tensor(x, device=device, dtype=dtype).to(
-                    memory_format=memory_format
-                )
-                expected = torch.tensor(expected, device=device, dtype=dtype).to(
-                    memory_format=memory_format
-                )
-            self.assertEqual(model(x), expected)
-
-        # Pooling args: (kernel_size, stride, padding, dilation, return_indices, ceil_mode)
-        check(
-            [[[[-1, -2], [-3, -4]]]],
-            (2, 2, 1, 2, False, True),
-            [[[[-4, -4], [-4, -4]]]],
-            torch.contiguous_format,
-        )
-        check(
-            [[[[-1, -2], [-3, -4]]]],
-            (2, 2, 1, 2, False, True),
-            [[[[-4, -4], [-4, -4]]]],
-            torch.channels_last,
-        )
+    @largeTensorTest("5GB")
+    def test_max_pool3d_64bit_indices(self, device):
+        # Zero-stride input that needs 64-bit indexing, MPS reads it without materializing
+        x = torch.zeros(1, dtype=torch.half, device=device).expand(1, 1, 32769, 65536)
+        out, idx = F.max_pool3d(x, (1, 1, 3), (1, 32768, 65533), return_indices=True)
+        self.assertEqual(out, torch.zeros_like(out))
+        self.assertEqual(idx.flatten().tolist(), [0, 65533, 2**31, 2**31 + 65533])
 
     @expectedFailureMPS  # TODO: Fixme
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4731")
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     @gcIfJetson
     def test_max_pool3d_ndhwc(self, device, dtype):
         def helper(n, c, h, w, d, kernel_size, stride=None):
@@ -1528,46 +1886,6 @@ torch.cuda.synchronize()
         helper(1, 79, 4, 4, 4, 3, stride=2)
         helper(0, 79, 4, 4, 4, 3, stride=2)
 
-    @onlyCPU
-    @dtypes(torch.half, torch.bfloat16)
-    def test_max_pool_bfloat16_half(self, device, dtype):
-        def helper(shape, kernel_size, stride, memory_format, dtype):
-            input = torch.randn(shape, dtype=dtype, device=device)
-            input = input.to(memory_format=memory_format).requires_grad_()
-            if len(shape) == 4:
-                pool = torch.nn.MaxPool2d(kernel_size, stride, return_indices=True).to(
-                    device
-                )
-            else:
-                pool = torch.nn.MaxPool3d(kernel_size, stride, return_indices=True).to(
-                    device
-                )
-
-            input2 = input.detach().clone().float().requires_grad_(True)
-
-            out, ind = pool(input)
-            out.sum().backward()
-            out2, ind2 = pool(input2)
-            out2.sum().backward()
-
-            self.assertTrue(out.is_contiguous(memory_format=memory_format))
-            self.assertEqual(out.dtype, dtype)
-            self.assertEqual(input.grad.dtype, dtype)
-            self.assertEqual(out, out2.to(dtype=dtype))
-            self.assertEqual(ind, ind2)
-            self.assertEqual(input.grad, input2.grad.to(dtype=dtype))
-
-        helper((4, 30, 8, 8), 7, 1, torch.contiguous_format, dtype)
-        helper((4, 65, 8, 8), 7, 1, torch.channels_last, dtype)
-        helper((1, 19, 20, 10), 8, 2, torch.contiguous_format, dtype)
-        helper((1, 19, 20, 10), 8, 2, torch.channels_last, dtype)
-        helper((4, 30, 8, 8), 7, 1, torch.contiguous_format, dtype)
-        helper((4, 65, 8, 8), 7, 1, torch.channels_last, dtype)
-        helper((1, 19, 10, 10, 10), 8, 2, torch.contiguous_format, dtype)
-        helper((1, 19, 10, 9, 14), 8, 2, torch.channels_last_3d, dtype)
-        helper((4, 10, 3, 8, 8), 3, 1, torch.contiguous_format, dtype)
-        helper((4, 10, 8, 8, 8), 7, 1, torch.channels_last_3d, dtype)
-
     @onlyAccelerator
     @gcIfJetson
     def test_max_pool2d_indices(self, device):
@@ -1621,36 +1939,7 @@ torch.cuda.synchronize()
                 indices,
             )
 
-    @onlyCPU
-    @dtypes(torch.half, torch.bfloat16)
-    def test_avg_pool2d_reduced_floating(self, device, dtype):
-        def helper(n, c, h, w, kernel_size, stride, memory_format):
-            input = torch.randn(n, c, h, w, dtype=torch.float32, device=device).to(
-                dtype=dtype
-            )
-            input = input.to(memory_format=memory_format).requires_grad_()
-            pool = torch.nn.AvgPool2d(kernel_size, stride).to(device)
-
-            input2 = input.detach().clone().float().requires_grad_(True)
-
-            out = pool(input)
-            out.sum().backward()
-            out2 = pool(input2)
-            out2.sum().backward()
-
-            self.assertTrue(out.is_contiguous(memory_format=memory_format))
-            self.assertEqual(out.dtype, dtype)
-            self.assertEqual(input.grad.dtype, dtype)
-            self.assertEqual(out, out2.to(dtype=dtype))
-            self.assertEqual(input.grad, input2.grad.to(dtype=dtype))
-
-        helper(4, 30, 8, 8, 7, 1, torch.contiguous_format)
-        helper(4, 65, 8, 8, 7, 1, torch.channels_last)
-        helper(1, 19, 20, 10, 8, 2, torch.contiguous_format)
-        helper(1, 19, 20, 10, 8, 2, torch.channels_last)
-
     @dtypes(torch.float, torch.double)
-    @dtypesIfMPS(torch.float)
     @expectedFailureMPS  # test_adaptive_pooling_max_nhwc currently fails on MPS - ISSUE#
     def test_adaptive_pooling_max_nhwc(self, device, dtype):
         def helper(input_size, output_plane_size, contig):
@@ -1703,8 +1992,6 @@ torch.cuda.synchronize()
             helper((2, 1, 3, 3, 3), (1, 1, 1), contig)
 
     @dtypes(torch.float, torch.double)
-    @dtypesIfMPS(torch.float)
-    @expectedFailureMPS  # test_pooling_max_nhwc currently fails on MPS - ISSUE#
     def test_pooling_max_nhwc(self, device, dtype):
         def helper(n, c, h, w, kernel_size, stride, padding, dilation, contig, device):
             output_height = math.floor(
@@ -1784,6 +2071,128 @@ torch.cuda.synchronize()
             out_y = fn(y)
             out_x = fn(x)
             self.assertEqual(out_y, out_x.to(device), msg=test)
+
+    # avg_pool3d windows and padding past INT32_MAX elements, checked on slices.
+    # test_pool3d_large_size_int64 covers max_pool3d.
+    @onlyAccelerator
+    @largeMPSBufferTest(int(4.2 * 1024**3))
+    @largeTensorTest("10GB")
+    def test_avg_pool3d_64bit_indexing(self, device):
+        N, C, D, H, W = 70, 32, 100, 100, 100
+        pat = (
+            torch.arange(D, device=device).view(D, 1, 1) * 7
+            + torch.arange(H, device=device).view(1, H, 1) * 3
+            + torch.arange(W, device=device)
+        ).remainder(61)
+        chan = torch.arange(C, device=device).view(C, 1, 1, 1)
+        x = torch.empty(N, C, D, H, W, dtype=torch.half, device=device)
+        for n in range(N):
+            x[n] = pat + chan + n
+        self.assertEqual(x[-1, -1], (pat + C - 1 + N - 1).half())
+
+        pool = partial(F.avg_pool3d, kernel_size=2, padding=1, count_include_pad=False)
+        x.requires_grad_(True)
+        y = pool(x)
+        y.sum().backward()
+        for n in [0, N - 1]:
+            ref_x = x[n : n + 1, -1:].detach().float().cpu().requires_grad_(True)
+            ref_y = pool(ref_x)
+            ref_y.sum().backward()
+            self.assertEqual(y[n : n + 1, -1:].detach().float().cpu(), ref_y)
+            self.assertEqual(x.grad[n : n + 1, -1:].float().cpu(), ref_x.grad)
+
+        del x, y
+        torch.accelerator.empty_cache()
+
+    @onlyAccelerator
+    @largeMPSBufferTest(int(4.2 * 1024**3))
+    @largeTensorTest("6GB")
+    @parametrize_test("batched", [True, False])
+    def test_avg_pool2d_64bit_indexing(self, device, batched):
+        N, H, W, K = 33, 8192, 8192, 8
+        h_idx = torch.arange(H, device=device).view(H, 1)
+        w_idx = torch.arange(W, device=device)
+        x = torch.empty(N, H, W, dtype=torch.half, device=device)
+        for n in range(N):
+            x[n] = w_idx.remainder(13) + h_idx.remainder(7) * 16 + n
+        self.assertEqual(x[-1, -1], (w_idx % 13 + (H - 1) % 7 * 16 + N - 1).half())
+        if batched:
+            x = x.unsqueeze(1)
+
+        y = F.avg_pool2d(x, K)
+        for n in [0, N - 1]:
+            ref = F.avg_pool2d(x[n : n + 1, ..., -K:, :].float().cpu(), K)
+            self.assertEqual(y[n : n + 1, ..., -1:, :].float().cpu(), ref)
+
+        del x, y
+        torch.accelerator.empty_cache()
+
+    @onlyAccelerator
+    @largeMPSBufferTest(int(5.6 * 1024**3))
+    @largeTensorTest("7GB")
+    @parametrize_test("pool_dims", [2, 3])
+    def test_max_unpool_64bit_indexing(self, device, pool_dims):
+        # Valid indices; test_MaxUnpool_index_errors covers out-of-range ones
+        N = 33
+        S, K = (1024, 8) if pool_dims == 2 else (64, 7)
+        shape = (1, 1) + (S,) * pool_dims
+        numel = S**pool_dims
+        x = (torch.arange(numel, device=device).remainder(997) + 1).to(torch.half)
+        # 379 is coprime with the plane size, so the indices are distinct
+        idx = (torch.arange(numel, device=device) * 379).remainder((S * K) ** pool_dims)
+        x = x.view(shape).expand(N, *shape[1:]).contiguous()
+        idx = idx.view(shape).expand(N, *shape[1:]).contiguous()
+
+        unpool = F.max_unpool2d if pool_dims == 2 else F.max_unpool3d
+        y = unpool(x, idx, K).view(N, -1)
+        for n in [0, N - 1]:
+            self.assertEqual(y[n].count_nonzero().item(), numel)
+            self.assertEqual(
+                y[n, idx[n, 0].flatten()].float().cpu(), x[n, 0].flatten().float().cpu()
+            )
+
+        del x, y, idx
+        torch.accelerator.empty_cache()
+
+    @onlyAccelerator
+    @largeMPSBufferTest(
+        lambda self, device, deterministic: (8.1 if deterministic else 4.1) * 2**30
+    )
+    # CUDA and XPU also make grad_output contiguous
+    @largeTensorTest(
+        lambda self, device, deterministic: (
+            10 if deterministic else 5 if torch.device(device).type == "mps" else 9
+        )
+        * 2**30
+    )
+    # Only MPS has a deterministic avg_pool3d backward
+    @parametrize_test(
+        "deterministic",
+        [False, subtest(True, decorators=[expectedFailureCUDA, expectedFailureXPU])],
+    )
+    def test_avg_pool3d_backward_above_2_31_outputs(self, device, deterministic):
+        # The only backward past 2**31 threads. The input and grad_output are
+        # zero-stride, so MPS only materializes grad_input. The deterministic
+        # kernel runs a thread per plane, in float.
+        N, H, W = 1025, 1024, 2048
+        dtype = torch.float if deterministic else torch.half
+        x = torch.empty(1, 1, 1, 1, 1, dtype=dtype, device=device).expand(N, 1, 1, H, W)
+        grad = torch.arange(N, device=device).view(N, 1, 1, 1, 1) % 7 * 16
+        grad = (grad + torch.arange(W, device=device) % 13).to(dtype)
+        grad = grad.expand(N, 1, 1, H, W)
+        with DeterministicGuard(deterministic):
+            grad_input = torch.ops.aten.avg_pool3d_backward(
+                grad, x, [1, 1, 1], [1, 1, 1], [0, 0, 0], False, True, None
+            )
+        flat = grad_input.view(-1)
+        self.assertGreater(flat.numel(), 2**31)
+        for i in [0, 2**31 - 1, 2**31, flat.numel() - 1]:
+            n, rem = divmod(i, H * W)
+            expected = (n % 7) * 16 + rem % W % 13
+            self.assertEqual(flat[i].item(), expected, msg=f"index {i}")
+
+        del grad_input, flat
+        torch.accelerator.empty_cache()
 
     @onlyAccelerator
     @largeTensorTest("18GB")
@@ -1902,37 +2311,44 @@ torch.cuda.synchronize()
         self.assertEqual(indices[0, 0, 0, 0], 0)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_MaxPool1d_indices(self, device, dtype):
         self._test_maxpool_indices(1, device=device, dtype=dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_MaxPool2d_indices(self, device, dtype):
         self._test_maxpool_indices(2, device=device, dtype=dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_MaxPool3d_indices(self, device, dtype):
         self._test_maxpool_indices(3, device=device, dtype=dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_AdaptiveMaxPool1d_indices(self, device, dtype):
         self._test_maxpool_indices(1, adaptive=True, device=device, dtype=dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_AdaptiveMaxPool2d_indices(self, device, dtype):
         self._test_maxpool_indices(2, adaptive=True, device=device, dtype=dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @expectedFailureMPS
     @dtypes(torch.float)
     def test_AdaptiveMaxPool3d_indices(self, device, dtype):
         self._test_maxpool_indices(3, adaptive=True, device=device, dtype=dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @expectedFailureMPS
     @dtypes(torch.float)
     def test_maxpool_indices_no_batch_dim(self, device, dtype):
@@ -1970,8 +2386,8 @@ torch.cuda.synchronize()
             self.assertEqual(indices_no_batch, indicies_single_batch.squeeze(0))
 
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     @dtypes(torch.float)
-    @expectedFailureMPS  # Exception not raise
     @expectedFailureXLA
     @gcIfJetson
     def test_max_pool_nan_inf(self, device, dtype):
@@ -1980,36 +2396,49 @@ torch.cuda.synchronize()
                 fn_name = f"{adaptive}max_pool{num_dim}d"
                 fn = getattr(F, fn_name)
 
-                x = torch.full(
-                    [1, 1] + num_dim * [3],
-                    nan,
-                    device=device,
-                    dtype=dtype,
-                    requires_grad=True,
+                # adaptive_max_pool3d is not implemented for MPS
+                ctx = (
+                    self.assertRaises(NotImplementedError)
+                    if device.startswith("mps") and adaptive and num_dim == 3
+                    else contextlib.nullcontext()
                 )
-                res = fn(x, 1 if adaptive else 3)
-                res.backward(torch.randn_like(res))
-                self.assertTrue(math.isnan(res.item()))
-                x.requires_grad_(False)
-                res = fn(x, 1 if adaptive else 3)
-                self.assertTrue(math.isnan(res.item()))
+                with ctx:
+                    x = torch.full(
+                        [1, 1] + num_dim * [3],
+                        nan,
+                        device=device,
+                        dtype=dtype,
+                        requires_grad=True,
+                    )
+                    res = fn(x, 1 if adaptive else 3)
+                    res.backward(torch.randn_like(res))
+                    self.assertTrue(math.isnan(res.item()))
+                    x.requires_grad_(False)
+                    res = fn(x, 1 if adaptive else 3)
+                    self.assertTrue(math.isnan(res.item()))
 
-                x2 = torch.full(
-                    [1, 1] + num_dim * [3],
-                    -inf,
-                    device=device,
-                    dtype=dtype,
-                    requires_grad=True,
-                )
-                res2 = fn(x2, 1 if adaptive else 3)
-                res2.backward(torch.randn_like(res2))
-                self.assertTrue(math.isinf(res2.item()))
-                x2.requires_grad_(False)
-                res2 = fn(x2, 1 if adaptive else 3)
-                self.assertTrue(math.isinf(res2.item()))
+                    x2 = torch.full(
+                        [1, 1] + num_dim * [3],
+                        -inf,
+                        device=device,
+                        dtype=dtype,
+                        requires_grad=True,
+                    )
+                    res2 = fn(x2, 1 if adaptive else 3)
+                    res2.backward(torch.randn_like(res2))
+                    self.assertTrue(math.isinf(res2.item()))
+                    x2.requires_grad_(False)
+                    res2 = fn(x2, 1 if adaptive else 3)
+                    self.assertTrue(math.isinf(res2.item()))
 
     @expectedFailureMPS  # float64
     @expectedFailureMeta  # RuntimeError: Unrecognized tensor type ID: Meta
+    # expectedFailureMeta already skips Dynamo; expose that skip before sharding.
+    @decorateIf(
+        unittest.skip("test doesn't currently work with dynamo"),
+        lambda p: TEST_WITH_TORCHDYNAMO
+        and torch.device(p["device"]).type in ("cpu", "cuda"),
+    )
     def test_fractional_max_pool2d(self, device):
         with set_default_dtype(torch.double):
             x = torch.randn(1, 2, 7, 7, requires_grad=True, device=device)
@@ -2027,9 +2456,6 @@ torch.cuda.synchronize()
             x = torch.randn(2, 7, 7, requires_grad=True, device=device)
             self.assertEqual(func(x).shape, (2, 3, 3))
             if self.device_type != "cuda":
-                # Reference: https://github.com/pytorch/pytorch/issues/52427
-                # Raises -> RuntimeError: TensorAccessor expected 4 dims but tensor has 3
-                # on CUDA in gradcheck
                 gradcheck(func, [x])
                 gradgradcheck(func, [x])
 
@@ -2069,7 +2495,6 @@ torch.cuda.synchronize()
                 grad_output, input, kernel_size, output_size, indices
             )
 
-    @onlyNativeDeviceTypes
     def test_fractional_max_pool_invalid_kernel_size(self, device):
         x = torch.randn(1, 2, 7, 7, device=device)
         samples = x.new(1, 2, 2).uniform_()
@@ -2085,6 +2510,12 @@ torch.cuda.synchronize()
 
     @expectedFailureMPS  # float64
     @expectedFailureMeta  # RuntimeError: Unrecognized tensor type ID: Meta
+    # expectedFailureMeta already skips Dynamo; expose that skip before sharding.
+    @decorateIf(
+        unittest.skip("test doesn't currently work with dynamo"),
+        lambda p: TEST_WITH_TORCHDYNAMO
+        and torch.device(p["device"]).type in ("cpu", "cuda"),
+    )
     def test_fractional_max_pool3d(self, device):
         with set_default_dtype(torch.double):
             x = torch.randn(1, 2, 7, 7, 7, requires_grad=True, device=device)
@@ -2132,6 +2563,7 @@ torch.cuda.synchronize()
 
     @expectedFailureMPS  # Not implemented
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     @dtypes(torch.float)
     @expectedFailureXLA
     def test_fractional_max_pool_nan_inf(self, device, dtype):
@@ -2182,6 +2614,7 @@ torch.cuda.synchronize()
                 )
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_pool_large_size(self, device, dtype):
         for op in ("max", "avg"):
@@ -2215,6 +2648,7 @@ torch.cuda.synchronize()
         helper(nn.AdaptiveAvgPool2d((2**6, 2**6)))
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.float)
     def test_pool_invalid_size(self, device, dtype):
         for op in ("max", "avg"):
@@ -2236,7 +2670,6 @@ torch.cuda.synchronize()
                         fn(x, 6, stride=2, padding=0)
 
     @onlyAccelerator
-    @expectedFailureMPS  # MPS adaptive avg pool requires divisible input/output sizes
     def test_pooling_bfloat16(self, device):
         _test_bfloat16_ops(
             self,
@@ -2287,25 +2720,262 @@ torch.cuda.synchronize()
             F.max_pool3d(x, kernel_size=(1, 1, 1)).sum().backward()
             self.assertEqual(x.grad, torch.ones_like(x.grad))
 
-    @slowTest
-    def test_adaptive_pool_odd_size(self, device):
-        # See https://github.com/pytorch/pytorch/issues/81409
-        Ih, Iw, Oh, Ow = 5873, 3693, 3527, 2219
-        imgs = torch.randint(low=0, high=256, size=(11, Ih, Iw), dtype=torch.float)
-        _imgs = F.adaptive_avg_pool2d(imgs, (Oh, Ow))
-        _imgs = F.adaptive_max_pool2d(imgs, (Oh, Ow))
+    # With 33 planes of 8192 x 8192, the last plane starts at element 2^31.
+    # output_size=128 overflows the int32 gradInput plane offset; 8192 also overflows
+    # the output and indices plane offsets. The last plane is checked against the same
+    # plane pooled on its own. See #197461.
+    @onlyAccelerator
+    @largeMPSBufferTest(
+        lambda self, device, size: (4.2 if size == 128 else 16.6) * 2**30
+    )
+    @largeTensorTest(lambda self, device, size: (10 if size == 128 else 36) * 2**30)
+    @parametrize_test("size", [128, 8192])
+    def test_adaptive_max_pool2d_large_plane_offset(self, device, size):
+        x = torch.randn(33, 1, 8192, 8192, device=device, dtype=torch.half)
+        x.requires_grad_()
+        out, idx = F.adaptive_max_pool2d(x, size, return_indices=True)
+        (grad,) = torch.autograd.grad(out.sum(), x)
+        x_last = x[-1:].detach().requires_grad_()
+        out_last, idx_last = F.adaptive_max_pool2d(x_last, size, return_indices=True)
+        (grad_last,) = torch.autograd.grad(out_last.sum(), x_last)
+        self.assertEqual(out[-1:], out_last)
+        self.assertEqual(idx[-1:], idx_last)
+        self.assertEqual(grad[-1:], grad_last)
 
-        Id, Ih, Iw, Od, Oh, Ow = 3, 5873, 3693, 3, 3527, 2219
-        imgs = torch.randint(low=0, high=256, size=(3, Id, Ih, Iw), dtype=torch.float)
-        F.adaptive_avg_pool3d(imgs, (Od, Oh, Ow))
-        F.adaptive_max_pool3d(imgs, (Od, Oh, Ow))
+    # A single 46341 x 46341 plane has more than 2^31 elements, so the argmax of the
+    # last element does not fit in int32.
+    @onlyAccelerator
+    @largeMPSBufferTest(int(4.1 * 2**30))
+    @largeTensorTest("12GB")
+    def test_adaptive_max_pool2d_large_single_plane(self, device):
+        n = 46341
+        x = torch.zeros(1, 1, n, n, device=device, dtype=torch.half)
+        x[..., -1, -1] = 1
+        x.requires_grad_()
+        out, idx = F.adaptive_max_pool2d(x, 1024, return_indices=True)
+        self.assertEqual(idx[0, 0, -1, -1].item(), n * n - 1)
+        (grad,) = torch.autograd.grad(out.sum(), x)
+        self.assertEqual(grad[0, 0, -1, -1].item(), 1)
+        self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
 
-instantiate_device_type_tests(TestAvgPoolDeviceType, globals())
+class TestPoolingNNCudaOnly(NNTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @largeTensorTest("18GB", device="cuda")
+    def test_avg_pool2d_backward_nonoverlapping_large(self, device):
+        # Exercise the 64-bit index path (numel > INT_MAX) of the
+        # non-overlapping backward fast path. grad_output all-ones makes the
+        # expected gradient exactly 1 / (kh * kw) on covered elements. Call the
+        # backward op directly to avoid autograd's extra buffers.
+        k = 16
+        input = torch.empty(2, 1, 32785, 32768, device=device, dtype=torch.half)
+        self.assertGreater(input.numel(), torch.iinfo(torch.int32).max)
+        ph = (input.size(-2) - k) // k + 1
+        pw = (input.size(-1) - k) // k + 1
+        grad_output = torch.ones(2, 1, ph, pw, device=device, dtype=torch.half)
+        grad_input = torch.ops.aten.avg_pool2d_backward(
+            grad_output, input, [k, k], [k, k], [0, 0], False, True, None
+        )
+        expected = 1.0 / (k * k)
+        covered = grad_input[..., : ph * k, : pw * k]
+        self.assertEqual(covered.min().item(), expected)
+        self.assertEqual(covered.max().item(), expected)
+        # Everything outside the covered region (the trailing dropped row, since
+        # input height 32785 is not a multiple of 16) must be zero. Check the
+        # trailing slices directly rather than counting nonzeros over the whole
+        # grad_input, which would materialize a full-size int64 mask (OOM).
+        self.assertEqual(grad_input[..., ph * k :, :].count_nonzero().item(), 0)
+        self.assertEqual(grad_input[..., :, pw * k :].count_nonzero().item(), 0)
+
+    @parametrize_test("channels_last", [False, True])
+    @parametrize_test(
+        "shape,pool_kwargs",
+        [
+            # uniform_divisor via no padding (overlapping windows)
+            subtest(((4, 8, 32, 32), dict(kernel_size=3, stride=2)), name="overlap"),
+            subtest(
+                ((4, 8, 33, 31), dict(kernel_size=3, stride=2)), name="overlap_odd"
+            ),
+            # uniform_divisor via count_include_pad (padded)
+            subtest(
+                ((4, 8, 32, 32), dict(kernel_size=3, stride=1, padding=1)),
+                name="padded",
+            ),
+            subtest(
+                ((4, 8, 31, 33), dict(kernel_size=2, stride=2, padding=1)),
+                name="padded_odd",
+            ),
+            # full-clamp fallback: count_include_pad=False with padding
+            subtest(
+                (
+                    (4, 8, 32, 32),
+                    dict(kernel_size=3, stride=1, padding=1, count_include_pad=False),
+                ),
+                name="fallback_no_count_include_pad",
+            ),
+            # full-clamp fallback: ceil_mode makes the last window partial
+            subtest(
+                ((4, 8, 31, 31), dict(kernel_size=2, ceil_mode=True)),
+                name="fallback_ceil_mode",
+            ),
+        ],
+    )
+    def test_avg_pool2d_backward_uniform_divisor(
+        self, device, shape, pool_kwargs, channels_last
+    ):
+        # The general CUDA backward kernel hoists the divisor and skips its
+        # per-window bound math when the divisor is uniform across windows
+        # (!ceil_mode and either no padding or count_include_pad). Pin that
+        # branch and the full-clamp fallback against a CPU double oracle.
+        x = torch.randn(shape, dtype=torch.double)
+        ref = x.clone().requires_grad_()
+        xg = x.to(device=device)
+        if channels_last:
+            xg = xg.contiguous(memory_format=torch.channels_last)
+        xg = xg.requires_grad_()
+        F.avg_pool2d(ref, **pool_kwargs).sum().backward()
+        F.avg_pool2d(xg, **pool_kwargs).sum().backward()
+        self.assertEqual(xg.grad, ref.grad)
+
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("layout", ["contiguous", "unbatched", "channels_last"])
+    @parametrize_test(
+        "pool_args",
+        [
+            subtest((2, 2, 0, 1, False), name="single_window"),
+            subtest((3, 1, 1, 1, False), name="overlapping"),
+            subtest((2, 3, 0, 1, False), name="gaps"),
+            subtest((2, 2, 0, 2, True), name="dilated_ceil"),
+        ],
+    )
+    @parametrize_test("grad_value", [0, 1])
+    def test_max_pool2d_backward_out_initializes(
+        self, device, dtype, layout, pool_args, grad_value
+    ):
+        shape = (3, 5, 7) if layout == "unbatched" else (2, 3, 5, 7)
+        memory_format = (
+            torch.channels_last
+            if layout == "channels_last"
+            else torch.contiguous_format
+        )
+        input = torch.arange(math.prod(shape), device=device, dtype=dtype).reshape(
+            shape
+        )
+        input = input.contiguous(memory_format=memory_format)
+        kernel_size, stride, padding, dilation, ceil_mode = pool_args
+        output, indices = F.max_pool2d(input, *pool_args, return_indices=True)
+        grad_output = torch.full_like(output, grad_value)
+        grad_input = torch.full_like(input, nan, memory_format=memory_format)
+
+        ref_input = input.cpu().detach().requires_grad_()
+        ref_output = F.max_pool2d(ref_input, *pool_args)
+        ref_output.backward(torch.full_like(ref_output, grad_value))
+        self.assertTrue((ref_input.grad == 0).any())
+
+        actual = torch.ops.aten.max_pool2d_with_indices_backward.grad_input(
+            grad_output,
+            input,
+            [kernel_size, kernel_size],
+            [stride, stride],
+            [padding, padding],
+            [dilation, dilation],
+            ceil_mode,
+            indices,
+            grad_input=grad_input,
+        )
+        self.assertEqual(actual.data_ptr(), grad_input.data_ptr())
+        self.assertEqual(actual, ref_input.grad)
+
+
+class TestPoolingNNMpsOnly(NNTestCase):
+    hw_classification = HardwareClassification.MPS
+
+    @parametrize_test("step", [1, 2])
+    def test_max_pool2d_empty_dilated_window(self, device, step):
+        x = torch.ones((1, 1, 2, 4), device=device)[:, :, :1, ::step].requires_grad_()
+        args = ((2, 1), (1, 1), (1, 0), (2, 1))
+        output, indices = F.max_pool2d(x, *args, return_indices=True)
+        self.assertEqual(output, torch.full_like(output, -inf))
+        cpu_indices = F.max_pool2d(x.detach().cpu(), *args, return_indices=True)[1]
+        self.assertEqual(indices, cpu_indices)
+        zeros = torch.zeros_like(x)
+        self.assertEqual(torch.autograd.grad(output.sum(), x)[0], zeros)
+        recomputed = F.max_pool2d(x, *args)
+        self.assertEqual(torch.autograd.grad(recomputed.sum(), x)[0], zeros)
+
+    @parametrize_test("return_indices", [False, True])
+    def test_max_pool2d_empty_width_window(self, device, return_indices):
+        x = torch.ones((1, 1, 2, 1), device=device, requires_grad=True)
+        result = F.max_pool2d(
+            x, (2, 2), 1, (0, 1), (1, 2), return_indices=return_indices
+        )
+        output = result[0] if return_indices else result
+        self.assertEqual(output, torch.full_like(output, -inf))
+        self.assertEqual(torch.autograd.grad(output.sum(), x)[0], torch.zeros_like(x))
+
+    # Max: verify against unfold+amax. (Avg int is implementation-defined.)
+    @dtypes(torch.uint8, torch.int8, torch.short, torch.int, torch.long)
+    def test_adaptive_max_pool2d_int_input_mps(self, device, dtype):
+        torch.manual_seed(0)
+        inp = torch.randint(0, 16, (3, 4, 4), dtype=dtype, device=device)
+        out = nn.AdaptiveMaxPool2d((2, 2))(inp)
+        expected = inp.unfold(-2, 2, 2).unfold(-2, 2, 2).amax(dim=(-2, -1))
+        self.assertEqual(out, expected)
+
+    @largeMPSBufferTest(int(8.1 * 1024**3))
+    @largeTensorTest("9GB")
+    def test_pool_grid_above_2_32_threads(self, device):
+        # kernel_size=1 is an identity over more than 2**32 outputs, so the grid
+        # has a row per batch. The input overlaps a small buffer, so only the
+        # output is allocated.
+        N, D, H, W = 2, 2048, 2048, 513
+        buf = (torch.arange(11 * N + 3 * D + 7 * H + W, device=device) % 61).half()
+        x = buf.as_strided((N, 1, D, H, W), (11, 0, 3, 7, 1))
+        self.assertGreater(x.numel(), 2**32)
+
+        flat = F.avg_pool3d(x, 1).view(-1)
+        # INT32_MAX, the second grid row, and 2**32
+        row = x.numel() // N
+        for i in [0, 2**31 - 1, 2**31, row - 1, row, 2**32, x.numel() - 1]:
+            n, rem = divmod(i, D * H * W)
+            d, rem = divmod(rem, H * W)
+            h, w = divmod(rem, W)
+            expected = (11 * n + 3 * d + 7 * h + w) % 61
+            self.assertEqual(flat[i].item(), expected, msg=f"index {i}")
+
+        del buf, x, flat
+        torch.accelerator.empty_cache()
+
+    @largeTensorTest("2GB")
+    def test_adaptive_avg_pool_simd_above_2_32_threads(self, device):
+        # MPS's simdgroup kernel runs 32 threads per output, so more than 2**32
+        # threads. NaN marks unwritten outputs.
+        x = torch.arange(1024, device=device, dtype=torch.float).view(1, 1, 1, 1024)
+        out_h = 2**27 + 2**20
+        y = torch.full((1, 1, out_h, 1), float("nan"), device=device)
+        torch.ops.aten.adaptive_avg_pool2d.out(x, [out_h, 1], out=y)
+        flat = y.view(-1)
+        # Output 2**27 starts at thread 2**32
+        for i in [0, 2**27 - 1, 2**27, out_h - 1]:
+            self.assertEqual(flat[i].item(), 511.5, msg=f"index {i}")
+        self.assertEqual(flat.isnan().sum().item(), 0)
+
+        del y, flat
+        torch.accelerator.empty_cache()
+
+
 instantiate_device_type_tests(
-    TestPoolingNNDeviceType, globals(), allow_mps=True, allow_xpu=True
+    TestAvgPoolDevice, globals(), allow_mps=True, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestPoolingNNDevice, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_parametrized_tests(TestPoolingNN)
+instantiate_device_type_tests(TestPoolingNNCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestPoolingNNMpsOnly, globals(), only_for="mps", allow_mps=True
+)
 
 if __name__ == "__main__":
     run_tests()

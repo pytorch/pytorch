@@ -10,6 +10,7 @@
 #include <torch/csrc/profiler/python/combined_traceback.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 #include <torch/csrc/utils/pycfunction_helpers.h>
+#include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <torch/csrc/utils/python_strings.h>
 #include <torch/csrc/xpu/Module.h>
@@ -180,8 +181,6 @@ static PyObject* THXPModule_xpuSynchronize(PyObject* self, PyObject* arg) {
   auto device_index = THPUtils_unpackDeviceIndex(arg);
   {
     pybind11::gil_scoped_release no_gil;
-    // Only the SYCL queues we have reserved will be synchronized, see Note
-    // [Synchronize Streams on Device].
     c10::xpu::syncStreamsOnDevice(device_index);
   }
   Py_RETURN_NONE;
@@ -229,6 +228,7 @@ static PyObject* THXPModule_memoryStats(PyObject* self, PyObject* arg) {
       c10::xpu::XPUCachingAllocator::getDeviceStats(device_index);
 
   py::dict result;
+  result["num_ooms"] = stats.num_ooms;
   result["allocation"] = statArrayToDict(stats.allocation);
   result["segment"] = statArrayToDict(stats.segment);
   result["active"] = statArrayToDict(stats.active);
@@ -268,6 +268,47 @@ static PyObject* THXPModule_resetAccumulatedMemoryStats(
   Py_RETURN_NONE;
 }
 
+namespace {
+
+void removeStorageDeleterFns(
+    const std::vector<c10::StorageImpl*>& stale_live_storages,
+    std::unordered_set<void*> definitely_stale_pointers) {
+  for (c10::StorageImpl* stale_storage : stale_live_storages) {
+    auto ptr = stale_storage->data_ptr().get();
+    auto allocated_pointer = definitely_stale_pointers.find(ptr);
+    TORCH_CHECK(allocated_pointer != definitely_stale_pointers.end());
+    auto t = c10::xpu::XPUCachingAllocator::get();
+    bool succeeded = stale_storage->mutable_data_ptr().compare_exchange_deleter(
+        t->raw_deleter(), &c10::detail::deleteNothing);
+
+    TORCH_CHECK(
+        succeeded,
+        "Unexpected deleter function on storage, could not swap function");
+  }
+}
+
+void addStorageDeleterFns(
+    std::vector<c10::StorageImpl*>& storages_to_add_deleters_to,
+    c10::xpu::XPUCachingAllocator::CheckpointDelta& delta) {
+  std::unordered_map<void*, c10::StorageImpl*> storages;
+  for (auto& storage : storages_to_add_deleters_to) {
+    storages[storage->data_ptr().get()] = storage;
+  }
+
+  for (auto& data_ptr : delta.dataptrs_allocd) {
+    auto storage_pair = storages.find(data_ptr.get());
+    if (storage_pair != storages.end()) {
+      auto ctx = storage_pair->second->data_ptr().get_context();
+      TORCH_CHECK(ctx == nullptr, " Not expecting deleter function");
+      storage_pair->second->set_data_ptr_noswap(std::move(data_ptr));
+    } else {
+      data_ptr.release_context();
+    }
+  }
+}
+
+} // namespace
+
 // XPU module initialization
 
 static void registerXpuDeviceProperties(PyObject* module) {
@@ -297,7 +338,7 @@ static void registerXpuDeviceProperties(PyObject* module) {
     }
     return std::move(stream).str();
   };
-  auto gpu_subslice_count = [](const DeviceProp& prop) {
+  auto xe_core_count = [](const DeviceProp& prop) {
     return (prop.gpu_eu_count / prop.gpu_eu_count_per_subslice);
   };
   auto get_device_architecture = [](const DeviceProp& prop) {
@@ -323,28 +364,28 @@ static void registerXpuDeviceProperties(PyObject* module) {
 #define DEFINE_READONLY_MEMBER(member) \
   def_readonly(#member, &DeviceProp::member)
 
-#define THXP_FORALL_DEVICE_PROPERTIES(_)                         \
-  py::class_<DeviceProp>(m, "_XpuDeviceProperties")              \
-      ._(name)                                                   \
-      ._(platform_name)                                          \
-      ._(vendor)                                                 \
-      ._(device_id)                                              \
-      ._(driver_version)                                         \
-      ._(version)                                                \
-      ._(max_compute_units)                                      \
-      ._(gpu_eu_count)                                           \
-      ._(max_work_group_size)                                    \
-      ._(max_num_sub_groups)                                     \
-      ._(memory_clock_rate)                                      \
-      ._(memory_bus_width)                                       \
-      ._(sub_group_sizes)                                        \
-      ._(local_mem_size)                                         \
-      ._(has_fp16)                                               \
-      ._(has_fp64)                                               \
-      ._(has_atomic64)                                           \
-      ._(has_bfloat16_conversions)                               \
-      ._(has_subgroup_matrix_multiply_accumulate)                \
-      ._(has_subgroup_matrix_multiply_accumulate_tensor_float32) \
+#define THXP_FORALL_DEVICE_PROPERTIES(_)               \
+  py::class_<DeviceProp>(m, "_XpuDeviceProperties")    \
+      ._(name)                                         \
+      ._(platform_name)                                \
+      ._(vendor)                                       \
+      ._(device_id)                                    \
+      ._(driver_version)                               \
+      ._(version)                                      \
+      ._(max_compute_units)                            \
+      ._(gpu_eu_count)                                 \
+      ._(max_work_group_size)                          \
+      ._(max_num_sub_groups)                           \
+      ._(memory_clock_rate)                            \
+      ._(memory_bus_width)                             \
+      ._(sub_group_sizes)                              \
+      ._(local_mem_size)                               \
+      ._(has_fp16)                                     \
+      ._(has_fp64)                                     \
+      ._(has_atomic64)                                 \
+      ._(has_bfloat16_conversions)                     \
+      ._(has_subgroup_matrix_multiply_accumulate)      \
+      ._(has_subgroup_matrix_multiply_accumulate_tf32) \
       ._(has_subgroup_2d_block_io)
 
   THXP_FORALL_DEVICE_PROPERTIES(DEFINE_READONLY_MEMBER)
@@ -352,7 +393,8 @@ static void registerXpuDeviceProperties(PyObject* module) {
       .def_readonly("total_memory", &DeviceProp::global_mem_size)
       // TODO: Expose cache size by level when available from SYCL
       .def_readonly("last_level_cache_size", &DeviceProp::global_mem_cache_size)
-      .def_property_readonly("gpu_subslice_count", gpu_subslice_count)
+      .def_property_readonly("gpu_subslice_count", xe_core_count)
+      .def_property_readonly("xe_core_count", xe_core_count)
       .def_property_readonly("architecture", get_device_architecture)
       .def_property_readonly("type", get_device_type)
       .def_property_readonly(
@@ -360,7 +402,7 @@ static void registerXpuDeviceProperties(PyObject* module) {
           [](const DeviceProp& prop) -> XPUuuid { return XPUuuid(prop.uuid); })
       .def(
           "__repr__",
-          [&get_device_type, &gpu_subslice_count](const DeviceProp& prop) {
+          [&get_device_type, &xe_core_count](const DeviceProp& prop) {
             std::ostringstream stream;
             stream << "_XpuDeviceProperties(name='" << prop.name
                    << "', platform_name='" << prop.platform_name << "', type='"
@@ -378,7 +420,7 @@ static void registerXpuDeviceProperties(PyObject* module) {
                    << ", memory_clock_rate=" << prop.memory_clock_rate
                    << "MHz, memory_bus_width=" << prop.memory_bus_width
                    << "-bit, gpu_eu_count=" << prop.gpu_eu_count
-                   << ", gpu_subslice_count=" << gpu_subslice_count(prop)
+                   << ", xe_core_count=" << xe_core_count(prop)
                    << ", max_work_group_size=" << prop.max_work_group_size
                    << ", max_num_sub_groups=" << prop.max_num_sub_groups
                    << ", sub_group_sizes=[" << prop.sub_group_sizes
@@ -406,6 +448,11 @@ static void registerXpuPluggableAllocator(PyObject* module) {
           torch::xpu::XPUPluggableAllocator::XPUPluggableAllocator>>(
       m, "_XPUPluggableAllocator");
 
+  py::class_<
+      c10::xpu::XPUCachingAllocator::AllocatorState,
+      std::shared_ptr<c10::xpu::XPUCachingAllocator::AllocatorState>>(
+      m, "_xpu_XPUAllocator_AllocatorState");
+
   m.def("_xpu_getAllocator", []() {
     return py::cast(torch::xpu::XPUPluggableAllocator::getCurrentAllocator());
   });
@@ -425,6 +472,117 @@ static void registerXpuPluggableAllocator(PyObject* module) {
     return torch::xpu::XPUPluggableAllocator::createCustomAllocator(
         malloc_fn, free_fn);
   });
+  m.def(
+      "_xpu_getCheckpointState",
+      [](c10::DeviceIndex device, c10::xpu::MempoolId_t id) {
+        return c10::xpu::XPUCachingAllocator::getCheckpointState(device, id);
+      });
+  m.def(
+      "_construct_XPU_Tensor_From_Storage_And_Metadata",
+      [](py::dict& metadata, c10::Storage storage) {
+        TORCH_CHECK(
+            storage.device_type() == c10::DeviceType::XPU,
+            "Expected XPU storage");
+        auto dtype =
+            scalarTypeToTypeMeta(toScalarType(metadata["dtype"].ptr()));
+        constexpr c10::DispatchKeySet xpu_dispatch_keys(c10::DispatchKey::XPU);
+        at::Tensor tensor = at::detail::make_tensor_base<c10::TensorImpl>(
+            std::move(storage), xpu_dispatch_keys, dtype);
+        tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
+            metadata["size"].cast<std::vector<int64_t>>(),
+            metadata["stride"].cast<std::vector<int64_t>>());
+        tensor.unsafeGetTensorImpl()->set_storage_offset(
+            metadata["storage_offset"].cast<int64_t>());
+        return tensor;
+      });
+  m.def("_xpu_has_standard_deleter", [](size_t storage_impl_ptr) {
+    auto* storage_impl = reinterpret_cast<c10::StorageImpl*>(storage_impl_ptr);
+    if (storage_impl->device_type() != c10::DeviceType::XPU) {
+      return false;
+    }
+    auto* allocator = c10::xpu::XPUCachingAllocator::get();
+    return storage_impl->data_ptr().get_deleter() == allocator->raw_deleter();
+  });
+  m.def("_xpu_free_and_remove_deleter", [](size_t storage_impl_ptr) {
+    auto* storage_impl = reinterpret_cast<c10::StorageImpl*>(storage_impl_ptr);
+    TORCH_CHECK(
+        storage_impl->device_type() == c10::DeviceType::XPU,
+        "Expected XPU storage");
+    auto* allocator = c10::xpu::XPUCachingAllocator::get();
+    auto* data_ptr = storage_impl->data_ptr().get();
+    bool succeeded = storage_impl->mutable_data_ptr().compare_exchange_deleter(
+        allocator->raw_deleter(), c10::detail::deleteNothing);
+    TORCH_CHECK(succeeded, "Expected standard deleter");
+    allocator->raw_delete(data_ptr);
+  });
+  m.def(
+      "_xpu_checkPoolLiveAllocations",
+      [](c10::DeviceIndex device,
+         at::xpu::MempoolId_t mempool_id,
+         const py::set& expected_live_allocations) {
+        std::unordered_set<void*> allocations;
+        allocations.reserve(expected_live_allocations.size());
+        for (auto& elem : expected_live_allocations) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          allocations.insert(reinterpret_cast<void*>(py::cast<size_t>(elem)));
+        }
+        return c10::xpu::XPUCachingAllocator::checkPoolLiveAllocations(
+            device, mempool_id, allocations);
+      });
+
+  m.def(
+      "_xpu_setCheckpointPoolState",
+      [](c10::DeviceIndex device,
+         std::shared_ptr<c10::xpu::XPUCachingAllocator::AllocatorState> pps,
+         const std::vector<size_t>& stale_storages_ptr,
+         const std::vector<size_t>& storages_to_add_deleters_to_ptr = {}) {
+        std::unordered_set<c10::StorageImpl*> ptr_set;
+        // iterate on std::vector for determinism
+        std::vector<c10::StorageImpl*> ptrs;
+        for (size_t ptr_int : stale_storages_ptr) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          c10::StorageImpl* ptr = (c10::StorageImpl*)ptr_int;
+          if (!ptr_set.count(ptr)) {
+            ptrs.push_back(ptr);
+            ptr_set.insert(ptr);
+          }
+        }
+        auto delta = c10::xpu::XPUCachingAllocator::setCheckpointPoolState(
+            device, std::move(pps));
+        auto& freed_pointers = delta.ptrs_freed;
+
+        std::unordered_set<void*> allocd_set;
+        for (auto& data_ptr : delta.dataptrs_allocd) {
+          allocd_set.insert(data_ptr.get());
+        }
+        std::unordered_set<void*> freed_pointer_set;
+        size_t definite_freed_count = 0;
+        for (void* ptr : freed_pointers) {
+          if (!allocd_set.count(ptr)) {
+            definite_freed_count += 1;
+          }
+          freed_pointer_set.insert(ptr);
+        }
+        // that block has already been freed,
+        // so even those this will error, so too will the allocator
+        // when the corresponding tensor dies because there is no
+        // live tensor corresponding to it
+        TORCH_CHECK(
+            ptr_set.size() >= definite_freed_count,
+            "Any stale tensors which are being manually freed"
+            " must be passed to set checkpoint");
+
+        removeStorageDeleterFns(ptrs, freed_pointer_set);
+        std::vector<c10::StorageImpl*> storages_to_add_deleters_to;
+        storages_to_add_deleters_to.reserve(
+            storages_to_add_deleters_to_ptr.size());
+        for (size_t ptr_int : storages_to_add_deleters_to_ptr) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          storages_to_add_deleters_to.push_back((c10::StorageImpl*)ptr_int);
+        }
+
+        addStorageDeleterFns(storages_to_add_deleters_to, delta);
+      });
 }
 
 static void bindGetDeviceProperties(PyObject* module) {
@@ -440,6 +598,26 @@ static void bindGetDeviceProperties(PyObject* module) {
 
 static void initXpuMethodBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
+  m.def(
+      "_xpu_xpuCachingAllocator_raw_alloc",
+      [](int64_t size, uintptr_t queue_ptr) {
+        TORCH_CHECK_VALUE(
+            size >= 0,
+            "Invalid memory size: ",
+            size,
+            ". caching_allocator_alloc requires a non-negative size.");
+        py::gil_scoped_release no_gil;
+        return reinterpret_cast<uintptr_t>(
+            c10::xpu::XPUCachingAllocator::raw_alloc_with_stream(
+                static_cast<size_t>(size),
+                // NOLINTNEXTLINE(performance-no-int-to-ptr)
+                reinterpret_cast<sycl::queue*>(queue_ptr)));
+      });
+  m.def("_xpu_xpuCachingAllocator_raw_delete", [](uintptr_t mem_ptr) {
+    py::gil_scoped_release no_gil;
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    c10::xpu::XPUCachingAllocator::raw_delete(reinterpret_cast<void*>(mem_ptr));
+  });
   m.def("_xpu_getMemoryInfo", [](c10::DeviceIndex device_index) {
     py::gil_scoped_release no_gil;
     return at::getDeviceAllocator(at::kXPU)->getMemoryInfo(device_index);
@@ -631,6 +809,9 @@ static void initXpuMethodBindings(PyObject* module) {
     return result;
   });
   m.def("_xpu_recordMemoryHistory", &torch::xpu::_record_memory_history);
+  m.def("_xpu_isHistoryEnabled", []() {
+    return c10::xpu::XPUCachingAllocator::isHistoryEnabled();
+  });
   m.def(
       "_xpu_beginAllocateCurrentThreadToPool",
       [](c10::DeviceIndex device, at::xpu::MempoolId_t mempool_id) {
@@ -652,6 +833,14 @@ static void initXpuMethodBindings(PyObject* module) {
       [](c10::DeviceIndex device, at::xpu::MempoolId_t mempool_id) {
         c10::xpu::XPUCachingAllocator::releasePool(device, mempool_id);
       });
+  m.def("_xpu_pinMemory", [](uintptr_t data_ptr, size_t size) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    c10::xpu::register_host_memory(reinterpret_cast<void*>(data_ptr), size);
+  });
+  m.def("_xpu_unpinMemory", [](uintptr_t data_ptr) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    c10::xpu::unregister_host_memory(reinterpret_cast<void*>(data_ptr));
+  });
 }
 
 // Callback for python part. Used for additional initialization of python
@@ -663,13 +852,10 @@ static PyObject* THXPModule_initExtension(PyObject* self, PyObject* noargs) {
   at::globalContext().lazyInitDevice(c10::DeviceType::XPU);
 
   auto m = THPObjectPtr(PyImport_ImportModule("torch.xpu"));
-  if (!m)
-    throw python_error();
+  TORCH_CHECK_PYTHON(m);
 
   auto set_module_attr = [&](const char* name, PyObject* v) {
-    if (PyObject_SetAttrString(m, name, v) < 0) {
-      throw python_error();
-    }
+    TORCH_CHECK_PYTHON(PyObject_SetAttrString(m, name, v) >= 0);
   };
 
   auto num_gpus = c10::xpu::device_count();

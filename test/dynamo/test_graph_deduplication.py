@@ -9,6 +9,7 @@ from torch._dynamo.output_graph import FakeRootModule
 from torch._dynamo.test_case import TestCase
 from torch._dynamo.testing import extract_graph, extract_graph_and_tracker, normalize_gm
 from torch.compiler import allow_in_graph
+from torch.testing._internal.common_utils import HardwareClassification
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -17,6 +18,8 @@ def graph_str(gm):
 
 
 class GraphDededuplicationTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.exit_stack = contextlib.ExitStack()
@@ -99,7 +102,7 @@ class GraphModule(torch.nn.Module):
         return (mul_1,)
 
     class subgraph_0(torch.nn.Module):
-        def forward(self, subgraph_input_l_x_, subgraph_input_l_y_):
+        def forward(self, subgraph_input_l_x_: "f32[10, 10]", subgraph_input_l_y_: "f32[10, 20]"):
             x0: "f32[10, 10]" = subgraph_input_l_x_ + 1;  subgraph_input_l_x_ = None
 
             y0: "f32[10, 20]" = subgraph_input_l_y_ + 2;  subgraph_input_l_y_ = None
@@ -197,7 +200,7 @@ class GraphModule(torch.nn.Module):
         return (sin,)
 
     class subgraph_0(torch.nn.Module):
-        def forward(self, subgraph_input_x0):
+        def forward(self, subgraph_input_x0: "f32[10, 10]"):
             o: "f32[10, 10]" = subgraph_input_x0 * 7;  subgraph_input_x0 = None
 
             o += 1;  o_1: "f32[10, 10]" = o;  o = None
@@ -323,7 +326,7 @@ class GraphModule(torch.nn.Module):
         return (add,)
 
     class subgraph_0(torch.nn.Module):
-        def forward(self, subgraph_input_l_x_, subgraph_input_l_y_):
+        def forward(self, subgraph_input_l_x_: "f32[10, 10]", subgraph_input_l_y_: "f32[10, 20]"):
             x1: "f32[10, 10]" = subgraph_input_l_x_ + 1;  subgraph_input_l_x_ = None
 
             y1: "f32[10, 20]" = subgraph_input_l_y_ + 2;  subgraph_input_l_y_ = None
@@ -334,7 +337,7 @@ class GraphModule(torch.nn.Module):
             return (z,)
 
     class subgraph_1(torch.nn.Module):
-        def forward(self, subgraph_input_x0, subgraph_input_y0):
+        def forward(self, subgraph_input_x0: "f32[10, 10]", subgraph_input_y0: "f32[10, 20]"):
             a0: "f32[10, 10]" = subgraph_input_x0 + 2;  subgraph_input_x0 = None
 
             b0: "f32[10, 20]" = subgraph_input_y0 + 3;  subgraph_input_y0 = None

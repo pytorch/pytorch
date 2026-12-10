@@ -12,6 +12,9 @@
 #include <torch/csrc/jit/serialization/export_bytecode.h>
 #include <torch/csrc/jit/serialization/import.h>
 #include <torch/csrc/jit/serialization/import_source.h>
+#include <torch/csrc/jit/serialization/pickle.h>
+#include <torch/csrc/jit/serialization/unpickler.h>
+#include <torch/custom_class.h>
 #include <torch/script.h>
 #include <torch/torch.h>
 
@@ -152,6 +155,90 @@ TEST(SerializationTest, TypeTags) {
     ASSERT_TRUE(loaded.type()->isSubtypeOf(*item.expected_type));
     ASSERT_TRUE(item.expected_type->isSubtypeOf(*loaded.type()));
   }
+}
+
+namespace {
+
+// A class whose __setstate__ takes a precisely typed nested container, so that
+// tag restoration has something observable to correct.
+Module moduleWithNestedListState() {
+  Module m("m");
+  m.define(R"JIT(
+    def __getstate__(self) -> List[List[int]]:
+      return [[1, 2, 3]]
+
+    def __setstate__(self, state: List[List[int]]) -> None:
+      pass
+  )JIT");
+  return m;
+}
+
+// What the unpickler hands to the object loader for an archive that carries no
+// serialized container type strings: the right values, but generic tags.
+c10::impl::GenericList genericallyTaggedNestedList() {
+  auto inner = c10::impl::GenericList(AnyType::get());
+  inner.push_back(1);
+  inner.push_back(2);
+  auto outer = c10::impl::GenericList(AnyType::get());
+  outer.push_back(inner);
+  return outer;
+}
+
+} // namespace
+
+// See [type tag serialization] in unpickler.h. Archives at version 2 or lower
+// carry no container type strings, so the object loader has to re-derive the
+// tags from __setstate__'s schema before __setstate__ can run at all.
+TEST(SerializationTest, ObjLoaderRestoresTypeTagsForLegacyArchive) {
+  auto m = moduleWithNestedListState();
+  at::StrongTypePtr type(m._ivalue()->compilation_unit(), m.type());
+
+  auto outer = genericallyTaggedNestedList();
+  auto inner = outer.get(0).toList();
+
+  ObjLoaderFuncWithVersion(type, IValue(outer), /*archive_version=*/2);
+
+  // Corrected in place, on the nested container as well as the outer one.
+  EXPECT_EQ(*outer.elementType(), *ListType::create(IntType::get()));
+  EXPECT_EQ(*inner.elementType(), *IntType::get());
+}
+
+// The two-argument overload has no version to go on, so it stays on the legacy
+// path. Callers that pass it as an ObjLoader depend on this.
+TEST(SerializationTest, ObjLoaderWithoutVersionRestoresTypeTags) {
+  auto m = moduleWithNestedListState();
+  at::StrongTypePtr type(m._ivalue()->compilation_unit(), m.type());
+
+  auto outer = genericallyTaggedNestedList();
+
+  ObjLoaderFunc(type, IValue(outer));
+
+  EXPECT_EQ(*outer.elementType(), *ListType::create(IntType::get()));
+}
+
+// From version 3 on the unpickler has already applied the serialized type
+// strings, so the loader skips the traversal and passes the state through
+// untouched.
+TEST(SerializationTest, ObjLoaderSkipsTypeTagRestorationForModernArchive) {
+  auto m = moduleWithNestedListState();
+  at::StrongTypePtr type(m._ivalue()->compilation_unit(), m.type());
+
+  // An already-tagged state, which is what a version >= 3 archive produces,
+  // loads without the traversal.
+  auto tagged_inner = c10::impl::GenericList(IntType::get());
+  tagged_inner.push_back(1);
+  auto tagged = c10::impl::GenericList(ListType::create(IntType::get()));
+  tagged.push_back(tagged_inner);
+  ObjLoaderFuncWithVersion(type, IValue(tagged), /*archive_version=*/3);
+  EXPECT_EQ(*tagged.elementType(), *ListType::create(IntType::get()));
+
+  // A generically tagged state is left exactly as it arrived. Nothing corrects
+  // it, so __setstate__'s own type check is what rejects it -- which is why
+  // this path is only safe once the unpickler tags containers eagerly.
+  auto untagged = genericallyTaggedNestedList();
+  EXPECT_ANY_THROW(
+      ObjLoaderFuncWithVersion(type, IValue(untagged), /*archive_version=*/3));
+  EXPECT_EQ(*untagged.elementType(), *AnyType::get());
 }
 
 TEST(SerializationTest, TestJitStream_CUDA) {
@@ -359,6 +446,54 @@ TEST(SerializationTest, TestPickleAppend) {
   torch::IValue expected = c10::impl::GenericList(at::AnyType::get());
   expected.toList().push_back(2);
   ASSERT_EQ(expected, actual);
+}
+
+// See NOTE [ Cached type string parsing ]: the cache must be transparent
+// across fresh Unpickler instances and return the same TypePtr per string.
+TEST(SerializationTest, UnpickleContainerTypeTagsAreStableAcrossInstances) {
+  c10::Dict<std::string, at::Tensor> dict;
+  dict.insert("a", torch::ones({2}));
+  std::vector<at::Tensor> tensor_table;
+  auto data = torch::jit::pickle(dict, &tensor_table);
+
+  for (int i = 0; i < 2; ++i) {
+    auto out = torch::jit::unpickle(
+                   data.data(),
+                   data.size(),
+                   /*type_resolver=*/nullptr,
+                   tensor_table)
+                   .toGenericDict();
+    ASSERT_TRUE(*out.keyType() == *c10::StringType::get());
+    ASSERT_TRUE(*out.valueType() == *c10::TensorType::get());
+    ASSERT_TRUE(out.at("a").toTensor().equal(torch::ones({2})));
+  }
+
+  const std::string type_str = "Dict[str, List[Tensor]]";
+  auto cached = Unpickler::defaultTypeParser(type_str);
+  ASSERT_EQ(cached.get(), Unpickler::defaultTypeParser(type_str).get());
+  ASSERT_TRUE(*cached == *ScriptTypeParser().parseType(type_str));
+}
+
+namespace {
+struct LateRegisteredClass : torch::CustomClassHolder {};
+} // namespace
+
+// A quoted custom-class type name parses to null until the class is
+// registered; the parser cache must not pin that null. Registration is
+// process-global and rejects duplicates, so only register on the first run.
+TEST(SerializationTest, UnpicklerTypeParserObservesLateClassRegistration) {
+  const std::string qualified_name =
+      "__torch__.torch.classes._SerializationTest._LateRegisteredClass";
+  const std::string type_str =
+      "\"torch.classes._SerializationTest._LateRegisteredClass\"";
+  if (!getCustomClass(qualified_name)) {
+    ASSERT_EQ(Unpickler::defaultTypeParser(type_str), nullptr);
+    torch::class_<LateRegisteredClass>(
+        "_SerializationTest", "_LateRegisteredClass");
+  }
+  auto type = Unpickler::defaultTypeParser(type_str);
+  ASSERT_NE(type, nullptr);
+  ASSERT_TRUE(type->kind() == c10::TypeKind::ClassType);
 }
 
 } // namespace jit

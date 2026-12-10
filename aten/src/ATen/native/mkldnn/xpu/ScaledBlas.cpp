@@ -7,7 +7,6 @@
 #include <ATen/native/ScaledBlasUtils.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
 #include <ATen/native/xpu/Blas.h>
-#include <ATen/xpu/XPUScaledBlas.h>
 #include <torch/library.h>
 #include <functional>
 
@@ -17,6 +16,7 @@
 #else
 #include <ATen/ops/_addmm_activation_native.h>
 #include <ATen/ops/_efficientzerotensor.h>
+#include <ATen/ops/_scaled_addmm_native.h>
 #include <ATen/ops/_scaled_mm_native.h>
 #include <ATen/ops/_scaled_mm_v2_native.h>
 #include <ATen/ops/_unsafe_view_native.h>
@@ -120,14 +120,16 @@ bool is_blockwise_scaling(
 
 bool is_blockwise_1x128_scaling(const at::Tensor& t, const at::Tensor& scale) {
   return at::isFloat8Type(t.scalar_type()) &&
-      is_blockwise_scaling(t, scale, at::kFloat, 1, 128);
+      (is_blockwise_scaling(t, scale, at::kFloat, 1, 128) ||
+       is_blockwise_scaling(t, scale, at::kFloat8_e8m0fnu, 1, 128));
 }
 
 bool is_blockwise_128x128_scaling(
     const at::Tensor& t,
     const at::Tensor& scale) {
   return at::isFloat8Type(t.scalar_type()) &&
-      is_blockwise_scaling(t, scale, at::kFloat, 128, 128);
+      (is_blockwise_scaling(t, scale, at::kFloat, 128, 128) ||
+       is_blockwise_scaling(t, scale, at::kFloat8_e8m0fnu, 128, 128));
 }
 
 // 1x32 blocks for microscaled fp8 or packed fp4 data and fp8_e8m0fnu scales
@@ -141,6 +143,10 @@ bool is_blockwise_1x32_scaling(const at::Tensor& t, const at::Tensor& scale) {
 bool is_blockwise_1x16_scaling(const at::Tensor& t, const at::Tensor& scale) {
   return t.scalar_type() == c10::ScalarType::Float4_e2m1fn_x2 &&
       is_blockwise_scaling(t, scale, at::kFloat8_e4m3fn, 1, 16);
+}
+
+bool isFloatOrE8m0Type(at::ScalarType t) {
+  return t == at::kFloat || t == at::kFloat8_e8m0fnu;
 }
 
 bool is_desired_scaling(
@@ -191,7 +197,7 @@ std::pair<ScalingType, ScalingType> get_joint_scaling(
       ", 1) and scale_b should be (1, ",
       b.size(1),
       "), and both should be contiguous.\n",
-      "- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (",
+      "- For BlockWise 1x128 scaling, a and b should be float8, scales should be float or float8_e8m0fnu, scale_a should be (",
       a.size(0),
       ", ",
       ceil_div<int64_t>(a.size(1), 128),
@@ -200,7 +206,7 @@ std::pair<ScalingType, ScalingType> get_joint_scaling(
       ", ",
       b.size(1),
       ").\n"
-      "- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (",
+      "- For BlockWise 128x128 scaling, a and b should be float8, scales should be float or float8_e8m0fnu, scale_a should be (",
       ceil_div<int64_t>(a.size(0), 128),
       ", ",
       ceil_div<int64_t>(a.size(1), 128),
@@ -255,6 +261,13 @@ std::pair<ScalingType, ScalingType> get_joint_scaling(
       scale_b.strides());
 }
 
+// out = alpha * (A @ B) + beta * accumulator
+struct ScaledGemmEpilogue {
+  std::optional<Tensor> accumulator;
+  float alpha = 1.0f;
+  float beta = 0.0f;
+};
+
 Tensor& _scaled_gemm(
     const Tensor& mat1,
     const Tensor& mat2,
@@ -265,15 +278,24 @@ Tensor& _scaled_gemm(
     const std::optional<Tensor>& bias,
     const bool use_fast_accum,
     Tensor& out,
-    const std::optional<Tensor>& alpha = std::nullopt) {
+    const std::optional<Tensor>& alpha = std::nullopt,
+    const ScaledGemmEpilogue& epilogue = {},
+    const std::optional<Tensor>& scale_result = std::nullopt) {
   // Note: XPU does not support fast_accum for now, we will warn and always pass
   // false to the call.
   if (use_fast_accum) {
     TORCH_WARN(
         "scaled_mm: fast_accum is not supported in XPU for now. It would silently set use_fast_accum to false.");
   }
-  // TODO: scale_result is not defined or used!
-  std::optional<Tensor> scale_result = std::nullopt;
+  // oneDNN's sum post-op accumulates into dst.
+  if (epilogue.accumulator.has_value() && !out.is_same(*epilogue.accumulator)) {
+    out.copy_(*epilogue.accumulator);
+  }
+  // FP8-out only (CUDA semantics); reciprocal since oneDNN DST scale divides.
+  std::optional<Tensor> dst_scale = std::nullopt;
+  if (scale_result && isFloat8Type(out.scalar_type())) {
+    dst_scale = scale_result->reciprocal();
+  }
   at::native::onednn::scaled_matmul(
       mat1,
       mat2,
@@ -283,9 +305,11 @@ Tensor& _scaled_gemm(
       scaling_choice_a,
       scaling_choice_b,
       bias,
-      scale_result,
+      dst_scale,
       false /* use_fast_accum */,
-      alpha);
+      alpha,
+      epilogue.alpha,
+      epilogue.beta);
 
   return out;
 }
@@ -320,8 +344,8 @@ Tensor& _scaled_gemm(
 //        BlockWise1x32: [K//32, N] (MXFP8/MXFP4, Float8_e8m0fnu);
 //        BlockWise1x16: [K//16, N] (NVFP4, Float8_e4m3fn);
 //        BlockWise128x128: [K//128, N//128]
-//    - `scale_result`: a scalar tensor with the scale of the output (not
-//    currently supported on XPU)
+//    - `scale_result`: a scalar tensor with the scale of the output, only
+//    applied when the output is a Float8 type (ignored for 16/32-bit outputs)
 //    - `use_fast_accum`: not supported on XPU, silently ignored
 //    - `out`: a reference to the output tensor
 
@@ -368,6 +392,18 @@ Tensor& _scaled_mm_out_xpu(
       mat2,
       scale_a,
       scale_b);
+  if ((scaling_choice_a == ScalingType::BlockWise1x128 ||
+       scaling_choice_a == ScalingType::BlockWise128x128) &&
+      (scaling_choice_b == ScalingType::BlockWise1x128 ||
+       scaling_choice_b == ScalingType::BlockWise128x128)) {
+    TORCH_CHECK(
+        scale_a.scalar_type() == scale_b.scalar_type(),
+        "Both scale_a and scale_b must have the same dtype for blockwise "
+        "(DeepSeek-style) scaling, got scale_a.dtype()=",
+        scale_a.scalar_type(),
+        " and scale_b.dtype()=",
+        scale_b.scalar_type());
+  }
   TORCH_CHECK(
       !scale_result ||
           (scale_result->numel() == 1 && scale_result->scalar_type() == kFloat),
@@ -453,7 +489,6 @@ Tensor& _scaled_mm_out_xpu(
     return out;
   }
 
-  // TODO: Scale_result is not supported by now!!
   // API shapes match CUDA v1. oneDNN needs row-major contiguous.
   // scale_a: [M, K//128] or [M//128, K//128] or [M, K//32] or [M, K//16]
   // scale_b: [K//128, N] or [K//128, N//128] or [K//32, N] or [K//16, N]
@@ -462,6 +497,7 @@ Tensor& _scaled_mm_out_xpu(
   // call a contiguous() to ensure row-major for oneDNN
   Tensor scale_a_internal = scale_a;
   Tensor scale_b_internal = scale_b;
+
   if (scaling_choice_a == ScalingType::BlockWise128x128 ||
       scaling_choice_a == ScalingType::BlockWise1x128 ||
       scaling_choice_a == ScalingType::BlockWise1x32 ||
@@ -485,7 +521,10 @@ Tensor& _scaled_mm_out_xpu(
       scaling_choice_b,
       bias,
       false /* use_fast_accum */,
-      out);
+      out,
+      /*alpha=*/std::nullopt,
+      /*epilogue=*/{},
+      scale_result);
 }
 
 Tensor _scaled_mm_xpu(
@@ -511,8 +550,6 @@ Tensor _scaled_mm_xpu(
       out);
 }
 
-using namespace std::placeholders;
-
 namespace scaled_blas = at::native::scaled;
 using scaled_blas::convert_int_to_enum;
 using scaled_blas::ScaledGemmImplementation;
@@ -526,40 +563,22 @@ std::array<ScaleKernelDispatchEntry, 9> scale_kernel_dispatch = {{
      scaled_blas::check_rowwise_recipe,
      ScaledGemmImplementation::ROWWISE_ROWWISE},
     {"block_1x128_128x128",
-     std::bind(
+     std::bind_front(
          scaled_blas::check_deepseek_recipe,
          ScalingType::BlockWise1x128,
-         ScalingType::BlockWise128x128,
-         _1,
-         _2,
-         _3,
-         _4,
-         _5,
-         _6),
+         ScalingType::BlockWise128x128),
      ScaledGemmImplementation::BLOCK_1x128_128x128},
     {"block_128x128_1x128",
-     std::bind(
+     std::bind_front(
          scaled_blas::check_deepseek_recipe,
          ScalingType::BlockWise128x128,
-         ScalingType::BlockWise1x128,
-         _1,
-         _2,
-         _3,
-         _4,
-         _5,
-         _6),
+         ScalingType::BlockWise1x128),
      ScaledGemmImplementation::BLOCK_128x128_1x128},
     {"block_1x128_1x128",
-     std::bind(
+     std::bind_front(
          scaled_blas::check_deepseek_recipe,
          ScalingType::BlockWise1x128,
-         ScalingType::BlockWise1x128,
-         _1,
-         _2,
-         _3,
-         _4,
-         _5,
-         _6),
+         ScalingType::BlockWise1x128),
      ScaledGemmImplementation::BLOCK_1x128_1x128},
     {"mxfp8_mxfp8",
      scaled_blas::check_mxfp8_recipe,
@@ -583,7 +602,8 @@ Tensor& _scaled_tensorwise_tensorwise(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   // Restrictions:
   // A, B are FP8, scales are fp32
 
@@ -612,7 +632,9 @@ Tensor& _scaled_tensorwise_tensorwise(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -625,7 +647,8 @@ Tensor& _scaled_rowwise_rowwise(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   // Restrictions:
   // A, B are FP8, scales are fp32, shape M/N for A/B
   TORCH_CHECK_VALUE(
@@ -675,7 +698,9 @@ Tensor& _scaled_rowwise_rowwise(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -688,7 +713,8 @@ Tensor& _scaled_block1x128_block1x128(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     const bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   //   scale_a: [M, K//128]
   //   scale_b: [N, K//128]
 
@@ -705,22 +731,22 @@ Tensor& _scaled_block1x128_block1x128(
 
   TORCH_CHECK_VALUE(
       scale_a.size(0) == M && scale_a.size(1) == ceil_div<int64_t>(K, 128) &&
-          scale_a.scalar_type() == kFloat,
+          isFloatOrE8m0Type(scale_a.scalar_type()),
       "scale_a must have shape ",
       M,
       " x ",
       ceil_div<int64_t>(K, 128),
-      " Float elements, got ",
+      " Float or Float8_e8m0fnu elements, got ",
       scale_a.sizes());
 
   TORCH_CHECK_VALUE(
       scale_b.size(0) == N && scale_b.size(1) == ceil_div<int64_t>(K, 128) &&
-          scale_b.scalar_type() == kFloat,
+          isFloatOrE8m0Type(scale_b.scalar_type()),
       "scale_b must have shape ",
       N,
       " x ",
       ceil_div<int64_t>(K, 128),
-      " Float elements, got ",
+      " Float or Float8_e8m0fnu elements, got ",
       scale_b.sizes());
 
   // Convert to oneDNN row-major layout:
@@ -742,7 +768,9 @@ Tensor& _scaled_block1x128_block1x128(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -755,7 +783,8 @@ Tensor& _scaled_block128x128_block1x128(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     const bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   //   scale_a: [K//128, M//128]
   //   scale_b: [N, K//128]
   TORCH_CHECK_VALUE(
@@ -772,22 +801,22 @@ Tensor& _scaled_block128x128_block1x128(
   TORCH_CHECK_VALUE(
       scale_a.size(0) == ceil_div<int64_t>(K, 128) &&
           scale_a.size(1) == ceil_div<int64_t>(M, 128) &&
-          scale_a.scalar_type() == kFloat,
+          isFloatOrE8m0Type(scale_a.scalar_type()),
       "scale_a must have shape ",
       ceil_div<int64_t>(K, 128),
       " x ",
       ceil_div<int64_t>(M, 128),
-      " Float elements, got ",
+      " Float or Float8_e8m0fnu elements, got ",
       scale_a.sizes());
 
   TORCH_CHECK_VALUE(
       scale_b.size(0) == N && scale_b.size(1) == ceil_div<int64_t>(K, 128) &&
-          scale_b.scalar_type() == kFloat,
+          isFloatOrE8m0Type(scale_b.scalar_type()),
       "scale_b must have shape ",
       N,
       " x ",
       ceil_div<int64_t>(K, 128),
-      " Float elements, got ",
+      " Float or Float8_e8m0fnu elements, got ",
       scale_b.sizes());
 
   // Convert to oneDNN row-major layout:
@@ -810,7 +839,9 @@ Tensor& _scaled_block128x128_block1x128(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -823,7 +854,8 @@ Tensor& _scaled_block1x128_block128x128(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     const bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   //   scale_a: [M, K//128]
   //   scale_b: [K//128, N//128]
   TORCH_CHECK_VALUE(
@@ -839,23 +871,23 @@ Tensor& _scaled_block1x128_block128x128(
 
   TORCH_CHECK_VALUE(
       scale_a.size(0) == M && scale_a.size(1) == ceil_div<int64_t>(K, 128) &&
-          scale_a.scalar_type() == kFloat,
+          isFloatOrE8m0Type(scale_a.scalar_type()),
       "scale_a must have shape ",
       M,
       " x ",
       ceil_div<int64_t>(K, 128),
-      " Float elements, got ",
+      " Float or Float8_e8m0fnu elements, got ",
       scale_a.sizes());
 
   TORCH_CHECK_VALUE(
       scale_b.size(0) == ceil_div<int64_t>(K, 128) &&
           scale_b.size(1) == ceil_div<int64_t>(N, 128) &&
-          scale_b.scalar_type() == kFloat,
+          isFloatOrE8m0Type(scale_b.scalar_type()),
       "scale_b must have shape ",
       ceil_div<int64_t>(K, 128),
       " x ",
       ceil_div<int64_t>(N, 128),
-      " Float elements, got ",
+      " Float or Float8_e8m0fnu elements, got ",
       scale_b.sizes());
 
   // Convert to oneDNN row-major layout:
@@ -876,7 +908,9 @@ Tensor& _scaled_block1x128_block128x128(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -889,7 +923,8 @@ Tensor& _scaled_mxfp8_mxfp8(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     const bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   // Restrictions:
   // A, B are FP8, scales are e8m0, scale_a: [M, K//32], scale_b: [N, K//32].
   // Unlike CUDA, oneDNN does not swizzle scales; it needs real row-major 2D
@@ -944,7 +979,9 @@ Tensor& _scaled_mxfp8_mxfp8(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -957,7 +994,8 @@ Tensor& _scaled_mxfp4_mxfp4(
     const std::optional<Tensor>& bias,
     const c10::ScalarType out_dtype,
     const bool use_fast_accum,
-    Tensor& out) {
+    Tensor& out,
+    const ScaledGemmEpilogue& epilogue = {}) {
   // Restrictions:
   // A, B are FP4, scales are e8m0, scale_a: [M, K//32], scale_b: [N, K//32].
   // Unlike CUDA, oneDNN does not swizzle scales; it needs real row-major 2D
@@ -1015,7 +1053,9 @@ Tensor& _scaled_mxfp4_mxfp4(
       scaling_choice_b,
       bias,
       use_fast_accum,
-      out);
+      out,
+      std::nullopt,
+      epilogue);
 
   return out;
 }
@@ -1030,7 +1070,8 @@ Tensor& _scaled_nvfp4_nvfp4(
     const bool use_fast_accum,
     Tensor& out,
     const std::optional<Tensor>& global_scale_a = std::nullopt,
-    const std::optional<Tensor>& global_scale_b = std::nullopt) {
+    const std::optional<Tensor>& global_scale_b = std::nullopt,
+    const ScaledGemmEpilogue& epilogue = {}) {
   // Restrictions:
   // A, B are FP4, block scales are float8_e4m3fn, scale_a: [M, K//16],
   // scale_b: [N, K//16]. Two-level scaling additionally takes per-tensor fp32
@@ -1117,9 +1158,338 @@ Tensor& _scaled_nvfp4_nvfp4(
       bias,
       use_fast_accum,
       out,
-      alpha);
+      alpha,
+      epilogue);
 
   return out;
+}
+
+// Shared by _scaled_mm_v2 and _scaled_addmm; with `accumulator` set, computes
+// out = alpha * (A @ B) + beta * accumulator.
+static void _scaled_mm_xpu_v2_impl(
+    const Tensor& mat_a,
+    const Tensor& mat_b,
+    const at::ITensorListRef& scale_a_list,
+    IntArrayRef scale_recipe_a,
+    IntArrayRef swizzle_a,
+    const at::ITensorListRef& scale_b_list,
+    IntArrayRef scale_recipe_b,
+    IntArrayRef swizzle_b,
+    at::OptionalTensorRef bias,
+    bool use_fast_accum,
+    const Tensor& out,
+    const std::optional<Tensor>& accumulator,
+    const Scalar& beta,
+    const Scalar& alpha) {
+  // Materialize the scale lists so the existing acceptance helpers (which
+  // take ArrayRef<Tensor>) work unchanged.
+  std::vector<Tensor> scale_a(scale_a_list.begin(), scale_a_list.end());
+  std::vector<Tensor> scale_b(scale_b_list.begin(), scale_b_list.end());
+  // Reject empty scale lists before accessing scale_a[0] and scale_b[0].
+  TORCH_CHECK_VALUE(
+      !scale_a.empty() && !scale_b.empty(),
+      "scale_a and scale_b must each contain at least one tensor");
+  ArrayRef<Tensor> scale_a_ref(scale_a);
+  ArrayRef<Tensor> scale_b_ref(scale_b);
+
+  // If any of M, K, N is 0 - return early (the tensorwise/rowwise float8 gemm
+  // kernels do not support this case). The output has already been sized by
+  // the structured-op meta function; we only need to zero-fill when K=0.
+  // scaled_addmm handles empty matrices below to preserve beta * accumulator.
+  if (!accumulator.has_value() &&
+      (mat_a.size(0) == 0 || mat_a.size(1) == 0 || mat_b.size(1) == 0)) {
+    if (mat_a.size(1) == 0) {
+      const_cast<Tensor&>(out).zero_();
+    }
+    return;
+  }
+
+  if (bias.has_value()) {
+    TORCH_CHECK_VALUE(
+        bias->scalar_type() == kFloat ||
+            bias->scalar_type() == c10::ScalarType::BFloat16 ||
+            bias->scalar_type() == c10::ScalarType::Half,
+        "Bias must be Float32 or BFloat16 or Half, but got ",
+        bias->scalar_type());
+  }
+  {
+    auto bias_ = bias.has_value() ? *bias : Tensor();
+    std::vector<TensorArg> targs{
+        {out, "out", 0},
+        {mat_a, "mat_a", 1},
+        {mat_b, "mat_b", 2},
+        {bias_, "bias", 3},
+        {scale_a[0], "scale_a", 4},
+        {scale_b[0], "scale_b", 5}};
+    // Two-level NVFP4 additionally passes per-tensor fp32 global scales as
+    // scale_a[1]/scale_b[1].
+    if (scale_a.size() > 1) {
+      targs.emplace_back(scale_a[1], "scale_a_global", 6);
+    }
+    if (scale_b.size() > 1) {
+      targs.emplace_back(scale_b[1], "scale_b_global", 7);
+    }
+    if (accumulator.has_value()) {
+      targs.emplace_back(*accumulator, "input", 8);
+    }
+    checkAllSameGPU(__func__, targs);
+  }
+
+  std::optional<Tensor> bias_opt = bias.has_value()
+      ? std::optional<Tensor>{*bias}
+      : std::optional<Tensor>{std::nullopt};
+
+  auto out_dtype_ = out.scalar_type();
+  Tensor& out_mut = const_cast<Tensor&>(out);
+
+  // Conversion of implicitly-defined enums to explicit
+  auto scale_recipe_a_enum = convert_int_to_enum<ScalingType>(scale_recipe_a);
+  auto swizzle_a_enum = convert_int_to_enum<SwizzleType>(swizzle_a);
+  auto scale_recipe_b_enum = convert_int_to_enum<ScalingType>(scale_recipe_b);
+  auto swizzle_b_enum = convert_int_to_enum<SwizzleType>(swizzle_b);
+
+  // XPU does not support swizzle. swizzle_a/swizzle_b may be omitted (empty)
+  // by Python callers (F.scaled_mm defaults swizzle to None); treat that as
+  // NO_SWIZZLE. Otherwise they must match the recipe count and be all
+  // NO_SWIZZLE.
+  TORCH_CHECK_VALUE(
+      (swizzle_a_enum.empty() ||
+       swizzle_a_enum.size() == scale_recipe_a_enum.size()) &&
+          (swizzle_b_enum.empty() ||
+           swizzle_b_enum.size() == scale_recipe_b_enum.size()),
+      "swizzle_a/swizzle_b must be empty or match the number of scale recipes, got ",
+      swizzle_a_enum.size(),
+      " and ",
+      swizzle_b_enum.size());
+  for (auto s : swizzle_a_enum) {
+    TORCH_CHECK_VALUE(
+        s == SwizzleType::NO_SWIZZLE,
+        "For XPU MX/NVFP4 gemm, scale_a swizzle entries must all be NO_SWIZZLE");
+  }
+  for (auto s : swizzle_b_enum) {
+    TORCH_CHECK_VALUE(
+        s == SwizzleType::NO_SWIZZLE,
+        "For XPU MX/NVFP4 gemm, scale_b swizzle entries must all be NO_SWIZZLE");
+  }
+
+  // at this point we can start working out what we want to be doing
+  // Try to do as few steps as possible.
+  // NOTE: support is deliberately sparse, can explicitly enumerate all
+  // combinations allowed. Do this via a list of defined (name, acceptance,
+  // concrete_impl) tuples.
+  ScaledGemmImplementation gemm_impl = scaled_blas::find_scaled_gemm_impl(
+      scale_kernel_dispatch,
+      mat_a.scalar_type(),
+      scale_recipe_a_enum,
+      scale_a_ref,
+      swizzle_a_enum,
+      mat_b.scalar_type(),
+      scale_recipe_b_enum,
+      scale_b_ref,
+      swizzle_b_enum);
+  TORCH_CHECK_VALUE(
+      gemm_impl != ScaledGemmImplementation::NONE,
+      "Invalid scaling configuration.\n"
+      "- For TensorWise scaling, a and b should be float8, scales should be float and singletons.\n"
+      "- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (",
+      mat_a.size(0),
+      ", 1) and scale_b should be (1, ",
+      mat_b.size(1),
+      "), and both should be contiguous.\n"
+      "- For BlockWise 1x128 scaling, a and b should be float8, scales should be float or float8_e8m0fnu, scale_a should be (",
+      mat_a.size(0),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(1), 128),
+      ") and scale_b should be (",
+      mat_b.size(1),
+      ", ",
+      ceil_div<int64_t>(mat_b.size(0), 128),
+      ").\n"
+      "- For BlockWise 128x128 scaling, a and b should be float8, scales should be float or float8_e8m0fnu, scale_a should be (",
+      ceil_div<int64_t>(mat_a.size(1), 128),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(0), 128),
+      ") and scale_b should be (",
+      ceil_div<int64_t>(mat_b.size(0), 128),
+      ", ",
+      ceil_div<int64_t>(mat_b.size(1), 128),
+      ").\n"
+      "- For MXFP8 BlockWise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should be (",
+      mat_a.size(0),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(1), 32),
+      ") and scale_b should be (",
+      mat_b.size(1),
+      ", ",
+      ceil_div<int64_t>(mat_b.size(0), 32),
+      ").\n"
+      "- For MXFP4 BlockWise 1x32 scaling, a and b should be float4 (packed 2x), scales should be float8_e8m0fnu, scale_a should be (",
+      mat_a.size(0),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(1) * 2, 32),
+      ") and scale_b should be (",
+      mat_b.size(1),
+      ", ",
+      ceil_div<int64_t>(mat_b.size(0) * 2, 32),
+      ").\n"
+      "- For NVFP4 BlockWise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should be (",
+      mat_a.size(0),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(1) * 2, 16),
+      ") and scale_b should be (",
+      mat_b.size(1),
+      ", ",
+      ceil_div<int64_t>(mat_b.size(0) * 2, 16),
+      ").\n"
+      "  For two-level NVFP4, additionally pass per-tensor fp32 global scales as scale_a[1] and scale_b[1] with recipe TensorWise.\n"
+      "Got mat_a.dtype()=",
+      mat_a.scalar_type(),
+      ", scale_a[0].dtype()=",
+      scale_a[0].scalar_type(),
+      ", scale_a[0].size()=",
+      scale_a[0].sizes(),
+      ", scale_a[0].stride()=",
+      scale_a[0].strides(),
+      ", ",
+      "mat_b.dtype()=",
+      mat_b.scalar_type(),
+      ", scale_b[0].dtype()=",
+      scale_b[0].scalar_type(),
+      ", scale_b[0].size()=",
+      scale_b[0].sizes(),
+      " and scale_b[0].stride()=",
+      scale_b[0].strides());
+
+  ScaledGemmEpilogue epilogue;
+  if (accumulator.has_value()) {
+    TORCH_CHECK_VALUE(
+        reinterpret_cast<uintptr_t>(accumulator->const_data_ptr()) % 16 == 0,
+        "input data pointer must be 16-byte aligned");
+    TORCH_CHECK_VALUE(
+        !accumulator->is_neg(), "input must not be a negative view");
+    epilogue.alpha = alpha.to<float>();
+    epilogue.beta = beta.to<float>();
+    if (mat_a.size(0) == 0 || mat_a.size(1) == 0 || mat_b.size(1) == 0 ||
+        epilogue.alpha == 0.0f) {
+      if (epilogue.beta == 0.0f) {
+        out_mut.zero_();
+      } else {
+        at::mul_out(out_mut, *accumulator, beta);
+      }
+      return;
+    }
+    if (epilogue.beta != 0.0f) {
+      epilogue.accumulator = accumulator;
+    }
+  }
+
+  if (gemm_impl == ScaledGemmImplementation::TENSORWISE_TENSORWISE) {
+    _scaled_tensorwise_tensorwise(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::ROWWISE_ROWWISE) {
+    _scaled_rowwise_rowwise(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_128x128_1x128) {
+    _scaled_block128x128_block1x128(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_1x128_128x128) {
+    _scaled_block1x128_block128x128(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_1x128_1x128) {
+    _scaled_block1x128_block1x128(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::MXFP8_MXFP8) {
+    _scaled_mxfp8_mxfp8(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::MXFP4_MXFP4) {
+    _scaled_mxfp4_mxfp4(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::NVFP4_NVFP4) {
+    _scaled_nvfp4_nvfp4(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        scale_a[1],
+        scale_b[1],
+        epilogue);
+  } else if (gemm_impl == ScaledGemmImplementation::NVFP4_NVFP4_SINGLE_SCALE) {
+    _scaled_nvfp4_nvfp4(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias_opt,
+        out_dtype_,
+        use_fast_accum,
+        out_mut,
+        std::nullopt,
+        std::nullopt,
+        epilogue);
+  } else {
+    TORCH_CHECK_VALUE(
+        false, "Invalid state - found an implementation, but not really");
+  }
 }
 
 // V2: Computes matrix multiply + bias while applying scaling to input and
@@ -1175,270 +1545,53 @@ TORCH_IMPL_FUNC(_scaled_mm_xpu_v2_out)
  IntArrayRef contraction_dim,
  bool use_fast_accum,
  const Tensor& out) {
-  // Materialize the scale lists so the existing acceptance helpers (which
-  // take ArrayRef<Tensor>) work unchanged.
-  std::vector<Tensor> scale_a(scale_a_list.begin(), scale_a_list.end());
-  std::vector<Tensor> scale_b(scale_b_list.begin(), scale_b_list.end());
-  ArrayRef<Tensor> scale_a_ref(scale_a);
-  ArrayRef<Tensor> scale_b_ref(scale_b);
+  _scaled_mm_xpu_v2_impl(
+      mat_a,
+      mat_b,
+      scale_a_list,
+      scale_recipe_a,
+      swizzle_a,
+      scale_b_list,
+      scale_recipe_b,
+      swizzle_b,
+      bias,
+      use_fast_accum,
+      out,
+      std::nullopt,
+      Scalar(0),
+      Scalar(1));
+}
 
-  // If any of M, K, N is 0 - return early (the tensorwise/rowwise float8 gemm
-  // kernels do not support this case). The output has already been sized by
-  // the structured-op meta function; we only need to zero-fill when K=0.
-  if (mat_a.size(0) == 0 || mat_a.size(1) == 0 || mat_b.size(1) == 0) {
-    if (mat_a.size(1) == 0) {
-      const_cast<Tensor&>(out).zero_();
-    }
-    return;
-  }
-
-  if (bias.has_value()) {
-    TORCH_CHECK_VALUE(
-        bias->scalar_type() == kFloat ||
-            bias->scalar_type() == c10::ScalarType::BFloat16 ||
-            bias->scalar_type() == c10::ScalarType::Half,
-        "Bias must be Float32 or BFloat16 or Half, but got ",
-        bias->scalar_type());
-  }
-  {
-    auto bias_ = bias.has_value() ? *bias : Tensor();
-    std::vector<TensorArg> targs{
-        {out, "out", 0},
-        {mat_a, "mat_a", 1},
-        {mat_b, "mat_b", 2},
-        {bias_, "bias", 3},
-        {scale_a[0], "scale_a", 4},
-        {scale_b[0], "scale_b", 5}};
-    // Two-level NVFP4 additionally passes per-tensor fp32 global scales as
-    // scale_a[1]/scale_b[1].
-    if (scale_a.size() > 1) {
-      targs.emplace_back(scale_a[1], "scale_a_global", 6);
-    }
-    if (scale_b.size() > 1) {
-      targs.emplace_back(scale_b[1], "scale_b_global", 7);
-    }
-    checkAllSameGPU(__func__, targs);
-  }
-
-  std::optional<Tensor> bias_opt = bias.has_value()
-      ? std::optional<Tensor>{*bias}
-      : std::optional<Tensor>{std::nullopt};
-
-  auto out_dtype_ = out.scalar_type();
-  Tensor& out_mut = const_cast<Tensor&>(out);
-
-  // Conversion of implicitly-defined enums to explicit
-  auto scale_recipe_a_enum = convert_int_to_enum<ScalingType>(scale_recipe_a);
-  auto swizzle_a_enum = convert_int_to_enum<SwizzleType>(swizzle_a);
-  auto scale_recipe_b_enum = convert_int_to_enum<ScalingType>(scale_recipe_b);
-  auto swizzle_b_enum = convert_int_to_enum<SwizzleType>(swizzle_b);
-
-  // XPU does not support swizzle. swizzle_a/swizzle_b may be omitted (empty)
-  // by Python callers (F.scaled_mm defaults swizzle to None); treat that as
-  // NO_SWIZZLE. Otherwise they must match the recipe count and be all
-  // NO_SWIZZLE.
-  TORCH_CHECK_VALUE(
-      (swizzle_a_enum.empty() ||
-       swizzle_a_enum.size() == scale_recipe_a_enum.size()) &&
-          (swizzle_b_enum.empty() ||
-           swizzle_b_enum.size() == scale_recipe_b_enum.size()),
-      "swizzle_a/swizzle_b must be empty or match the number of scale recipes, got ",
-      swizzle_a_enum.size(),
-      " and ",
-      swizzle_b_enum.size());
-  for (auto s : swizzle_a_enum) {
-    TORCH_CHECK_VALUE(
-        s == SwizzleType::NO_SWIZZLE,
-        "For XPU MX/NVFP4 gemm, scale_a swizzle entries must all be NO_SWIZZLE");
-  }
-  for (auto s : swizzle_b_enum) {
-    TORCH_CHECK_VALUE(
-        s == SwizzleType::NO_SWIZZLE,
-        "For XPU MX/NVFP4 gemm, scale_b swizzle entries must all be NO_SWIZZLE");
-  }
-
-  // at this point we can start working out what we want to be doing
-  // Try to do as few steps as possible.
-  // NOTE: support is deliberately sparse, can explicitly enumerate all
-  // combinations allowed. Do this via a list of defined (name, acceptance,
-  // concrete_impl) tuples.
-  ScaledGemmImplementation gemm_impl = scaled_blas::find_scaled_gemm_impl(
-      scale_kernel_dispatch,
-      mat_a.scalar_type(),
-      scale_recipe_a_enum,
-      scale_a_ref,
-      mat_b.scalar_type(),
-      scale_recipe_b_enum,
-      scale_b_ref);
-  TORCH_CHECK_VALUE(
-      gemm_impl != ScaledGemmImplementation::NONE,
-      "Invalid scaling configuration.\n"
-      "- For TensorWise scaling, a and b should be float8, scales should be float and singletons.\n"
-      "- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (",
-      mat_a.size(0),
-      ", 1) and scale_b should be (1, ",
-      mat_b.size(1),
-      "), and both should be contiguous.\n"
-      "- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (",
-      mat_a.size(0),
-      ", ",
-      ceil_div<int64_t>(mat_a.size(1), 128),
-      ") and scale_b should be (",
-      mat_b.size(1),
-      ", ",
-      ceil_div<int64_t>(mat_b.size(0), 128),
-      ").\n"
-      "- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (",
-      ceil_div<int64_t>(mat_a.size(1), 128),
-      ", ",
-      ceil_div<int64_t>(mat_a.size(0), 128),
-      ") and scale_b should be (",
-      ceil_div<int64_t>(mat_b.size(0), 128),
-      ", ",
-      ceil_div<int64_t>(mat_b.size(1), 128),
-      ").\n"
-      "- For MXFP8 BlockWise 1x32 scaling, a and b should be float8, scales should be float8_e8m0fnu, scale_a should be (",
-      mat_a.size(0),
-      ", ",
-      ceil_div<int64_t>(mat_a.size(1), 32),
-      ") and scale_b should be (",
-      mat_b.size(1),
-      ", ",
-      ceil_div<int64_t>(mat_b.size(0), 32),
-      ").\n"
-      "- For MXFP4 BlockWise 1x32 scaling, a and b should be float4 (packed 2x), scales should be float8_e8m0fnu, scale_a should be (",
-      mat_a.size(0),
-      ", ",
-      ceil_div<int64_t>(mat_a.size(1) * 2, 32),
-      ") and scale_b should be (",
-      mat_b.size(1),
-      ", ",
-      ceil_div<int64_t>(mat_b.size(0) * 2, 32),
-      ").\n"
-      "- For NVFP4 BlockWise 1x16 scaling, a and b should be float4 (packed 2x), scales should be float8_e4m3fn, scale_a should be (",
-      mat_a.size(0),
-      ", ",
-      ceil_div<int64_t>(mat_a.size(1) * 2, 16),
-      ") and scale_b should be (",
-      mat_b.size(1),
-      ", ",
-      ceil_div<int64_t>(mat_b.size(0) * 2, 16),
-      ").\n"
-      "  For two-level NVFP4, additionally pass per-tensor fp32 global scales as scale_a[1] and scale_b[1] with recipe TensorWise.\n"
-      "Got mat_a.dtype()=",
-      mat_a.scalar_type(),
-      ", scale_a[0].dtype()=",
-      scale_a[0].scalar_type(),
-      ", scale_a[0].size()=",
-      scale_a[0].sizes(),
-      ", scale_a[0].stride()=",
-      scale_a[0].strides(),
-      ", ",
-      "mat_b.dtype()=",
-      mat_b.scalar_type(),
-      ", scale_b[0].dtype()=",
-      scale_b[0].scalar_type(),
-      ", scale_b[0].size()=",
-      scale_b[0].sizes(),
-      " and scale_b[0].stride()=",
-      scale_b[0].strides());
-
-  if (gemm_impl == ScaledGemmImplementation::TENSORWISE_TENSORWISE) {
-    _scaled_tensorwise_tensorwise(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::ROWWISE_ROWWISE) {
-    _scaled_rowwise_rowwise(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_128x128_1x128) {
-    _scaled_block128x128_block1x128(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_1x128_128x128) {
-    _scaled_block1x128_block128x128(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_1x128_1x128) {
-    _scaled_block1x128_block1x128(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::MXFP8_MXFP8) {
-    _scaled_mxfp8_mxfp8(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::MXFP4_MXFP4) {
-    _scaled_mxfp4_mxfp4(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else if (gemm_impl == ScaledGemmImplementation::NVFP4_NVFP4) {
-    _scaled_nvfp4_nvfp4(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut,
-        scale_a[1],
-        scale_b[1]);
-  } else if (gemm_impl == ScaledGemmImplementation::NVFP4_NVFP4_SINGLE_SCALE) {
-    _scaled_nvfp4_nvfp4(
-        mat_a,
-        mat_b,
-        scale_a[0],
-        scale_b[0],
-        bias_opt,
-        out_dtype_,
-        use_fast_accum,
-        out_mut);
-  } else {
-    TORCH_CHECK_VALUE(
-        false, "Invalid state - found an implementation, but not really");
-  }
+TORCH_IMPL_FUNC(_scaled_addmm_xpu_out)
+(const Tensor& self,
+ const Tensor& mat1,
+ const Tensor& mat2,
+ const at::ITensorListRef& scale_a_list,
+ IntArrayRef recipe_a,
+ IntArrayRef swizzle_a,
+ const at::ITensorListRef& scale_b_list,
+ IntArrayRef recipe_b,
+ IntArrayRef swizzle_b,
+ IntArrayRef contraction_dim,
+ const Scalar& beta,
+ const Scalar& alpha,
+ bool use_fast_accum,
+ const Tensor& out) {
+  _scaled_mm_xpu_v2_impl(
+      mat1,
+      mat2,
+      scale_a_list,
+      recipe_a,
+      swizzle_a,
+      scale_b_list,
+      recipe_b,
+      swizzle_b,
+      at::OptionalTensorRef(),
+      use_fast_accum,
+      out,
+      self,
+      beta,
+      alpha);
 }
 
 } // namespace at::native
