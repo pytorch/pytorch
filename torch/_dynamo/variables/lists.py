@@ -18,7 +18,6 @@ import collections
 import operator
 import sys
 from typing import Any, Optional, TYPE_CHECKING
-from typing_extensions import TypeIs
 
 import torch
 import torch.fx
@@ -80,10 +79,14 @@ from .object_protocol import (
     maybe_get_python_type,
     pyindex_check,
     pyiter_next,
+    pylist_check,
     pylong_as_ssize_t,
     pynumber_as_ssize_t,
     pynumber_index,
+    pyslice_check,
     python_constant_repr_impl,
+    pytuple_check,
+    pytuple_checkexact,
     repr_guard,
     type_implements_nb_index,
     vt_is_iterable,
@@ -95,22 +98,6 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
     from .functions import UserFunctionVariable
-
-
-def pytuple_checkexact(obj: VariableTracker) -> bool:
-    return obj.python_type() is tuple
-
-
-def pytuple_check(obj: VariableTracker) -> bool:
-    return issubclass(obj.python_type(), tuple)
-
-
-def pylist_check(obj: VariableTracker) -> bool:
-    return issubclass(obj.python_type(), list)
-
-
-def pylist_checkexact(obj: VariableTracker) -> bool:
-    return obj.python_type() is list
 
 
 def _cpython_has_simple_slice_bug() -> bool:
@@ -2429,10 +2416,16 @@ class ByteArrayVariable(VariableTracker):
                     args=list(e.args),
                 )
         except AsPythonConstantNotImplementedError:
+            # Unlike list.index, bytearray.index treats None bounds as omitted.
+            bounds = list(args[1:])
+            if len(bounds) == 2 and bounds[1].is_constant_none():
+                bounds.pop()
+            if bounds and bounds[0].is_constant_none():
+                bounds[0] = ConstantVariable.create(0)
             not_found_msg = ConstantVariable.create(self._index_not_found_msg)
             return tx.inline_user_function_return(
                 VariableTracker.build(tx, polyfills.index),
-                [self] + list(args),
+                [self, args[0], *bounds],
                 {**kwargs, "not_found_msg": not_found_msg},
             )
 
@@ -2467,12 +2460,13 @@ class ByteArrayVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # Shared by bytearray.count/find/rfind. These are C method descriptors
-        # without a code object; inlining them raises an internal AttributeError
-        # instead of a graph break. Decline so dispatch falls through to
-        # unimplemented(), the same fallback bytearray_hex/bytearray_decode use
-        # below. Keyword arguments are already rejected by MethodFlags before
-        # the handler runs, so only the positional count needs checking here.
+        # Shared by bytearray.count/find/rfind/startswith/endswith. These are C
+        # method descriptors without a code object; inlining them raises an
+        # internal AttributeError instead of a graph break. Decline so dispatch
+        # falls through to unimplemented(), the same fallback
+        # bytearray_hex/bytearray_decode use below. Keyword arguments are
+        # already rejected by MethodFlags before the handler runs, so only the
+        # positional count needs checking here.
         check_positional(tx, name, len(args), 1, 3)
         try:
             const_args = [arg.as_python_constant() for arg in args]
@@ -2492,6 +2486,17 @@ class ByteArrayVariable(VariableTracker):
     ) -> VariableTracker | None:
         return self._bytearray_search(tx, "count", args, kwargs)
 
+    @staticmethod
+    def _is_plain_constant_arg(arg: VariableTracker) -> bool:
+        # Not UserDefinedConstantVariable: an int, float or str subclass may
+        # define __buffer__, which must not run at trace time.
+        arg = arg.realize()
+        if isinstance(arg, ByteArrayVariable) or ConstantVariable.is_constant_vt(arg):
+            return True
+        if istype(arg, (ListVariable, TupleVariable)):
+            return all(ByteArrayVariable._is_plain_constant_arg(i) for i in arg.items)
+        return False
+
     def _bytearray_constant_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -2499,6 +2504,8 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
         method: str,
     ) -> VariableTracker | None:
+        if not all(map(self._is_plain_constant_arg, [*args, *kwargs.values()])):
+            return None
         try:
             const_args = [arg.as_python_constant() for arg in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
@@ -2567,6 +2574,22 @@ class ByteArrayVariable(VariableTracker):
     ) -> VariableTracker | None:
         return self._bytearray_search(tx, "rfind", args, kwargs)
 
+    def bytearray_startswith(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._bytearray_search(tx, "startswith", args, kwargs)
+
+    def bytearray_endswith(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._bytearray_search(tx, "endswith", args, kwargs)
+
     def bytearray_hex(
         self,
         tx: "InstructionTranslatorBase",
@@ -2601,13 +2624,15 @@ class ByteArrayVariable(VariableTracker):
             raise_observed_exception(type(e), tx, args=list(e.args))
         return ConstantVariable.create(result)
 
-    def bytearray_append(
+    def _bytearray_byte_method(
         self,
         tx: "InstructionTranslatorBase",
+        name: str,
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # bytearray_append_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # Shared by bytearray.append/remove: both take one byte through
+        # PyNumber_Index and raise ValueError for a bad or missing byte.
         if not self.is_mutable():
             return None
         item = pynumber_index(tx, args[0])
@@ -2615,13 +2640,22 @@ class ByteArrayVariable(VariableTracker):
             return None
         new_data = bytearray(self.data)
         try:
-            new_data.append(item.as_python_constant())
+            getattr(new_data, name)(item.as_python_constant())
         except ValueError as e:
             raise_observed_exception(ValueError, tx, args=list(e.args))
         tx.output.side_effects.mutation(self)
         # New buffer: do not mutate a sourced live object during tracing.
         self.data = new_data
         return ConstantVariable.create(None)
+
+    def bytearray_append(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_append_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        return self._bytearray_byte_method(tx, "append", args, kwargs)
 
     def bytearray_extend(
         self,
@@ -2729,6 +2763,35 @@ class ByteArrayVariable(VariableTracker):
         tx.output.side_effects.mutation(self)
         self.data = new_data
         return ConstantVariable.create(result)
+
+    def bytearray_remove(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_remove_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # An unbound call on a bytearray subclass, bytearray.remove(sub, x),
+        # reaches here with a UserDefinedObjectVariable, which has no data:
+        # decline so it runs in eager.
+        if not isinstance(self, ByteArrayVariable):
+            return None
+        return self._bytearray_byte_method(tx, "remove", args, kwargs)
+
+    def bytearray_clear(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_clear_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # Unbound subclass call: see bytearray_remove.
+        if not isinstance(self, ByteArrayVariable) or not self.is_mutable():
+            return None
+        tx.output.side_effects.mutation(self)
+        # New buffer: do not mutate a sourced live object during tracing.
+        self.data = bytearray()
+        return ConstantVariable.create(None)
 
     def bytearray_join(
         self,
@@ -3004,6 +3067,8 @@ class ByteArrayVariable(VariableTracker):
         "rsplit": Method(bytearray_rsplit),
         "find": Method(bytearray_find),
         "rfind": Method(bytearray_rfind),
+        "startswith": Method(bytearray_startswith),
+        "endswith": Method(bytearray_endswith),
         "splitlines": Method(bytearray_splitlines),
         "partition": Method(bytearray_partition),
         "rpartition": Method(bytearray_rpartition),
@@ -3013,6 +3078,8 @@ class ByteArrayVariable(VariableTracker):
         "extend": Method(bytearray_extend),
         "insert": Method(bytearray_insert),
         "pop": Method(bytearray_pop),
+        "remove": Method(bytearray_remove),
+        "clear": Method(bytearray_clear),
         "join": Method(bytearray_join),
         "upper": Method(bytearray_upper),
         "lower": Method(bytearray_lower),
@@ -3460,10 +3527,6 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/sliceobject.c#L564-L570
     tp_methods = {"indices": Method(indices)}
-
-
-def pyslice_check(obj: VariableTracker) -> TypeIs[SliceVariable]:
-    return isinstance(obj, SliceVariable)
 
 
 class BaseListIteratorVariable(IteratorVariable):
