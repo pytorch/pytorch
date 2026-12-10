@@ -5620,6 +5620,33 @@ class Layout(OutputSpec):
 class FixedLayout(Layout):
     """A Tensor layout we cannot change"""
 
+    def __init__(
+        self,
+        device: torch.device,
+        dtype: torch.dtype,
+        size: Sequence[_IntLike],
+        stride: Sequence[Expr] | None = None,
+        offset: Expr = Integer(0),
+        is_pinned: bool = False,
+    ) -> None:
+        super().__init__(device, dtype, size, stride, offset, is_pinned)
+        if sizevars := getattr(V.graph, "sizevars", None):
+            # Tensor metadata may retain Min/Max expressions whose branches
+            # are already determined by the graph's shape constraints.
+            strides = None
+            for dim, s in enumerate(self.stride):
+                if not isinstance(s, Expr) or s.is_Atom or not s.has(Min, Max):
+                    continue
+                simplified = sizevars.shape_env.simplify(s)
+                if simplified != s:
+                    if strides is None:
+                        strides = list(self.stride)
+                    strides[dim] = simplified
+            if strides is not None:
+                self.stride = (
+                    tuple(strides) if isinstance(self.stride, tuple) else strides
+                )
+
     def make_indexer(self) -> Callable[[Sequence[Expr]], Expr]:
         """A closure containing math to read a given element"""
         return _fixed_indexer(self.size, self.stride, self.offset)
