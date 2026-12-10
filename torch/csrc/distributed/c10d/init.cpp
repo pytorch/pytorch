@@ -4816,13 +4816,29 @@ Returns:
           py::arg("pool"),
           py::arg("symm") = false,
           py::call_guard<py::gil_scoped_release>(),
-          R"(Register ``pool``'s segments with this communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
+          R"(Register ``pool``'s segments with this communicator. With ``symm=True``,
+its segments also get symmetric windows; this and later segment allocations
+are collective. Call :meth:`deregister_mem_pool` before changing ``symm``.
+For pools from ``dist._new_mem_pool``, only the group and symmetric setting
+are validated; requesting ``symm=True`` for a ``symmetric=False`` pool raises.)")
       .def(
           "deregister_mem_pool",
           &::c10d::nccl2::ProcessGroupNCCL::deregisterMemPool,
           py::arg("pool"),
           py::call_guard<py::gil_scoped_release>(),
-          R"(Deregister ``pool`` from this communicator and tear down its segment windows.)")
+          R"(Deregister ``pool`` from this communicator and tear down its segment windows
+now, which is local to the rank. Synchronize outstanding work that uses the pool
+first. For pools from ``dist._new_mem_pool``, this is a no-op; freeing segments
+removes registrations.)")
+      .def(
+          "_segment_has_window",
+          [](::c10d::nccl2::ProcessGroupNCCL& self, uintptr_t ptr) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            return self.lookupSegmentWindow(reinterpret_cast<void*>(ptr))
+                       .first != nullptr;
+          },
+          py::arg("ptr"),
+          py::call_guard<py::gil_scoped_release>())
       .def(
           "perform_nocolor_split",
           &::c10d::nccl2::ProcessGroupNCCL::performNocolorSplit)
@@ -4899,6 +4915,16 @@ Returns:
             self.getPrimary()->performNocolorSplit(device);
           })
       .def(
+          "_segment_has_window",
+          [](::c10d::nccl2::ProcessGroupNCCLLazy& self, uintptr_t ptr) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            void* addr = reinterpret_cast<void*>(ptr);
+            return self.getPrimary()->lookupSegmentWindow(addr).first !=
+                nullptr;
+          },
+          py::arg("ptr"),
+          py::call_guard<py::gil_scoped_release>())
+      .def(
           "register_mem_pool",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self,
              at::cuda::MemPool* pool,
@@ -4906,7 +4932,11 @@ Returns:
           py::arg("pool"),
           py::arg("symm") = false,
           py::call_guard<py::gil_scoped_release>(),
-          R"(Register ``pool``'s segments with the primary communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
+          R"(Register ``pool``'s segments with the primary communicator. With ``symm=True``,
+its segments also get symmetric windows; this and later segment allocations
+are collective. Call :meth:`deregister_mem_pool` before changing ``symm``.
+For pools from ``dist._new_mem_pool``, only the group and symmetric setting
+are validated; requesting ``symm=True`` for a ``symmetric=False`` pool raises.)")
       .def(
           "deregister_mem_pool",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self,
@@ -4915,7 +4945,10 @@ Returns:
           },
           py::arg("pool"),
           py::call_guard<py::gil_scoped_release>(),
-          R"(Deregister ``pool`` from the primary communicator and tear down its segment windows.)")
+          R"(Deregister ``pool`` from the primary communicator and tear down its segment
+windows now, which is local to the rank. Synchronize outstanding work that uses
+the pool first. For pools from ``dist._new_mem_pool``, this is a no-op; freeing
+segments removes registrations.)")
       .def(
           "_comm_ptr",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self) {
