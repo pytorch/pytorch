@@ -7,25 +7,42 @@ import logging
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, cast, TYPE_CHECKING
 
 import sympy
 
 import torch
+from torch._higher_order_ops.flex_attention import _resolve_out_dtype
 from torch._inductor.virtualized import V
 from torch._logging import warning_once
-from torch.nn.attention.flex_attention import _Backend
-from torch.utils._sympy.functions import FloorDiv
+from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
+from torch.utils._sympy.functions import CeilDiv, Max
 
-from ...ir import ComputedBuffer, ExternKernel, FixedLayout, TensorBox
-from ...lowering import empty, empty_strided, lowerings, register_lowering, to_dtype
+from ...ir import (
+    ComputedBuffer,
+    ExternKernel,
+    FixedLayout,
+    is_dense_contiguous_storage_and_layout,
+    TensorBox,
+)
+from ...lowering import (
+    empty,
+    empty_strided,
+    full_like,
+    lowerings,
+    register_lowering,
+    to_dtype,
+)
+from ...runtime.hints import DeviceProperties, get_warp_size
 from ...runtime.runtime_utils import is_power_of_2
 from ...select_algorithm import (
     autotune_select_algorithm,
     SymbolicGridFn,
     TritonTemplate,
 )
-from ...utils import can_use_tma, use_flex_tdm_descriptor
+from ...utils import _rocm_native_device_arch_name, can_use_tma, use_flex_tdm_descriptor
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
@@ -36,6 +53,7 @@ from .common import (
     create_placeholder,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
+    get_gqa_shared_heads,
     infer_dense_strides,
     is_tensor_ir_node,
     load_flex_template,
@@ -55,6 +73,8 @@ from .flex_flash_attention import (
     is_trivial_mask_graph,
     is_trivial_score_graph,
 )
+from .flex_flydsl_attention import create_flydsl_flex_attention_kernel
+from .flex_flydsl_backward import create_flydsl_flex_attention_backward_kernel
 
 
 if TYPE_CHECKING:
@@ -76,6 +96,18 @@ def _sanitize_kernel_options_for_triton(
     sanitized = dict(kernel_options)
     backend = cast(_Backend, sanitized.pop("BACKEND", "AUTO"))
     return sanitized, backend
+
+
+def _check_out_dtype_supported(
+    backend: _Backend,
+    out_dtype: torch.dtype,
+    input_dtype: torch.dtype,
+    name: str = "out_dtype",
+) -> None:
+    if backend in ("FLASH", "FLYDSL") and out_dtype != input_dtype:
+        raise NotImplementedError(
+            f"flex_attention {name}={out_dtype} is not supported with BACKEND='{backend}'."
+        )
 
 
 def raise_flex_kernel_options_error(
@@ -123,9 +155,71 @@ def flex_attention_grid(batch_size, q_heads, num_queries, d_model, meta, *, cdiv
     """How is this kernel parallelized?
     We create a grid of (ceil_div(n_queries, query_block_size), batch_size, num_heads)
     Each block is responsible for iterating over blocks of keys and values calculating
-    the final attention output.
+    the final attention output. With NUM_XCCS the grid is flattened so the kernel
+    can remap programs across XCCs.
     """
+    if "NUM_XCCS" in meta:
+        return (cdiv(num_queries, meta["BLOCK_M"]) * batch_size * q_heads, 1, 1)
     return (cdiv(num_queries, meta["BLOCK_M"]), batch_size, q_heads)
+
+
+# Archs the remap is enabled on by default, where it has been benchmarked. The
+# XCC count comes from the device, as it depends on the compute partition mode.
+# TODO: add gfx1250 (MI450) once the remap is benchmarked there.
+_XCC_REMAP_ARCHS = ("gfx942", "gfx950")
+
+
+def _default_num_xccs(device: torch.device) -> int | None:
+    if torch.version.hip is None or device.type != "cuda":
+        return None
+    if _rocm_native_device_arch_name(str(device)).split(":")[0] not in _XCC_REMAP_ARCHS:
+        return None
+    return DeviceProperties.create(device).xcc_count
+
+
+# HIP's limit on total threads along a grid dimension, as in _check_max_grid_x.
+_MAX_GRID_WORK_ITEMS = 2**31 - 1
+
+
+def _set_num_xccs(
+    kernel_options: dict[str, Any],
+    default_num_xccs: int | None,
+    num_programs: sympy.Expr,
+    device: torch.device,
+) -> sympy.Expr | None:
+    """Set NUM_XCCS when the flattened grid fits. Returns the grid's work-item
+    count when that was decided from the size hint, for _guard_num_xccs."""
+    num_xccs = kernel_options.pop("NUM_XCCS", default_num_xccs)
+    if num_xccs is None:
+        return None
+    if type(num_xccs) is not int or num_xccs < 0:
+        raise ValueError(f"NUM_XCCS must be a non-negative int, got {num_xccs!r}")
+    if num_xccs <= 1:
+        return None
+    sizevars = V.graph.sizevars
+    work_items = num_programs * kernel_options["num_warps"] * get_warp_size(device)
+    hinted = None
+    if not sizevars.statically_known_leq(work_items, _MAX_GRID_WORK_ITEMS):
+        # As in expr_fits_within_32bit: AOTI doesn't check guards, so a bounded
+        # range must fit statically; otherwise decide on the hint. Unbacked
+        # sizes have no hint and keep the 3D grid.
+        if V.aot_compilation and sizevars.statically_known_true(work_items < 1e20):
+            return None
+        if not sizevars.shape_env.has_guarding_hint(work_items):
+            return None
+        if sizevars.guarding_hint_or_throw(work_items) > _MAX_GRID_WORK_ITEMS:
+            return None
+        hinted = work_items
+    kernel_options["NUM_XCCS"] = num_xccs
+    return hinted
+
+
+def _guard_num_xccs(hinted_work_items: list[sympy.Expr]) -> None:
+    # One guard on the largest remapped grid among the added choices, instead of
+    # one per config, so a cached graph is only reused for inputs it fits.
+    if hinted_work_items:
+        largest = Max(*hinted_work_items)
+        V.graph.sizevars.check_leq(largest, _MAX_GRID_WORK_ITEMS)
 
 
 def set_float32_precision(kernel_options: dict[str, Any], dtype: torch.dtype) -> None:
@@ -172,6 +266,8 @@ def flex_attention(
     kernel_options: dict[str, Any],
     score_mod_other_buffers,
     mask_mod_other_buffers,
+    *,
+    out_dtype: torch.dtype | None = None,
 ):
     """The main lowering for the flex_attention hop
     This can currently lower to one of 4 templates:
@@ -180,6 +276,12 @@ def flex_attention(
     3. Cpu specific CPP template
     4. MPS specific Metal template
     """
+    out_dtype = _resolve_out_dtype(query.get_dtype(), out_dtype)
+    if out_dtype != query.get_dtype() and query.get_device().type in ("cpu", "mps"):
+        raise NotImplementedError(
+            f"flex_attention out_dtype={out_dtype} is not supported on "
+            f"{query.get_device().type}."
+        )
     if query.get_device().type == "cpu":
         return lower_cpu(
             query,
@@ -237,6 +339,7 @@ def flex_attention(
     ) = block_mask
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
+    _check_out_dtype_supported(backend, out_dtype, query.get_dtype())
 
     # Early check for FLASH backend: reject scalar captures that cannot be
     # represented by flash-attn aux_scalars before building subgraph buffers.
@@ -248,6 +351,9 @@ def flex_attention(
     if backend == "FLASH":
         score_mod_other_buffers = realize_captures_for_cutedsl(score_mod_other_buffers)
         mask_mod_other_buffers = realize_captures_for_cutedsl(mask_mod_other_buffers)
+    elif backend == "FLYDSL":
+        score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
+        mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
 
     placeholder_inps = [
         create_placeholder(name, dtype, query.get_device())
@@ -287,6 +393,27 @@ def flex_attention(
         sympy.Ne(query.get_size()[1], key.get_size()[1]),
     )
 
+    if backend == "FLYDSL":
+        return create_flydsl_flex_attention_kernel(
+            query=query,
+            key=key,
+            value=value,
+            kv_num_blocks=kv_num_blocks,
+            kv_indices=kv_indices,
+            full_kv_num_blocks=full_kv_num_blocks,
+            full_kv_indices=full_kv_indices,
+            subgraph=subgraph,
+            mask_graph=mask_graph,
+            score_mod_other_buffers=score_mod_other_buffers,
+            mask_mod_other_buffers=mask_mod_other_buffers,
+            scale=scale,
+            sparse_q_block_size=SPARSE_Q_BLOCK_SIZE,
+            sparse_kv_block_size=SPARSE_KV_BLOCK_SIZE,
+            subgraph_buffer=subgraph_buffer,
+            mask_graph_buffer=mask_graph_buffer,
+            write_max_scores=kernel_options.get("OUTPUT_MAX", True),
+        )
+
     can_use_decode = _use_flex_decoding(
         query, kv_indices, value, kernel_options, enable_gqa
     )
@@ -310,6 +437,7 @@ def flex_attention(
             mask_graph_buffer,
             score_mod_other_buffers,
             mask_mod_other_buffers,
+            out_dtype=out_dtype,
         )
 
     (
@@ -403,7 +531,7 @@ def flex_attention(
 
     layout = FixedLayout(
         query.get_device(),
-        query.get_dtype(),
+        out_dtype,
         [B, Hq, seq_len_q, v_head_dim],
         stride=[sympy.sympify(s) for s in out_strides],
     )
@@ -424,8 +552,7 @@ def flex_attention(
     kernel_options.setdefault("SM_SCALE", scale)
 
     # Determine GQA broadcast factor.
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
-    kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
+    kernel_options.setdefault("GQA_SHARED_HEADS", get_gqa_shared_heads(Hq, Hkv))
 
     # Inside of Triton kernel, only apply partial masking if partial blocks are computed.
     # full_kv_num_blocks is None if partial blocks are not computed
@@ -442,15 +569,59 @@ def flex_attention(
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.guard_int(query.get_size()[-1])
-    configs: list[FlexConfig] = V.choices.get_flex_attention_fwd_configs(
-        head_dim, seq_len_q, dtype, query.get_device().type
-    )
-
     # Mark SPARSE_KV_BLOCK_SIZE & SPARSE_Q_BLOCK_SIZE as static shapes and add guards.
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_KV_BLOCK_SIZE)
     SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)
 
+    unrefined_configs: list[FlexConfig] = V.choices.get_flex_attention_fwd_configs(
+        head_dim,
+        seq_len_q,
+        dtype,
+        query.get_device().type,
+        V.graph.sizevars.guard_int(v_head_dim),
+    )
+    # Not a top-level import: the heuristics module imports kernel templates,
+    # and importing the kernel package imports this module.
+    from ...heuristics.template.triton import FlexAttentionConfigContext
+
+    context = FlexAttentionConfigContext(
+        batch_size=B,
+        kv_batch_size=Bkv,
+        num_heads=Hq,
+        num_kv_heads=Hkv,
+        seq_len_q=seq_len_q,
+        seq_len_kv=seq_len_kv,
+        qk_head_dim=qk_head_dim,
+        v_head_dim=v_head_dim,
+        qk_head_dim_rounded=kernel_options["QK_HEAD_DIM_ROUNDED"],
+        v_head_dim_rounded=kernel_options["V_HEAD_DIM_ROUNDED"],
+        dtype=dtype,
+        key_dtype=key.get_dtype(),
+        value_dtype=value.get_dtype(),
+        device=query.get_device(),
+        inputs_contiguous=all(
+            is_dense_contiguous_storage_and_layout(node) for node in (query, key, value)
+        ),
+        is_noop_block_mask=(
+            not has_full_blocks
+            and SPARSE_Q_BLOCK_SIZE == _LARGE_SPARSE_BLOCK_SIZE
+            and SPARSE_KV_BLOCK_SIZE == _LARGE_SPARSE_BLOCK_SIZE
+            and is_trivial_mask_graph(mask_graph.graph_module)
+        ),
+        score_mod_reads_buffers=bool(score_mod_other_buffers),
+        kernel_options=MappingProxyType(dict(kernel_options)),
+    )
+    configs = V.choices.refine_flex_attention_fwd_configs(unrefined_configs, context)
+    if unrefined_configs and not configs:
+        raise RuntimeError(
+            f"{type(V.choices).__name__}.refine_flex_attention_fwd_configs returned "
+            "no configs for a non-empty pool"
+        )
+
     original_kernel_options = kernel_options.copy()
+    device = query.get_device()
+    default_num_xccs = _default_num_xccs(device)
+    hinted_work_items: list[sympy.Expr] = []
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0
     invalid_block_options: dict[str, Any] | None = None
@@ -550,6 +721,11 @@ def flex_attention(
             if hasattr(conf, attrib):
                 cur_kernel_options[attrib] = getattr(conf, attrib)
 
+        num_programs = CeilDiv(seq_len_q, cur_kernel_options["BLOCK_M"]) * Bq * Hq
+        hinted = _set_num_xccs(
+            cur_kernel_options, default_num_xccs, num_programs, device
+        )
+
         error = flex_attention_template.maybe_append_choice(
             choices=choices,
             input_nodes=[
@@ -577,12 +753,15 @@ def flex_attention(
         )
         if error is not None and len(configs) == 1:
             raise error
+        if error is None and hinted is not None:
+            hinted_work_items.append(hinted)
+    _guard_num_xccs(hinted_work_items)
 
     # Let the active choices handler append any backend-specific flex-attention
     # template choices (e.g. TLX on Blackwell in fbcode). No-op by default.
     choices = V.choices.append_flex_attention_choices(
         choices,
-        configs,
+        unrefined_configs,
         [
             query,
             key,
@@ -642,20 +821,20 @@ def flex_attention(
 
 @SymbolicGridFn
 def flex_attention_backward_grid(
-    batch_size, q_heads, num_queries, d_model, kv_heads, num_key_value, meta, *, cdiv
+    batch_size, _q_heads, num_queries, d_model, kv_heads, num_key_value, meta, *, cdiv
 ):
     """How is this kernel parallelized?
     We create a grid of (ceil_div(n_queries, query_block_size) * heads_ratio + ceil_div(n_kv, kv_block_size), batch_size, kv_heads)
     Currently this is only parallelizing over batch* kv_heads, but we can, and want to
     parallelize over ceil_div(q_heads//kv_heads * num_key_value, key_value_block_size).
     To do this will either require atomic updates to some grad values or to have a two pass kernel design.
+    With NUM_XCCS the grid is flattened so the kernel can remap programs across XCCs.
     """
-    return (
-        cdiv(num_queries, meta["BLOCK_M2"]) * (q_heads // kv_heads)
-        + cdiv(num_key_value, meta["BLOCK_N1"]),
-        batch_size,
-        kv_heads,
-    )
+    q_pids = cdiv(num_queries, meta["BLOCK_M2"]) * meta["GQA_SHARED_HEADS"]
+    num_pids = q_pids + cdiv(num_key_value, meta["BLOCK_N1"])
+    if "NUM_XCCS" in meta:
+        return (num_pids * batch_size * kv_heads, 1, 1)
+    return (num_pids, batch_size, kv_heads)
 
 
 flex_attention_backward_template = TritonTemplate(
@@ -664,6 +843,54 @@ flex_attention_backward_template = TritonTemplate(
     source=load_flex_template("flex_backwards") + load_flex_template("utilities"),
     always_freeze_layout=True,
 )
+
+
+def _fuse_nested_index_backward(joint_graph: torch.fx.GraphModule) -> None:
+    r"""Fuse the backward of table[i][j] into one scatter for table[i, j]."""
+    from torch._inductor.pattern_matcher import (
+        CallFunction,
+        KeywordArg,
+        Match,
+        PatternMatcherPass,
+        register_graph_pattern,
+    )
+
+    scatter = torch.ops.flex_lib.zeros_and_scatter.default
+    patterns = PatternMatcherPass(pass_name="flex_attention_index_backward")
+
+    def same_shape(match: Match) -> bool:
+        args = match.kwargs
+        shapes = (args["shape"][len(args["indices"]) :], args["inner_shape"])
+        remaining, inner = torch.fx.map_arg(shapes, lambda n: n.meta["val"])
+        return statically_known_true(sym_eq(remaining, inner))
+
+    @register_graph_pattern(
+        CallFunction(
+            scatter,
+            KeywordArg("shape"),
+            KeywordArg("indices"),
+            CallFunction(
+                scatter,
+                KeywordArg("inner_shape"),
+                KeywordArg("inner_indices"),
+                KeywordArg("value"),
+            ),
+        ),
+        extra_check=same_shape,
+        # pyrefly: ignore [bad-argument-type]
+        pass_dict=patterns,
+    )
+    def fuse(match: Match, shape, indices, inner_shape, inner_indices, value):
+        match.output_node().args = (shape, [*indices, *inner_indices], value)
+        match.erase_nodes()
+
+    # Matching runs backward through the graph; repeat to collapse longer chains.
+    changed = False
+    while patterns.apply(joint_graph):
+        changed = True
+    if changed:
+        joint_graph.graph.lint()
+        joint_graph.recompile()
 
 
 def validate_joint_graph(joint_graph: torch.fx.Graph):
@@ -685,7 +912,10 @@ def validate_joint_graph(joint_graph: torch.fx.Graph):
                         "    bias1 = bias.clone()\n"
                         "    def score_mod(score, b, h, q_idx, kv_idx):\n"
                         "        return score + bias[q_idx] + bias1[kv_idx]\n\n"
-                        "Note that this solution will use additional memory."
+                        "Note that this solution will use additional memory.\n\n"
+                        "For chained indexing with operations in between, such as "
+                        "(table[idx] * 2)[0], apply all indices in one indexing "
+                        "expression instead: table[idx, 0] * 2."
                     )
     return
 
@@ -748,28 +978,34 @@ def process_joint_outputs(
 @register_lowering(
     torch.ops.higher_order.flex_attention_backward, type_promotion_kind=None
 )
-def flex_attention_backward(*args, **kwargs):
+def flex_attention_backward(
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    grad_out,
+    grad_logsumexp,
+    fw_graph,
+    joint_graph,
+    block_mask,
+    scale,
+    kernel_options,
+    score_mod_other_buffers,
+    mask_mod_other_buffers,
+    *,
+    grad_dtype: torch.dtype | None = None,
+):
     """Lowering for the flex_attention_backward op in triton"""
-    (
-        query,
-        key,
-        value,
-        out,
-        logsumexp,
-        grad_out,
-        grad_logsumexp,
-        fw_graph,
-        joint_graph,
-        block_mask,
-        scale,
-        kernel_options,
-        score_mod_other_buffers,
-        mask_mod_other_buffers,
-    ) = args
     if query.get_device().type == "mps":
         raise NotImplementedError(
             "flex_attention backward is not yet supported on MPS. "
             "Use torch.no_grad() for inference."
+        )
+    grad_dtype = _resolve_out_dtype(query.get_dtype(), grad_dtype, "grad_dtype")
+    if grad_dtype != query.get_dtype() and query.get_device().type == "cpu":
+        raise NotImplementedError(
+            f"flex_attention_backward grad_dtype={grad_dtype} is not supported on cpu."
         )
     (
         _,  # q_length
@@ -790,6 +1026,14 @@ def flex_attention_backward(*args, **kwargs):
         SPARSE_KV_BLOCK_SIZE,
         mask_graph,
     ) = block_mask
+
+    if grad_out is None:
+        # Only the logsumexp was differentiated (e.g. return_aux=AuxRequest(lse=True)).
+        grad_out = full_like(out, 0, dtype=query.get_dtype())
+    else:
+        # A wider out_dtype widens grad_out; the kernels take it in the input dtype.
+        # use_compute_types=False keeps the rounding when the cast is fused.
+        grad_out = to_dtype(grad_out, query.get_dtype(), use_compute_types=False)
 
     (
         query,
@@ -840,6 +1084,8 @@ def flex_attention_backward(*args, **kwargs):
         )
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
+    _check_out_dtype_supported(backend, out.get_dtype(), dtype)
+    _check_out_dtype_supported(backend, grad_dtype, dtype, "grad_dtype")
     if backend == "FLASH":
         _check_flash_supported_scalar_captures(
             score_mod_other_buffers, mask_mod_other_buffers, backward=True
@@ -871,6 +1117,37 @@ def flex_attention_backward(*args, **kwargs):
     else:
         kernel_options.setdefault("IS_DIVISIBLE", False)
 
+    if backend == "FLYDSL":
+        flydsl_result = create_flydsl_flex_attention_backward_kernel(
+            query,
+            key,
+            value,
+            out,
+            logsumexp,
+            grad_out,
+            grad_logsumexp,
+            scale,
+            SPARSE_Q_BLOCK_SIZE,
+            SPARSE_KV_BLOCK_SIZE,
+            fw_subgraph=fw_graph,
+            mask_graph=mask_graph,
+            score_mod_other_buffers=list(score_mod_other_buffers),
+            mask_mod_other_buffers=list(mask_mod_other_buffers),
+            kv_num_blocks=kv_num_blocks,
+            kv_indices=kv_indices,
+            full_kv_num_blocks=full_kv_num_blocks,
+            full_kv_indices=full_kv_indices,
+            dq_accum_fp32=cast(
+                bool,
+                kernel_options.get(
+                    "bwd_FLYDSL_DQ_ACCUM_FP32",
+                    kernel_options.get("FLYDSL_DQ_ACCUM_FP32", True),
+                ),
+            ),
+        )
+        if flydsl_result is not None:
+            return flydsl_result
+
     fwd_placeholder_inps = [
         create_placeholder(name, dtype, device)
         for name, dtype in [
@@ -891,6 +1168,7 @@ def flex_attention_backward(*args, **kwargs):
     ]
     # Sometimes we have weird unused nodes here
     joint_graph.graph_module.graph.eliminate_dead_code()
+    _fuse_nested_index_backward(joint_graph.graph_module)
 
     # It is hard to raise nice errors for some joint graphs during subgraph lowering
     # This lets us do some checks before attempting to lower
@@ -929,8 +1207,13 @@ def flex_attention_backward(*args, **kwargs):
         score_mod_other_buffers=score_mod_other_buffers,
     ):
         needs_block_mask = not is_trivial_mask_graph(mask_graph.graph_module)
+        # Defensive: the FLASH backward's LSE stride handling is unverified, so give
+        # it dense LSE and dLSE buffers like the forward produces.
+        logsumexp = cast(TensorBox, ExternKernel.require_contiguous(logsumexp))
         if grad_logsumexp is not None:
-            (grad_logsumexp,) = maybe_realize([grad_logsumexp])
+            grad_logsumexp = cast(
+                TensorBox, ExternKernel.require_contiguous(grad_logsumexp)
+            )
 
         score_is_trivial = is_trivial_score_graph(fw_graph.graph_module)
         return create_flex_flash_attention_backward_kernel(
@@ -968,7 +1251,7 @@ def flex_attention_backward(*args, **kwargs):
 
     layout_broadcasted_k = FixedLayout(
         key.get_device(),
-        key.get_dtype(),
+        grad_dtype,
         key_size,
         stride=[sympy.sympify(s) for s in key_strides],
     )
@@ -993,7 +1276,7 @@ def flex_attention_backward(*args, **kwargs):
     grad_query = empty_strided(
         query_size,
         stride=[sympy.sympify(s) for s in grad_query_strides],
-        dtype=query.get_dtype(),
+        dtype=grad_dtype,
         device=query.get_device(),
     )
 
@@ -1004,14 +1287,14 @@ def flex_attention_backward(*args, **kwargs):
     broadcasted_grad_value = empty_strided(
         value_size,
         stride=[sympy.sympify(s) for s in value_strides],
-        dtype=value.get_dtype(),
+        dtype=grad_dtype,
         device=value.get_device(),
     )
 
     kernel_options.setdefault("SM_SCALE", scale)
 
     # Determine GQA factor
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
+    gqa_shared_heads = get_gqa_shared_heads(Hq, Hkv)
     kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
 
     # Inside of Triton kernel, only apply partial masking if partial blocks are computed.
@@ -1033,7 +1316,10 @@ def flex_attention_backward(*args, **kwargs):
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.guard_int(query.get_size()[-1])
     configs: list[FlexBwDConfig] = V.choices.get_flex_attention_bwd_configs(
-        head_dim, dtype, query.get_device().type
+        head_dim,
+        dtype,
+        query.get_device().type,
+        V.graph.sizevars.guard_int(v_head_dim),
     )
 
     # Default config for warp specialization
@@ -1041,6 +1327,8 @@ def flex_attention_backward(*args, **kwargs):
     invalid_block_options: dict[str, Any] | None = None
 
     original_kernel_options = kernel_options.copy()
+    default_num_xccs = _default_num_xccs(device)
+    hinted_work_items: list[sympy.Expr] = []
     bwd_input_nodes = [
         query,
         key,
@@ -1153,7 +1441,14 @@ def flex_attention_backward(*args, **kwargs):
             if hasattr(conf, attrib):
                 cur_kernel_options[attrib] = getattr(conf, attrib)
 
-        flex_attention_backward_template.maybe_append_choice(
+        q_pids = CeilDiv(seq_len_q, cur_kernel_options["BLOCK_M2"]) * gqa_shared_heads
+        num_pids = q_pids + CeilDiv(seq_len_kv, cur_kernel_options["BLOCK_N1"])
+        num_programs = num_pids * Bq * Hkv
+        hinted = _set_num_xccs(
+            cur_kernel_options, default_num_xccs, num_programs, device
+        )
+
+        error = flex_attention_backward_template.maybe_append_choice(
             choices=choices,
             input_nodes=bwd_input_nodes,
             layout=layout_broadcasted_k,  # We use store_output only for grad_key
@@ -1162,6 +1457,9 @@ def flex_attention_backward(*args, **kwargs):
             call_sizes=query.get_size() + key.get_size()[1:3],
             **cur_kernel_options,
         )
+        if error is None and hinted is not None:
+            hinted_work_items.append(hinted)
+    _guard_num_xccs(hinted_work_items)
 
     choices = V.choices.append_flex_attention_backward_choices(
         choices,

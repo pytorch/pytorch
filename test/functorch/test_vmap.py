@@ -27,7 +27,6 @@ from common_utils import (
     is_valid_inplace_sample_input,
     opsToleranceOverride,
     skip,
-    skipIf,
     tol1,
     xfail,
     xfailIf,
@@ -54,8 +53,10 @@ from torch.testing._internal.common_cuda import (
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
+    expectedFailureCUDA,
     instantiate_device_type_tests,
-    onlyCUDA,
+    onlyAccelerator,
+    onlyCPU,
     OpDTypes,
     ops,
     skipOps,
@@ -64,14 +65,15 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
     markDynamoStrictTest,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     skipIfTorchDynamo,
     subtest,
-    TEST_MPS,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -109,6 +111,8 @@ class EnableVmapFallbackWarnings:
 
 @markDynamoStrictTest
 class TestVmapAPI(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_non_tensor_output_raises(self):
         with self.assertRaisesRegex(ValueError, "got type <class 'float'>"):
             vmap(lambda x: 3.14)(torch.ones(3))
@@ -1148,89 +1152,6 @@ class TestVmapAPI(TestCase):
                 o = torch.vmap(torch.square)(t)
         self.assertEqual(o, torch.square(t))
 
-    def _test_vmap_autocast(self, device):
-        if torch.device(device).type == "cpu":
-            amp_dtype = torch.bfloat16
-        else:
-            amp_dtype = torch.float16
-
-        a_float32 = torch.rand(4, 2, 3, device=device)
-        b_float32 = torch.rand(4, 3, 2, device=device)
-        c_float32 = torch.rand(4, 2, 2, device=device)
-        d_float32 = torch.rand(4, 3, 2, device=device)
-
-        # Case 1, autocast inside vmapped function
-        def func1(x, y, z, w):
-            with torch.autocast(dtype=amp_dtype, device_type=device):
-                e_float16 = torch.matmul(x, y)
-                if e_float16.dtype != amp_dtype:
-                    raise AssertionError(
-                        f"Expected dtype {amp_dtype}, got {e_float16.dtype}"
-                    )
-                f_float16 = torch.matmul(z, e_float16)
-                if f_float16.dtype != amp_dtype:
-                    raise AssertionError(
-                        f"Expected dtype {amp_dtype}, got {f_float16.dtype}"
-                    )
-            return torch.matmul(w, f_float16.float())
-
-        expected = func1(a_float32, b_float32, c_float32, d_float32)
-        out = vmap(func1)(a_float32, b_float32, c_float32, d_float32)
-        if not expected.allclose(out):
-            raise AssertionError("Expected func1 output to be close to vmap output")
-
-        # Case 2, autocast decorator inside vmapped function
-        @torch.autocast(dtype=amp_dtype, device_type=device)
-        def func2(x, y, z, w):
-            e_float16 = torch.matmul(x, y)
-            if e_float16.dtype != amp_dtype:
-                raise AssertionError(
-                    f"Expected dtype {amp_dtype}, got {e_float16.dtype}"
-                )
-            f_float16 = torch.matmul(z, e_float16)
-            if f_float16.dtype != amp_dtype:
-                raise AssertionError(
-                    f"Expected dtype {amp_dtype}, got {f_float16.dtype}"
-                )
-            return torch.matmul(w, f_float16)
-
-        expected = func2(a_float32, b_float32, c_float32, d_float32)
-        out = vmap(func2)(a_float32, b_float32, c_float32, d_float32)
-        if not expected.allclose(out):
-            raise AssertionError("Expected func2 output to be close to vmap output")
-
-        # Case 3, autocast is outside vmapped function
-        def func3(x, y, z, w):
-            e_float16 = torch.matmul(x, y)
-            if e_float16.dtype != amp_dtype:
-                raise AssertionError(
-                    f"Expected dtype {amp_dtype}, got {e_float16.dtype}"
-                )
-            f_float16 = torch.matmul(z, e_float16)
-            if f_float16.dtype != amp_dtype:
-                raise AssertionError(
-                    f"Expected dtype {amp_dtype}, got {f_float16.dtype}"
-                )
-            return torch.matmul(w, f_float16)
-
-        with torch.autocast(dtype=amp_dtype, device_type=device):
-            expected = func3(a_float32, b_float32, c_float32, d_float32)
-            out = vmap(func3)(a_float32, b_float32, c_float32, d_float32)
-
-        if not expected.allclose(out):
-            raise AssertionError("Expected func3 output to be close to vmap output")
-
-    def test_vmap_autocast_cpu(self):
-        self._test_vmap_autocast("cpu")
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_vmap_autocast_cuda(self):
-        self._test_vmap_autocast("cuda")
-
-    @unittest.skipIf(not TEST_MPS, "MPS is unavailable")
-    def test_vmap_autocast_mps(self):
-        self._test_vmap_autocast("mps")
-
     def test_restore_vmap_pytree_input_output(self):
         def f(x, y):
             output0 = x[0] + x[1]
@@ -1314,6 +1235,83 @@ class TestVmapAPI(TestCase):
         self.assertEqual(res_ind_scalar_neg1.shape, torch.Size([5]))
 
 
+@markDynamoStrictTest
+class TestVmapAPIDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_vmap_autocast(self, device):
+        if torch.device(device).type == "cpu":
+            amp_dtype = torch.bfloat16
+        else:
+            amp_dtype = torch.float16
+
+        a_float32 = torch.rand(4, 2, 3, device=device)
+        b_float32 = torch.rand(4, 3, 2, device=device)
+        c_float32 = torch.rand(4, 2, 2, device=device)
+        d_float32 = torch.rand(4, 3, 2, device=device)
+
+        # Case 1, autocast inside vmapped function
+        def func1(x, y, z, w):
+            with torch.autocast(dtype=amp_dtype, device_type=device):
+                e_float16 = torch.matmul(x, y)
+                if e_float16.dtype != amp_dtype:
+                    raise AssertionError(
+                        f"Expected dtype {amp_dtype}, got {e_float16.dtype}"
+                    )
+                f_float16 = torch.matmul(z, e_float16)
+                if f_float16.dtype != amp_dtype:
+                    raise AssertionError(
+                        f"Expected dtype {amp_dtype}, got {f_float16.dtype}"
+                    )
+            return torch.matmul(w, f_float16.float())
+
+        expected = func1(a_float32, b_float32, c_float32, d_float32)
+        out = vmap(func1)(a_float32, b_float32, c_float32, d_float32)
+        if not expected.allclose(out):
+            raise AssertionError("Expected func1 output to be close to vmap output")
+
+        # Case 2, autocast decorator inside vmapped function
+        @torch.autocast(dtype=amp_dtype, device_type=device)
+        def func2(x, y, z, w):
+            e_float16 = torch.matmul(x, y)
+            if e_float16.dtype != amp_dtype:
+                raise AssertionError(
+                    f"Expected dtype {amp_dtype}, got {e_float16.dtype}"
+                )
+            f_float16 = torch.matmul(z, e_float16)
+            if f_float16.dtype != amp_dtype:
+                raise AssertionError(
+                    f"Expected dtype {amp_dtype}, got {f_float16.dtype}"
+                )
+            return torch.matmul(w, f_float16)
+
+        expected = func2(a_float32, b_float32, c_float32, d_float32)
+        out = vmap(func2)(a_float32, b_float32, c_float32, d_float32)
+        if not expected.allclose(out):
+            raise AssertionError("Expected func2 output to be close to vmap output")
+
+        # Case 3, autocast is outside vmapped function
+        def func3(x, y, z, w):
+            e_float16 = torch.matmul(x, y)
+            if e_float16.dtype != amp_dtype:
+                raise AssertionError(
+                    f"Expected dtype {amp_dtype}, got {e_float16.dtype}"
+                )
+            f_float16 = torch.matmul(z, e_float16)
+            if f_float16.dtype != amp_dtype:
+                raise AssertionError(
+                    f"Expected dtype {amp_dtype}, got {f_float16.dtype}"
+                )
+            return torch.matmul(w, f_float16)
+
+        with torch.autocast(dtype=amp_dtype, device_type=device):
+            expected = func3(a_float32, b_float32, c_float32, d_float32)
+            out = vmap(func3)(a_float32, b_float32, c_float32, d_float32)
+
+        if not expected.allclose(out):
+            raise AssertionError("Expected func3 output to be close to vmap output")
+
+
 def slice_inputs(inputs, bdims, i):
     result = []
     for inp, bdim in zip(inputs, bdims):
@@ -1324,6 +1322,10 @@ def slice_inputs(inputs, bdims, i):
     return tuple(result)
 
 
+# The eager reference that vmap results are compared against. Tracing its
+# per-example loop under PYTORCH_TEST_WITH_DYNAMO tests nothing and dominates
+# the time of tests with many outputs (e.g. test_tensor_split).
+@torch._dynamo.disable
 def reference_vmap(op, inputs, in_dims=0, out_dims=0, return_nt=False):
     if isinstance(in_dims, int):
         in_dims = (in_dims,) * len(inputs)
@@ -1522,6 +1524,8 @@ def _make_case(op, input_getter=TensorFactory.randn):
 
 @markDynamoStrictTest
 class TestVmapOperators(Namespace.TestVmapBase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _vmap_test(self, *args, **kwargs):
         return _vmap_test(self, *args, **kwargs)
 
@@ -1855,7 +1859,7 @@ class TestVmapOperators(Namespace.TestVmapBase):
         test(op, (getter([B0, 2], device), getter([B0], device, torch.double)))
         test(op, (getter([B0], device, torch.double), getter([B0, 2], device)))
 
-        if not torch.cuda.is_available():
+        if not torch.accelerator.is_available():
             return
 
         # TODO(rzou): fix the following
@@ -3139,10 +3143,10 @@ class TestVmapOperators(Namespace.TestVmapBase):
 
         # tests for torch.tensor_split(self, indices_or_sections: int, dim)
         test(op, (torch.rand(B0, 2, 1024), 5, -1), in_dims=(0, None, None))
-        test(op, (torch.rand(2, B0, 1024), 150, 1), in_dims=(1, None, None))
+        test(op, (torch.rand(2, B0, 1024), 15, 1), in_dims=(1, None, None))
         test(
             vmap(op, in_dims=(0, None, None)),
-            (torch.rand(B1, 1023, B0, 5), 256, 0),
+            (torch.rand(B1, 1023, B0, 5), 16, 0),
             in_dims=(2, None, None),
         )
         test(
@@ -3691,9 +3695,6 @@ class TestVmapOperators(Namespace.TestVmapBase):
                 self.assertEqual(actual, expected)
 
 
-instantiate_parametrized_tests(TestVmapOperators)
-
-
 def construct_v(output, batch_size, contig=False):
     if contig:
         return torch.randn(
@@ -3731,7 +3732,9 @@ def _get_rand_no_zeros(*args, **kwargs):
 
 
 @markDynamoStrictTest
-class TestVmapBatchedGradient(Namespace.TestVmapBase):
+class TestVmapBatchedGradientDevice(Namespace.TestVmapBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _vmap_test(self, *args, **kwargs):
         return _vmap_test(self, *args, **kwargs)
 
@@ -3994,11 +3997,9 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
         x = torch.randn(2, 3, device=device, requires_grad=True)
         self._batched_grad_test(lambda x: F.threshold(x, 0.5, 0.0), (x,))
 
+    @onlyAccelerator
     @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
     def test_sdpa(self, device, backend):
-        if device == "cpu":
-            raise unittest.SkipTest("This test is only for CUDA for now")
-
         def T(*args):
             return torch.randn(*args, dtype=torch.float16, device=device)
 
@@ -4048,11 +4049,9 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
                 in_dims=(2, 1, None),
             )
 
+    @onlyAccelerator
     @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
     def test_sdpa_unbatched_inputs(self, device, backend):
-        if device == "cpu":
-            raise unittest.SkipTest("This test is only for CUDA for now")
-
         query = torch.randn(
             3, 4, 32, 64, dtype=torch.float16, device=device, requires_grad=True
         )
@@ -4080,10 +4079,8 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
         self.assertEqual(actual_backward_grads, expected_backward_grads)
         self.assertEqual(actual_grads, expected_grads)
 
+    @onlyCPU
     def test_sdpa_unbatched_inputs_cpu(self, device):
-        if device != "cpu":
-            raise unittest.SkipTest("This test is only for CPU")
-
         query = torch.randn(3, 4, 32, 64, device=device, requires_grad=True)
         key = torch.randn_like(query, requires_grad=True)
         value = torch.randn_like(query, requires_grad=True)
@@ -4111,6 +4108,7 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
         self.assertEqual(actual_backward_grads, expected_backward_grads)
         self.assertEqual(actual_grads, expected_grads)
 
+    @onlyAccelerator
     @parametrize(
         "backend",
         [
@@ -4120,9 +4118,6 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
         ],
     )
     def test_sdpa_unbatched_inputs_with_mask(self, device, backend):
-        if device == "cpu":
-            raise unittest.SkipTest("This test is only for CUDA for now")
-
         query = torch.randn(3, 4, 32, 64, dtype=torch.float16, device=device)
         key = torch.randn_like(query)
         value = torch.randn_like(query)
@@ -4136,14 +4131,67 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
 
         self.assertEqual(actual, expected)
 
+    # CUDA memory efficient attention rejects the mask after the batch rule folds a vmap
+    # dim into a broadcast one, as the copy that makes leaves its unaligned stride (S = 6)
+    _xfail_unaligned_mask = (
+        [expectedFailureCUDA]
+        if PLATFORM_SUPPORTS_MEM_EFF_ATTENTION and not TEST_WITH_ROCM
+        else []
+    )
+
+    @parametrize("unbatched_kv", [False, True])
+    @parametrize(
+        "case",
+        [
+            subtest("mask_1LS", decorators=_xfail_unaligned_mask),
+            subtest("mask_LS", decorators=_xfail_unaligned_mask),
+            "mask_B1LS",
+            "3d_query",
+            "broadcast_batch",
+            "3d_gqa",
+            "5d_mask_HLS",
+        ],
+    )
+    def test_sdpa_broadcast_inputs(self, device, case, unbatched_kv):
+        # Batch rules fold the vmap dim into the leading dim of every input. With the vmap
+        # size equal to the number of heads, an input of lower rank or with broadcast batch
+        # dims that is not expanded first gets it folded into its heads and mixes examples.
+        V, B, H, L, S, D = 4, 2, 4, 8, 6, 16
+        q4, kv4 = (B, H, L, D), (B, H, S, D)
+        # (query, key and value, mask, enable_gqa) shapes
+        q, kv, mask, enable_gqa = {
+            "mask_1LS": (q4, kv4, (1, L, S), False),
+            "mask_LS": (q4, kv4, (L, S), False),
+            "mask_B1LS": (q4, kv4, (B, 1, L, S), False),
+            "3d_query": ((H, L, D), kv4, None, False),
+            "broadcast_batch": ((1, H, L, D), kv4, None, False),
+            "3d_gqa": ((H, L, D), (2, S, D), None, True),
+            "5d_mask_HLS": ((3, *q4), (3, *kv4), (H, L, S), False),
+        }[case]
+        shapes = [q, kv, kv] + ([mask] if mask else [])
+        args = [torch.randn(V, *s, device=device) for s in shapes]
+        in_dims = (0, None, None, 0) if unbatched_kv else (0, 0, 0, 0)
+        in_dims = in_dims[: len(args)]
+        inputs = [a if d is not None else a[0] for a, d in zip(args, in_dims)]
+
+        def fn(q, k, v, mask=None):
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, enable_gqa=enable_gqa
+            )
+
+        self._vmap_test(fn, inputs, in_dims=in_dims)
+
+    @onlyAccelerator
     @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
     @parametrize("randomness", ["error", "same", "different"])
     def test_randomness(self, device, randomness, backend):
-        if device == "cpu":
-            raise unittest.SkipTest("This test is only for CUDA for now")
-
+        device_type = torch.device(device).type
         # xfail for cuDNN version between 9.10 and 9.13
-        if backend == SDPBackend.CUDNN_ATTENTION and randomness == "different":
+        if (
+            backend == SDPBackend.CUDNN_ATTENTION
+            and randomness == "different"
+            and device_type == "cuda"
+        ):
             if 91100 <= TEST_CUDNN_VERSION <= 91300:
                 raise unittest.SkipTest(
                     "xfail on cuDNN 9.10-9.13 with CUDNN backend and randomness='different'"
@@ -4169,6 +4217,15 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
             fail_with_randomness = randomness == "error"
             if backend != SDPBackend.MATH:
                 fail_with_randomness |= randomness == "same"
+
+            # XPU has no mem-efficient kernel, so this dispatches to MATH.
+            if (
+                device_type == "xpu"
+                and backend == SDPBackend.EFFICIENT_ATTENTION
+                and randomness == "same"
+            ):
+                fail_with_randomness = False
+
             context = (
                 self.assertRaises(RuntimeError)
                 # We currently don't support randomness == "same", and "error" should always error with randomness
@@ -4268,7 +4325,9 @@ def discover_variants(opinfo):
 # TODO: enable this when we get a bit closer to getting torch.vmap x torch.compile working.
 # @markDynamoStrictTest
 @unMarkDynamoStrictTest
-class TestVmapOperatorsOpInfo(TestCase):
+class TestVmapOperatorsOpInfoDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def vmap_outplace_test(
         self,
         func,
@@ -4505,22 +4564,22 @@ class TestVmapOperatorsOpInfo(TestCase):
         xfail("cdouble"),
         xfail("cfloat"),
         xfail(
-            "jiterator_binary", device_type="cuda"
+            "jiterator_binary", device_type=("cuda", "xpu")
         ),  # NYI: querying is_contiguous inside of vmap
         xfail(
-            "jiterator_binary_return_by_ref", device_type="cuda"
+            "jiterator_binary_return_by_ref", device_type=("cuda", "xpu")
         ),  # NYI: querying is_contiguous inside of vmap
         xfail(
-            "jiterator_4inputs_with_extra_args", device_type="cuda"
+            "jiterator_4inputs_with_extra_args", device_type=("cuda", "xpu")
         ),  # NYI: querying is_contiguous inside of vmap
         xfail(
             "equal", ""
         ),  # TypeError: object of type 'bool' has no len(); likely testrunner problem
         xfail(
-            "jiterator_unary", device_type="cuda"
+            "jiterator_unary", device_type=("cuda", "xpu")
         ),  # NYI: querying is_contiguous inside of vmap
         xfail(
-            "jiterator_2inputs_2outputs", device_type="cuda"
+            "jiterator_2inputs_2outputs", device_type=("cuda", "xpu")
         ),  # NYI: querying is_contiguous inside of vmap
         # ---------------------------------------------------------------------
         # TypeError: expected Tensor as element 0 in argument 0, but got NotImplementedType
@@ -4539,6 +4598,9 @@ class TestVmapOperatorsOpInfo(TestCase):
         xfail("nn.functional.one_hot"),
         # RuntimeError: aten::_flash_attention_forward hit the vmap fallback which is currently disabled
         xfail("torch.ops.aten._flash_attention_forward"),
+        # No batching rule, and the fallback does not support Tensor[] returns.
+        xfail("nn.functional.quantize_tensor", "cutedsl", device_type="cuda"),
+        xfail("nn.functional.quantize_tensor_dual", "cutedsl", device_type="cuda"),
     }
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
@@ -4547,20 +4609,20 @@ class TestVmapOperatorsOpInfo(TestCase):
         dtypes=OpDTypes.any_one,
     )
     @opsToleranceOverride(
-        "TestVmapOperatorsOpInfo",
+        "TestVmapOperatorsOpInfoDevice",
         "test_vmap_exhaustive",
         (
             tol1(
                 "linalg.det",
                 {torch.float32: tol(atol=1e-04, rtol=1e-04)},
-                device_type="cuda",
+                device_type=("cuda", "xpu"),
             ),
             # The following is often flaky, but just on windows.
             # We should investigate if it's actually a problem or not.
             tol1(
                 "nn.functional.conv_transpose3d",
                 {torch.float32: tol(atol=1e-04, rtol=1e-02)},
-                device_type="cuda",
+                device_type=("cuda", "xpu"),
             ),
         ),
     )
@@ -4582,10 +4644,6 @@ class TestVmapOperatorsOpInfo(TestCase):
                 xfail("tril"),  # Exception not raised on error input
                 xfail("triu"),  # Exception not raised on error input
                 xfail("as_strided", "partial_views"),
-                # RuntimeError: output with shape [4, 4] doesn't match the broadcast shape [1, 4, 4]
-                xfail("addcdiv"),
-                xfail("addcmul"),
-                xfail("clamp"),
                 xfail("torch.ops.aten._efficient_attention_forward"),  # outputs ints
                 # TypeError: expected Tensor as element 0 in argument 0, but got float
                 xfail("item"),
@@ -4596,8 +4654,6 @@ class TestVmapOperatorsOpInfo(TestCase):
                         sample.kwargs["memory_format"] == torch.channels_last
                     ),
                 ),
-                # https://github.com/pytorch/pytorch/issues/164556
-                skipIf("cholesky_solve", lambda *args: TEST_WITH_ROCM),
             }
         ),
     )
@@ -4618,7 +4674,7 @@ class TestVmapOperatorsOpInfo(TestCase):
         dtypes=OpDTypes.any_one,
     )
     @opsToleranceOverride(
-        "TestVmapOperatorsOpInfo",
+        "TestVmapOperatorsOpInfoDevice",
         "test_op_has_batch_rule",
         (
             tol1(
@@ -4725,9 +4781,9 @@ class TestVmapOperatorsOpInfo(TestCase):
                 xfail("linalg.ldl_solve", "", device_type="cpu"),
                 xfail("chalf", ""),
                 xfail("clamp_max", ""),
-                xfail("jiterator_binary_return_by_ref", device_type="cuda"),
-                xfail("jiterator_unary", device_type="cuda"),
-                xfail("jiterator_2inputs_2outputs", device_type="cuda"),
+                xfail("jiterator_binary_return_by_ref", device_type=("cuda", "xpu")),
+                xfail("jiterator_unary", device_type=("cuda", "xpu")),
+                xfail("jiterator_2inputs_2outputs", device_type=("cuda", "xpu")),
                 xfail("special.airy_ai"),
                 xfail("clamp_min", ""),
                 xfail("sparse.sampled_addmm"),
@@ -4748,8 +4804,8 @@ class TestVmapOperatorsOpInfo(TestCase):
                 xfail("special.laguerre_polynomial_l"),
                 xfail("special.legendre_polynomial_p"),
                 xfail("special.hermite_polynomial_h"),
-                xfail("jiterator_binary", device_type="cuda"),
-                xfail("jiterator_4inputs_with_extra_args", device_type="cuda"),
+                xfail("jiterator_binary", device_type=("cuda", "xpu")),
+                xfail("jiterator_4inputs_with_extra_args", device_type=("cuda", "xpu")),
                 xfail("_segment_reduce", "lengths"),
                 xfail("lu_solve", ""),
                 xfail("special.hermite_polynomial_he"),
@@ -4762,6 +4818,11 @@ class TestVmapOperatorsOpInfo(TestCase):
                 # One or more of the overload doesn't have a Batch rule.
                 xfail("bincount"),
                 xfail("torch.ops.aten._scaled_dot_product_flash_attention_for_cpu"),
+                # The vectorized CPU kernels return NaN when the divisor is
+                # FLT_MIN, since Sleef_fmodf8 is only valid for |a / b| <= 2**24.
+                # The scalar CPU path and other backends return the correct value.
+                xfail("fmod", device_type="cpu"),
+                xfail("remainder", device_type="cpu"),
             }
         ),
     )
@@ -5141,7 +5202,9 @@ class TestVmapOperatorsOpInfo(TestCase):
         is_cuda_sm86 = device.startswith("cuda") and torch.cuda.get_device_capability(
             0
         ) == (8, 6)
-        atol, rtol = (1e-3, 1e-3) if is_cuda_sm86 else (1e-4, 1e-4)
+        atol, rtol = (
+            (1e-3, 1e-3) if is_cuda_sm86 or device.startswith("xpu") else (1e-4, 1e-4)
+        )
 
         def test():
             for loop_out, batched_out in generator:
@@ -5317,7 +5380,7 @@ class TestVmapOperatorsOpInfo(TestCase):
 
         self.vmap_outplace_test(f, (x, gy), {}, in_dims=(None, 0))
 
-    @onlyCUDA
+    @onlyAccelerator
     @parametrize("inplace", [True, False])
     def test_0d_tensor_index_put(self, device, inplace):
         def f(t, idx, v):
@@ -5325,7 +5388,7 @@ class TestVmapOperatorsOpInfo(TestCase):
             return fn(t, idx, v)
 
         N = 2
-        t = torch.zeros((N, 5), device="cuda")
+        t = torch.zeros((N, 5), device=device)
         idx = torch.tensor([1, 3])
         v = torch.tensor(1, dtype=t.dtype, device="cpu")
 
@@ -5643,7 +5706,9 @@ class TestVmapOperatorsOpInfo(TestCase):
 
 
 @markDynamoStrictTest
-class TestRandomness(TestCase):
+class TestRandomnessDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _reset_random(self, generator, orig_state, use_generator, seed):
         return (
             generator.set_state(orig_state)
@@ -5794,15 +5859,15 @@ class TestRandomness(TestCase):
         if randomness == "different":
             for i in range(B0):
                 expected = torch.randperm(10, **kwargs)
-                # RNG differs between eager and via dynamo trace on CUDA
-                if TEST_WITH_TORCHDYNAMO and torch.device(device).type == "cuda":
+                # RNG differs between eager and via dynamo trace on CUDA/XPU
+                if TEST_WITH_TORCHDYNAMO and torch.device(device).type != "cpu":
                     self._assert_all_slices_unique(vmap_result)
                 else:
                     self.assertEqual(vmap_result[i], expected)
         else:
             expected = torch.randperm(10, **kwargs)
-            # RNG differs between eager and via dynamo trace on CUDA
-            if TEST_WITH_TORCHDYNAMO and torch.device(device).type == "cuda":
+            # RNG differs between eager and via dynamo trace on CUDA/XPU
+            if TEST_WITH_TORCHDYNAMO and torch.device(device).type != "cpu":
                 self._assert_all_slices_equal(vmap_result)
             else:
                 for i in range(B0):
@@ -6020,8 +6085,8 @@ class TestRandomness(TestCase):
                 expected = op(passed, 0)
 
                 self._assert_all_slices_unique(vmap_result)
-                # RNG differs between eager and via dynamo trace on CUDA
-                if not (TEST_WITH_TORCHDYNAMO and torch.device(device).type == "cuda"):
+                # RNG differs between eager and via dynamo trace on CUDA/XPU
+                if not (TEST_WITH_TORCHDYNAMO and torch.device(device).type != "cpu"):
                     self.assertEqual(expected, vmap_result)
                 return
 
@@ -6033,8 +6098,8 @@ class TestRandomness(TestCase):
                 passed = passed[0]
             expected = op(passed, 0)
             self._assert_all_slices_equal(vmap_result)
-            # RNG differs between eager and via dynamo trace on CUDA
-            if not (TEST_WITH_TORCHDYNAMO and torch.device(device).type == "cuda"):
+            # RNG differs between eager and via dynamo trace on CUDA/XPU
+            if not (TEST_WITH_TORCHDYNAMO and torch.device(device).type != "cpu"):
                 for i in range(B0):
                     self.assertEqual(expected, vmap_result[i])
 
@@ -6471,7 +6536,9 @@ class TestRandomness(TestCase):
 
 
 @markDynamoStrictTest
-class TestTransformFailure(TestCase):
+class TestTransformFailureDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @skipIfTorchDynamo()
     @parametrize(
         "transform",
@@ -6522,7 +6589,9 @@ class TestTransformFailure(TestCase):
 
 
 @markDynamoStrictTest
-class TestVmapDeviceType(Namespace.TestVmapBase):
+class TestVmapDevice(Namespace.TestVmapBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _vmap_test(self, *args, **kwargs):
         return _vmap_test(self, *args, **kwargs)
 
@@ -6619,8 +6688,11 @@ class TestVmapDeviceType(Namespace.TestVmapBase):
         check_vmap_fallback(self, test, torch._test_check_tensor)
 
 
+@skipIfCppFakeTensor("no nested tensor support")
 @markDynamoStrictTest
-class TestVmapNestedTensor(Namespace.TestVmapBase):
+class TestVmapNestedTensorDevice(Namespace.TestVmapBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _vmap_test(self, *args, **kwargs):
         return _vmap_test(self, *args, **kwargs)
 
@@ -6792,18 +6864,43 @@ class TestVmapNestedTensor(Namespace.TestVmapBase):
             vmap(vmap(vmap(f)))(x)
 
 
-only_for = ("cpu", "cuda")
-instantiate_device_type_tests(TestVmapOperatorsOpInfo, globals(), only_for=only_for)
+instantiate_parametrized_tests(TestVmapOperators)
 
+
+only_for = ("cpu", "cuda", "xpu")
 instantiate_device_type_tests(
-    TestVmapBatchedGradient,
+    TestVmapAPIDevice,
+    globals(),
+    only_for=only_for + ("mps",),
+    allow_mps=True,
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestVmapBatchedGradientDevice,
+    globals(),
+    only_for=only_for + ("mps",),
+    allow_mps=True,
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestVmapOperatorsOpInfoDevice,
     globals(),
     only_for=only_for,
+    allow_xpu=True,
 )
-instantiate_device_type_tests(TestTransformFailure, globals(), only_for=only_for)
-instantiate_device_type_tests(TestRandomness, globals(), only_for=only_for)
-instantiate_device_type_tests(TestVmapDeviceType, globals(), only_for=only_for)
-instantiate_device_type_tests(TestVmapNestedTensor, globals(), only_for=only_for)
+instantiate_device_type_tests(
+    TestRandomnessDevice, globals(), only_for=only_for, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestTransformFailureDevice, globals(), only_for=only_for, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestVmapDevice, globals(), only_for=only_for, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestVmapNestedTensorDevice, globals(), only_for=only_for, allow_xpu=True
+)
+
 
 if __name__ == "__main__":
     run_tests()

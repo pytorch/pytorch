@@ -182,7 +182,7 @@ static PyObject * THPVariable_data_ptr(PyObject* self_, PyObject* args)
 static PyObject * THPVariable_const_data_ptr(PyObject* self_, PyObject* args)
 {
   HANDLE_TH_ERRORS
-  if (check_has_torch_function(self_)) {
+  if (has_torch_function(self_)) {
     return handle_torch_function(self_, "const_data_ptr", args);
   }
   auto& self = THPVariable_Unpack(self_);
@@ -1014,7 +1014,7 @@ static PyObject * THPVariable_tolist(PyObject* self, PyObject* args)
     return handle_torch_function(self, "tolist", args);
   }
   jit::tracer::warn("Converting a tensor to a Python list", jit::tracer::WARN_PYTHON_DATAFLOW);
-  auto self_ = THPVariable_Unpack(self);
+  const auto& self_ = THPVariable_Unpack(self);
   return torch::utils::tensor_to_list(self_);
   END_HANDLE_TH_ERRORS
 }

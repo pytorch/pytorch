@@ -7,6 +7,7 @@ import torch
 import torch.utils._pytree as pytree
 from torch._dynamo.utils import counters
 from torch._inductor import compile_to_python, config, load_from_python
+from torch._inductor.codegen.common import get_device_op_overrides
 from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.standalone_compile import NoRunnableInductorModuleError
 from torch._inductor.utils import fresh_cache
@@ -52,12 +53,6 @@ def _flat_inputs(m, x):
     return (
         [p for _, p in m.named_parameters()] + [b for _, b in m.named_buffers()] + [x]
     )
-
-
-def _exec(src):
-    ns = {"__name__": "_compiled"}
-    exec(compile(src, "<compiled>", "exec"), ns)
-    return ns["call"]
 
 
 def _extract_call(src):
@@ -126,7 +121,7 @@ def call(args):
     return (buf0, )""",
         )
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_matmul_extern_kernel_codegen(self):
         m = torch.nn.Linear(4, 3, bias=False).eval()
@@ -147,7 +142,7 @@ def call(args):
     return (buf0, )""",
         )
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_addmm_relu_fused_pointwise_codegen(self):
         m = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.ReLU()).eval()
@@ -171,7 +166,7 @@ def call(args):
     return (buf1, )""",
         )
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_benchmark_harness_suppressed(self):
         # #187858 pins benchmark_harness=False, so the emitted module is runnable rather
@@ -210,6 +205,25 @@ class TestInductorCompileToPythonGPUCodegen(TestCase):
     # (no option overrides); ``_extract_call`` normalizes the entry-point signature so the
     # golden is independent of the graph_partition default (Runner method in OSS, flat
     # ``def call`` in fbcode).
+    def setUp(self):
+        super().setUp()
+        device_ops = get_device_op_overrides(GPU_TYPE)
+        # Devices with exchange functions guard the body with try/finally instead
+        # of a device_guard() context manager.
+        set_device = device_ops.set_device(0)
+        if device_ops.device_exchange_functions() is None:
+            self.enter_device = (
+                f"with {device_ops.device_guard(0)}:\n        {set_device}"
+            )
+            self.exit_device = ""
+        else:
+            self.enter_device = (
+                f"_prev_device_0 = _exchange_device(0)\n    try:\n        {set_device}"
+            )
+            self.exit_device = (
+                "\n    finally:\n        _maybe_exchange_device(_prev_device_0)"
+            )
+
     def _inner_call(self, m, x):
         gm = _capture(m, x)
         src, _cache = compile_to_python(gm, _flat_inputs(m, x))
@@ -226,14 +240,13 @@ def call(args):
     flat_1, = args
     args.clear()
     assert_size_stride(flat_1, (128, 64), (64, 1), 'input')
-    with torch.{GPU_TYPE}._DeviceGuard(0):
-        torch.{GPU_TYPE}.set_device(0)
+    {self.enter_device}
         flat_1 = copy_if_misaligned(flat_1)
         buf0 = empty_strided_{GPU_TYPE}((128, 64), (64, 1), torch.float32)
         # Topologically Sorted Source Nodes: [], Original ATen: []
         raw_stream0 = get_raw_stream(0)
         triton_poi_fused_0.run(flat_1, buf0, 8192, stream=raw_stream0)
-        del flat_1
+        del flat_1{self.exit_device}
     return (buf0, )""",
         )
         # The pointwise fusion lowers to a single @triton.jit pointwise kernel; the
@@ -249,7 +262,7 @@ def call(args):
         self.assertIn("tl.maximum", src)  # the fused relu
         self.assertNotIn("extern_kernels", call_src)
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_reduction_triton_kernel_codegen(self):
         m = _SumDim1().eval().to(GPU_TYPE)
@@ -262,14 +275,13 @@ def call(args):
     flat_1, = args
     args.clear()
     assert_size_stride(flat_1, (64, 256), (256, 1), 'input')
-    with torch.{GPU_TYPE}._DeviceGuard(0):
-        torch.{GPU_TYPE}.set_device(0)
+    {self.enter_device}
         flat_1 = copy_if_misaligned(flat_1)
         buf0 = empty_strided_{GPU_TYPE}((64, ), (1, ), torch.float32)
         # Topologically Sorted Source Nodes: [], Original ATen: []
         raw_stream0 = get_raw_stream(0)
         triton_per_fused_0.run(flat_1, buf0, 64, 256, stream=raw_stream0)
-        del flat_1
+        del flat_1{self.exit_device}
     return (buf0, )""",
         )
         # A row reduction lowers to a (persistent) reduction Triton kernel doing the
@@ -281,7 +293,7 @@ def call(args):
         self.assertIn("tl.sum", src)
         self.assertNotIn("extern_kernels", call_src)
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_addmm_relu_fused_triton_epilogue_codegen(self):
         # GPU counterpart of test_addmm_relu_fused_pointwise_codegen: the matmul is an
@@ -303,8 +315,7 @@ def call(args):
     flat_1, flat_2, flat_3 = args
     args.clear()
     assert_size_stride_grouped((flat_3, flat_1), ((5, 4), (3, 4)), ((4, 1), (4, 1)), 'input')
-    with torch.{GPU_TYPE}._DeviceGuard(0):
-        torch.{GPU_TYPE}.set_device(0)
+    {self.enter_device}
         flat_3 = copy_if_misaligned(flat_3)
         flat_1 = copy_if_misaligned(flat_1)
         buf0 = empty_strided_{GPU_TYPE}((5, 3), (3, 1), torch.float32)
@@ -318,7 +329,7 @@ def call(args):
         # Topologically Sorted Source Nodes: [], Original ATen: [aten.add]
         raw_stream0 = get_raw_stream(0)
         triton_poi_fused_add_0.run(buf1, flat_2, 15, stream=raw_stream0)
-        del flat_2
+        del flat_2{self.exit_device}
     return (buf1, )""",
         )
         self.assertIn("extern_kernels.mm", call_src)
@@ -326,7 +337,7 @@ def call(args):
         self.assertIn("def triton_poi_fused_add_0(", src)
         self.assertIn("tl.maximum", src)  # the fused relu epilogue
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_softmax_fused_reduction_triton_kernel(self):
         # softmax is the canonical multi-stage fusion: max, subtract, exp, sum, divide
@@ -343,7 +354,7 @@ def call(args):
         self.assertIn(".exp(", src)
         self.assertNotIn("extern_kernels", call_src)
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     @skipIf(
         not IS_BIG_GPU,
@@ -384,6 +395,7 @@ def call(args):
                     options={
                         "max_autotune": True,
                         "max_autotune_gemm_backends": "TRITON",
+                        "triton.num_decompose_k_splits": 10,
                     },
                 )
         self.assertGreater(len(bench_calls), 0)  # benchmark lowerings actually ran
@@ -393,7 +405,7 @@ def call(args):
         )  # excluded by construction, never in the artifact
         with torch.no_grad():
             self.assertEqual(
-                _exec(src)(_flat_inputs(m, x))[0], m(x), atol=1e-2, rtol=1e-2
+                load_from_python(src)(_flat_inputs(m, x))[0], m(x), atol=1e-2, rtol=1e-2
             )
 
     @config.patch({"compile_threads": 1})
@@ -444,7 +456,7 @@ class TestInductorCompileToPythonContract(TestCase):
         self.assertNotIn("AOTInductorModel", src)
         self.assertNotIn("benchmark_compiled_module", src)
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_load_from_python_standalone_and_warm(self):
         # load_from_python(python_code, cache) is the inverse of compile_to_python. The
@@ -481,7 +493,7 @@ class TestInductorCompileToPythonContract(TestCase):
         )
         self.assertIsNone(cache)
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_graph_partition_runner_call_form(self):
         # graph_partition=True emits the Runner form (``call = runner.call``) instead of a
@@ -494,7 +506,7 @@ class TestInductorCompileToPythonContract(TestCase):
         )
         self.assertIn("call = runner.call", src)
         with torch.no_grad():
-            self.assertEqual(_exec(src)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src)(_flat_inputs(m, x))[0], m(x))
 
     def test_dynamic_shapes_emits_symbolic_codegen(self):
         # A symbolically-traced graph carries symbolic sizes in its placeholder val
@@ -510,7 +522,7 @@ class TestInductorCompileToPythonContract(TestCase):
         call_src = _extract_call(src)
         self.assertRegex(call_src, r"\bs\d+\b")  # a symbolic size symbol is present
         self.assertNotIn("(8, 4)", call_src)  # the input shape is not baked in
-        fn = _exec(src)
+        fn = load_from_python(src)
         for n in (8, 16, 5):
             xi = torch.randn(n, 4)
             with torch.no_grad():
@@ -540,7 +552,7 @@ class TestInductorCompileToPythonContract(TestCase):
         self.assertIn("def call(", src1)
         self.assertIn("def call(", src2)
         with torch.no_grad():
-            self.assertEqual(_exec(src2)(_flat_inputs(m, x))[0], m(x))
+            self.assertEqual(load_from_python(src2)(_flat_inputs(m, x))[0], m(x))
 
 
 if __name__ == "__main__":

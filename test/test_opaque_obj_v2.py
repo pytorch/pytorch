@@ -57,9 +57,11 @@ from torch.fx.graph import _illegal_char_regex
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    preserves_device_selection,
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    expectedIfCppFakeTensor,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
@@ -454,6 +456,11 @@ class TensorWithCounter(torch.Tensor):
 
     def get_counter(self):
         return self._counter
+
+
+class Shift(enum.Enum):
+    UP = 1
+    DOWN = -1
 
 
 class TestOpaqueObject(TestCase):
@@ -1506,7 +1513,32 @@ def forward(self, L_nested_queue_q : {fx_class}, L_x_ : torch.Tensor):
         # inputs: (token, nested_queue.q, x)
         self.assertExpectedInline(
             backend.fw_graphs[0].code.strip(),
-            """\
+            expectedIfCppFakeTensor(
+                """\
+def forward(self, arg0_1, arg1_1, arg2_1):
+    tan = torch.ops.aten.tan.default(arg2_1)
+    with_effects = torch.ops.higher_order.with_effects(arg0_1, torch.ops._TestOpaqueObject.queue_push.default, arg1_1, tan);  arg0_1 = tan = None
+    getitem = with_effects[0];  with_effects = None
+    cos = torch.ops.aten.cos.default(arg2_1);  arg2_1 = None
+    with_effects_1 = torch.ops.higher_order.with_effects(getitem, torch.ops._TestOpaqueObject.queue_push.default, arg1_1, cos);  getitem = cos = None
+    getitem_2 = with_effects_1[0];  with_effects_1 = None
+    with_effects_2 = torch.ops.higher_order.with_effects(getitem_2, torch.ops._TestOpaqueObject.queue_pop.default, arg1_1);  getitem_2 = None
+    getitem_4 = with_effects_2[0]
+    getitem_5 = with_effects_2[1];  with_effects_2 = None
+    sym_size_int = torch.ops.aten.sym_size.int(getitem_5, 0)
+    ge = sym_size_int >= 0
+    _assert_scalar = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u0 >= 0 on node 'ge'");  ge = _assert_scalar = None
+    with_effects_3 = torch.ops.higher_order.with_effects(getitem_4, torch.ops._TestOpaqueObject.queue_pop.default, arg1_1);  getitem_4 = arg1_1 = None
+    getitem_6 = with_effects_3[0]
+    getitem_7 = with_effects_3[1];  with_effects_3 = None
+    sym_size_int_1 = torch.ops.aten.sym_size.int(getitem_7, 0)
+    ge_1 = sym_size_int_1 >= 0
+    _assert_scalar_1 = torch.ops.aten._assert_scalar.default(ge_1, "Runtime assertion failed for expression u1 >= 0 on node 'ge_1'");  ge_1 = _assert_scalar_1 = None
+    eq_2 = sym_size_int == sym_size_int_1;  sym_size_int = sym_size_int_1 = None
+    _assert_scalar_2 = torch.ops.aten._assert_scalar.default(eq_2, "Runtime assertion failed for expression Eq(u0, u1) on node 'eq'");  eq_2 = _assert_scalar_2 = None
+    add_4 = torch.ops.aten.add.Tensor(getitem_5, getitem_7);  getitem_5 = getitem_7 = None
+    return (getitem_6, add_4)""",
+                """\
 def forward(self, arg0_1, arg1_1, arg2_1):
     tan = torch.ops.aten.tan.default(arg2_1)
     with_effects = torch.ops.higher_order.with_effects(arg0_1, torch.ops._TestOpaqueObject.queue_push.default, arg1_1, tan);  arg0_1 = tan = None
@@ -1530,6 +1562,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
     _assert_scalar_2 = torch.ops.aten._assert_scalar.default(eq, "Runtime assertion failed for expression Eq(u0, u1) on node 'eq'");  eq = _assert_scalar_2 = None
     add = torch.ops.aten.add.Tensor(getitem_5, getitem_7);  getitem_5 = getitem_7 = None
     return (getitem_6, add)""",
+            ),
         )
 
     def test_compile_global(self):
@@ -1623,6 +1656,18 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             torch.compile(foo, backend="eager")(
                 NestedCounters(Counter(1, 5)), torch.ones(2, 3)
             )
+
+    def test_compile_missing_attribute(self):
+        counter = Counter(0, 10)
+
+        def foo(counter, x):
+            if hasattr(counter, "missing"):
+                x = x + 1
+            return x, getattr(counter, "missing", None)
+
+        x = torch.ones(2, 3)
+        opt_foo = torch.compile(foo, backend="eager", fullgraph=True)
+        self.assertEqual(opt_foo(counter, x), foo(counter, x))
 
     def test_compile_fixed_stride_order(self):
         hs_name = get_opaque_type_name(HoistedString)
@@ -1773,16 +1818,19 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         with ExitStack() as stack:
             with FakeTensorMode(shape_env=ShapeEnv()):
                 joint = aot_export_joint_with_descriptors(stack, M(), inp)
-                self.assertExpectedInline(
-                    joint.graph_module.code.strip(),
-                    """\
+                cpp_expected = """\
 def forward(self, primals, tangents):
     primals_1, primals_2, tangents_1, = fx_pytree.tree_flatten_spec([primals, tangents], self._in_spec)
     _local_scalar_dense = torch.ops.aten._local_scalar_dense.default(primals_2);  primals_2 = None
     _opaque_obj0 = self._opaque_obj0
     module_mul = torch.ops._TestOpaqueObject.module_mul.default(_opaque_obj0, primals_1, _local_scalar_dense);  _opaque_obj0 = primals_1 = None
-    mul = torch.ops.aten.mul.Tensor(tangents_1, _local_scalar_dense);  tangents_1 = _local_scalar_dense = None
-    return pytree.tree_unflatten([module_mul, mul, None], self._out_spec)""",
+    mul_1 = torch.ops.aten.mul.Tensor(tangents_1, _local_scalar_dense);  tangents_1 = _local_scalar_dense = None
+    return pytree.tree_unflatten([module_mul, mul_1, None], self._out_spec)"""
+                self.assertExpectedInline(
+                    joint.graph_module.code.strip(),
+                    expectedIfCppFakeTensor(
+                        cpp_expected, cpp_expected.replace("mul_1", "mul")
+                    ),
                 )
                 compiled_fn = aot_compile_joint_with_descriptors(joint)
 
@@ -1921,9 +1969,7 @@ def forward(self, primals, tangents):
                 register_custom_class(Bad1, typ="symbolic")
         finally:
             # Clean up pytree registration to avoid leaking state to other tests
-            pytree.SUPPORTED_NODES.pop(Bad1, None)
-            pytree.SUPPORTED_SERIALIZED_TYPES.pop(Bad1, None)
-            pytree.CONSTANT_NODES.discard(Bad1)
+            pytree._deregister_pytree_node(Bad1)
 
         @dataclass
         class Bad2(CustomClassBase):
@@ -3870,6 +3916,50 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
+    def test_enum_subclass_in_library_define(self):
+        # https://github.com/pytorch/pytorch/issues/183957
+        shift_name = f"{Shift.__module__}.Shift"
+        self.lib.define(f"shift(Tensor x, {shift_name} s) -> Tensor")
+        self.lib.impl("shift", lambda x, s: x + s.value, "CompositeExplicitAutograd")
+        self.lib._register_fake("shift", lambda x, s: torch.empty_like(x))
+        # Parsed as its registered base, enum.Enum; Shift itself isn't registered.
+        self.assertNotIn(Shift, _OPAQUE_TYPES)
+
+        def fn(x):
+            return torch.ops._TestOpaqueObject.shift(x, Shift.DOWN)
+
+        x = torch.zeros(3)
+        self.assertEqual(fn(x), x - 1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), x - 1)
+
+        # Names inside string defaults are left alone.
+        self.lib.define(f'tag(Tensor x, str t="{shift_name}") -> Tensor')
+        tag_schema = torch.ops._TestOpaqueObject.tag.default._schema
+        self.assertEqual(tag_schema.arguments[1].default_value, shift_name)
+
+        # Dotted names of classes that aren't opaque types are still rejected.
+        with self.assertRaisesRegex(RuntimeError, "unknown type specifier"):
+            self.lib.define(f"bad(Tensor x, {__name__}.TestOpaqueObject s) -> Tensor")
+
+        # So are dotted names of objects that aren't classes, even unhashable ones.
+        from unittest.mock import patch
+
+        with patch(f"{__name__}.shifts", {Shift.UP}, create=True):
+            with self.assertRaisesRegex(RuntimeError, "unknown type specifier"):
+                self.lib.define(f"bad2(Tensor x, {__name__}.shifts s) -> Tensor")
+
+    def test_enum_subclass_in_custom_op_schema(self):
+        @torch.library.custom_op(
+            "_TestOpaqueObject::shift_op",
+            mutates_args=(),
+            schema=f"(Tensor x, {Shift.__module__}.Shift s) -> Tensor",
+        )
+        def shift_op(x, s):
+            return x + s.value
+
+        x = torch.zeros(3)
+        self.assertEqual(shift_op(x, Shift.DOWN), x - 1)
+
     def test_subclass_parametrization_with_opaque_attrs(self):
         """unwrap_tensor_subclass_parameters should handle non-tensor attrs."""
         from torch._functorch._aot_autograd.subclass_parametrization import (
@@ -4368,6 +4458,8 @@ class TestOpaqueGenerator(TestCase):
 
 class TestOpaqueGeneratorDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+    setUp = preserves_device_selection(TestCase.setUp)
+    setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
 
     @onlyAccelerator
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5200")
@@ -4441,17 +4533,14 @@ class TestOpaqueGeneratorDevice(TestCase):
         gen = torch.Generator(device)
         gm = make_fx(fn, tracing_mode="real")(torch.randn(4, device=device), gen)
 
-        # Generator is baked in as a get_attr constant (not a placeholder input)
-        # because torch.randn passes it directly to C++ without going through
-        # proxy dispatch. The generator placeholder has 0 users.
+        # The preserved Generator wrapper is tracked as an input placeholder.
         device_type = torch.device(device).type
         self.assertExpectedInline(
             normalize_gm(gm.print_readable(False)),
             f"""\
 class fn(torch.nn.Module):
     def forward(self, a_1: "f32[4]", generator_1):
-        _opaque_obj0 = self._opaque_obj0
-        randn: "f32[20, 20]" = torch.ops.aten.randn.generator([20, 20], generator = _opaque_obj0, device = device(type='{device_type}', index=0), pin_memory = False);  _opaque_obj0 = None
+        randn: "f32[20, 20]" = torch.ops.aten.randn.generator([20, 20], generator = generator_1, device = device(type='{device_type}', index=0), pin_memory = False);  generator_1 = None
         return randn
 """,
         )

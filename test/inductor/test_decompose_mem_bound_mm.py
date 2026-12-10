@@ -2,28 +2,43 @@
 
 import logging
 import unittest
+from unittest import mock
 
 import torch
 import torch._inductor
+from torch._dynamo import device_interface as device_interface_mod
+from torch._dynamo.device_interface import DeviceInterface
 from torch._dynamo.utils import counters
 from torch._inductor.fx_passes.decompose_mem_bound_mm import (
     check_device,
     should_decompose_bmm,
+    should_decompose_mm,
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode, ShapeEnv
 from torch.testing import FileCheck
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     is_navi3_arch,
+    isRocmArchAnyOf,
+    NAVI3_5_ARCH,
     parametrize,
     patch_test_members,
+    preserves_unittest_skip_marks,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
 from torch.testing._internal.triton_utils import requires_gpu
+
+
+# RDNA3 (Navi3) and RDNA3.5 (Navi3.5, e.g. gfx1151) share the hardware GEMM
+# accuracy limitation that the looser tolerance below accounts for.
+def _is_rdna3_x():
+    return is_navi3_arch() or isRocmArchAnyOf(NAVI3_5_ARCH)
 
 
 class MyModule(torch.nn.Module):
@@ -72,6 +87,7 @@ class _TestDecomposeAddMM(torch.nn.Module):
     }
 )
 @instantiate_parametrized_tests
+@preserves_unittest_skip_marks()
 class TestDecomposeMemMM(TestCase):
     def __init__(self, method_name="runTest", methodName="runTest"):
         super().__init__(method_name, methodName)
@@ -234,8 +250,8 @@ class TestDecomposeMemMM(TestCase):
     # GEMMs operations have an accuracy issue caused by hardware limitation
     @patch_test_members(
         {
-            "atol": 2e-3 if is_navi3_arch() else 1e-3,
-            "rtol": 2e-3 if is_navi3_arch() else 1e-3,
+            "atol": 2e-3 if _is_rdna3_x() else 1e-3,
+            "rtol": 2e-3 if _is_rdna3_x() else 1e-3,
         }
     )
     @parametrize(
@@ -350,8 +366,8 @@ class TestDecomposeMemMM(TestCase):
     # GEMMs operations have an accuracy issue caused by hardware limitation
     @patch_test_members(
         {
-            "atol": 8e-3 if is_navi3_arch() else 1e-3,
-            "rtol": 8e-3 if is_navi3_arch() else 1e-3,
+            "atol": 8e-3 if _is_rdna3_x() else 1e-3,
+            "rtol": 8e-3 if _is_rdna3_x() else 1e-3,
         }
     )
     @parametrize(
@@ -531,7 +547,7 @@ class TestDecomposeBmmCpuDynamicShape(TestCase):
         """
         shape_env = ShapeEnv()
         size = shape_env.create_unbacked_symint()
-        torch._check_is_size(size)
+        torch._check(size >= 0)
         return self._bmm_nodes(size, size, shape_env)
 
     def _decomposes(self, node1, node2, options):
@@ -564,7 +580,7 @@ class TestDecomposeBmmCpuDynamicShape(TestCase):
         # small must keep the extern bmm rather than become a plain reduction.
         shape_env = ShapeEnv()
         size = shape_env.create_unbacked_symint()
-        torch._check_is_size(size)
+        torch._check(size >= 0)
         with FakeTensorMode(shape_env=shape_env):
             mat1 = torch.empty(size, 4096, 65, device="cpu")
             mat2 = torch.empty(size, 65, 5, device="cpu")
@@ -596,6 +612,174 @@ class TestDecomposeBmmCpuDynamicShape(TestCase):
         )
         self.assertEqual(counters["inductor"]["decompose_bmm"], 1)
         counters.clear()
+
+
+class TestDecomposeAddmmScalars(TestCase):
+    # Dispatch drops kwargs equal to the int default, so explicit defaults are floats
+    # to keep them in the graph the pattern sees.
+    @parametrize(
+        "kwargs,should_decompose",
+        [
+            subtest(({}, True), name="no_kwargs"),
+            subtest(({"beta": 1.0, "alpha": 1.0}, True), name="explicit_defaults"),
+            subtest(({"alpha": 1.0}, True), name="alpha_default"),
+            subtest(({"beta": 0}, False), name="beta_0"),
+            subtest(({"alpha": 2.0}, False), name="alpha_2"),
+            subtest(({"beta": 0.5, "alpha": 3.0}, False), name="beta_0_5_alpha_3"),
+        ],
+    )
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={"decompose_mm_pass": {}},
+    )
+    def test_decompose_addmm_scalars(self, device, kwargs, should_decompose):
+        # The pass takes a single-row mat1 on CPU and a tall one on GPU. k, n > 16 keep
+        # Inductor's CPU addmm decomposition, which bumps the same counter, out of the way.
+        m, k, n = (1 if device == "cpu" else 10240), 24, 24
+        beta = kwargs.get("beta", 1)
+        bias = torch.full((n,), float("nan") if beta == 0 else 10.0, device=device)
+        mat1 = torch.randn(m, k, device=device)
+        mat2 = torch.randn(k, n, device=device)
+
+        def fn(x, a, b):
+            return torch.addmm(x, a, b, **kwargs)
+
+        args = (bias, mat1, mat2)
+        counters.clear()
+        self.assertEqual(torch.compile(fn)(*args), fn(*args), rtol=1e-3, atol=1e-3)
+        self.assertEqual(counters["inductor"]["decompose_addmm"], int(should_decompose))
+
+
+class _FakeTensorMeta:
+    """Duck-typed stand-in for node.meta["val"].
+
+    should_decompose_mm/bmm only read shape, device and dtype off the value,
+    so no real tensor (or matching hardware) is needed.
+    """
+
+    def __init__(self, device_type, shape, dtype=torch.float32) -> None:
+        self.device = torch.device(device_type)
+        self.shape = torch.Size(shape)
+        self.dtype = dtype
+
+
+class TestDecomposeMmDeviceGate(TestCase):
+    """The GPU gate of should_decompose_mm/bmm is opt-in per device type.
+
+    A device type takes the mm/bmm decomposition path only when its
+    DeviceInterface overrides supports_decompose_mm(device) to True: cuda and
+    xpu do, mps/mtia and unregistered device types do not. Every case here
+    uses shapes past all thresholds, so the device gate is the only decision.
+    """
+
+    def _nodes(self, device_type, shapes):
+        graph = torch.fx.Graph()
+        nodes = []
+        for i, shape in enumerate(shapes):
+            node = graph.placeholder(f"mat{i + 1}")
+            node.meta["val"] = _FakeTensorMeta(device_type, shape)
+            nodes.append(node)
+        return nodes
+
+    def _should_decompose_mm(self, device_type, m=20480, k=5, n=2):
+        node1, node2 = self._nodes(device_type, [(m, k), (k, n)])
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            return should_decompose_mm(node1, node2)
+
+    def _should_decompose_bmm(self, device_type, b=10240, m=2, k=2, n=2):
+        node1, node2 = self._nodes(device_type, [(b, m, k), (b, k, n)])
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            return should_decompose_bmm(node1, node2)
+
+    def test_opted_in_devices_decompose(self):
+        for device_type in ("cuda", "xpu"):
+            self.assertTrue(self._should_decompose_mm(device_type))
+            self.assertTrue(self._should_decompose_bmm(device_type))
+
+    def test_not_opted_in_devices_rejected(self):
+        # mps/mtia are GPU-class (is_gpu() is True) but have not opted in, so
+        # they must not take the CUDA-tuned thresholds.
+        for device_type in ("mps", "mtia"):
+            self.assertFalse(self._should_decompose_mm(device_type))
+            self.assertFalse(self._should_decompose_bmm(device_type))
+
+    def test_unregistered_device_rejected(self):
+        # "meta" has no registered DeviceInterface, matching the unregistered
+        # device usage in test_allow_tf32.py.
+        self.assertFalse(self._should_decompose_mm("meta"))
+        self.assertFalse(self._should_decompose_bmm("meta"))
+
+    def test_out_of_tree_backend_can_opt_in(self):
+        # An out-of-tree backend opts in by overriding the hook on its own
+        # DeviceInterface, registered under its PrivateUse1 device type. Key
+        # off the runtime backend name, which backends like torch_npu can
+        # rename from the "privateuseone" default.
+        class FakeVendorInterface(DeviceInterface):
+            @staticmethod
+            def supports_decompose_mm(device: torch.types.Device = None) -> bool:
+                return True
+
+        key = torch._C._get_privateuse1_backend_name()
+        self.assertFalse(self._should_decompose_mm(key))
+        with mock.patch.dict(
+            device_interface_mod.device_interfaces,
+            {key: FakeVendorInterface},
+        ):
+            self.assertTrue(self._should_decompose_mm(key))
+        self.assertFalse(self._should_decompose_mm(key))
+
+    def test_mismatched_devices_rejected(self):
+        graph = torch.fx.Graph()
+        node1 = graph.placeholder("mat1")
+        node1.meta["val"] = _FakeTensorMeta("cuda", (20480, 5))
+        node2 = graph.placeholder("mat2")
+        node2.meta["val"] = _FakeTensorMeta("cpu", (5, 2))
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            self.assertFalse(should_decompose_mm(node1, node2))
+
+    def _unbacked_mm_nodes(self):
+        shape_env = ShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        torch._check(size >= 0)
+        graph = torch.fx.Graph()
+        node1 = graph.placeholder("mat1")
+        node1.meta["val"] = _FakeTensorMeta("cuda", (size, 5))
+        node2 = graph.placeholder("mat2")
+        node2.meta["val"] = _FakeTensorMeta("cuda", (5, 2))
+        return node1, node2
+
+    def test_dynamic_shape_unprovable_dim_rejected_without_skip(self):
+        # case 1 of should_decompose_mm consults statically_known_true only,
+        # which returns False for an unbacked dim without raising, so the mm
+        # is simply not decomposed.
+        node1, node2 = self._unbacked_mm_nodes()
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={"decompose_mm_pass": {}}
+        ):
+            self.assertFalse(should_decompose_mm(node1, node2))
+
+    def test_dynamic_shape_unprovable_dim_admitted_with_skip(self):
+        # case 2 admits dims the shape env cannot disprove.
+        node1, node2 = self._unbacked_mm_nodes()
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={
+                "decompose_mm_pass": {"skip_dynamic_shape_dim_check": True}
+            }
+        ):
+            self.assertTrue(should_decompose_mm(node1, node2))
+
+
+instantiate_device_type_tests(
+    TestDecomposeAddmmScalars,
+    globals(),
+    only_for=("cpu", "cuda", "xpu"),
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":

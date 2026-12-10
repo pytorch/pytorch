@@ -66,6 +66,106 @@ class AutoFunctionalizeTests(torch._inductor.test_case.TestCase):
 
             f(x, out)
 
+    @parametrize("enable_auto_functionalized_v2", [False, True])
+    @parametrize(
+        "case",
+        ["e8m0", "complex", "meta", "sparse", "fp8", "fp8_uint8", "cpu_output"],
+    )
+    def test_auto_functionalize_decomposition_before_type_fallback(
+        self, enable_auto_functionalized_v2, case
+    ):
+        from contextlib import ExitStack
+        from unittest import mock
+
+        import torch._inductor.codegen.triton_utils as triton_utils
+        import torch._inductor.lowering as lowering
+        from torch._inductor.fx_passes.post_grad import decompose_auto_functionalized
+        from torch._subclasses.functional_tensor import PythonFunctionalizeAPI
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        dtype = {
+            "e8m0": torch.float8_e8m0fnu,
+            "complex": torch.complex64,
+            "fp8": torch.float8_e4m3fn,
+            "fp8_uint8": torch.float8_e4m3fn,
+        }.get(case, torch.float32)
+        device = "meta" if case == "meta" else "cpu"
+        src = torch.tensor([2.0, 4.0], device=device).to(dtype)
+        out = torch.ones(2, device=device).to(dtype)
+        if case == "sparse":
+            src = src.to_sparse()
+
+        with (
+            inductor_config.patch(
+                enable_auto_functionalized_v2=enable_auto_functionalized_v2,
+                disable_cpp_codegen=case == "cpu_output",
+            ),
+            torch.library._scoped_library("mylib", "FRAGMENT") as lib,
+            ExitStack() as stack,
+        ):
+            lib.define(
+                "foo(Tensor src, Tensor(a!) out) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib::foo", "cpu", lib=lib)
+            def foo_impl(src, out):
+                out.copy_(src)
+
+            @torch.library.register_fake("mylib::foo", lib=lib)
+            def foo_fake(src, out):
+                return None
+
+            if case in ("fp8", "fp8_uint8"):
+                # Exercise both unsupported-FP8 paths without requiring a GPU.
+                stack.enter_context(
+                    mock.patch.object(
+                        lowering,
+                        "is_triton_fp8_dtype_supported",
+                        return_value=False,
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        triton_utils,
+                        "use_uint8_triton_storage_for_cuda_float8_e4m3fn",
+                        return_value=case == "fp8_uint8",
+                    )
+                )
+
+            def f(src, out):
+                torch.ops.mylib.foo(src, out)
+                return out
+
+            gm = make_fx(
+                PythonFunctionalizeAPI().functionalize(f), tracing_mode="fake"
+            )(src, out)
+            hop = (
+                torch.ops.higher_order.auto_functionalized_v2
+                if enable_auto_functionalized_v2
+                else torch.ops.higher_order.auto_functionalized
+            )
+            self.assertEqual(
+                len(gm.graph.find_nodes(op="call_function", target=hop)), 1
+            )
+            decompose_auto_functionalized(gm.graph)
+            mutable_nodes = gm.graph.find_nodes(
+                op="call_function", target=torch.ops.mylib.foo.default
+            )
+            self.assertEqual(len(mutable_nodes), 1)
+
+            if case in ("e8m0", "complex"):
+                eager_out = out.clone()
+                compiled_out = out.clone()
+                f(src, eager_out)
+                torch.compile(f, backend="inductor", fullgraph=True)(src, compiled_out)
+
+                # Compare bytes because E8M0 does not support arithmetic comparisons.
+                self.assertEqual(
+                    compiled_out.view(torch.uint8), eager_out.view(torch.uint8)
+                )
+                self.assertEqual(compiled_out.view(torch.uint8), src.view(torch.uint8))
+
     def test_auto_functionalize_self_as_mutate_arg(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
             lib.define("foo(Tensor(a!) self) -> None")
@@ -151,6 +251,11 @@ class AutoFunctionalizeTests(torch._inductor.test_case.TestCase):
                     can_auto_functionalize(torch.ops.mylib.a.default), msg=schema
                 )
                 self.assertFalse(can_auto_functionalize(torch.ops.mylib.a))
+
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("a(Tensor(a!) x) -> None")
+            lib.impl("a", lambda x: None, "Functionalize")
+            self.assertFalse(can_auto_functionalize(torch.ops.mylib.a.default))
 
     @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
     def test_auto_functionalize_old(self):
@@ -1617,9 +1722,7 @@ def forward(self, arg0_1: "f32[10, 10][10, 1]cpu"):
 
             if torch._dynamo.config.assume_static_by_default:
                 if _dynamic:
-                    self.assertExpectedInline(
-                        graph_aot,
-                        """\
+                    expected = """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         clone: "f32[s77][1]cpu" = torch.ops.aten.clone.default(arg0_1)
         nonzero: "i64[u0, 1][1, u0]cpu" = torch.ops.aten.nonzero.default(clone);  clone = None
@@ -1633,7 +1736,10 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = copy_ = None
         alias_1: "f32[s77][1]cpu" = torch.ops.aten.alias.default(getitem_1);  getitem_1 = None
         slice_2: "f32[u0, 1][1, u0]cpu" = torch.ops.aten.slice.Tensor(getitem_2);  getitem_2 = None
-        return (alias_1, slice_2)""",
+        return (alias_1, slice_2)"""
+                    self.assertExpectedInline(
+                        graph_aot,
+                        expected,
                         ignore_comments=True,
                         ignore_empty_lines=True,
                     )
@@ -1664,9 +1770,7 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             # 2. Run with inductor backend
             if torch._dynamo.config.assume_static_by_default:
                 if _dynamic:
-                    self.assertExpectedInline(
-                        graph_inductor,
-                        """\
+                    expected = """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         clone: "f32[s77][1]cpu" = torch.ops.aten.clone.default(arg0_1)
         nonzero: "i64[u0, 1][1, u0]cpu" = torch.ops.aten.nonzero.default(clone);  clone = None
@@ -1679,7 +1783,10 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         foo_default = torch.ops.mylib.foo.default(alias_default, alias_default_1);  alias_default = alias_default_1 = foo_default = None
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  copy_ = None
         slice_2: "f32[u0, 1][1, u0]cpu" = torch.ops.aten.slice.Tensor(convert_element_type);  convert_element_type = None
-        return (arg0_1, slice_2)""",
+        return (arg0_1, slice_2)"""
+                    self.assertExpectedInline(
+                        graph_inductor,
+                        expected,
                         ignore_comments=True,
                         ignore_empty_lines=True,
                     )
@@ -1920,14 +2027,11 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
     @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
     def test_dtype_view_clone_elimination(self):
         """
-        This test verifies that dtype views (tensors sharing storage but with
-        different dtypes, e.g., int32 -> float32) have their clones eliminated
-        when passed to mutating custom ops. The fix_auto_functionalized_dtype_views
-        pass detects dtype views that alias graph inputs and removes unnecessary
-        clone operations.
-
-        Also tests negative cases where clones SHOULD be retained.
+        Dtype views of graph inputs should mutate without allocating a clone.
+        Slice views and intermediate tensors must retain their expected values.
         """
+        from torch._inductor.utils import run_and_get_code
+
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
             torch.library.define(
                 "mylib::mutate_inplace",
@@ -1965,12 +2069,13 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                     compiled_f = torch.compile(
                         f_dtype_view, fullgraph=True, backend="inductor"
                     )
-                    result = compiled_f(cache.clone(), data)
+                    result, code = run_and_get_code(compiled_f, cache.clone(), data)
 
                     self.assertEqual(result.dtype, torch.int32)
                     self.assertEqual(result, result_eager)
+                    self.assertNotIn("= empty_strided_cpu(", "\n".join(code))
                     self.assertEqual(
-                        counters["inductor"]["fix_auto_functionalized_dtype_views"], 1
+                        counters["inductor"]["fix_auto_functionalized_dtype_views"], 0
                     )
 
             # Negative cases (slice view, intermediate tensor) - clone should be retained
@@ -2007,8 +2112,7 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                         counters["inductor"]["fix_auto_functionalized_dtype_views"], 0
                     )
 
-            # Two mutations through the same dtype view: counter is 1, not 2 -
-            # reinplace_inplaceable_ops already inplaces the second.
+            # Both mutations reuse the graph input's storage.
             def f_twice(cache, data1, data2):
                 v = cache.view(torch.float32)
                 torch.ops.mylib.mutate_inplace(v, data1)
@@ -2025,11 +2129,12 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                 torch._dynamo.reset()
                 compiled_f = torch.compile(f_twice, fullgraph=True, backend="inductor")
                 cache_compiled = cache.clone()
-                compiled_f(cache_compiled, data1, data2)
+                _, code = run_and_get_code(compiled_f, cache_compiled, data1, data2)
 
                 self.assertEqual(cache_compiled, cache_eager)
+                self.assertNotIn("= empty_strided_cpu(", "\n".join(code))
                 self.assertEqual(
-                    counters["inductor"]["fix_auto_functionalized_dtype_views"], 1
+                    counters["inductor"]["fix_auto_functionalized_dtype_views"], 0
                 )
 
     @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
