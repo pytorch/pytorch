@@ -659,13 +659,13 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(small_m)
         self.assertFalse([bm for bm, _, _ in small_m if bm >= 128])
 
-        # Small-M decode dispatch: BM=1 only for M<=1 & N>=8192; SPLIT_K=8 only for M<=16;
-        # persistent and num_stages>=4 are skipped for M<=16 in DEFAULT mode.
-        decode_wide = collect_xpu_tiles(1, 8192, 1024)
-        self.assertTrue(any(bm == 1 and bn == 16 for bm, bn, _ in decode_wide))
+        # Small-M decode dispatch: SPLIT_K=8 only for M<=16; persistent and num_stages>=4
+        # skipped for M<=16 in DEFAULT mode. (Row-major B skips (1,1) GEMV via alignment.)
+        decode_wide = collect_xpu_tiles(1, 2048, 1024)
+        self.assertFalse([bm for bm, _, _ in decode_wide if bm == 1])
         self.assertTrue(any(sk == 8 for _, _, sk in decode_wide))
 
-        decode_narrow = collect_xpu_tiles(1, 2048, 1024)
+        decode_narrow = collect_xpu_tiles(1, 128, 1024)
         self.assertFalse([bm for bm, _, _ in decode_narrow if bm == 1])
         self.assertTrue(any(sk == 8 for _, _, sk in decode_narrow))
 
@@ -685,14 +685,18 @@ class TestMaxAutotune(TestCase):
         b_col = torch.randn((2048, 1024), dtype=torch.bfloat16, device=GPU_TYPE).t()
         seen_names: list[str] = []
         seen_stages: list[int] = []
+        seen_gemv = False
 
         def record_decode(choices):
+            nonlocal seen_gemv
             for choice in choices:
                 if "mm_xpu_" in choice.name:
                     seen_names.append(choice.name)
                     ns_match = re.search(r"num_stages=(\d+)", choice.description)
                     if ns_match:
                         seen_stages.append(int(ns_match.group(1)))
+                    if "BLOCK_M=1," in choice.description and "BLOCK_N=1," in choice.description:
+                        seen_gemv = True
             return choices[:1]
 
         add_preprocessing_fn(record_decode)
@@ -717,6 +721,7 @@ class TestMaxAutotune(TestCase):
         finally:
             clear_preprocessing_fns(clear_defaults=False)
         self.assertTrue(seen_names)
+        self.assertTrue(seen_gemv)
         self.assertFalse(any("persistent_" in n and "non_persistent" not in n for n in seen_names))
         self.assertTrue(all(ns < 4 for ns in seen_stages), seen_stages)
 

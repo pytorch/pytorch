@@ -2807,7 +2807,6 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             GemmConfig(512, 128, 32, 1, 32),
         ]
         self.xpu_non_persistent_configs: list[BaseConfig] = [
-            GemmConfig(1, 16, 128, 1, 2),
             GemmConfig(4, 512, 256, 1, 8),
             GemmConfig(8, 128, 32, 2, 4),
             GemmConfig(8, 256, 128, 3, 8),
@@ -2836,6 +2835,10 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             GemmConfig(128, 128, 32, 2, 8),
             GemmConfig(128, 256, 32, 2, 16),
             GemmConfig(64, 128, 64, 2, 16),
+        ]
+        # 1D GEMV config for M=1 decode (wide N, K-contiguous A/B).
+        self.xpu_non_persistent_gemv_configs: list[BaseConfig] = [
+            GemmConfig(1, 1, 512, 1, 2),
         ]
         # For small M*N with a long K, where the tiles alone cannot fill the Xe
         # cores: each tile is split across `split_k` work-groups and the partials
@@ -4920,13 +4923,16 @@ def _xpu_descriptor_tile_fits_shape(
     M/N extents while preserving the full pool in EXHAUSTIVE mode and for
     unconstrained symbolic shapes.
     """
+    sizevars = V.graph.sizevars
+    if block_m == 1 and block_n == 1:
+        # 1D GEMV fast-path in the non-persistent MM template requires M == 1.
+        if not sizevars.statically_known_leq(m, 1):
+            return False
+        if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+            return True
+        return bool(sizevars.statically_known_geq(n, 256))
     if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
         return True
-    sizevars = V.graph.sizevars
-    if block_m == 1 and not (
-        sizevars.statically_known_leq(m, 1) and sizevars.statically_known_geq(n, 8192)
-    ):
-        return False
     if block_m <= 32 and sizevars.statically_known_geq(m, 256):
         return False
     if block_m >= 128 and sizevars.statically_known_leq(m, 64):
@@ -5184,7 +5190,8 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 # A pointer store of an addmm epilogue goes through an SLM layout conversion.
                 # A split-K reduction is the opposite: its descriptor store needs one.
                 "tma_store": store_through_descriptor
-                and template_kwargs["SPLIT_K"] == 1,
+                and template_kwargs["SPLIT_K"] == 1
+                and template_kwargs["BLOCK_N"] > 1,
                 **self._split_k_kwargs(kernel_inputs, template_kwargs),
             }
 
@@ -5241,8 +5248,10 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
 
     def __init__(self) -> None:
         super().__init__()
-        self.mm_configs = list(self.xpu_non_persistent_configs) + list(
-            self.xpu_non_persistent_split_k_configs
+        self.mm_configs = (
+            list(self.xpu_non_persistent_gemv_configs)
+            + list(self.xpu_non_persistent_configs)
+            + list(self.xpu_non_persistent_split_k_configs)
         )
         self.exhaustive_configs = self.mm_configs
 

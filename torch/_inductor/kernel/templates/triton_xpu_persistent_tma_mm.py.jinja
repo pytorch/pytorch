@@ -19,6 +19,30 @@
     stride_ak = {{stride("A", 1)}}
     stride_bk = {{stride("B", 0)}}
     stride_bn = {{stride("B", 1)}}
+    {%- if BLOCK_M == 1 and BLOCK_N == 1 %}
+    # 1D GEMV fast-path for M=1 with K-contiguous A/B: avoids 2D descriptor/DPAS
+    # padding overhead and swizzles K-tiles across program IDs to avoid
+    # power-of-2 DRAM bank conflicts (e.g. K=4096). Keep accumulation 1D inside
+    # the K-loop to avoid per-iteration 1D->2D layout conversions.
+    rm = 0
+    rn = start_pid
+    num_k = tl.cdiv(K, BLOCK_K)
+    acc = tl.zeros((BLOCK_K,), dtype=ACC_TYPE)
+    k_offs = tl.arange(0, BLOCK_K)
+    for step in tl.range(0, num_k):
+        k_tile = (step + start_pid) % num_k
+        rk = k_tile * BLOCK_K + k_offs
+        if EVEN_K:
+            a = tl.load(A + rk * stride_ak).to(ACC_TYPE)
+            b = tl.load(B + rn * stride_bn + rk * stride_bk).to(ACC_TYPE)
+        else:
+            mask_k = rk < K
+            a = tl.load(A + rk * stride_ak, mask=mask_k, other=0.0).to(ACC_TYPE)
+            b = tl.load(B + rn * stride_bn + rk * stride_bk, mask=mask_k, other=0.0).to(ACC_TYPE)
+        acc += a * b
+    acc = tl.broadcast_to(tl.sum(acc, axis=0), (1, 1))
+    {{store_output(("rm", "rn"), "acc", indent_width=4, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True)}}
+    {%- else %}
     # Inductor canonicalizes a size-1 outer stride to 0, but Xe2 2D block loads
     # need a non-zero aligned surface pitch. With extent 1 only index 0 is in-bounds.
     if A_ROW_MAJOR and M == 1 and stride_am == 0:
@@ -162,3 +186,4 @@
         if tl.cdiv(num_tiles, loop_step) * tl.cdiv(K, BLOCK_K) >= TILE_BARRIER_MIN_K_STEPS:
             tl.debug_barrier()
         {%- endif %}
+    {%- endif %}
