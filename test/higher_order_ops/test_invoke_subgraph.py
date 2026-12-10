@@ -55,7 +55,7 @@ from torch._subclasses.functional_tensor import (
 from torch.fx.experimental.dynamic_spec import ShapeVar, TensorSpec
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.graph import _BoxedCodeGen
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -3833,7 +3833,7 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @requires_cuda_and_triton
-    @unittest.skipIf(not SM80OrLater, "Requires sm80 or later.")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
     def test_sdpa(self):
         @nested_compile_region
         def gn(q, k, v):
@@ -4518,7 +4518,8 @@ class TestInvokeSubgraphReuse(TestCase):
         self.assertEqual(count(), 2)
         self.assertEqual(res, fn(x, d1, d2))
 
-    def test_subgraph_reuse_nan_dict_key(self):
+    @parametrize("shared_key", [False, True])
+    def test_subgraph_reuse_nan_dict_key(self, shared_key):
         @nested_compile_region
         def gn(x, d):
             (k,) = d.keys()
@@ -4527,14 +4528,29 @@ class TestInvokeSubgraphReuse(TestCase):
         def fn(x, d1, d2):
             return torch.stack([gn(x, d1), gn(x, d2)])
 
-        x = torch.ones(8)
-        d1, d2 = {float("nan"): None}, {float("nan"): None}
-
+        x, key = torch.ones(8), float("nan")
+        d1, d2 = {key: None}, {key if shared_key else float("nan"): None}
         with self._count_speculate_calls() as count:
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, d1, d2)
 
-        self.assertEqual(count(), 1)
+        self.assertEqual(count(), 1 if shared_key else 2)
         self.assertTrue(torch.isnan(res).all())
+
+    def test_subgraph_reuse_nan_dict_key_identity(self):
+        first = float("nan")
+
+        @nested_compile_region
+        def gn(x, d):
+            (k,) = d.keys()
+            return x + (k is first), x + (first in d), x + (hash(k) == hash(first))
+
+        def fn(x, d1, d2):
+            return gn(x, d1), gn(x, d2)
+
+        x = torch.ones(8)
+        d1, d2 = {first: None}, {float("nan"): None}
+        res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, d1, d2)
+        self.assertEqual(res, fn(x, d1, d2))
 
     def test_subgraph_reuse_different_shapes(self):
         @nested_compile_region

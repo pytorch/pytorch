@@ -22,6 +22,7 @@ from collections.abc import Iterable, Iterator
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
+from torch._C._dynamo.guards import dict_version
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
@@ -137,6 +138,9 @@ class BaseSetVariable(VariableTracker):
     same way CPython's ``set_methods`` and ``frozenset_methods`` tables share
     one implementation.
     """
+
+    # Sequential insertion order recreates a local set table until its entries change.
+    sequential_version: int | None = None
 
     CONTAINS_GUARD = GuardBuilder.SET_CONTAINS
     NOT_CONTAINS_GUARD = GuardBuilder.SET_NOT_CONTAINS
@@ -767,8 +771,14 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.foreach([x.vt for x in self.set_items])
-        codegen.append_output(create_instruction("BUILD_SET", arg=len(self.set_items)))
+        keys = (
+            self.items
+            if self.sequential_version is not None
+            and self.sequential_version == dict_version(self.items)
+            else self.set_items
+        )
+        codegen.foreach([key.vt for key in keys])
+        codegen.append_output(create_instruction("BUILD_SET", arg=len(keys)))
 
     def is_hashable(self) -> bool:
         return False
@@ -795,16 +805,16 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # Choose an item at random and pop it
         try:
-            result: VariableTracker = self.set_items.pop().vt  # type: ignore[assignment]
+            key = self.set_items.pop()
         except KeyError as e:
             raise_observed_exception(KeyError, tx, args=list(e.args))
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
-        self.items.pop(HashableTracker(result))
+        # Reuse the selected key's cached hash for deletion.
+        self.items.pop(key)
         invalidate_key_summary(self.items)
-        return result
+        return key.vt
 
     def intersection_update(
         self,
@@ -1497,20 +1507,30 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
                             )
                         raw = value
                         operands.append(other)
-                    elif len(incoming) > 1 and not (
-                        isinstance(other, (SetVariable, FrozensetVariable))
-                        and len(other.original_items) == len(incoming)
-                        and all(a is b for a, b in zip(other.original_items, incoming))
-                        and len({key._hash & 7 for key in incoming}) == len(incoming)
-                    ):
-                        # A bulk update or deletion can leave a different table from sequential additions.
-                        unimplemented_identity(
-                            "frozenset union needs the original set operand layout"
-                        )
                     else:
+                        if len(incoming) > 1 and not (
+                            isinstance(other, (SetVariable, FrozensetVariable))
+                            and (
+                                other.sequential_version == dict_version(other.items)
+                                or (
+                                    len(other.original_items) == len(incoming)
+                                    and all(
+                                        a is b
+                                        for a, b in zip(other.original_items, incoming)
+                                    )
+                                    and len({key._hash & 7 for key in incoming})
+                                    == len(incoming)
+                                )
+                            )
+                        ):
+                            unimplemented_identity(
+                                "frozenset union needs the original set operand layout"
+                            )
                         raw = set(members)
-                        # The validated layout can be rebuilt even if the local set changes later.
-                        operands.append(SetVariable(incoming))
+                        # Reconstruct the same insertion order even if the local operand changes.
+                        snapshot = SetVariable(incoming)
+                        snapshot.sequential_version = dict_version(snapshot.items)
+                        operands.append(snapshot)
                     native.append(raw)
                 else:
                     from .dicts import ConstDictVariable
