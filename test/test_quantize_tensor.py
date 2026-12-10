@@ -508,9 +508,11 @@ class TestNVFP4ReferenceNumerics(TestCase):
         elif case == "scale_dtype":
             scale = scale.to(torch.float64)
             message = "precalculated_scale must have dtype float32"
-        else:
+        elif case == "scale_device":
             scale = scale.cpu()
             message = "precalculated_scale must be on the input device"
+        else:
+            raise RuntimeError(f"Bad case: {case}")
         with self.assertRaisesRegex(ValueError, message):
             to_nvfp4(input, scale, swizzle)
 

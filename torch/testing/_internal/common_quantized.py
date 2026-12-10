@@ -543,7 +543,8 @@ def _assert_quantized_semantics(
 ) -> None:
     r"""Compare quantized bytes and report mismatches by semantic case name.
 
-    ``normalize_fp8_nan`` treats E4M3 data bytes 0xff and 0x7f as equivalent.
+    ``normalize_fp8_nan`` rewrites actual E4M3 data bytes 0xff to 0x7f
+    before comparison. Expected NaN data bytes must be 0x7f.
     Scale bytes are always compared exactly.
     """
     actual_data = actual_data.view(torch.uint8).cpu()
@@ -747,8 +748,8 @@ def to_nvfp4(
           The scale is typically derived from ``amax(abs(plane)) / (448 * 6)``,
           which can yield zero, a positive value, positive infinity, or NaN.
           A zero scale assumes finite data and quantizes it to zero block scales
-          and zero FP4 values, including when scale computation underflows for
-          a nonzero plane. Negative scales and zero scales paired with NaN or
+          and signed-zero FP4 values, including when scale computation underflows
+          for a nonzero plane. Negative scales and zero scales paired with NaN or
           infinite data are outside the reference's supported domain.
         swizzle_type (SwizzleType, optional): ``NO_SWIZZLE`` for compact scales,
           or ``SWIZZLE_32_4_4`` for a 2D input. Default: ``NO_SWIZZLE``.
