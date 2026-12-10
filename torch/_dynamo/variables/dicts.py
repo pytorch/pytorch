@@ -136,27 +136,28 @@ def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> Non
         )
 
 
-def _constant_last_flag(flag: VariableTracker) -> Any:
-    # OrderedDict.move_to_end/popitem decide the move direction at trace time,
-    # so a non-constant `last` must not silently default to True. The context
-    # names both methods because this helper serves move_to_end and popitem,
-    # and the registry linter only records context strings written literally
-    # at the unimplemented() call.
+def _constant_last_flag(tx: "InstructionTranslatorBase", flag: VariableTracker) -> bool:
+    # CPython applies PyObject_IsTrue to `last`; generic_is_true mirrors that.
+    # The move direction must be known at trace time, so only a constant
+    # truthiness is usable. The context names both methods because this
+    # helper serves move_to_end and popitem, and the registry linter only
+    # records context strings written literally at the unimplemented() call.
     if not flag.is_python_constant():
         unimplemented(
             gb_type="OrderedDict move_to_end/popitem with non-constant last",
             context="OrderedDict.move_to_end/popitem",
             explanation=(
                 "Dynamo cannot trace this call with a non-constant `last` "
-                "argument because the move direction must be known at trace "
-                f"time. Flag type: {flag.python_type_name()}."
+                "argument because CPython resolves `last` with PyObject_IsTrue "
+                "and the truthiness decides which end of the OrderedDict to "
+                f"operate on. Flag type: {flag.python_type_name()}."
             ),
             hints=[
                 "Pass a compile-time constant for the `last` argument.",
                 *graph_break_hints.SUPPORTABLE,
             ],
         )
-    return flag.as_python_constant()
+    return generic_is_true(tx, flag).as_python_constant()
 
 
 def _is_set_or_dictview(obj: VariableTracker) -> bool:
@@ -1477,9 +1478,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
 
         last = True
         if len(args) == 2:
-            last = _constant_last_flag(args[1])
+            last = _constant_last_flag(tx, args[1])
         if "last" in kwargs:
-            last = _constant_last_flag(kwargs["last"])
+            last = _constant_last_flag(tx, kwargs["last"])
 
         self.items.move_to_end(HashableTracker(args[0]), last=last)
         return ConstantVariable.create(None)
@@ -1497,9 +1498,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
 
         last = True
         if len(args) == 1:
-            last = _constant_last_flag(args[0])
+            last = _constant_last_flag(tx, args[0])
         if "last" in kwargs:
-            last = _constant_last_flag(kwargs["last"])
+            last = _constant_last_flag(tx, kwargs["last"])
 
         k, v = self.items.popitem(last=last)
         self.should_reconstruct_all = True

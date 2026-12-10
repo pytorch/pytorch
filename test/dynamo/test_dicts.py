@@ -227,6 +227,19 @@ class DictTests(torch._dynamo.test_case.TestCase):
         flag = torch.tensor(False)
         self.assertEqual(torch.compile(fn, backend="eager")(flag), fn(flag))
 
+    @parametrize("flag", [0, 1, "", "x", None, ()])
+    def test_move_to_end_non_bool_constant_last_matches_eager(self, flag):
+        # CPython resolves `last` with PyObject_IsTrue, so non-bool constants
+        # must follow their truthiness, not the raw value.
+        def fn(flag):
+            od = OrderedDict([("a", 1), ("b", 2)])
+            od.move_to_end("b", flag)
+            return list(od.keys())
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(flag), fn(flag)
+        )
+
     def test_dict_repr_custom_new_input(self):
         class Mapping(dict):
             def __new__(cls, *args, **kwargs):

@@ -7515,7 +7515,7 @@
     {
       "Gb_type": "OrderedDict move_to_end/popitem with non-constant last",
       "Context": "OrderedDict.move_to_end/popitem",
-      "Explanation": "Dynamo cannot trace this call with a non-constant `last` argument because the move direction must be known at trace time. Flag type: {flag.python_type_name()}.",
+      "Explanation": "Dynamo cannot trace this call with a non-constant `last` argument because CPython resolves `last` with PyObject_IsTrue and the truthiness decides which end of the OrderedDict to operate on. Flag type: {flag.python_type_name()}.",
       "Hints": [
         "Pass a compile-time constant for the `last` argument.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
