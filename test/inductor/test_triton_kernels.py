@@ -1638,7 +1638,7 @@ def forward(self, x_1, output_1):
     @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_dict_expanded_before_sync(self):
         # A sync between any DSL's functional HOP and its getitem gets a control_deps
-        # passing through a getitem inserted before the sync instead of the dict.
+        # passing through the getitem, moved before the sync, instead of the dict.
         from torch._functorch._aot_autograd.streams import (
             wrap_all_sync_nodes_with_control_deps,
         )
@@ -1656,12 +1656,14 @@ def forward(self, x_1, output_1):
         gm = make_fx(f, tracing_mode="fake")(torch.randn(4), torch.empty(4))
         graph = gm.graph
         (hop,) = graph.find_nodes(op="call_function", target=scale_functional)
+        (orig_getitem,) = hop.users
         with graph.inserting_after(hop):
             graph.call_function(torch.ops.streams.record_event.default, (0, 0))
         wrap_all_sync_nodes_with_control_deps(gm)
 
         (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
         (getitem,) = ctrl.args[2:]
+        self.assertIs(getitem, orig_getitem)
         self.assertEqual(getitem.args, (hop, "out"))
         self.assertLess(getitem, ctrl)
 
