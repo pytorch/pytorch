@@ -793,6 +793,8 @@ def _get_stream_variable_cls(stream_fn: object) -> type[StreamVariable] | None:
 
 
 class EventVariable(VariableTracker):
+    _cpython_type = torch.Event
+
     def __init__(
         self,
         proxy: Proxy,

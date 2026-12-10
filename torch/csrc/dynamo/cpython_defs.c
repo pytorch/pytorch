@@ -8,6 +8,37 @@
 #undef Py_BUILD_CORE
 #endif
 
+// Step through combined dict storage while the caller holds its critical section.
+int THP_PyDict_NextKeyMatches(
+    PyObject* obj,
+    Py_ssize_t* pos,
+    PyObject* key,
+    Py_hash_t hash) {
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+  PyDictObject* dict = (PyDictObject*)obj;
+  PyObject* stored_key;
+  if (dict->ma_values == NULL && PyDict_Next(obj, pos, &stored_key, NULL) &&
+      stored_key == key) {
+    // Unicode entries contain exact strings with immutable hashes.
+    return DK_IS_UNICODE(dict->ma_keys) ||
+        DK_ENTRIES(dict->ma_keys)[*pos - 1].me_hash == hash;
+  }
+#endif
+  return 0;
+}
+
+PyObject* THP_PyDict_HasUnicodeKeyTable(PyObject* self, PyObject* obj) {
+  int unicode_keys = 0;
+#if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS
+  if (PyDict_Check(obj)) {
+    Py_BEGIN_CRITICAL_SECTION(obj);
+    unicode_keys = DK_IS_UNICODE(((PyDictObject*)obj)->ma_keys);
+    Py_END_CRITICAL_SECTION();
+  }
+#endif
+  return PyBool_FromLong(unicode_keys);
+}
+
 // Capture lookup slots and the capacity left before the next resize.
 PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj) {
 #if IS_PYTHON_3_11_PLUS && !IS_PYTHON_3_16_PLUS

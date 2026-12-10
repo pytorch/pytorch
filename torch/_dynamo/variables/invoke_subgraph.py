@@ -1028,7 +1028,8 @@ def _pytree_contexts_identical(a: Any, b: Any, /) -> bool:
     if kind is not type(b) or type(kind) is not type:
         return False
 
-    # Unflatteners can observe scalar identity. Only recurse through the snapshot containers.
+    # Unflatteners can observe scalar identity. Dictionary keys can also escape to user
+    # code, where even same-bit NaNs can produce different results for lookup or hash.
     if kind not in (tuple, list, dict):
         return False
     return constants_identical(a, b, compare_children=_pytree_contexts_identical)
