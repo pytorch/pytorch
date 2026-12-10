@@ -836,10 +836,10 @@ def _unflatten_optim_state_dict(
         """
         if not isinstance(value, dict) or not isinstance(local_value, dict):
             return value
-        local_keys = {str(k): k for k in local_value}
+        local_key_by_str_key = {str(k): k for k in local_value}
         restored = {}
         for k, v in value.items():
-            local_key = local_keys.get(k, k)
+            local_key = local_key_by_str_key.get(k, k)
             restored[local_key] = _restore_key_types(v, local_value.get(local_key))
         return restored
 
