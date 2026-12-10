@@ -3,6 +3,7 @@
 import functools
 import logging
 import warnings
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any, Generic, TYPE_CHECKING, TypeVar
@@ -20,6 +21,8 @@ from torch.distributed._composable_state import (
 from torch.distributed.device_mesh import _get_device_handle
 from torch.distributed.fsdp._common_utils import collect_grad_tensors
 from torch.distributed.utils import _apply_to_tensors, _to_kwargs
+from torch.optim.optimizer import register_optimizer_step_post_hook
+from torch.utils.hooks import RemovableHandle
 
 from ._fsdp_api import MixedPrecisionPolicy
 from ._fsdp_common import (
@@ -38,6 +41,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger("torch.distributed.fsdp.fully_shard")
 
 _StateType = TypeVar("_StateType", bound="FSDPState")
+
+# Lazily initialized roots. After every optimizer step, the streams that
+# allocate their sharded gradients wait for the step's reads.
+_root_states: "weakref.WeakSet[FSDPState]" = weakref.WeakSet()
+_optimizer_step_post_hook: RemovableHandle | None = None
+
+
+def _wait_for_gradient_reads_after_optimizer_step(
+    optimizer: torch.optim.Optimizer, args: Any, kwargs: Any
+) -> None:
+    # Tracing the waits would break compiled optimizer steps, which are left
+    # uncovered
+    if torch.compiler.is_compiling():
+        return
+    for state in _root_states:
+        state._wait_for_gradient_reads(None)
+
+
+def _register_root_state(state: "FSDPState") -> None:
+    global _optimizer_step_post_hook
+    _root_states.add(state)
+    if _optimizer_step_post_hook is None:
+        _optimizer_step_post_hook = register_optimizer_step_post_hook(
+            _wait_for_gradient_reads_after_optimizer_step
+        )
 
 
 class FSDPStateContext(Generic[_StateType]):
@@ -256,6 +284,7 @@ class FSDPState(_State):
         for state in self._state_ctx.all_states:
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group.lazy_init()
+        _register_root_state(self)
 
     def _validate_no_duplicate_params(self) -> None:
         seen: set[int] = set()
