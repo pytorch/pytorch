@@ -63,7 +63,9 @@ try:
     import origami
 
     HAS_ORIGAMI = True
-except ImportError:
+except Exception:
+    # Match _load_origami(): a broken native extension must skip the tests,
+    # not error the whole file at import.
     origami = None
     HAS_ORIGAMI = False
 
@@ -600,9 +602,12 @@ def tearDownModule():
 
 @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and Triton")
 @unittest.skipIf(not IS_ROCM, "Origami integration is ROCm-only")
-@unittest.skipIf(not HAS_ORIGAMI, "Origami package is not installed")
 @unittest.skipIf(
-    HAS_ORIGAMI and config.rocm.origami and triton_heuristics._get_origami() is None,
+    not HAS_ORIGAMI,
+    "Origami package is not available (not installed or failed to import)",
+)
+@unittest.skipIf(
+    HAS_ORIGAMI and IS_ROCM and triton_heuristics._get_origami() is None,
     "The installed rocm-origami does not support this ROCm version",
 )
 class TestOrigami(TestCase):
@@ -881,60 +886,45 @@ class TestOrigami(TestCase):
                 def _stub_exhaustive(self):
                     return partial(self.preprocess_mm_configs, configs=_two_configs)
 
-                notices: list[logging.LogRecord] = []
-
-                class _NoticeCatcher(logging.Handler):
-                    def emit(self, record):
-                        notices.append(record)
-
-                notice_logger = logging.getLogger(triton_heuristics.__name__)
-                catcher = _NoticeCatcher()
-                # The notice logs once per process via @cache; clear before and
-                # after so this test both sees it and leaves it available.
-                triton_heuristics._log_origami_exhaustive_notice.cache_clear()
-                self.addCleanup(
+                # The notice is @cache'd once per process; clear it before and
+                # after this test so it can fire here and for other tests.
+                clear_notice = (
                     triton_heuristics._log_origami_exhaustive_notice.cache_clear
                 )
-                notice_logger.addHandler(catcher)
-                # A plain module logger drops INFO at the logger itself unless
-                # the level is lowered (assertLogs would do this implicitly).
-                prev_level = notice_logger.level
-                notice_logger.setLevel(logging.INFO)
-                try:
-                    with mock.patch.object(
-                        ROCmConfigHeuristic,
-                        "get_exhaustive_mm_configs",
-                        _stub_exhaustive,
-                    ):
+                clear_notice()
+                self.addCleanup(clear_notice)
+                notice_logger = triton_heuristics.__name__
+                with mock.patch.object(
+                    ROCmConfigHeuristic,
+                    "get_exhaustive_mm_configs",
+                    _stub_exhaustive,
+                ):
+                    with self.assertLogs(notice_logger, "INFO") as caught:
                         exhaustive_case = self._compile_with_config(
                             op_name,
                             self._origami_exhaustive_config(),
                             size=256,
                         )
-                        fired = [r for r in notices if "EXHAUSTIVE" in r.getMessage()]
-                        self.assertEqual(len(fired), 1, notices)
-                        self.assertEqual(fired[0].levelno, logging.INFO)
+                    fired = [
+                        r for r in caught.records if "EXHAUSTIVE" in r.getMessage()
+                    ]
+                    self.assertEqual(len(fired), 1, caught.output)
+                    self.assertEqual(fired[0].levelno, logging.INFO)
 
-                        # The notice is ROCm-only (the config knob is on by
-                        # default everywhere and this mixin is shared with
-                        # CUDA/XPU/CPU). Stay inside the stubbed EXHAUSTIVE
-                        # space: an unstubbed one is a full sweep.
-                        notices.clear()
-                        triton_heuristics._log_origami_exhaustive_notice.cache_clear()
-                        with mock.patch.object(triton_heuristics, "IS_ROCM", False):
-                            self._compile_with_config(
-                                op_name,
-                                self._origami_exhaustive_config(),
-                                size=256,
-                            )
-                finally:
-                    notice_logger.setLevel(prev_level)
-                    notice_logger.removeHandler(catcher)
-                self.assertEqual(
-                    [r for r in notices if "EXHAUSTIVE" in r.getMessage()],
-                    [],
-                    "EXHAUSTIVE notice fired with IS_ROCM patched off",
-                )
+                    # The notice is ROCm-only (the config knob is on by
+                    # default everywhere and this mixin is shared with
+                    # CUDA/XPU/CPU). Stay inside the stubbed EXHAUSTIVE
+                    # space: an unstubbed one is a full sweep.
+                    clear_notice()
+                    with (
+                        mock.patch.object(triton_heuristics, "IS_ROCM", False),
+                        self.assertNoLogs(notice_logger, "INFO"),
+                    ):
+                        self._compile_with_config(
+                            op_name,
+                            self._origami_exhaustive_config(),
+                            size=256,
+                        )
                 self.assertEqual(exhaustive_case["topk_calls"], 0)
 
     def test_origami_reduces_compile_work_vs_regular_max_autotune(self):
@@ -1582,10 +1572,13 @@ class TestOrigami(TestCase):
 
 @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and Triton")
 @unittest.skipIf(not IS_ROCM, "Origami integration is ROCm-only")
-@unittest.skipIf(not HAS_ORIGAMI, "Origami package is not installed")
+@unittest.skipIf(
+    not HAS_ORIGAMI,
+    "Origami package is not available (not installed or failed to import)",
+)
 @unittest.skipIf(not config.rocm.origami, "Origami disabled via TORCHINDUCTOR_ORIGAMI")
 @unittest.skipIf(
-    HAS_ORIGAMI and config.rocm.origami and triton_heuristics._get_origami() is None,
+    HAS_ORIGAMI and IS_ROCM and triton_heuristics._get_origami() is None,
     "The installed rocm-origami does not support this ROCm version",
 )
 class TestOrigamiLazyImport(TestCase):
@@ -1595,11 +1588,14 @@ class TestOrigamiLazyImport(TestCase):
         it, and compiles without max-autotune never import it (#208542).
 
         The process's first compile -- and with it triton.py's first import --
-        runs inside config.patch({"rocm.origami": False}): the knob must be
-        read at call time, so that compile must neither import nor use
-        rocm-origami, and the following default compile must still use it.
-        A capture of the knob at module load or first use (the bug class
-        #208542 fixes) would latch Origami off for the whole process.
+        runs inside config.patch({"max_autotune_gemm": True, "rocm.origami":
+        False}): the knob must be read at call time, so that compile must
+        neither import nor use rocm-origami. The next compile, without max-autotune, must not import
+        it either. The compile after that, with config.patch(max_autotune_gemm=
+        True), and a final one with mode="max-autotune-no-cudagraphs", must
+        both use Origami. A capture of the knob at module load or first use
+        (the bug class #208542 fixes) would latch Origami off for the whole
+        process.
         """
         import subprocess
         import sys
@@ -1847,10 +1843,20 @@ class TestOrigamiPackageVersionGate(TestCase):
         # name: (import error, version or error, expected, (log level, needle) or None)
         cases = {
             "not_installed": (
-                ImportError("No module named 'origami'"),
+                ModuleNotFoundError("No module named 'origami'"),
                 "0.0.3",
                 None,
                 ("INFO", "not installed"),
+            ),
+            "broken_dlopen": (
+                # a wheel whose native extension fails at dlopen time raises
+                # ImportError (undefined symbol), NOT ModuleNotFoundError
+                ImportError(
+                    "/x/site-packages/origami/_C.so: undefined symbol: hiporigami_select"
+                ),
+                "0.0.3",
+                None,
+                ("WARNING", "failed to import"),
             ),
             "broken_import": (
                 RuntimeError("bad native extension"),

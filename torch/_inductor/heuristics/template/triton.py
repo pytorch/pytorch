@@ -223,18 +223,20 @@ def _filter_tdm_descriptor_block_configs(
 
 
 def _load_origami() -> Any:
-    """Import rocm-origami; return None if missing or incompatible."""
+    """Import rocm-origami; return None if missing, broken or incompatible."""
     try:
         import origami as origami_module  # type: ignore[import-not-found]
-    except ImportError:
+    except ModuleNotFoundError:
         log.info(
             "rocm-origami not installed; ROCm Origami config selection disabled. "
             "Install via pip install rocm-origami to enable."
         )
         return None
     except Exception as err:
-        # e.g. a broken native extension; cache the failure instead of failing
-        # (and retrying) every max-autotune compile.
+        # Installed but broken: an undefined symbol or missing dependency in
+        # the native extension surfaces as an ImportError at dlopen time, so
+        # only ModuleNotFoundError above means "not installed". Cache the
+        # failure instead of failing (and retrying) every max-autotune compile.
         log.warning(
             "rocm-origami failed to import (%s: %s); Origami disabled.",
             type(err).__name__,
@@ -276,13 +278,14 @@ def _get_origami() -> Any:
 def _log_origami_exhaustive_notice() -> None:
     """Notice that EXHAUSTIVE bypasses Origami; the @cache guard keeps it to
     one line per process. Info level, and gated by the caller on IS_ROCM and
-    the config knob only, so a process that uses EXHAUSTIVE but never enabled
-    Origami does not import rocm-origami just to be told this, and non-ROCm
-    builds -- which cannot have Origami at all -- never see the message."""
+    the config knob only: the notice never triggers the lazy import itself, so
+    a process without a usable rocm-origami still gets the one-line message
+    without paying for the import, and non-ROCm builds -- which cannot have
+    Origami at all -- never see the message."""
     log.info(
         "Origami is enabled in config but not used: search space is set to "
         "EXHAUSTIVE. Origami only operates with the DEFAULT search space and "
-        "when the rocm-origami package is installed. "
+        "when the rocm-origami package is installed and compatible. "
         'Set max_autotune_gemm_search_space="DEFAULT" to enable origami optimization, '
         "or silence this message with TORCHINDUCTOR_ORIGAMI=0 or "
         'config.patch({"rocm.origami": False}).'
