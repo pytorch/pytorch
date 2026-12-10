@@ -147,7 +147,7 @@ class ScopedDisableCuDNNRNNTF32 {
     at::globalContext().setFloat32Precision(
         at::Float32Backend::CUDA,
         at::Float32Op::RNN,
-        at::Float32Precision::NONE);
+        at::Float32Precision::IEEE);
   }
   ~ScopedDisableCuDNNRNNTF32() {
     at::globalContext().setFloat32Precision(

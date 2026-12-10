@@ -38,6 +38,16 @@ from torch.testing._internal.inductor_utils import (
 from torch.utils._triton import has_triton_stable_tma_api, has_triton_tma_device
 
 
+# On datacenter Blackwell (SM 10.x/11.x) the persistent TMA matmul is lowered through
+# the blackwell_ws_persistent_tma template, so create_basic_config's
+# persistent_tma_mm entry produces no matching choice. SM 12.x consumer Blackwell is
+# not affected. Expect the failure so the test flags itself once a
+# blackwell_ws_persistent_tma config is added to create_basic_config.
+xfail_on_datacenter_blackwell = (
+    unittest.expectedFailure if is_datacenter_blackwell_arch() else (lambda fn: fn)
+)
+
+
 class MockTensorNode:
     """Mock input node that wraps a real tensor for testing"""
 
@@ -955,11 +965,8 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             )
         self.run_model(operation, tensors)
 
-    @unittest.skipIf(
-        not has_triton_tma_device() or is_datacenter_blackwell_arch(),
-        "Need TMA support and a non-Blackwell GPU (Blackwell uses the "
-        "blackwell_ws_persistent_tma template instead of persistent_tma_mm)",
-    )
+    @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
+    @xfail_on_datacenter_blackwell
     @parametrize("operation", ["mm", "addmm"])
     @fresh_cache()
     def test_tma_lookup_table_entry(self, operation):
@@ -1080,11 +1087,8 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             compiled_model = torch.compile(model.to(self.device), mode="max-autotune")
             compiled_model(expanded_bias, tensors[1], tensors[2])
 
-    @unittest.skipIf(
-        not has_triton_tma_device() or is_datacenter_blackwell_arch(),
-        "Need TMA support and a non-Blackwell GPU (Blackwell uses the "
-        "blackwell_ws_persistent_tma template instead of persistent_tma_mm)",
-    )
+    @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
+    @xfail_on_datacenter_blackwell
     @fresh_cache()
     def test_multiple_configs_same_template(self):
         """Test multiple configurations for same template"""
@@ -1110,11 +1114,8 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
         )
         self.run_model("mm", tensors, {"triton.enable_persistent_tma_matmul": True})
 
-    @unittest.skipIf(
-        not has_triton_tma_device() or is_datacenter_blackwell_arch(),
-        "Need TMA support and a non-Blackwell GPU (Blackwell uses the "
-        "blackwell_ws_persistent_tma template instead of persistent_tma_mm)",
-    )
+    @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
+    @xfail_on_datacenter_blackwell
     @fresh_cache()
     def test_mixed_template_configs(self):
         """Test mixing different template types"""
