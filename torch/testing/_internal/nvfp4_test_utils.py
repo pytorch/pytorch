@@ -9,6 +9,7 @@ r"""Helpers for testing NVFP4 reference quantization semantics."""
 from dataclasses import dataclass
 
 import torch
+from torch.testing._internal.common_quantized import _assert_quantized_semantics
 
 
 @dataclass(frozen=True)
@@ -293,7 +294,15 @@ def make_nvfp4_outer_scale_cases(
     if input_dtype not in (torch.float32, torch.bfloat16):
         raise AssertionError(f"unsupported input dtype: {input_dtype}")
 
-    names = ("zero", "positive_finite", "inf", "nan", "half", "double")
+    names = (
+        "zero",
+        "positive_finite",
+        "tiny_positive_finite",
+        "inf",
+        "nan",
+        "half",
+        "double",
+    )
     inputs = torch.full((len(names), 1, 32), 6.0, dtype=input_dtype, device=device)
     expected_scales = torch.full((len(names), 1, 2), 0x7E, dtype=torch.uint8)
     expected_data = torch.full((len(names), 1, 16), 0x77, dtype=torch.uint8)
@@ -308,6 +317,13 @@ def make_nvfp4_outer_scale_cases(
             # Both blocks quantize to FP4 6, verifying that the shared outer scale is applied.
             inputs[idx, :, 16:] = 3.0
             expected_scales[idx, 0, 1] = 0x76
+        elif name == "tiny_positive_finite":
+            # A zero block and a block of 2**-120 derive a positive outer scale whose reciprocal overflows.
+            # Capping the reciprocal keeps the zero block zero; the tiny block uses scale 44 and FP4 6.
+            inputs[idx].zero_()
+            inputs[idx, :, 16:] = 2.0**-120
+            expected_scales[idx, 0] = torch.tensor([0x00, 0x63], dtype=torch.uint8)
+            expected_data[idx, :, :8].zero_()
         elif name == "inf":
             # One infinity makes the shared outer scale infinite, affecting the finite block too.
             # Block scales become NaN and zero respectively; both blocks quantize to FP4 +6.
@@ -341,34 +357,10 @@ def assert_nvfp4_semantics(
     cases: NVFP4SemanticCases,
 ) -> None:
     r"""Assert exact packed FP4 and E4M3 scale bytes by semantic case name."""
-    actual_data = actual_data.view(torch.uint8).cpu()
-    actual_scales = actual_scales.view(torch.uint8).cpu()
-    if actual_data.shape != cases.expected_data.shape:
-        raise AssertionError(
-            f"data shape {actual_data.shape} != {cases.expected_data.shape}"
-        )
-    if actual_scales.shape != cases.expected_scales.shape:
-        raise AssertionError(
-            f"scale shape {actual_scales.shape} != {cases.expected_scales.shape}"
-        )
-
-    errors = []
-    for case_idx, case_name in enumerate(cases.names):
-        actual_scale = actual_scales[case_idx]
-        expected_scale = cases.expected_scales[case_idx]
-        if not torch.equal(actual_scale, expected_scale):
-            errors.append(
-                f"scale mismatch for {case_name}: "
-                f"actual={actual_scale.tolist()}, expected={expected_scale.tolist()}"
-            )
-
-        actual = actual_data[case_idx]
-        expected = cases.expected_data[case_idx]
-        if not torch.equal(actual, expected):
-            errors.append(
-                f"data mismatch for {case_name}: "
-                f"actual={actual.tolist()}, expected={expected.tolist()}"
-            )
-
-    if errors:
-        raise AssertionError("\n" + "\n".join(errors))
+    _assert_quantized_semantics(
+        actual_data,
+        actual_scales,
+        cases.names,
+        cases.expected_data,
+        cases.expected_scales,
+    )
