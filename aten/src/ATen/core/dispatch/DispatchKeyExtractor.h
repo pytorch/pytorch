@@ -72,6 +72,11 @@ struct MultiDispatchKeySet : at::IterArgs<MultiDispatchKeySet> {
       (*this)(*xs);
     }
   }
+  void operator()(const std::optional<c10::List<at::Tensor>>& xs) {
+    if (xs.has_value()) {
+      (*this)(at::ITensorListRef(*xs));
+    }
+  }
   // Tensor?[] translates to this case.
   void operator()(const c10::List<std::optional<at::Tensor>>& xs) {
     for (std::optional<at::Tensor> x : xs) {

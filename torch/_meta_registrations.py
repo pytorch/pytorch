@@ -7748,14 +7748,14 @@ def meta_quantize_tensor_dual(
         input,
         axes,
         precalculated_scale0,
-        name="precalculated_scale (first)",
+        name="precalculated_scale for the first output",
     )
     _validate_precalculated_scales(
         quant_format,
         input,
         axes,
         precalculated_scale1,
-        name="precalculated_scale (reverse)",
+        name="precalculated_scale for the reverse output",
     )
 
     return infer_blockscaled_tma_outputs(

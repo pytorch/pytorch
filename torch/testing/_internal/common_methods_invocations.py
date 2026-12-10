@@ -7641,7 +7641,7 @@ def sample_inputs_cutedsl_quantize_tensor(op_info, device, dtype, requires_grad,
     yield SampleInput(input, kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
                                      "scaling_type_use_square_block_size": True})
 
-    scale = torch.full((), 1 / 448, dtype=torch.float32, device=device)
+    scale = input.float().abs().amax() / (6 * 448)
     yield SampleInput(input, kwargs={
         **recipe,
         "qdata_dtype": torch.float4_e2m1fn_x2,
@@ -7665,7 +7665,7 @@ def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_
     yield SampleInput(input, kwargs=recipe)
     yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
 
-    scale = torch.full((), 1 / 448, dtype=torch.float32, device=device)
+    scale = input.float().abs().amax() / (6 * 448)
     yield SampleInput(input, kwargs={
         "dim": (-2, -1),
         "qdata_dtype": torch.float4_e2m1fn_x2,

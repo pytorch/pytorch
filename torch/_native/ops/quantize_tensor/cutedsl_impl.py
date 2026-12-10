@@ -91,14 +91,14 @@ def _quantize_tensor_dual_impl(
         input,
         axes,
         precalculated_scale0,
-        name="precalculated_scale (first)",
+        name="precalculated_scale for the first output",
     )
     _validate_precalculated_scales(
         quant_format,
         input,
         axes,
         precalculated_scale1,
-        name="precalculated_scale (reverse)",
+        name="precalculated_scale for the reverse output",
     )
 
     if input.device.type != "cuda" or torch.version.hip is not None:

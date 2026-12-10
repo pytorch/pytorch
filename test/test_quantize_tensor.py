@@ -573,13 +573,11 @@ class TestNVFP4ReferenceNumerics(TestCase):
             scale = scale.repeat_interleave(2, dim=0)[::2]
         separate_scales = dual and layout != "matrix"
         reverse_scale = scale * 2 if separate_scales else scale
-        kwargs = dict(
-            dim=dim,
-            scaling_type=F.ScalingType.BlockWise1x16,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
-            swizzle_type=SwizzleType.SWIZZLE_32_4_4,
-        )
+        kwargs = {
+            **_NVFP4_NO_SWIZZLE_KWARGS,
+            "dim": dim,
+            "swizzle_type": SwizzleType.SWIZZLE_32_4_4,
+        }
         fn = F.quantize_tensor_dual if dual else F.quantize_tensor
         kwargs["precalculated_scale"] = (
             ([scale], [reverse_scale]) if separate_scales else [scale]
@@ -631,13 +629,10 @@ class TestNVFP4ReferenceNumerics(TestCase):
         b = torch.randn(160, 192, device=device, dtype=torch.bfloat16)
         scale_a = a.float().abs().amax().reshape(1) / (6 * 448)
         scale_b = b.float().abs().amax().reshape(1) / (6 * 448)
-        kwargs = dict(
-            dim=(-2, -1),
-            scaling_type=F.ScalingType.BlockWise1x16,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
-            swizzle_type=SwizzleType.SWIZZLE_32_4_4,
-        )
+        kwargs = {
+            **_NVFP4_NO_SWIZZLE_KWARGS,
+            "swizzle_type": SwizzleType.SWIZZLE_32_4_4,
+        }
         qa, sa = F.quantize_tensor(a, **kwargs, precalculated_scale=[scale_a])
         qb, sb = F.quantize_tensor(b, **kwargs, precalculated_scale=[scale_b])
         scale_recipe = [F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise]
@@ -678,11 +673,7 @@ class TestNVFP4ReferenceNumerics(TestCase):
         scale = torch.tensor([0.0, 1.0], device=device).reshape(2, 1, 1)
         qdata, scales = F.quantize_tensor(
             input,
-            dim=(1, 2),
-            scaling_type=F.ScalingType.BlockWise1x16,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
-            swizzle_type=SwizzleType.NO_SWIZZLE,
+            **{**_NVFP4_NO_SWIZZLE_KWARGS, "dim": (1, 2)},
             precalculated_scale=[scale],
         )
         self.assertEqual(
@@ -695,13 +686,10 @@ class TestNVFP4ReferenceNumerics(TestCase):
     def test_nvfp4_compile(self, dual, device):
         if not PLATFORM_SUPPORTS_MXFP8_CAST:
             self.skipTest("NVFP4 cast is not implemented on this platform")
-        kwargs = dict(
-            dim=(-2, -1),
-            scaling_type=F.ScalingType.BlockWise1x16,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
-            swizzle_type=SwizzleType.SWIZZLE_32_4_4,
-        )
+        kwargs = {
+            **_NVFP4_NO_SWIZZLE_KWARGS,
+            "swizzle_type": SwizzleType.SWIZZLE_32_4_4,
+        }
 
         def quantize(input, scale, reverse_scale):
             return (
@@ -736,11 +724,7 @@ class TestNVFP4ReferenceNumerics(TestCase):
         scale = input.float().abs().amax().reshape(1) / (6 * 448)
         actual = F.quantize_tensor(
             input,
-            dim=dim,
-            scaling_type=F.ScalingType.BlockWise1x16,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
-            swizzle_type=swizzle_type,
+            **{**_NVFP4_NO_SWIZZLE_KWARGS, "dim": dim, "swizzle_type": swizzle_type},
             precalculated_scale=[scale],
         )
         for value, expected in zip(
@@ -2110,7 +2094,7 @@ class TestQuantizeTensorMeta(TestCase):
         + [
             (orientation, case)
             for orientation in ("single", "first")
-            for case in ("square", "matrix_size")
+            for case in ("square", "matrix_size", "reverse_matrix_size")
         ],
     )
     def test_nvfp4_scale_validation(self, orientation, case):
@@ -2119,7 +2103,8 @@ class TestQuantizeTensorMeta(TestCase):
         levels = [scale]
         name = "precalculated_scale"
         if orientation != "single":
-            name += rf" \({orientation}\)"
+            name += f" for the {orientation} output"
+        dim = (1, 2)
         if case == "missing":
             levels = None
             message = f"NVFP4 requires {name} to be supplied"
@@ -2145,7 +2130,14 @@ class TestQuantizeTensorMeta(TestCase):
             message = "NVFP4 does not support square scaling"
         elif case == "matrix_size":
             input = torch.empty(2, 64, 80, device="meta", dtype=torch.bfloat16)
-            message = "NVFP4 dim-K TMA requires K divisible by 32"
+            message = "NVFP4 requires input dimension 2 to be divisible by 32; got 80"
+        elif case == "reverse_matrix_size":
+            input = torch.empty(2, 80, 96, device="meta", dtype=torch.bfloat16)
+            dim = (2, 1)
+            message = (
+                "NVFP4 requires input dimension 1 to be divisible by 32 "
+                "and dimension 2 to be divisible by 16 when quantizing along dimension 1"
+            )
         else:
             raise AssertionError(f"Unexpected case {case}")
 
@@ -2158,11 +2150,11 @@ class TestQuantizeTensorMeta(TestCase):
         with self.assertRaisesRegex(ValueError, message):
             fn(
                 input,
-                dim=(1, 2),
-                scaling_type=F.ScalingType.BlockWise1x16,
-                qdata_dtype=torch.float4_e2m1fn_x2,
-                scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
-                swizzle_type=SwizzleType.SWIZZLE_32_4_4,
+                **{
+                    **_NVFP4_NO_SWIZZLE_KWARGS,
+                    "dim": dim,
+                    "swizzle_type": SwizzleType.SWIZZLE_32_4_4,
+                },
                 scaling_type_use_square_block_size=case == "square",
                 precalculated_scale=precalculated_scale,
             )

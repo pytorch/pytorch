@@ -470,11 +470,16 @@ def _build_blockscaled_tma_spec(
     B_product = layout.shape[0] * layout.shape[2] if is_batched else 1
 
     if is_nvfp4:
+        slow_axis, fast_axis = layout.matrix_axes
         if do_dim_k and K % 32 != 0:
-            raise ValueError("NVFP4 dim-K TMA requires K divisible by 32")
+            raise ValueError(
+                f"NVFP4 requires input dimension {fast_axis} to be divisible by 32; got {K}"
+            )
         if do_dim_m and (M % 32 != 0 or K % 16 != 0):
             raise ValueError(
-                "NVFP4 dim-M TMA requires M divisible by 32 and K divisible by 16"
+                f"NVFP4 requires input dimension {slow_axis} to be divisible by 32 "
+                f"and dimension {fast_axis} to be divisible by 16 when quantizing "
+                f"along dimension {slow_axis}; got {M} and {K}, respectively"
             )
     s_num_row_blk_k = s_num_col_blk_k = None
     if do_dim_k:

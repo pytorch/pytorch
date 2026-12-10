@@ -1,6 +1,7 @@
 from enum import Enum
 
 import torch
+from torch.fx import wrap
 
 
 class _TensorQuantFormat(Enum):
@@ -99,6 +100,24 @@ def _quantize_tensor_dual_validate_inputs(
 ) -> tuple[int, int]:
     return _validate_quantize_tensor_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size, True
+    )
+
+
+@wrap
+def _split_precalculated_scales(
+    precalculated_scale: (
+        list[torch.Tensor] | tuple[list[torch.Tensor], list[torch.Tensor]] | None
+    ),
+) -> tuple[list[torch.Tensor] | None, list[torch.Tensor] | None]:
+    if precalculated_scale is None:
+        return None, None
+    if isinstance(precalculated_scale, list) and len(precalculated_scale) == 1:
+        return precalculated_scale, precalculated_scale
+    if isinstance(precalculated_scale, tuple) and len(precalculated_scale) == 2:
+        return precalculated_scale
+    raise ValueError(
+        "precalculated_scale must be a single list [scale] shared by both "
+        "orientations or a pair of lists ([scale_first], [scale_reverse])"
     )
 
 

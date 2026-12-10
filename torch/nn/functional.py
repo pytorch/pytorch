@@ -7423,7 +7423,8 @@ def quantize_tensor(
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
           The usual supplied scale is the maximum absolute value in the plane
-          divided by ``6 * 448``. Zero is supported for all-zero planes.
+          divided by ``6 * 448``. Supplied scales must be finite and
+          nonnegative. A zero scale is supported only for an all-zero plane.
           MXFP formats require ``None``. Default: ``None``.
 
     Returns:
@@ -7565,7 +7566,9 @@ def quantize_tensor_dual(
           ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
           and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
           the same supplied scale can be used with :func:`scaled_mm`.
-          See :func:`quantize_tensor` for how to compute the supplied scale.
+          Supplied scales must be finite and nonnegative. A zero scale is
+          supported only for an all-zero plane. See :func:`quantize_tensor`
+          for how to compute the supplied scale.
           MXFP formats require ``None``. Default: ``None``.
 
     Returns:
@@ -7620,20 +7623,9 @@ def quantize_tensor_dual(
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
-    if precalculated_scale is None:
-        first_scales = reverse_scales = None
-    elif isinstance(precalculated_scale, list) and len(precalculated_scale) == 1:
-        first_scales = reverse_scales = precalculated_scale
-    # FX supports unpacking a Proxy into a fixed number of values.
-    elif (
-        isinstance(precalculated_scale, tuple) and len(precalculated_scale) == 2
-    ) or isinstance(precalculated_scale, torch.fx.Proxy):
-        first_scales, reverse_scales = precalculated_scale
-    else:
-        raise ValueError(
-            "precalculated_scale must be a single list [scale] shared by both "
-            "orientations or a pair of lists ([scale_first], [scale_reverse])"
-        )
+    from torch.utils._quantize_tensor_validation import _split_precalculated_scales
+
+    first_scales, reverse_scales = _split_precalculated_scales(precalculated_scale)
     outputs = torch.ops.aten._quantize_tensor_dual.default(
         input,
         dim=dim,
