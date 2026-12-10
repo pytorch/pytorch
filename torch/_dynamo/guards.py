@@ -4896,12 +4896,14 @@ _PORTABLE_IDENTITY_GUARD_TYPES = frozenset(
 
 
 def _is_nested_named_tuple_type(obj: object) -> bool:
-    return (
-        inspect.isclass(obj)
-        and issubclass(obj, tuple)
-        and hasattr(obj, "_fields")
-        and obj.__qualname__ != obj.__name__
-    )
+    if not (inspect.isclass(obj) and issubclass(obj, tuple)):
+        return False
+    if not hasattr(obj, "_fields"):
+        return False
+    # collections.namedtuple called in a function gives a top-level-looking
+    # qualname that is not a global of __module__.
+    resolves = FunctionPicklerBase._fqn_resolves(obj)
+    return obj.__qualname__ != obj.__name__ or not resolves
 
 
 def _is_registered_custom_op_def(value: object) -> bool:
