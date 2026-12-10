@@ -127,8 +127,9 @@ class PrecompileSummary:
             run without tracing, so a limit hit that would follow it there is
             never recorded.
         uncovered_frames: The ``co_name`` of each frame the capture ran that
-            ended with no guarded code and was not bypassed, so the artifact
-            cannot serve it: a thin wrapper whose graphs all landed in an inner
+            has an unrecorded input-specific eager fallback or ended with no
+            guarded code, and was not bypassed. Examples include a thin
+            wrapper whose graphs all landed in an inner
             frame, a frame whose compile raised (its message is in
             ``capture_errors``, so one failure shows in both digest clauses), a
             frame whose compile error ``suppress_errors=True`` swallowed, or an
@@ -237,7 +238,7 @@ class PrecompileSummary:
         """Whether the capture covers everything it exercised.
 
         Coverage only: False if a frame was ``bypassed``, hit the recompile
-        limit (``truncated``) or ended with no guarded code
+        limit (``truncated``) or ran a path with no saved guarded code
         (``uncovered_frames``), if a capture call raised (``capture_errors``),
         or if nothing was compiled. ``eager_fallbacks`` never makes a capture
         incomplete: a load runs those frames eagerly, as Dynamo chose to (an
