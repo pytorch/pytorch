@@ -41,6 +41,8 @@ _VERSION = 1
 # into the same directory do not invalidate the mark.
 _READY = ".runtime_cache_bundle"
 _BINARY_SUFFIXES = (".cubin", ".hsaco", ".zebin", ".spv")
+# A group-less .spv may be an intermediate stage from a failed zebin compile.
+_LEFTOVER_BINARY_SUFFIXES = (".cubin", ".hsaco", ".zebin")
 _NATIVE_SUFFIXES = (".so", ".pyd", ".dll", ".dylib")
 _AUTOTUNE_SUFFIX = ".autotune.json"
 
@@ -248,7 +250,8 @@ def export_runtime_cache(*, context: Any = None, exclude: Iterable[str] = ()) ->
         if leftover and (
             consumed
             or any(
-                name.endswith(_BINARY_SUFFIXES + _NATIVE_SUFFIXES) for name in leftover
+                name.endswith(_LEFTOVER_BINARY_SUFFIXES + _NATIVE_SUFFIXES)
+                for name in leftover
             )
         ):
             raise RuntimeError(
