@@ -1794,7 +1794,29 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         if batch_size * mid_dim >= 16:
             vec_amx = VecAMX()
             self._check_amx_counter(vec_amx)
+    @inductor_config.patch({"freezing": True})
+    @patches
+    @torch.no_grad
+    @requires_onednn
+    @dtypes(torch.bfloat16)
+    def test_int8_woq_mm_viewed_scales(self, dtype):
+        class M(torch.nn.Module):
+            def forward(self, x, weight, scales):
+                return (
+                    torch.nn.functional.linear(x, weight.to(x.dtype))
+                    * scales.view(1, 1, -1)
+                )
 
+        counters.clear()
+        x = torch.ones(1, 1, 256, dtype=dtype)
+        weight = torch.ones(12, 256, dtype=torch.int8)
+        scales = torch.ones(12, dtype=dtype)
+
+        self.common(M().eval(), (x, weight, scales))
+        self.assertEqual(
+            counters["inductor"].get("woq_matcher_count", 0),
+            0,
+        )
     @inductor_config.patch({"freezing": True, "cpp.enable_concat_linear": True})
     @patches
     @torch.no_grad
