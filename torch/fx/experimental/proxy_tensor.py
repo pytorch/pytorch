@@ -1568,12 +1568,12 @@ def proxy_call(
     )
 
     tracing_cuda_graph = proxy_mode.tracing_mode == "cuda_graph"
-    kernel_annotation = (
-        mark_kernels({"make_fx_op": func.__name__}, backward=False)
+    kernel_scope = (
+        mark_kernels({"make_fx_op": proxy_out.node.name})
         if tracing_cuda_graph
         else nullcontext()
     )
-    with _enable_thunkify(proxy_mode.tracer), kernel_annotation:
+    with _enable_thunkify(proxy_mode.tracer), kernel_scope:
         out = func(*args, **kwargs)
 
     # In some circumstances, we will be tracing in a situation where a tensor
@@ -1607,17 +1607,13 @@ def proxy_call(
 
     def is_tensor_value_cacheable(t: Tensor) -> bool:
         # CUDA graph capture defers computation until replay, so no value is ready to cache.
-        return (
-            not (tracing_cuda_graph and t.is_cuda) and t.numel() <= CONSTANT_NUMEL_LIMIT
-        )
-
-    def should_clone_lifted_constant() -> bool:
-        return func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out)
+        deferred = tracing_cuda_graph and t.is_cuda
+        return not deferred and t.numel() <= CONSTANT_NUMEL_LIMIT
 
     # If this is a lift, the input tensor is guaranteed to be a
     # constant, so we keep a copy of the original argument along so
     # we can query it if we're asked to item() it at some later point
-    if should_clone_lifted_constant():
+    if func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out):
         with unset_fake_temporarily():
             if not isinstance(args[0], (Proxy, Tensor)):
                 raise AssertionError(f"Expected Proxy or Tensor, got {type(args[0])}")
@@ -3035,12 +3031,25 @@ class _ModuleStackTracerForGraphModuleDeserialization(_ModuleStackTracer):
 def _capture_cuda_graph(
     args: tuple[object, ...], *, allow_missing_kernels: bool
 ) -> Generator[None, None, None]:
-    from torch.cuda import _graph_node_callbacks, graph_annotations
+    from torch.cuda import graph_annotations
+    from torch.cuda._graph_annotations import _cupti_version
 
     if torch._guards.detect_fake_mode(args) is not None:
         raise ValueError("make_fx(tracing_mode='cuda_graph') requires real tensors")
     if not torch.cuda.is_available():
         raise RuntimeError("make_fx(tracing_mode='cuda_graph') requires CUDA")
+    cupti_version = _cupti_version()
+    if not (
+        graph_annotations.is_available()
+        and torch._C._cuda_getCompiledVersion() >= 13050
+        and (cupti_version or 0) >= 130500
+    ):
+        raise RuntimeError(
+            "make_fx(tracing_mode='cuda_graph') requires CUDA and CUPTI 13.5+, "
+            "cupti-python, and a driver or cuda-compat supporting "
+            "cudaGraphNodeGetToolsId "
+            f"(found CUDA {torch.version.cuda}, CUPTI {cupti_version})."
+        )
     devices = {
         arg.device
         for arg in pytree.tree_iter(args)
@@ -3054,28 +3063,20 @@ def _capture_cuda_graph(
             raise RuntimeError(
                 "make_fx cannot start a CUDA graph inside an active capture"
             )
-        check_launches = graph_annotations.is_available()
-        if not check_launches:
-            _report_cuda_graph_coverage_failure(
-                "make_fx(tracing_mode='cuda_graph') requires CUDA graph annotations "
-                "to check for missing launches. Use cuda-bindings and a CUDA driver "
-                "or cuda-compat package supporting cudaGraphNodeGetToolsId (13.1+).",
-                allow_missing_kernels,
-            )
-        record_py_stacks = check_launches and _graph_node_callbacks.is_available()
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         try:
+            # CUPTI tags each node with the mark_kernels scope open when the node is
+            # created, on any stream, and records its Python launch site.
             with torch.cuda.graph(
                 graph,
                 stream=torch.cuda.Stream(),
                 capture_error_mode="relaxed",
-                enable_annotations=check_launches,
-                annotation_config={"record_py_stacks": record_py_stacks},
+                enable_annotations=True,
+                annotation_config={"backend": "cupti", "record_py_stacks": True},
             ):
                 yield
-            if check_launches:
-                graph.instantiate()
-                _check_cuda_launches(graph, allow_missing_kernels)
+            graph.instantiate()
+            _check_cuda_launches(graph, allow_missing_kernels)
         finally:
             graph.reset()
 
@@ -3089,33 +3090,25 @@ def _check_cuda_launches(
     stacks = graph_annotations.get_kernel_py_stacks()
     missing: list[str] = []
     for node in graph.get_graph_data()["nodes"]:
-        kind = node["node_type"]
+        kind, tools_id = node["node_type"], node["tools_id"]
         if kind in ("child_graph", "conditional"):
-            _report_cuda_graph_coverage_failure(
-                f"make_fx cannot check launches inside CUDA {kind} node {node['index']}.",
-                allow_missing_kernels,
-            )
+            missing.append(f"{kind} node {node['index']} (launches inside not checked)")
             continue
         if kind not in ("kernel", "memcpy", "memset", "batch_mem_op"):
             continue
-        tools_id = node["tools_id"]
         if any("make_fx_op" in a for a in annotations.get(tools_id, ())):
             continue
         name = node["kernel_name"] or kind
         stack = stacks.get(tools_id)
         missing.append(f"{name}\n{stack}" if stack else name)
-    if missing:
-        _report_cuda_graph_coverage_failure(
-            "CUDA launches missing from the make_fx graph:\n"
-            + "\n".join(missing)
-            + "\nWrap the launching function in a torch.library.custom_op.",
-            allow_missing_kernels,
-        )
+    if not missing:
+        return
 
-
-def _report_cuda_graph_coverage_failure(
-    message: str, allow_missing_kernels: bool
-) -> None:
+    message = (
+        "CUDA launches missing from the make_fx graph:\n"
+        + "\n".join(missing)
+        + "\nWrap the launching function in a torch.library.custom_op."
+    )
     trace_structured(
         "artifact",
         metadata_fn=lambda: {
@@ -3131,7 +3124,6 @@ def _report_cuda_graph_coverage_failure(
     warnings.warn(
         f"{message}\nThe FX graph may be incomplete and produce incorrect results on replay.",
         RuntimeWarning,
-        stacklevel=3,
     )
 
 
@@ -3695,18 +3687,17 @@ def make_fx(
     ``tracing_mode``:
         - ``"real"``: no fakification, traces with real tensors.
         - ``"cuda_graph"``: trace with real tensors inside a temporary CUDA graph
-          capture on one device. CUDA work on the capturing stream is recorded
-          and discarded. Python and CPU side effects occur during tracing.
-          All GPU work must participate in the capture, and the function
-          cannot read a CUDA tensor's value on the CPU. The result is an FX
-          GraphModule with the usual make_fx stream semantics.
-          CUDA graph annotations (cuda-bindings and driver or cuda-compat 13.1+)
-          check whether FX recorded the captured kernel and memory launches.
-          Python launch sites are included when Cuspy already holds a CUPTI subscription.
-          TODO: attribute CUDA launches to higher-order operators. Until then,
-          a higher-order operator present in the FX graph can still report an unassigned launch.
-          By default a failed coverage check emits a RuntimeWarning and returns
-          a potentially incomplete graph. Pass ``allow_missing_kernels=False`` to raise.
+          capture on one device, so CUDA work is recorded and discarded while
+          Python and CPU side effects still happen. All GPU work must
+          participate in the capture, and the function cannot read a CUDA
+          tensor's value on the CPU. Every captured kernel and memory launch
+          must come from a recorded operator; launches that bypass the
+          dispatcher are reported with their Python launch sites, as a
+          RuntimeWarning by default or an error with
+          ``allow_missing_kernels=False``. Requires CUDA and CUPTI 13.5+,
+          cupti-python and cuda-bindings, and raises if another CUPTI client
+          already holds CUPTI (e.g. an earlier stock torch.profiler CUDA
+          session). TODO: attribute launches inside higher-order operators.
         - ``"fake"``: tensors become FakeTensors. By default all dims are
           static (concrete); if ``dynamic_shapes`` is set, the spec
           controls which dims become unbacked symbolic sizes — everything

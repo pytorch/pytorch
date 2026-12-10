@@ -2593,10 +2593,10 @@ class TestCudaGraphTracing(TestCase):
 
     def setUp(self):
         super().setUp()
-        from torch.testing._internal.common_cuda import TEST_CUDA_GRAPH_TOOLS_ID
+        from torch.testing._internal.common_cuda import TEST_CUDA_GRAPH_TOOLS_ID, TEST_CUPTI_V13_5
 
-        if not TEST_CUDA_GRAPH_TOOLS_ID:
-            self.skipTest("requires CUDA graph annotations")
+        if not (TEST_CUDA_GRAPH_TOOLS_ID and TEST_CUPTI_V13_5):
+            self.skipTest("requires CUDA and CUPTI 13.5+ with CUDA graph node IDs")
 
     @parametrize("record_stack_traces", [False, True])
     def test_custom_op_without_fake(self, device, record_stack_traces):
@@ -2640,11 +2640,7 @@ class TestCudaGraphTracing(TestCase):
         message = r"(?s)missing from the make_fx graph.*add_kernel.*torch\.library\.custom_op"
         with self.assertRaisesRegex(RuntimeError, message):
             make_fx(raw, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
-        with (
-            unittest.mock.patch("torch.cuda._graph_node_callbacks.is_available", return_value=False),
-            unittest.mock.patch("torch.cuda._graph_node_callbacks.register", return_value=False),
-            self.assertWarnsRegex(RuntimeWarning, message),
-        ):
+        with self.assertWarnsRegex(RuntimeWarning, message):
             partial = make_fx(raw, tracing_mode="cuda_graph")(x)
         self.assertEqual(partial(x), x.sin())
         self.assertEqual(x, torch.ones_like(x))
@@ -2669,28 +2665,54 @@ class TestCudaGraphTracing(TestCase):
         gm = make_fx(step, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
         self.assertEqual(gm(x), x * 4.0 + 2.0)
 
-    def test_unavailable_annotations(self, device):
+    def test_custom_op_on_already_capturing_stream(self, device):
+        side = torch.cuda.Stream(device=device)
+
+        def factor(x, fork):
+            main = torch.cuda.current_stream()
+            if fork:
+                side.wait_stream(main)
+            with torch.cuda.stream(side):
+                # This kernel only needs x's metadata, so it can run ahead of main.
+                out = torch.full_like(x, 3)
+            main.wait_stream(side)
+            out.record_stream(main)
+            return out
+
+        with torch.library._scoped_library("test_cuda_graph_trace", "FRAGMENT") as lib:
+            lib.define("factor(Tensor x, bool fork) -> Tensor")
+            lib.impl("factor", factor, "CUDA")
+            op = torch.ops.test_cuda_graph_trace.factor.default
+
+            def step(x):
+                y = x.sin()
+                y = y * op(y.detach(), True)
+                loss = (y * op(y.detach(), False)).sum()
+                return loss, torch.autograd.grad(loss, x)[0]
+
+            x = torch.randn(8, device=device, requires_grad=True)
+            expected = step(x)
+            gm = make_fx(step, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+            self.assertEqual(len(gm.graph.find_nodes(op="call_function", target=op)), 2)
+            self.assertEqual(gm(x), expected)
+
+    @parametrize(
+        "target,value,message",
+        [
+            ("torch.cuda._graph_annotations._is_tools_id_unavailable", True, "requires CUDA and CUPTI 13.5"),
+            ("torch.cuda._graph_annotations._cupti_version", 130400, "requires CUDA and CUPTI 13.5"),
+            ("torch.cuda._graph_node_callbacks.register", False, "could not register CUPTI"),
+        ],
+    )
+    def test_requires_cupti(self, device, target, value, message):
         x = torch.ones(4, device=device)
-        with unittest.mock.patch("torch.cuda.graph_annotations.is_available", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "requires CUDA graph annotations"):
-                make_fx(torch.sin, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
-            with self.assertWarnsRegex(RuntimeWarning, "graph may be incomplete"):
-                gm = make_fx(torch.sin, tracing_mode="cuda_graph")(x)
-        self.assertEqual(gm(x), x.sin())
+        with unittest.mock.patch(target, return_value=value), self.assertRaisesRegex(RuntimeError, message):
+            make_fx(torch.sin, tracing_mode="cuda_graph")(x)
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
 
     def test_untraced_launch_site(self, device):
         from cuda.bindings import runtime
         from torch.cuda._utils import _check_cuda_bindings
-        from torch.testing._internal.common_cuda import TEST_CUPTI_V13_5
-
-        if not TEST_CUPTI_V13_5:
-            self.skipTest("requires CUDA and CUPTI 13.5+")
-        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
-
-        observer = NodeTimerObserver()
-        self.addCleanup(observer.close)
-        if not observer.available:
-            self.skipTest("requires an active Cuspy subscription")
 
         def raw_memset(x):
             _check_cuda_bindings(
