@@ -990,6 +990,33 @@ class TestRealProxyTensor(TestCase):
         make_fx(f, _error_on_data_dependent_ops=False)()
         make_fx(f, pre_dispatch=True, _error_on_data_dependent_ops=False)()
 
+    def test_non_strided_and_quantized_inputs(self):
+        # https://github.com/pytorch/pytorch/issues/208007
+        # extract_val used to call val.stride() on compressed sparse tensors
+        # and empty_strided on quantized tensors, both of which raise.
+        inputs = [
+            torch.randn(2, 3).to_sparse(),
+            torch.randn(2, 3).to_sparse_csr(),
+            torch.randn(2, 3).to_sparse_csc(),
+            torch.randn(4, 4).to_sparse_bsr((2, 2)),
+            torch.randn(4, 4).to_sparse_bsc((2, 2)),
+        ]
+        for x in inputs:
+            with self.subTest(layout=x.layout):
+                def f(t):
+                    return t.to_dense() + 1
+
+                gm = make_fx(f)(x)
+                self.assertEqual(gm(x), f(x))
+
+        x = torch.quantize_per_tensor(torch.randn(2, 3), 0.1, 0, torch.quint8)
+
+        def g(t):
+            return t.dequantize() + 1
+
+        gm = make_fx(g)(x)
+        self.assertEqual(gm(x), g(x))
+
     def test_disable_torch_fn_metadata_mode(self):
         class MyModule(nn.Module):
             def forward(self, x):
