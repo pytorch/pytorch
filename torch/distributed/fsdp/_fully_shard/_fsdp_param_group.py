@@ -198,7 +198,8 @@ class AllGatherState(NamedTuple):
 
 
 class ReduceScatterState(NamedTuple):
-    # For a single-rank group, the reduce-dtype copies of the gradients
+    # A single-rank group can also hold the reduce-dtype copies of the
+    # gradients and the existing sharded gradients (see foreach_reduce)
     reduce_scatter_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # last use of the input (see foreach_reduce)
     allocation_stream: torch.Stream  # Owns the input allocation
@@ -216,8 +217,9 @@ class AllReduceState(NamedTuple):
     # the block across layers. This is a structural invariant, not
     # bookkeeping: without it, the next layer's RS can reuse the same
     # physical block before this layer's AR or hook finishes under slow AR,
-    # causing gradient aliasing. See PR #140044, PR #180900.
-    all_reduce_input: torch.Tensor
+    # causing gradient aliasing. See PR #140044, PR #180900. A size-1 shard
+    # group also holds its existing sharded gradients (see foreach_reduce).
+    all_reduce_input: torch.Tensor | list[torch.Tensor]
     event: torch.Event | None  # all-reduce event
 
 
