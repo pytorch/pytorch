@@ -640,6 +640,19 @@ class GridShardingSpec(ShardingSpec):
 class TestCustomShardingSpec(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        # Skip before the workers are spawned when this variant's default c10d
+        # backend is not built, e.g. a CUDA build without NCCL; that is the skip
+        # the removed @requires_nccl() used to provide. #208727 moves this into
+        # the shared with_comms fixture, so drop the local copy once it lands.
+        try:
+            backend = torch.distributed.get_default_backend_for_device(self.device_type)
+        except ValueError:
+            self.skipTest(f"No default backend for device {self.device_type}")
+        if not torch.distributed.is_backend_available(backend):
+            self.skipTest(f"Backend {backend} is not available")
+        super().setUp()
+
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_custom_sharding_spec_tensor_ctor(self, device):
