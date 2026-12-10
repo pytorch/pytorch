@@ -234,6 +234,11 @@ register_artifact(
     off_by_default=True,
 )
 register_artifact(
+    "scatter_preagg",
+    "Inductor scatter pre-aggregation template decisions",
+    off_by_default=True,
+)
+register_artifact(
     "sym_node",
     "Logs extra info for various SymNode operations",
     off_by_default=True,

@@ -1,0 +1,39 @@
+{%- macro inner_block(iters, width, vec=None) -%}
+inner_start = (pid_inner * {{iters}} + it) * {{width}}
+if INNER_SHIFT:
+    # The last block shifts back to end at NUM_INNER, masking the lanes the
+    # block before it covers. Clamping instead hides contiguity, which
+    # disables vectorized loads.
+    inner_raw = tl.minimum(inner_start, NUM_INNER - {{width}}) + tl.arange(0, {{width}})
+    inner_mask = inner_raw >= inner_start
+    inner = inner_raw[None, :]
+{%- if vec %}
+    if {{vec}}:
+        atomic_inner = tl.max_contiguous(
+            tl.multiple_of(inner_raw, {{vec}}), {{vec}}
+        )[None, :]
+    else:
+        atomic_inner = inner
+{%- endif %}
+else:
+    inner_raw = inner_start + tl.arange(0, {{width}})
+    inner_mask = inner_raw < NUM_INNER
+    inner = tl.minimum(inner_raw, NUM_INNER - 1)[None, :]
+{%- if vec %}
+    atomic_inner = inner
+{%- endif %}
+{%- endmacro %}
+{%- macro atomic_out(key, val, mask, rows="BLOCK_T", cols="BLOCK_D") -%}
+tl.atomic_add(
+    tl.broadcast_to(OUT + ({{preagg_addr(key, "atomic_inner")}}), [{{rows}}, {{cols}}]),
+    {{val}},
+    mask=({{mask}})[:, None] & inner_mask[None, :],
+    sem="relaxed",
+)
+{%- endmacro %}
+{%- macro segmented_sum() %}
+
+@triton.jit
+def _preagg_segmented_sum(key_a, val_a, key_b, val_b):
+    return key_b, tl.where(key_a == key_b, val_a + val_b, val_b)
+{%- endmacro %}

@@ -1614,6 +1614,24 @@ partitioned_scatter_force: bool = (
     os.environ.get("TORCHINDUCTOR_PARTITIONED_SCATTER_FORCE", "0") == "1"
 )
 
+# Lower accumulating scatters into fp32, fp64 and int32 outputs with the
+# adaptive scatter pre-aggregation template. Off by default; enabling it skips
+# the partitioned scatter pass, which it replaces.
+scatter_preagg_template: bool = (
+    os.environ.get("TORCHINDUCTOR_SCATTER_PREAGG_TEMPLATE", "0") == "1"
+)
+
+# Leave scatters of fewer elements (tokens times inner elements) than this to
+# the regular lowering.
+scatter_preagg_template_min_numel: int = 4096
+
+# Base fraction of a block's atomics pre-aggregation must save for the block to
+# take it, which the template halves for single columns. Blocks with a hot
+# destination pre-aggregate regardless. -1 always pre-aggregates; small negative
+# values still leave plain atomics to blocks of rows wider than 8 whose
+# destinations look distinct.
+scatter_preagg_template_min_saved: float = 0.125
+
 
 class _collective:
     auto_select: bool = False
