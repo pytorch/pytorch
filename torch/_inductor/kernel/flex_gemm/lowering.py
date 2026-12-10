@@ -399,6 +399,32 @@ def validate_flex_gemm_matrix_layout(name: str, layout: ir.Layout) -> None:
         )
 
 
+def has_tma_strides(
+    stride: Sequence[_IntLike], alignment: int, unit_dims: Sequence[int] = (-1, -2)
+) -> bool:
+    """Check for a unit stride and statically aligned outer strides for TMA."""
+    from torch._inductor.virtualized import V
+
+    sizevars = V.graph.sizevars
+    return any(
+        statically_known_equal(stride[unit], 1)
+        and all(
+            sizevars.statically_known_multiple_of(s, alignment)
+            for dim, s in enumerate(stride)
+            if dim != len(stride) + unit
+        )
+        for unit in unit_dims
+    )
+
+
+def tma_padded_strides(size: Sequence[_IntLike], alignment: int) -> list[_IntLike]:
+    """Row-major strides for ``size`` with rows padded to ``alignment`` elements."""
+    *outer, n = size
+    return ir.FlexibleLayout.contiguous_strides(
+        [*outer, ceildiv(n, alignment) * alignment]
+    )
+
+
 def require_tma_loadable_tile_captures(
     epilogue_args: list[TensorBox], epilogue_arg_kinds: Sequence[str]
 ) -> list[TensorBox]:
@@ -414,23 +440,6 @@ def require_tma_loadable_tile_captures(
     are aligned. Unknown producer layouts are constrained to padded strides; symbolic
     layouts can specialize on stride divisibility.
     """
-    from torch._inductor.virtualized import V
-
-    sizevars = V.graph.sizevars
-
-    def loadable(arg: TensorBox, unit_dims: tuple[int, ...], alignment: int) -> bool:
-        stride = arg.maybe_get_stride()
-        if stride is None:
-            return False
-        for unit in unit_dims:
-            if statically_known_equal(stride[unit], 1) and all(
-                sizevars.statically_known_multiple_of(s, alignment)
-                for dim, s in enumerate(stride)
-                if dim != len(stride) + unit
-            ):
-                return True
-        return False
-
     unit_dims = {"tile": (-1, -2), "interleaved": (-1,)}
     out = []
     for arg, kind in zip(epilogue_args, epilogue_arg_kinds, strict=True):
@@ -438,18 +447,20 @@ def require_tma_loadable_tile_captures(
             if ir.is_unaligned(arg):
                 arg = ir.ExternKernel.copy_input(arg)
             arg = cast(TensorBox, ir.ExternKernel.require_contiguous(arg))
-        alignment = max(16 // arg.get_dtype().itemsize, 1)
-        if kind in unit_dims and ir.is_unaligned(arg):
-            arg = ir.ExternKernel.copy_input(arg)
-        if kind in unit_dims and not loadable(arg, unit_dims[kind], alignment):
-            *outer, n = arg.get_size()
-            padded = [*outer, ceildiv(n, alignment) * alignment]
-            arg = cast(
-                TensorBox,
-                ir.ExternKernel.require_exact_strides(
-                    arg, ir.FlexibleLayout.contiguous_strides(padded)
-                ),
-            )
+        if kind in unit_dims:
+            if ir.is_unaligned(arg):
+                arg = ir.ExternKernel.copy_input(arg)
+            alignment = max(16 // arg.get_dtype().itemsize, 1)
+            stride = arg.maybe_get_stride()
+            if stride is None or not has_tma_strides(
+                stride, alignment, unit_dims[kind]
+            ):
+                arg = cast(
+                    TensorBox,
+                    ir.ExternKernel.require_exact_strides(
+                        arg, tma_padded_strides(arg.get_size(), alignment)
+                    ),
+                )
         out.append(arg)
     return out
 
@@ -564,18 +575,22 @@ def validate_flex_gemm_aux_outputs(
 
 
 def allocate_flex_gemm_aux_outs(
-    aux_metas: tuple[Any, ...], mat1: TensorBox
+    aux_metas: tuple[Any, ...], mat1: TensorBox, *, tma_store: bool = False
 ) -> tuple[TensorBox, ...]:
-    """Allocate auxiliary buffers with their requested dense strides."""
-    return tuple(
-        empty_strided(
-            ir.convert_shape_to_inductor(aux_meta.shape),
-            ir.convert_shape_to_inductor(aux_meta.stride()),
-            dtype=aux_meta.dtype,
-            device=mat1.get_device_or_error(),
+    """Allocate auxiliary buffers, padding rows when required for TMA stores."""
+    aux_outs = []
+    for aux_meta in aux_metas:
+        size = ir.convert_shape_to_inductor(aux_meta.shape)
+        stride = ir.convert_shape_to_inductor(aux_meta.stride())
+        alignment = max(16 // aux_meta.dtype.itemsize, 1)
+        if tma_store and not has_tma_strides(stride, alignment):
+            stride = tma_padded_strides(size, alignment)
+        aux_outs.append(
+            empty_strided(
+                size, stride, dtype=aux_meta.dtype, device=mat1.get_device_or_error()
+            )
         )
-        for aux_meta in aux_metas
-    )
+    return tuple(aux_outs)
 
 
 def flex_gemm_local_reduce_metas(local_reduce) -> tuple[Any, ...]:
@@ -971,20 +986,18 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             "FlexGEMM generic main outputs support only floating-point and bool dtypes"
         )
     local_reduce_metas = flex_gemm_local_reduce_metas(outputs.local_reduce)
-    if isinstance(output_transform, FlexGemmOutputContraction):
-        # Grouped-main kernel stores use compact N rows through TMA, even
-        # when the epilogue returns a strided lane view. Keep outer strides
-        # 16-byte aligned when the contracted N extent is not aligned.
-        # TODO: Consider relaxing exact output-stride preservation for epilogue
-        # views of acc, so bare lane selections can return this compact layout
-        # without Inductor adding a layout-restoration copy.
-        output_stride = ir.FlexibleLayout.contiguous_strides(logical_output_size)
-        output_alignment = max(16 // output_storage_dtype.itemsize, 1)
-        output_stride[-2] = (
-            ceildiv(logical_output_size[-1], output_alignment) * output_alignment
-        )
-    else:
-        output_stride = ir.convert_shape_to_inductor(output_meta.stride())
+    output_stride = ir.convert_shape_to_inductor(output_meta.stride())
+    output_alignment = max(16 // output_storage_dtype.itemsize, 1)
+    # Grouped-main stores always use compact rows, even when the epilogue
+    # returns a strided lane view. Other block-scaled stores keep their layout
+    # when it already satisfies TMA's stride alignment.
+    # TODO: Consider relaxing exact output-stride preservation for epilogue
+    # views of acc, so bare lane selections can return this compact layout
+    # without Inductor adding a layout-restoration copy.
+    if isinstance(output_transform, FlexGemmOutputContraction) or (
+        blockscaled is not None and not has_tma_strides(output_stride, output_alignment)
+    ):
+        output_stride = tma_padded_strides(logical_output_size, output_alignment)
     layout = ir.FixedLayout(
         gemm_args[mat1_index].get_device_or_error(),
         output_storage_dtype,
@@ -1055,7 +1068,9 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     epilogue_input_nodes = [
         ir.TemplateBuffer.realize_template_input(arg) for arg in epilogue_args
     ]
-    aux_outs = allocate_flex_gemm_aux_outs(aux_metas, gemm_args[mat1_index])
+    aux_outs = allocate_flex_gemm_aux_outs(
+        aux_metas, gemm_args[mat1_index], tma_store=blockscaled is not None
+    )
     local_reduce_outs = allocate_flex_gemm_aux_outs(
         local_reduce_metas, gemm_args[mat1_index]
     )
@@ -1145,6 +1160,26 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         local_reduce=template_local_reduce,
         output_transform=output_transform,
     )
+    structural_outs = {}
+    if local_reduce_store is not None:
+        structural_outs[local_reduce_store.node] = local_reduce_outs[0]
+    aux_iter = iter(aux_outs)
+    ordered_aux_outs = [
+        structural_outs[node] if node in structural_outs else next(aux_iter)
+        for node in outputs.returned_aux_outputs
+    ]
+    if blockscaled is not None and any(
+        statically_known_equal(size, 0) for size in gemm_size
+    ):
+        # No config is needed for an empty physical problem. Some epilogues
+        # (such as grouped-main stores) have no legal config at N=0.
+        result = empty_strided(
+            logical_output_size,
+            output_stride,
+            dtype=output_meta.dtype,
+            device=layout.device,
+        )
+        return (result, *ordered_aux_outs)
     template_kwargs = dict(
         input_nodes=input_nodes,
         layout=layout,
@@ -1226,14 +1261,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         # autotune=True never defers compilation to the first call. Other calls keep
         # lazy first-call compilation and allocate no example tensors.
         choices[0].precompile(use_workers=False)
-    structural_outs = {}
-    if local_reduce_store is not None:
-        structural_outs[local_reduce_store.node] = local_reduce_outs[0]
-    aux_iter = iter(aux_outs)
-    ordered_aux_outs = [
-        structural_outs[node] if node in structural_outs else next(aux_iter)
-        for node in outputs.returned_aux_outputs
-    ]
     if output_storage_dtype is not output_meta.dtype:
         result = TensorBox(ir.DtypeView.create(result, output_meta.dtype))
     return (result, *ordered_aux_outs)
