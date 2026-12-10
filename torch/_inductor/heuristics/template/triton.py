@@ -1280,6 +1280,10 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         """Hook for subclasses to extend config dedup key and kwargs."""
         return (), {}
 
+    def _finalize_num_warps(self, conf: BaseConfig) -> int:
+        # Each warp computes a 16x16 tile = 256 elements
+        return min(conf.num_warps, conf.block_m * conf.block_n // 256)
+
     def _finalize_mm_configs(
         self,
         configs: list[BaseConfig],
@@ -1293,8 +1297,7 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         max_mm_configs = config.test_configs.max_mm_configs
 
         for conf in configs:
-            # Each warp computes a 16x16 tile = 256 elements
-            num_warps = min(conf.num_warps, conf.block_m * conf.block_n // 256)
+            num_warps = self._finalize_num_warps(conf)
 
             # Construct key for finding duplicate configs
             key: tuple[int | None, ...] = (
@@ -2804,6 +2807,7 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             GemmConfig(512, 128, 32, 1, 32),
         ]
         self.xpu_non_persistent_configs: list[BaseConfig] = [
+            GemmConfig(1, 16, 128, 1, 2),
             GemmConfig(4, 512, 256, 1, 8),
             GemmConfig(8, 128, 32, 2, 4),
             GemmConfig(8, 256, 128, 3, 8),
@@ -2837,6 +2841,7 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
         # cores: each tile is split across `split_k` work-groups and the partials
         # are reduced in-kernel through a workspace.
         self.xpu_non_persistent_split_k_configs: list[BaseConfig] = [
+            XPUGemmConfig(4, 64, 128, 1, 4, split_k=8),
             XPUGemmConfig(16, 128, 64, 2, 8, split_k=2),
             XPUGemmConfig(64, 64, 32, 2, 8, split_k=4),
             XPUGemmConfig(64, 128, 64, 2, 8, split_k=4),
@@ -4918,6 +4923,10 @@ def _xpu_descriptor_tile_fits_shape(
     if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
         return True
     sizevars = V.graph.sizevars
+    if block_m == 1 and not (
+        sizevars.statically_known_leq(m, 1) and sizevars.statically_known_geq(n, 8192)
+    ):
+        return False
     if block_m <= 32 and sizevars.statically_known_geq(m, 256):
         return False
     if block_m >= 128 and sizevars.statically_known_leq(m, 64):
@@ -5056,6 +5065,11 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     def _num_sms(self) -> int:
         return get_num_sms()
 
+    def _finalize_num_warps(self, conf: BaseConfig) -> int:
+        # XPU descriptor configs are tuned as exact (tile, num_warps) pairs;
+        # small-M decode tiles (e.g. 1x16 or 4x64) use warps across K-loads.
+        return conf.num_warps
+
     def _get_extra_config_key_and_kwargs(
         self, conf: BaseConfig
     ) -> tuple[tuple[int | None, ...], dict[str, Any]]:
@@ -5071,6 +5085,8 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         if split_k <= 1:
             return True
         m, n, k = kernel_inputs.mnk_symbolic()
+        if split_k >= 8 and not V.graph.sizevars.statically_known_leq(m, 16):
+            return False
         bm, bn, bk = (template_kwargs[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
         num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
         # Correctness: a tile id past the counter region would land in the partials.
@@ -5272,6 +5288,11 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
 
     def _num_sms(self) -> int:
         return get_num_sms()
+
+    def _finalize_num_warps(self, conf: BaseConfig) -> int:
+        # XPU descriptor configs are tuned as exact (tile, num_warps) pairs;
+        # small-M decode tiles (e.g. 1x16 or 4x64) use warps across K-loads.
+        return conf.num_warps
 
     def _get_template_configs_impl(
         self,

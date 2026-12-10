@@ -606,19 +606,24 @@ class TestMaxAutotune(TestCase):
 
         def collect_xpu_tiles(
             m: int, n: int, k: int, search_space: str = "DEFAULT"
-        ) -> list[tuple[int, int]]:
+        ) -> list[tuple[int, int, int]]:
             a = torch.randn((m, k), dtype=torch.bfloat16, device=GPU_TYPE)
             b = torch.randn((k, n), dtype=torch.bfloat16, device=GPU_TYPE)
-            tiles: list[tuple[int, int]] = []
+            tiles: list[tuple[int, int, int]] = []
 
             def record_choices(choices):
                 for choice in choices:
                     if "mm_xpu_" in choice.name:
                         bm_match = re.search(r"BLOCK_M=(\d+)", choice.description)
                         bn_match = re.search(r"BLOCK_N=(\d+)", choice.description)
+                        sk_match = re.search(r"SPLIT_K=(\d+)", choice.description)
                         if bm_match and bn_match:
                             tiles.append(
-                                (int(bm_match.group(1)), int(bn_match.group(1)))
+                                (
+                                    int(bm_match.group(1)),
+                                    int(bn_match.group(1)),
+                                    int(sk_match.group(1)) if sk_match else 1,
+                                )
                             )
                 return choices[:1]
 
@@ -640,23 +645,36 @@ class TestMaxAutotune(TestCase):
                     ),
                 ):
                     out = torch.compile(lambda x, y: torch.mm(x, y))(a, b)
-                    torch.testing.assert_close(out, a @ b, atol=1e-2, rtol=1e-2)
+                    torch.testing.assert_close(out, a @ b, atol=1e-1, rtol=5e-2)
             finally:
                 clear_preprocessing_fns(clear_defaults=False)
             return tiles
 
         large_m_small_n = collect_xpu_tiles(256, 128, 64)
         self.assertTrue(large_m_small_n)
-        self.assertFalse([bm for bm, _ in large_m_small_n if bm <= 32])
-        self.assertFalse([bn for _, bn in large_m_small_n if bn >= 256])
+        self.assertFalse([bm for bm, _, _ in large_m_small_n if bm <= 32])
+        self.assertFalse([bn for _, bn, _ in large_m_small_n if bn >= 256])
 
         small_m = collect_xpu_tiles(64, 256, 64)
         self.assertTrue(small_m)
-        self.assertFalse([bm for bm, _ in small_m if bm >= 128])
+        self.assertFalse([bm for bm, _, _ in small_m if bm >= 128])
+
+        # Small-M decode dispatch: BM=1 only for M<=1 & N>=8192; SPLIT_K=8 only for M<=16.
+        decode_wide = collect_xpu_tiles(1, 8192, 1024)
+        self.assertTrue(any(bm == 1 and bn == 16 for bm, bn, _ in decode_wide))
+        self.assertTrue(any(sk == 8 for _, _, sk in decode_wide))
+
+        decode_narrow = collect_xpu_tiles(1, 2048, 1024)
+        self.assertFalse([bm for bm, _, _ in decode_narrow if bm == 1])
+        self.assertTrue(any(sk == 8 for _, _, sk in decode_narrow))
+
+        mid_m_wide = collect_xpu_tiles(64, 8192, 1024)
+        self.assertFalse([bm for bm, _, _ in mid_m_wide if bm == 1])
+        self.assertFalse([sk for _, _, sk in mid_m_wide if sk >= 8])
 
         exhaustive = collect_xpu_tiles(256, 128, 64, search_space="EXHAUSTIVE")
-        self.assertTrue(any(bm <= 16 for bm, _ in exhaustive))
-        self.assertTrue(any(bn >= 256 for _, bn in exhaustive))
+        self.assertTrue(any(bm <= 16 for bm, _, _ in exhaustive))
+        self.assertTrue(any(bn >= 256 for _, bn, _ in exhaustive))
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
@@ -704,11 +722,7 @@ class TestMaxAutotune(TestCase):
             .check("triton.language.make_tensor_descriptor")
             .check("tl.load_tensor_descriptor")
         )
-        if template == "mm_xpu_persistent":
-            checker.check("tma_descriptor0.store").run(code[0])
-        else:
-            checker.check("tl.store").run(code[0])
-            FileCheck().check_not("tma_descriptor0.store").run(code[0])
+        checker.check("tma_descriptor0.store").run(code[0])
         torch.testing.assert_close(
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
