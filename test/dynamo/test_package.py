@@ -904,6 +904,37 @@ print(eval(f"bbmod.{name}.{path}") is code)
         ):
             self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
 
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_caching_precompile_misses_on_other_rank(self):
+        # With compile_on_one_rank off in both runs, the package still bakes in
+        # the mesh coordinate of the rank that traced it, so it may only serve
+        # that rank (#206141).
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import DTensor, Replicate, Shard
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        def fn(x, mesh):
+            d = DTensor.from_local(x, mesh, [Replicate()], run_check=False)
+            return d.redistribute(mesh, [Shard(0)]).to_local()
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        self.addCleanup(dist.destroy_process_group)
+        x = torch.arange(4.0)
+        mesh = DeviceMesh("cpu", [0, 1])
+        torch.compile(fn, backend="inductor")(x, mesh)
+        self._save_and_reload(expected_backends=1, expected_dynamo=1)
+
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x, mesh), x[:2])
+
+        other_rank_mesh = DeviceMesh("cpu", [0, 1], _rank=1)
+        compiles = torch._dynamo.utils.counters["frames"]["total"]
+        out = torch.compile(fn, backend="inductor")(x, other_rank_mesh)
+        self.assertEqual(out, x[2:])
+        self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles + 1)
+
     def test_partial_guard_does_not_create_partial_dict(self):
         # Pickling the guards must not create a guarded partial's __dict__:
         # the guard on its dict state would be rebuilt from the changed value.
