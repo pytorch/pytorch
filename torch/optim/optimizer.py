@@ -501,14 +501,15 @@ class Optimizer:
         accelerator = torch.accelerator.current_accelerator(check_available=True)
 
         if accelerator is not None:
+            # Avoid lazily initializing the accelerator just to check for capture.
+            is_initialized = getattr(
+                torch.get_device_module(accelerator), "is_initialized", None
+            )
             # If the accelerator doesn't have an is_initialized method (like MPS),
             # assume True and check is_capturing().
             capturing = (
-                getattr(
-                    torch.get_device_module(accelerator), "is_initialized", lambda: True
-                )()
-                and torch.accelerator.current_stream().is_capturing()
-            )
+                is_initialized is None or is_initialized()
+            ) and torch.accelerator.current_stream().is_capturing()
 
             if capturing and not all(
                 group["capturable"] for group in self.param_groups

@@ -43,7 +43,7 @@ class TestCudaPrimaryCtx(TestCase):
             )
 
     def test_cpu_optimizer_step_does_not_create_cuda_context(self):
-        # TestCase setup can initialize CUDA without creating a primary context.
+        # Use a fresh interpreter to test the guard before CUDA is initialized.
         test_script = """
 import torch
 
@@ -54,7 +54,13 @@ optimizer.step()
 if torch._C._cuda_hasPrimaryContext(0):
     raise AssertionError("CPU optimizer step created a CUDA context")
 """
-        subprocess.check_call([sys.executable, "-c", test_script])
+        proc = subprocess.run(
+            [sys.executable, "-c", test_script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_set_device_0(self):
         # In CUDA 12 the behavior of cudaSetDevice has changed. It eagerly creates context on target.
