@@ -1194,21 +1194,23 @@ Tensor logcumsumexp_jvp(
     }
   }();
 
-  auto cumsumexp_p = self_p_exp.cumsum(dim);
+  const auto dtype = self_p.scalar_type();
+  const auto opmath_dtype = at::toOpMathType(dtype);
+  // Use opmath dtype so reduced-precision prefix sums do not overflow early.
+  auto cumsumexp_p = self_p_exp.cumsum(dim, /*dtype=*/opmath_dtype);
 
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
 
   constexpr double eps = 1e-13;
 
   if (areAnyTensorSubclassLike({self_p, self_t})) {
-    auto result = (self_p_exp * self_t).cumsum(dim);
-    result /= cumsumexp_p.add_(eps);
-    return result;
+    self_p_exp = self_p_exp * self_t;
   } else {
     self_p_exp *= self_t;
-    auto cumsumexp_t = self_p_exp.cumsum(dim);
-    return cumsumexp_t /= cumsumexp_p.add_(eps);
   }
+  auto result = self_p_exp.cumsum(dim, /*dtype=*/opmath_dtype);
+  result /= cumsumexp_p.add_(eps);
+  return opmath_dtype != dtype ? result.to(dtype) : result;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
