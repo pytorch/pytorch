@@ -63,6 +63,7 @@ jobs:
           { config: "default", shard: 12, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "default", shard: 13, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "default", shard: 14, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "gb300_cutlass_backend", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
         ]}
       python-version: "3.12"
       compiler: gcc13

@@ -184,6 +184,12 @@ if [[ "$TEST_CONFIG" == 'periodic' || "$TEST_CONFIG" == 'periodic_daily' ]]; the
   TESTS_TO_EXCLUDE="$TESTS_TO_EXCLUDE doctests test_cpp_extensions_aot_ninja test_cpp_extensions_aot_no_ninja test_autoload_enable test_autoload_disable test_ci_sanity_check_fail"
 fi
 
+if [[ "$TEST_CONFIG" == 'default' && "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+  # The CUTLASS backend tests (nvcc-bound, about 150 minutes on GB300) run in their own
+  # gb300_cutlass_backend config so they do not dominate a default shard.
+  TESTS_TO_EXCLUDE="$TESTS_TO_EXCLUDE inductor/test_cutlass_backend"
+fi
+
 # Exclude tests from run_test.py (symmetric to TESTS_TO_INCLUDE).
 if [[ -n $TESTS_TO_EXCLUDE ]]; then
   echo "Setting EXCLUDE_CLAUSE"
@@ -228,12 +234,6 @@ fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
   if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
-    # Only the aarch64 CUDA (GB300) default jobs run the CUTLASS tests, but test jobs
-    # skip submodule checkout, so fetch CUTLASS here. Other CUDA default jobs are
-    # unchanged.
-    git submodule update --init --depth 1 third_party/cutlass
-    export TORCHINDUCTOR_CUTLASS_DIR
-    TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass")
     # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs.
     # The pod has a 16-core CPU quota and a 200 GB memory limit, but the nested test
     # container sees the host CPU count (nproc=140), and a CPU quota is not reflected in
@@ -869,6 +869,17 @@ test_h100_cutlass_backend() {
   git submodule update --init --depth 1 third_party/cutlass
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+}
+
+# shellcheck disable=SC2086
+test_gb300_cutlass_backend() {
+  # CUTLASS backend tests for GB300 (aarch64 CUDA). Test jobs skip submodule checkout.
+  git submodule update --init --depth 1 third_party/cutlass
+  # Same cap and reason as the aarch64 CUDA default block above: the pod has a 16-core
+  # quota but the test container sees 140 CPUs, and each max_autotune GEMM would
+  # otherwise start up to 140 concurrent nvcc compiles.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+  TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 # shellcheck disable=SC2086
@@ -3138,6 +3149,8 @@ elif [[ "${TEST_CONFIG}" == "b200-symm-mem" ]]; then
   test_b200_symm_mem
 elif [[ "${TEST_CONFIG}" == h100_cutlass_backend ]]; then
   test_h100_cutlass_backend
+elif [[ "${TEST_CONFIG}" == gb300_cutlass_backend ]]; then
+  test_gb300_cutlass_backend
 elif [[ "${TEST_CONFIG}" == native_aot ]]; then
   test_native_aot
 elif [[ "${TEST_CONFIG}" == openreg ]]; then
