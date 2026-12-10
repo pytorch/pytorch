@@ -82,6 +82,7 @@ from torch.utils._triton import (
     has_triton_cuda_tma_device,
     has_triton_tensor_descriptor_host_tma,
 )
+from torch.utils.checkpoint import checkpoint
 
 
 if IS_WINDOWS and IS_CI:
@@ -777,6 +778,28 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             x_ref = x2.detach().clone().requires_grad_(True)
             (g_ref,) = torch.autograd.grad(torch.tanh(x_ref * w).sum(), x_ref)
             self.assertEqual(g2, g_ref)
+
+        def test_checkpoint_recompute_in_backward(self, device):
+            lin = nn.Linear(64, 64, device=device)
+            inner = torch.compile(torch.sin)
+
+            def block(x):
+                x = lin(x).relu()
+                torch._dynamo.graph_break()
+                return inner(lin(x))
+
+            def f(x):
+                x = lin(x) * 2
+                x = checkpoint(block, x, use_reentrant=False)
+                x = checkpoint(block, x, use_reentrant=False)
+                return x.sum()
+
+            f_c = torch.compile(f, mode="reduce-overhead")
+            x = torch.randn(8, 64, device=device, requires_grad=True)
+            (g_ref,) = torch.autograd.grad(f(x), x)
+            for _ in range(3):
+                (g,) = torch.autograd.grad(f_c(x), x)
+                self.assertEqual(g, g_ref)
 
         def test_grad_accumulation_microbatch_numerics(self, device):
             # within one generation, each microbatch's pending backward keeps

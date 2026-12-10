@@ -3086,6 +3086,9 @@ class CUDAGraphTreeManager:
         if self.user_invoked_mark_step():
             return True
 
+        if torch._C._current_graph_task_id() != -1:
+            return False
+
         return not self.running_forwards_with_pending_backwards
 
     def in_new_torch_compile_invocation(
@@ -3501,3 +3504,4 @@ class CUDAGraphTreeManager:
         # explicitly ignoring previous recorded outputs from past path
         # path_live_weakrefs() guarantees that t() will not be None
         return [t() for t in self.current_node.path_live_weakrefs()]  # type: ignore[misc]
+                                                                                                                                                                                                                                              
