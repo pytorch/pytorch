@@ -148,8 +148,8 @@ def _check_no_risky_drops(
     if summary.risky_dropped_guards:
         risky = set(summary.risky_dropped_guards)
         class_advice = (
-            " Keep guarded classes, including mutable MRO bases and classes reached through "
-            "assume_constant_result, importable under stable qualified names, with module-level metaclasses."
+            " Keep guarded classes, including mutable MRO bases, importable under "
+            "stable qualified names, with module-level metaclasses."
             if any(("CLASS_MATCH", name) in risky for name in nonportable_classes)
             else ""
         )
