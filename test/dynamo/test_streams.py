@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import gc
+import io
 import re
 import sys
 import types
@@ -3893,6 +3894,30 @@ instantiate_device_type_tests(
 
 @requires_cuda
 class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
+    def test_export_save_load_decomposed_event_record(self) -> None:
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        # Decomposition wraps record_event in control_deps, whose subgraph
+        # returns the op's (None) result.
+        class M(torch.nn.Module):
+            def forward(self, x):
+                y = x * 2
+                event = torch.cuda.Event()
+                event.record()
+                return y + 1
+
+        inputs = (torch.randn(2, 2, device="cuda"),)
+        ep = torch.export.export(M(), inputs, strict=True).run_decompositions()
+
+        buffer = io.BytesIO()
+        torch.export.save(ep, buffer)
+        buffer.seek(0)
+        loaded = torch.export.load(buffer)
+
+        wrappers = loaded.graph.find_nodes(op="call_function", target=control_deps)
+        self.assertTrue(wrappers)
+        self.assertEqual(loaded.module()(*inputs), M()(*inputs))
+
     def test_synchronize_indexless_device_resolves_current_device(self) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index
