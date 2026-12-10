@@ -3072,6 +3072,12 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
+    if t.dtype == torch.float6_e2m3fn_x4:
+        # No backend has a type for the 3-byte element, so every op on it runs
+        # as an ATen fallback. That includes views: some view lowerings (unfold,
+        # dynamic reshapes) can still emit a copy kernel.
+        return True
+
     if t.dtype == torch.float8_e8m0fnu:
         if not node:
             return True
