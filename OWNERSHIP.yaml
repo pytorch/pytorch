@@ -786,6 +786,7 @@ ownership:
       - /.spin/
       - /BUCK.oss
       - /CMakeLists.txt
+      - /CMakePresets.json
       - /Dockerfile
       - /Makefile
       - /buckbuild.bzl

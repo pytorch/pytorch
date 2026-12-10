@@ -10,6 +10,8 @@ set -ex -o pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # shellcheck source=./common-build.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common-build.sh"
+# shellcheck source=./build-inputs.sh
+source "$(dirname "${BASH_SOURCE[0]}")/build-inputs.sh"
 if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
   # shellcheck source=./rocm_utils.sh
   source "$(dirname "${BASH_SOURCE[0]}")/rocm_utils.sh"
@@ -54,9 +56,9 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
   fi
 fi
 
-if [[ "$BUILD_ENVIRONMENT" == *cuda13* ]]; then
-  # Disable FBGEMM for CUDA 13 builds
-  export USE_FBGEMM=0
+if [[ "$BUILD_ENVIRONMENT" == *cuda12* ]]; then
+  # The CI preset for CUDA turns FBGEMM off; the CUDA 12 builds keep it.
+  export USE_FBGEMM=1
 fi
 
 if [[ ${BUILD_ENVIRONMENT} == *"parallelnative"* ]]; then
@@ -207,9 +209,6 @@ if [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   # shellcheck disable=SC1091
   source /opt/intel/oneapi/pti/latest/env/vars.sh
   # Enable XCCL build
-  export USE_XCCL=1
-  export USE_MPI=0
-  export USE_STATIC_MKL=1
   export TORCH_XPU_ARCH_LIST=pvc
   # Use different AOT target list for different runner tests
   if [[ "$BUILD_ENVIRONMENT" == *client* ]]; then
@@ -263,20 +262,12 @@ if [[ "$BUILD_ENVIRONMENT" == *-clang*-asan* ]]; then
 fi
 
 if [[ "$BUILD_ENVIRONMENT" == *-tsan* ]]; then
-  export USE_TSAN=1
-  export USE_CUDA=0
-  export USE_XNNPACK=0
-  export USE_FBGEMM=0
-  export USE_DISTRIBUTED=0
-  export BUILD_TEST=0
+  # A different build path, not a variant: its preset replaces the one PYTORCH_VARIANT selects.
+  export SKBUILD_CMAKE_ARGS="--preset=cpu-tsan"
 fi
 
 if [[ "${BUILD_ENVIRONMENT}" == *no-ops* ]]; then
   export USE_PER_OPERATOR_HEADERS=0
-fi
-
-if [[ "${BUILD_ENVIRONMENT}" != *cuda* && "${BUILD_ENVIRONMENT}" != *-tsan* ]]; then
-  export BUILD_STATIC_RUNTIME_BENCHMARK=ON
 fi
 
 if [[ "$BUILD_ENVIRONMENT" == *-full-debug* ]]; then
@@ -304,23 +295,19 @@ if [[ "$BUILD_ENVIRONMENT" != *rocm* && "$BUILD_ENVIRONMENT" != *s390x* && "$BUI
 fi
 
 if [[ "$BUILD_ENVIRONMENT" != *libtorch* ]]; then
-  # rocm builds fail when WERROR=1
-  # s390x builds currently fail when WERROR=1
-  # riscv64 builds currently fail when WERROR=1
-  # Release xpu build stress with WERROR=1
-  # set only when building other architectures
-  if [[ "$BUILD_ENVIRONMENT" != *rocm*  && "$BUILD_ENVIRONMENT" != *riscv64*  && "$BUILD_ENVIRONMENT" != *s390x* && "$BUILD_ENVIRONMENT" != *xpu* ]]; then
-    # TODO: Remove me and may be just focus on numpy-2.x testing
-    if [[ "$PYTHON_VERSION" =~ ^3\.1[0-2]$ ]]; then
-      # Install numpy-2.0.2 for builds which are backward compatible with 1.X
-      # In relality it's only needed for numpy_2_x and vllm shards (where vllm depends on numpy-2)
-      python -mpip install numpy==2.0.2
-    fi
-
-    WERROR=1 python -m build --wheel --no-isolation
-  else
-    python -m build --wheel --no-isolation
+  # TODO: Remove me and may be just focus on numpy-2.x testing
+  if [[ "$BUILD_ENVIRONMENT" != *rocm*  && "$BUILD_ENVIRONMENT" != *riscv64*  && "$BUILD_ENVIRONMENT" != *s390x* && "$BUILD_ENVIRONMENT" != *xpu* && "$PYTHON_VERSION" =~ ^3\.1[0-2]$ ]]; then
+    # Install numpy-2.0.2 for builds which are backward compatible with 1.X
+    # In relality it's only needed for numpy_2_x and vllm shards (where vllm depends on numpy-2)
+    python -mpip install numpy==2.0.2
   fi
+
+  # WERROR comes from the CI preset: on, except for ROCm and XPU, which fail with it.
+  # s390x also fails with it and shares the CPU preset.
+  if [[ "$BUILD_ENVIRONMENT" == *s390x* ]]; then
+    export WERROR=0
+  fi
+  python -m build --wheel --no-isolation
   pip_install_whl "$(echo dist/*.whl)"
 
   # native-AOT stage 2: export DSL kernels, relink torch_cuda with them embedded, and
