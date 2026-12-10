@@ -97,7 +97,8 @@ class TestUnaryUfuncs(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
 
-    # The pinned torch-xpu-ops kernel still stores the scale in the input dtype.
+    # XPU scales in the input dtype in the pinned kernel.
+    # https://github.com/intel/torch-xpu-ops/blob/67fe92aaf457507cddb6dcdd6d08ff182da4ad83/src/ATen/native/xpu/sycl/UnaryFractionKernels.cpp
     @expectedFailureXPU
     @dtypes(torch.float16)
     @parametrize(
@@ -117,6 +118,7 @@ class TestUnaryUfuncs(TestCase):
             rtol=0,
         )
 
+    # Same pinned XPU scale-precision limitation as the float16 cases.
     @expectedFailureXPU
     @dtypes(torch.bfloat16)
     def test_round_decimals_bfloat16(self, device, dtype):

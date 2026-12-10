@@ -2313,14 +2313,15 @@ def sample_inputs_pca_lowrank(op_info, device, dtype, requires_grad=False, **kwa
         yield s1
         yield s2
 
-def np_round_with_fp16_as_fp32(x, *, decimals, promote_half=True):
+def np_round_decimals_reference(x, *, decimals, promote_half=True):
     if promote_half and x.dtype == np.float16:
         return np.round(x.astype(np.float32), decimals=decimals).astype(np.float16)
     return np.round(x, decimals=decimals)
 
 
-def round_decimals_reference_kwargs(device, dtype, input, *, decimals):
+def sample_kwargs_round_decimals(device, dtype, input, *, decimals):
     # The pinned XPU kernel still scales in the original dtype.
+    # https://github.com/intel/torch-xpu-ops/blob/67fe92aaf457507cddb6dcdd6d08ff182da4ad83/src/ATen/native/xpu/sycl/UnaryFractionKernels.cpp
     return (
         {'decimals': decimals},
         {'decimals': decimals, 'promote_half': torch.device(device).type != 'xpu'},
@@ -18643,12 +18644,12 @@ op_db: list[OpInfo] = [
                    assert_autodiffed=False,
                    supports_sparse_csr=False),
     UnaryUfuncInfo('round',
-                   ref=np_round_with_fp16_as_fp32,
+                   ref=np_round_decimals_reference,
                    variant_test_name='decimals_3',
                    aliases=('special.round',),
                    dtypes=floating_types_and(torch.bfloat16),
                    dtypesIfCUDA=floating_types_and(torch.half, torch.bfloat16),
-                   sample_kwargs=partial(round_decimals_reference_kwargs, decimals=3),
+                   sample_kwargs=partial(sample_kwargs_round_decimals, decimals=3),
                    sample_inputs_func=partial(sample_inputs_elementwise_unary, op_kwargs={'decimals': 3}),
                    skips=(
                        # test_ops already tested for this overload with `decimals_0` opinfo entry
@@ -18667,12 +18668,12 @@ op_db: list[OpInfo] = [
                    assert_autodiffed=False,
                    supports_sparse_csr=False),
     UnaryUfuncInfo('round',
-                   ref=np_round_with_fp16_as_fp32,
+                   ref=np_round_decimals_reference,
                    variant_test_name='decimals_neg_3',
                    aliases=('special.round',),
                    dtypes=floating_types_and(torch.bfloat16),
                    dtypesIfCUDA=floating_types_and(torch.half, torch.bfloat16),
-                   sample_kwargs=partial(round_decimals_reference_kwargs, decimals=-3),
+                   sample_kwargs=partial(sample_kwargs_round_decimals, decimals=-3),
                    sample_inputs_func=partial(sample_inputs_elementwise_unary, op_kwargs={'decimals': -3}),
                    skips=(
                        # test_ops already tested for this overload with `decimals_0` opinfo entry

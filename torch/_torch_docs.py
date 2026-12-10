@@ -9989,8 +9989,8 @@ The return type of output is same as that of input's dtype.
     integers (e.g. `round(2.5)` is 2).
 
     When the :attr:\`decimals\` argument is specified the
-    algorithm used is similar to NumPy's `around`. The intermediate
-    scaling uses floating-point arithmetic and can introduce rounding error.
+    result can be inexact because the input is scaled before rounding.
+    CPU, CUDA and MPS scale float16 and bfloat16 inputs in float32.
     Large magnitudes can overflow, and an overflowing scale factor can
     produce NaN.
 
