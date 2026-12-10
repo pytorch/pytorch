@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import cProfile
 import dataclasses
 import dis
 import functools
@@ -35,11 +34,8 @@ import inspect
 import itertools
 import logging
 import os
-import pstats
 import random  # noqa: F401 -- eval_frame_cpp.cpp imports random at runtime; torch.package needs this to detect the dependency
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -49,10 +45,8 @@ import unittest
 import unittest.mock as mock
 import weakref
 from dataclasses import dataclass
-from pathlib import Path
 from types import CellType, CodeType, FunctionType, ModuleType
-from typing import Any, cast, NoReturn, TypeVar
-from typing_extensions import ParamSpec
+from typing import Any, cast, NoReturn
 from weakref import ReferenceType
 
 import torch
@@ -65,11 +59,7 @@ from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch._higher_order_ops.utils import _in_hop_compile
 from torch._logging import structured
 from torch._utils import normalize_path_separator
-from torch._utils_internal import (
-    compile_time_strobelight_meta,
-    maybe_upload_prof_stats_to_manifold,
-    signpost_event,
-)
+from torch._utils_internal import compile_time_strobelight_meta, signpost_event
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 from torch.fx.experimental.symbolic_shapes import (
     ConstraintViolationError,
@@ -84,9 +74,12 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
 )
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
+from torch.utils._typing_utils import not_none
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
+from ._cprofile import maybe_cprofile
 from ._preserve_global_state import preserve_global_state
+from ._recompile_reasons import get_and_maybe_log_recompilation_reasons
 from ._torch_patcher import TorchPatcher
 from .backends.registry import _is_registered_backend
 from .bytecode_analysis import remove_dead_code
@@ -131,11 +124,8 @@ from .exc import (
     Unsupported,
     UserError,
 )
-from .guards import (
-    CheckFunctionManager,
-    get_and_maybe_log_recompilation_reasons,
-    GuardedCode,
-)
+from .graph_bytecode_inputs import install_captured_registry
+from .guards import CheckFunctionManager, GuardedCode
 from .hooks import Hooks
 from .output_graph import CodeOptions, DynamoTracerOutput, OutputGraphCommon
 from .pgo import (
@@ -204,9 +194,6 @@ graph_break_log = torch._logging.getArtifactLogger(__name__, "graph_breaks")
 
 
 compile_lock = threading.RLock()
-
-_T = TypeVar("_T")
-_P = ParamSpec("_P")
 
 
 class TODO_UNKNOWN:
@@ -414,88 +401,6 @@ def exception_handler(
 
 FRAME_COUNTER = 0
 FRAME_COMPILE_COUNTER: typing.Counter[int | FrameStateSizeEntry] = collections.Counter()
-
-
-def maybe_cprofile(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    if config.cprofile:
-        return cprofile_wrapper(func)
-    return func
-
-
-def cprofile_wrapper(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    @functools.wraps(func)
-    def profile_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        trace_id = CompileContext.current_trace_id()
-        if not trace_id:
-            raise AssertionError("Trace id is None")
-        profile_path = Path(
-            os.path.join(
-                tempfile.gettempdir(),
-                f"{func.__name__}_{str(trace_id).replace('/', '_')}.profile",
-            )
-        )
-        prof = cProfile.Profile()
-        try:
-            start_ts = time.time()
-            # runcall calls prof.enable() and prof.disable(), so do NOT call
-            # enable outside. This leads to issues like
-            # ValueError: Another profiling tool is already active
-            # pyrefly: ignore [bad-argument-type]
-            retval = prof.runcall(func, *args, **kwargs)
-            profile_latency = time.time() - start_ts
-        except ValueError:
-            log.exception("failed to enable cProfile")
-            profile_latency = 0
-            retval = func(*args, **kwargs)
-        log.warning(
-            "### Cprofile for %s trace id [%s] took %.3f seconds ###",
-            func.__name__,
-            trace_id,
-            profile_latency,
-        )
-        ps = pstats.Stats(prof)
-        try:
-            prof.dump_stats(profile_path)
-        except OSError:
-            log.exception("Cannot write to %s", profile_path)
-        log.warning("Raw profile at %s", profile_path)
-        svg_path = profile_path.with_suffix(".svg")
-        try:
-            with subprocess.Popen(
-                [
-                    "gprof2dot",
-                    "-f",
-                    "pstats",
-                    "--node-label=total-time-percentage",
-                    "--node-label=self-time-percentage",
-                    "--node-label=total-time",
-                    str(profile_path),
-                ],
-                stdout=subprocess.PIPE,
-            ) as gprof2dot_process:
-                subprocess.check_call(
-                    ["dot", "-Tsvg", "-o", str(svg_path)],
-                    stdin=gprof2dot_process.stdout,
-                )
-                log.warning("Generated SVG from profile at %s", svg_path)
-        except FileNotFoundError:
-            log.warning(
-                "Failed to generate SVG from profile -- dumping stats instead."
-                "Try installing gprof2dot and dot for a better visualization"
-            )
-            ps.sort_stats(pstats.SortKey.TIME).print_stats(20)
-            ps.sort_stats(pstats.SortKey.CUMULATIVE).print_stats(20)
-
-        if manifold_link := maybe_upload_prof_stats_to_manifold(
-            str(profile_path)
-        ):  # fb-only
-            torch._logging.trace_structured(
-                "link",
-                lambda: {"name": "cprofile_manifold_url", "url": manifold_link},
-            )
-        return retval
-
-    return profile_wrapper
 
 
 @dataclass
@@ -1479,10 +1384,14 @@ def _fullgraph_capture_frame(
 
         raise e.with_traceback(None) from e.__cause__  # User compiler error
 
-    return CaptureOutput(
-        dynamo_output.graph_capture_output(frame.argdefs, frame.kwdefaults),
-        backend_input,
+    graph_capture_output = dynamo_output.graph_capture_output(
+        frame.argdefs, frame.kwdefaults
     )
+    # Callers run the captured graph without the pre-graph bytecode that fills
+    # the user object table, which compilation has just reset.
+    output_graph = not_none(dynamo_output.tracer_output.output_graph)
+    install_captured_registry(output_graph.user_objects)
+    return CaptureOutput(graph_capture_output, backend_input)
 
 
 # Called by eval_frame_cpp.cpp in order to raise an error if Dynamo attempts to compile_frame

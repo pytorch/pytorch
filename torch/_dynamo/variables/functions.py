@@ -1709,7 +1709,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             self._setup_exception(tx, arg)
             return self.gen_send_ex(tx, ConstantVariable.create(None), True)
 
-        from torch._dynamo.symbolic_convert import pyerr_given_exception_match
+        from torch._dynamo._exception_stack import pyerr_given_exception_match
 
         arg = args[1] if len(args) > 1 else args[0]
         yf = self.pygen_yf()
