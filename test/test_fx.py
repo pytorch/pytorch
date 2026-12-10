@@ -71,7 +71,7 @@ from fx.test_gradual_type import (  # noqa: F401  # noqa: F401
     AnnotationsTest,
     TypeCheckerTest,
 )
-from fx.test_graph_pickler import TestHopSchemaPickle  # noqa: F401
+from fx.test_hop_schema_pickle import TestHopSchemaPickle  # noqa: F401
 from fx.test_matcher_utils import TestMatcher  # noqa: F401
 from fx.test_opaque_infrastructure import TestOpaqueInfrastructure  # noqa: F401
 from fx.test_pass_infra import TestPassManager  # noqa: F401
