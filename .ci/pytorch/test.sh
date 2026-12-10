@@ -184,12 +184,6 @@ if [[ "$TEST_CONFIG" == 'periodic' || "$TEST_CONFIG" == 'periodic_daily' ]]; the
   TESTS_TO_EXCLUDE="$TESTS_TO_EXCLUDE doctests test_cpp_extensions_aot_ninja test_cpp_extensions_aot_no_ninja test_autoload_enable test_autoload_disable test_ci_sanity_check_fail"
 fi
 
-if [[ "$TEST_CONFIG" == 'default' && "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
-  # The CUTLASS backend tests (nvcc-bound, about 150 minutes on GB300) run in their own
-  # gb300_cutlass_backend config so they do not dominate a default shard.
-  TESTS_TO_EXCLUDE="$TESTS_TO_EXCLUDE inductor/test_cutlass_backend"
-fi
-
 # Exclude tests from run_test.py (symmetric to TESTS_TO_INCLUDE).
 if [[ -n $TESTS_TO_EXCLUDE ]]; then
   echo "Setting EXCLUDE_CLAUSE"
@@ -234,15 +228,12 @@ fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
   if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
-    # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs.
-    # The pod has a 16-core CPU quota and a 200 GB memory limit, but the nested test
-    # container sees the host CPU count (nproc=140), and a CPU quota is not reflected in
-    # os.sched_getaffinity(). The autotune precompile pool (get_num_workers() in
-    # select_algorithm.py) therefore defaults to 140 threads. A max_autotune GEMM with the
-    # CUTLASS backend (e.g. test_aot_inductor's test_aoti_profiler_gpu_non_triton) then
-    # runs up to 140 concurrent nvcc compiles, each with cicc/cudafe++/cc1plus helpers of
-    # 2-3 GiB, which exceeds 200 GB and kills the job with exit 137. 16 matches the CPU
-    # quota. Same approach as the ROCm block above.
+    # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
+    # the pod's 16-core CPU quota; the nested test container sees 140 CPUs, so the
+    # autotune precompile pool would default to 140 threads. See
+    # test_gb300_cutlass_backend for the measurements. The default shards have no
+    # CUTLASS checkout, so this now only bounds the Triton precompile pool and was not
+    # re-measured without CUTLASS. Same approach as the ROCm block above.
     export TORCHINDUCTOR_COMPILE_THREADS=16
   fi
   if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
@@ -874,10 +865,17 @@ test_h100_cutlass_backend() {
 # shellcheck disable=SC2086
 test_gb300_cutlass_backend() {
   # CUTLASS backend tests for GB300 (aarch64 CUDA). Test jobs skip submodule checkout.
+  # TODO: also run inductor/test_cutlass_evt, as test_h100_cutlass_backend does; it
+  # accepts SM10x but has not been run on GB300 here.
   git submodule update --init --depth 1 third_party/cutlass
-  # Same cap and reason as the aarch64 CUDA default block above: the pod has a 16-core
-  # quota but the test container sees 140 CPUs, and each max_autotune GEMM would
-  # otherwise start up to 140 concurrent nvcc compiles.
+  # Cap Inductor compile-worker fan-out. The pod has a 16-core CPU quota and a 200 GB
+  # memory limit, but the nested test container sees the host CPU count (nproc=140) and
+  # a CPU quota is not reflected in os.sched_getaffinity(). The autotune precompile pool
+  # (get_num_workers() in select_algorithm.py) therefore defaults to 140 threads, so a
+  # max_autotune GEMM with the CUTLASS backend runs up to 140 concurrent nvcc compiles,
+  # each with cicc/cudafe++/cc1plus helpers of 2-3 GiB. That exceeds 200 GB and killed
+  # the default shards with exit 137 (on a GB300 node, one such test peaked at 328.6 GiB
+  # with 140 threads and 53.5 GiB with 16). 16 matches the CPU quota.
   export TORCHINDUCTOR_COMPILE_THREADS=16
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
