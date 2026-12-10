@@ -1868,6 +1868,44 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("dim", (0, 1))
+    @parametrize("writer", ("transpose", "row_blocks", "in_row"))
+    def test_blackwell_mm_reduction_epilogue_permuted_writer(
+        self, writer: str, dim: int
+    ):
+        """A reduction of an epilogue result that an epilogue node stores
+        permuted stays unfused: in the epilogue it would get the value at the
+        tile element in flight, not the permuted element it loads. A transpose
+        with M == N even has the normalized dependencies of an in-place write."""
+        M, N = (128, 128) if writer == "transpose" else (256, 128)
+        d = torch.randint(-1, 2, (M, N), device=GPU_TYPE).float()
+        w = torch.randint(-2, 3, (M, N), device=GPU_TYPE).float()
+        permute = {
+            "transpose": lambda q: q.t().contiguous(),
+            "row_blocks": lambda q: q.view(M // 8, 8, N).permute(1, 0, 2).reshape(M, N),
+            "in_row": lambda q: q.view(M, N // 8, 8).permute(0, 2, 1).reshape(M, N),
+        }[writer]
+
+        def fn(a, b):
+            p = permute((a @ b).float() + d)
+            return p, (p * w).sum(dim)
+
+        kernels, _ = self._run_reduction(
+            fn,
+            M,
+            128,
+            N,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True, "split_reductions": False},
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_mm_col_reduction_epilogue_split_without_mix_order(self):
         """A split column reduction fuses whole with mix-order reduction off,
         since the split is recorded whenever reduction epilogues are on."""
