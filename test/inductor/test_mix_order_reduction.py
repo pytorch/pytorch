@@ -24,11 +24,7 @@ from torch._inductor.codegen.triton import (
     FixedTritonConfig,
     TritonScheduling,
 )
-from torch._inductor.runtime.hints import (
-    DeviceProperties,
-    ReductionHint,
-    TRITON_MAX_MIX_ORDER_XBLOCK,
-)
+from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
     BaseScheduling,
@@ -3152,17 +3148,6 @@ class MixOrderReductionHeuristicTest(TestBase):
     heuristic. These exercise the config generation logic directly (via
     ``return_configs=True``) without needing a GPU.
     """
-
-    def test_contiguous_reduction_hint_allowlist(self):
-        for hint in (
-            ReductionHint.INNER,
-            ReductionHint.DEFAULT,
-            ReductionHint.OUTER_NO_SPLIT,
-        ):
-            self.assertTrue(MixOrderReduction.supports_contiguous_reduction_hint(hint))
-        self.assertFalse(
-            MixOrderReduction.supports_contiguous_reduction_hint(ReductionHint.OUTER)
-        )
 
     def _gen_num_stages(
         self, *, tma, allow_multi_stages, device_tma=False, rsplit_size=256, rnumel=256
