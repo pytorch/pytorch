@@ -238,6 +238,19 @@ class LazyBackend : public Backend {
   std::shared_ptr<c10::Allocator> getMemAllocator() override {
     return primary_->getMemAllocator();
   }
+  void checkSegmentRegistration(c10::Device device, bool symmetric) override {
+    primary_->checkSegmentRegistration(device, symmetric);
+  }
+  void registerSegment(
+      void* ptr,
+      size_t size,
+      c10::Device device,
+      bool symmetric) override {
+    primary_->registerSegment(ptr, size, device, symmetric);
+  }
+  void deregisterSegment(void* ptr) override {
+    primary_->deregisterSegment(ptr);
+  }
   at::Tensor allocateTensor(long size, at::TensorOptions options) override {
     return primary_->allocateTensor(size, options);
   }

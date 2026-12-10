@@ -658,6 +658,24 @@ std::shared_ptr<c10::Allocator> ProcessGroupWrapper::getMemAllocator() {
   return backend_->getMemAllocator();
 }
 
+void ProcessGroupWrapper::checkSegmentRegistration(
+    c10::Device device,
+    bool symmetric) {
+  backend_->checkSegmentRegistration(device, symmetric);
+}
+
+void ProcessGroupWrapper::registerSegment(
+    void* ptr,
+    size_t size,
+    c10::Device device,
+    bool symmetric) {
+  backend_->registerSegment(ptr, size, device, symmetric);
+}
+
+void ProcessGroupWrapper::deregisterSegment(void* ptr) {
+  backend_->deregisterSegment(ptr);
+}
+
 at::Tensor ProcessGroupWrapper::allocateTensor(
     long size,
     at::TensorOptions options) {
