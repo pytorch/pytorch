@@ -1226,10 +1226,16 @@ class TestCuspyRecordsCUDA(TestCase):
         self.assertEqual(by_name["matmul"]["tid"], 9)
         # stream 5 still has non-reassigned work (k14), so its annotation is kept there
         self.assertEqual(by_name["reduce_scatter"]["tid"], 5)
+        # annotation spans cover their kernels exactly, with no fixed padding
+        self.assertEqual(by_name["matmul"]["ts"], 3.0)
+        self.assertEqual(by_name["matmul"]["dur"], 1.0)
+        self.assertEqual(by_name["reduce_scatter"]["ts"], 5.0)
+        self.assertEqual(by_name["reduce_scatter"]["dur"], 1.0)        
 
     def test_graph_dependency_flows_json(self):
         # CUDA-graph node->node dependency arrows in the JSON export: one flow per edge from the
         # predecessor's end to the successor's start, resolved within the same replay
+        
         # (correlation_id) so arrows never cross replays, on the ops' display lanes. No CUDA.
         from torch.profiler._cuspy.trace import _graph_dependency_flow_events
 
