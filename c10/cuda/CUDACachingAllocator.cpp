@@ -1616,7 +1616,7 @@ class DeviceCachingAllocator {
   // Most of the time it's empty, so malloc can short-circuit on the hot path.
   struct AllocationScope {
     std::function<bool(cudaStream_t)> filter;
-    // The pool doesn't grow for the allocations this scope routes to it.
+    // See beginAllocateToPool.
     bool no_grow{false};
     bool operator()(cudaStream_t stream) const {
       return filter(stream);
@@ -1928,39 +1928,33 @@ class DeviceCachingAllocator {
     prepare_for_malloc(context, stream, has_active_captures);
 
     size_t size = round_size(orig_size);
-    const AllocationScope* scope = nullptr;
-    auto& pool = get_pool(size, stream, &scope);
-    TORCH_CHECK(
-        !(allocation_context.is_capturing && scope && scope->no_grow),
-        "Allocating on a stream that is capturing a CUDA graph is not "
-        "supported while its allocations are routed to a pool with no_grow.");
     const size_t alloc_size = get_allocation_size(size);
-    auto params_for = [&](BlockPool& block_pool) {
-      const bool active_user_pool = block_pool.owner_PrivatePool &&
-          block_pool.owner_PrivatePool->allocator();
+    auto params_for = [&](BlockPool& pool) {
+      bool active_user_pool =
+          pool.owner_PrivatePool && pool.owner_PrivatePool->allocator();
       // The expandable segments are only active on the default pool.
-      const bool is_expandable_segments_active =
+      bool is_expandable_segments_active =
           CUDAAllocatorConfig::expandable_segments() && !active_user_pool;
-      AllocParams pool_params(
+      AllocParams params(
           device_id,
           size,
           block_reuse_stream,
-          &block_pool,
+          &pool,
           alloc_size,
           is_expandable_segments_active);
-      pool_params.stat_types = get_stat_types_for_pool(block_pool);
-      return pool_params;
+      params.stat_types = get_stat_types_for_pool(pool);
+      return params;
     };
-    AllocParams params = params_for(pool);
+    Route route = route_allocation(size, stream);
+    AllocParams params = params_for(*route.pool);
 
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
-
-    // A no_grow scope doesn't grow its pool: an allocation that finds no free
-    // block there goes where it would without that scope, to the pool of the
-    // next enclosing scope that routes it, else to the default pool.
-    while (!block_found && scope && scope->no_grow) [[unlikely]] {
-      params = params_for(get_pool(size, stream, &scope));
+    // If we did not find a block in the current pool and it is no_grow, search
+    // enclosing scopes.
+    while (!block_found && route.no_grow) [[unlikely]] {
+      route = route_allocation(size, stream, /*below=*/route.scope);
+      params = params_for(*route.pool);
       block_found = get_free_block(params);
     }
 
@@ -2342,12 +2336,14 @@ class DeviceCachingAllocator {
     bool active_pool = params.pool->owner_PrivatePool;
     if (!active_pool) {
       for (MempoolId_t mempool_id : use_on_oom_pools) {
-        // Allocations are already routed to it (e.g. a no_grow scope whose
-        // miss is retried here): routing again would fail.
+        // A no_grow pool's miss falls back here. Skip the pool: it was already
+        // searched, and beginAllocateToPool would reject it.
         if (std::any_of(
                 allocation_scopes_.begin(),
                 allocation_scopes_.end(),
-                [&](const auto& scope) { return scope.first == mempool_id; })) {
+                [&](const auto& scope) {
+                  return scope.first == mempool_id && scope.second.no_grow;
+                })) {
           continue;
         }
         auto tid = std::this_thread::get_id();
@@ -3450,33 +3446,38 @@ class DeviceCachingAllocator {
   // registration, inductor cudagraph_trees warmup, and the allocator's own
   // try_mempool_fallback. Note: this does NOT signal that a CUDA stream
   // capture is in progress — see markCaptureBegin for that.
-  //
-  // With no_grow, the pool doesn't grow: an allocation routed to it that finds
-  // no free block in it goes where it would without this scope, to the pool of
-  // the next enclosing scope that routes it, else to the default pool. Not
-  // allowed for a pool with a custom allocator (the memory would silently come
-  // from elsewhere); allocating on a capturing stream in such a scope raises.
   void beginAllocateToPool(
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter,
       bool no_grow = false) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    create_or_incref_pool(mempool_id);
     for (auto it = allocation_scopes_.begin(); it != allocation_scopes_.end();
          ++it) {
       TORCH_CHECK(
           it->first != mempool_id,
           "beginAllocateToPool: already recording to mempool_id");
     }
-    if (no_grow) {
-      auto it = graph_pools.find(mempool_id);
-      TORCH_CHECK(
-          it == graph_pools.end() || !it->second->allocator(),
-          "beginAllocateToPool: no_grow is not supported for a pool with a "
-          "custom allocator");
-    }
-    create_or_incref_pool(mempool_id);
     allocation_scopes_.emplace_back(
         mempool_id, AllocationScope{std::move(filter), no_grow});
+  }
+
+  // Like beginAllocateToPool, but an allocation that finds no free block in
+  // the pool falls back to the enclosing scope's pool, or to the default pool.
+  void beginAllocateToPoolNoGrow(
+      MempoolId_t mempool_id,
+      std::function<bool(cudaStream_t)> filter) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    TORCH_CHECK(
+        !capture_tracker_.hasActiveCaptures(),
+        "beginAllocateToPoolNoGrow: not supported while a CUDA graph is being "
+        "captured on the device");
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(
+        it == graph_pools.end() || !it->second->allocator(),
+        "beginAllocateToPoolNoGrow: not supported for a pool with a custom "
+        "allocator");
+    beginAllocateToPool(mempool_id, std::move(filter), /*no_grow=*/true);
   }
 
   // Ends the allocation-routing scope opened by beginAllocateToPool for
@@ -4257,47 +4258,46 @@ class DeviceCachingAllocator {
         cudaStreamCaptureStatusNone;
   }
 
-  // The pool that allocations of `size` on `stream` are routed to. If given,
-  // `routed_by` returns the scope that routes them there, null for the default
-  // pool; a scope passed in through it restricts the search to the scopes
-  // enclosing that one.
-  BlockPool& get_pool(
+  BlockPool& get_pool(size_t size, cudaStream_t stream) {
+    return *route_allocation(size, stream).pool;
+  }
+
+  // Where an allocation goes: the pool of the innermost scope below index
+  // `below` of allocation_scopes_ that routes the stream, else the default
+  // pool (scope -1).
+  struct Route {
+    BlockPool* pool;
+    int scope;
+    bool no_grow;
+  };
+  Route route_allocation(
       size_t size,
       cudaStream_t stream,
-      const AllocationScope** routed_by = nullptr) {
-    const AllocationScope* inside =
-        routed_by ? std::exchange(*routed_by, nullptr) : nullptr;
+      int below = std::numeric_limits<int>::max()) {
     // allocation_scopes_ tracks active mempool diversions (real captures or
     // user-managed pools via use_mem_pool / NCCL registration / inductor
     // warmup). When non-empty we route allocations into the matching private
     // pool. It is usually empty, so we can short-circuit on the common path.
     if (!allocation_scopes_.empty()) [[unlikely]] {
       // Search allocation_scopes_ in LIFO order.
-      for (auto& [pool_id, scope] : std::views::reverse(allocation_scopes_)) {
-        if (inside) [[unlikely]] {
-          if (&scope == inside) {
-            inside = nullptr;
-          }
-          continue;
-        }
+      int i = std::min(below, static_cast<int>(allocation_scopes_.size()));
+      while (--i >= 0) {
+        auto& [pool_id, scope] = allocation_scopes_[i];
         if (scope(stream)) {
-          if (routed_by) {
-            *routed_by = &scope;
-          }
           auto it1 = graph_pools.find(pool_id);
           TORCH_INTERNAL_ASSERT(it1 != graph_pools.end());
           if (size <= kSmallSize) {
-            return it1->second->small_blocks;
+            return {&it1->second->small_blocks, i, scope.no_grow};
           } else {
-            return it1->second->large_blocks;
+            return {&it1->second->large_blocks, i, scope.no_grow};
           }
         }
       }
     }
     if (size <= kSmallSize) {
-      return small_blocks;
+      return {&small_blocks, -1, false};
     } else {
-      return large_blocks;
+      return {&large_blocks, -1, false};
     }
   }
 
@@ -5773,8 +5773,8 @@ class NativeCachingAllocator : public CUDAAllocator {
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) override {
     assertValidDevice(device);
-    device_allocator[device]->beginAllocateToPool(
-        std::move(mempool_id), std::move(filter), /*no_grow=*/true);
+    device_allocator[device]->beginAllocateToPoolNoGrow(
+        std::move(mempool_id), std::move(filter));
   }
 
   void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id)

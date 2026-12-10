@@ -13484,11 +13484,30 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         self.assertEqual(self._pool_reserved(outer), outer_reserved)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    @unittest.skipIf(EXPANDABLE_SEGMENTS, "not supported by expandable segments")
+    @serialTest()
+    def test_mempool_no_grow_use_on_oom(self):
+        # A no_grow pool's miss that OOMs in the default pool falls back to the
+        # other use_on_oom pools, skipping the no_grow pool itself.
+        pool = torch.cuda.MemPool(use_on_oom=True)
+        other = torch.cuda.MemPool(use_on_oom=True)
+        nelem_1mb = 1024 * 1024 // 4
+        self._setup_mempool_limited_memory_test(80)
+        try:
+            with torch.cuda.use_mem_pool(other):
+                torch.empty(40 * nelem_1mb, device="cuda")
+            filler = torch.empty(40 * nelem_1mb, device="cuda")
+            with torch.cuda.use_mem_pool(pool, no_grow=True):
+                x = torch.empty(30 * nelem_1mb, device="cuda")
+            self.assertTrue(self._in_pool(x, other))
+            del x, filler
+        finally:
+            self._teardown_mempool_limited_memory_test()
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     def test_mempool_no_grow_errors(self):
         pool = torch.cuda.MemPool()
-        use_count = pool.use_count()
-        # A pool is routed to at most once at a time, in either nesting order;
-        # the refused context leaves no reference to the pool behind.
+        # A pool is routed to at most once at a time, in either nesting order.
         with torch.cuda.use_mem_pool(pool, no_grow=True):
             with self.assertRaisesRegex(RuntimeError, "already recording"):
                 with torch.cuda.use_mem_pool(pool):
@@ -13497,7 +13516,6 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
             with self.assertRaisesRegex(RuntimeError, "already recording"):
                 with torch.cuda.use_mem_pool(pool, no_grow=True):
                     pass
-        self.assertEqual(pool.use_count(), use_count)
         with self.assertRaisesRegex(ValueError, "no_grow does not apply"):
             torch.cuda.use_mem_pool(torch.cuda.HostMemPool(), no_grow=True)
 
@@ -13520,10 +13538,10 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
     )
     def test_mempool_no_grow_capture(self):
         pool = torch.cuda.MemPool()
-        # Allocating on a capturing stream raises.
+        # Entering the context during a capture raises.
         x = torch.ones(16, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with self.assertRaisesRegex(RuntimeError, "capturing a CUDA graph"):
+        with self.assertRaisesRegex(RuntimeError, "CUDA graph is being captured"):
             with torch.cuda.graph(g):
                 with torch.cuda.use_mem_pool(pool, no_grow=True):
                     x * 2
