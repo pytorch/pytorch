@@ -4334,6 +4334,13 @@ class TestBMMMatrixReductionEpilogue(TestCase):
         self.template.get_name.return_value = "buf0"
         graph = Mock(sizevars=SizeVarAllocator(), cpp_wrapper=False)
         self.enterContext(V.set_graph_handler(graph))
+        # The mock epilogue nodes have no loop bodies; they write in place.
+        self.enterContext(
+            patch(
+                "torch._inductor.codegen.simd.epilogue_writes_in_place",
+                return_value=True,
+            )
+        )
 
     def set_shape(self, M, N):
         self.M, self.N = M, N
