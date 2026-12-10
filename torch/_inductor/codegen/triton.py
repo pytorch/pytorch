@@ -10129,14 +10129,8 @@ class TritonScheduling(SIMDScheduling):
                     file_list.append(path)
                     continue
 
-                # This times a candidate combo kernel at compile time, under
-                # config.benchmark_combo_kernel, to decide whether fusing these nodes
-                # into one combo kernel beats launching them separately. Code built only
-                # to be benchmarked has one version: for a kernel that would otherwise
-                # get an int32 and an int64 version, the int32 one, which is what the
-                # example's sizes launch.
-                if not isinstance(src_code, str):
-                    raise AssertionError(f"expected one benchmark source: {src_code!r}")
+                if src_code is None:
+                    raise AssertionError("src_code must not be None")
                 src_code = src_code.replace(str(Placeholder.KERNEL_NAME), "triton_")
                 mod = PyCodeCache.load(src_code)
 
