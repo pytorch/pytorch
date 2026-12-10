@@ -226,28 +226,11 @@ ProcessGroupNCCL::~ProcessGroupNCCL() {
     stopWatchdog();
 
     // Abort the NCCL communicator since we can't do a clean finalization.
-    // Open-coded rather than abortNcclComm() so a failure cannot throw out of
-    // the destructor (abortNcclComm() throws on a failed or timed-out abort).
-    if (nccl_comm_) {
-      // Drop our symmetric-memory registration while nccl_comm_ is still valid
-      // (it is nulled below, before detachMemoryHook runs).
-      retireComm();
-      // Best effort to abort the communicator - ignore errors since we're
-      // in the destructor
-      if (nccl_api_) {
-        try {
-          waitForNcclCompletion(
-              *nccl_api_,
-              nccl_comm_,
-              nccl_api_->commAbort(nccl_comm_),
-              options_c10d_->timeout,
-              "NCCL Abort failed during destruction");
-        } catch (const std::exception& e) {
-          LOG(ERROR) << e.what();
-        }
-      }
-      nccl_comm_ = nullptr;
-    }
+    // Errors are logged, not thrown, since this is a destructor.
+    abortCommAndDetachMemory(
+        options_c10d_->timeout,
+        "NCCL Abort failed during destruction",
+        /*ignoreErrors=*/true);
   }
 
   // We need to detach the memory hook in case finalize is not called,
@@ -350,12 +333,23 @@ void ProcessGroupNCCL::initNcclResources() {
       nccl_api_->commCount(nccl_comm_, &comm_size_),
       "NCCL Count failed");
 
+  // Before the watchdog starts, because init() has not set init_state_ yet, so
+  // after a failure the destructor would neither stop the watchdog nor abort
+  // the communicator.
+  try {
+    attachMemoryHook();
+  } catch (...) {
+    abortCommAndDetachMemory(
+        options_c10d_->timeout,
+        "NCCL Abort failed after attaching the memory hook failed",
+        /*ignoreErrors=*/true);
+    throw;
+  }
+  publishComm();
+
   if (!blocking_wait_ && !shutdown_) {
     timeout_thread_ = std::thread(&ProcessGroupNCCL::timeoutWatchdog, this);
   }
-
-  attachMemoryHook();
-  publishComm();
 }
 
 void ProcessGroupNCCL::initFromComm(
@@ -680,17 +674,8 @@ void ProcessGroupNCCL::finalize() {
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
-  detachMemoryHook();
-  retireComm();
-  if (nccl_comm_) {
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commAbort(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Abort failed");
-    nccl_comm_ = nullptr;
-  }
+  abortCommAndDetachMemory(
+      options_c10d_->timeout, "NCCL Abort failed", /*ignoreErrors=*/false);
 }
 
 void ProcessGroupNCCL::stopWatchdog() {
