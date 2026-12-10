@@ -17,7 +17,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.inductor_utils import HAS_TRITON
-from torch.utils._triton import has_triton
+from torch.utils._triton import has_triton, has_triton_for_device
 from torch.utils.checkpoint import checkpoint
 from torch.utils.flop_counter import FlopCounterMode, register_flop_formula
 
@@ -199,8 +199,10 @@ class MemoryBudgetTestDevice(TestCase):
                 self.assertEqual(mem, mem_achieved)
 
     @onlyAccelerator
-    @unittest.skipIf(not has_triton(), "test needs triton")
     def test_custom_triton_kernel(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"Triton is unavailable on {device}")
+
         @triton.jit
         def relu_kernel_(inp_ptr, out_ptr, sz, BLOCK_SIZE: tl.constexpr):
             pid = tl.program_id(0)
