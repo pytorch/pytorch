@@ -123,6 +123,7 @@ from .utils import (
     gather_origins,
     get_cloned_parameter_buffer_name,
     get_donated_idxs,
+    get_dtype_size,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
     GraphPartitionPlan,
@@ -806,6 +807,19 @@ class GraphLowering(torch.fx.Interpreter):
                         res = dep.numbytes_hint()
                     else:
                         res = dep.numel_hint()
+                else:
+                    # An unhinted dependency can still have a known minimum size.
+                    shape_env = self.sizevars.shape_env
+                    numel = shape_env.replace(dep.get_numel())
+                    with contextlib.suppress(AttributeError, NotImplementedError):
+                        lower = shape_env.bound_sympy(numel).lower
+                        if isinstance(lower, sympy.Integer) and lower > 0:
+                            itemsize = (
+                                get_dtype_size(self.get_dtype(dep.name))
+                                if count_bytes
+                                else 1
+                            )
+                            res = int(lower) * itemsize
             except KeyError:
                 # In at least one test (test/inductor/test_torchbind.py) we
                 # create a StarDep that doesn't exist in the graph and calling
