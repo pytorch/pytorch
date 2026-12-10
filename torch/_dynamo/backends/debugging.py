@@ -502,6 +502,7 @@ def aot_eager_decomp_partition_with_mode(
         partition_fn=functools.partial(
             min_cut_rematerialization_partition, compiler="inductor"
         ),
+        keep_inference_input_mutations=True,
     )(gm, fake_tensor_inputs)
 
 
