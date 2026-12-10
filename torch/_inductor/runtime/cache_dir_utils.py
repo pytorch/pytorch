@@ -25,16 +25,6 @@ def cache_dir() -> str:
     return cache_dir
 
 
-def relocate_to_cache_dir(path: str) -> str:
-    """
-    Map a file at <subdir>/<name> under some process's cache_dir() to the same
-    file under this process's cache_dir(). A path pickled on one host, e.g. in
-    a kernel that another host loads from the FX graph cache, points into the
-    cache_dir() of the host that pickled it.
-    """
-    return os.path.join(cache_dir(), *path.split(os.sep)[-2:])
-
-
 def default_cache_dir() -> str:
     try:
         username = getpass.getuser()

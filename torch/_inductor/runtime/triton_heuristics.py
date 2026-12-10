@@ -87,7 +87,6 @@ from .runtime_utils import (
     get_max_y_grid,
     get_num_bytes,
     next_power_of_2,
-    relocate_to_cache_dir,
     triton_cache_dir,
     triton_config_to_hashable,
     triton_hash_to_path_key,
@@ -1438,8 +1437,6 @@ class CachingAutotuner(KernelInterface):
     def __setstate__(self, state: dict[str, Any]) -> None:
         config_attrs = state.pop("_inductor_config_attrs", {})
         self.__dict__.update(state)
-        if self.filename is not None:
-            self.filename = relocate_to_cache_dir(self.filename)
         self._restore_inductor_config_attrs(config_attrs)
         self.lock = threading.Lock()
         self._plugins = get_caching_autotuner_plugins(self)

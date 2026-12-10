@@ -40,7 +40,6 @@ from torch._inductor.runtime.runtime_utils import (
     cache_dir,
     config_ctas_per_cga,
     extra_options_to_hashable,
-    relocate_to_cache_dir,
 )
 from torch.compiler._cache import (
     CacheArtifact,
@@ -286,8 +285,7 @@ class AutotuneCache:
     # AsyncCompile worker processes to run triton compilation.
     # This is because AutotuneCache instances are created on the worker
     # process, but we need to run AutotuneCache.save on the parent process
-    # when actually doing autotuning. It is also pickled with statically
-    # launchable kernels into the FX graph cache, which other hosts load.
+    # when actually doing autotuning.
     def __getstate__(self) -> dict[str, Any]:
         # The remote cache handles themselves may not be serializable
         # So clear it and reconstruct it on setstate
@@ -301,9 +299,6 @@ class AutotuneCache:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Reconstruct the remote cache on the parent class
         self.__dict__.update(state)
-        if self.local_cache is not None:
-            local_cache, local_key = self.local_cache
-            self.local_cache = (local_cache, relocate_to_cache_dir(local_key))
         if self.remote_cache is not None:
             if not isinstance(self.remote_cache, str):
                 raise AssertionError(
