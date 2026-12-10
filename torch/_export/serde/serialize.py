@@ -1347,6 +1347,14 @@ class GraphModuleSerializer(metaclass=Final):
                 return Argument.create(
                     as_sym_bool=SymBoolArgument.create(as_name=arg.name)
                 )
+            elif (
+                arg.op == "call_function"
+                and isinstance(arg.target, torch._ops.OpOverload)
+                and not arg.target._schema.returns
+            ):
+                # The result of an op with no returns is None; export leaves
+                # such a node without "val" (see _check_val in verifier.py).
+                return Argument.create(as_none=True)
             elif isinstance(arg.meta["val"], ep.CustomObjArgument):
                 return Argument.create(
                     as_custom_obj=CustomObjArgument(
@@ -1430,7 +1438,9 @@ class GraphModuleSerializer(metaclass=Final):
                         return Argument.create(as_bools=[])
                     elif isinstance(elem_type, torch.IntType):
                         return Argument.create(as_ints=[])
-                    elif isinstance(elem_type, torch.FloatType):
+                    # An empty Scalar[] has no element to pick int or float
+                    # from; it deserializes to [] either way.
+                    elif isinstance(elem_type, (torch.FloatType, torch.NumberType)):
                         return Argument.create(as_floats=[])
                     elif isinstance(elem_type, torch.StringType):
                         return Argument.create(as_strings=[])
