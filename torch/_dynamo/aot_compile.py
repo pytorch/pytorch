@@ -604,9 +604,7 @@ class AOTCompiledFunction:
             # rooted at one resolves there and neither half of the warning the
             # fallback path logs applies to it.
             aliases = set(self._artifacts.runtime_env.import_sources)
-            self._has_global_guards = bool(
-                recorded_globals - aliases - output_graph.constant_result_names
-            )
+            self._has_global_guards = bool(recorded_globals - aliases)
             if guard_scope is not None:
                 # A live scope: a name it lacks must fail the guard rather than
                 # fall back to the value serialized with the artifact.
@@ -668,7 +666,7 @@ class AOTCompiledFunction:
     def _seed_guard_scope(
         self, guard_scope: dict[str, Any], guards_state: "GuardsState"
     ) -> None:
-        # Dynamo mints constant-result names, __import_* aliases, a builtins key and the
+        # Dynamo mints __import_* aliases, a __builtins_dict___N key and the
         # ___unnamed_scope_<id>_c<n> key of an inlined frame's globals into the
         # TRACING process's globals and roots guards at them; a process that only
         # loads never traced. Each name is gated on the artifact showing a kept
@@ -739,8 +737,6 @@ class AOTCompiledFunction:
                         f"{where}['__builtins__'] must be a dict or a module, got "
                         f"{type(bound).__name__}"
                     )
-        for name in output_graph.constant_result_names:
-            guard_scope.setdefault(name, output_graph.global_scope[name])
         # No disown for an alias: import_source and _Installation.bind
         # bind one by plain dict assignment, and only install_global_unsafe
         # creates a CleanupHook, never for an alias.
@@ -1569,13 +1565,13 @@ class AOTCompiledModel:
     the one-shot is spent only after the warning is out. One leaf keeps an
     interrupt from reaching dispatch at all, and every artifact's tree holds
     it:
-    ``LAMBDA_GUARD::check_nopybind`` (``guards.cpp:1918-1928``) clears whatever
-    its lambda raised, of whatever type, and answers false, so an interrupt
-    raised under a kept lambda guard is read as an ordinary mismatch and
-    ``check_verbose`` quotes its text as the guard's (``:1930-1936``) -- a
-    pre-existing C++ gap this Python-only stack leaves in place, beside the
-    dead ``result == -1`` branch in ``DICT_CONTAINS`` and ``SET_CONTAINS``
-    (``guards.cpp:2476``, ``:2507``), the leaves a ``DICT_NOT_CONTAINS`` or
+    ``LAMBDA_GUARD::check_nopybind`` in ``guards.cpp`` clears whatever its
+    lambda raised, of whatever type, and answers false, so an interrupt raised
+    under a kept lambda guard is read as an ordinary mismatch and
+    ``LAMBDA_GUARD::check_verbose_nopybind`` quotes its text as the guard's --
+    a pre-existing C++ gap this Python-only stack leaves in place, beside the
+    dead ``result == -1`` branch in ``DICT_CONTAINS::check_nopybind`` and
+    ``SET_CONTAINS::check_nopybind``, the leaves a ``DICT_NOT_CONTAINS`` or
     ``SET_NOT_CONTAINS`` guard installs.
 
     When no result matches -- or every result that opted out is withheld by a
