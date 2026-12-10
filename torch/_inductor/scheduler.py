@@ -6949,7 +6949,7 @@ class Scheduler:
                 OrderedSet(V.graph.get_output_names()),
             )
 
-        if config.combo_kernels:
+        if config.combo_kernels and not config.no_fusion:
             with dynamo_timed(
                 "Scheduler.create_combo_kernel_nodes",
                 log_pt2_compile_event=True,
@@ -7306,6 +7306,8 @@ class Scheduler:
             raise NotImplementedError(node)
 
     def create_foreach_nodes(self) -> None:
+        if config.no_fusion:
+            return
         removed_node_names: OrderedSet[str] = OrderedSet()
         fe_nodes = []
         kept_node_names = self.name_to_fused_node.keys()
@@ -11624,6 +11626,8 @@ class Scheduler:
         Speculative loop mutations (reordering, reindexing) are automatically
         rolled back if the fusion decision ultimately fails.
         """
+        if config.no_fusion:
+            return False
         memory_state = self._fusion_memory_state
         is_nested_fusion = False
         if memory_state is not None:

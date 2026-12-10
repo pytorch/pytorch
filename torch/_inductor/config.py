@@ -1284,6 +1284,14 @@ max_epilogue_benchmarked_choices: int = Config(
 # how many nodes to allow into a single fusion
 max_fusion_size = 64
 
+# Disable fusion entirely: every lowered pointwise or reduction result that
+# would otherwise be inlined into its consumers is realized into its own
+# buffer during lowering, and the scheduler fuses nothing (vertical,
+# horizontal, template prologue/epilogue, foreach or combo kernels), so each
+# ATen-level op becomes its own kernel. Template kernels still run, unfused.
+# Intended for debugging and for measuring the benefit of fusion.
+no_fusion: bool = os.environ.get("TORCHINDUCTOR_NO_FUSION") == "1"
+
 # Minimum overlap ratio to consider fusion beneficial when inputs are shared by no indices overlapped.
 # Valid range: [0, 1]. Default to not fusion.
 min_overlap_ratio = 1.1
