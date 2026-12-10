@@ -315,6 +315,8 @@ ops_consuming_unbacked_scalars: frozenset[Callable[..., Any]] = frozenset(
         torch._foreach_mul_,
         torch._foreach_div,
         torch._foreach_div_,
+        torch._foreach_clamp,
+        torch._foreach_clamp_,
         torch._foreach_clamp_max,
         torch._foreach_clamp_max_,
         torch._foreach_clamp_min,
