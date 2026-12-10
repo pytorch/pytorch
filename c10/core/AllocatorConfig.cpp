@@ -17,17 +17,81 @@ constexpr uint64_t kRoundUpPowerOfTwoStart = 1ull * kMB; // 1MB
 constexpr uint64_t kRoundUpPowerOfTwoEnd = 64ull * 1024 * kMB; // 64GB
 } // anonymous namespace
 
+std::vector<ConfigEntry> parseConfigEntries(const std::string& env) {
+  ConfigTokenizer tokenizer(env);
+  const auto is_separator = [&tokenizer](size_t i) {
+    const auto& token = tokenizer[i];
+    return token == "," || token == ":" || token == "[" || token == "]";
+  };
+  std::vector<ConfigEntry> entries;
+  for (size_t i = 0; i < tokenizer.size(); ++i) {
+    ConfigEntry& entry = entries.emplace_back();
+    entry.key = tokenizer[i];
+    i += 2;
+    TORCH_CHECK_VALUE(
+        i < tokenizer.size() && (tokenizer[i] == "[" || !is_separator(i)),
+        "Expected a value for allocator option '",
+        entry.key,
+        "'");
+    if (tokenizer[i] != "[") {
+      entry.value = tokenizer[i];
+    } else {
+      auto& items = entry.items.emplace();
+      for (++i; i < tokenizer.size() && tokenizer[i] != "]"; ++i) {
+        TORCH_CHECK_VALUE(
+            !is_separator(i),
+            "Expected a list item for allocator option '",
+            entry.key,
+            "' but got '",
+            tokenizer[i],
+            "'");
+        auto& item = items.emplace_back(tokenizer[i], "");
+        if (i + 2 < tokenizer.size() && tokenizer[i + 1] == ":" &&
+            !is_separator(i + 2)) {
+          item.second = tokenizer[i + 2];
+          i += 2;
+        }
+        if (i + 1 < tokenizer.size() && tokenizer[i + 1] == ",") {
+          ++i;
+        }
+      }
+      TORCH_CHECK_VALUE(
+          i < tokenizer.size(),
+          "Expected ']' to close the list for allocator option '",
+          entry.key,
+          "'");
+    }
+    if (i + 1 < tokenizer.size()) {
+      ++i; // ','
+    }
+  }
+  return entries;
+}
+
+const std::unordered_map<std::string, AcceleratorAllocatorConfig::EntryParser>&
+AcceleratorAllocatorConfig::entryParsers() {
+  using Self = AcceleratorAllocatorConfig;
+  static const std::unordered_map<std::string, EntryParser> parsers{
+      {"large_segment_size_mb", &Self::parseLargeSegmentSize},
+      {"max_split_size_mb", &Self::parseMaxSplitSize},
+      {"max_non_split_rounding_mb", &Self::parseMaxNonSplitRoundingSize},
+      {"garbage_collection_threshold", &Self::parseGarbageCollectionThreshold},
+      {"roundup_power2_divisions", &Self::parseRoundUpPower2Divisions},
+      {"expandable_segments", &Self::parseExpandableSegments},
+      {"pinned_use_background_threads", &Self::parsePinnedUseBackgroundThreads},
+      {"pinned_max_round_threshold_mb", &Self::parsePinnedMaxRoundThreshold},
+      {"pinned_max_cached_size_mb", &Self::parsePinnedMaxCachedSize}};
+  return parsers;
+}
+
 std::unordered_set<std::string>& AcceleratorAllocatorConfig::getMutableKeys() {
-  static std::unordered_set<std::string> keys{
-      "large_segment_size_mb",
-      "max_split_size_mb",
-      "max_non_split_rounding_mb",
-      "garbage_collection_threshold",
-      "roundup_power2_divisions",
-      "expandable_segments",
-      "pinned_use_background_threads",
-      "pinned_max_round_threshold_mb",
-      "pinned_max_cached_size_mb"};
+  static std::unordered_set<std::string> keys = [] {
+    std::unordered_set<std::string> keys;
+    for (const auto& [key, parser] : entryParsers()) {
+      keys.insert(key);
+    }
+    return keys;
+  }();
   return keys;
 }
 
@@ -86,16 +150,13 @@ size_t AcceleratorAllocatorConfig::roundup_power2_divisions(size_t size) {
   return instance().roundup_power2_divisions_[index];
 }
 
-size_t AcceleratorAllocatorConfig::parseLargeSegmentSize(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-
+void AcceleratorAllocatorConfig::parseLargeSegmentSize(
+    const ConfigEntry& entry) {
   constexpr size_t min_allowed_segment_size_mb = kMinLargeAlloc / kMB;
   constexpr size_t max_allowed_segment_size_mb =
       std::numeric_limits<size_t>::max() / kMB;
 
-  size_t val_env = tokenizer.toSizeT(++i);
+  size_t val_env = entry.toSizeT();
   TORCH_CHECK_VALUE(
       val_env > min_allowed_segment_size_mb,
       "CachingAllocator option large_segment_size_mb must be > ",
@@ -103,79 +164,64 @@ size_t AcceleratorAllocatorConfig::parseLargeSegmentSize(
       " MB");
   val_env = std::min(val_env, max_allowed_segment_size_mb);
   large_segment_size_ = val_env * kMB;
-
-  return i;
 }
 
-size_t AcceleratorAllocatorConfig::parseMaxSplitSize(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
+void AcceleratorAllocatorConfig::parseMaxSplitSize(const ConfigEntry& entry) {
   size_t min_allowed_split_size_mb = large_segment_size_ / kMB;
   constexpr size_t max_allowed_split_size_mb =
       std::numeric_limits<size_t>::max() / kMB;
 
-  size_t val_env = tokenizer.toSizeT(++i);
+  size_t val_env = entry.toSizeT();
   TORCH_CHECK_VALUE(
       val_env >= min_allowed_split_size_mb,
       "CachingAllocator option max_split_size_mb too small, must be >= ",
       min_allowed_split_size_mb);
   val_env = std::min(val_env, max_allowed_split_size_mb);
   max_split_size_ = val_env * kMB;
-
-  return i;
 }
 
-size_t AcceleratorAllocatorConfig::parseMaxNonSplitRoundingSize(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
+void AcceleratorAllocatorConfig::parseMaxNonSplitRoundingSize(
+    const ConfigEntry& entry) {
   size_t min_allowed_split_size_mb = large_segment_size_ / kMB;
   constexpr size_t max_allowed_split_size_mb =
       std::numeric_limits<size_t>::max() / kMB;
 
-  size_t val_env = tokenizer.toSizeT(++i);
+  size_t val_env = entry.toSizeT();
   TORCH_CHECK_VALUE(
       val_env >= min_allowed_split_size_mb,
       "CachingAllocator option max_non_split_rounding_mb too small, must be >= ",
       min_allowed_split_size_mb);
   val_env = std::min(val_env, max_allowed_split_size_mb);
   max_non_split_rounding_size_ = val_env * kMB;
-
-  return i;
 }
 
-size_t AcceleratorAllocatorConfig::parseGarbageCollectionThreshold(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  double val_env = tokenizer.toDouble(++i);
+void AcceleratorAllocatorConfig::parseGarbageCollectionThreshold(
+    const ConfigEntry& entry) {
+  double val_env = entry.toDouble();
   TORCH_CHECK_VALUE(
       val_env > 0 && val_env < 1.0,
       "garbage_collect_threshold is invalid, set it in (0.0, 1.0)");
   garbage_collection_threshold_ = val_env;
-
-  return i;
 }
 
-size_t AcceleratorAllocatorConfig::parseRoundUpPower2Divisions(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
+void AcceleratorAllocatorConfig::parseRoundUpPower2Divisions(
+    const ConfigEntry& entry) {
   bool first_value = true;
 
-  if (tokenizer[++i] == "[") {
+  if (entry.items) {
     size_t last_index = 0;
-    // NOLINTNEXTLINE(bugprone-inc-dec-in-conditions)
-    while (++i < tokenizer.size() && tokenizer[i] != "]") {
-      size_t value_index = i;
-      tokenizer.checkToken(++i, ":");
-      size_t value = tokenizer.toSizeT(++i);
+    for (const auto& [boundary_str, value_str] : *entry.items) {
+      TORCH_CHECK_VALUE(
+          !value_str.empty(),
+          "For roundups, expected <boundary>:<divisions> list items but got '",
+          boundary_str,
+          "'");
+      size_t value = std::stoull(value_str);
       TORCH_CHECK_VALUE(
           value == 0 || std::has_single_bit(value),
           "For roundups, the divisions has to be power of 2 or 0 to disable roundup ");
 
-      if (tokenizer[value_index] == ">") {
+      if (boundary_str == ">") {
         std::fill(
             std::next(
                 roundup_power2_divisions_.begin(),
@@ -184,7 +230,7 @@ size_t AcceleratorAllocatorConfig::parseRoundUpPower2Divisions(
             roundup_power2_divisions_.end(),
             value);
       } else {
-        size_t boundary = tokenizer.toSizeT(value_index);
+        size_t boundary = std::stoull(boundary_str);
         TORCH_CHECK_VALUE(
             std::has_single_bit(boundary),
             "For roundups, the intervals have to be power of 2 ");
@@ -205,16 +251,9 @@ size_t AcceleratorAllocatorConfig::parseRoundUpPower2Divisions(
         roundup_power2_divisions_[index] = value;
         last_index = index;
       }
-
-      if (tokenizer[i + 1] != "]") {
-        tokenizer.checkToken(++i, ",");
-      }
     }
-    TORCH_INTERNAL_ASSERT(
-        i < tokenizer.size(),
-        "Expected closing bracket ']' in ConfigTokenizer but reached end of config");
   } else { // Keep this for backwards compatibility
-    size_t value = tokenizer.toSizeT(i);
+    size_t value = entry.toSizeT();
     TORCH_CHECK_VALUE(
         std::has_single_bit(value),
         "For roundups, the divisions has to be power of 2 ");
@@ -223,48 +262,39 @@ size_t AcceleratorAllocatorConfig::parseRoundUpPower2Divisions(
         roundup_power2_divisions_.end(),
         value);
   }
-  return i;
 }
 
-size_t AcceleratorAllocatorConfig::parseExpandableSegments(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  use_expandable_segments_ = tokenizer.toBool(++i);
-
-  return i;
+void AcceleratorAllocatorConfig::parseExpandableSegments(
+    const ConfigEntry& entry) {
+  use_expandable_segments_ = entry.toBool();
 }
 
-size_t AcceleratorAllocatorConfig::parsePinnedUseBackgroundThreads(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
-  pinned_use_background_threads_ = tokenizer.toBool(++i);
-
-  return i;
+void AcceleratorAllocatorConfig::parsePinnedUseBackgroundThreads(
+    const ConfigEntry& entry) {
+  pinned_use_background_threads_ = entry.toBool();
 }
 
-size_t AcceleratorAllocatorConfig::parsePinnedMaxRoundThreshold(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
+void AcceleratorAllocatorConfig::parsePinnedMaxRoundThreshold(
+    const ConfigEntry& entry) {
   constexpr size_t max_allowed_mb = std::numeric_limits<size_t>::max() / kMB;
-  size_t val = std::min(tokenizer.toSizeT(++i), max_allowed_mb);
+  size_t val = std::min(entry.toSizeT(), max_allowed_mb);
   pinned_max_round_threshold_ = val * kMB;
-  return i;
 }
 
-size_t AcceleratorAllocatorConfig::parsePinnedMaxCachedSize(
-    const ConfigTokenizer& tokenizer,
-    size_t i) {
-  tokenizer.checkToken(++i, ":");
+void AcceleratorAllocatorConfig::parsePinnedMaxCachedSize(
+    const ConfigEntry& entry) {
   constexpr size_t max_allowed_mb = std::numeric_limits<size_t>::max() / kMB;
-  size_t val = std::min(tokenizer.toSizeT(++i), max_allowed_mb);
+  size_t val = std::min(entry.toSizeT(), max_allowed_mb);
   pinned_max_cached_size_ = val * kMB;
-  return i;
 }
 
 void AcceleratorAllocatorConfig::parseArgs(const std::string& env) {
+  parseArgs(parseConfigEntries(env), env);
+}
+
+void AcceleratorAllocatorConfig::parseArgs(
+    const std::vector<ConfigEntry>& entries,
+    const std::string& settings) {
   // The following option will be reset to its default value if not explicitly
   // set each time.
   max_split_size_ = std::numeric_limits<size_t>::max();
@@ -273,59 +303,38 @@ void AcceleratorAllocatorConfig::parseArgs(const std::string& env) {
 
   {
     std::lock_guard<std::mutex> lock(last_allocator_settings_mutex_);
-    last_allocator_settings_ = env;
+    last_allocator_settings_ = settings;
   }
 
-  ConfigTokenizer tokenizer(env);
+  const auto& parsers = entryParsers();
 
   // large_segment_size_mb should be read first because
   // max_non_split_rounding_size_ must be >= large_segment_size_.
-  for (size_t i = 0; i < tokenizer.size(); ++i) {
-    const auto& key = tokenizer[i];
-    if (key == "large_segment_size_mb") {
-      i = parseLargeSegmentSize(tokenizer, i);
+  for (const auto& entry : entries) {
+    if (entry.key == "large_segment_size_mb") {
+      parseLargeSegmentSize(entry);
     }
   }
   max_non_split_rounding_size_ = large_segment_size_.load();
 
   bool max_round_threshold_set{false}, max_cached_size_set{false};
-  for (size_t i = 0; i < tokenizer.size(); i++) {
-    const auto& key = tokenizer[i];
+  for (const auto& entry : entries) {
+    const auto& key = entry.key;
+    max_round_threshold_set |= key == "pinned_max_round_threshold_mb";
+    max_cached_size_set |= key == "pinned_max_cached_size_mb";
     if (key == "large_segment_size_mb") {
-      i = tokenizer.skipKey(i); // handled previously
-    } else if (key == "max_split_size_mb") {
-      i = parseMaxSplitSize(tokenizer, i);
-    } else if (key == "max_non_split_rounding_mb") {
-      i = parseMaxNonSplitRoundingSize(tokenizer, i);
-    } else if (key == "garbage_collection_threshold") {
-      i = parseGarbageCollectionThreshold(tokenizer, i);
-    } else if (key == "roundup_power2_divisions") {
-      i = parseRoundUpPower2Divisions(tokenizer, i);
-    } else if (key == "expandable_segments") {
-      i = parseExpandableSegments(tokenizer, i);
-    } else if (key == "pinned_use_background_threads") {
-      i = parsePinnedUseBackgroundThreads(tokenizer, i);
-    } else if (key == "pinned_max_round_threshold_mb") {
-      i = parsePinnedMaxRoundThreshold(tokenizer, i);
-      max_round_threshold_set = true;
-    } else if (key == "pinned_max_cached_size_mb") {
-      i = parsePinnedMaxCachedSize(tokenizer, i);
-      max_cached_size_set = true;
-    } else {
+      continue; // handled previously
+    }
+    if (auto it = parsers.find(key); it != parsers.end()) {
+      (this->*it->second)(entry);
+    } else if (getConfigParserHook()) {
       // If a device-specific configuration parser hook is registered, it will
       // check if the key is unrecognized.
-      if (getConfigParserHook()) {
-        TORCH_CHECK_VALUE(
-            getKeys().find(key) != getKeys().end(),
-            "Unrecognized key '",
-            key,
-            "' in Accelerator allocator config.");
-      }
-      i = tokenizer.skipKey(i);
-    }
-
-    if (i + 1 < tokenizer.size()) {
-      tokenizer.checkToken(++i, ",");
+      TORCH_CHECK_VALUE(
+          getKeys().find(key) != getKeys().end(),
+          "Unrecognized key '",
+          key,
+          "' in Accelerator allocator config.");
     }
   }
 
