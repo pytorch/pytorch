@@ -1124,6 +1124,24 @@ static variable_list call_function(
       });
   CheckpointValidGuard cpvguard(graph_task);
   auto& fn = *func;
+  // A forward override can strengthen the backward caller's policy for this
+  // node, but never weaken it. See Note [Scoped deterministic algorithms].
+  const auto node_override = fn.deterministic_algorithms_override();
+  const auto previous_override = at::getDeterministicAlgorithmsOverride();
+  if (node_override) {
+    const auto& ctx = at::globalContext();
+    at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+        node_override,
+        at::DeterministicAlgorithmsSetting{
+            ctx.deterministicAlgorithms(),
+            ctx.deterministicAlgorithmsWarnOnly()}));
+  }
+  auto restore_override =
+      c10::make_scope_exit([&node_override, &previous_override]() {
+        if (node_override) {
+          at::setDeterministicAlgorithmsOverride(previous_override);
+        }
+      });
   auto inputs =
       call_tensor_pre_hooks(fn, InputBuffer::variables(std::move(inputBuffer)));
   inputs = call_pre_hooks(fn, std::move(inputs));

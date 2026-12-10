@@ -8,7 +8,10 @@ configuration lives in the sibling `build_env_setup.py`; both scripts run
 independently and hand env back to a parent bash wrapper via --env-out.
 
 Environment variables:
-    SKIP_SETUP_CLEAN - skip `spin clean` when set (build/ shared across Pythons)
+    SKIP_SETUP_CLEAN  - skip `spin clean` when set (build/ shared across Pythons)
+    BUILD_DEPS_PREFIX - where MKL and libuv go (default: the running Python's
+                        prefix). build_all.sh points it at one directory for
+                        every Python on the runner; later Pythons reuse it.
 """
 
 import argparse
@@ -37,11 +40,6 @@ PYTORCH_ROOT = _HERE.parents[2]
 PIP_PACKAGES: list[str] = [
     "cmake",
     "pyyaml",
-    # Keep in sync with .ci/docker/common/install_mkl.sh, .ci/docker/requirements-ci.txt
-    # and .ci/pytorch/win-test-helpers/build_pytorch.bat (2026.2 has the LAPACK
-    # DLASD2 fix, #202596).
-    "mkl-include==2026.2.0",
-    "mkl-static==2026.2.0",
     "boto3",
     "requests",
     "ninja",
@@ -50,6 +48,13 @@ PIP_PACKAGES: list[str] = [
     "scikit-build-core==1.1.2",
     "spin==0.17",
 ]
+
+
+# Installed into BUILD_DEPS_PREFIX, whose Library/ CMake searches (see
+# build_env_setup.py). Keep in sync with .ci/docker/common/install_mkl.sh,
+# .ci/docker/requirements-ci.txt and .ci/pytorch/win-test-helpers/build_pytorch.bat
+# (2026.2 has the LAPACK DLASD2 fix, #202596).
+MKL_PIP_PACKAGES: list[str] = ["mkl-include==2026.2.0", "mkl-static==2026.2.0"]
 
 
 # XPU wheels pin the oneAPI 2026.1 runtime, whose SYCL needs the UR loader of
@@ -61,7 +66,7 @@ LIBUV_URL = "https://s3.amazonaws.com/ossci-windows/libuv-1.40.0-h8ffe710_0.tar.
 
 
 def install_libuv(workdir: Path, python_prefix: Path) -> Path:
-    """Curl + 7z + tar extract libuv into the running Python's prefix.
+    """Curl + 7z + tar extract libuv into python_prefix.
 
     Mirrors setup_build.bat lines 24-28. Returns libuv_ROOT.
     """
@@ -101,15 +106,32 @@ def main() -> None:
     # -- pass them anyway so a pin without a cp315 wheel stays guarded.
     build_flags = preinstall_cp315_build_deps()
     install_numpy(*build_flags)
-    xpu_packages = XPU_PIP_PACKAGES if os.environ.get("GPU_ARCH_TYPE") == "xpu" else []
-    pip_install("-q", *build_flags, *PIP_PACKAGES, *xpu_packages)
+    pip_install("-q", *build_flags, *PIP_PACKAGES)
 
-    if not os.environ.get("SKIP_SETUP_CLEAN"):
+    # MKL and libuv are Python-independent, and CMake adds their include dirs
+    # with a global include_directories, so a per-Python path would change every
+    # compile command and make ninja rebuild everything for each later Python.
+    later_python = bool(os.environ.get("SKIP_SETUP_CLEAN"))
+    deps_prefix = Path(os.environ.get("BUILD_DEPS_PREFIX") or sys.prefix)
+    xpu_packages = XPU_PIP_PACKAGES if os.environ.get("GPU_ARCH_TYPE") == "xpu" else []
+    deps_packages = [*MKL_PIP_PACKAGES, *xpu_packages]
+    if deps_prefix == Path(sys.prefix):
+        pip_install("-q", *build_flags, *deps_packages)
+    elif not later_python:
+        # --ignore-installed: otherwise pip skips anything already in the venv.
+        prefix_args = ["--ignore-installed", "--prefix", str(deps_prefix)]
+        pip_install("-q", *prefix_args, *deps_packages)
+
+    if not later_python:
         subprocess.run(
             [sys.executable, "-m", "spin", "clean"], cwd=PYTORCH_ROOT, check=True
         )
 
-    libuv_root = install_libuv(WIN_CI_DIR, Path(sys.prefix))
+    if later_python and (deps_prefix / "Library" / "include" / "uv.h").is_file():
+        libuv_root = deps_prefix / "Library"
+        print(f"Reusing libuv at {libuv_root}")
+    else:
+        libuv_root = install_libuv(WIN_CI_DIR, deps_prefix)
 
     write_env_exports({"libuv_ROOT": str(libuv_root)}, args.env_out)
     print(f"libuv_ROOT={libuv_root}")

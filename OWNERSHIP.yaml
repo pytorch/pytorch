@@ -826,8 +826,8 @@ ownership:
       - /third_party/fbgemm
       - /third_party/flash-attention
       - /third_party/gemmlowp/
-      - /third_party/ideep
       - /third_party/kleidiai
+      - /third_party/oneDNN
       - /third_party/pthreadpool
       - /third_party/xnnpack.buck.bzl
       - /third_party/xnnpack_buck_shim.bzl
@@ -1556,6 +1556,7 @@ ownership:
       - /test/test_datapipe.py
       - /test/test_decomp.py
       - /test/test_determination.py
+      - /test/test_deterministic_policy.py
       - /test/test_dispatch.py
       - /test/test_dlpack.py
       - /test/test_dynamic_shapes.py
@@ -1724,6 +1725,7 @@ ownership:
       - /test/cpython/
       - /test/distributions/
       - /test/nn/
+      - /test/test_cudnn_sdpa.py
       - /test/test_modules.py
       - /test/test_nn.py
       - /test/test_numpy_interop.py

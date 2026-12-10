@@ -59,6 +59,7 @@
 
 TORCH_SDT_DEFINE_SEMAPHORE(malloc)
 TORCH_SDT_DEFINE_SEMAPHORE(free)
+TORCH_SDT_DEFINE_SEMAPHORE(gpu_reserved_memory_increase)
 
 // add these definitions so that we can compile with CUDA < 12.3
 // borrowed from
@@ -1937,6 +1938,14 @@ class DeviceCachingAllocator {
         is_expandable_segments_active);
     params.stat_types = get_stat_types_for_pool(pool);
 
+#if TORCH_HAVE_SDT
+    // `allocated` is cumulative, so its delta is the memory newly reserved by
+    // this call even if the retry path below releases cached blocks.
+    const auto& reserved_stat =
+        stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)];
+    const int64_t reserved_before = reserved_stat.allocated;
+#endif
+
     // First, try to get a block from the existing pool.
     bool block_found =
         // Search pool
@@ -2205,6 +2214,22 @@ class DeviceCachingAllocator {
         params.block, params.size(), params.is_expandable_segments_active);
     Block* block = alloc_found_block(
         params, orig_size, std::move(context), split_remainder);
+#if TORCH_HAVE_SDT
+    if (TORCH_SDT_IS_ENABLED(gpu_reserved_memory_increase)) {
+      const int64_t reserved_increase =
+          reserved_stat.allocated - reserved_before;
+      if (reserved_increase > 0) {
+        TORCH_SDT_WITH_SEMAPHORE(
+            gpu_reserved_memory_increase,
+            block->ptr,
+            device_id,
+            orig_size,
+            size,
+            reserved_increase,
+            reinterpret_cast<uintptr_t>(stream));
+      }
+    }
+#endif
     if (has_active_captures) {
       capture_tracker_.recordAllocation(block, allocation_context);
     }
@@ -2771,7 +2796,7 @@ class DeviceCachingAllocator {
       }
       offset = static_cast<const char*>(block->ptr) -
           static_cast<const char*>(base_block->ptr);
-      cudaIpcMemHandle_t handle;
+      cudaIpcMemHandle_t handle{};
       C10_CUDA_CHECK(cudaIpcGetMemHandle(&handle, base_block->ptr));
       ss.write(reinterpret_cast<const char*>(&handle), CUDA_IPC_HANDLE_SIZE);
     } else {
@@ -5434,6 +5459,13 @@ class NativeCachingAllocator : public CUDAAllocator {
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
   }
 
+  bool mappedBySelf(const void* ptr) {
+    Block* block = get_allocated_block(ptr);
+    return block != nullptr &&
+        !(block->pool->owner_PrivatePool &&
+          block->pool->owner_PrivatePool->allocator());
+  }
+
   ShareableHandle shareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     if (!block) {
@@ -5956,6 +5988,10 @@ void local_raw_delete(void* ptr) {
 }
 
 } // namespace Native
+
+bool isMappedByNativeAllocator(const void* ptr) {
+  return Native::allocator.mappedBySelf(ptr);
+}
 
 } // namespace cuda::CUDACachingAllocator
 
