@@ -1662,6 +1662,9 @@ class CachingAutotuner(KernelInterface):
         # Backend options are consumed by Triton out-of-band from the kernel
         # signature. They are intentionally *not* present in `constants`.
         options.update(compile_meta.get("backend_options", {}))
+        if self.device_props.type == "cpu":
+            if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
+                options["num_cpu_threads"] = num_cpu_threads
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
@@ -2652,6 +2655,12 @@ class CachingAutotuner(KernelInterface):
             else compiled.metadata["name"]
         )
         signature = compiled.src.signature
+        num_cpu_threads = (
+            compiled.metadata.num_cpu_threads
+            if hasattr(compiled.metadata, "num_cpu_threads")
+            else compiled.metadata["num_cpu_threads"]
+        )
+        num_cpu_threads = 1 if num_cpu_threads == 0 else num_cpu_threads
 
         CpuTritonKernelCache.set(
             key,
@@ -2659,6 +2668,7 @@ class CachingAutotuner(KernelInterface):
             launcher_bytes=launcher_bytes,
             kernel_symbol=kernel_symbol,
             signature=signature,
+            num_cpu_threads=num_cpu_threads,
         )
         self.cpu_kernel_saved = True
 
@@ -4046,6 +4056,8 @@ def hash_configs(configs: list[Config]):
             hasher.update(f"maxnreg={maxnreg}\n".encode())
         if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
             hasher.update(f"ctas_per_cga={ctas_per_cga}\n".encode())
+        if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
+            hasher.update(f"num_cpu_threads={num_cpu_threads}\n".encode())
         if extra_options := getattr(cfg, "extra_options", None):
             # Preserve existing hashes when no backend-specific options exist.
             hasher.update(
@@ -5842,6 +5854,7 @@ def _pop_config_kwargs(config: dict[str, Any]) -> dict[str, Any]:
         "maxnreg",
         "num_consumer_groups",
         "num_buffers_warp_spec",
+        "num_cpu_threads",
     ):
         val = config.pop(key, None)
         if val is not None:
@@ -5866,6 +5879,8 @@ def config_to_dict(config: Config) -> dict[str, Any]:
     # grids are looked up by comparing these dicts.
     if (ctas_per_cga := config_ctas_per_cga(config)) is not None:
         config_dict["ctas_per_cga"] = ctas_per_cga
+    if num_cpu_threads := getattr(config, "num_cpu_threads", None):
+        config_dict["num_cpu_threads"] = num_cpu_threads
     if HAS_WARP_SPEC:
         config_dict.update(
             {
