@@ -64,6 +64,15 @@ class _Registration:
         if not self.active:
             raise RuntimeError("memory has been unregistered")
 
+    def ensure_valid(self) -> None:
+        self.ensure_active()
+        if self.tensor.data_ptr() != self.address or (
+            self.tensor.numel() * self.tensor.element_size() != self.length
+        ):
+            raise RuntimeError(
+                "registered tensor was resized or its storage was replaced"
+            )
+
 
 @dataclass
 class _StorageRegistration:

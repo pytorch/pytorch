@@ -241,6 +241,31 @@ class _StreamTransfer(NamedTuple):
         await self.start(self.local, self.remote, timeout=self.timeout)
 
 
+class Batch:
+    """Opaque handle for a batch of reads or writes prepared for repeated submission.
+
+    Obtain an instance from :meth:`Transport.prepare_write_batch` or
+    :meth:`Transport.prepare_read_batch` and pass it to
+    :meth:`Transport.write_batch` / :meth:`Transport.write_batch_async` or
+    :meth:`Transport.read_batch` / :meth:`Transport.read_batch_async`.
+    At most one submission may be in flight per batch (after a wait timeout the
+    batch stays busy until its transfers settle), and a failed transfer
+    invalidates the batch (prepare a new batch after failure). Prepared
+    resources are managed by the backend and released automatically when the
+    batch is garbage collected, when a referenced local registration is
+    unregistered (after the caller waits for any in-flight submission), or when
+    the transport closes.
+    """
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        if cls is Batch:
+            raise TypeError(
+                "Batch cannot be instantiated directly; "
+                "use Transport.prepare_write_batch or Transport.prepare_read_batch"
+            )
+        return super().__new__(cls)
+
+
 class Transport(ABC):
     """Base class for one-sided tensor transports.
 
@@ -539,10 +564,11 @@ class Transport(ABC):
 
         Wait for locally submitted transfers using this registration first.
         Reused registrations share one lifetime: unregistering any handle
-        invalidates all aliases, existing views, and exported descriptors.
-        Register the tensor again and exchange fresh descriptors before reuse.
-        Repeating unregistration on the same handle is a no-op while open.
-        Backends without this operation raise ``NotImplementedError``.
+        invalidates all aliases, existing views, exported descriptors, and
+        prepared batches referencing it. Register the tensor again and exchange
+        fresh descriptors before reuse. Repeating unregistration on the same
+        handle is a no-op while open. Backends without this operation raise
+        ``NotImplementedError``.
         """
         raise NotImplementedError("transport does not support memory unregistration")
 
@@ -620,18 +646,23 @@ class Transport(ABC):
 
     def write_batch(
         self,
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]] | Batch,
         *,
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
         """Write each local view to its remote buffer or storage view as one batch.
 
+        ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
+        or a :class:`Batch` returned by :meth:`prepare_write_batch`.
         Backends with native batching may override ``write_batch``/``read_batch``
-        directly (for example, to return a single backend-specific ``Work``), or
-        override ``_submit_batch`` to reuse ``_BatchWork``. Overrides must
-        validate every pair before starting any, honor ``timeout``, and follow
-        the non-atomic batch contract on ``Transport``.
+        directly (for example, to return a single backend-specific ``Work``;
+        overrides receive ``Sequence | Batch`` and should reject unsupported
+        ``Batch`` handles with ``TypeError``), or override ``_submit_batch``
+        (and ``_submit_prepared_batch`` when supporting :class:`Batch`) to reuse
+        ``_BatchWork``. Overrides must validate every pair before starting any,
+        honor ``timeout``, and follow the non-atomic batch contract on
+        ``Transport``.
         """
         return self._transfer_batch(
             "WRITE", transfers, async_op=async_op, timeout=timeout
@@ -639,23 +670,61 @@ class Transport(ABC):
 
     def read_batch(
         self,
-        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer | StorageView]],
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer | StorageView]]
+        | Batch,
         *,
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
         """Read each remote buffer or storage view into its local view as one batch.
 
-        See ``write_batch`` for backend override requirements.
+        ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
+        or a :class:`Batch` returned by :meth:`prepare_read_batch`. See
+        ``write_batch`` for backend override requirements.
         """
         return self._transfer_batch(
             "READ", transfers, async_op=async_op, timeout=timeout
         )
 
+    def prepare_write_batch(
+        self,
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> Batch:
+        """Prepare a write batch for repeated submission when supported.
+
+        Validates every ``(local_view, remote_buffer)`` pair up front and
+        bounds preparation by ``timeout`` (``None`` uses the transport default).
+        At most one submission may be in flight per returned :class:`Batch`
+        (after a wait timeout it stays busy until its transfers settle), and a
+        failed transfer invalidates it. Raises ``NotImplementedError`` on
+        backends without prepared-batch support.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support prepared batches"
+        )
+
+    def prepare_read_batch(
+        self,
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> Batch:
+        """Prepare a read batch for repeated submission when supported.
+
+        See :meth:`prepare_write_batch` for validation, ``timeout``, and
+        lifetime semantics. Raises ``NotImplementedError`` on backends without
+        prepared-batch support.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support prepared batches"
+        )
+
     def _transfer_batch(
         self,
         operation: Literal["WRITE", "READ"],
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]] | Batch,
         *,
         async_op: bool,
         timeout: float | None,
@@ -667,13 +736,35 @@ class Transport(ABC):
         # settle before the error is reported, though some destinations may
         # already be written and a failed backend Work may still pin buffers.
         # Backends must not promise more, so callers behave the same on all of them.
-        works, dispatch_error = self._submit_batch(operation, list(transfers), deadline)
+        if isinstance(transfers, Batch):
+            works, dispatch_error = self._submit_prepared_batch(
+                operation, transfers, deadline
+            )
+        else:
+            works, dispatch_error = self._submit_batch(
+                operation, list(transfers), deadline
+            )
         remaining = _remaining(deadline)
         batch = _BatchWork(works, dispatch_error, timeout if async_op else remaining)
         if async_op:
             return batch
         batch.wait()
         return 0
+
+    def _submit_prepared_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        batch: Batch,
+        deadline: float | None,
+    ) -> tuple[list[Work], Exception | None]:
+        """Submit a backend-prepared :class:`Batch` before ``deadline``.
+
+        Implementations must reject foreign and wrong-operation batches with
+        ``TypeError``, enforce at most one submission in flight, re-validate
+        local registrations before posting, honor ``deadline``, and raise when
+        nothing was started.
+        """
+        raise TypeError("batch does not belong to this transport")
 
     def _submit_batch(
         self,
@@ -844,7 +935,7 @@ class Transport(ABC):
 
     async def write_batch_async(
         self,
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]] | Batch,
         *,
         timeout: float | None = None,
     ) -> None:
@@ -853,7 +944,8 @@ class Transport(ABC):
 
     async def read_batch_async(
         self,
-        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer | StorageView]],
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer | StorageView]]
+        | Batch,
         *,
         timeout: float | None = None,
     ) -> None:
@@ -863,7 +955,7 @@ class Transport(ABC):
     async def _transfer_batch_async(
         self,
         transfer_batch: Callable[..., int | Work],
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]] | Batch,
         timeout: float | None,
     ) -> None:
         _validate_timeout(timeout)
