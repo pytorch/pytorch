@@ -353,6 +353,130 @@ class TestCompileWorkerWithTimer(TestCompileWorker):
         return SubprocPool(size, quiesce=True)
 
 
+_FORK_AFTER_QUIESCE_PRELUDE = """
+import functools
+import gc
+import operator
+import os
+import select
+import threading
+import time
+
+from torch._inductor.compile_worker import subproc_pool
+from torch._inductor.compile_worker.subproc_pool import (
+    _recv_msg,
+    SubprocKind,
+    SubprocMain,
+    SubprocPickler,
+)
+
+pickler = SubprocPickler()
+jobs_r, jobs_w = os.pipe()
+res_r, res_w = os.pipe()
+results = os.fdopen(res_r, "rb")
+main = SubprocMain(
+    pickler, SubprocKind.FORK, 2, os.fdopen(jobs_r, "rb"), os.fdopen(res_w, "wb")
+)
+
+
+def submit(job_id, fn, *args):
+    main.submit(job_id, pickler.dumps(functools.partial(fn, *args)))
+
+
+def recv(timeout):
+    # Time out instead of hanging if the job is lost.
+    if not select.select([results], [], [], timeout)[0]:
+        return None
+    _, job_id, data = _recv_msg(results)
+    return job_id, pickler.loads(data)
+
+
+def close(*old_pools):
+    main.running = False
+    main._shutdown_pool(terminate_workers=True)
+    for pool in old_pools:
+        subproc_pool._terminate_process_pool(pool)
+    for f in (results, main.read_pipe, main.write_pipe):
+        f.close()
+    os.close(jobs_w)
+"""
+
+
+class TestSubprocMainForkAfterQuiesce(TestCase):
+    # https://github.com/pytorch/pytorch/issues/200848: the pool started after a
+    # quiesce must not fork while the old pool's manager thread holds its lock.
+    # Each case forks real workers, so it runs in a child process with a timeout.
+    hw_classification = HardwareClassification.GENERIC
+
+    def _run(self, body: str, expect: str) -> None:
+        code = _FORK_AFTER_QUIESCE_PRELUDE + textwrap.dedent(body)
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            lambda msg: f"{msg}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertIn(expect, result.stdout)
+
+    @skipIfWindows(msg="fork only")
+    def test_job_after_quiesce_completes_while_old_pool_holds_its_lock(self):
+        self._run(
+            """
+            try:
+                # Quiesce while a job runs, so that the pool's manager thread is
+                # still alive, and hold the pool's _shutdown_lock across the next
+                # fork, as that thread does while it joins the old workers.
+                submit(0, time.sleep, 1)
+                lock = main.pool._shutdown_lock
+                main._quiesce()
+                held = threading.Event()
+
+                def hold_lock():
+                    with lock:
+                        held.set()
+                        time.sleep(3)
+
+                threading.Thread(target=hold_lock, daemon=True).start()
+                assert held.wait(5)
+                assert recv(30) == (0, None)
+                # Job 0's future keeps the old executor alive until a GC; collect
+                # it so that the workers forked next free the executor as they start.
+                gc.collect()
+                submit(1, operator.add, 2, 2)
+                assert recv(20) == (1, 4), "the job after the quiesce never returned"
+                print("job after quiesce completed")
+            finally:
+                close()
+            """,
+            "job after quiesce completed",
+        )
+
+    @skipIfWindows(msg="fork only")
+    def test_job_after_quiesce_completes_while_old_pool_still_runs(self):
+        self._run(
+            """
+            subproc_pool._QUIESCED_POOL_JOIN_TIMEOUT_SECONDS = 1.0
+            old = None
+            try:
+                # A job that outlives the join timeout keeps the quiesced pool's
+                # manager thread alive; the next job must start a pool anyway.
+                submit(0, time.sleep, 60)
+                old = main.pool
+                main._quiesce()
+                start = time.monotonic()
+                submit(1, operator.add, 2, 2)
+                assert recv(20) == (1, 4), "the job after the quiesce never returned"
+                assert time.monotonic() - start < 15
+                print("job after a busy quiesced pool completed")
+            finally:
+                close(*[p for p in (old,) if p is not None])
+            """,
+            "job after a busy quiesced pool completed",
+        )
+
+
 class TestSubprocPoolCallbackSafety(TestCase):
     hw_classification = HardwareClassification.GENERIC
 

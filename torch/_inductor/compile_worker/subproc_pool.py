@@ -99,6 +99,9 @@ _SIDECAR_HEALTH_POLL_SECONDS = 2.0
 # C/GIL section won't honor SIGTERM, and an unbounded wait for it would stall the
 # whole shutdown.
 _WORKER_TERMINATE_GRACE_SECONDS = 10.0
+# How long _start_pool waits for a quiesced pool to drain before forking anyway
+# (see SubprocMain._shutdown_pool).
+_QUIESCED_POOL_JOIN_TIMEOUT_SECONDS = 10.0
 
 _BROKEN_POOL_MAX_SUBMIT_ATTEMPTS = 3
 
@@ -653,6 +656,8 @@ class SubprocMain:
         self.nprocs = nprocs
         self.pool: ProcessPoolExecutor | None = None
         self.pool_finalizer: Any | None = None
+        # Manager threads of quiesced pools; _start_pool joins them before forking.
+        self._quiesced_manager_threads: list[threading.Thread] = []
         self.running = True
         # job_id -> monotonic submit time; scanned by the watchdog thread.
         self._inflight: dict[int, float] = {}
@@ -708,12 +713,23 @@ class SubprocMain:
             # interpreter finalization wait for running compiler workers.
             _terminate_process_pool(pool)
         else:
+            # shutdown() forgets the pool's executor manager thread, so keep it
+            # for _start_pool to join before it forks. On CPython 3.10, 3.11,
+            # 3.12.0-3.12.7 and 3.13.0 (fixed by python/cpython#125451), a worker
+            # forked while that thread holds the pool's _shutdown_lock inherits
+            # the lock held and hangs on it, so its job never returns. See
+            # https://github.com/pytorch/pytorch/issues/200848. The join runs on
+            # every version: it is bounded and usually finds the thread done.
+            if (thread := getattr(pool, "_executor_manager_thread", None)) is not None:
+                self._quiesced_manager_threads.append(thread)
             pool.shutdown(wait=False)
 
     def submit(self, job_id: int, data: bytes) -> None:
         # Clock starts before _start_pool/_warm_process_pool, so the first job's
-        # reported elapsed intentionally includes cold pool creation and the fork
-        # of the workers -- that wait is real and worth surfacing.
+        # reported elapsed intentionally includes cold pool creation, the fork
+        # of the workers and, after a quiesce, the bounded wait for the old pool
+        # to drain -- that wait is real and worth surfacing. The watchdog reports
+        # the job as queued until the new pool starts.
         with self._inflight_lock:
             self._inflight[job_id] = time.monotonic()
         for _ in range(_BROKEN_POOL_MAX_SUBMIT_ATTEMPTS):
@@ -841,6 +857,22 @@ class SubprocMain:
     def _start_pool(self) -> None:
         if self.pool is not None:
             return
+
+        # Do not fork while a quiesced pool's manager thread runs (see
+        # _shutdown_pool). The thread exits once the old pool's last job is done.
+        # If a job is still running at the timeout (e.g. a wedged worker), fork
+        # anyway rather than stop reading commands: that thread holds the lock
+        # for long only while it joins the workers of a drained pool.
+        deadline = time.monotonic() + _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS
+        while self._quiesced_manager_threads:
+            thread = self._quiesced_manager_threads.pop()
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                log.warning(
+                    "A quiesced compile worker pool still has running jobs after "
+                    "%.0fs; starting the new pool anyway",
+                    _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS,
+                )
 
         # Recycle heartbeat slots before the new worker generation forks.
         watchdog.reset()
