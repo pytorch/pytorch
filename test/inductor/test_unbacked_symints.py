@@ -15,7 +15,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     preserves_device_selection,
@@ -56,6 +56,25 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
 
         torch.testing.assert_close(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    def test_var_mean_empty_reduction(self, device):
+        # The mean of zero elements is nan, whichever Welford codegen path runs.
+        def fn(mask, y):
+            x = torch.nonzero(mask).float().flatten() * y[:, None]
+            return (
+                *torch.var_mean(x, 1),
+                *torch.std_mean(x, 1, correction=0, keepdim=True),
+                *torch.var_mean(x),
+            )
+
+        y = torch.randn(4, device=device)
+        compiled = torch.compile(fn, fullgraph=True)
+        for numel in (0, 3):
+            mask = torch.zeros(16, device=device, dtype=torch.bool)
+            mask[:numel] = True
+            torch.testing.assert_close(compiled(mask, y), fn(mask, y), equal_nan=True)
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
@@ -589,7 +608,7 @@ class TestUnbackedSymints(InductorTestCase):
         lambda params: params["device"] == "cpu",
     )
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
-    @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdpfa(self, device):
         if device == "cpu":
@@ -619,7 +638,7 @@ class TestUnbackedSymints(InductorTestCase):
         lambda params: params["device"] == "cpu",
     )
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
-    @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdfpa_unbacked_strides(self, device):
         if device == "cpu":

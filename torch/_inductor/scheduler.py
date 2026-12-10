@@ -8977,8 +8977,11 @@ class Scheduler:
                             break
                         elif res and fusible_choice:
                             choice.precompile()
+                            # XPU's static launcher reports n_regs == 0 (Level Zero
+                            # cannot query a register count); _fuse_epilogue
+                            # already treats missing register info as "allow".
                             # pyrefly: ignore [missing-attribute]
-                            if not (res.launchers and choice.n_regs):
+                            if not res.launchers or choice.n_regs is None:
                                 raise AssertionError(
                                     "expected res.launchers and choice.n_regs to be set"
                                 )
@@ -14205,6 +14208,11 @@ class Scheduler:
                     previous_nodes_by_stream.pop(stream_key, None)
             else:
                 previous_nodes_by_stream.pop(stream_key, None)
+
+        if self.current_stream_idx is not None:
+            # Close the stream context inside the device guard, so the guard's
+            # finally: stays outermost.
+            self.generate_stream_ctx_exit()
 
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen
