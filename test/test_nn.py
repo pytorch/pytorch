@@ -10417,6 +10417,34 @@ class TestNNDeviceType(NNTestCase):
         t_out = F.interpolate(t_in, size=(2, 2), mode="bicubic", align_corners=False, antialias=True)
         self.assertEqual(expected_out, t_out)
 
+    @skipMPS
+    @parametrize_test("mode", ["bilinear", "bicubic"])
+    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    def test_upsamplingBiMode2d_aa_empty(self, device, mode, memory_format):
+        # The CUDA antialiased kernels used to be launched with a zero grid
+        # dimension for empty inputs and fail with "invalid argument".
+        aa_backward = getattr(torch.ops.aten, f"_upsample_{mode}2d_aa_backward")
+        for output_size in [(4, 4), (16, 16)]:
+            # empty batch, forward and backward
+            x = torch.randn(0, 3, 8, 8, device=device).contiguous(memory_format=memory_format)
+            x.requires_grad_()
+            out = F.interpolate(x, size=output_size, mode=mode, align_corners=False, antialias=True)
+            out_cpu = F.interpolate(x.detach().cpu(), size=output_size, mode=mode, align_corners=False, antialias=True)
+            self.assertEqual(out.shape, out_cpu.shape)
+            self.assertEqual(out.device, x.device)
+            out.sum().backward()
+            self.assertEqual(x.grad.shape, x.shape)
+
+            # empty batch and/or channels in the backward op (the forward op
+            # rejects C == 0, but the backward op accepts it)
+            for n, c in [(0, 3), (2, 0), (0, 0)]:
+                grad_out = torch.randn(n, c, *output_size, device=device).contiguous(memory_format=memory_format)
+                input_size = [n, c, 8, 8]
+                grad_in = aa_backward(grad_out, output_size, input_size, False)
+                grad_in_cpu = aa_backward(grad_out.cpu(), output_size, input_size, False)
+                self.assertEqual(grad_in.shape, grad_in_cpu.shape)
+                self.assertEqual(grad_in.device, grad_out.device)
+
     @staticmethod
     def _inter_area_reference(x, output_size, scale_factors=None):
         # cv::resize(..., interpolation=INTER_AREA) in float64, from per-axis weight matrices.
