@@ -59,7 +59,7 @@ from ..ir import IRNode, ReinterpretView
 from ..runtime import triton_heuristics
 from ..runtime.hints import KERNEL_CONFIGS_NAME
 from ..runtime.namedtuple_helpers import namedtuple_type
-from ..stream_constants import DEFAULT_STREAM, DEFAULT_STREAM_IDX, STREAM_NAME_TEMPLATE
+from ..stream_constants import DEFAULT_STREAM_IDX
 from ..stream_utils import (
     COOR_DEVICE_IDX_VAR,
     coor_device_str,
@@ -1762,6 +1762,15 @@ class MemoryPlanningLine(WrapperLine):
         return f"{type(self).__name__}({', '.join(args)})"
 
 
+def _stream_binding(index: int, stream_idx_to_user_obj_idx: dict[int, int]) -> str:
+    value = (
+        V.graph.device_ops.current_stream()
+        if index == DEFAULT_STREAM_IDX
+        else f"_get_stream_by_index({stream_idx_to_user_obj_idx[index]})"
+    )
+    return f"{get_stream_name(index)} = {value}"
+
+
 @dataclasses.dataclass
 class EnterDeviceContextManagerWithStreamInfoLine(EnterDeviceContextManagerLine):
     """Enter a device context and retrieve user stream objects.
@@ -1778,26 +1787,15 @@ class EnterDeviceContextManagerWithStreamInfoLine(EnterDeviceContextManagerLine)
 
     def codegen(self, code: IndentedBuffer) -> None:
         """Generate context switching and stream retrieval code."""
+        super().codegen(code)
         if V.graph.cpp_wrapper:
-            super().codegen(code)
             V.graph.wrapper_code.codegen_stream_info_prologue(
                 code, self.num_streams, self.stream_idx_to_user_obj_idx
             )
         else:
-            super().codegen(code)
-
-            if self.setup_stream_cache:
-                code.writeline(
-                    f"{DEFAULT_STREAM} = {V.graph.device_ops.current_stream()}"
-                )
-
-            if self.num_streams > 1:
-                for i in range(1, self.num_streams):
-                    user_obj_idx = self.stream_idx_to_user_obj_idx[i]
-                    code.writeline(
-                        f"{STREAM_NAME_TEMPLATE.format(stream_idx=i)} "
-                        f"= _get_stream_by_index({user_obj_idx})",
-                    )
+            first = 0 if self.setup_stream_cache else 1
+            for index in range(first, self.num_streams):
+                code.writeline(_stream_binding(index, self.stream_idx_to_user_obj_idx))
 
 
 @dataclasses.dataclass
@@ -7098,6 +7096,14 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
         self.kernel_configs = root.kernel_configs
         self.kernel_autotune_names_all_graphs = root.kernel_autotune_names_all_graphs
         self.kernels_kept_for_asserts = root.kernels_kept_for_asserts
+
+    def codegen_partition_stream_bindings(
+        self, stream_indices: Iterable[int], stream_idx_to_user_obj_idx: dict[int, int]
+    ) -> None:
+        # A partition can run on the CUDA Graph capture stream. Resolve its
+        # current stream in this function, inside the caller's device guard.
+        for index in sorted(OrderedSet(stream_indices)):
+            self.writeline(_stream_binding(index, stream_idx_to_user_obj_idx))
 
     def set_launcher_fn_name(self) -> None:
         # This sets up the name of the function containing the launcher code of

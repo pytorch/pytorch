@@ -7,6 +7,7 @@ assignments on nodes, including stream utilities, event management, and codegen.
 
 from __future__ import annotations
 
+import ast
 import re
 import unittest
 import unittest.mock
@@ -33,7 +34,7 @@ from torch._inductor.stream_constants import (
 )
 from torch._inductor.stream_utils import get_raw_stream_name, get_stream_name
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import IndentedBuffer, run_and_get_code
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
@@ -3070,6 +3071,60 @@ class TestAOTIUserStreams(InductorTestCase):
 @xfailIfNoAcceleratorTriton
 class TestStreamCudagraphInteraction(InductorTestCase):
     """Tests for user streams under cudagraph capture (reduce-overhead mode)."""
+
+    def test_partition_stream_scope(self):
+        """Graph partitions share Runner.call's device guard while binding and
+        closing stream contexts per generated function (gh-205797, gh-206053).
+        """
+        stream = device_module.Stream()
+
+        def fn(x, w):
+            stream.wait_stream(device_module.current_stream())
+            with device_module.stream(stream):
+                pred = x.detach().sum() > 0
+                b = torch.cond(
+                    pred,
+                    lambda a, p: torch.nn.functional.silu(a @ p),
+                    lambda a, p: torch.nn.functional.gelu(a @ p),
+                    (x, w),
+                )
+            a = torch.sin(x @ w) + 0.1
+            device_module.current_stream().wait_stream(stream)
+            return a + b
+
+        x = torch.randn(16, 32, device=GPU_TYPE)
+        w = torch.randn(32, 32, device=GPU_TYPE)
+        expected = fn(x, w)
+
+        with inductor_config.patch(graph_partition=True):
+            compiled = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+            actual, codes = run_and_get_code(compiled, x, w)
+            self.assertEqual(actual, expected)
+            del actual
+            # Warmup, capture, and replay across multiple steps.
+            for _ in range(3):
+                torch.compiler.cudagraph_mark_step_begin()
+                self.assertEqual(compiled(x, w), expected)
+
+        (source,) = codes
+        module = ast.parse(source)
+        partitions = [
+            f
+            for f in module.body
+            if isinstance(f, ast.FunctionDef) and f.name.startswith("partition_")
+        ]
+        self.assertTrue(partitions)
+        used_streams = set()
+        for partition in partitions:
+            body = ast.unparse(partition)
+            self.assertNotIn("_DeviceGuard", body)
+            for name in re.findall(r"with (default_stream|stream[0-9]+):", body):
+                used_streams.add(name)
+                FileCheck().check(f"{name} = ").check(f"with {name}:").run(body)
+        self.assertIn("default_stream", used_streams)
+        FileCheck().check("def call(self, args):").check("_DeviceGuard").check(
+            "default_stream ="
+        ).check("stream1 = _get_stream_by_index(").run(source)
 
     def test_implicit_current_stream_with_cudagraphs(self):
         """Event record/wait with implicit current stream must work under cudagraph capture.
