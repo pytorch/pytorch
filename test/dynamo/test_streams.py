@@ -920,6 +920,39 @@ class TestStreams(torch._dynamo.test_case.TestCase):
         self._assert_weakref_callback_fires(device_mod.Stream)
         self._assert_weakref_callback_fires(device_mod.Event)
 
+    def test_export_run_decompositions_event_record_synchronize(self, device):
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        class M(torch.nn.Module):
+            def forward(self, a, b):
+                a_cpu = a.to(device="cpu", non_blocking=True)
+                b_cpu = b.to(device="cpu", non_blocking=True)
+                event = torch.Event()
+                event.record()
+                event.synchronize()
+                return torch.cat([a_cpu, b_cpu])
+
+        inputs = (torch.randn(2, 2, device=device), torch.randn(2, 2, device=device))
+        expected = M()(*inputs)
+        ep = torch.export.export(M(), inputs, strict=True)
+        (record,) = ep.graph.find_nodes(
+            op="call_function", target=torch.ops.streams.record_event.default
+        )
+        module_stack = record.meta["nn_module_stack"]
+
+        for decomp_table in (None, {}):
+            decomposed = ep.run_decompositions(decomp_table)
+            # The control_deps wrappers and their subgraph get_attrs replace
+            # the event ops, so they carry the event ops' nn_module_stack.
+            wrappers = decomposed.graph.find_nodes(
+                op="call_function", target=control_deps
+            )
+            self.assertTrue(wrappers)
+            for wrapper in wrappers:
+                self.assertEqual(wrapper.meta["nn_module_stack"], module_stack)
+                self.assertEqual(wrapper.args[1].meta["nn_module_stack"], module_stack)
+            self.assertEqual(decomposed.module()(*inputs), expected)
+
     def test_stream_enter_exit(self, device):
         def fn(x, y, s1, s2):
             with s1:
