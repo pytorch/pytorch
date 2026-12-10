@@ -9,6 +9,8 @@
 #include "include/MetadataFieldCatalog.h"
 #include "include/output_base.h"
 #include "src/ActivityBuffers.h"
+#include "src/Logger.h"
+#include "src/LoggerCollector.h" // empty with USE_GOOGLE_LOG
 #include "src/plugin/xpupti/XpuptiActivityApi.h"
 #include "src/plugin/xpupti/XpuptiActivityProfilerSession.h"
 
@@ -760,3 +762,165 @@ TEST_F(XpuptiActivityHandlersTest, MixedCommunicationAndSynchronization) {
   EXPECT_EQ(sync_activity.type(), ActivityType::XPU_SYNC);
   EXPECT_EQ(sync_activity.getMetadataValue("Type"), "GPU_BARRIER_EXECUTION");
 }
+
+// --- Profiling window report tests ---
+// They read the log through LoggerCollector, which does not exist under glog.
+#if !USE_GOOGLE_LOG
+
+// Captures what the session logs while it is alive.
+class LogCapture {
+ public:
+  LogCapture() {
+    KN::Logger::addLoggerObserver(&collector_);
+  }
+  ~LogCapture() {
+    KN::Logger::removeLoggerObserver(&collector_);
+  }
+  LogCapture(const LogCapture&) = delete;
+  LogCapture& operator=(const LogCapture&) = delete;
+
+  std::vector<std::string> messages(
+      LoggerOutputType level,
+      std::string_view part) {
+    std::vector<std::string> result;
+    const auto buckets = collector_.extractCollectorMetadata();
+    if (const auto it = buckets.find(level); it != buckets.end()) {
+      for (const auto& message : it->second) {
+        if (message.find(part) != std::string::npos) {
+          result.push_back(message);
+        }
+      }
+    }
+    return result;
+  }
+
+ private:
+  KN::LoggerCollector collector_;
+};
+
+KN::pti_view_record_kernel_t kernelRecord(
+    uint64_t start,
+    uint64_t end,
+    uint32_t correlationId) {
+  KN::pti_view_record_kernel_t record{};
+  record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
+  record._name = "test_kernel";
+  record._start_timestamp = start;
+  record._end_timestamp = end;
+  record._thread_id = 7;
+  record._correlation_id = correlationId;
+  record._sycl_queue_id = 64;
+  return record;
+}
+
+TEST_F(XpuptiActivityHandlersTest, DeviceWorkAllOutsideWindowIsAnError) {
+  auto first = kernelRecord(2000, 2100, 1);
+  auto second = kernelRecord(3000, 3100, 2);
+  mockApi_.records = {&first._view_kind, &second._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_EQ(session->getTraceBuffer()->activities.size(), 0);
+  // Each dropped record stays in errors().
+  EXPECT_EQ(session->errors().size(), 2);
+  const auto errors = log.messages(LoggerOutputType::ERROR, "profiling window");
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_NE(
+      errors[0].find("2 of 2 XPU trace records (2 of 2 kernels"),
+      std::string::npos)
+      << errors[0];
+  EXPECT_NE(errors[0].find("[100, 500]"), std::string::npos) << errors[0];
+  EXPECT_NE(errors[0].find("[2000, 3100]"), std::string::npos) << errors[0];
+  EXPECT_NE(
+      errors[0].find("no XPU kernels, memory copies or fills"),
+      std::string::npos)
+      << errors[0];
+  EXPECT_TRUE(log.messages(LoggerOutputType::INFO, "profiling window").empty());
+}
+
+TEST_F(
+    XpuptiActivityHandlersTest,
+    SomeRecordsOutsideWindowAreInfoOncePerTrace) {
+  auto inside = kernelRecord(150, 200, 1);
+  auto late = kernelRecord(600, 700, 2);
+  auto later = kernelRecord(800, 900, 3);
+  mockApi_.records = {&inside._view_kind, &late._view_kind, &later._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_EQ(session->getTraceBuffer()->activities.size(), 1);
+  EXPECT_TRUE(
+      log.messages(LoggerOutputType::ERROR, "profiling window").empty());
+  const auto infos = log.messages(LoggerOutputType::INFO, "profiling window");
+  ASSERT_EQ(infos.size(), 1);
+  EXPECT_NE(
+      infos[0].find("2 of 3 XPU trace records (2 of 3 kernels"),
+      std::string::npos)
+      << infos[0];
+}
+
+TEST_F(XpuptiActivityHandlersTest, RecordsInsideWindowReportNothing) {
+  auto inside = kernelRecord(150, 200, 1);
+  mockApi_.records = {&inside._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_TRUE(session->errors().empty());
+  for (auto level :
+       {LoggerOutputType::INFO,
+        LoggerOutputType::WARNING,
+        LoggerOutputType::ERROR}) {
+    EXPECT_TRUE(log.messages(level, "profiling window").empty());
+    EXPECT_TRUE(log.messages(level, "XPU trace error").empty());
+  }
+}
+
+TEST_F(XpuptiActivityHandlersTest, OtherErrorsAreSummarizedOnce) {
+  pti_view_record_base unknown{};
+  unknown._view_kind = PTI_VIEW_INVALID;
+  auto late = kernelRecord(600, 700, 1);
+  mockApi_.records = {&unknown, &unknown, &late._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_EQ(session->errors().size(), 3);
+  const auto infos = log.messages(LoggerOutputType::INFO, "XPU trace error");
+  ASSERT_EQ(infos.size(), 1);
+  EXPECT_NE(
+      infos[0].find(
+          "2 other XPU trace error(s), the first: Unexpected activity type: 0"),
+      std::string::npos)
+      << infos[0];
+}
+
+TEST_F(XpuptiActivityHandlersTest, OverheadOutsideWindowIsNotReported) {
+  auto inside = kernelRecord(150, 200, 1);
+  pti_view_record_overhead overhead{};
+  overhead._view_kind._view_kind = PTI_VIEW_COLLECTION_OVERHEAD;
+  overhead._overhead_kind = PTI_VIEW_OVERHEAD_KIND_TIME;
+  overhead._overhead_start_timestamp_ns = 450;
+  overhead._overhead_end_timestamp_ns = 600;
+  overhead._overhead_thread_id = 42;
+  overhead._overhead_count = 1;
+  overhead._api_id = zeEventHostSynchronize_id;
+  mockApi_.records = {&inside._view_kind, &overhead._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  // Still in errors(), but PTI's own overhead is not trace content.
+  EXPECT_EQ(session->errors().size(), 1);
+  for (auto level :
+       {LoggerOutputType::INFO,
+        LoggerOutputType::WARNING,
+        LoggerOutputType::ERROR}) {
+    EXPECT_TRUE(log.messages(level, "profiling window").empty());
+    EXPECT_TRUE(log.messages(level, "XPU trace error").empty());
+  }
+}
+
+#endif // !USE_GOOGLE_LOG

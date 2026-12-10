@@ -19,10 +19,12 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -86,7 +88,10 @@ class XpuptiActivityProfilerSession
  private:
   void checkTimestampOrder(const ITraceActivity* act1);
   void removeCorrelatedPtiActivities(const ITraceActivity* act1);
+  static constexpr std::string_view kOutsideWindowError =
+      "TraceActivity outside of profiling window: ";
   bool outOfRange(const ITraceActivity* act);
+  void reportErrors() const;
   int64_t getMappedQueueId(uint64_t sycl_queue_id);
   const ITraceActivity* linkedActivity(
       int32_t correlationId,
@@ -156,6 +161,19 @@ class XpuptiActivityProfilerSession
       libkineto::GenericTraceActivity*>
       userAnnotationsByStream_;
   std::vector<std::string> errors_;
+
+  // Trace records checked against the profiling window (PTI's own overhead
+  // records not included), and those outside it.
+  struct WindowCounts {
+    int64_t records = 0;
+    int64_t dropped = 0;
+    int64_t deviceRecords = 0; // kernels, memory copies and fills
+    int64_t deviceDropped = 0;
+    int64_t droppedStart = std::numeric_limits<int64_t>::max();
+    int64_t droppedEnd = std::numeric_limits<int64_t>::min();
+  };
+  WindowCounts windowCounts_;
+  size_t traceFirstError_ = 0;
 
   libkineto::getLinkedActivityCallback cpuActivity_;
 

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -69,6 +70,8 @@ void XpuptiActivityProfilerSession::toggleCollectionDynamic(const bool enable) {
 }
 
 void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
+  windowCounts_ = {};
+  traceFirstError_ = errors_.size();
   traceBuffer_.span =
       libkineto::TraceSpan(profilerStartTs_, profilerEndTs_, name_);
   traceBuffer_.span.iteration = iterationCount_++;
@@ -87,6 +90,46 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
     kv.second->log(logger);
   }
   userAnnotationsByStream_.clear();
+  reportErrors();
+}
+
+// errors_ holds a line per record, so it is summarized once per trace.
+// Records outside the window are expected from warmup, and the other errors
+// are routine, so only a trace left without device work is an error.
+void XpuptiActivityProfilerSession::reportErrors() const {
+  const auto& counts = windowCounts_;
+  if (counts.dropped > 0) {
+    const auto summary = fmt::format(
+        "{} of {} XPU trace records ({} of {} kernels, memory copies and "
+        "fills) fell outside the profiling window [{}, {}] ns and were "
+        "dropped; their times span [{}, {}] ns.",
+        counts.dropped,
+        counts.records,
+        counts.deviceDropped,
+        counts.deviceRecords,
+        captureWindowStartTime_,
+        captureWindowEndTime_,
+        counts.droppedStart,
+        counts.droppedEnd);
+    if (counts.deviceRecords > 0 &&
+        counts.deviceDropped == counts.deviceRecords) {
+      LOG(ERROR) << summary
+                 << " The trace has no XPU kernels, memory copies or fills.";
+    } else {
+      LOG(INFO) << summary;
+    }
+  }
+  const auto traceErrors = std::ranges::subrange(
+      errors_.begin() + static_cast<std::ptrdiff_t>(traceFirstError_),
+      errors_.end());
+  const auto isOther = [](const std::string& error) {
+    return !error.starts_with(kOutsideWindowError);
+  };
+  if (const auto others = std::ranges::count_if(traceErrors, isOther);
+      others > 0) {
+    LOG(INFO) << others << " other XPU trace error(s), the first: "
+              << *std::ranges::find_if(traceErrors, isOther);
+  }
 }
 
 void XpuptiActivityProfilerSession::processTrace(

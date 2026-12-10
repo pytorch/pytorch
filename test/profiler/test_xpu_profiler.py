@@ -3,7 +3,10 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from collections import defaultdict
 
@@ -100,6 +103,48 @@ class XpuProfilerTest(TestCase):
             self.assertTrue("xpu_runtime" in count_cats)
             self.assertTrue("xpu_driver" in count_cats)
             self.assertTrue("kernel" in count_cats)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_records_outside_profiling_window_are_reported(self):
+        # PTI already records during warmup, and Kineto drops those records as
+        # outside the profiling window. It reports that once per trace on
+        # stderr: as info while kernels are left, as an error when none are.
+        script = textwrap.dedent(
+            """
+            import torch
+            t = torch.empty(1000, dtype=torch.int, device="xpu")
+            xpu_events = []
+
+            def ready(p):
+                xpu = torch.profiler.DeviceType.XPU
+                xpu_events.append(sum(e.device_type == xpu for e in p.events()))
+
+            schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.XPU],
+                schedule=schedule,
+                on_trace_ready=ready,
+            ) as p:
+                for _ in range(2):
+                    t.zero_()
+                    torch.xpu.synchronize()
+                    p.step()
+            print(xpu_events[0])
+            """
+        )
+        env = {**os.environ, "KINETO_LOG_LEVEL": "1"}
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, env=env
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(int(result.stdout.split()[-1]), 0)
+        reports = [
+            line
+            for line in result.stderr.splitlines()
+            if "fell outside the profiling window" in line
+        ]
+        self.assertEqual(len(reports), 1, result.stderr)
+        self.assertTrue(reports[0].startswith("INFO:"), reports[0])
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):

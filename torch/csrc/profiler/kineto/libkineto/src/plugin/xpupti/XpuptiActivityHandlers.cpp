@@ -72,9 +72,24 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     const ITraceActivity* act) {
   bool outOfRange = act->timestamp() < captureWindowStartTime_ ||
       (act->timestamp() + act->duration()) > captureWindowEndTime_;
+  const bool deviceWork = act->type() == ActivityType::CONCURRENT_KERNEL ||
+      act->type() == ActivityType::GPU_MEMCPY ||
+      act->type() == ActivityType::GPU_MEMSET;
+  auto& counts = windowCounts_;
+  if (act->type() != ActivityType::OVERHEAD) {
+    counts.records++;
+    counts.deviceRecords += deviceWork;
+  }
+  if (outOfRange && act->type() != ActivityType::OVERHEAD) {
+    counts.dropped++;
+    counts.deviceDropped += deviceWork;
+    counts.droppedStart = std::min(counts.droppedStart, act->timestamp());
+    counts.droppedEnd =
+        std::max(counts.droppedEnd, act->timestamp() + act->duration());
+  }
   if (outOfRange) {
-    std::string err_msg;
-    err_msg += "TraceActivity outside of profiling window: " + act->name();
+    std::string err_msg(kOutsideWindowError);
+    err_msg += act->name();
     err_msg += " (" + std::to_string(act->timestamp());
     err_msg += " < " + std::to_string(captureWindowStartTime_);
     err_msg += " or " + std::to_string(act->timestamp() + act->duration());
