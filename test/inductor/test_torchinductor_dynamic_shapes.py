@@ -502,8 +502,9 @@ def _record_launch_numels():
 
 
 def _dispatch_block(code: str) -> str:
-    """The first int32/int64 dispatch in the wrapper code's call(): its
-    `if ... <= ...:` line and the lines of both branches, dedented."""
+    """The first int32/int64 dispatch in the wrapper code's call(), dedented: the
+    allocation lines right before it (buffers, in-place reuses, zeroed workspaces),
+    its `if ... <= ...:` line and the lines of both branches."""
     lines = code[code.index("def call(") :].splitlines()
     start = next(
         i
@@ -511,13 +512,25 @@ def _dispatch_block(code: str) -> str:
         if line.lstrip().startswith("if ") and "<=" in line
     )
     indent = len(lines[start]) - len(lines[start].lstrip())
+    allocation = re.compile(
+        r"\w+ = (empty_strided_\w+|reinterpret_tensor)\(|\w+\.zero_\(\)"
+        r"|\w+ = \w+; del \w+  # reuse"
+    )
+    first = start
+    while first > 0:
+        line = lines[first - 1].strip()
+        if line.startswith("#") or allocation.match(line):
+            first -= 1
+        else:
+            break
     end = start + 1
     while end < len(lines) and (
         len(lines[end]) - len(lines[end].lstrip()) > indent
         or lines[end].strip() == "else:"
     ):
         end += 1
-    return textwrap.dedent("\n".join(lines[start:end])) + "\n"
+    block = [line for line in lines[first:end] if not line.strip().startswith("#")]
+    return textwrap.dedent("\n".join(block)) + "\n"
 
 
 _INT32_TEST_LIMIT = 64 * 1024
@@ -1361,6 +1374,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
             self.assertExpectedInline(
                 _dispatch_block(code),
                 """\
+buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
@@ -1375,6 +1390,9 @@ else:
             self.assertExpectedInline(
                 _dispatch_block(code),
                 """\
+buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
@@ -1440,6 +1458,8 @@ else:
         self.assertExpectedInline(
             _dispatch_block(code),
             """\
+buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
@@ -1529,6 +1549,9 @@ else:
             self.assertExpectedInline(
                 block,
                 """\
+buf1 = buf0; del buf0  # reuse
+buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
@@ -1541,6 +1564,9 @@ else:
             self.assertExpectedInline(
                 block,
                 """\
+buf1 = buf0; del buf0  # reuse
+buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
@@ -1612,6 +1638,10 @@ else:
             self.assertExpectedInline(
                 _dispatch_block(code),
                 """\
+buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
+semaphores_cuda_0.zero_()
+workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_unk_fused_sum_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
@@ -1624,6 +1654,7 @@ else:
             self.assertExpectedInline(
                 _dispatch_block(code),
                 """\
+buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_sum_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
