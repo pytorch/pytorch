@@ -318,12 +318,8 @@ XPU_BLOCKLIST = [
     "distributed/test_p2p_ipc",
     "distributed/test_shmem_triton",
     "distributed/test_token_switch",
-    "dynamo/test_cudagraphs",
-    "dynamo/test_cudagraphs_expandable_segments",
     "functorch/test_control_flow_cuda_initialization",
     "inductor/test_ck_backend",
-    "inductor/test_cudagraph_trees",
-    "inductor/test_cudagraph_trees_expandable_segments",
     "inductor/test_custom_op_autotune",
     "inductor/test_cutedsl_grouped_mm",
     "inductor/test_cutedsl_template",
@@ -465,6 +461,10 @@ if dist.is_available():
     if dist.is_nccl_available() and num_gpus > 0:
         DISTRIBUTED_TESTS_CONFIG["nccl"] = {
             "WORLD_SIZE": f"{num_gpus}",
+        }
+    if dist.is_xccl_available() and torch.xpu.device_count() > 0:
+        DISTRIBUTED_TESTS_CONFIG["xccl"] = {
+            "WORLD_SIZE": f"{torch.xpu.device_count()}",
         }
     if dist.is_gloo_available():
         DISTRIBUTED_TESTS_CONFIG["gloo"] = {
@@ -2372,6 +2372,10 @@ def load_test_times_from_file(file: str) -> dict[str, Any]:
     raw_job_name = os.environ.get("JOB_NAME")
     build_env = os.environ.get("BUILD_ENVIRONMENT")
     job_name = get_test_times_job_key()
+    if job_name and job_name not in test_times_file:
+        # The nightly rocm-preview jobs never land on the commits the test-infra
+        # stats queries sample, so use the times of the matching ROCm build env.
+        job_name = job_name.replace("-rocm-preview-", "-rocm-")
     test_config = os.environ.get("TEST_CONFIG")
     print_to_stderr(f"JOB_NAME={raw_job_name}")
     print_to_stderr(f"BUILD_ENVIRONMENT={build_env}")

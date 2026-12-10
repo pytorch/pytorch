@@ -73,6 +73,7 @@ from .codegen.common import (
     FileBackedGraphModule,
     get_backend_features,
     get_device_op_overrides,
+    get_max_inline_constant_numel,
     get_wrapper_codegen_for_device,
     init_backend_registration,
     WorkspaceArg,
@@ -497,6 +498,16 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.buffers: list[ir.Buffer] = []
         self.operations: list[ir.Operation] = []
+        # Maps FX node name -> fully-qualified module FQN string, e.g.
+        # "convolution_1" -> "networks.1.conv.convolution".
+        # Populated during run_node for every FX node that has nn_module_stack.
+        self.fx_fqn_map: dict[str, str] = {}
+        # FQN strings claimed by ExternKernelSchedulerNodes (e.g. convolution).
+        # get_fused_kernel_module_fqn keeps these out of a fused Triton kernel's
+        # label, unless the kernel computes nothing else.
+        self.fx_extern_fqns: OrderedSet[str] = OrderedSet()
+        # Set per-kernel during SIMD codegen so the wrapper can bake the FQN.
+        self._current_kernel_module_fqn: str | None = None
         self.const_output_index: dict[str, int] = (
             const_output_index if const_output_index else {}
         )
@@ -558,6 +569,9 @@ class GraphLowering(torch.fx.Interpreter):
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
         self.name_to_buffer: dict[str, ir.Buffer] = {}
+        # ((device, ranges, reduction ranges), buffer read) of split reductions
+        # -> whether they keep the flat split (Reduction._split_reduction_ranges)
+        self.reductions_keeping_flat_split: dict[tuple[object, str], bool] = {}
         self.name_to_users: defaultdict[str, list[ir.IRNode]] = defaultdict(list)
         # Buffers that share memory through a realized alias (e.g. the output of a
         # fallback view kernel such as aten.view.dtype), in both directions: the
@@ -1658,7 +1672,9 @@ class GraphLowering(torch.fx.Interpreter):
         """
         True if this is a small constant attr that will be inlined.
         """
-        return len(t.shape) == 1 and t.shape[0] <= 8
+        return len(t.shape) == 1 and t.shape[0] <= get_max_inline_constant_numel(
+            t.device
+        )
 
     # pyrefly: ignore [bad-override]
     def get_attr(
@@ -1818,9 +1834,20 @@ class GraphLowering(torch.fx.Interpreter):
                     # pyrefly: ignore [missing-attribute]
                     for s in fx_node.meta["val"].stride()
                 ]
-                result_correct_strides.append(
-                    ir.try_match_insignificant_strides(r, meta_strides)
-                )
+                r = ir.try_match_insignificant_strides(r, meta_strides)
+                # ArrayRefTensor outputs are read as numel() contiguous elements,
+                # so copy non-contiguous views such as x[:, :1] of an [N, 2]
+                # buffer. Non-dense constants are rejected at codegen instead.
+                if (
+                    self.aot_mode
+                    and config.aot_inductor.use_minimal_arrayref_interface
+                    and r.get_name() not in self.constants
+                    and not ir.is_contiguous_strides_for_shape(
+                        r.get_stride(), r.get_size()
+                    )
+                ):
+                    r = ir.ExternKernel.require_contiguous(r)
+                result_correct_strides.append(r)
 
         self.graph_outputs = result_correct_strides
         value: ir.IRNode
@@ -2084,6 +2111,22 @@ class GraphLowering(torch.fx.Interpreter):
             self.disable_cudagraphs_reason = (
                 "user CUDA MemPool contexts are not compatible with CUDA graphs"
             )
+        # Populate fx_fqn_map for n itself if it has nn_module_stack.
+        # Every FX node is processed by run_node exactly once, so iterating
+        # over n (not the accumulated origins) gives us a complete map by the
+        # time lowering finishes.
+        _stack = n.meta.get("nn_module_stack")
+        if _stack and config.triton.cudagraph_kernel_annotations:
+            from torch._inductor.fx_passes.graph_view import (
+                _clean_stack_name,
+                _strip_instance_suffix,
+            )
+
+            _innermost = _clean_stack_name(list(_stack.values())[-1][0])
+            if _innermost:
+                self.fx_fqn_map[n.name] = (
+                    f"{_innermost}.{_strip_instance_suffix(n.name)}"
+                )
         with (
             ir.IRNode.current_origins(origins),
             ir.IRNode.current_stream_idx(self._get_node_stream(n)),
