@@ -1506,8 +1506,9 @@ def is_function_or_wrapper(
 def is_function(
     value: object,
 ) -> TypeIs[_FuncTypes]:
-    return isinstance(
-        value,
+    # Classify the actual type without invoking an instance's __class__ property.
+    return issubclass(
+        type(value),
         (
             types.FunctionType,
             types.BuiltinFunctionType,
@@ -3051,6 +3052,7 @@ common_constant_types: set[type] = {
     torch.iinfo,
     torch.nn.attention.SDPBackend,
     torch.cuda._CudaDeviceProperties,
+    torch.xpu._XpuDeviceProperties,
     # Pytree key types (frozen dataclasses used in tree_map_with_path)
     torch.utils._pytree.SequenceKey,
     torch.utils._pytree.MappingKey,

@@ -399,6 +399,7 @@ pwlf==2.2.1
 pip==26.2.2
 pyyaml==6.0.3
 pyzstd
+zstandard
 setuptools==78.1.1
 packaging==24.2
 six
@@ -421,7 +422,7 @@ cmake==3.31.6
 tlparse==0.4.0
 #Description: required for log parsing
 
-filelock==4.2.1
+filelock==4.3.0
 #Description: required for inductor testing
 
 fsspec==2026.9.0

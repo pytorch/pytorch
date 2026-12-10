@@ -660,6 +660,15 @@ C10_CUDA_API void setDefaultExpandableSegmentReserveFractionForClass(
 C10_CUDA_API size_t getExpandableSegmentsReservedBytes();
 C10_CUDA_API size_t getExpandableSegmentsCount();
 
+// True if `ptr` is the start of a live block of the native caching allocator
+// whose memory the allocator mapped itself (cudaMalloc or an expandable
+// segment). False for memory from a MemPool's custom allocator, which maps it
+// however it likes (e.g. device-only), and for pointers the native allocator
+// does not own. This is a free function rather than a CUDAAllocator virtual on
+// purpose: only the native allocator can answer it, and keeping it off the
+// vtable adds no contract for pluggable or out-of-tree allocators.
+C10_CUDA_API bool isMappedByNativeAllocator(const void* ptr);
+
 } // namespace c10::cuda::CUDACachingAllocator
 
 namespace c10::cuda {

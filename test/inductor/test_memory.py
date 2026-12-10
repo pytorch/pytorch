@@ -1,20 +1,24 @@
 # Owner(s): ["module: inductor"]
 import functools
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 from torch._C import FileCheck
 from torch._dynamo.utils import same
 from torch._inductor import config, memory
+from torch._inductor.dependencies import StarDep, WeakDep
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import contains_collective, run_and_get_triton_code
+from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     serialTest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.utils._ordered_set import OrderedSet
 
 
 try:
@@ -24,6 +28,32 @@ try:
     TRITON_AVAILABLE = True
 except ImportError:
     TRITON_AVAILABLE = False
+
+
+class TestFreeableInputBuf(TestCase):
+    def test_fake_weak_dep_readers(self):
+        class FakeSchedulerNode:
+            def __init__(self, *reads):
+                self.read_writes = SimpleNamespace(reads=reads)
+
+        real_reader = FakeSchedulerNode(StarDep("add"))
+        nodes = [
+            FakeSchedulerNode(WeakDep("mul", "buf0", is_fake=True)),
+            real_reader,
+            FakeSchedulerNode(WeakDep("add", "buf1", is_fake=True)),
+        ]
+        graph = SimpleNamespace(
+            name=None,
+            get_dep_size_hint=lambda dep: 1 if isinstance(dep, WeakDep) else 16,
+        )
+        with V.set_graph_handler(graph):
+            freeable = memory.get_freeable_input_buf(nodes, OrderedSet(["mul", "add"]))
+
+        self.assertNotIn("mul", freeable)
+        self.assertEqual(freeable["add"].mpi_buffer.size_free, 16)
+        self.assertEqual(
+            freeable["add"].mpi_buffer.succ_nodes, OrderedSet([real_reader])
+        )
 
 
 class Foo(torch.nn.Module):
@@ -59,6 +89,10 @@ class Foo(torch.nn.Module):
 # score_fusion_memory threshold will cause different fusion decisions and
 # generate a different wrapper. Override the threshold to make these tests
 # happy.
+# Isolate from batch_linear_lhs (on by default on XPU): the tests below
+# assert exact fusion and buffer-reuse behavior that the default would
+# otherwise change.
+@config.patch("post_grad_fusion_options", {})
 @config.patch("score_fusion_memory_threshold", 1)
 @instantiate_parametrized_tests
 class TestOperatorReorderForPeakMemory(TestCase):

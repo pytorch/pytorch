@@ -12,7 +12,7 @@ import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import tf32_on_and_off
+from torch.testing._internal.common_cuda import ROCM_VERSION, tf32_on_and_off
 from torch.testing._internal.common_device_type import (
     disablecuDNN,
     disableMkldnn,
@@ -3332,11 +3332,15 @@ class TestConvolutionNNDevice(NNTestCase):
             .item()
         )
         if self.device_type != "cpu":
-            # Accelerator backends may use algorithms such as FFT that don't guarantee a diff of 0
-            self.assertEqual(maxdiff0, 0, atol=2e-3, rtol=1e-5)
-            self.assertEqual(maxdiff1, 0, atol=2e-3, rtol=1e-5)
-            self.assertEqual(maxdiff2, 0, atol=2e-3, rtol=1e-5)
-            self.assertEqual(maxdiff3, 0, atol=2e-3, rtol=1e-5)
+            # Accelerator backends may use algorithms such as FFT that don't guarantee a diff of 0.
+            # MIOpen runs the full call as batch-256 problems and each slice as a batch-1024
+            # problem, picks a solver per shape, and its solvers differ by up to 3 fp16 ulp here
+            # (round-toward-zero asm iGEMM, Winograd approximation error).
+            atol = 2e-2 if TEST_WITH_ROCM else 2e-3
+            self.assertEqual(maxdiff0, 0, atol=atol, rtol=1e-5)
+            self.assertEqual(maxdiff1, 0, atol=atol, rtol=1e-5)
+            self.assertEqual(maxdiff2, 0, atol=atol, rtol=1e-5)
+            self.assertEqual(maxdiff3, 0, atol=atol, rtol=1e-5)
         else:
             self.assertEqual(maxdiff0, 0)
             self.assertEqual(maxdiff1, 0)
@@ -3939,7 +3943,11 @@ class TestConvolutionNNDevice(NNTestCase):
         x = x.contiguous(memory_format=torch.contiguous_format)
         out_c = conv(x, weight)
         self.assertTrue(out_c.is_contiguous(memory_format=torch.contiguous_format))
-        self.assertEqual(out_c, out_nhwc)
+        # On ROCm the two layouts can run different MIOpen algorithms (e.g.
+        # Winograd for one and implicit GEMM for the other), so their fp32
+        # results differ by more than the default tolerance.
+        atol, rtol = (5e-5, 1e-5) if TEST_WITH_ROCM else (None, None)
+        self.assertEqual(out_c, out_nhwc, atol=atol, rtol=rtol)
         self.assertEqual(weight.stride(), weight_stride)
 
     @skipCUDAIfNoCudnn
@@ -4674,10 +4682,16 @@ class TestConvolutionNNCUDA(NNTestCase):
     def test_conv3d_cudnn_broken(self, device, dtype):
         if TEST_WITH_ROCM:
             props = torch.cuda.get_device_properties(device)
-            # Partitioned (DPX/CPX) gfx950 has no hipBLASLt kernels for this GEMM;
-            # a full gfx950 has 256 CUs.
-            if "gfx950" in props.gcnArchName and props.multi_processor_count < 256:
-                self.skipTest("no hipBLASLt kernels on partitioned gfx950 (#168696)")
+            # Partitioned (DPX/CPX) gfx950 (a full gfx950 has 256 CUs) has no
+            # hipBLASLt kernels for this GEMM before ROCm 10.3.
+            if (
+                "gfx950" in props.gcnArchName
+                and props.multi_processor_count < 256
+                and ROCM_VERSION < (10, 3)
+            ):
+                self.skipTest(
+                    "no hipBLASLt kernels on partitioned gfx950 with ROCm < 10.3 (#168696)"
+                )
         x = torch.rand(1, 16, 124, 1282, 722, dtype=dtype, device=device)
         m = torch.nn.Conv3d(
             16,
