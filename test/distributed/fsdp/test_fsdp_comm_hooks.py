@@ -467,7 +467,10 @@ class TestCommunicationHooks(FSDPTestContinuous):
 
 
 instantiate_device_type_tests(
-    TestCommunicationHooks, globals(), except_for="cpu", allow_xpu=True
+    TestCommunicationHooks,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 if __name__ == "__main__":
