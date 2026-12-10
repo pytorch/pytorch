@@ -1583,6 +1583,22 @@ torch.cuda.synchronize(x.device)
         with self.assertRaisesRegex(NotImplementedError, r'"fill\w*" not implemented'):
             x.fill_(1.0)
 
+    @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
+    def test_index_put_without_index_tensors(self, device, dtype):
+        x = self._random(dtype, 4, 6, device=device)
+        v = self._random(dtype, 4, 6, device=device)
+        # No index tensor selects the whole tensor; the value broadcasts.
+        self.assertEqual(_as_bytes(x.clone().index_put_((), v)), _as_bytes(v))
+        self.assertEqual(
+            _as_bytes(x.clone().index_put_((), v[0])), _as_bytes(v[0].expand(4, 6))
+        )
+        self.assertEqual(
+            _as_bytes(x.clone().index_put_((), v[0, 0])),
+            _as_bytes(v[0, 0].expand(4, 6)),
+        )
+        with self.assertRaisesRegex(IndexError, "0-dim bool/byte indices"):
+            x.clone().index_put_((torch.tensor(True, device=device),), v)
+
     @onlyCPU
     @dtypes(*_packed_shell_float_dtypes)
     def test_arithmetic_ops_raise_meta_fake_compile(self, device, dtype):

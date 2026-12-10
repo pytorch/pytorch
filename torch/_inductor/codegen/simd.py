@@ -6600,6 +6600,9 @@ class SIMDScheduling(BaseScheduling):
         Creates N-dimensional tiling candidates, attempting to simplify loads/stores
         by tiling the kernel into higher dimensions.
 
+        Mod/div periods suggest coordinate splits, including for coupled axes.
+        These matches only propose candidates; codegen retains the full indices.
+
         Returns a list of tilings ranked by dimensionality.
         """
 
@@ -6618,37 +6621,10 @@ class SIMDScheduling(BaseScheduling):
             collapsed_leading_dim = sympy_product(dims[:first_trailing_dim])
             return (collapsed_leading_dim,) + tuple(dims[first_trailing_dim:])
 
-        def tile_var_ranges(
-            var_ranges, ranges_to_tile, total_numel
-        ) -> tuple[sympy.Expr, ...]:
-            # Pattern match the subexpression pertaining to each index variable.
+        def tile_var_ranges(var_ranges, total_numel) -> tuple[sympy.Expr, ...]:
             tiling = []
             for var, numel in var_ranges:
-                index = BlockPatternMatcher.get_subexpr_involving_symbol(dep.index, var)
-
-                # Modular matching would keep the full range for an affine fragment.
-                factored_index = BlockPatternMatcher.factor_index_expr(index, var)
-                if (
-                    BlockPatternMatcher.match_affine_block_expr(factored_index, var)
-                    is not None
-                ):
-                    tiling.append(numel)
-                    continue
-
-                # Heuristic to bound the maximum dimensionality of the block.
-                num_dims = max(
-                    2,
-                    index.count(FloorDiv) + index.count(ModularIndexing),
-                    len(ranges_to_tile),
-                )
-
-                # Attempt to pattern match the index expr.
-                # Failed matches default to the full range.
-                match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, var, numel, num_dims
-                )
-                dims = match_result[0] if match_result is not None else [numel]
-                tiling.extend(dims)
+                tiling.extend(block_dims[var] if block_dims is not None else [numel])
 
             # Prune dimensions of size 1.
             tiling = [
@@ -6712,15 +6688,24 @@ class SIMDScheduling(BaseScheduling):
                 reduction_var_ranges = (
                     None if is_pointwise else all_var_ranges[reduction_start_idx:]
                 )
+                has_periodic_coordinate = any(
+                    term.free_symbols.intersection(dep.ranges)
+                    for term in dep.index.atoms(FloorDiv, ModularIndexing)
+                )
+                match = (
+                    BlockPatternMatcher.match_mod_div_block_expr(dep.index, dep.ranges)
+                    if has_periodic_coordinate
+                    else None
+                )
+                block_dims = match.dims if match is not None else None
                 pointwise_tiling = tile_var_ranges(
-                    pointwise_var_ranges, node_ranges[0], pointwise_numel
+                    pointwise_var_ranges, pointwise_numel
                 )
                 reduction_tiling = (
                     (sympy.S.One,)
                     if is_pointwise
                     else tile_var_ranges(
                         reduction_var_ranges,
-                        node_ranges[1],
                         reduction_numel,
                     )
                 )
