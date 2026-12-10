@@ -30,6 +30,7 @@ from torch._utils import _dummy_type, _LazySeedTracker, classproperty
 from torch.types import Device
 
 from . import _device_limits, gds
+from ._localized_tensor import localize
 from ._utils import _get_device_index
 from .graphs import (
     CUDAGraph,
@@ -41,8 +42,10 @@ from .graphs import (
     make_graphed_callables,
 )
 from .green_contexts import GreenContext
-from .localized_tensor import localize
 from .streams import Event, execute_on_streams, ExternalStream, Stream
+
+
+localize.__module__ = "torch.cuda"
 
 
 try:
