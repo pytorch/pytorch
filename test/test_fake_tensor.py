@@ -5246,6 +5246,22 @@ class _TestFakeTensorDispatchCacheHelpers:
         else:
             self.assertNotIn(reason, info.bypasses)
 
+    def _check_cache_respects_flag(self, flag_disabled, run):
+        """
+        Run ``run`` (which returns an output stride) with a backend flag
+        enabled, disabled, then enabled again, and assert the last call is not
+        served the entry cached while the flag was disabled. torch.export
+        disables these flags while tracing (#208994). Returns the enabled and
+        disabled strides.
+        """
+        FakeTensorMode.cache_clear()
+        enabled = run()
+        FakeTensorMode.cache_clear()
+        with flag_disabled():
+            disabled = run()
+        self.assertEqual(run(), enabled)
+        return enabled, disabled
+
 
 # The dispatch cache is a Python FakeTensorMode feature with no C++ equivalent.
 class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase):
@@ -5336,6 +5352,20 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             y = torch.randn(4, 3)
             z = fm.from_tensor(t)
             self._test_cache_key(fm, x, y, z)
+
+    @unittest.skipIf(not torch.backends.mkldnn.is_available(), "requires mkldnn")
+    def test_cache_conv_respects_mkldnn_flag(self):
+        # mkldnn decides the output layout of a channels_last_3d conv3d on CPU.
+        def conv3d():
+            with FakeTensorMode():
+                x = torch.empty(2, 4, 4, 4, 4).to(memory_format=torch.channels_last_3d)
+                w = torch.empty(4, 4, 3, 3, 3)
+                return torch.nn.functional.conv3d(x, w).stride()
+
+        enabled, disabled = self._check_cache_respects_flag(
+            lambda: torch.backends.mkldnn.flags(enabled=False), conv3d
+        )
+        self.assertNotEqual(enabled, disabled)
 
     def test_cache_key_constants(self):
         with FakeTensorMode() as fm:
@@ -6306,6 +6336,33 @@ class TestFakeTensorDispatchCacheDevice(_TestFakeTensorDispatchCacheHelpers, Tes
                 f"expected DifferentDeviceTensor, got {type(fake_wrapped_a)}"
             )
         self.assertFalse(fake_wrapped_a.inner_tensor.is_cpu)
+
+    def test_cache_conv_respects_cudnn_flag(self, device):
+        # cuDNN decides the output layout of a channels_last conv. Under
+        # inference mode, conv2d is cached under its own key rather than as
+        # aten.convolution, so cover both.
+        def conv():
+            with FakeTensorMode():
+                x = torch.empty_strided((2, 2, 2, 2), (8, 1, 4, 2), device=device)
+                w = torch.empty(2, 2, 1, 1, device=device)
+                return torch.nn.functional.conv2d(x, w).stride()
+
+        def conv_inference_mode():
+            with torch.inference_mode():
+                return conv()
+
+        # MIOpen only suggests channels_last when PYTORCH_MIOPEN_SUGGEST_NHWC is set.
+        uses_cudnn = (
+            self.device_type == "cuda"
+            and torch.backends.cudnn.is_available()
+            and torch.version.hip is None
+        )
+        for run in (conv, conv_inference_mode):
+            enabled, disabled = self._check_cache_respects_flag(
+                lambda: torch.backends.cudnn.flags(enabled=False), run
+            )
+            if uses_cudnn:
+                self.assertNotEqual(enabled, disabled)
 
 
 instantiate_device_type_tests(
