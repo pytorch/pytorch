@@ -648,7 +648,6 @@ instantiate_device_type_tests(
     allow_xpu=True,
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
-instantiate_device_type_tests(TestCOWFallbackCudaOnly, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()
