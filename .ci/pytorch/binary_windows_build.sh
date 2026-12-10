@@ -28,6 +28,9 @@ export NIGHTLIES_PYTORCH_ROOT="$PYTORCH_ROOT"
 if [[ "$OS" == "windows-arm64" ]]; then
     if [[ "$PACKAGE_TYPE" == 'libtorch' ]]; then
         ./windows/arm64/build_libtorch.bat
+    elif [[ "$PACKAGE_TYPE" == 'wheel' && -n "${DESIRED_PYTHONS:-}" ]]; then
+        # Every Python in DESIRED_PYTHONS on this runner, reusing build/.
+        bash ../wheel/windows/build_all.sh
     elif [[ "$PACKAGE_TYPE" == 'wheel' ]]; then
         ./windows/arm64/build_pytorch.bat
     fi

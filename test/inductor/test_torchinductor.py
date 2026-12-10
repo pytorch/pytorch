@@ -64,7 +64,11 @@ from torch._inductor.aoti_eager import (
     aoti_eager_cache_dir,
     load_aoti_eager_cache,
 )
-from torch._inductor.codegen.common import DataTypePropagation, OptimizationContext
+from torch._inductor.codegen.common import (
+    DataTypePropagation,
+    get_device_op_overrides,
+    OptimizationContext,
+)
 from torch._inductor.graph import GraphLowering
 from torch._inductor.test_case import maybe_fresh_cache, TestCase as InductorTestCase
 from torch._inductor.utils import (
@@ -88,10 +92,13 @@ from torch.testing._internal.common_cuda import (
     _get_torch_cuda_version,
     _get_torch_rocm_version,
     IS_SM90,
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FP8_GROUPED_GEMM,
+    PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
+    PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+    PLATFORM_SUPPORTS_INT_MM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM80OrLater,
     SM90OrLater,
     TEST_CUDNN,
     tf32_on_and_off,
@@ -126,6 +133,7 @@ from torch.testing._internal.common_utils import (
     IS_FBCODE,
     IS_LINUX,
     IS_MACOS,
+    IS_WINDOWS,
     IS_X86,
     isRocmArchAnyOf,
     MI200_ARCH,
@@ -139,7 +147,6 @@ from torch.testing._internal.common_utils import (
     skipIfRocm,
     skipIfRocmArch,
     skipIfTorchInductor,
-    skipIfWindows,
     skipIfXpu,
     subtest,
     TEST_WITH_ASAN,
@@ -163,6 +170,7 @@ importlib.import_module("filelock")
 
 from torch._inductor import config, cpu_vec_isa, test_operators
 from torch._inductor.compile_fx import compile_fx, compile_fx_inner, FxCompileMode
+from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
 from torch._inductor.utils import has_torchvision_roi_align
 from torch.testing._internal.common_utils import slowTest
 from torch.testing._internal.inductor_utils import (  # noqa: F401
@@ -182,6 +190,7 @@ from torch.testing._internal.inductor_utils import (  # noqa: F401
     RUN_TPU,
     skipCPUIf,
     skipCUDAIf,
+    skipIfMsvcCl,
 )
 from torch.testing._internal.triton_utils import (
     requires_cuda_and_triton,
@@ -271,7 +280,11 @@ test_int_dtypes = [
     torch.int64,
 ]
 
-if SM80OrLater or torch.backends.mps.is_built() or GPU_TYPE in ("xpu", "mtia"):
+if (
+    PLATFORM_SUPPORTS_BF16
+    or torch.backends.mps.is_built()
+    or GPU_TYPE in ("xpu", "mtia")
+):
     test_dtypes.append(torch.bfloat16)
 
 
@@ -503,6 +516,36 @@ def compute_grads(args, kwrags, results, grads):
         allow_unused=True,
         retain_graph=True,
     )
+
+
+def _conv_bwd_uses_triton_templates(
+    device: str, dtype: torch.dtype = torch.float32
+) -> bool:
+    # The lowering owns this predicate (NVIDIA CUDA disable, TRITON_TEMPLATES,
+    # is_big_gpu). Look it up on each call so the tests cannot drift.
+    from torch._inductor.kernel import conv as conv_kernel
+    from torch._inductor.utils import is_big_gpu
+
+    uses_triton = conv_kernel._conv_bwd_uses_triton_templates(device, dtype)
+    # Independent of that predicate. On a big ROCm GPU the e2e tests must take
+    # the Triton branch; the other branch only checks numerics and would pass
+    # without ever compiling a Triton conv backward.
+    if torch.version.hip and is_big_gpu():
+        if not uses_triton:
+            raise AssertionError(
+                "expected Triton conv backward templates on a big ROCm GPU"
+            )
+    return uses_triton
+
+
+def _collect_conv2d_grads(fn, x, weight, bias, grad_dtype=None):
+    inputs = [t.detach().clone().requires_grad_(True) for t in (x, weight, bias)]
+    out = fn(*inputs)
+    # Same upstream gradient for the eager and compiled calls. grad_dtype
+    # lets an fp64 reference reuse the low-precision runs' gradient.
+    torch.manual_seed(0)
+    out.backward(torch.randn_like(out, dtype=grad_dtype).to(out.dtype))
+    return (out.detach(), inputs[0].grad, inputs[1].grad, inputs[2].grad)
 
 
 def _assert_same_significant_strides(self: TestCase, actual, expected):
@@ -1595,11 +1638,10 @@ class CommonTemplate:
             ),
         )
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_dtype_device_layout(self):
         ns = "aten"
         op_name = "tril_indices"
@@ -1639,11 +1681,10 @@ class CommonTemplate:
             )
             self.assertEqual(ref, res)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_support_out(self):
         ns = "aten"
         op_name = "clamp"
@@ -1695,11 +1736,10 @@ class CommonTemplate:
             self.assertEqual(ref_tensor1, res_tensor1)
             self.assertEqual(ref_out_tensor1, res_out_tensor1)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_support_str(self):
         ns = "aten"
         op_name = "div"
@@ -1736,11 +1776,10 @@ class CommonTemplate:
             for ref_value, res_value in zip(ref_value_list, res_value_list):
                 self.assertEqual(ref_value, res_value)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_cache_hit(self):
         ns = "aten"
         op_name = "abs"
@@ -1781,11 +1820,10 @@ class CommonTemplate:
 
                 self.assertEqual(ref_value, res_value)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_with_persistent_cache(self):
         def fn(a):
             return torch.abs(a)
@@ -1829,11 +1867,10 @@ class CommonTemplate:
 
         self.assertTrue(kernel_lib_path in kernel_libs_abs_path)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_with_scalar(self):
         namespace_name = "aten"
         op_name = "add"
@@ -1903,11 +1940,10 @@ class CommonTemplate:
             self.assertEqual(len(ref_values), len(res_values))
             self.assertEqual(ref_values, res_values)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "Requires sm80")
     @skip_if_halide  # aoti
     @skip_if_pallas  # aoti
     @skip_if_triton_cpu  # aoti
-    @skipIfWindows(msg="aoti not support on Windows")
     def test_aoti_eager_override_registration(self):
         namespace_name = "aten"
         dispatch_key = "CPU"
@@ -2188,7 +2224,7 @@ class CommonTemplate:
 
         self.common(fn, [torch.linspace(-10, 10, 41)])
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
     def test_scatter_bf16(self):
         def fn(inp, src, index):
             return inp.scatter_add(0, index, src)
@@ -2287,7 +2323,6 @@ class CommonTemplate:
         assertGeneratedKernelCountEqual(self, 1)
 
     @config.patch({"fx_graph_cache": False})
-    @skipIfWindows(msg="torch._dynamo.exc.Unsupported")
     def test_forced_buffer_realize(self):
         # Test torch._test_inductor_realize forces a buffer to be realized
         def fn(a):
@@ -2298,7 +2333,6 @@ class CommonTemplate:
         self.assertEqual(torch._inductor.metrics.ir_nodes_pre_fusion, 2)
 
     @config.patch({"fx_graph_cache": False})
-    @skipIfWindows(msg="torch._dynamo.exc.Unsupported")
     def test_scheduler_vertical_fusion1(self):
         realize = test_operators.realize
 
@@ -2379,6 +2413,10 @@ class CommonTemplate:
         if is_cpp_backend(self.device) and not cpu_vec_isa.pick_vec_isa():
             raise unittest.SkipTest(
                 "inf to int cast is UB; scalar C++ results depend on the compiler"
+            )
+        if is_cpp_backend(self.device) and IS_WINDOWS:
+            raise unittest.SkipTest(
+                "inf to int cast is UB; clang-cl C++ results differ from GCC"
             )
 
         def fn():
@@ -2849,7 +2887,7 @@ class CommonTemplate:
         b = make_tensor(64, low=0, dtype=torch.float32, device=self.device)
         self.common(fn, (x, b))
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Requires sm80")
     @skip_if_gpu_halide  # accuracy issue
     def test_split_cumsum_low_prec(self):
         if is_cpp_backend(self.device):
@@ -2922,7 +2960,7 @@ class CommonTemplate:
             )
             self.common(fn, (inp,), atol=1e-5, rtol=1e-4, check_lowp=False)
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Requires sm80")
     @skip_if_gpu_halide  # accuracy issue
     def test_split_cumprod_low_prec(self):
         if is_cpp_backend(self.device):
@@ -3421,6 +3459,14 @@ class CommonTemplate:
 
         self.common(fn, (torch.rand(3, n),), check_lowp=False)
 
+    @parametrize("n", (100, 125, 1000))
+    def test_int64_reduction_odd_size(self, n):
+        def fn(x):
+            return x.prod(-1), x.amax(-1), x.amin(-1), x.argmax(-1), x.sum(-1)
+
+        x = torch.randint(0, 2, (3, n)) * 2 - 1
+        self.common(fn, (x,), check_lowp=False)
+
     def test_sum_dtype(self):
         sum_dtype = torch.double if self.device != "mps" else torch.bfloat16
 
@@ -3823,7 +3869,7 @@ class CommonTemplate:
 
         self.common(fn, (torch.randn(4, 1, 4),))
 
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "Requires sm80")
     @skip_if_gpu_halide  # https://github.com/halide/Halide/issues/8311
     def test_dist_bf16(self):
         def fn(a, b):
@@ -5485,7 +5531,7 @@ for dtype in (torch.int32, torch.int64):
         self.common(fn, (a2, b2))
 
     @skipIfPy312  # segfaults
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm(self):
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
@@ -5500,7 +5546,7 @@ for dtype in (torch.int32, torch.int64):
         )
 
     @skipIfPy312  # segfaults
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm2(self):
         def fn(a, b, scale, bias):
             return torch.mm(a, b.to(a.dtype)) * scale + bias
@@ -5517,7 +5563,7 @@ for dtype in (torch.int32, torch.int64):
         )
 
     @skipIfPy312  # segfaults
-    @skipCUDAIf(not SM80OrLater, "Requires sm80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm3(self):
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
@@ -6742,6 +6788,110 @@ for dtype in (torch.int32, torch.int64):
         )
 
     @skip_if_cpu
+    @with_tf32_off
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_conv_bwd_weight_backends": "ATEN",
+            "max_autotune_conv_bwd_input_backends": "ATEN,TRITON",
+        }
+    )
+    def test_conv2d_backward_mixed_aten_autotune(self):
+        # Weight backends are ATEN only. dW is call_aten_dw only when the
+        # input side actually gets Triton templates (ROCm or a big XPU).
+        # NVIDIA CUDA, MPS, and other devices without those templates lower
+        # the whole op through aten.convolution_backward.
+        if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
+            self.skipTest("Expected failure under subprocess compile mode")
+
+        def fn(x, weight, bias):
+            return torch.nn.functional.conv2d(x, weight, bias, padding=1)
+
+        torch.manual_seed(0)
+        x = torch.randn(2, 3, 8, 8, device=self.device)
+        weight = torch.randn(4, 3, 3, 3, device=self.device)
+        bias = torch.randn(4, device=self.device)
+        compiled = torch.compile(fn)
+        if _conv_bwd_uses_triton_templates(self.device, x.dtype):
+            actual, codes = run_and_get_code(
+                lambda: _collect_conv2d_grads(compiled, x, weight, bias)
+            )
+            self.assertEqual(actual, _collect_conv2d_grads(fn, x, weight, bias))
+            # A process-wide cpp_wrapper drops the Python ATen choice, so
+            # call_aten_dw is only present for the default wrapper.
+            if not config.cpp_wrapper:
+                self.assertIn("call_aten_dw", "\n".join(codes))
+        else:
+            self.assertEqual(
+                _collect_conv2d_grads(compiled, x, weight, bias),
+                _collect_conv2d_grads(fn, x, weight, bias),
+            )
+
+    @skip_if_cpu
+    # cpp_wrapper on MPS cannot compile this (get_mps_lib_0_handle undeclared).
+    @skip_if_mps
+    @with_tf32_off
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    @parametrize(
+        "weight_backends",
+        (
+            # ATen is the only weight candidate, so cpp_wrapper must use the
+            # aten.convolution_backward shim rather than call_aten_dw.
+            subtest("ATEN", name="weight_aten"),
+            # Both directions list ATEN and TRITON. The Python ATen choice is
+            # dropped; Triton is used where those kernels are enabled.
+            subtest("ATEN,TRITON", name="weight_aten_triton"),
+        ),
+    )
+    def test_conv2d_backward_mixed_aten_cpp_wrapper(self, dtype, weight_backends):
+        # 64->128 3x3 training backward, the shape that failed cpp_wrapper
+        # codegen on ROCm. Input backends stay ATEN,TRITON.
+        if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
+            self.skipTest("Expected failure under subprocess compile mode")
+
+        def fn(x, weight, bias):
+            return torch.nn.functional.conv2d(x, weight, bias, padding=1)
+
+        with config.patch(
+            {
+                "cpp_wrapper": True,
+                "max_autotune": True,
+                "max_autotune_conv_bwd_weight_backends": weight_backends,
+                "max_autotune_conv_bwd_input_backends": "ATEN,TRITON",
+            }
+        ):
+            torch.manual_seed(0)
+            x = torch.randn(2, 64, 8, 8, device=self.device, dtype=dtype)
+            weight = torch.randn(128, 64, 3, 3, device=self.device, dtype=dtype)
+            bias = torch.randn(128, device=self.device, dtype=dtype)
+            expected = _collect_conv2d_grads(fn, x, weight, bias)
+            # Eager and compiled may pick different cuDNN algorithms, so
+            # compare both against an fp64 reference.
+            inputs64 = [t.double() for t in (x, weight, bias)]
+            expected_fp64 = _collect_conv2d_grads(fn, *inputs64, grad_dtype=dtype)
+            actual, code = run_and_get_cpp_code(
+                lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
+            )
+            # Same predicate the lowering uses, read while max_autotune is on.
+            uses_triton = _conv_bwd_uses_triton_templates(self.device, dtype)
+        self.assertTrue(same(expected, actual, fp64_ref=expected_fp64))
+        self.assertIn("CppWrapperCodeCache", code)
+        self.assertNotIn("call_aten_dw", code)
+        self.assertNotIn("call_aten_dx", code)
+        # cpp_wrapper drops the Python ATen choices. Templates are emitted only
+        # when both directions can use them. An ATen-only weight direction, or
+        # a device without Triton templates, uses the aten shim instead.
+        aten_shim = (
+            re.search(r"aoti_torch_\w+_convolution_backward\b", code) is not None
+        )
+        weight_has_triton = "TRITON" in weight_backends.split(",")
+        if uses_triton and weight_has_triton:
+            self.assertFalse(aten_shim)
+            self.assertIn("triton_tem_fused_convolution_backward", code)
+        else:
+            self.assertTrue(aten_shim)
+
+    @skip_if_cpu
     @config.patch(
         {
             "max_autotune": True,
@@ -7515,6 +7665,27 @@ for dtype in (torch.int32, torch.int64):
             thread.start()
         for thread in threads:
             thread.join()
+
+    def test_call_from_new_thread(self):
+        # A new thread starts with no current CUDA context, even though its
+        # device matches; the compiled graph must still launch its kernels.
+        fn = torch.compile(lambda x: x.sin() + 1)
+        x = torch.randn(8, device=self.device)
+        expected = fn(x)
+        results = []
+
+        def run():
+            try:
+                results.append(fn(x))
+            except Exception as e:
+                results.append(e)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        if isinstance(results[0], Exception):
+            raise results[0]
+        self.assertEqual(results[0], expected)
 
     @skip_if_triton_cpu("Flaky on Triton CPU")
     @skip_if_gpu_halide  # https://github.com/halide/Halide/issues/8311
@@ -9182,7 +9353,7 @@ for dtype in (torch.int32, torch.int64):
     def test_infinitely_differentiable_gelu_backward_bfloat16(self):
         if self.device != "cuda":
             raise unittest.SkipTest("requires CUDA")
-        if not SM80OrLater:
+        if not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("uses bfloat16 which requires SM >= 80")
 
         def fn(grad, self):
@@ -11387,7 +11558,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(fn, (inp, False))
         self.common(fn, (inp, True))
 
-    @skipIfWindows(msg="Crash UT")
+    @skipIfMsvcCl("Crash UT")
     def test_sort_transpose(self):
         def fn(a, descending):
             return torch.sort(a, stable=True, descending=descending)
@@ -12745,13 +12916,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         def fn(x, idx):
             src = torch.ones(idx.size(0), device=x.device)
             x.index_put_((idx,), src)
-            return x.expand((2, x.shape[0]))
+            return x
+
+        def returns_view(x, idx):
+            return fn(x, idx).expand((2, x.shape[0]))
 
         a = torch.randn(1024)
         idx = torch.arange(10)
         torch._inductor.metrics.generated_kernel_count = 0
         self.common(fn, (a, idx))
         assertGeneratedKernelCountEqual(self, 1)
+        self.common(returns_view, (a, idx))
 
     def test_index_put_failed_reinplace(self):
         def fn(x, idx):
@@ -18702,7 +18877,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
     # If we serve from the cache, the init hook isn't called
     @config.patch({"fx_graph_cache": False, "fx_graph_remote_cache": False})
-    @skipIfWindows(msg="torch._dynamo.exc.Unsupported")
     def test_inner_fn_str_and_stride(self):
         def f(x):
             x = x + 1
@@ -18850,7 +19024,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(fn(x), torch.tensor(15, device=self.device))
         self.common(fn, (x,))
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
     @parametrize("dtype_x, dtype_y", dtypeview_dtype_pairs)
     def test_dtypeview(self, dtype_x, dtype_y):
         if TEST_WITH_ASAN:
@@ -18970,7 +19144,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         actual = torch.compile(fn)(x)
         self.assertEqual(ref, actual)
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
     @skip_if_gpu_halide  # https://github.com/halide/Halide/issues/8311
     def test_bfloat16_to_int16(self):
         def fn(a, b):
@@ -20392,8 +20566,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                         nonlocal inp_refs
                         nonlocal matmul_seen
 
-                        gc.collect()
                         if func is aten.mm.out:
+                            gc.collect()
                             matmul_seen = True
                             if len(inps) != 0:
                                 raise AssertionError(
@@ -20695,6 +20869,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(Model(), inputs)
 
     @requires_gpu_and_triton
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @parametrize("use_cat", [True, False])
     def test_copy_non_blocking_is_pinned(self, use_cat):
         def f(a_list):
@@ -23465,7 +23640,7 @@ if RUN_GPU:
                 )
                 torch._inductor.aot_compile(traced, inputs)
 
-        @skipCUDAIf(not SM90OrLater, "Requires sm90")
+        @skipCUDAIf(not has_grouped_mm_triton_support(), "Requires sm90")
         @requires_cuda_and_triton
         @config.patch(implicit_fallbacks=True)
         @parametrize("backend", ["cublaslt", "cutlass"])
@@ -24803,12 +24978,17 @@ if RUN_GPU:
                     "AOTICudaGuard device_guard(0)", 1, exactly=True
                 ).run(code)
             else:
-                FileCheck().check_count(
-                    f"with torch.{GPU_TYPE}._DeviceGuard(0)", 1, exactly=True
-                ).run(code)
+                device_ops = get_device_op_overrides(GPU_TYPE)
+                guard = (
+                    f"with {device_ops.device_guard(0)}"
+                    if device_ops.device_exchange_functions() is None
+                    else "= _exchange_device(0)"
+                )
+                FileCheck().check_count(guard, 1, exactly=True).run(code)
 
         @skipCUDAIf(
-            not SM90OrLater, "uses bfloat16 atomic add instrs which requires SM >= 90"
+            not PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
+            "uses bfloat16 atomic add instrs which requires SM >= 90",
         )
         def test_bf16_atomic_add(self):
             def fn(output, indices, values):
@@ -25421,7 +25601,8 @@ if RUN_GPU:
             for a, e in zip(actual, expected):
                 torch.testing.assert_close(a, e)
 
-        @unittest.skipIf(not SM90OrLater, "TMA requires SM90+")
+        # ROCm ran this test before SM90OrLater became NVIDIA-only; keep it running.
+        @unittest.skipIf(not SM90OrLater and not TEST_WITH_ROCM, "TMA requires SM90+")
         @config.patch(
             {
                 "triton.use_tensor_descriptor": True,
@@ -25675,6 +25856,97 @@ def _run_and_get_stripped_kernels(
 ) -> tuple[_T, list[str]]:
     result, codes = run_and_get_kernels(fn, *args, **kwargs)
     return result, [_strip_tmp_path(code) for code in codes]
+
+
+class ConvBackwardATenWrapperTest(TorchTestCase):
+    @parametrize("groups", (1, 2))
+    @parametrize("stride", (1, 2))
+    @parametrize("padding", (0, 1))
+    @parametrize("channels_last", (False, True))
+    def test_aten_autotune_wrappers_match_convolution_backward(
+        self, device, groups, stride, padding, channels_last
+    ):
+        # call_aten_dw / call_aten_dx are the ATen choices in conv backward
+        # autotune. They must write the requested gradient into the provided
+        # out tensor and match convolution_backward for that mask.
+        from torch._inductor.kernel.conv import call_aten_dw, call_aten_dx
+
+        stride_t = (stride, stride)
+        padding_t = (padding, padding)
+        in_channels = 4
+        out_channels = 6
+        kernel = 3
+        input_size = 8
+        out_h = (input_size + 2 * padding - kernel) // stride + 1
+        out_w = (input_size + 2 * padding - kernel) // stride + 1
+        x = torch.randn(2, in_channels, input_size, input_size, device=device)
+        weight = torch.randn(
+            out_channels,
+            in_channels // groups,
+            kernel,
+            kernel,
+            device=device,
+        )
+        grad_output = torch.randn(2, out_channels, out_h, out_w, device=device)
+        if channels_last:
+            x = x.contiguous(memory_format=torch.channels_last)
+            weight = weight.contiguous(memory_format=torch.channels_last)
+            grad_output = grad_output.contiguous(memory_format=torch.channels_last)
+
+        common = dict(
+            stride=stride_t,
+            padding=padding_t,
+            dilation=(1, 1),
+            transposed=False,
+            output_padding=(0, 0),
+            groups=groups,
+        )
+        grad_input_ref, grad_weight_ref, grad_bias_ref = (
+            torch.ops.aten.convolution_backward(
+                grad_output,
+                x,
+                weight,
+                None,
+                stride_t,
+                padding_t,
+                (1, 1),
+                False,
+                (0, 0),
+                groups,
+                (True, True, False),
+            )
+        )
+        self.assertIsNone(grad_bias_ref)
+
+        grad_weight = torch.empty_like(weight)
+        got_weight = call_aten_dw(
+            x,
+            grad_output,
+            out=grad_weight,
+            **common,
+        )
+        self.assertIs(got_weight, grad_weight)
+        self.assertEqual(got_weight, grad_weight_ref)
+
+        grad_input = torch.empty_like(x)
+        got_input = call_aten_dx(
+            grad_output,
+            weight,
+            out=grad_input,
+            **common,
+        )
+        self.assertIs(got_input, grad_input)
+        self.assertEqual(got_input, grad_input_ref)
+
+
+# Nothing here is CUDA-specific. Always instantiate, including XPU and MPS,
+# so the generic class is not collected without a device argument.
+instantiate_device_type_tests(
+    ConvBackwardATenWrapperTest,
+    globals(),
+    allow_mps=True,
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
