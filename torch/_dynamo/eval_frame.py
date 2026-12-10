@@ -2396,26 +2396,41 @@ def export(
             if out_guards is None:  # suppress mypy error
                 raise AssertionError("out_guards must not be None")
             fx_graph = torch.fx.Graph()
-            # Both signature names and pytree leaves follow args, then kwargs values.
-            arg_names = argument_names(original_signature, args, kwargs)
-            top_level_args = [*args, *kwargs.values()]
+            # Names are per top-level argument, while placeholders are per tensor leaf.
+            # Use the pre-run snapshot because the user function may mutate containers.
+            # De-duplicate because Graph.placeholder uniquifies node.name, not node.target,
+            # and duplicate targets cause GraphModule codegen to raise SyntaxError.
+            orig_args, orig_kwargs = pytree.tree_unflatten(flat_args, in_spec)
+            arg_names = argument_names(original_signature, orig_args, orig_kwargs)
+            arg_specs = [
+                *in_spec.child(0).children(),
+                *in_spec.child(1).children(),
+            ]
+            used_names: set[str] = set()
+
+            def unique_name(candidate: str) -> str:
+                name, suffix = candidate, 1
+                while name in used_names:
+                    name = f"{candidate}_{suffix}"
+                    suffix += 1
+                used_names.add(name)
+                return name
+
+            # Reserve the names of leaf arguments first so that generated names
+            # never force a real parameter to be renamed.
+            leaf_names = {
+                i: unique_name(name)
+                for i, (name, spec) in enumerate(zip(arg_names, arg_specs, strict=True))
+                if spec.is_leaf()
+            }
             flat_arg_names = []
-            used_names = set()
-            for name, arg in zip(arg_names, top_level_args, strict=True):
-                num_leaves = len(pytree.tree_leaves(arg))
-                names = (
-                    [name]
-                    if num_leaves == 1
-                    else [f"{name}_{i}" for i in range(num_leaves)]
-                )
-                for leaf_name in names:
-                    unique_name = leaf_name
-                    suffix = 1
-                    while unique_name in used_names:
-                        unique_name = f"{leaf_name}_{suffix}"
-                        suffix += 1
-                    used_names.add(unique_name)
-                    flat_arg_names.append(unique_name)
+            for i, (name, spec) in enumerate(zip(arg_names, arg_specs, strict=True)):
+                if spec.is_leaf():
+                    flat_arg_names.append(leaf_names[i])
+                else:
+                    flat_arg_names.extend(
+                        unique_name(f"{name}_{j}") for j in range(spec.num_leaves)
+                    )
             for i, arg in enumerate(flat_args):
                 if torch.is_tensor(arg):
                     node = fx_graph.placeholder(flat_arg_names[i])
