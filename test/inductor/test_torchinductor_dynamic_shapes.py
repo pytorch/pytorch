@@ -9,6 +9,8 @@ import os
 import sys
 import unittest
 
+import sympy
+
 import torch
 import torch.library
 from torch._dynamo.device_interface import DeviceInterface, get_interface_for_device
@@ -26,6 +28,7 @@ from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import IS_SM89
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    largeTensorTest,
     onlyAccelerator,
     onlyCPU,
     preserves_device_selection,
@@ -124,6 +127,10 @@ test_failures = {
     # PDL tests are CUDA SM90+ only, skip on CPU
     "test_pdl_mutation_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
     "test_pdl_template_and_delay_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
+    # dynamic shapes do not fold the final reduction into a mix order reduction
+    "test_pdl_kernel_after_folded_reduction_waits_dynamic_shapes": TestFailure(
+        ("cuda",)
+    ),
     # With tensorify enabled, SymInt div no longer graph-breaks; the full
     # model compiles but Inductor hangs on the complex dynamic-shape graph.
     "test_AllenaiLongformerBase_repro_dynamic_shapes": TestFailure(
@@ -212,6 +219,15 @@ class DynamicShapesOpTests:
                 self.assertEqual(compiled_fn(x), fn(x))
         self.assertEqual(counter.frame_count, 1)
 
+    def test_truncdiv_invalid_nan_comparison(self):
+        def fn(x, y):
+            n = torch.div(x.shape[1], y.shape[1], rounding_mode="trunc")
+            return x.new_zeros(()) + n
+
+        x = torch.randn(2, 512, device=self.device)
+        y = torch.randn(2, 64, device=self.device)
+        self.assertEqual(torch.compile(fn, dynamic=True)(x, y), fn(x, y))
+
     @torch._dynamo.config.patch(assume_static_by_default=False)
     def test_prod_backward_keeps_input_shape_dynamic(self):
         def fn(x):
@@ -223,6 +239,16 @@ class DynamicShapesOpTests:
             check_gradient=True,
             assert_dynamic_dims={0: (0, 1, 2, 3)},
         )
+
+    def test_float_pow_symint_exponent(self):
+        # Bias correction as in Adam-like optimizers: FloatPow(0.95, ToFloat(s0))
+        def fn(x):
+            return torch.lerp(x, x * 2, 0.05 / (1.0 - 0.95 ** x.shape[0]))
+
+        cfn = torch.compile(fn, fullgraph=True, dynamic=True)
+        for n in (8, 13):
+            x = torch.randn(n, device=self.device)
+            self.assertEqual(cfn(x), fn(x))
 
 
 if RUN_CPU:
@@ -425,6 +451,91 @@ if not TEST_WITH_ASAN:
                     )
 
     _reattach_markers_and_guards()
+
+
+@contextlib.contextmanager
+def _record_launches():
+    """Record (index dtype, size_hints) for every Triton kernel launched inside the
+    block. The index dtype ("i32" or "i64") is the type of the kernel's numel args."""
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    launched: list[tuple[str, dict[str, int]]] = []
+    run = CachingAutotuner.run
+
+    def recording_run(self, *args, **kwargs):
+        signature = self.triton_meta["signature"]
+        dtypes = {t for name, t in signature.items() if name.endswith("numel")}
+        if dtypes:
+            (dtype,) = dtypes
+            launched.append((dtype, dict(self.size_hints)))
+        return run(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
+        yield launched
+
+
+@contextlib.contextmanager
+def _record_launch_numels():
+    """Record (index dtype, numel) for every Triton kernel launched inside the block:
+    the numel is the product of the numel args passed to that launch."""
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    launched: list[tuple[str, int]] = []
+    run = CachingAutotuner.run
+
+    def recording_run(self, *args, **kwargs):
+        signature = self.triton_meta["signature"]
+        numels = [
+            (signature[name], arg)
+            for name, arg in zip(signature, args)
+            if "numel" in name and isinstance(arg, int)
+        ]
+        if numels:
+            dtype = "i64" if any(t == "i64" for t, _ in numels) else "i32"
+            launched.append((dtype, math.prod(arg for _, arg in numels)))
+        return run(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
+        yield launched
+
+
+@contextlib.contextmanager
+def _record_tensor_args():
+    """Record the number of tensor args of every Triton kernel launched inside the
+    block."""
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    counts: list[int] = []
+    run = CachingAutotuner.run
+
+    def recording_run(self, *args, **kwargs):
+        counts.append(sum(isinstance(arg, torch.Tensor) for arg in args))
+        return run(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(CachingAutotuner, "run", recording_run):
+        yield counts
+
+
+_INT32_TEST_LIMIT = 64 * 1024
+
+
+@contextlib.contextmanager
+def _lowered_int32_limit():
+    """Make dual_index_dtype_kernels dispatch on `size <= 64K` instead of
+    `size <= 2**31 - 1`, so that small test inputs reach both the int32 and the int64
+    kernel."""
+    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+
+    int32_index_conditions = SIMDKernelFeatures.int32_index_conditions
+
+    def lowered(self):
+        conds = int32_index_conditions(self)
+        return conds and [sympy.Le(cond.lhs, _INT32_TEST_LIMIT) for cond in conds]
+
+    with unittest.mock.patch.object(
+        SIMDKernelFeatures, "int32_index_conditions", lowered
+    ):
+        yield
 
 
 class TestInductorDynamic(DynamicShapesTestCase):
@@ -984,9 +1095,11 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(orig_w, w.grad)
 
     @onlyAccelerator
-    @parametrize("mode", ["avoid_32bit_indexing_guards"])
+    @parametrize("mode", ["avoid_32bit_indexing_guards", "dual_index_dtype_kernels"])
     def test_split_scan_int64_index(self, device, mode):
-        """A split scan (cumsum over a long row) compiled with int64 indexing."""
+        """A split scan (cumsum over a long row) compiled with int64 indexing: the
+        int64 kernel from avoid_32bit_indexing_guards, or the int64 variant that
+        dual_index_dtype_kernels builds next to the int32 one."""
 
         def fn(x):
             return torch.cumsum(x, -1)
@@ -1012,6 +1125,394 @@ class TestInductorDynamic(DynamicShapesTestCase):
         guards = str(_debug_get_cache_entry_list(fn.__code__)[0].guard_manager)
         self.assertEqual("<= 2147483647" in guards, not avoid_guards)
         self.assertEqual("'xnumel': 'i64'" in code, avoid_guards)
+
+    def _assert_dual_launch(self, compiled, fn, args, max_numel):
+        """Run compiled(*args), check it matches fn(*args), and check that only the
+        expected kernels ran: the int32 ones if max_numel (the largest buffer size, in
+        elements) is at most _INT32_TEST_LIMIT, else the int64 ones. Returns the
+        launches."""
+        expected = fn(*args)
+        with _record_launches() as launched:
+            self.assertEqual(compiled(*args), expected)
+        side = "i32" if max_numel <= _INT32_TEST_LIMIT else "i64"
+        self.assertEqual({dtype for dtype, _ in launched}, {side})
+        return launched
+
+    @onlyAccelerator
+    @parametrize("cooperative", [False, True])
+    def test_dual_index_dtype_reductions(self, device, cooperative):
+        """With dual_index_dtype_kernels, a dynamic-shape reduction compiles once into
+        an int32 and an int64 kernel and launches the one that fits each input: no
+        recompile, correct results, and no 2**31 guard. To reach both kernels with small
+        inputs, the int32 limit is lowered from 2**31 to 64K elements (the generated
+        check becomes `size <= 65536`). cooperative=True repeats this with cooperative
+        reductions, whose two kernels share one scratch workspace. Its shapes keep rows
+        <= the example's 8: a cooperative kernel launches rows * RSPLIT co-resident
+        blocks, with RSPLIT picked from the row hint."""
+
+        def fn(x):
+            return x.sum(-1), x.argmax(-1), torch.softmax(x, -1)
+
+        def make(shape):
+            if not cooperative:
+                return torch.randn(shape, device=device)
+            # A cooperative kernel reduces its long rows in a different order than
+            # eager: integer values keep the float sums exact, and one maximum per row
+            # keeps argmax from depending on which of several ties wins.
+            x = torch.randint(-8, 8, shape, device=device).float()
+            rows = torch.arange(shape[0], device=device)
+            x[rows, torch.randint(0, shape[1], (shape[0],), device=device)] = 8.0
+            return x
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with (
+            config.patch(
+                {
+                    "dual_index_dtype_kernels": True,
+                    "triton.force_cooperative_reductions": cooperative,
+                }
+            ),
+            _lowered_int32_limit(),
+        ):
+            x = make((8 if cooperative else 64, 512))
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            # Both sides of the limit, in either order, without recompiling.
+            shapes = (
+                [(8, 16384), (3, 7), (4, 30000), (8, 512)]
+                if cooperative
+                else [(512, 512), (3, 7), (300, 1000), (64, 512)]
+            )
+            for shape in shapes:
+                y = make(shape)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertEqual(counter.frame_count, 1)
+
+        if cooperative:
+            self.assertIn("RSPLIT", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("5GB")  # measured peak: 4.1 GiB (add)
+    @parametrize("op", ["sum", "add"])
+    @parametrize("dual", [False, True])
+    def test_dual_index_dtype_past_int32(self, device, op, dual):
+        """A real input past 2**31 elements, after compiling on a small one, for a
+        reduction and a pointwise kernel: without dual_index_dtype_kernels the int32
+        kernel's size guard fails and the graph recompiles; with it the int64 kernel
+        runs, tuned for sizes past 2**31, and nothing recompiles."""
+        fn = {"sum": lambda x: x.sum(-1), "add": lambda x: x + 1}[op]
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=dual):
+            x = torch.randint(-3, 3, (64, 2**15), dtype=torch.int8, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            # 2**31 + 2**15 elements: past the int32 range.
+            big = torch.randint(
+                -3, 3, (2**16 + 1, 2**15), dtype=torch.int8, device=device
+            )
+            with _record_launches() as launched, _record_launch_numels() as numels:
+                actual = compiled(big)
+            if dual:
+                # Each launch runs the kernel for the numel it gets: int64 past int32,
+                # int32 otherwise (e.g. the second stage of a split reduction, which
+                # this sum is on GPUs below sm100).
+                self.assertIn("i64", {dtype for dtype, _ in numels})
+                for dtype, numel in numels:
+                    self.assertEqual(dtype, "i64" if numel > 2**31 - 1 else "i32")
+                # The int64 kernel is tuned for sizes past int32.
+                for dtype, size_hints in launched:
+                    if dtype == "i64":
+                        self.assertGreaterEqual(math.prod(size_hints.values()), 2**31)
+            # Compare in chunks: eager on all of big needs another full-size output,
+            # and sum upcasts int8 to int64 (16 GiB).
+            for out, chunk in zip(actual.split(2**10), big.split(2**10), strict=True):
+                self.assertEqual(out, fn(chunk))
+        # Without dual kernels, the int32 kernel's size guard fails and recompiles.
+        self.assertEqual(counter.frame_count, 1 if dual else 2)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_hints(self, device):
+        """The int64 kernel is tuned for the sizes at which it runs: its size_hints come
+        from the example's sizes scaled by the smallest power of two that exceeds the
+        int32 limit (64K here, see _lowered_int32_limit), so 64x512 becomes 128x1024.
+        The int32 kernel keeps the example's hints."""
+
+        def fn(x):
+            return x.sum(-1)
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            compiled(torch.randn(64, 512, device=device))
+            with _record_launches() as launched:
+                compiled(torch.randn(32, 512, device=device))
+            self.assertEqual(launched, [("i32", {"x": 64, "r0_": 512})])
+            with _record_launches() as launched:
+                compiled(torch.randn(256, 512, device=device))
+            self.assertEqual(launched, [("i64", {"x": 128, "r0_": 1024})])
+
+    @onlyAccelerator
+    @config.patch({"trace.provenance_tracking_level": 1, "force_disable_caches": True})
+    def test_dual_index_dtype_provenance(self, device):
+        """The provenance mapping (kernel -> post-grad nodes) and the wrapper's
+        provenance comments have both the int32 and the int64 kernel of a dual pair."""
+        from torch._inductor import debug
+
+        def fn(x):
+            return x.sum(-1)
+
+        dumps = []
+        dump = debug.dump_inductor_provenance_info
+
+        def recording_dump():
+            dumps.append(dump())
+            return dumps[-1]
+
+        with (
+            debug.reset_provenance_globals(),
+            config.patch(dual_index_dtype_kernels=True),
+            unittest.mock.patch.object(
+                debug, "dump_inductor_provenance_info", recording_dump
+            ),
+        ):
+            _, (code, *_) = run_and_get_code(
+                torch.compile(fn, dynamic=True), torch.randn(64, 512, device=device)
+            )
+        (mapping,) = (d["cppCodeToPost"] for d in dumps if d.get("cppCodeToPost"))
+        # Keys are "<kernel name>:<debug handle>".
+        kernels = {key.rsplit(":", 1)[0]: nodes for key, nodes in mapping.items()}
+        self.assertEqual(len(kernels), 2)
+        self.assertTrue(all(kernels.values()))
+        for name in kernels:
+            self.assertIn(f"[Provenance debug handles] {name}:", code)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_same_buffers(self, device):
+        """The int32 and int64 kernels write the same buffers even when their hints
+        lead to different reduction choices. Forced here: only the kernel built with
+        the example's hints may be persistent. The looped one stores y and reloads it
+        after the amax, so it must keep y's buffer, which the persistent one would
+        remove; both then keep it."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch._inductor.codegen.triton import TritonKernel
+
+        should_use_persistent_reduction = TritonKernel.should_use_persistent_reduction
+        union_must_keep_buffers = SIMDScheduling._union_must_keep_buffers
+        rebuilt_keeping = []
+
+        def recording_union(kernels):
+            keep = union_must_keep_buffers(kernels)
+            if keep is not None:
+                rebuilt_keeping.append(keep)
+            return keep
+
+        def with_example_hints_only(self):
+            if V.graph.sizevars.optimization_hint_overrides_key is not None:
+                return False
+            return should_use_persistent_reduction(self)
+
+        def fn(x):
+            y = x
+            for _ in range(40):  # enough ops that y is stored rather than recomputed
+                y = (y * 1.01 + 0.1).sin()
+            return y - y.amax(-1, keepdim=True), y.sum(-1)
+
+        compiled = torch.compile(fn)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                TritonKernel, "should_use_persistent_reduction", with_example_hints_only
+            ),
+            unittest.mock.patch.object(
+                SIMDScheduling,
+                "_union_must_keep_buffers",
+                staticmethod(recording_union),
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            torch._dynamo.mark_dynamic(x, 0)
+            _, (code, *_) = run_and_get_code(compiled, x)
+            num_tensor_args = {}
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+                with _record_tensor_args() as counts:
+                    compiled(y)
+                num_tensor_args[rows] = counts
+
+        # The kernels really differ in persistence and were rebuilt keeping a buffer
+        # one of them would have removed; both get the same buffers.
+        self.assertIn("triton_per_", code)
+        self.assertIn("triton_red_", code)
+        self.assertTrue(rebuilt_keeping)
+        self.assertEqual(num_tensor_args[3], num_tensor_args[256])
+
+    @onlyAccelerator
+    def test_dual_index_dtype_multi_kernel(self, device):
+        """dual_index_dtype_kernels with triton.multi_kernel: each side of the
+        int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),
+        and each input launches only kernels of its side. Same lowered bound as
+        test_dual_index_dtype_reductions."""
+
+        def fn(x):
+            return x.sum(-1), x.argmax(-1)
+
+        from torch._inductor.codegen.multi_kernel import MultiKernelCall
+
+        run = MultiKernelCall.run
+
+        def run_without_binding(self, *args, **kwargs):
+            # Once its pick is final, MultiKernelCall binds the picked sub-kernel's run,
+            # which later launches would take without going through _record_launches.
+            run(self, *args, **kwargs)
+            self._bound_run = None
+
+        # A static reduction size keeps the reduction persistent, so multi_kernel
+        # adds a looped variant on each side of the int32/int64 dispatch.
+        compiled = torch.compile(fn)
+        with (
+            config.patch({"dual_index_dtype_kernels": True, "triton.multi_kernel": 1}),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(MultiKernelCall, "run", run_without_binding),
+        ):
+            x = torch.randn(64, 512, device=device)
+            torch._dynamo.mark_dynamic(x, 0)
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+
+        # Each side of the dispatch is a multi-kernel.
+        self.assertIn("multi_kernel_0.run(", code)
+        self.assertIn("multi_kernel_1.run(", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @parametrize("op", ["elementwise", "transposed", "index_select"])
+    def test_dual_index_dtype_pointwise(self, device, op):
+        """test_dual_index_dtype_reductions for pointwise kernels: a 1D elementwise
+        kernel, a 2D-tiled one (transposed copy) and an indirect-indexing gather from a
+        source larger than the output."""
+        fn = {
+            "elementwise": lambda x, idx: x * 2 + 1,
+            "transposed": lambda x, idx: x.t().contiguous() + 1,
+            "index_select": lambda x, idx: x.index_select(0, idx) + 1,
+        }[op]
+
+        def inputs(rows):
+            # x has more rows than idx (its own size symbol), so the gather's int32
+            # condition must include the source, not only the output.
+            x = torch.randn(rows + 20, 512, device=device)
+            return x, torch.randint(0, rows + 20, (rows,), device=device)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            args = inputs(64)
+            self.assertEqual(compiled(*args), fn(*args))
+            # x is the largest buffer: (rows + 20) * 512 elements. At 120 rows the
+            # gather's output fits the limit and x does not.
+            for rows in [512, 3, 300, 120, 64]:
+                launched = self._assert_dual_launch(
+                    compiled, fn, inputs(rows), (rows + 20) * 512
+                )
+                if op == "transposed":
+                    self.assertTrue(
+                        all(hints and "y" in hints for _, hints in launched)
+                    )
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_dual_index_dtype_unbacked(self, device):
+        """test_dual_index_dtype_pointwise for an unbacked size, which has no hint to
+        guard on (by default one int64 kernel): the int32 kernel runs whenever the
+        size fits."""
+
+        def fn(n):
+            return torch.ones(n.item(), 512, device=device) * 2 + 1
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            for rows in [64, 200, 3]:
+                self._assert_dual_launch(
+                    compiled, fn, (torch.tensor(rows),), rows * 512
+                )
+        self.assertEqual(counter.frame_count, 1)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_assume_32bit_indexing(self, device):
+        """assume_32bit_indexing takes precedence over dual_index_dtype_kernels: a
+        single int32 kernel, with its size guard."""
+
+        def fn(x):
+            return x * 2 + 1
+
+        compiled = torch.compile(fn, dynamic=True)
+        x = torch.randn(64, 512, device=device)
+        with config.patch(dual_index_dtype_kernels=True, assume_32bit_indexing=True):
+            self.assertEqual(compiled(x), fn(x))
+            with _record_launches() as launched:
+                compiled(x)
+        self.assertEqual([dtype for dtype, _ in launched], ["i32"])
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_cat(self, device):
+        """test_dual_index_dtype_pointwise for a concat of graph inputs. Up to
+        config.max_pointwise_cat_inputs inputs, the concat is lowered as one pointwise
+        kernel (the copies fused horizontally) instead of a foreach combo kernel, so it
+        gets the int32 and int64 kernels."""
+
+        def fn(a, b, c):
+            return torch.cat([a, b, c])
+
+        def inputs(rows):
+            return [torch.randn(rows, 64, device=device) for _ in range(3)]
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            # rows != 64 on the first call, so duck sizing does not tie rows to columns.
+            args = inputs(100)
+            actual, (code, *_) = run_and_get_code(compiled, *args)
+            self.assertEqual(actual, fn(*args))
+            # The output is the largest buffer: 3 * rows * 64 elements.
+            for rows in [512, 3, 300, 400, 64]:
+                self._assert_dual_launch(compiled, fn, inputs(rows), 3 * rows * 64)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertNotIn("triton_for_fused", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_foreach_cat_keeps_guard(self, device):
+        """A concat of more than config.max_pointwise_cat_inputs graph inputs is a
+        foreach combo kernel, which dual_index_dtype_kernels does not cover: it keeps a
+        single int32 kernel and its size guard. Flip this if combo kernels get covered."""
+
+        def fn(*xs):
+            return torch.cat(xs)
+
+        n = config.max_pointwise_cat_inputs + 1
+        xs = [torch.randn(64, 64, device=device) for _ in range(n)]
+        with config.patch(dual_index_dtype_kernels=True):
+            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), *xs)
+        self.assertEqual(actual, fn(*xs))
+        self.assertIn("triton_for_fused", code)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertIn("2147483647", str(entry.guard_manager))
 
     @onlyAccelerator
     @torch._dynamo.config.patch(
@@ -1401,6 +1902,27 @@ class TestInductorDynamic(DynamicShapesTestCase):
         from torch._dynamo.convert_frame import FRAME_COMPILE_COUNTER
 
         self.assertEqual(FRAME_COMPILE_COUNTER[0], 1)
+
+    @parametrize("ndim", [1, 2, 3])
+    def test_conv_backward_no_recompile(self, device, ndim):
+        conv = getattr(torch.nn.functional, f"conv{ndim}d")
+        weight = torch.randn(16, 1, *[3] * ndim, device=device, requires_grad=True)
+
+        def fn(x):
+            return conv(x, weight, padding=2, groups=16)
+
+        cnt = CompileCounterWithBackend("inductor")
+        cfn = torch.compile(fn, backend=cnt, dynamic=True)
+        for b, s in [(2, 6), (3, 7), (4, 9)]:
+            x = torch.randn(b, 16, *[s] * ndim, device=device, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+
+            cfn(x).sum().backward()
+            fn(x_ref).sum().backward()
+
+            self.assertEqual(x.grad, x_ref.grad)
+
+        self.assertEqual(cnt.frame_count, 1)
 
     @parametrize(
         "op",
