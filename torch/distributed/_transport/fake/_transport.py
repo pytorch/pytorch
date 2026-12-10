@@ -349,10 +349,8 @@ class FakeTransport(Transport):
     def unregister_memory(self, memory: Any, *, timeout: float | None = None) -> None:
         """Unregister a ``FakeMemory`` handle (no-op if already unregistered while open)."""
         _validate_timeout(timeout)
-        if not isinstance(memory, FakeMemory):
-            raise TypeError("memory must be a FakeMemory")
-        if memory._transport is not self:
-            raise ValueError("memory does not belong to this FakeTransport")
+        if not isinstance(memory, FakeMemory) or memory._transport is not self:
+            raise TypeError("memory was not registered by this transport")
         with self._lock:
             self._ensure_open()
             reg = memory._registration
@@ -389,13 +387,12 @@ class FakeTransport(Transport):
     ) -> None:
         with self._lock:
             self._ensure_open()
-            if mutable:
-                if not isinstance(local_buffer, FakeMutableMemoryView):
-                    raise TypeError("read requires a FakeMutableMemoryView")
-            elif not isinstance(local_buffer, FakeMemoryView):
-                raise TypeError("write requires a FakeMemoryView")
-            if local_buffer._memory._transport is not self:
-                raise ValueError("local view does not belong to this FakeTransport")
+            expected_type = FakeMutableMemoryView if mutable else FakeMemoryView
+            if (
+                not isinstance(local_buffer, expected_type)
+                or local_buffer._memory._transport is not self
+            ):
+                raise TypeError("local_buffer was not registered by this transport")
             local_buffer._memory._registration.ensure_active()
             if not isinstance(remote_buffer, FakeRemoteBuffer):
                 raise TypeError("remote buffer must be a FakeRemoteBuffer")
