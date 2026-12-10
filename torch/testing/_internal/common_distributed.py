@@ -864,8 +864,20 @@ class MultiProcessTestCase(TestCase):
     def world_size(self) -> int:
         return DEFAULT_WORLD_SIZE
 
-    # Overriddnen by a cross-node launcher (TODO). Otherwise the whole world is local.
+    # Overridden by a cross-node launcher (TODO).
+    # Otherwise the whole world is local and the local_rank is global rank.
     _local_world_size: int | None = None
+    _local_rank: int | None = None
+
+    @property
+    def local_rank(self) -> int:
+        if self._local_rank is None:
+            return self.rank
+        return self._local_rank
+
+    @local_rank.setter
+    def local_rank(self, value: int) -> None:
+        self._local_rank = value
 
     @property
     def local_world_size(self) -> int:
@@ -923,7 +935,6 @@ class MultiProcessTestCase(TestCase):
 
         self.processes = []  # type: ignore[var-annotated]
         self.rank = self.MAIN_PROCESS_RANK
-        self.local_rank = self.MAIN_PROCESS_RANK
         with tempfile.NamedTemporaryFile(delete=False) as f:
             self.file_name = f.name
         # pid to pipe consisting of error message from process.
@@ -1019,7 +1030,6 @@ class MultiProcessTestCase(TestCase):
     ) -> None:
         self = cls(test_name)
         self.rank = rank
-        self.local_rank = rank
         self.file_name = file_name
         self.run_test(test_name, parent_pipe)
 
