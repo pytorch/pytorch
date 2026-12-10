@@ -190,17 +190,12 @@ class FSDPState(_State):
             self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         ):
             return
-        # The sharded gradients are allocated on the reduce-scatter stream or,
-        # when the post-reduce ops cast or copy them, on the all-reduce stream
-        # or an all-reduce hook stream
         streams = {
-            self._comm_ctx.reduce_scatter_stream,
-            self._comm_ctx.all_reduce_stream,
+            stream
+            for state in self._state_ctx.all_states
+            for fsdp_param_group in state._fsdp_param_groups
+            for stream in fsdp_param_group._gradient_allocation_streams()
         }
-        for state in self._state_ctx.all_states:
-            for fsdp_param_group in state._fsdp_param_groups:
-                if fsdp_param_group._all_reduce_hook_stream is not None:
-                    streams.add(fsdp_param_group._all_reduce_hook_stream)
         current_stream = self._device_handle.current_stream()
         for stream in streams:
             if event is None:
