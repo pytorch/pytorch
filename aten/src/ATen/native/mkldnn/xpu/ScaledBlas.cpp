@@ -1181,6 +1181,9 @@ static void _scaled_mm_xpu_v2_impl(
     const std::optional<Tensor>& accumulator,
     const Scalar& beta,
     const Scalar& alpha) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      mat_a.scalar_type() != kFloat6_e2m3fn_x4,
+      "MXFP6 scaled_mm requires an NVIDIA CUDA device");
   // Materialize the scale lists so the existing acceptance helpers (which
   // take ArrayRef<Tensor>) work unchanged.
   std::vector<Tensor> scale_a(scale_a_list.begin(), scale_a_list.end());

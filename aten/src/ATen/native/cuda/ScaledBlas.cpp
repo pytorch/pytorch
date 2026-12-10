@@ -1716,6 +1716,15 @@ void scaled_mm_cuda_v2_impl(
           const Scalar& beta,
           const Scalar& alpha) {
   const char* op_name = accumulator ? "torch._scaled_addmm" : "torch._scaled_mm";
+  // MXFP6 runs through the native-AOT kernels for _scaled_mm_v2
+  // (torch/_native/ops/scaled_mm/aot.py), consulted before this impl, so this
+  // kernel only sees MXFP6 when they are not embedded for this device.
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      mat_a.scalar_type() != kFloat6_e2m3fn_x4,
+      "MXFP6 scaled_mm needs an SM100-family NVIDIA GPU and a PyTorch build "
+      "with its native-AOT kernels embedded (Linux CUDA builds run "
+      "tools/native_aot/build_stage2.py with an SM100-family target in "
+      "TORCH_CUDA_ARCH_LIST); this build has none for this device.");
   bool allowed_device = scaled_mm_arch_allowed();
   TORCH_CHECK_NOT_IMPLEMENTED(
       allowed_device,
