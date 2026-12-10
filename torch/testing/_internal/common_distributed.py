@@ -1793,6 +1793,8 @@ class MultiProcContinuousTest(TestCase):
     rdvz_file: str | None = None
     # timeout configured per class
     timeout: timedelta = timedelta(seconds=120)
+    # How long the other ranks get to finish once a rank fails or skips
+    failure_grace_seconds: float = 30.0
     # Poison pill for rest of tests if one of them fails
     poison_pill: bool = False
     # Flag for lazy process spawning (to support instantiate_device_type_tests)
@@ -2137,22 +2139,68 @@ class MultiProcContinuousTest(TestCase):
             logger.debug(f"Sending Rank {i}: {self.id()}")  # noqa: G004
             task_queue.put(self.id())
 
+    def _wait_for_workers(self) -> tuple[dict[int, Any], int | None]:
+        # Poll every rank instead of waiting on them in rank order: a rank that
+        # fails or skips leaves the others blocked in any collective they share
+        # (e.g. the barrier after each run_subtests subtest), so waiting on a
+        # blocked rank first hides the failure until that rank times out. Once
+        # a rank has finished early, the ranks still running after
+        # failure_grace_seconds are blocked on it and get killed.
+        timeout = get_timeout(self.id())
+        deadline = time.monotonic() + timeout
+        results: dict[int, Any] = {}
+        first_done: int | None = None
+        while len(results) < len(self.processes) and time.monotonic() < deadline:
+            for rank, (p, completion_queue) in enumerate(
+                zip(self.processes, self.completion_queues)
+            ):
+                if rank in results:
+                    continue
+                try:
+                    rv = completion_queue.get_nowait()
+                except queue.Empty:
+                    if p.is_alive():
+                        continue
+                    try:
+                        rv = completion_queue.get_nowait()
+                    except queue.Empty:
+                        rv = RuntimeError(f"Exited with {p.exitcode}")
+                results[rank] = rv
+                if first_done is None and isinstance(rv, BaseException):
+                    first_done = rank
+                    deadline = min(
+                        deadline, time.monotonic() + self.failure_grace_seconds
+                    )
+            time.sleep(0.01)
+        for rank, p in enumerate(self.processes):
+            if rank in results:
+                continue
+            if first_done is None:
+                results[rank] = RuntimeError(f"Process timed out after {timeout}s")
+                continue
+            p.kill()
+            p.join()
+            results[rank] = RuntimeError(
+                f"Killed: still running {self.failure_grace_seconds}s after rank "
+                f"{first_done} stopped with {type(results[first_done]).__name__}, "
+                "so likely blocked in a collective with it"
+            )
+        return results, first_done
+
     def _worker_run_main_wait(self, fn):
         @wraps(fn)
         def wrapper(self):
             if self.rank == self.MAIN_PROCESS_RANK:
                 logger.debug(f"Waiting for workers to finish {self.id()}")  # noqa: G004
-                # Drain all completion queues before raising any exception,
-                # so stale results don't desync subsequent tests. A failure on
-                # any rank takes precedence over a skip on another.
+                results, first_done = self._wait_for_workers()
+                # Collect every rank's result before raising any exception, so
+                # stale results don't desync subsequent tests. A failure on any
+                # rank takes precedence over a skip on another, and the rank
+                # that stopped first goes first since it holds the root cause.
                 failure = None
                 skip = None
-                for i, (p, completion_queue) in enumerate(
-                    zip(self.processes, self.completion_queues)
-                ):
-                    rv = retrieve_result_from_completion_queue(
-                        p, completion_queue, timeout=get_timeout(self.id())
-                    )
+                for i in sorted(results, key=lambda rank: rank != first_done):
+                    rv = results[i]
                     if isinstance(rv, unittest.SkipTest):
                         skip = skip or rv
                         continue

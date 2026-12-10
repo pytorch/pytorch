@@ -27,25 +27,48 @@ def _sleep():
     time.sleep(1000)
 
 
+def _put_and_sleep(completion_queue, rv):
+    completion_queue.put(rv)
+    time.sleep(1000)
+
+
+def _block(completion_queue):
+    # Like a rank blocked in a collective with a rank that failed
+    time.sleep(1000)
+
+
+def _exit(completion_queue):
+    pass
+
+
 class TestMultiProcContinuousHarness(TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.Fake, cls.Hung = _classes()
 
-    def _wait(self, results):
+    def _wait(self, results, first_done=None):
         self.Fake.poison_pill = False
         t = self.Fake("test_x")
         t.rank = t.MAIN_PROCESS_RANK
-        t.processes = [None] * len(results)
-        t.completion_queues = [None] * len(results)
-        it = iter(t.id() if r == "ok" else r for r in results)
+        rvs = {i: t.id() if r == "ok" else r for i, r in enumerate(results)}
         with patch.object(
-            cd, "retrieve_result_from_completion_queue", lambda *a, **k: next(it)
+            self.Fake, "_wait_for_workers", lambda self: (rvs, first_done)
         ):
             t.test_x()
-        # Every queue must be drained so the next test sees its own results.
-        self.assertIsNone(next(it, None))
+
+    def _start(self, targets):
+        ctx = multiprocessing.get_context("spawn")
+        t = self.Fake("test_x")
+        t.processes, t.completion_queues = [], []
+        for target, *args in targets:
+            q = ctx.Queue()
+            p = ctx.Process(target=target, args=(q, *args), daemon=True)
+            p.start()
+            t.processes.append(p)
+            t.completion_queues.append(q)
+        self.addCleanup(lambda: [p.kill() for p in t.processes])
+        return t
 
     def test_failure_beats_skip(self):
         for results in (
@@ -69,6 +92,28 @@ class TestMultiProcContinuousHarness(TestCase):
     def test_pass(self):
         self._wait(["ok", "ok"])
         self.assertFalse(self.Fake.poison_pill)
+
+    def test_first_failure_is_raised(self):
+        # A rank killed while blocked on the failed rank is not the root cause.
+        with self.assertRaises(ValueError):
+            self._wait([RuntimeError("killed"), ValueError("v")], first_done=1)
+
+    def test_failure_kills_blocked_ranks(self):
+        t = self._start([(_block,), (_put_and_sleep, ValueError("v"))])
+        start = time.monotonic()
+        with patch.object(t, "failure_grace_seconds", 1.0):
+            results, first_done = t._wait_for_workers()
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(first_done, 1)
+        self.assertIsInstance(results[1], ValueError)
+        self.assertRegex(str(results[0]), "Killed: still running .* after rank 1")
+        self.assertFalse(t.processes[0].is_alive())
+
+    def test_exited_rank_is_failure(self):
+        t = self._start([(_exit,)])
+        results, first_done = t._wait_for_workers()
+        self.assertEqual(first_done, 0)
+        self.assertRegex(str(results[0]), "Exited with 0")
 
     def test_poison_pill_not_inherited(self):
         # A failure in a base test class must not skip a subclass's tests.
