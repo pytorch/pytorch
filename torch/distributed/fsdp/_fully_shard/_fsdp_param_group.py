@@ -330,6 +330,10 @@ class FSDPParamGroup:
         # Whether to allocate the gradient reduction buffers on the current
         # stream, see Note [Reduce buffers on the current stream]
         self.reduce_buffers_in_current_stream: bool = False
+        # Whether a reduction used reduce_buffers_in_current_stream, so that a
+        # sharded gradient may be on the current stream. It stays set after the
+        # option is unset.
+        self._grads_maybe_on_current_stream: bool = False
         # Whether to unshard in backward: can be overridden by the user if the
         # parameters in this group are not needed for backward (e.g. embedding)
         self.unshard_in_backward: bool = True
@@ -836,6 +840,9 @@ class FSDPParamGroup:
                         partial_input = self._prepare_partial_reduce_output(
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
+                self._grads_maybe_on_current_stream |= (
+                    self.reduce_buffers_in_current_stream
+                )
                 (
                     reduce_buffers,
                     reduce_scatter_event,
@@ -872,6 +879,7 @@ class FSDPParamGroup:
                     prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
                     all_reduce_comm=self._all_reduce_comm,
                     reduce_buffers_in_current_stream=self.reduce_buffers_in_current_stream,
+                    grads_maybe_on_current_stream=self._grads_maybe_on_current_stream,
                 )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
@@ -1108,13 +1116,15 @@ class FSDPParamGroup:
         self._release_all_reduce_state(post_reduce_event)
 
     def _release_all_reduce_state(self, post_reduce_event: torch.Event | None):
-        # The held buffers return to the pool of the stream that allocated them,
-        # which may differ from the current stream
+        # The held buffers return to the pool of the stream that allocated them.
+        # Every caller already made the current stream wait on the post-reduce
+        # event, so only another allocation stream needs to wait.
         state = self._all_reduce_state
         if (
             state is not None
             and state.allocation_stream is not None
             and post_reduce_event is not None
+            and state.allocation_stream != self.device_handle.current_stream()
         ):
             state.allocation_stream.wait_event(post_reduce_event)
         self._all_reduce_state = None
