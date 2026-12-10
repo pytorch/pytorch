@@ -1349,7 +1349,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
         def fn(x):
             y = x
-            for _ in range(40):  # enough ops that y is stored rather than recomputed
+            # Enough ops that the looped version stores y, or a value partway
+            # through its chain, rather than recomputing it all from the input.
+            for _ in range(40):
                 y = (y * 1.01 + 0.1).sin()
             return y - y.amax(-1, keepdim=True), y.sum(-1)
 
@@ -1436,7 +1438,9 @@ else:
 
         def fn(x):
             y = x
-            for _ in range(40):  # enough ops that y is stored rather than recomputed
+            # Enough ops that the looped version stores y, or a value partway
+            # through its chain, rather than recomputing it all from the input.
+            for _ in range(40):
                 y = (y * 1.01 + 0.1).sin()
             return y - y.amax(-1, keepdim=True), y.sum(-1)
 
@@ -1510,7 +1514,9 @@ else:
 
         def fn(x, w):
             y = torch.mm(x, w)  # dead after the reduction kernel, which reuses it
-            for _ in range(40):  # enough ops that y is stored rather than recomputed
+            # Enough ops that the looped version stores y, or a value partway
+            # through its chain, rather than recomputing it all from the input.
+            for _ in range(40):
                 y = (y * 1.01 + 0.1).sin()
             return y - y.amax(-1, keepdim=True), y.sum(-1)
 
