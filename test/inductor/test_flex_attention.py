@@ -2794,6 +2794,46 @@ class TestFlexAttention(InductorTestCase):
         self.run_test_with_paged_attention(all_bias, dtype, device=device)
 
     @supported_platform
+    @common_utils.parametrize(
+        "capture",
+        [
+            "computed",
+            "computed_permuted",
+            "computed_expanded",
+            "computed_strided",
+            "input_strided",
+        ],
+    )
+    def test_captured_buffer_layouts(self, device, capture):
+        make_pad = {
+            "computed": lambda m, m2x: m.bool(),
+            "computed_permuted": lambda m, m2x: m.t().contiguous().bool().t(),
+            "computed_expanded": lambda m, m2x: m[1:].bool().expand(B, S),
+            "computed_strided": lambda m, m2x: m.repeat_interleave(2, 1).bool()[:, ::2],
+            "input_strided": lambda m, m2x: m2x[:, ::2],
+        }[capture]
+
+        def fn(q, k, v, attn_mask, attn_mask_2x):
+            pad = make_pad(attn_mask, attn_mask_2x)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(pad[b, kv_idx], score, -float("inf"))
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return pad[b, kv_idx] & (q_idx >= kv_idx)
+
+            block_mask = create_block_mask(mask_mod, B, None, S, S, device=device)
+            return flex_attention(q, k, v, score_mod=score_mod, block_mask=block_mask)
+
+        q, k, v = (torch.randn(B, H, S, D, device=device) for _ in range(3))
+        attn_mask = torch.ones(B, S, dtype=torch.long, device=device)
+        attn_mask[1, S // 2 :] = 0
+        attn_mask_2x = attn_mask.repeat_interleave(2, 1).bool()
+        inputs = (q, k, v, attn_mask, attn_mask_2x)
+        out = torch.compile(fn)(*inputs)
+        self.assertEqual(out, fn(*inputs), atol=2e-5, rtol=2e-5)
+
+    @supported_platform
     @skip_on_cpu
     @common_utils.parametrize(
         "trailing_shape,trailing_indices",

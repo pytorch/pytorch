@@ -104,6 +104,14 @@ def lower_cpu(
             "torch.compile on current platform is not supported for CPU."
         )
 
+    score_mod_other_buffers, mask_mod_other_buffers = (
+        [
+            b if isinstance(b, (TensorBox, sympy.Expr)) else TensorBox(b)
+            for b in maybe_realize(bufs)
+        ]
+        for bufs in (score_mod_other_buffers, mask_mod_other_buffers)
+    )
+
     fake_buffers: list[Buffer] = []
 
     # [Note] Handle the case where the split sizes are not statically known.
