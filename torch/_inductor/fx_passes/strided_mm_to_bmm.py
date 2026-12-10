@@ -74,7 +74,8 @@ def should_rewrite(match: Match) -> bool:
     ):
         return False
     K = clone_val.shape[-1]
-    if not isinstance(K, int):
+    # an empty copy has nothing to save, and the rewrite's view(-1, R, K) of it would be ambiguous
+    if not isinstance(K, int) or statically_known_true(clone_val.numel() == 0):
         return False
     gemms = _gemms_on_copy(clone, K)
     if gemms is None:
@@ -153,7 +154,7 @@ def _gemms_on_copy(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
         if view.target not in _VIEWS:
             return None
         view_val = view.meta["val"]
-        if view_val.ndim != 2 or view_val.shape[1] != K:
+        if view_val.ndim != 2 or not statically_known_true(view_val.shape[1] == K):
             return None
         for gemm in view.users:
             if gemm.target not in _GEMMS or gemm.kwargs:
@@ -167,8 +168,9 @@ def _gemms_on_copy(clone: torch.fx.Node, K: int) -> list[torch.fx.Node] | None:
             if mat1 is not view or w is view or w.meta["val"].dtype != dtype:
                 return None
             M = w.meta["val"].shape[1]
-            # the byte model compares sizes, so M (like K) must be static to not guard
-            if not isinstance(M, int):
+            # the byte model compares sizes, so M (like K) must be static to not guard; an empty
+            # GEMM has nothing to save, and the rewrite's view(-1, M) of its output would be ambiguous
+            if not isinstance(M, int) or M == 0:
                 return None
             if bias is not None:
                 bias_val = bias.meta["val"]
@@ -199,10 +201,20 @@ def _batch_rows(t: torch.Tensor) -> int | None:
         if not (isinstance(R, int) and batch_merges and row_merges):
             continue
         # cuBLAS reads [R, K] in place with a unit stride in K (row-major) or in R (column-major)
-        # and the other stride at least the row / column length (no overlap)
-        if known(k_stride == 1) and known(r_stride >= max(1, K)):
+        # and the other stride at least the row / column length (no overlap) and 16-byte aligned
+        # like pad_mm's alignment (H100, bf16, R = 132: a 264-byte stride loses 1.3-3.1x to the mm)
+        align = 16 // t.element_size()
+        if (
+            known(k_stride == 1)
+            and known(r_stride >= max(1, K))
+            and known(r_stride % align == 0)
+        ):
             return R
-        if known(r_stride == 1) and known(k_stride >= R):
+        if (
+            known(r_stride == 1)
+            and known(k_stride >= R)
+            and known(k_stride % align == 0)
+        ):
             return R
     return None
 

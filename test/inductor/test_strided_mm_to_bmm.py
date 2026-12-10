@@ -356,6 +356,28 @@ class TestStridedMmToBmm(TestCase):
 
         self.check(fn, x, w, b, rewrites=0)
 
+    @parametrize("bias", [False, True])
+    def test_empty_out_features(self, device, bias):
+        # M = 0: nothing to save, and the rewrite's view(-1, 0) would be ambiguous
+        x, _, _ = self.inputs(device)
+        w, b = (
+            param(torch.randn(N, 0, device=device)),
+            param(torch.randn(0, device=device)),
+        )
+
+        def fn(x, w, b):
+            t = x.transpose(1, 2).reshape(B * D, N)
+            return torch.addmm(b, t, w) if bias else torch.mm(t, w)
+
+        self.check(fn, x, w, b, rewrites=0)
+
+    @parametrize("d", [132, 136])
+    def test_unaligned_rows_stride(self, device, d):
+        # In the transposed layout the bmm reads T with a stride of R elements between columns, which
+        # cuBLAS wants 16-byte aligned (H100, bf16, R = 132: a 264-byte stride loses 1.3-3.1x)
+        x, w, _ = self.inputs(device, torch.bfloat16, d=d)
+        self.check(token_linear, x, w, rewrites=int(d % 8 == 0), dtype=torch.bfloat16)
+
     @parametrize("d", [16, 31, 32])
     def test_few_rows_per_batch(self, device, d):
         x, w, _ = self.inputs(device, torch.bfloat16, d=d)
