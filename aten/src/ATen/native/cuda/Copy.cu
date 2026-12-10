@@ -7,6 +7,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CachingHostAllocator.h>
+#include <ATen/cuda/detail/ROCmArch.h>
 #include <ATen/cuda/PeerToPeerAccess.h>
 #include <ATen/native/Copy.h>
 #include <ATen/native/TensorIterator.h>
@@ -20,7 +21,10 @@
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/CallOnce.h>
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
+
+#include <array>
 
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
 #include <cuda_fp8.h>
@@ -185,9 +189,216 @@ void float8_copy_kernel_cuda(TensorIteratorBase &iter) {
   }
 }
 
+#ifdef USE_ROCM
+namespace {
+
+// Copies of fewer elements are launch-bound. The kernels below are faster there
+// too, but their launches cost more host time than the generic kernel's, so
+// such copies keep the generic path.
+constexpr int64_t kRocmCopyMinNumel = int64_t{1} << 21;
+// Bytes per destination store of strided_gather_copy_kernel, the widest global
+// store (memory::aligned_vector).
+constexpr int kStridedGatherCopyVectorBytes = 16;
+// The gather beats the generic kernel on gfx1250 only for source strides of at
+// most this many bytes, and from about this many elements per CU (2^21 on 96
+// CUs, 2^22 on 192).
+constexpr int64_t kStridedGatherCopyMaxSrcStride = 4;
+constexpr int64_t kStridedGatherCopyMinNumelPerCU = (int64_t{1} << 21) / 96;
+
+// The smallest copy that takes strided_gather_copy_kernel on the device, or 0 if
+// the device is not gfx1250.
+int64_t strided_gather_copy_min_numel(c10::DeviceIndex device_index) {
+  TORCH_INTERNAL_ASSERT(device_index >= 0 && device_index < C10_COMPILE_TIME_MAX_GPUS);
+  static std::array<c10::once_flag, C10_COMPILE_TIME_MAX_GPUS> once_flags;
+  static std::array<int64_t, C10_COMPILE_TIME_MAX_GPUS> results{};
+  c10::call_once(once_flags[device_index], [device_index] {
+    if (at::cuda::detail::is_gfx1250(device_index)) {
+      results[device_index] = std::max(
+          kRocmCopyMinNumel,
+          kStridedGatherCopyMinNumelPerCU * at::cuda::getDeviceProperties(device_index)->multiProcessorCount);
+    }
+  });
+  return results[device_index];
+}
+
+// Each thread gathers one destination vector of vec elements, read src_stride
+// bytes apart in the source, and writes it with one 16-byte store. offsets
+// gives the destination vector's offset and the source offset of its first
+// element. In a 1-D copy the last vector may be partial.
+template <typename T, int vec>
+C10_LAUNCH_BOUNDS_1(num_threads())
+__global__ void strided_gather_copy_kernel(char* dst, const char* src, OffsetCalculator<2> offsets, uint32_t num_vectors, uint32_t numel, uint32_t src_stride) {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
+  const uint32_t vec_idx = blockIdx.x * num_threads() + threadIdx.x;
+  if (vec_idx >= num_vectors) {
+    return;
+  }
+  const auto offset = offsets.get(vec_idx);
+  const char* src_first = src + offset[1];
+  T* dst_first = reinterpret_cast<T*>(dst + offset[0]);
+  const uint32_t remaining = numel - vec_idx * vec;
+  if (remaining >= vec) {
+    memory::aligned_vector<T, vec> v;
+#pragma unroll
+    for (int j = 0; j < vec; j++) {
+      v.val[j] = *reinterpret_cast<const T*>(src_first + j * src_stride);
+    }
+    *reinterpret_cast<memory::aligned_vector<T, vec>*>(dst_first) = v;
+  } else {
+    for (uint32_t j = 0; j < remaining; j++) {
+      dst_first[j] = *reinterpret_cast<const T*>(src_first + j * src_stride);
+    }
+  }
+#else
+  CUDA_KERNEL_ASSERT_MSG(
+      false,
+      "Fatal! strided_gather_copy_kernel supports only gfx1250. "
+      "Please report an issue on GitHub.");
+#endif
+}
+
+// True for a same-dtype (not bool) copy on one device, without shared storage
+// and 32-bit indexable, of at least min_numel 1-, 2- or 4-byte elements, whose
+// destination is contiguous along the inner dim with every destination vector
+// 16-byte aligned while the source is strided along it with a non-negative
+// inner stride of at most kStridedGatherCopyMaxSrcStride bytes (a strided slice
+// of a narrow type, an inner-dim broadcast). Bool is excluded because raw
+// element moves skip bool normalization (NOTE [Loading boolean values]); copies
+// with a contiguous source row are left to maybe_strided_chunk_copy and the
+// generic kernels. A single 4-byte element broadcast to the whole copy (1-D,
+// source stride 0) is left to the generic kernel, which is faster for it on 192
+// CUs up to 2^23 elements.
+bool can_use_strided_gather_copy(TensorIteratorBase& iter, int64_t min_numel) {
+  const int ndim = iter.ndim();
+  const int64_t element_size = iter.element_size(0);
+  if (ndim == 0 || ndim > MAX_DIMS || iter.numel() < min_numel || iter.dtype(0) != iter.dtype(1) ||
+      iter.dtype(0) == kBool || iter.device(0) != iter.device(1) ||
+      iter.tensor_base(0).is_alias_of(iter.tensor_base(1)) || !iter.can_use_32bit_indexing()) {
+    return false;
+  }
+  if (element_size != 1 && element_size != 2 && element_size != 4) {
+    return false;
+  }
+  const int64_t src_stride = iter.strides(1)[0];
+  if (iter.strides(0)[0] != element_size || src_stride == element_size || src_stride < 0 ||
+      src_stride > kStridedGatherCopyMaxSrcStride || (src_stride == 0 && element_size == 4 && ndim == 1)) {
+    return false;
+  }
+  // The base pointer always; for N-D copies also the row length and every
+  // outer destination stride.
+  uint64_t alignment = reinterpret_cast<uintptr_t>(iter.data_ptr(0));
+  if (ndim > 1) {
+    alignment |= iter.shape()[0] * element_size;
+    for (int d = 1; d < ndim; ++d) {
+      if (iter.shape()[d] > 1) {
+        alignment |= iter.strides(0)[d];
+      }
+    }
+  }
+  return alignment % kStridedGatherCopyVectorBytes == 0;
+}
+
+// Requires can_use_strided_gather_copy(iter, min_numel).
+void launch_strided_gather_copy_kernel(TensorIteratorBase& iter) {
+  const auto launch = [&](auto element) {
+    using T = decltype(element);
+    constexpr int vec = kStridedGatherCopyVectorBytes / sizeof(T);
+    const int64_t src_stride = iter.strides(1)[0];
+    const int64_t numel = iter.numel();
+    // 1-D: one row of numel elements, the last vector possibly partial.
+    const int64_t vecs_per_row = iter.ndim() == 1 ? at::ceil_div<int64_t>(numel, vec) : iter.shape()[0] / vec;
+    const int64_t num_vectors = vecs_per_row * (numel / iter.shape()[0]);
+    // The iterator's byte offsets, except dim 0 counts vectors instead of elements.
+    auto offsets = make_offset_calculator<2>(iter);
+    offsets.sizes_[0] = at::cuda::detail::IntDivider<uint32_t>(vecs_per_row);
+    offsets.strides_[0][0] = kStridedGatherCopyVectorBytes;
+    offsets.strides_[0][1] = vec * src_stride;
+    const int64_t grid = at::ceil_div<int64_t>(num_vectors, num_threads());
+    strided_gather_copy_kernel<T, vec><<<grid, num_threads(), 0, at::cuda::getCurrentCUDAStream()>>>(
+        static_cast<char*>(iter.data_ptr(0)), static_cast<const char*>(iter.data_ptr(1)), offsets,
+        static_cast<uint32_t>(num_vectors), static_cast<uint32_t>(numel), static_cast<uint32_t>(src_stride));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  switch (iter.element_size(0)) {
+    case 1: launch(uint8_t{}); break;
+    case 2: launch(uint16_t{}); break;
+    default: launch(uint32_t{}); break;
+  }
+}
+
+// gfx1250 only: on other ROCm GPUs the generic kernels win at these strides.
+// The kernels run on the source device (copy_device_to_device launches there).
+bool maybe_strided_gather_copy(TensorIteratorBase& iter) {
+  const int64_t min_numel = strided_gather_copy_min_numel(iter.device(1).index());
+  if (min_numel == 0 || !can_use_strided_gather_copy(iter, min_numel)) {
+    return false;
+  }
+  launch_strided_gather_copy_kernel(iter);
+  return true;
+}
+
+// For these pairs the statically typed copy beats the generic dynamic-cast copy
+// on ROCm GPUs, except when the source is read with a large inner stride (a
+// transposed source, a strided slice of a wide type), so it is taken only for
+// an inner source stride of at most kRocmTypedCopyMaxInnerStride bytes
+// (contiguous or offset sources, e.g. [:, ::2] of 1-, 2- or 4-byte types).
+// static_cast is the conversion the generic path applies to these pairs
+// (c10::convert); bool loads still normalize to 0/1.
+constexpr int64_t kRocmTypedCopyMaxInnerStride = 8;
+
+// Requires iter.numel() >= kRocmCopyMinNumel.
+bool maybe_rocm_typed_converting_copy(TensorIteratorBase& iter) {
+  if (iter.strides(1)[0] > kRocmTypedCopyMaxInnerStride) {
+    return false;
+  }
+  const ScalarType dtype = iter.dtype(0);
+  const ScalarType src_dtype = iter.dtype(1);
+  if (src_dtype == kBool) {
+    switch (dtype) {
+      case kByte: converting_copy_kernel_cuda<bool, uint8_t>(iter); return true;
+      case kChar: converting_copy_kernel_cuda<bool, int8_t>(iter); return true;
+      case kShort: converting_copy_kernel_cuda<bool, int16_t>(iter); return true;
+      case kInt: converting_copy_kernel_cuda<bool, int32_t>(iter); return true;
+      case kHalf: converting_copy_kernel_cuda<bool, Half>(iter); return true;
+      case kBFloat16: converting_copy_kernel_cuda<bool, BFloat16>(iter); return true;
+      case kFloat: converting_copy_kernel_cuda<bool, float>(iter); return true;
+      default: return false;
+    }
+  }
+  if (src_dtype == kChar && dtype == kBFloat16) {
+    converting_copy_kernel_cuda<int8_t, BFloat16>(iter);
+  } else if (src_dtype == kChar && dtype == kHalf) {
+    converting_copy_kernel_cuda<int8_t, Half>(iter);
+  } else if (src_dtype == kBFloat16 && dtype == kHalf) {
+    converting_copy_kernel_cuda<BFloat16, Half>(iter);
+  } else if (src_dtype == kHalf && dtype == kBFloat16) {
+    converting_copy_kernel_cuda<Half, BFloat16>(iter);
+  } else if (src_dtype == kLong && dtype == kInt) {
+    converting_copy_kernel_cuda<int64_t, int32_t>(iter);
+  } else if (src_dtype == kLong && dtype == kFloat) {
+    converting_copy_kernel_cuda<int64_t, float>(iter);
+  } else if (src_dtype == kFloat && dtype == kLong) {
+    converting_copy_kernel_cuda<float, int64_t>(iter);
+  } else if (src_dtype == kFloat && dtype == kInt) {
+    converting_copy_kernel_cuda<float, int32_t>(iter);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+#endif
+
 // TODO: We probably can use the opaque type trick to avoid creating duplicate
 // kernels for equivalent bit lengths
 void direct_copy_kernel_cuda(TensorIteratorBase &iter) {
+#ifdef USE_ROCM
+  if (iter.numel() >= kRocmCopyMinNumel &&
+      (maybe_strided_gather_copy(iter) || maybe_rocm_typed_converting_copy(iter))) {
+    return;
+  }
+#endif
   ScalarType dtype = iter.dtype(0);
   if (isQIntType(dtype)) {
     AT_DISPATCH_QINT_TYPES(dtype, "copy_", [&] {

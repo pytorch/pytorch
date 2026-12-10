@@ -1,6 +1,7 @@
 # Owner(s): ["module: mps"]
 # ruff: noqa: F841
 import glob
+import json
 import sys
 import math
 import random
@@ -1835,6 +1836,39 @@ class TestMPS(TestCaseMPS):
         self._gemv_check(a, b, **self._gemv_tol(dtype, K))
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("case", ["tail", "strided_x", "offset_x"])
+    def test_gemv_nt_sk(self, dtype, case):
+        # 16 rows under-fill any GPU with 5+ cores, so pick_nt K-splits: K = 1537 in an aligned leading
+        # dim runs every gemv_nt_sk loop; a strided or 16-byte-misaligned x must fall back to gemv_nt.
+        a = torch.randn(16, 2048, device="mps", dtype=dtype)[:, :1537]
+        x = torch.randn(2 * 1537 + 1, 1, device="mps", dtype=dtype)
+        b = x[::2][:1537] if case == "strided_x" else x[1:1538] if case == "offset_x" else x[:1537]
+        tol = self._gemv_tol(dtype, 1537)
+        self._gemv_check(a, b, **tol)
+        bias = torch.randn(16, 1, device="mps", dtype=dtype)
+        out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=0.75)
+        self.assertEqual(out_cpu, torch.addmm(bias, a, b, alpha=0.75).cpu(), **tol)
+
+    def test_gemv_apple10_picks(self):
+        # A tuning override forces the apple10-only picks on any GPU: long-K gemv_t at vec 2 and large-matrix gemv_nt_sk.
+        knobs = dict(scalar_cols_k=2048, scalar_cols_cores=0, nt_sk_rows_per_core=0, nt_sk_bytes_per_core=1)
+        tuning = {f"apple{n}": {"gemv": dict.fromkeys(("float32", "float16", "bfloat16"), knobs)} for n in range(7, 11)}
+        tols = {dtype: self._gemv_tol(dtype, 4099) for dtype in (torch.float32, torch.float16, torch.bfloat16)}
+        script = f"""
+import torch
+for dtype, tol in {tols}.items():
+    for M, K, N in [(1, 2051, 4096), (512, 4099, 1)]:
+        a = torch.randn(M, 4112, device="mps", dtype=dtype)[:, :K]
+        b = torch.randn(K, N, device="mps", dtype=dtype)
+        torch.testing.assert_close((a @ b).cpu(), a.cpu() @ b.cpu(), **tol)
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(tuning, f)
+            f.flush()
+            env = {**os.environ, "PYTORCH_MPS_TUNING_FILE": f.name}
+            subprocess.check_output([sys.executable, "-c", script], env=env, stderr=subprocess.STDOUT)
+
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("transpose", [False, True])
     @parametrize("beta", [0.0, 0.5, 1.0])
     def test_gemv_addmm(self, dtype, transpose, beta):
@@ -1910,6 +1944,39 @@ class TestMPS(TestCaseMPS):
         out = torch.nn.functional.linear(x, w, bias)
         out_cpu = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
         self.assertEqual(out_cpu, out.cpu(), **tol)
+
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("rows", [2, 3, 4])
+    @parametrize("K", [64, 61, 8192, 8189, 131077])
+    def test_gemv_rows(self, dtype, rows, K):
+        # 2 to 4 rows of x @ W.t() run gemv_rows: K = 64 keeps one simdgroup, 8192 splits K on every GPU generation and
+        # 131077 makes a row longer than kGemvRowsSplitBytes; odd K adds the scalar tail, odd N clamps the last column.
+        N, ld = 37, -(-max(K, 8192) // 8) * 8
+        x = torch.randn(rows, ld, device="mps", dtype=dtype)[:, :K]
+        wt = torch.randn(N, ld, device="mps", dtype=dtype)[:, :K].t()
+        tol = self._gemv_tol(dtype, K)
+        self._gemv_check(x, wt, **tol)
+        for bias_shape in [(), (N,), (rows, 1), (rows, N)]:
+            bias = torch.randn(bias_shape, device="mps", dtype=dtype)
+            out_cpu = torch.addmm(bias.cpu(), x.cpu(), wt.cpu(), alpha=0.75, beta=0.5)
+            self.assertEqual(out_cpu, torch.addmm(bias, x, wt, alpha=0.75, beta=0.5).cpu(), **tol)
+        nan_bias = torch.full((rows, N), float("nan"), device="mps", dtype=dtype)
+        self.assertFalse(torch.addmm(nan_bias, x, wt, beta=0).isnan().any().item())
+
+    @serialTest()
+    @largeTensorTest("8GB", device="mps")
+    @parametrize("layout", ["rows", "nt"])
+    def test_gemv_dispatch_grid_overflow(self, layout):
+        # 16 threads per output column (rows) or 32 per output row (nt) make 2**32 threads here, which Metal wraps
+        # to zero, so these shapes must leave the GEMV kernels.
+        if layout == "rows":
+            a = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], device="mps")
+            b = torch.ones(2**28 - 1, 4, device="mps").t()
+        else:
+            a = torch.ones(2**27, 8, device="mps", dtype=torch.float16)
+            b = torch.arange(1.0, 9.0, device="mps", dtype=torch.float16).unsqueeze(1)
+        expected = a.sum(1, keepdim=True) if layout == "rows" else b.sum()
+        self.assertTrue(((a @ b) == expected).all().item())
 
     @serialTest()
     @largeTensorTest("5GB", device="mps")
