@@ -296,6 +296,7 @@ def make_nvfp4_outer_scale_cases(
 
     names = (
         "zero",
+        "zero_with_signed_data",
         "positive_finite",
         "tiny_positive_finite",
         "inf",
@@ -312,6 +313,13 @@ def make_nvfp4_outer_scale_cases(
             inputs[idx].zero_()
             expected_scales[idx].zero_()
             expected_data[idx].zero_()
+        elif name == "zero_with_signed_data":
+            # A supplied zero outer scale preserves the sign of finite values rounded to zero.
+            inputs[idx, :, :16] = -1.0
+            inputs[idx, :, 16:] = 1.0
+            expected_scales[idx].zero_()
+            expected_data[idx, :, :8].fill_(0x88)
+            expected_data[idx, :, 8:].zero_()
         elif name == "positive_finite":
             # Blocks of sixes and threes share outer scale 1/448 and use block scales 448 and 224.
             # Both blocks quantize to FP4 6, verifying that the shared outer scale is applied.
@@ -340,13 +348,17 @@ def make_nvfp4_outer_scale_cases(
         elif name in ("half", "double"):
             # Supplied outer scales 0.5 and 2 give block scales 2 and 0.5; sixes remain FP4 6.
             expected_scales[idx].fill_(0x40 if name == "half" else 0x30)
+        else:
+            raise RuntimeError(f"Bad name: {name}")
 
     # Both blocks share the outer scale derived from the entire plane.
     precalculated_scale = inputs.float().abs().amax(dim=(-2, -1), keepdim=True) / (
         448 * 6
     )
     for idx, name in enumerate(names):
-        if name in ("half", "double"):
+        if name == "zero_with_signed_data":
+            precalculated_scale[idx].zero_()
+        elif name in ("half", "double"):
             precalculated_scale[idx].fill_(0.5 if name == "half" else 2.0)
 
     return NVFP4SemanticCases(
