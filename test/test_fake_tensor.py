@@ -363,7 +363,7 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
 
                 a3 = torch.empty((2, 8, 64), dtype=torch.float8_e4m3fn, device=device)
                 b3 = torch.empty((2, 64, 16), dtype=torch.float8_e4m3fn, device=device)
-                with self.assertRaisesRegex(RuntimeError, "out_dtype only supported"):
+                with self.assertRaisesRegex(RuntimeError, "out_dtype must be the same"):
                     torch.bmm(a3, b3, out_dtype=torch.float32)
 
                 # fp16/bf16 -> fp32 is still allowed.

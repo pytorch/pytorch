@@ -5265,7 +5265,7 @@ def common_meta_baddbmm_bmm(batch1, batch2, is_bmm, self_baddbmm=None, out_dtype
             ) and out_dtype == torch.float32
             torch._check(
                 out_dtype == batch1.dtype or supported_out_dtype,
-                lambda: "out_dtype only supported for torch.float32 output with float16/bfloat16 inputs or same as input dtypes",
+                lambda: "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs",
             )
         output = batch2.new_empty(output_size).to(out_dtype)
     else:
