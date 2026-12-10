@@ -41,9 +41,9 @@ on:
         type: string
         description: |
           Registry host prefix (with trailing slash) prepended to the
-          pytorch/<image> path. Empty means Docker Hub. The job pod pulls
-          the image without an ECR login, so an ECR host only works on a
-          runner that can pull from ECR.
+          pytorch/<image> path. Empty means Docker Hub. The job image is
+          pulled before any step, so a login cannot run first. A non-empty
+          host skips the test instead of failing the pull.
       DESIRED_PYTHON:
         required: false
         type: string
@@ -62,6 +62,9 @@ permissions:
 
 jobs:
   test:
+    # Empty host is Docker Hub, which the runner can pull. A private host
+    # would be pulled before the login step, so skip instead of failing.
+    if: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST == '' }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     container:
@@ -138,3 +141,11 @@ jobs:
           OUTPUT_SCRIPT=/run.sh bash .ci/pytorch/binary_linux_test.sh
           source "${BINARY_ENV_FILE}"
           bash -x /run.sh
+
+  skip-private-registry:
+    if: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Explain the skip
+        run: |
+          echo "::warning::ROCm manywheel test skipped: the builder image is not on Docker Hub, and this runner pulls the job image before it can log in."
