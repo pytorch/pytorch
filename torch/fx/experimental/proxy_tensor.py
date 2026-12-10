@@ -75,6 +75,7 @@ from torch._subclasses.fake_tensor import (
 )
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch._subclasses.meta_utils import is_sparse_any
+from torch.cuda.graph_annotations import mark_kernels
 from torch.fx import GraphModule, Proxy, Tracer
 from torch.fx.experimental.dynamic_spec import (
     _coerce_to_shapes_spec,
@@ -1567,12 +1568,11 @@ def proxy_call(
     )
 
     tracing_cuda_graph = proxy_mode.tracing_mode == "cuda_graph"
-    if tracing_cuda_graph:
-        from torch.cuda.graph_annotations import mark_kernels
-
-        kernel_annotation = mark_kernels({"make_fx_op": func.__name__}, backward=False)
-    else:
-        kernel_annotation = nullcontext()
+    kernel_annotation = (
+        mark_kernels({"make_fx_op": func.__name__}, backward=False)
+        if tracing_cuda_graph
+        else nullcontext()
+    )
     with _enable_thunkify(proxy_mode.tracer), kernel_annotation:
         out = func(*args, **kwargs)
 
@@ -1605,17 +1605,14 @@ def proxy_call(
 
     constant = None
 
-    def is_small_uncaptured_tensor(t: Tensor) -> bool:
-        # During capture, copying or recomputing a CUDA constant only records another launch.
+    def is_tensor_value_cacheable(t: Tensor) -> bool:
+        # CUDA graph capture defers computation until replay, so no value is ready to cache.
         return (
             not (tracing_cuda_graph and t.is_cuda) and t.numel() <= CONSTANT_NUMEL_LIMIT
         )
 
     def should_clone_lifted_constant() -> bool:
-        return (
-            func is torch.ops.aten.lift_fresh_copy.default
-            and is_small_uncaptured_tensor(out)
-        )
+        return func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out)
 
     # If this is a lift, the input tensor is guaranteed to be a
     # constant, so we keep a copy of the original argument along so
@@ -1629,7 +1626,7 @@ def proxy_call(
         torch.Tag.nondeterministic_seeded not in func.tags
         and all_constant
         and any_constant
-        and pytree.tree_all_only(Tensor, is_small_uncaptured_tensor, out)
+        and pytree.tree_all_only(Tensor, is_tensor_value_cacheable, out)
     ):
         # NB: do NOT include factories as constants
         with unset_fake_temporarily():
