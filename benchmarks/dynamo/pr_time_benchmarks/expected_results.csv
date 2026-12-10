@@ -1,128 +1,128 @@
-add_loop_eager,compile_time_instruction_count,2636000000,0.1
+add_loop_eager,compile_time_instruction_count,2631000000,0.1
 
 
 
-add_loop_eager_dynamic,compile_time_instruction_count,3417000000,0.1
+add_loop_eager_dynamic,compile_time_instruction_count,3416000000,0.1
 
 
 
-add_loop_inductor,compile_time_instruction_count,22440000000,0.1
+add_loop_inductor,compile_time_instruction_count,22540000000,0.1
 
 
 
-add_loop_inductor_dynamic_gpu,compile_time_instruction_count,26860000000,0.1
+add_loop_inductor_dynamic_gpu,compile_time_instruction_count,26940000000,0.1
 
 
 
-add_loop_inductor_gpu,compile_time_instruction_count,21430000000,0.1
+add_loop_inductor_gpu,compile_time_instruction_count,21510000000,0.1
 
 
 
-basic_modules_ListOfLinears_eager,compile_time_instruction_count,772000000,0.1
+basic_modules_ListOfLinears_eager,compile_time_instruction_count,776000000,0.1
 
 
 
-basic_modules_ListOfLinears_inductor,compile_time_instruction_count,11460000000,0.1
+basic_modules_ListOfLinears_inductor,compile_time_instruction_count,11490000000,0.1
 
 
 
-basic_modules_ListOfLinears_inductor_gpu_force_shape_pad,compile_time_instruction_count,15060000000,0.1
+basic_modules_ListOfLinears_inductor_gpu_force_shape_pad,compile_time_instruction_count,15140000000,0.1
 
 
 
-basic_modules_ListOfLinears_inductor_gpu,compile_time_instruction_count,9828000000,0.2
+basic_modules_ListOfLinears_inductor_gpu,compile_time_instruction_count,9707000000,0.2
 
 
 
-update_hint_regression,compile_time_instruction_count,1439000000,0.1
+update_hint_regression,compile_time_instruction_count,1440000000,0.1
 
 
 
-sum_floordiv_regression,compile_time_instruction_count,2740000000,0.1
+sum_floordiv_regression,compile_time_instruction_count,2744000000,0.1
 
 
 
-symint_sum,compile_time_instruction_count,3206000000,0.1
+symint_sum,compile_time_instruction_count,3202000000,0.1
 
 
 
-symint_sum_loop,compile_time_instruction_count,7584000000,0.1
+symint_sum_loop,compile_time_instruction_count,7452000000,0.1
 
 
 
-aotdispatcher_inference_nosubclass_cpu,compile_time_instruction_count,1494000000,0.1
+aotdispatcher_inference_nosubclass_cpu,compile_time_instruction_count,1498000000,0.1
 
 
 
-aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,4267000000,0.1
+aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,4284000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu,compile_time_instruction_count,7078000000,0.1
+aotdispatcher_partitioner_cpu,compile_time_instruction_count,7070000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1678000000,0.1
+aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1666000000,0.1
 
 
 
-aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2661000000,0.1
+aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2668000000,0.1
 
 
 
-aotdispatcher_training_subclass_cpu,compile_time_instruction_count,7053000000,0.1
+aotdispatcher_training_subclass_cpu,compile_time_instruction_count,7075000000,0.1
 
 
 
-mm_loop_inductor_gpu,compile_time_instruction_count,3935000000,0.1
+mm_loop_inductor_gpu,compile_time_instruction_count,3973000000,0.1
 
 
 
-mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,6164000000,0.1
+mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,6206000000,0.1
 
 
 
-basic_NestedModule_eager,compile_time_instruction_count,4587000000,0.1
+basic_NestedModule_eager,compile_time_instruction_count,4584000000,0.1
 
 
 
-basic_InlineMod_eager,compile_time_instruction_count,5345000000,0.1
+basic_InlineMod_eager,compile_time_instruction_count,5368000000,0.1
 
 
 
-diffusion_dit_full_inductor,compile_time_instruction_count,12720000000,0.1
+diffusion_dit_full_inductor,compile_time_instruction_count,12770000000,0.1
 
 
 
-diffusion_dit_regional_inductor,compile_time_instruction_count,3513000000,0.1
+diffusion_dit_regional_inductor,compile_time_instruction_count,3528000000,0.1
 
 
 
-diffusion_dit_hierarchical_inductor,compile_time_instruction_count,6328000000,0.1
+diffusion_dit_hierarchical_inductor,compile_time_instruction_count,6362000000,0.1
 
 
 
-diffusion_dit_hierarchical_dynamic,compile_time_instruction_count,11820000000,0.1
+diffusion_dit_hierarchical_dynamic,compile_time_instruction_count,11860000000,0.1
 
 
 
-float_args,compile_time_instruction_count,457100000,0.1
+float_args,compile_time_instruction_count,461100000,0.1
 
 
 
-dtensor_dispatch_detach,instruction_count,54280,0.1
+dtensor_dispatch_detach,instruction_count,55170,0.1
 
 
 
-dtensor_dispatch_to_from_local,instruction_count,162900,0.1
+dtensor_dispatch_to_from_local,instruction_count,163300,0.1
 
 
 
-dtensor_dispatch_collectives,instruction_count,30920000,0.1
+dtensor_dispatch_collectives,instruction_count,30990000,0.1
 
 
 
-dtensor_dispatch_add_backward,instruction_count,358700,0.1
+dtensor_dispatch_add_backward,instruction_count,361800,0.1
 
 
 
@@ -134,11 +134,11 @@ dtensor_dispatch_view,instruction_count,60120,0.1
 
 
 
-dtensor_dispatch_random,instruction_count,496300,0.1
+dtensor_dispatch_random,instruction_count,500100,0.1
 
 
 
-dtensor_dispatch_custom_handler,instruction_count,35170,0.1
+dtensor_dispatch_custom_handler,instruction_count,35660,0.1
 
 
 
@@ -150,19 +150,19 @@ nn_module_guard_eval_dynamic,instruction_count,91300,0.1
 
 
 
-autograd_function_apply_13_in_2_out_no_save,instruction_count,31970,0.1
+autograd_function_apply_13_in_2_out_no_save,instruction_count,30880,0.1
 
 
 
-runtime_overhead_inductor,instruction_count,100600,0.1
+runtime_overhead_inductor,instruction_count,100300,0.1
 
 
 
-runtime_overhead_inductor_inference_mode,instruction_count,113500,0.1
+runtime_overhead_inductor_inference_mode,instruction_count,113100,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,123100,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,120200,0.1
 
 
 
@@ -170,15 +170,15 @@ runtime_overhead_inductor_requires_grad_backward,instruction_count,107500,0.1
 
 
 
-runtime_overhead_inductor_dynamic,instruction_count,108900,0.1
+runtime_overhead_inductor_dynamic,instruction_count,108500,0.1
 
 
 
-runtime_overhead_inductor_inference_mode_dynamic,instruction_count,122000,0.1
+runtime_overhead_inductor_inference_mode_dynamic,instruction_count,121900,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_dynamic,instruction_count,132600,0.1
+runtime_overhead_inductor_requires_grad_dynamic,instruction_count,130300,0.1
 
 
 
@@ -186,7 +186,7 @@ runtime_overhead_inductor_requires_grad_backward_dynamic,instruction_count,10830
 
 
 
-runtime_overhead_eager_cpu,instruction_count,77850,0.1
+runtime_overhead_eager_cpu,instruction_count,76960,0.1
 
 
 
@@ -194,4 +194,4 @@ unbind_split_flip_cat_iter40_batch128,instruction_count,196500000000,0.1
 
 
 
-disable_overhead,instruction_count,4375,0.1
+disable_overhead,instruction_count,4527,0.1
