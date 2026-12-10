@@ -19,6 +19,12 @@
     stride_ak = {{stride("A", 1)}}
     stride_bk = {{stride("B", 0)}}
     stride_bn = {{stride("B", 1)}}
+    # Inductor canonicalizes a size-1 outer stride to 0, but Xe2 2D block loads
+    # need a non-zero aligned surface pitch. With extent 1 only index 0 is in-bounds.
+    if A_ROW_MAJOR and M == 1 and stride_am == 0:
+        stride_am = ((K_MAIN + 15) // 16) * 16
+    if (not B_ROW_MAJOR) and N == 1 and stride_bn == 0:
+        stride_bn = ((K_MAIN + 15) // 16) * 16
 
     a_desc = triton.language.make_tensor_descriptor(
         base=A,
