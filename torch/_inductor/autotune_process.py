@@ -802,9 +802,7 @@ class BenchmarkRequest:
         self.extra_args = extra_args
         self.benchmark_with_cudagraphs = False
         self.reject_nonfinite_outputs = config.autotune_reject_nonfinite_outputs
-        # The tuning subprocess picks its own benchmarker when it starts, so carry
-        # the parent's choice: every candidate is then timed with one statistic.
-        # Only Inductor's own classes are carried; the child can import them.
+        # Have the subprocess use the parent's benchmarker (Inductor classes only).
         self.benchmarker_cls: type[Benchmarker] | None = (
             type(benchmarker)
             if type(benchmarker).__module__ == Benchmarker.__module__
