@@ -430,6 +430,15 @@ class TestCuspyNodeTimerCUDA(TestCase):
 
         if not source_node_ids_available():
             self.skipTest("sourceGraphNodeId needs a CUDA driver >= 13.4")
+        # CUPTI 13.5.76 (CUDA 13.5.1) adds a source graph node id to MEMCPY2. TODO: remove
+        # once the test is updated (https://github.com/pytorch/pytorch/issues/208933).
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+
+        if int(ActivityKind.MEMCPY2) in SOURCE_GRAPH_NODE_FIELD:
+            self.skipTest(
+                "MEMCPY2 has a source graph node id on this CUPTI, see "
+                "https://github.com/pytorch/pytorch/issues/208933"
+            )
 
         src = torch.randn(1024, 1024, device="cuda:0")
         dst = torch.empty(1024, 1024, device="cuda:1")
