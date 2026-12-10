@@ -609,6 +609,11 @@ def get_backend_features(
     features = OrderedSet(scheduling.get_backend_features(device))
     if device_type == "cuda":
         features.add(BackendFeature.OPMATH_SCALAR_CASTING)
+    if device_type in ("cuda", "xpu"):
+        # Only backends shipping an online-softmax lowering/codegen may claim
+        # this feature. It used to live on the shared TritonScheduling base,
+        # which let inheriting backends claim support they never implemented.
+        features.add(BackendFeature.ONLINE_SOFTMAX)
     return features
 
 

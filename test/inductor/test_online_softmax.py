@@ -42,6 +42,64 @@ def _prepare_softmax(x, dim):
     return xmax, xsum
 
 
+class TestOnlineSoftmaxBackendFeature(TestCase):
+    """Online-softmax support is opt-in per backend, never inherited.
+
+    Regression coverage for the backend-feature gate change: ONLINE_SOFTMAX
+    used to live on the shared ``TritonScheduling`` base, so every inheriting
+    backend (mtia, out-of-tree Triton backends, ...) claimed a capability it
+    had not implemented. Support is now declared per device in
+    ``get_backend_features``, and the post-grad gate checks only that feature.
+    """
+
+    def test_feature_not_declared_on_triton_base(self):
+        class InheritingScheduling(TritonScheduling):
+            pass
+
+        for scheduling in (TritonScheduling, InheritingScheduling):
+            self.assertNotIn(
+                BackendFeature.ONLINE_SOFTMAX, scheduling.backend_features
+            )
+
+    def test_cuda_and_xpu_declare_feature(self):
+        from torch._inductor.codegen.common import get_backend_features
+
+        for device_type in ("cuda", "xpu"):
+            features = get_backend_features(torch.device(device_type))
+            self.assertIn(BackendFeature.ONLINE_SOFTMAX, features)
+
+    def test_unregistered_device_has_no_feature(self):
+        from torch._inductor.codegen.common import get_backend_features
+
+        # meta has no scheduler, so it must not claim any kernel feature.
+        self.assertNotIn(
+            BackendFeature.ONLINE_SOFTMAX, get_backend_features(torch.device("meta"))
+        )
+
+    def test_gate_checks_feature_not_device_whitelist(self):
+        from types import SimpleNamespace
+
+        from torch._inductor.fx_passes import post_grad
+
+        # A device outside cuda/xpu: previously rejected outright by the
+        # hardcoded whitelist even if its scheduler declared the feature.
+        meta_val = SimpleNamespace(
+            dtype=torch.float32, device=torch.device("privateuseone")
+        )
+        match = SimpleNamespace(
+            kwargs={"x": SimpleNamespace(meta={"val": meta_val})}
+        )
+
+        with mock.patch.object(
+            post_grad, "has_backend_feature", return_value=True
+        ):
+            self.assertTrue(post_grad.prepare_softmax_extra_check(match))
+        with mock.patch.object(
+            post_grad, "has_backend_feature", return_value=False
+        ):
+            self.assertFalse(post_grad.prepare_softmax_extra_check(match))
+
+
 class TestOnlineSoftmax(TestCase):
     def do_test_acc_and_perf(self, op):
         if DO_PERF_TEST:
@@ -125,9 +183,18 @@ class TestOnlineSoftmax(TestCase):
 
     @inductor_config.patch(force_disable_caches=True)
     def test_no_online_softmax_without_backend_feature(self):
-        features = OrderedSet(TritonScheduling.backend_features)
-        features.discard(BackendFeature.ONLINE_SOFTMAX)
-        with mock.patch.object(TritonScheduling, "backend_features", features):
+        from torch._inductor.codegen import common as codegen_common
+
+        real_get_features = codegen_common.get_backend_features
+
+        def without_online_softmax(device):
+            features = OrderedSet(real_get_features(device))
+            features.discard(BackendFeature.ONLINE_SOFTMAX)
+            return features
+
+        with mock.patch.object(
+            codegen_common, "get_backend_features", without_online_softmax
+        ):
             wrapper_code = self.get_softmax_wrapper(V=2048)
 
         self.assertEqual(wrapper_code.count("for r0_offset in"), 3)

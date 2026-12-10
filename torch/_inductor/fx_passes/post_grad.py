@@ -769,7 +769,6 @@ def prepare_softmax_extra_check(match):
     return (
         config.online_softmax
         and x.dtype.is_floating_point
-        and x.device.type in ["cuda", "xpu"]
         and has_backend_feature(x.device, BackendFeature.ONLINE_SOFTMAX)
     )
 
