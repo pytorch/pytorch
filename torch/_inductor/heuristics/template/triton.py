@@ -5169,6 +5169,12 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 m, n, template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
             ):
                 continue
+            if (
+                config.max_autotune_gemm_search_space != "EXHAUSTIVE"
+                and template_kwargs["num_stages"] >= 4
+                and V.graph.sizevars.statically_known_leq(m, 16)
+            ):
+                continue
             if not self._split_k_applies(kernel_inputs, template_kwargs):
                 continue
             yield {
@@ -5199,12 +5205,23 @@ class XPUPersistentMMTemplateConfigHeuristic(
     # A work-group walking at least this many K steps gets a barrier after each tile.
     TILE_BARRIER_MIN_K_STEPS = 1024
 
+    # Small-M GEMMs (e.g. M=1..16 decode) are memory-bandwidth bound; launching
+    # only NUM_SMS work-groups limits DRAM latency hiding and causes high jitter,
+    # whereas non-persistent tiles fill the Xe cores cleanly.
+    PERSISTENT_MM_MIN_M = 16
+
     def _get_template_configs_impl(
         self,
         kernel_inputs: KernelInputs,
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
+        if config.max_autotune_gemm_search_space != "EXHAUSTIVE" and isinstance(
+            kernel_inputs, MMKernelInputs
+        ):
+            m, _, _ = kernel_inputs.mnk_symbolic()
+            if V.graph.sizevars.statically_known_leq(m, self.PERSISTENT_MM_MIN_M):
+                return
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
         ):

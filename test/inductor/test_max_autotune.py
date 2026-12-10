@@ -659,7 +659,8 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(small_m)
         self.assertFalse([bm for bm, _, _ in small_m if bm >= 128])
 
-        # Small-M decode dispatch: BM=1 only for M<=1 & N>=8192; SPLIT_K=8 only for M<=16.
+        # Small-M decode dispatch: BM=1 only for M<=1 & N>=8192; SPLIT_K=8 only for M<=16;
+        # persistent and num_stages>=4 are skipped for M<=16 in DEFAULT mode.
         decode_wide = collect_xpu_tiles(1, 8192, 1024)
         self.assertTrue(any(bm == 1 and bn == 16 for bm, bn, _ in decode_wide))
         self.assertTrue(any(sk == 8 for _, _, sk in decode_wide))
@@ -675,6 +676,49 @@ class TestMaxAutotune(TestCase):
         exhaustive = collect_xpu_tiles(256, 128, 64, search_space="EXHAUSTIVE")
         self.assertTrue(any(bm <= 16 for bm, _, _ in exhaustive))
         self.assertTrue(any(bn >= 256 for _, bn, _ in exhaustive))
+
+        # Verify M=1 with canonicalized stride_am=0 uses aligned non-zero pitch and
+        # skips persistent + num_stages>=4.
+        a_zero_stride = torch.randn((1024,), dtype=torch.bfloat16, device=GPU_TYPE).as_strided(
+            (1, 1024), (0, 1)
+        )
+        b_col = torch.randn((2048, 1024), dtype=torch.bfloat16, device=GPU_TYPE).t()
+        seen_names: list[str] = []
+        seen_stages: list[int] = []
+
+        def record_decode(choices):
+            for choice in choices:
+                if "mm_xpu_" in choice.name:
+                    seen_names.append(choice.name)
+                    ns_match = re.search(r"num_stages=(\d+)", choice.description)
+                    if ns_match:
+                        seen_stages.append(int(ns_match.group(1)))
+            return choices[:1]
+
+        add_preprocessing_fn(record_decode)
+        try:
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                        "max_autotune_gemm_search_space": "DEFAULT",
+                    }
+                ),
+            ):
+                out = torch.compile(lambda x, y: torch.mm(x, y))(a_zero_stride, b_col)
+                torch.testing.assert_close(out, a_zero_stride @ b_col, atol=1e-1, rtol=5e-2)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+        self.assertTrue(seen_names)
+        self.assertFalse(any("persistent_" in n and "non_persistent" not in n for n in seen_names))
+        self.assertTrue(all(ns < 4 for ns in seen_stages), seen_stages)
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
