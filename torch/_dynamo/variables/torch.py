@@ -764,6 +764,16 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             else:
                 return GradModeVariable.create(tx, False)
         elif self.value is torch.cuda.use_mem_pool:
+            no_grow = kwargs.pop("no_grow", None)
+            if no_grow is not None and not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
             if unexpected_kwargs:
                 raise_type_error(
