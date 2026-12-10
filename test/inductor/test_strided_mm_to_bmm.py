@@ -397,7 +397,7 @@ class TestStridedMmToBmm(TestCase):
         stale = []
         reinplace = post_grad.reinplace_inplaceable_ops
 
-        def check_views(fake_tensor_updater, graph):
+        def check_views(fake_tensor_updater, graph, **kwargs):
             for n in graph.nodes:
                 schema = getattr(n.target, "_schema", None)
                 if schema is None or schema.is_mutable or not schema.returns:
@@ -406,7 +406,7 @@ class TestStridedMmToBmm(TestCase):
                     continue
                 if get_storage(n.meta["val"]) != get_storage(n.args[0].meta["val"]):
                     stale.append(n.format_node())
-            return reinplace(fake_tensor_updater, graph)
+            return reinplace(fake_tensor_updater, graph, **kwargs)
 
         def fn(x, w):
             y = token_linear(x, w)
