@@ -739,6 +739,7 @@
 
 - name: Dynamo
   patterns:
+  - benchmarks/dynamo/**
   - torch/_dynamo/**
   - torch/csrc/dynamo/**
   - torch/_C/_dynamo/**
@@ -930,8 +931,7 @@
   - jbschlosser
   - jdonald
   - jeanschmidt
-  - jerryzh168
-  - jijunyan
+  - jhou-jpg
   - joshuuuasu
   - kapilsh
   - karthickai
@@ -945,14 +945,13 @@
   - NicolasHug
   - Nicoshev
   - njriasan
+  - nullplay
   - pdesupinski
   - pianpwk
-  - ryanzhang22
   - sanketpurandare
   - sanrise
   - scotts
   - sevenEng
-  - shawnxu26
   - SherlockNoMad
   - slayton58
   - soulitzer
