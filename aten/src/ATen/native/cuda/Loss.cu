@@ -19,9 +19,11 @@
 #include <ATen/ops/binary_cross_entropy_native.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/exp.h>
+#include <ATen/ops/mean.h>
 #include <ATen/ops/nll_loss_backward_native.h>
 #include <ATen/ops/nll_loss_forward_native.h>
 #include <ATen/ops/squeeze.h>
+#include <ATen/ops/sum.h>
 #endif
 
 constexpr float EPSILON = 1e-12;
@@ -63,15 +65,32 @@ namespace at::native {
 
 Tensor binary_cross_entropy_cuda(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction) {
     Tensor loss = at::empty_like(input);
-    return at::native::binary_cross_entropy_out_cuda(
-        input, target, weight_opt, reduction, loss);
+    at::native::binary_cross_entropy_out_cuda(
+        input, target, weight_opt, at::Reduction::None, loss);
+    if (reduction == at::Reduction::Mean) {
+      return loss.mean();
+    } else if (reduction == at::Reduction::Sum) {
+      return loss.sum();
+    }
+    return loss;
 }
 
 Tensor& binary_cross_entropy_out_cuda(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction, Tensor& loss) {
+  if (reduction != at::Reduction::None) {
+    // The reduced loss is 0-d, so it cannot hold the elementwise loss.
+    Tensor loss_unreduced = at::native::binary_cross_entropy_cuda(
+        input, target, weight_opt, at::Reduction::None);
+    if (reduction == at::Reduction::Mean) {
+      return at::mean_out(loss, loss_unreduced, IntArrayRef{});
+    }
+    return at::sum_out(loss, loss_unreduced, IntArrayRef{});
+  }
+
   // See [Note: hacky wrapper removal for optional tensor]
   c10::MaybeOwned<Tensor> weight_maybe_owned = at::borrow_from_optional_tensor(weight_opt);
   const Tensor& weight = *weight_maybe_owned;
 
+  at::native::resize_output(loss, input.sizes());
   Tensor loss_squeezed = at::squeeze(loss);
 
   TensorIterator iter = TensorIteratorConfig()
@@ -101,16 +120,6 @@ Tensor& binary_cross_entropy_out_cuda(const Tensor& input, const Tensor& target,
   });
   if (weight.defined()) {
     loss.mul_(weight);
-  }
-
-  if (reduction != at::Reduction::None) {
-    Tensor loss_reduced;
-    if (reduction == at::Reduction::Mean) {
-      loss_reduced = loss.mean();
-    } else if (reduction == at::Reduction::Sum) {
-      loss_reduced = loss.sum();
-    }
-    loss.resize_as_(loss_reduced).copy_(loss_reduced);
   }
 
   return loss;

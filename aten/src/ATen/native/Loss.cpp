@@ -8,6 +8,7 @@
 #include <ATen/TensorOperators.h>
 #include <ATen/native/BinaryOps.h>
 #include <ATen/native/PointwiseOps.h>
+#include <ATen/native/Resize.h>
 #include <ATen/native/cpu/Loops.h>
 #include <c10/util/Exception.h>
 #include <ATen/TensorSubclassLikeUtils.h>
@@ -279,11 +280,23 @@ Tensor kl_div(const Tensor& input, const Tensor& target, int64_t reduction, bool
 
 Tensor binary_cross_entropy_cpu(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction) {
     Tensor loss = at::empty_like(input);
-    return at::native::binary_cross_entropy_out_cpu(
-        input, target, weight_opt, reduction, loss);
+    at::native::binary_cross_entropy_out_cpu(
+        input, target, weight_opt, at::Reduction::None, loss);
+    return apply_loss_reduction(loss, reduction);
 }
 
 Tensor& binary_cross_entropy_out_cpu(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction, Tensor& loss) {
+    if (reduction != at::Reduction::None) {
+        // The reduced loss is 0-d, so it cannot hold the elementwise loss.
+        Tensor loss_unreduced = at::native::binary_cross_entropy_cpu(
+            input, target, weight_opt, at::Reduction::None);
+        if (reduction == at::Reduction::Mean) {
+            return at::mean_out(loss, loss_unreduced, IntArrayRef{});
+        }
+        return at::sum_out(loss, loss_unreduced, IntArrayRef{});
+    }
+
+    at::native::resize_output(loss, input.sizes());
     Tensor loss_squeezed = at::squeeze(loss);
 
     auto iter = TensorIteratorConfig()
@@ -318,10 +331,6 @@ Tensor& binary_cross_entropy_out_cpu(const Tensor& input, const Tensor& target, 
 
     if (weight_opt.has_value() && weight_opt->defined()) {
         loss.mul_(*weight_opt);
-    }
-    if (reduction != at::Reduction::None) {
-        Tensor loss_reduced = apply_loss_reduction(loss, reduction);
-        loss.resize_as_(loss_reduced).copy_(loss_reduced);
     }
     return loss;
 }

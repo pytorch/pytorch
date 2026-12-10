@@ -1361,7 +1361,7 @@ class TestMeta(_TestMetaBase):
     @skipOps((
         skip('sparse.sampled_addmm'),
         skip('sparse.mm', variant_name='reduce'),
-        xfail('nn.functional.binary_cross_entropy'),
+        xfail('nn.functional.binary_cross_entropy', device_type='xpu'),
         xfail('empty_strided'),
         xfail('_foreach_neg', dtypes=(b8,)),
         xfail('_foreach_ceil', dtypes=complex_types_and(b8)),
@@ -1451,7 +1451,7 @@ class TestMeta(_TestMetaBase):
     @skipOps((
         skip('sparse.sampled_addmm'),
         skip('sparse.mm', variant_name='reduce'),
-        xfail('nn.functional.binary_cross_entropy'),
+        xfail('nn.functional.binary_cross_entropy', device_type='xpu'),
         xfail('empty_strided'),
         xfail('_foreach_neg', dtypes=(b8,)),
         xfail('_foreach_ceil', dtypes=complex_types_and(b8)),
@@ -1612,7 +1612,7 @@ class TestMetaCudaRef(_TestMetaBase):
     @skipOps((
         xfail('view_as_complex'),
         skip('sparse.sampled_addmm'),
-        xfail('nn.functional.binary_cross_entropy'),
+        xfail('nn.functional.binary_cross_entropy', device_type='xpu'),
         xfail('narrow_copy', device_type='cuda'),
         xfail('view_copy'),
         xfail('view'),

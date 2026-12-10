@@ -6482,6 +6482,21 @@ class TestNNDeviceType(NNTestCase):
         expected_grad = torch.sigmoid(-x.detach().abs()) * scale
         self.assertEqual(grad, expected_grad)
 
+    @skipIfXpu(msg="torch-xpu-ops binary_cross_entropy_out ignores the shape of out")
+    @dtypes(torch.float, torch.double)
+    @parametrize_test("reduction", ["none", "mean", "sum"])
+    def test_bce_loss_out(self, device, dtype, reduction):
+        input = torch.rand(4, 3, device=device, dtype=dtype)
+        target = torch.rand(4, 3, device=device, dtype=dtype)
+        for weight in (None, torch.rand(4, 3, device=device, dtype=dtype)):
+            expected = F.binary_cross_entropy(input, target, weight, reduction=reduction)
+            for out_shape in (expected.shape, (0,)):
+                out = torch.empty(out_shape, device=device, dtype=dtype)
+                torch.ops.aten.binary_cross_entropy.out(
+                    input, target, weight, F._Reduction.get_enum(reduction), out=out
+                )
+                self.assertEqual(out, expected)
+
     @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5508")
     def test_grid_sample_backward_error_checking(self, device):
         input = torch.empty(1, 1, 2, 2, device=device)
