@@ -59,13 +59,12 @@ from torch._subclasses import FakeTensorMode
 from torch.compiler._cache import CacheArtifactManager
 from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
-    skipIfWindows,
     subtest,
     TEST_CUDA,
     TEST_WITH_ASAN,
@@ -90,7 +89,7 @@ def _acc_supports_bf16():
     if not HAS_ACCELERATOR:
         return False
     if ACC_TYPE == "cuda":
-        return SM80OrLater
+        return PLATFORM_SUPPORTS_BF16
     return True
 
 
@@ -403,7 +402,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires SM80 or later")
 
         def fn(x, y):
@@ -1131,9 +1130,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @skipIfWindows(
-        msg="Known issue: Window can't delete loaded modules, so we can't clear module cache."
-    )
     def test_clear_fx_graph_cache(self):
         """
         Verify the interactions between FXGraphCache and AOTAutogradCache.
@@ -2198,7 +2194,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires CUDA SM80 or later")
 
         def fn(x, y):
@@ -2305,7 +2301,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires CUDA SM80 or later")
 
         def fn(x, y):
@@ -2526,7 +2522,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
     @unittest.skipIf(not ACC_SUPPORTS_BF16, "requires bfloat16/float8 support")
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "GPU is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @unittest.skipIf(not (TEST_CUDA and PLATFORM_SUPPORTS_BF16), "bfloat16, float8")
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -2631,7 +2627,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
     @unittest.skipIf(not ACC_SUPPORTS_BF16, "requires bfloat16/float8 support")
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "GPU is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @unittest.skipIf(not (TEST_CUDA and PLATFORM_SUPPORTS_BF16), "bfloat16, float8")
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -2728,7 +2724,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires SM80 or later")
 
         def fn(x, y):

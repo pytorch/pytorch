@@ -2304,7 +2304,11 @@ def _categorize_saved_tensors_for_backward(
     # and only the plain tensor inputs have an arg of their own.
     placeholders = fw_module.graph.find_nodes(op="placeholder")
     placeholders = placeholders[len(fw_metadata.tokens) :]
-    if inner_meta is fw_metadata:
+    if fw_metadata.act_input_paths:
+        # AsyncCollectiveTensor inputs are only waited on inside the compiled
+        # forward, so the caller's tensor may be an unwaited wrapper.
+        input_idx = {}
+    elif inner_meta is fw_metadata:
         input_idx = {n.name: i for i, n in enumerate(placeholders)}
     else:
         arg_idx = {

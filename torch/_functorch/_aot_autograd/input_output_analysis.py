@@ -81,10 +81,15 @@ def _use_storage_overlap_partition_guard() -> bool:
 
 
 def _is_symbolic(tensors: list[Tensor]) -> bool:
+    # A tensor can have symbolic sizes and strides that all read back as ints,
+    # and the static analysis can't call numel() on it.
     return any(
-        isinstance(x, torch.SymInt)
+        t._has_symbolic_sizes_strides
+        or any(
+            isinstance(x, torch.SymInt)
+            for x in (*t.shape, *t.stride(), t.storage_offset())
+        )
         for t in tensors
-        for x in (*t.shape, *t.stride(), t.storage_offset())
     )
 
 
