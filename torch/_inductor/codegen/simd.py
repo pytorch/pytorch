@@ -5079,6 +5079,7 @@ class SIMDScheduling(BaseScheduling):
         this graph: build an int32 and an int64 variant of each and launch the int32
         one only when the sizes fit, instead of a single kernel with a size guard."""
         from .triton import TritonScheduling
+        from .wrapper_fxir import WrapperFxCodegen
 
         if not config.dual_index_dtype_kernels:
             return False
@@ -5090,8 +5091,10 @@ class SIMDScheduling(BaseScheduling):
             # launch yet).
             else "the cpp wrapper"
             if V.graph.cpp_wrapper
+            # The FX wrapper is in use with config.fx_wrapper, or when a backend
+            # registers it for the device (register_backend_for_device).
             else "the FX wrapper"
-            if config.fx_wrapper
+            if isinstance(V.graph.wrapper_code, WrapperFxCodegen)
             # TODO: support compile-time autotuning (needed for AOTInductor, where it
             # is on by default): its block launches every captured kernel without
             # checking the branch conditions.
