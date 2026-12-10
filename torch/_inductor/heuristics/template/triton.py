@@ -2816,6 +2816,14 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             GemmConfig(32, 256, 64, 1, 8),
             GemmConfig(32, 512, 128, 1, 16),
             GemmConfig(64, 64, 64, 2, 16),
+            # Small/mid-M tiles that previously fell through to generic triton_mm
+            # companion configs; keeping them in the descriptor pool lets 2D block
+            # IO cover those shapes directly (and (64,64,16) guarantees a legal
+            # tile for any K >= 16 under shape-aware pruning).
+            GemmConfig(32, 64, 32, 3, 4),
+            GemmConfig(32, 128, 32, 2, 8),
+            GemmConfig(32, 128, 32, 4, 8),
+            GemmConfig(64, 64, 16, 2, 4),
             # The pool above tops out at BM=64, which leaves the mid-M range
             # (M in the low hundreds) with no wide tile at all. Measured on
             # bmm(32x381x200, 32x200x1600): the pool's best is
@@ -4942,6 +4950,30 @@ def _xpu_descriptor_row_major(kernel_inputs: KernelInputs) -> dict[str, bool] | 
     }
 
 
+def _xpu_descriptor_tile_fits_shape(
+    m: Any,
+    n: Any,
+    block_m: int,
+    block_n: int,
+) -> bool:
+    """Guard-free shape-aware pruning for XPU descriptor MM/BMM tile pools.
+
+    Drops tiles that are grossly undersized or oversized for statically known
+    M/N extents while preserving the full pool in EXHAUSTIVE mode and for
+    unconstrained symbolic shapes.
+    """
+    if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+        return True
+    sizevars = V.graph.sizevars
+    if block_m <= 16 and sizevars.statically_known_geq(m, 256):
+        return False
+    if block_m >= 128 and sizevars.statically_known_leq(m, 64):
+        return False
+    if block_n >= 256 and sizevars.statically_known_leq(n, 128):
+        return False
+    return True
+
+
 @register_template_heuristic(mm_template.uid, "xpu")
 @register_template_heuristic(bmm_template.uid, "xpu")
 class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
@@ -4950,21 +4982,6 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
     # See MMTemplateConfigMixin.ascending_k. Applies to the bmm template
     # (also used by baddbmm via XPUAddmmTemplateConfigHeuristic).
     ascending_k = True
-
-    # Used instead of mm_configs when the XPU mm templates take the mm: the
-    # only triton_mm configs that still win next to them on BMG (Xe2).
-    # Also used for the bmm template (plain triton_bmm next to the XPU bmm
-    # descriptor templates): there it won 2/54 blocks and both winning configs
-    # are in this list, so the 23 -> 7 shrink costs nothing measurable.
-    xpu_template_companion_configs = [
-        GemmConfig(64, 32, 32, 5, 8),
-        GemmConfig(64, 64, 16, 2, 4),
-        GemmConfig(64, 64, 32, 2, 4),
-        GemmConfig(64, 64, 32, 2, 8),
-        GemmConfig(64, 128, 32, 4, 8),
-        GemmConfig(128, 64, 32, 3, 4),
-        GemmConfig(128, 128, 32, 2, 8),
-    ]
 
     def __init__(self) -> None:
         super().__init__()
@@ -4996,9 +5013,12 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
                         *self.xpu_non_persistent_configs,
                     )
                 )
+                # Once the XPU descriptor templates admit the op and at least
+                # the smallest descriptor BLOCK_K fits K, they cover the tile
+                # space with 2D block IO; skip generic triton_mm/triton_bmm
+                # configs to avoid redundant compile/autotune overhead.
                 if _tdm_descriptor_block_fits_k(k, min_block_k):
-                    # A call-time keyword overrides the partial's configs=self.mm_configs.
-                    kwargs["configs"] = self.xpu_template_companion_configs
+                    return
         yield from super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs)
 
 
@@ -5163,7 +5183,7 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         if flags is None:
             return
         dtype_size = kernel_inputs.dtype().itemsize
-        _m, _n, k = kernel_inputs.mnk_symbolic()
+        m, n, k = kernel_inputs.mnk_symbolic()
         store_through_descriptor = (
             self.descriptor_store
             and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
@@ -5182,6 +5202,10 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
             ):
                 continue
             if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
+                continue
+            if not _xpu_descriptor_tile_fits_shape(
+                m, n, template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
+            ):
                 continue
             if not self._split_k_applies(kernel_inputs, template_kwargs):
                 continue
@@ -5317,7 +5341,7 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
         if flags is None:
             return
         dtype_size = kernel_inputs.dtype().itemsize
-        _m, _n, k = kernel_inputs.mnk_symbolic()
+        m, n, k = kernel_inputs.mnk_symbolic()
         store_through_descriptor = (
             self.descriptor_store
             and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
@@ -5342,6 +5366,10 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
             ):
                 continue
             if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
+                continue
+            if not _xpu_descriptor_tile_fits_shape(
+                m, n, template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
+            ):
                 continue
             yield {
                 **template_kwargs,
@@ -5368,6 +5396,10 @@ class XPUPersistentBMMTemplateConfigHeuristic(
     # A work-group walking at least this many K steps gets a barrier after each tile.
     TILE_BARRIER_MIN_K_STEPS = 1024
 
+    # Large batch counts already saturate the Xe cores with one work-group
+    # per tile, so non-persistent scheduling avoids persistent loop overhead.
+    PERSISTENT_BMM_MAX_BATCH = 32
+
     def __init__(self) -> None:
         super().__init__()
         self.mm_configs = list(self.xpu_persistent_configs)
@@ -5379,6 +5411,15 @@ class XPUPersistentBMMTemplateConfigHeuristic(
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
+        if config.max_autotune_gemm_search_space != "EXHAUSTIVE" and isinstance(
+            kernel_inputs, MMKernelInputs
+        ):
+            mat1, _ = kernel_inputs.mat1mat2()
+            batch = mat1.get_size()[0]
+            if V.graph.sizevars.statically_known_gt(
+                batch, self.PERSISTENT_BMM_MAX_BATCH
+            ):
+                return
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
         ):
