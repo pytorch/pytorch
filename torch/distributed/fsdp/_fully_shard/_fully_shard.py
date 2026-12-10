@@ -1252,9 +1252,9 @@ class FSDPModule:
         hook, the copies unless they become new gradients and there are no
         post-accumulate-grad hooks; and the cast buffer of a run where every
         parameter needs padding.
-        The sharded gradients then belong to the current stream: if you free
+        The sharded gradients then belong to the current stream: if you use
         them on another stream, make the current stream wait on that stream
-        first. While a later backward adds into the gradients that this option
+        before dropping them. While a later backward adds into the gradients that this option
         allocated, FSDP holds them, even if this is unset later.
 
         This helps when the sharded gradients are created after the activation
