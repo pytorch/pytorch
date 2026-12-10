@@ -18693,6 +18693,20 @@ class TestNNCUDA(NNTestCase):
                     err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
                     self.assertLessEqual(abs(err), 0.5, msg=msg)
 
+    @dtypes(torch.double)
+    def test_softmax_forward_double_long_rows(self, device, dtype):
+        # Rows longer than 1024 doubles skip the persistent softmax; on ROCm, odd
+        # and even widths then take different kernels. The default float64 atol
+        # would hide float32-accurate results, so each element is checked with a
+        # relative tolerance only. Every other logit of the last row is 150 below
+        # the rest: those weights are normal in float64 but underflow in float32.
+        gen = torch.Generator().manual_seed(0)
+        for cols in (1025, 1026, 2049, 4096, 4097, 32768, 131072):
+            x = torch.randn(4, cols, generator=gen, dtype=dtype) * 4
+            x[-1, ::2] -= 150
+            expected = torch.softmax(x, -1)
+            self.assertEqual(torch.softmax(x.to(device), -1).cpu(), expected, atol=0, rtol=1e-12, msg=f"cols {cols}")
+
     def test_batch_norm_gather_stats_invalid_shapes(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/189828.
         # batch_norm_reduce_statistics_kernel takes both of its loop bounds from mean, then
