@@ -3,6 +3,7 @@
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TestCase,
@@ -976,6 +977,12 @@ del TestGenericProxyTensor
 
 class TestRealProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_cuda_graph_rejects_fake_inputs(self):
+        with FakeTensorMode():
+            x = torch.empty(3)
+        with self.assertRaisesRegex(ValueError, "requires real tensors"):
+            make_fx(torch.sin, tracing_mode="cuda_graph")(x)
 
     def test_error_on_data_dependent_ops(self):
         def f():
@@ -2579,6 +2586,111 @@ class TestGenericProxyTensorDevice(TestCase):
 
 
 instantiate_device_type_tests(TestGenericProxyTensorDevice, globals(), only_for="cuda")
+
+
+class TestCudaGraphTracing(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        super().setUp()
+        from torch.testing._internal.common_cuda import TEST_CUDA_GRAPH_TOOLS_ID, TEST_CUPTI_V13_5
+
+        if not (TEST_CUDA_GRAPH_TOOLS_ID and TEST_CUPTI_V13_5):
+            self.skipTest("requires CUDA graph annotations and CUPTI 13.5+")
+
+    @parametrize("record_stack_traces", [False, True])
+    def test_custom_op_without_fake(self, device, record_stack_traces):
+        with torch.library._scoped_library("test_cuda_graph_trace", "FRAGMENT") as lib:
+            lib.define("square_plus_one(Tensor x) -> Tensor")
+            lib.impl("square_plus_one", lambda x: x.square() + 1, "CUDA")
+            op = torch.ops.test_cuda_graph_trace.square_plus_one.default
+
+            class Step(nn.Module):
+                def forward(self, x):
+                    return op(x.add_(1))
+
+            x = torch.zeros(4, device=device)
+            gm = make_fx(
+                Step(), tracing_mode="cuda_graph", allow_missing_kernels=False, record_stack_traces=record_stack_traces
+            )(x)
+            self.assertEqual(x, torch.zeros_like(x))
+            node, = gm.graph.find_nodes(op="call_function", target=op)
+            if record_stack_traces:
+                self.assertIn("in forward", node.stack_trace)
+            self.assertEqual(gm(x), torch.full_like(x, 2))
+            self.assertEqual(x, torch.ones_like(x))
+
+    def test_untraced_triton_launch(self, device):
+        from torch.utils._triton import has_triton
+
+        if not has_triton():
+            self.skipTest("requires Triton")
+        from torch.testing._internal.triton_utils import add_kernel
+
+        def launch(x: torch.Tensor) -> None:
+            add_kernel[(1,)](x, x, x, x.numel(), BLOCK_SIZE=32)
+
+        x = torch.ones(32, device=device)
+        launch(x.clone())  # Compile before capture.
+
+        def raw(x):
+            launch(x)
+            return x.sin()
+
+        message = r"(?s)missing from the make_fx graph.*add_kernel.*torch\.library\.custom_op"
+        with self.assertRaisesRegex(RuntimeError, message):
+            make_fx(raw, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+        with self.assertWarnsRegex(RuntimeWarning, message):
+            partial = make_fx(raw, tracing_mode="cuda_graph")(x)
+        self.assertEqual(partial(x), x.sin())
+        self.assertEqual(x, torch.ones_like(x))
+
+        custom_launch = torch.library.custom_op("test_cuda_graph_trace::add_", launch, mutates_args={"x"})
+
+        def wrapped(x):
+            custom_launch(x)
+            return x.sin()
+
+        gm = make_fx(wrapped, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+        self.assertEqual(gm(x), torch.full_like(x, 2).sin())
+        self.assertEqual(x, torch.full_like(x, 2))
+
+    def test_constant_propagation(self, device):
+        def step(x):
+            c = torch.tensor(2.0)
+            scale = c.pin_memory().to(x.device, non_blocking=True)
+            return x * (scale + scale) + c.item()
+
+        x = torch.arange(4, device=device)
+        gm = make_fx(step, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+        self.assertEqual(gm(x), x * 4.0 + 2.0)
+
+    def test_unavailable_annotations(self, device):
+        x = torch.ones(4, device=device)
+        with unittest.mock.patch("torch.cuda.graph_annotations.is_available", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "requires CUDA graph annotations"):
+                make_fx(torch.sin, tracing_mode="cuda_graph", allow_missing_kernels=False)(x)
+            with self.assertWarnsRegex(RuntimeWarning, "graph may be incomplete"):
+                gm = make_fx(torch.sin, tracing_mode="cuda_graph")(x)
+        self.assertEqual(gm(x), x.sin())
+
+    def test_untraced_launch_site(self, device):
+        from cuda.bindings import runtime
+        from torch.cuda._utils import _check_cuda_bindings
+
+        def raw_memset(x):
+            _check_cuda_bindings(
+                runtime.cudaMemsetAsync(x.data_ptr(), 0, x.nbytes, torch.cuda.current_stream().cuda_stream)
+            )
+            return x
+
+        x = torch.ones(8, device=device)
+        message = r"(?s)missing from the make_fx graph.*memset.*test_proxy_tensor\.py:\d+:raw_memset"
+        with self.assertWarnsRegex(RuntimeWarning, message):
+            make_fx(raw_memset, tracing_mode="cuda_graph")(x)
+
+
+instantiate_device_type_tests(TestCudaGraphTracing, globals(), only_for="cuda")
 
 
 class TestSymbolicTracingDevice(TestCase):
