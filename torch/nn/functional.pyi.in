@@ -829,7 +829,7 @@ __all__ += ["grouped_mm"]
 _T_flex_gemm = TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
 
 class FlexGemmKernelOptions(TypedDict, total=False):
-    backend: Literal["QUACK", "TRITON"]
+    backend: Literal["AUTO", "QUACK", "TRITON"]
     autotune: bool
     fast_math: bool
     config: dict[str, Any]

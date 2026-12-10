@@ -48,7 +48,7 @@ FLEX_GEMM_OP_ALIASES = {
     torch.nn.functional.grouped_mm: torch.ops.aten._grouped_mm.default,
     torch._grouped_mm: torch.ops.aten._grouped_mm.default,
 }
-_SUPPORTED_BACKENDS = {"NVGEMM", "QUACK", "TRITON"}
+_SUPPORTED_BACKENDS = {"AUTO", "NVGEMM", "QUACK", "TRITON"}
 
 
 _SUPPORTED_FLEX_GEMM_OP_NAMES = "/".join(
@@ -120,7 +120,7 @@ def flex_gemm_body_decomposition_table(
 ) -> dict[torch._ops.OpOverload, Callable[..., Any]] | None:
     """Override composite body decompositions enabled by QUACK fast math."""
     if (
-        kernel_options.get("backend") != "QUACK"
+        kernel_options.get("backend") not in ("AUTO", "QUACK")
         or kernel_options.get("fast_math") is not True
     ):
         return None
@@ -441,7 +441,7 @@ def flex_gemm_scaled_mm(
     kernel_options: dict[str, Any],
 ) -> Any:
     """Normalize the public scaled-mm call without allowing an unfused fallback."""
-    if kernel_options.get("backend", "TRITON") != "QUACK":
+    if kernel_options.get("backend", "TRITON") not in ("AUTO", "QUACK"):
         raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if len(gemm_args) != 4:
         raise RuntimeError(
@@ -716,7 +716,7 @@ def flex_gemm_proxy_torch_dispatch_mode(
                 kernel_options, proxy_mode.decomposition_table
             ),
         )(*flat_args)
-        if kernel_options.get("backend") == "QUACK":
+        if kernel_options.get("backend") in ("AUTO", "QUACK"):
             apply_flex_gemm_body_graph_passes(
                 body_graph, flex_gemm_body_gemm_op(gemm_op, kwargs)
             )

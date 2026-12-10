@@ -11709,81 +11709,95 @@ class TestFlexGemmPublicAPI(TestCase):
         self.assertEqual(empty_opts, {})
 
     def test_default_backend_selection(self):
+        from torch._inductor import ir
         from torch._subclasses.fake_tensor import FakeTensorMode
 
+        # Public wrappers default backend to AUTO without querying CUDA
+        # capability at trace/eager time or mutating caller dicts.
         with FakeTensorMode():
             a = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
             b = torch.empty(16, 12, device="cuda", dtype=torch.bfloat16)
-
-            # Driverless CUDA falls back to TRITON without querying capability,
-            # and out-of-range fake CUDA ordinals fall back cleanly.
-            for is_avail, dev, cap_err in (
-                (False, "cuda", "unexpected capability query"),
-                (True, "cuda:2", "Invalid device id"),
+            caller_opts = {"config": {"tile_m": 128}}
+            with (
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_capability",
+                    side_effect=AssertionError(
+                        "unexpected trace-time capability query"
+                    ),
+                ),
+                mock.patch.object(
+                    torch._higher_order_ops,
+                    "flex_gemm",
+                    wraps=torch._higher_order_ops.flex_gemm,
+                ) as spy,
             ):
-                with self.subTest(is_avail=is_avail, dev=dev):
-                    fa = torch.empty(8, 16, device=dev, dtype=torch.bfloat16)
-                    fb = torch.empty(16, 12, device=dev, dtype=torch.bfloat16)
-                    with (
-                        mock.patch.object(
-                            torch.cuda, "is_available", return_value=is_avail
-                        ),
-                        mock.patch.object(
-                            torch.cuda,
-                            "get_device_capability",
-                            side_effect=AssertionError(cap_err),
-                        ) as cap_mock,
-                        mock.patch.object(
-                            torch._higher_order_ops,
-                            "flex_gemm",
-                            wraps=torch._higher_order_ops.flex_gemm,
-                        ) as spy,
-                    ):
-                        out = F.flex_mm(fa, fb, epilogue_fn=torch.relu)
-                        self.assertEqual(out.shape, (8, 12))
-                        self.assertEqual(
-                            spy.call_args.kwargs["kernel_options"]["backend"], "TRITON"
-                        )
-                        if not is_avail:
-                            cap_mock.assert_not_called()
+                out = F.flex_mm(
+                    a, b, epilogue_fn=torch.relu, kernel_options=caller_opts
+                )
+                self.assertEqual(out.shape, (8, 12))
+                self.assertEqual(caller_opts, {"config": {"tile_m": 128}})
+                self.assertEqual(
+                    spy.call_args.kwargs["kernel_options"],
+                    {"backend": "AUTO", "config": {"tile_m": 128}},
+                )
 
-            # Pre-Hopper CUDA, ROCm, and Windows Hopper+ default to TRITON;
-            # non-Windows Hopper+ NVIDIA CUDA defaults to QUACK.
-            for plat, cap, hip, expected_backend in (
-                ("linux", (8, 0), None, "TRITON"),
-                ("linux", (9, 0), None, "QUACK"),
-                ("linux", (9, 4), "6.3", "TRITON"),
-                ("win32", (9, 0), None, "TRITON"),
-            ):
-                with self.subTest(platform=plat, capability=cap, hip=hip):
-                    with (
-                        mock.patch.object(F, "_sys", SimpleNamespace(platform=plat)),
-                        mock.patch.object(
-                            torch.cuda, "is_available", return_value=True
-                        ),
-                        mock.patch.object(torch.version, "hip", hip),
-                        mock.patch.object(
-                            torch.cuda, "get_device_capability", return_value=cap
-                        ),
-                        mock.patch.object(
-                            torch._higher_order_ops,
-                            "flex_gemm",
-                            wraps=torch._higher_order_ops.flex_gemm,
-                        ) as spy,
-                    ):
-                        caller_opts = {"config": {"tile_m": 128}}
-                        out = F.flex_mm(
-                            a, b, epilogue_fn=torch.relu, kernel_options=caller_opts
-                        )
-                        self.assertEqual(out.shape, (8, 12))
-                        self.assertEqual(caller_opts, {"config": {"tile_m": 128}})
-                        self.assertEqual(
-                            spy.call_args.kwargs["kernel_options"],
-                            {
-                                "backend": expected_backend,
-                                "config": {"tile_m": 128},
-                            },
-                        )
+        def make_box(dev: str) -> ir.TensorBox:
+            return ir.TensorBox.create(
+                ir.Buffer(
+                    name="a",
+                    layout=ir.FixedLayout(torch.device(dev), torch.bfloat16, [8, 16]),
+                )
+            )
+
+        # Lowering resolves AUTO to QUACK on non-Windows Hopper+ NVIDIA CUDA
+        # (and unconditionally for _scaled_mm_v2), and TRITON otherwise.
+        for op, dev, win, avail, hip, cap, expected in (
+            (torch.ops.aten.mm.default, "cpu", False, True, None, (9, 0), "TRITON"),
+            (torch.ops.aten.mm.default, "cuda", False, False, None, None, "TRITON"),
+            (
+                torch.ops.aten.mm.default,
+                "cuda:2",
+                False,
+                True,
+                None,
+                AssertionError("Invalid device id"),
+                "TRITON",
+            ),
+            (torch.ops.aten.mm.default, "cuda", False, True, None, (8, 0), "TRITON"),
+            (torch.ops.aten.mm.default, "cuda", False, True, None, (9, 0), "QUACK"),
+            (torch.ops.aten.mm.default, "cuda", False, True, "6.3", (9, 4), "TRITON"),
+            (torch.ops.aten.mm.default, "cuda", True, True, None, (9, 0), "TRITON"),
+            (
+                torch.ops.aten._scaled_mm_v2.default,
+                "cpu",
+                False,
+                False,
+                None,
+                None,
+                "QUACK",
+            ),
+        ):
+            with self.subTest(op=op, dev=dev, win=win, avail=avail, hip=hip, cap=cap):
+                cap_kwargs = (
+                    {"side_effect": cap}
+                    if isinstance(cap, BaseException)
+                    else {"return_value": cap}
+                )
+                with (
+                    mock.patch.object(lowering, "is_windows", return_value=win),
+                    mock.patch.object(torch.cuda, "is_available", return_value=avail),
+                    mock.patch.object(torch.version, "hip", hip),
+                    mock.patch.object(
+                        torch.cuda, "get_device_capability", **cap_kwargs
+                    ) as cap_mock,
+                ):
+                    resolved = lowering._resolve_auto_flex_gemm_backend(
+                        op, (make_box(dev),)
+                    )
+                    self.assertEqual(resolved, expected)
+                    if not avail or dev == "cpu":
+                        cap_mock.assert_not_called()
 
     def test_quack_unavailable_and_windows_errors(self):
         a = torch.randn(32, 32, dtype=torch.bfloat16)

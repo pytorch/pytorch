@@ -4,7 +4,6 @@ import dataclasses
 import enum
 import importlib
 import math
-import sys as _sys
 import typing as _typing
 import warnings
 from collections.abc import Callable
@@ -7885,13 +7884,14 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     """
 
     # TODO: Add "NVGEMM" to FlexGemmKernelOptions once verified across more inputs.
-    backend: _typing.Literal["QUACK", "TRITON"]
+    backend: _typing.Literal["AUTO", "QUACK", "TRITON"]
     r"""Execution backend for compiled FlexGEMM lowering.
 
-    When omitted, :func:`flex_mm`, :func:`flex_bmm`, and
-    :func:`flex_grouped_mm` default to ``"QUACK"`` on non-Windows Hopper+
-    (:math:`SM \ge 90`) NVIDIA CUDA devices and ``"TRITON"`` otherwise;
-    :func:`flex_scaled_mm` defaults to ``"QUACK"``.
+    Defaults to ``"AUTO"``, which resolves at Inductor lowering time to
+    ``"QUACK"`` on non-Windows Hopper+ (:math:`SM \ge 90`) NVIDIA CUDA
+    devices and ``"TRITON"`` otherwise for :func:`flex_mm`, :func:`flex_bmm`,
+    and :func:`flex_grouped_mm`, and always to ``"QUACK"`` for
+    :func:`flex_scaled_mm`.
 
     If ``"QUACK"`` is selected (by default or explicitly) and CuTeDSL
     (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi``) is not installed,
@@ -7924,21 +7924,6 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     """
 
 
-def _default_flex_gemm_backend(mat_a: Tensor) -> str:
-    if (
-        _sys.platform != "win32"
-        and mat_a.device.type == "cuda"
-        and torch.version.hip is None
-        and torch.cuda.is_available()
-    ):
-        try:
-            if torch.cuda.get_device_capability(mat_a.device)[0] >= 9:
-                return "QUACK"
-        except AssertionError:
-            return "TRITON"
-    return "TRITON"
-
-
 def _call_flex_gemm(
     gemm_op: _Any,
     gemm_args: tuple[_Any, ...],
@@ -7946,7 +7931,6 @@ def _call_flex_gemm(
     kernel_options: FlexGemmKernelOptions | None,
     *,
     gemm_kwargs: dict[str, _Any] | None = None,
-    default_backend: str | None = None,
 ) -> _T_flex_gemm:
     if kernel_options is not None and not isinstance(kernel_options, dict):
         raise RuntimeError(
@@ -7955,12 +7939,7 @@ def _call_flex_gemm(
     resolved: dict[str, _Any] = (
         dict(kernel_options) if kernel_options is not None else {}
     )
-    if "backend" not in resolved:
-        resolved["backend"] = (
-            default_backend
-            if default_backend is not None
-            else _default_flex_gemm_backend(gemm_args[0])
-        )
+    resolved.setdefault("backend", "AUTO")
     return _cast(
         _T_flex_gemm,
         torch._higher_order_ops.flex_gemm(
@@ -8108,9 +8087,9 @@ def flex_scaled_mm(
     (``ScalingType.BlockWise1x32``) and NVFP4 (``ScalingType.BlockWise1x16``,
     with optional ``ScalingType.TensorWise`` scales using
     ``SwizzleType.NO_SWIZZLE``), with ``SwizzleType.SWIZZLE_32_4_4`` on both
-    block scales. Execution requires ``backend="QUACK"`` (the default for this
-    function); compiled execution requires a non-Windows SM100--SM11x NVIDIA
-    GPU with CuTeDSL installed.
+    block scales. Execution requires ``backend="QUACK"`` (which ``"AUTO"``
+    selects by default); compiled execution requires a non-Windows
+    SM100--SM11x NVIDIA GPU with CuTeDSL installed.
 
     See :func:`flex_mm` for ``epilogue_fn`` capture/multi-output rules and
     autograd behavior.
@@ -8135,7 +8114,8 @@ def flex_scaled_mm(
         epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
             PyTorch function applied to the scaled GEMM output tensor.
         kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
-            configuration options. Defaults to ``{"backend": "QUACK"}``.
+            configuration options. Defaults to ``{"backend": "AUTO"}``
+            (resolving to ``"QUACK"``).
 
     Returns:
         Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
@@ -8153,7 +8133,6 @@ def flex_scaled_mm(
             "swizzle_b": swizzle_b,
             "output_dtype": output_dtype,
         },
-        default_backend="QUACK",
     )
 
 
