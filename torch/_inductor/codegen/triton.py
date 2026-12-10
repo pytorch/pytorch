@@ -4252,6 +4252,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def triton_tensor_ndim(self) -> int:
         return sum(int(tree.tensor_dim is not None) for tree in self.range_trees)
 
+    def _has_indirect_indexing_nodes(self) -> bool:
+        for item in self.features.node_schedule:
+            if isinstance(item, SchedulerNode):
+                if getattr(item._body, "indirect_vars", None):
+                    return True
+                for dep in item.read_writes.reads_and_writes():
+                    dep_index = getattr(dep, "index", None)
+                    if dep_index is not None and any(
+                        symbol_is_type(s, (SymT.TMP, SymT.INDIRECT))
+                        for s in dep_index.free_symbols
+                    ):
+                        return True
+        return False
+
     def _use_xpu_native_matmul_2d_epilogue(self) -> bool:
         """Keep 2D XPU native_matmul post-dot epilogues in rank-2 [YBLOCK, XBLOCK].
 
@@ -7052,6 +7066,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     and V.graph.get_current_device_or_throw().type == "xpu"
                     and len(self.dense_size_list()) == 3
                     and not self.cooperative_reduction
+                    and not self._has_indirect_indexing_nodes()
                 ):
                     # Keep 2D [YBLOCK, XBLOCK] on XPU so post-dot epilogues
                     # avoid 3D -> tl.reshape -> 2D SLM staging in descriptor stores.
