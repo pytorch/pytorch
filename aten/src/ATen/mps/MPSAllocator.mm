@@ -37,7 +37,7 @@ class MPSAllocatorConfig {
       auto* inst = new MPSAllocatorConfig();
       auto env = c10::utils::get_env("PYTORCH_ALLOC_CONF");
       if (env.has_value()) {
-        inst->parseArgs(env.value());
+        inst->parseArgs(c10::CachingAllocator::parseConfigEntries(env.value()));
       }
       return inst;
     })();
@@ -53,15 +53,13 @@ class MPSAllocatorConfig {
     return m_large_alloc_threshold_bytes.load();
   }
 
-  void parseArgs(const std::string& env) {
+  void parseArgs(const std::vector<c10::CachingAllocator::ConfigEntry>& entries) {
     // Each settings string is a full spec, as in AcceleratorAllocatorConfig.
     m_large_alloc_threshold_bytes.store(0);
-    c10::CachingAllocator::ConfigTokenizer tokenizer(env);
-    for (size_t i = 0; i < tokenizer.size(); i++) {
-      const auto& key = tokenizer[i];
+    for (const auto& entry : entries) {
+      const auto& key = entry.key;
       if (key == "mps_large_alloc_threshold_mb") {
-        tokenizer.checkToken(++i, ":");
-        const size_t threshold_mb = tokenizer.toSizeT(++i);
+        const size_t threshold_mb = entry.toSizeT();
         // Allocations of kXLargeHeap / 2 or more already get their own OVERSIZE heap.
         TORCH_CHECK_VALUE(MB(threshold_mb) <= kXLargeHeap / 2,
                           "mps_large_alloc_threshold_mb must be at most ",
@@ -76,10 +74,6 @@ class MPSAllocatorConfig {
                     "Unrecognized key '",
                     key,
                     "' in MPS allocator config. Known MPS keys: mps_large_alloc_threshold_mb.");
-        i = tokenizer.skipKey(i);
-      }
-      if (i + 1 < tokenizer.size()) {
-        tokenizer.checkToken(++i, ",");
       }
     }
   }

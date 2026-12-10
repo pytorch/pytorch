@@ -113,6 +113,18 @@ TEST(ExpandableSegmentReserveTest, InvalidValuesAreIgnoredNotFatal) {
           .class_known);
 }
 
+TEST(ExpandableSegmentReserveTest, EmptyListItemKeepsOverrides) {
+  setConf("expandable_segments_reserve_by_class:[serving:0.25]");
+  // An empty list item is a syntax error, not an empty list.
+  EXPECT_THROW(
+      setConf("expandable_segments_reserve_by_class:[,]"), c10::ValueError);
+  EXPECT_EQ(reserveBytes("serving"), kTotal / 4);
+  setConf("expandable_segments_reserve_by_class:[]");
+  EXPECT_FALSE(CUDAAllocatorConfig::expandable_segments_reserve_decision(
+                   "serving", kTotal)
+                   .class_known);
+}
+
 TEST(ExpandableSegmentReserveTest, ClampReserveBytes) {
   // Pure clamp arithmetic (the production ExpandableSegment ctor path), tested
   // without a device. full_reserve models 9/8 of an ~80 GiB GPU.

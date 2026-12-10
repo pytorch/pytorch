@@ -290,20 +290,20 @@ class C10_API AcceleratorAllocatorConfig {
 
   // Optional hook for parsing additional device-specific allocator settings.
   // This allows backends (e.g., CUDA, XPU) to register a custom parser for
-  // their own environment configuration extensions.
-  static std::function<void(const std::string&)>& getConfigParserHook();
+  // their own environment configuration extensions. setAllocatorSettings(env)
+  // calls the hook with `env` and parseConfigEntries(env).
+  using ConfigParserHook = std::function<
+      void(const std::string& env, const std::vector<ConfigEntry>& entries)>;
+  static ConfigParserHook& getConfigEntryParserHook();
 
   // Registers a device-specific configuration parser hook and its key. This
-  // allows backends to parse additional device-specific configuration options
-  // from the environment variable. The hook should be a function that takes a
-  // string (the environment variable value) and parses it to set
-  // device-specific configuration options. The hook will be called when the
-  // environment variable is parsed. If a hook is already registered, it will be
-  // replaced with the new one.
+  // allows backends to parse additional device-specific configuration options.
+  // The hook is called by setAllocatorSettings. If a hook is already
+  // registered, it will be replaced with the new one.
   static void registerDeviceConfigParserHook(
-      std::function<void(const std::string&)>&& hook,
+      ConfigParserHook&& hook,
       const std::unordered_set<std::string>& keys) {
-    getConfigParserHook() = std::move(hook);
+    getConfigEntryParserHook() = std::move(hook);
     auto& mutable_keys = getMutableKeys();
     for (auto& key : keys) {
       TORCH_CHECK_VALUE(
@@ -314,14 +314,34 @@ class C10_API AcceleratorAllocatorConfig {
     }
   }
 
-  // Calls the registered device-specific configuration parser hook with the
-  // provided environment string. This allows backends to parse additional
-  // device-specific configuration options from the environment variable.
-  // If no hook is registered, this function does nothing.
-  static void callDeviceConfigParserHook(const std::string& env) {
-    if (getConfigParserHook()) {
-      getConfigParserHook()(env);
+  // Registers a hook that only parses the settings string.
+  static void registerDeviceConfigParserHook(
+      std::function<void(const std::string&)>&& hook,
+      const std::unordered_set<std::string>& keys) {
+    ConfigParserHook wrapped;
+    if (hook) {
+      wrapped = [hook = std::move(hook)](
+                    const std::string& env, const std::vector<ConfigEntry>&) {
+        hook(env);
+      };
     }
+    registerDeviceConfigParserHook(std::move(wrapped), keys);
+  }
+
+  // Calls the registered device-specific configuration parser hook with the
+  // provided environment string and its entries. This allows backends to parse
+  // additional device-specific configuration options from the environment
+  // variable. If no hook is registered, this function does nothing.
+  static void callDeviceConfigParserHook(
+      const std::string& env,
+      const std::vector<ConfigEntry>& entries) {
+    if (getConfigEntryParserHook()) {
+      getConfigEntryParserHook()(env, entries);
+    }
+  }
+
+  static void callDeviceConfigParserHook(const std::string& env) {
+    callDeviceConfigParserHook(env, parseConfigEntries(env));
   }
 
   // Parses the environment variable `env` to update the allocator settings.
@@ -399,8 +419,9 @@ class C10_API AcceleratorAllocatorConfig {
 };
 
 C10_API inline void setAllocatorSettings(const std::string& env) {
-  AcceleratorAllocatorConfig::instance().parseArgs(env);
-  AcceleratorAllocatorConfig::callDeviceConfigParserHook(env);
+  const auto entries = parseConfigEntries(env);
+  AcceleratorAllocatorConfig::instance().parseArgs(entries, env);
+  AcceleratorAllocatorConfig::callDeviceConfigParserHook(env, entries);
 }
 
 C10_API inline std::string getAllocatorSettings() {
@@ -408,24 +429,33 @@ C10_API inline std::string getAllocatorSettings() {
 }
 
 struct DeviceConfigParserHookRegistry {
+  // `hook` takes (env, entries) or only env; see ConfigParserHook.
+  template <typename Hook>
   explicit DeviceConfigParserHookRegistry(
-      std::function<void(const std::string&)>&& hook,
+      Hook&& hook,
       const std::unordered_set<std::string>& keys) {
     // Use static method to avoid static initialization order fiasco issues
     AcceleratorAllocatorConfig::registerDeviceConfigParserHook(
-        std::move(hook), keys);
+        std::forward<Hook>(hook), keys);
   }
 };
 
-// Assume each config parser has `parseArgs` and `getKeys` methods
-#define REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(parser_cls)      \
-  namespace {                                                 \
-  static at::CachingAllocator::DeviceConfigParserHookRegistry \
-      g_device_config_parse_hook_registry_instance(           \
-          [](const std::string& env) {                        \
-            parser_cls::instance().parseArgs(env);            \
-          },                                                  \
-          parser_cls::getKeys());                             \
+// Assume each config parser has `getKeys` and a `parseArgs` method that takes
+// the parsed entries or the settings string. The lambda is generic so that only
+// the parseArgs call the parser supports is instantiated.
+#define REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(parser_cls)             \
+  namespace {                                                        \
+  static at::CachingAllocator::DeviceConfigParserHookRegistry        \
+      g_device_config_parse_hook_registry_instance(                  \
+          [](const auto& env, const auto& entries) {                 \
+            auto&& parser = parser_cls::instance();                  \
+            if constexpr (requires { parser.parseArgs(entries); }) { \
+              parser.parseArgs(entries);                             \
+            } else {                                                 \
+              parser.parseArgs(env);                                 \
+            }                                                        \
+          },                                                         \
+          parser_cls::getKeys());                                    \
   }
 
 } // namespace c10::CachingAllocator
