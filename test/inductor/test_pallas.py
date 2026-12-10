@@ -1433,6 +1433,21 @@ class PallasTestsMixin:
         for r, e in zip(result, expected):
             self.assertEqual(r, e)
 
+    @skip_if_tpu
+    @skip_if_cuda(reason="arange not supported in Pallas GPU (Mosaic) backend")
+    def test_arange_floor_div(self):
+        """Test an index that reads the last dim's iteration var through // 2."""
+
+        def fn(x):
+            return x + (torch.arange(x.shape[-1], device=x.device) // 2).to(x.dtype)
+
+        compiled = self._compile(fn)
+
+        x = torch.randn(4, 8, 128, device=self.DEVICE)
+        result = compiled(x)
+        expected = fn(x)
+        self.assertEqual(result, expected)
+
     def test_dtype_bitcast(self):
         """Test dtype bitcast (view tensor as different dtype)."""
 

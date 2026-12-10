@@ -606,6 +606,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     sexpr: Callable[[sympy.Expr], str] = pexpr
     kexpr: Callable[[sympy.Expr], str]
     allow_block_ptr: bool = False
+    # Whether codegen can define the new range tree vars that split_range_vars creates.
+    supports_split_range_vars: bool = False
     # Dropped from its MultiKernel instead of failing the compile if it repeats a choice or its Triton compile fails.
     optional: bool = False
     # pyrefly: ignore [bad-override]
@@ -698,6 +700,14 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             index = V.graph.sizevars.simplify_with_ranges(index, self.var_ranges())
             for tree in self.range_trees:
                 index = self.combine_contiguous_dims(index, tree)
+
+            # A var still read as var // d may merge with its neighbors once split.
+            if self.supports_split_range_vars:
+                split_index = self.split_range_vars(index)
+                if split_index != index:
+                    index = split_index
+                    for tree in self.range_trees:
+                        index = self.combine_contiguous_dims(index, tree)
 
             return self.combine_modular_indexing_pairs(index)
 
@@ -942,6 +952,66 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             new_index,
             {tree_node.root.index_sym(): tree_node.root.full_range().symbol()},
         )
+
+    def split_range_vars(self, index: sympy.Expr) -> sympy.Expr:
+        """Split each range tree var that index reads only as var // d and var % d.
+
+        var // d and var % d become the tree vars of var's high and low parts.
+        Example, with x0 = xindex % 128 and x3 = xindex // 128:
+
+            1 + 2*(x0 // 2) + 128*x3  ->  1 + 2*x5 + 128*x3    (x5 = (xindex // 2) % 64)
+            2*(x0 // 2) + 1 - x0 % 2  ->  2*x5 + 1 - x6        (x6 = xindex % 2)
+
+        combine_contiguous_dims can then merge x5 and x3 into xindex // 2.
+        """
+        # Merged pair loads stay scalar; see the tl.split TODO in TritonKernel.load.
+        replacements = {}
+
+        # Sorted so that new vars get the same names in every process.
+        floor_divs = sorted(cast(OrderedSet[FloorDiv], index.atoms(FloorDiv)), key=str)
+        for floor_div in floor_divs:
+            var, divisor = floor_div.args
+            entry = self.range_tree_nodes.get(var)
+
+            # Only inner vars longer than d. The outermost var (xindex // D) has
+            # no outer neighbor to merge its high part with. A var of length d
+            # has a high part of length 1, the constant 0.
+            if (
+                entry is None
+                or not isinstance(entry.expr, ModularIndexing)
+                or not isinstance(divisor, sympy.Integer)
+                or divisor <= 1
+                or not V.graph.sizevars.statically_known_multiple_of(
+                    entry.length, divisor
+                )
+                or not V.graph.sizevars.statically_known_gt(entry.length, divisor)
+            ):
+                continue
+
+            # Skip a var read any other way: its new parts would overlap it, and
+            # vars_and_sizes needs disjoint vars. Fresh symbols stand in for the
+            # two reads, so a product such as x0 * (x0 // 2) still shows x0.
+            modulo = ModularIndexing(var, 1, divisor)
+            other_reads = sympy_subs(
+                index,
+                {
+                    floor_div: sympy.Dummy(integer=True),
+                    modulo: sympy.Dummy(integer=True),
+                },
+            )
+            if other_reads.has(var):
+                continue
+
+            high_part = entry.root.lookup(
+                entry.divisor * divisor, FloorDiv(entry.length, divisor)
+            )
+            replacements[floor_div] = high_part.symbol()
+
+            if index.has(modulo):
+                low_part = entry.root.lookup(entry.divisor, divisor)
+                replacements[modulo] = low_part.symbol()
+
+        return sympy_subs(index, replacements) if replacements else index
 
     def combine_contiguous_dims(
         self, index: sympy.Expr, tree: IterationRangesRoot
