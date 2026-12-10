@@ -124,6 +124,7 @@ from torch._inductor.utils import (
     is_linux,
     is_windows,
     parallel_num_threads,
+    strict_constraint_symbols,
     XPU_KERNEL_FORMAT,
 )
 from torch._library.fake_class_registry import FakeScriptObject
@@ -168,7 +169,7 @@ from .remote_cache import cache_stats, create_cache
 from .runtime import autotune_cache
 from .runtime.autotune_cache import AutotuneCacheBundler
 from .triton_bundler import TritonBundler
-from .virtualized import V
+from .virtualized import prepare_choices_class_for_cache_key, V
 
 
 T = TypeVar("T")
@@ -1787,6 +1788,15 @@ class FxGraphHashDetails:
         self.conv_template_allow_tf32 = self._template_allow_tf32(
             device_types, lambda iface: iface.conv_allow_tf32()
         )
+        # mm_allow_tf32 adds no hint guard for dims under a strict user min/max,
+        # and neither the key nor the replayed guards record those constraints.
+        # Without this, an entry compiled with a plain mark_dynamic would replay
+        # its guard onto a constrained dim and raise ConstraintViolationError.
+        shape_env = FxGraphCache._get_shape_env()
+        if shape_env is not None and (
+            strict_syms := strict_constraint_symbols(shape_env)
+        ):
+            self.strict_constraint_symbols = sorted(str(s) for s in strict_syms)
 
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
@@ -1800,6 +1810,10 @@ class FxGraphHashDetails:
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
         self.system_info = CacheBase.get_system()
+        # With triton.tlx_mode set, the first V.choices access installs TLX, which
+        # replaces config.inductor_choices_class; do that before snapshotting the
+        # config.
+        prepare_choices_class_for_cache_key()
         self.inductor_config = config.save_config_portable(
             ignore_private_configs=False, readonly_values=True
         )

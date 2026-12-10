@@ -455,6 +455,11 @@ void _register_functions(PyObject* mod) {
           METH_FASTCALL,
           nullptr},
       PyMethodDef{
+          "dict_has_unicode_key_table",
+          THP_PyDict_HasUnicodeKeyTable,
+          METH_O,
+          nullptr},
+      PyMethodDef{
           "dict_lookup_layout", THP_PyDict_LookupLayout, METH_O, nullptr},
       PyMethodDef{nullptr, nullptr, 0, nullptr},
   });
