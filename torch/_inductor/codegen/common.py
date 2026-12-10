@@ -2727,6 +2727,10 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     ) -> None:
         raise NotImplementedError
 
+    def index_may_be_out_of_bounds(self, expr: sympy.Expr, size: sympy.Expr) -> None:
+        """Called for an indirect index that may be out of range when no bounds
+        check is generated for it (``config.assert_indirect_indexing`` is off)."""
+
     def index_to_str(self, index: sympy.Expr) -> str:
         raise NotImplementedError
 
@@ -3228,13 +3232,15 @@ class CSEProxy(DefaultHandler):
             var = wrapped
 
         sympy_var = self.parent_handler.indirect_indexing(var, size, check)
+        assert_lower = not (var.bounds.lower >= 0)
+        # value ranges cannot x < s when x and s are symbols
+        assert_upper = not isinstance(size, sympy.Number) or not (
+            var.bounds.upper < size
+        )
         if generate_assert(check):
-            assert_lower = not (var.bounds.lower >= 0)
-            # value ranges cannot x < s when x and s are symbols
-            assert_upper = not isinstance(size, sympy.Number) or not (
-                var.bounds.upper < size
-            )
             self.kernel.check_bounds(sympy_var, size, assert_lower, assert_upper)
+        elif check and (assert_lower or assert_upper):
+            self.kernel.index_may_be_out_of_bounds(sympy_var, size)
         return sympy_var
 
     def check_bounds(

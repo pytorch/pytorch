@@ -5121,6 +5121,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """Generate the descriptor store line. Override for backend customization."""
         return f"{block_ptr}.store({indexing.format_offsets()}, {value})"
 
+    def index_may_be_out_of_bounds(self, expr: sympy.Expr, size: sympy.Expr) -> None:
+        # An index that is zero in the autotune block is in range there, unless
+        # the size can be zero. Any other index can be out of range on the
+        # generated inputs, and is then read out of bounds whether or not a bounds
+        # check is generated or its assert compiled out.
+        index_var = self.cse.varname_map.get(str(expr))
+        if not (
+            index_var is not None
+            and index_var.zero_in_autotune_block
+            and V.graph.sizevars.statically_known_gt(size, 0)
+        ):
+            self.asserts_need_real_inputs = True
+
     def check_bounds(
         self,
         expr: sympy.Expr,
@@ -5133,16 +5146,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if not isinstance(expr, sympy.Expr):
             raise AssertionError(f"expected sympy.Expr, got {type(expr)}")
-        # A check on an index that is zero in the autotune block passes there,
-        # unless the size can be zero. Any other index can be out of range there,
-        # and is then read out of bounds even if the assert is compiled out.
-        index_var = self.cse.varname_map.get(str(expr))
-        if not (
-            index_var is not None
-            and index_var.zero_in_autotune_block
-            and V.graph.sizevars.statically_known_gt(size, 0)
-        ):
-            self.asserts_need_real_inputs = True
+        self.index_may_be_out_of_bounds(expr, size)
         indexing = self.indexing(expr, block_ptr=False, tma_compatibility_checker=None)
         if not isinstance(indexing, IndexingOptions):
             raise AssertionError(f"expected IndexingOptions, got {type(indexing)}")

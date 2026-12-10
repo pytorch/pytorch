@@ -3253,14 +3253,20 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes={"x": (Dim.DYNAMIC,)},
         )
 
+    @parametrize("assert_indirect_indexing", [True, False])
     @parametrize("gather", ["index", "batched_gather"])
-    def test_autotune_at_compile_time_keeps_a_gather_unlaunched(self, gather):
+    def test_autotune_at_compile_time_keeps_a_gather_unlaunched(
+        self, gather, assert_indirect_indexing
+    ):
         make_model = {
             "index": _gather_one_past_the_end_on_zeros,
             "batched_gather": _batched_gather_one_past_the_end_on_zeros,
         }[gather]
+        # Without the bounds check, the gather still reads out of bounds there.
         kept = _check_model_keeping_device_asserts_unlaunched(
-            self, *make_model(self.device)
+            self,
+            *make_model(self.device),
+            {"assert_indirect_indexing": assert_indirect_indexing},
         )
         self.assertTrue(kept)
 
