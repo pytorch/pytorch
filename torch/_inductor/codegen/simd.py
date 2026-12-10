@@ -5128,6 +5128,15 @@ class SIMDScheduling(BaseScheduling):
             graph.removed_buffers, graph.inplaced_to_remove = removed, inplaced
 
     @staticmethod
+    def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
+        """Mark the leaf kernels of the int32 and the int64 version of one kernel, so
+        that their names say which version they are, e.g. `triton_red_fused_sum_i32_0`
+        and `triton_red_fused_sum_i64_1`."""
+        for kernel, version in ((int32_kernel, "i32"), (int64_kernel, "i64")):
+            for leaf in leaf_kernels(kernel):
+                leaf.dual_index_dtype_version = version
+
+    @staticmethod
     def _check_same_graph_effects(kernels: list[Any]) -> None:
         for kernel in kernels[1:]:
             for attr in (
@@ -5222,6 +5231,7 @@ class SIMDScheduling(BaseScheduling):
             # as for a single kernel: int32 inputs keep the performance they have with
             # the flag off, and inputs past int32 may pay instead, e.g. for an
             # allocation only the int32 version uses.
+            self._name_index_dtype_versions(int32_kernel, int64_kernel)
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
@@ -5906,6 +5916,7 @@ class SIMDScheduling(BaseScheduling):
             kernels[0], node_info.node_schedule, False
         )
         # The int32 version goes first, as in codegen_node_schedule.
+        self._name_index_dtype_versions(*kernels)
         return src_codes, ConditionalMultiKernel(
             [(sympy.And(*int32_conditions), kernels[0]), (sympy.true, kernels[1])]
         )
@@ -6396,6 +6407,7 @@ class SIMDScheduling(BaseScheduling):
                     False,
                 )
             # The int32 version goes first, as in codegen_node_schedule.
+            self._name_index_dtype_versions(*kernels)
             return src_codes, ConditionalMultiKernel(
                 [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
             )
