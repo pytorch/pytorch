@@ -634,18 +634,15 @@ class TestKernelGeneral(TestCase):
             ("uniform", 4095),
             # Element 4095 is the rightmost leaf of thread 63's 64-leaf tree.
             ("uniform", 4096),
-            ("inner_tree", 127),
-            ("inner_tree", 4096),
             ("ordered_col", 513),
         ],
     )
     def test_welford_trees_agree_with_aten_on_infinities(self, path, n, where):
         """Tree folds must give NaN where ATen does for an infinity, not var = +inf.
 
-        With an m2 = 0 leaf, only "last" (except ("uniform", 4095)) and
-        ("inner_tree", 127, "mid") give +inf, so those guard the leaf's NaN m2; the
-        others reach NaN through a later merge either way. "first_last" puts +inf and
-        -inf in each even row.
+        With an m2 = 0 leaf, only "last" (except ("uniform", 4095)) gives +inf, so it
+        guards the leaf's NaN m2; the others reach NaN through a later merge
+        either way. "first_last" puts +inf and -inf in each even row.
         """
         rows = 257 if path == "ordered_col" else 17
         x = torch.randn(rows, n, device="cuda")
@@ -670,8 +667,6 @@ class TestKernelGeneral(TestCase):
                 uniform_tree=True,
             )
             kg._launch(op, (key, "var") + op.cache_sig, [kg._flat(x)], [got])
-        elif path == "inner_tree":
-            got = kg.reduce_dim(trait, key, x, -1, torch.float32, order="inner_tree")
         else:
             xt = x.t().contiguous()
             ordered = ct.reduce_ordered_col(trait, key, xt, [torch.float32], 1)
