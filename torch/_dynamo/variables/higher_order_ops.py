@@ -17,6 +17,7 @@ containing complex control flow patterns and higher-order functions while preser
 their semantic behavior.
 """
 
+import collections
 import contextlib
 import copy
 import functools
@@ -3252,6 +3253,554 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         )
 
 
+def _live_dict_items(d: ConstDictVariable) -> list[tuple[Any, VariableTracker]]:
+    return [
+        (k, v) for k, v in d.items.items() if type(v) is not variables.DeletedVariable
+    ]
+
+
+def _describe_scan_context_vt(
+    obj: Any, seen: set[int] | None = None, depth: int = 0
+) -> str:
+    seen = set() if seen is None else seen
+
+    def _fmt_seq(is_l: bool, oid: int, raw: list[Any]) -> str:
+        if depth >= 6 or (is_l and oid in seen):
+            return "[...]" if is_l else "(...)"
+        if is_l:
+            seen.add(oid)
+        trail = "," if not is_l and len(raw) == 1 else ""
+        s = ", ".join(_describe_scan_context_vt(x, seen, depth + 1) for x in raw[:8])
+        return f"{'[' if is_l else '('}{s}{', ...' if len(raw) > 8 else trail}{']' if is_l else ')'}"
+
+    def _fmt_dict(oid: int, raw_d: list[tuple[Any, Any]]) -> str:
+        if depth >= 6 or oid in seen:
+            return "{...}"
+        seen.add(oid)
+        s = ", ".join(
+            f"{_describe_scan_context_vt(k, seen, depth + 1)}: "
+            f"{_describe_scan_context_vt(v, seen, depth + 1)}"
+            for k, v in raw_d[:8]
+        )
+        return f"{{{s}{', ...' if len(raw_d) > 8 else ''}}}"
+
+    def _fmt_slice(items: tuple[Any, ...]) -> str:
+        if depth >= 6:
+            return "slice(...)"
+        a_s, b_s, c_s = (_describe_scan_context_vt(x, seen, depth + 1) for x in items)
+        return f"slice({a_s}, {b_s}, {c_s})"
+
+    if isinstance(obj, VariableTracker):
+        if isinstance(obj, LazyVariableTracker) and not obj.is_realized():
+            obj = obj.peek_value()
+        else:
+            vt_u = obj.unwrap()
+            if vt_u.is_python_constant():
+                obj = vt_u.as_python_constant()
+            elif isinstance(vt_u, SymNodeVariable):
+                return str(vt_u.sym_num)
+            elif isinstance(
+                vt_u, (ListVariable, TupleVariable)
+            ) and vt_u.python_type() in (list, tuple):
+                return _fmt_seq(isinstance(vt_u, ListVariable), id(vt_u), vt_u.items)
+            elif isinstance(vt_u, ConstDictVariable):
+                return _fmt_dict(
+                    id(vt_u), [(k.vt, v) for k, v in _live_dict_items(vt_u)]
+                )
+            elif isinstance(vt_u, variables.SliceVariable):
+                return _fmt_slice(tuple(vt_u.items))
+            elif hasattr(vt_u, "value"):
+                obj = vt_u.value
+            else:
+                return vt_u.python_type_name()
+
+    if obj is None or isinstance(obj, (str, range)):
+        return repr(obj)
+    if isinstance(obj, (bool, int, float)):
+        return str(obj)
+    if isinstance(obj, type):
+        return f"{obj.__module__}.{obj.__qualname__}"
+    if isinstance(obj, types.MethodType):
+        return f"bound method {getattr(obj.__func__, '__qualname__', '<method>')}"
+    if callable(obj):
+        mod = getattr(obj, "__module__", None)
+        qual = getattr(
+            obj, "__qualname__", getattr(obj, "__name__", type(obj).__name__)
+        )
+        return f"{mod}.{qual}" if mod else qual
+    if isinstance(obj, slice):
+        return _fmt_slice((obj.start, obj.stop, obj.step))
+    if isinstance(obj, (list, tuple)):
+        is_l = isinstance(obj, list)
+        return _fmt_seq(is_l, id(obj), list((list if is_l else tuple).__iter__(obj)))
+    if isinstance(obj, dict):
+        it = (
+            collections.OrderedDict.items
+            if isinstance(obj, collections.OrderedDict)
+            else dict.items
+        )
+        return _fmt_dict(id(obj), list(it(obj)))
+    return type(obj).__name__
+
+
+def _check_scan_carry_spec_vt(
+    tx: "InstructionTranslatorBase",
+    init_spec_vt: VariableTracker,
+    carry_spec_vt: VariableTracker,
+) -> tuple[str | None, ListVariable]:
+    from torch._higher_order_ops.scan import (
+        _pytree_node_type_name,
+        _same_scan_leaf_context,
+        _unpack_scan_treespec_pair,
+    )
+
+    from .base import ValueMutationNew
+
+    nan_operands_vt = ListVariable([], mutation_type=ValueMutationNew())
+    memo: set[tuple[int, int]] = set()
+
+    _fast_scalars = (int, bool, str, float, bytes, type(None))
+
+    def _realize_fast_vt(vt: VariableTracker) -> VariableTracker:
+        if isinstance(vt, LazyVariableTracker) and not vt.is_realized():
+            pt = vt.peek_type()
+            if pt in _fast_scalars or issubclass(pt, (tuple, list, dict, slice)):
+                return vt.realize()
+        return vt
+
+    def _is_nan_val(val: Any) -> bool:
+        return (type(val) in (float, complex)) and val != val
+
+    def _same_ctx_vt(ca_vt: VariableTracker, cb_vt: VariableTracker) -> bool:
+        ca_vt, cb_vt = _realize_fast_vt(ca_vt), _realize_fast_vt(cb_vt)
+        ca_u, cb_u = ca_vt.unwrap(), cb_vt.unwrap()
+        if (
+            isinstance(ca_u, ConstantVariable)
+            and isinstance(cb_u, ConstantVariable)
+            and type(ca_u.value) in _fast_scalars
+            and type(cb_u.value) in _fast_scalars
+        ):
+            if ca_u.value == cb_u.value:
+                return True
+            if not (_is_nan_val(ca_u.value) and _is_nan_val(cb_u.value)):
+                return False
+        pair_key = (id(ca_u), id(cb_u))
+        if pair_key in memo:
+            return True
+        if ca_u is cb_u and not (
+            isinstance(ca_u, ConstantVariable) and _is_nan_val(ca_u.value)
+        ):
+            memo.add(pair_key)
+            return True
+        if (
+            isinstance(ca_u, TupleVariable)
+            and isinstance(cb_u, TupleVariable)
+            and ca_u.python_type().__eq__ is tuple.__eq__
+            and cb_u.python_type().__eq__ is tuple.__eq__
+        ):
+            ok = len(ca_u.items) == len(cb_u.items) and all(
+                _same_ctx_vt(x, y) for x, y in zip(ca_u.items, cb_u.items)
+            )
+        elif isinstance(ca_u, variables.SliceVariable) and isinstance(
+            cb_u, variables.SliceVariable
+        ):
+            ok = all(_same_ctx_vt(x, y) for x, y in zip(ca_u.items, cb_u.items))
+        elif (
+            isinstance(ca_u, ListVariable)
+            and isinstance(cb_u, ListVariable)
+            and ca_u.python_type().__eq__ is list.__eq__
+            and cb_u.python_type().__eq__ is list.__eq__
+        ):
+            if len(ca_u.items) != len(cb_u.items):
+                return False
+            memo.add(pair_key)
+            if not all(_same_ctx_vt(x, y) for x, y in zip(ca_u.items, cb_u.items)):
+                memo.discard(pair_key)
+                return False
+            return True
+        elif (
+            isinstance(ca_u, variables.OrderedDictVariable)
+            and isinstance(cb_u, variables.OrderedDictVariable)
+            and ca_u.python_type().__eq__ is collections.OrderedDict.__eq__
+            and cb_u.python_type().__eq__ is collections.OrderedDict.__eq__
+        ):
+            ca_u.install_dict_order_guard(tx)
+            cb_u.install_dict_order_guard(tx)
+            ca_items, cb_items = _live_dict_items(ca_u), _live_dict_items(cb_u)
+            if len(ca_items) != len(cb_items):
+                return False
+            memo.add(pair_key)
+            for (ka, va), (kb, vb) in zip(ca_items, cb_items):
+                if not (_same_ctx_vt(ka.vt, kb.vt) and _same_ctx_vt(va, vb)):
+                    memo.discard(pair_key)
+                    return False
+                ca_u.realize_key_vt(ka)
+                cb_u.realize_key_vt(kb)
+            return True
+        elif (
+            isinstance(ca_u, ConstDictVariable)
+            and isinstance(cb_u, ConstDictVariable)
+            and ca_u.python_type().__eq__
+            in (dict.__eq__, collections.OrderedDict.__eq__)
+            and cb_u.python_type().__eq__
+            in (dict.__eq__, collections.OrderedDict.__eq__)
+        ):
+            ca_u.install_dict_keys_match_guard()
+            cb_u.install_dict_keys_match_guard()
+            ca_items, cb_items = _live_dict_items(ca_u), _live_dict_items(cb_u)
+            if len(ca_items) != len(cb_items):
+                return False
+            memo.add(pair_key)
+            used = [False] * len(cb_items)
+            by_hash: dict[int, list[int]] = collections.defaultdict(list)
+            wildcards: list[int] = []
+            for idx, (kb, _) in enumerate(cb_items):
+                if kb._hash_is_identity:
+                    wildcards.append(idx)
+                else:
+                    by_hash[kb._hash].append(idx)
+            for ka, va in ca_items:
+                cand_idxs = (
+                    range(len(cb_items))
+                    if ka._hash_is_identity
+                    else itertools.chain(by_hash.get(ka._hash, ()), wildcards)
+                )
+                for idx in cand_idxs:
+                    if not used[idx]:
+                        kb, vb = cb_items[idx]
+                        if _same_ctx_vt(ka.vt, kb.vt):
+                            ca_u.realize_key_vt(ka)
+                            cb_u.realize_key_vt(kb)
+                            if not _same_ctx_vt(va, vb):
+                                memo.discard(pair_key)
+                                return False
+                            used[idx] = True
+                            break
+                else:
+                    memo.discard(pair_key)
+                    return False
+            return True
+        else:
+            res_vt = _make_inlined(tx, _same_scan_leaf_context)(
+                ca_vt, cb_vt, nan_operands_vt
+            )
+            ok = (
+                bool(res_vt.evaluate_expr())
+                if isinstance(res_vt, SymNodeVariable)
+                else bool(res_vt.as_python_constant())
+            )
+        if ok:
+            memo.add(pair_key)
+        return ok
+
+    def _walk(a_vt: VariableTracker, b_vt: VariableTracker, path: str) -> str | None:
+        a_type_vt, a_ctx_vt, a_ch_vt, b_type_vt, b_ctx_vt, b_ch_vt = unpack_iterable(
+            tx, _make_inlined(tx, _unpack_scan_treespec_pair)(a_vt, b_vt)
+        )
+        a_type, b_type = a_type_vt.as_python_constant(), b_type_vt.as_python_constant()
+        if a_type is None or b_type is None:
+            if a_type is not b_type:
+                return (
+                    f"{path}: leaf vs container "
+                    f"(init={_pytree_node_type_name(a_type)}, "
+                    f"next_carry={_pytree_node_type_name(b_type)})"
+                )
+            return None
+        if not (a_type in (list, tuple) and b_type in (list, tuple)):
+            if a_type is not b_type:
+                return (
+                    f"{path}: type mismatch "
+                    f"(init={_pytree_node_type_name(a_type)}, "
+                    f"next_carry={_pytree_node_type_name(b_type)})"
+                )
+            if not _same_ctx_vt(a_ctx_vt, b_ctx_vt):
+                da = _describe_scan_context_vt(a_ctx_vt)
+                db = _describe_scan_context_vt(b_ctx_vt)
+                return (
+                    f"{path} ({_pytree_node_type_name(a_type)}): "
+                    "init and next_carry metadata contexts differ "
+                    f"(init context={da}, next_carry context={db})"
+                )
+        a_ch, b_ch = unpack_iterable(tx, a_ch_vt), unpack_iterable(tx, b_ch_vt)
+        if len(a_ch) != len(b_ch):
+            return (
+                f"{path}: arity mismatch "
+                f"(init has {len(a_ch)} children, next_carry has {len(b_ch)})"
+            )
+        for idx, (ca, cb) in enumerate(zip(a_ch, b_ch)):
+            if (diff := _walk(ca, cb, f"{path}[{idx}]")) is not None:
+                return diff
+        return None
+
+    return _walk(init_spec_vt, carry_spec_vt, "carry"), nan_operands_vt
+
+
+def _guard_scan_nan_context_identities(
+    tx: "InstructionTranslatorBase",
+    init_treespec: VariableTracker,
+    carry_treespec: VariableTracker,
+    nan_operands_vt: VariableTracker,
+) -> None:
+    import dataclasses
+    import math
+
+    from torch._higher_order_ops.scan import _raw_dict_items
+
+    from ..guards import GuardBuilder, install_guard, make_dupe_guard
+    from ..source import AttrSource, is_constant_source
+    from ..utils import iter_mro_static_attrs, iter_mro_static_dicts
+
+    def _is_nan_scalar(val: Any) -> bool:
+        return (type(val) is float and math.isnan(val)) or (
+            type(val) is complex and (math.isnan(val.real) or math.isnan(val.imag))
+        )
+
+    def _safe_inst_dict(val: Any) -> dict[str, Any] | None:
+        if isinstance(
+            inspect.getattr_static(val, "__dict__", None),
+            (types.GetSetDescriptorType, types.MemberDescriptorType),
+        ):
+            try:
+                d = object.__getattribute__(val, "__dict__")
+            except AttributeError:
+                return None
+            if isinstance(d, dict):
+                return d
+        return None
+
+    def _safe_slot_names(cls: type) -> list[str]:
+        return [
+            k
+            for _, ns in iter_mro_static_dicts(cls)
+            for k, v in ns.items()
+            if k != "__dict__" and isinstance(v, types.MemberDescriptorType)
+        ]
+
+    _missing = object()
+
+    def _safe_getattr_no_desc(val: Any, name: str) -> tuple[bool, Any]:
+        desc = next(iter_mro_static_attrs(type(val), name), _missing)
+        has_desc = desc is not _missing
+        if (
+            has_desc
+            and hasattr(type(desc), "__get__")
+            and (hasattr(type(desc), "__set__") or hasattr(type(desc), "__delete__"))
+        ):
+            if isinstance(desc, types.MemberDescriptorType):
+                try:
+                    return True, object.__getattribute__(val, name)
+                except AttributeError:
+                    return False, None
+            return False, None
+        inst_d = _safe_inst_dict(val)
+        if inst_d is not None and dict.__contains__(inst_d, name):
+            return True, dict.__getitem__(inst_d, name)
+        if has_desc and not hasattr(type(desc), "__get__"):
+            return True, desc
+        return False, None
+
+    def _raw_contains_nan(
+        val: Any, seen: set[int] | None = None, depth: int = 0
+    ) -> bool:
+        if _is_nan_scalar(val):
+            return True
+        if (
+            val is None
+            or type(val) in (int, bool, str, bytes, range, type)
+            or isinstance(val, (torch.Tensor, types.ModuleType))
+        ):
+            return False
+        if depth >= 16:
+            return True
+        seen = set() if seen is None else seen
+        if id(val) in seen:
+            return False
+        seen.add(id(val))
+        if isinstance(val, (tuple, list, set, frozenset)):
+            cls_it = next(
+                c.__iter__ for c in (tuple, list, set, frozenset) if isinstance(val, c)
+            )
+            return any(_raw_contains_nan(x, seen, depth + 1) for x in cls_it(val))
+        if isinstance(val, dict):
+            return any(
+                _raw_contains_nan(k, seen, depth + 1)
+                or _raw_contains_nan(v, seen, depth + 1)
+                for k, v in _raw_dict_items(val)
+            )
+        if isinstance(val, slice):
+            return any(
+                _raw_contains_nan(x, seen, depth + 1)
+                for x in (val.start, val.stop, val.step)
+            )
+        if dataclasses.is_dataclass(val) and not isinstance(
+            val, (type, pytree.TreeSpec)
+        ):
+            for dc_field in dataclasses.fields(val):
+                ok_f, fval = _safe_getattr_no_desc(val, dc_field.name)
+                if ok_f and _raw_contains_nan(fval, seen, depth + 1):
+                    return True
+            return False
+        inst_dict = _safe_inst_dict(val)
+        if inst_dict is not None and any(
+            _raw_contains_nan(v, seen, depth + 1) for v in dict.values(inst_dict)
+        ):
+            return True
+        return any(
+            ok_s and _raw_contains_nan(sval, seen, depth + 1)
+            for sname in _safe_slot_names(type(val))
+            for ok_s, sval in (_safe_getattr_no_desc(val, sname),)
+        )
+
+    nan_vts = list(unpack_iterable(tx, nan_operands_vt))
+    seen_vts: set[int] = set()
+
+    def _visit_obj_attr(
+        vt_u: VariableTracker,
+        attr_name: str,
+        raw_val: Any,
+        allow_getattro: bool = False,
+    ) -> None:
+        if not _raw_contains_nan(raw_val):
+            return
+        if vt_u.source is not None:
+            cached_attr = tx.output.variable_tracker_cache.get(
+                AttrSource(vt_u.source, attr_name)
+            )
+            if cached_attr is not None:
+                VariableTracker.visit(collect_realized_nans, cached_attr)
+                return
+        if _is_nan_scalar(raw_val):
+            nan_vts.append(
+                ConstantVariable.create(
+                    raw_val,
+                    source=(
+                        AttrSource(vt_u.source, attr_name)
+                        if vt_u.source is not None
+                        else None
+                    ),
+                )
+            )
+        elif allow_getattro:
+            VariableTracker.visit(
+                collect_realized_nans, vt_u.tp_getattro_impl(tx, attr_name)
+            )
+
+    def collect_realized_nans(vt: VariableTracker) -> None:
+        if not vt.is_realized():
+            if isinstance(vt, LazyVariableTracker) and _raw_contains_nan(
+                vt.peek_value()
+            ):
+                VariableTracker.visit(collect_realized_nans, vt.realize())
+            return
+        vt_u = vt.unwrap()
+        if id(vt_u) in seen_vts:
+            return
+        seen_vts.add(id(vt_u))
+        if isinstance(vt_u, ConstantVariable) and _is_nan_scalar(vt_u.value):
+            nan_vts.append(vt_u)
+        if isinstance(vt_u, (SetVariable, FrozensetVariable)):
+            for item in vt_u.items:
+                VariableTracker.visit(collect_realized_nans, item.vt)
+        muts = tx.output.side_effects.store_attr_mutations.get(vt_u)
+        if muts:
+            for m_vt in muts.values():
+                VariableTracker.visit(collect_realized_nans, m_vt)
+        for attr_name, raw_val in getattr(vt_u, "_looked_up_attrs", {}).items():
+            _visit_obj_attr(vt_u, attr_name, raw_val)
+        if isinstance(vt_u, variables.UserDefinedObjectVariable) and not isinstance(
+            vt_u.value, (type, pytree.TreeSpec)
+        ):
+            cls = type(vt_u.value)
+            seen_attrs: set[str] = set()
+            if dataclasses.is_dataclass(vt_u.value):
+                for dc_field in dataclasses.fields(vt_u.value):
+                    seen_attrs.add(dc_field.name)
+                    if vt_u.source is not None:
+                        cached_dc = tx.output.variable_tracker_cache.get(
+                            AttrSource(vt_u.source, dc_field.name)
+                        )
+                        if cached_dc is not None:
+                            VariableTracker.visit(collect_realized_nans, cached_dc)
+                            continue
+                    if not dc_field.compare:
+                        continue
+                    ok_f, raw_fval = _safe_getattr_no_desc(vt_u.value, dc_field.name)
+                    if ok_f:
+                        _visit_obj_attr(
+                            vt_u, dc_field.name, raw_fval, allow_getattro=True
+                        )
+            if vt_u.source is not None:
+                inst_d = _safe_inst_dict(vt_u.value)
+                extra_names = itertools.chain(
+                    dict.keys(inst_d) if inst_d is not None else (),
+                    _safe_slot_names(cls),
+                )
+                for attr_name in extra_names:
+                    if attr_name not in seen_attrs:
+                        seen_attrs.add(attr_name)
+                        cached_attr = tx.output.variable_tracker_cache.get(
+                            AttrSource(vt_u.source, attr_name)
+                        )
+                        if cached_attr is not None:
+                            VariableTracker.visit(collect_realized_nans, cached_attr)
+
+    VariableTracker.visit(collect_realized_nans, init_treespec)
+    VariableTracker.visit(collect_realized_nans, carry_treespec)
+    if not nan_vts:
+        return
+
+    by_id: dict[int, list[Source]] = collections.defaultdict(list)
+    unpinned_ids: set[int] = set()
+    matched_nan_ids: set[int] = set()
+
+    for vt in nan_vts:
+        vt_u = vt.unwrap() if vt.is_realized() else vt
+        if not isinstance(vt_u, ConstantVariable):
+            continue
+        nan_id = id(vt_u.value)
+        matched_nan_ids.add(nan_id)
+        src = vt_u.source
+        if src is None or is_constant_source(src):
+            unpinned_ids.add(nan_id)
+        elif src not in by_id[nan_id]:
+            by_id[nan_id].append(src)
+
+    for nan_id in matched_nan_ids:
+        sources = by_id[nan_id]
+        if nan_id in unpinned_ids:
+            if sources and torch._dynamo.config.caching_precompile:
+                aliased_names = ", ".join(s.name for s in sources)
+                unimplemented(
+                    gb_type="torch.scan: unguardable NaN carry metadata with caching_precompile",
+                    context=f"sourced NaN aliases={aliased_names}",
+                    explanation=(
+                        "Dynamo cannot preserve the ID_MATCH guards needed to tie "
+                        "sourced NaN aliases to an unguarded NaN in scan carry "
+                        "metadata when caching_precompile=True strips ID_MATCH guards."
+                    ),
+                    hints=[
+                        "Disable torch._dynamo.config.caching_precompile or avoid NaN values in torch.scan carry metadata.",
+                        *graph_break_hints.SUPPORTABLE,
+                    ],
+                )
+            for src in sources:
+                install_guard(src.make_guard(GuardBuilder.ID_MATCH))
+        elif len(sources) > 1:
+            base_src = sources[0]
+            for other_src in sources[1:]:
+                dup = make_dupe_guard(base_src, other_src)
+                if dup is not None:
+                    install_guard(base_src.make_guard(dup))
+                else:
+                    install_guard(
+                        base_src.make_guard(
+                            functools.partial(
+                                GuardBuilder.DUPLICATE_INPUT, source_b=other_src
+                            )
+                        )
+                    )
+
+
 class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "torch.ops.higher_order.scan"
     _ALLOW_FALLBACK_TO_EAGER = False
@@ -3264,7 +3813,12 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        from torch._higher_order_ops.scan import _extract_carry_and_out
+        from torch._higher_order_ops.scan import (
+            _extract_carry_and_out,
+            _normalize_scan_outer_pair,
+            _pytree_node_type_name,
+            _treespec_num_leaves,
+        )
         from torch._higher_order_ops.utils import first_slice_copy
 
         self.supports_input_mutation = not torch.is_grad_enabled()
@@ -3387,18 +3941,29 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         sub_args = sub_args_init + sub_args_inp + sub_args_additional_inputs
         if self._HOP_NAME is None:
             raise AssertionError("_HOP_NAME must be set")
+        combine_fn_to_trace: VariableTracker = (
+            combine_fn
+            if combine_fn_is_normalized
+            else variables.FunctoolsPartialVariable(
+                UserFunctionVariable(_normalize_scan_outer_pair),
+                args=[],
+                keywords={"_scan_combine_fn": combine_fn},
+            )
+        )
         (
             (combine_result, _combine_spec),
             combine_graph,
             combine_lifted_freevars,
         ) = speculate_subgraph(
             tx,
-            combine_fn,
+            combine_fn_to_trace,
             sub_args,
             sub_kwargs={},
             description=self._HOP_NAME,
             source_target=self.value,
             set_subgraph_inputs="flatten_manual",
+            should_flatten_outputs=not combine_fn_is_normalized,
+            remove_consts_from_outputs=False,
             supports_input_mutation=self.supports_input_mutation,
             supports_aliasing=self.supports_aliasing,
             supports_input_input_aliasing=True,
@@ -3422,27 +3987,42 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 combine_result_vars, len(init_vars)
             )
         else:
-            if len(combine_result_vars) != 2:
+            combine_treespec = _combine_spec.treespec
+            combine_type = _make_inlined(tx, lambda s: s.type)(
+                combine_treespec
+            ).as_python_constant()
+            is_two_elem_seq = combine_type is tuple
+            combine_children = (
+                unpack_iterable(
+                    tx, _make_inlined(tx, pytree.TreeSpec.children)(combine_treespec)
+                )
+                if combine_type is not None
+                else []
+            )
+            if not is_two_elem_seq or len(combine_children) != 2:
+                combine_type_name = _pytree_node_type_name(combine_type)
+                got_desc = (
+                    "a single leaf"
+                    if combine_type is None
+                    else f"{combine_type_name} (arity {len(combine_children)})"
+                )
                 unimplemented(
                     gb_type="torch.scan: improper combine_fn number of returns",
-                    context=str(combine_result_vars),
-                    explanation=f"Expect combine_fn to return a tuple (next_carry, y) but got {combine_result_vars}.",
+                    context=f"got={got_desc}",
+                    explanation=(
+                        "Expect combine_fn to return a 2-element sequence "
+                        f"(next_carry, y), but got {got_desc}."
+                    ),
                     hints=[
                         *graph_break_hints.USER_ERROR,
                     ],
                 )
-            carry_tree, out_vars = combine_result_vars
-            carry_vars, _ = unpack_iterable(
-                tx, _make_inlined(tx, pytree.tree_flatten)(carry_tree)
-            )
-            carry_vars = unpack_iterable(tx, carry_vars)
-            out_vars = unpack_iterable(
-                tx, _make_inlined(tx, pytree.tree_leaves)(out_vars)
-            )
-
-            # additional output checking
-            _combine_spec = OutputSpec(
-                _make_inlined(tx, pytree.tree_structure)(combine_result)  # type: ignore[arg-type]
+            carry_treespec = combine_children[0]
+            num_carry_leaves = _make_inlined(tx, _treespec_num_leaves)(
+                carry_treespec
+            ).as_python_constant()
+            carry_vars, out_vars = _extract_carry_and_out(
+                combine_result_vars, num_carry_leaves
             )
 
             check_meta_consistency_vt(
@@ -3451,6 +4031,27 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 "init",
                 "carry",
             )
+
+            init_treespec = combine_fn.keywords.get("spec_init")  # type: ignore[attr-defined]
+            if init_treespec is not None:
+                spec_diff, nan_operands_vt = _check_scan_carry_spec_vt(
+                    tx, init_treespec, carry_treespec
+                )
+                if spec_diff is not None:
+                    unimplemented(
+                        gb_type="torch.scan: mismatched carry pytree structure",
+                        context=spec_diff,
+                        explanation=(
+                            "Expected the next_carry of combine_fn to have the "
+                            f"same pytree structure as init ({spec_diff})."
+                        ),
+                        hints=[
+                            *graph_break_hints.USER_ERROR,
+                        ],
+                    )
+                _guard_scan_nan_context_identities(
+                    tx, init_treespec, carry_treespec, nan_operands_vt
+                )
 
         # Check meta data of carries and inits. If we pass this stage, we are sure that the init and carries
         # have the same tree structure.
