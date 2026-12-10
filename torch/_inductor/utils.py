@@ -3262,6 +3262,15 @@ def xpu_descriptor_store_compatible(layout: Layout) -> bool:
         return False
     itemsize = layout.dtype.itemsize
     conditions = [sympy.Eq(strides[-1], 1)]
+    # Descriptor stores require non-unit M and N: a size-1 output dim collapses
+    # out of the descriptor's block_shape while the template accumulator remains
+    # 2D [BLOCK_M, BLOCK_N], causing a reshape element-count mismatch in Triton.
+    for dim in layout.size[-2:]:
+        if not sizevars.statically_known_gt(
+            sizevars.replace_backed_symbols_with_hints(dim), 1
+        ):
+            return False
+        conditions.append(sympy.Gt(dim, 1))
     byte_pitches = [stride * itemsize for stride in strides[:-1]]
     for nbytes in (*byte_pitches, layout.offset * itemsize):
         if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
