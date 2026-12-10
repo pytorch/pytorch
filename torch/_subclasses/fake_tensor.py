@@ -978,7 +978,9 @@ def _destination_backend_unavailable(func, args, kwargs) -> bool:
 
     Only a backend that exposes ``is_available`` and answers False is reported
     unavailable; when the answer cannot be determined the historical behavior
-    (const prop) is kept, so backends without that hook are unaffected.
+    (const prop) is kept, so backends without that hook are unaffected. An
+    unregistered PrivateUse1 backend is judged by its own helper and reported
+    unavailable, since it has no usable device module.
     """
     if func is aten._to_copy.default:
         device = kwargs.get("device")

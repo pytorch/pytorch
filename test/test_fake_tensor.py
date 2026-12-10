@@ -1080,14 +1080,20 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 # A real input takes the numbers-as-tensors const-prop path.
                 moved = real.to("cuda:0")
                 self.checkType(moved, "cuda", [2])
-                # A lifted constant takes the fake-inputs const-prop path.
-                const = torch.tensor([1.0, 2.0])
+                self.assertIsNone(moved.constant)
+                # A lifted constant takes the fake-inputs const-prop path. Only
+                # tensors within CONSTANT_NUMEL_LIMIT become constants, so keep
+                # this to one element and assert the precondition.
+                const = torch.tensor([1.0])
+                self.assertIsNotNone(const.constant)
                 const_moved = const.to("cuda:0")
-                self.checkType(const_moved, "cuda", [2])
+                self.checkType(const_moved, "cuda", [1])
+                self.assertIsNone(const_moved.constant)
                 put = torch.ops.prims.device_put.default(
                     const, torch.device("cuda:0")
                 )
-                self.checkType(put, "cuda", [2])
+                self.checkType(put, "cuda", [1])
+                self.assertIsNone(put.constant)
 
     @skipIfCppFakeTensor("no unspecified fake-device index support")
     def test_conv_allows_unspecified_fake_device_index(self):
