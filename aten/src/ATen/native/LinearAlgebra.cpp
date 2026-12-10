@@ -189,7 +189,7 @@ static void set_mm_output(Meta& meta, const Tensor& mat1, const Tensor& mat2) {
   const Tensor& result = meta.maybe_get_output(0);
   const bool check_result = result.defined();
   meta.set_output_raw_strided(0, {mat1.sizes()[0], mat2.sizes()[1]}, {}, mat1.options());
-  if (check_result) {
+  if (check_result && result.layout() == kStrided && mat1.layout() == kStrided && mat2.layout() == kStrided) {
     at::assert_no_internal_overlap(result);
     at::assert_no_overlap(result, mat1);
     at::assert_no_overlap(result, mat2);
