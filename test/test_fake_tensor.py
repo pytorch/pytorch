@@ -4919,6 +4919,42 @@ class TestFakeTensorProp(TestCase):
 
         self.assertEqual(fake_r.T.is_contiguous(), r.T.is_contiguous())
 
+    def test_masked_select_broadcast_mask(self):
+        # https://github.com/pytorch/pytorch/issues/207888
+        # masked_select broadcasts self against mask, so the output can
+        # hold more elements than self.numel()
+        def fn(x, mask):
+            return torch.masked_select(x, mask)
+
+        torch.manual_seed(0)
+        x = torch.randn(10)
+        mask = torch.ones(3, 10, dtype=torch.bool)
+        eager_out = fn(x, mask)
+        self.assertEqual(eager_out.shape, torch.Size([30]))
+        compiled_out = torch.compile(fn, backend="eager", fullgraph=True)(x, mask)
+        self.assertEqual(compiled_out, eager_out)
+
+    def test_masked_select_broadcast_mask_symbolic(self):
+        # https://github.com/pytorch/pytorch/issues/207888
+        # The symbolic branch of the masked_select fake impl must bound
+        # the output by the broadcasted shape, not just self.numel():
+        # x has symbolic dim s0 in [2, 10] and mask (3, s0), so the
+        # output can hold up to 3 * 10 = 30 elements.
+        from torch.fx.experimental.symbolic_shapes import _constrain_range_for_size
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            s0 = shape_env.create_unbacked_symint()
+            _constrain_range_for_size(s0, min=2, max=10)
+            x = torch.empty(s0, dtype=torch.float32)
+            mask = torch.empty(3, s0, dtype=torch.bool)
+            out = torch.masked_select(x, mask)
+
+        nnz = out.shape[0]
+        nnz_range = shape_env.var_to_range[nnz.node.expr]
+        self.assertEqual(nnz_range.lower, 0)
+        self.assertEqual(nnz_range.upper, 30)
+
     def test_nonzero_numpy_arity_matches_eager(self):
         # Normal dispatch decomposes this CIA op before fake mode sees it; the
         # fake rule is only used when export preserves the op, so call it directly.
