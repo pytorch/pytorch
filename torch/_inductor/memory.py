@@ -100,11 +100,15 @@ def get_freeable_input_buf(
 
     This is a naming-based ownership estimate.
     Assumptions:
-    Inputs that ``is_nonfreeable_buffers`` are treated as persistent
-    All other graph inputs are assumed freeable after their last use.
+    - Inputs matching ``is_nonfreeable_buffers`` are treated as persistent.
+    - Inputs with only fake weak dependencies have no memory consumer in the
+      schedule. Like unread inputs, they are excluded even if returned as outputs.
+    - Other read inputs are counted until their last use, or until the end of
+      the schedule if returned as graph outputs.
 
     Returns:
-        A dictionary containing all freeable input buffers, keyed by their names.
+        A dictionary containing freeable input buffers with at least one real
+        memory consumer, keyed by their names.
     """
 
     def _dep_size_hint(dep: Dep) -> int:
@@ -127,13 +131,13 @@ def get_freeable_input_buf(
                     # All deps contribute to ordering, but fake weak deps do not contribute to
                     # memory liveness
                     dep_name_to_succ_nodes_for_ordering[dep.name].add(node)
-                    dep_name_to_size[dep.name] = _dep_size_hint(dep)
                     if not (isinstance(dep, WeakDep) and dep.is_fake):
                         dep_name_to_succ_nodes[dep.name].add(node)
+                        dep_name_to_size[dep.name] = _dep_size_hint(dep)
 
     # create FreeableInputBuffer objects and add them to the returned dictionary
     name_to_freeable_input_buf: dict[str, FreeableInputBuffer] = dict()
-    for dep_name in dep_name_to_succ_nodes_for_ordering:
+    for dep_name in dep_name_to_succ_nodes:
         name_to_freeable_input_buf[dep_name] = FreeableInputBuffer(
             dep_name,
             MemoryPlanningInfoForBuffer(

@@ -1383,6 +1383,33 @@ class TestScheduler(TestCase):
         self.assertIsNone(scheduler._fusion_memory_state)
         warning_once.assert_called_once()
 
+    def test_freeable_input_buf_excludes_fake_weak_dep_only_inputs(self):
+        graph_inputs = OrderedSet(["real_in", "fake_only_in", "fake_only_out"])
+        reader = self._mock_schedule_node("reader", reads=["real_in"])
+        barrier = self._mock_schedule_node("barrier")
+        barrier.read_writes.reads.update(
+            WeakDep(name, "barrier", is_fake=True) for name in graph_inputs
+        )
+        nodes = [reader, barrier]
+        graph = Mock()
+        graph.name = ""
+        graph.get_dep_size_hint.side_effect = (
+            lambda dep: dep.numbytes_hint() if isinstance(dep, WeakDep) else 128
+        )
+        with V.set_graph_handler(graph):
+            freeable = inductor_memory.get_freeable_input_buf(nodes, graph_inputs)
+
+        self.assertEqual(list(freeable), ["real_in"])
+        info = freeable["real_in"].mpi_buffer
+        self.assertEqual(info.succ_nodes, OrderedSet([reader]))
+        self.assertEqual(info.succ_nodes_for_ordering, OrderedSet(nodes))
+        self.assertEqual(
+            inductor_memory.estimate_peak_memory(
+                nodes, freeable, OrderedSet(["fake_only_out"])
+            ),
+            (128, [128, 0, 0]),
+        )
+
     def test_possible_fusions_defer_cycle_check(self):
         scheduler = object.__new__(Scheduler)
         node1 = self._mock_base_snode("node1")
