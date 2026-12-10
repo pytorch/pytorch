@@ -7858,7 +7858,14 @@ class ConcatKernel(NopKernel):
     """
 
     @classmethod
-    def create(cls, inputs: Sequence[IRNode], dim: int) -> StorageBox:
+    def create(
+        cls,
+        inputs: Sequence[IRNode],
+        dim: int,
+        *,
+        group_pointwise_writes: bool = False,
+        required_stride: Sequence[Expr] | None = None,
+    ) -> StorageBox:
         """
         Create the concat kernel from inputs
         """
@@ -7944,7 +7951,9 @@ class ConcatKernel(NopKernel):
                 device=device,
                 dtype=dtype,
                 size=new_size,
-                stride=output_stride,
+                stride=required_stride
+                if required_stride is not None
+                else output_stride,
                 is_pinned=is_pinned,
             ),
             inputs=[],
@@ -7967,7 +7976,9 @@ class ConcatKernel(NopKernel):
                 SliceView.create(
                     kernel, dim, offsets_start[i], offsets_end[i], clamp=False
                 ),
-                allow_alias=allow_alias,
+                # A fresh pointwise writer can read a shared source without
+                # redirecting its storage into this slice of the output.
+                allow_alias=allow_alias and not group_pointwise_writes,
             )
             if not isinstance(input_buffer, Buffer):
                 raise AssertionError(type(input_buffer))
@@ -7980,8 +7991,13 @@ class ConcatKernel(NopKernel):
             else:
                 input_unwrapped = inp.data
             if (
-                isinstance(input_unwrapped, StorageBox)
-                and input_unwrapped.is_input_buffer()
+                (
+                    group_pointwise_writes
+                    or (
+                        isinstance(input_unwrapped, StorageBox)
+                        and input_unwrapped.is_input_buffer()
+                    )
+                )
                 and (dev := inp.get_device()) is not None
                 and is_gpu(dev.type)
                 and (
