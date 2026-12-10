@@ -275,12 +275,14 @@ def _get_origami() -> Any:
 @cache
 def _log_origami_exhaustive_notice() -> None:
     """Notice that EXHAUSTIVE bypasses Origami; the @cache guard keeps it to
-    one line per process. Info level, and gated only on the config knob, so a
-    process that uses EXHAUSTIVE but never enabled Origami does not import
-    rocm-origami just to be told this."""
+    one line per process. Info level, and gated by the caller on IS_ROCM and
+    the config knob only, so a process that uses EXHAUSTIVE but never enabled
+    Origami does not import rocm-origami just to be told this, and non-ROCm
+    builds -- which cannot have Origami at all -- never see the message."""
     log.info(
-        "Origami is enabled but not used: search space is set to EXHAUSTIVE. "
-        "Origami only operates with DEFAULT search space. "
+        "Origami is enabled in config but not used: search space is set to "
+        "EXHAUSTIVE. Origami only operates with the DEFAULT search space and "
+        "when the rocm-origami package is installed. "
         'Set max_autotune_gemm_search_space="DEFAULT" to enable origami optimization, '
         "or silence this message with TORCHINDUCTOR_ORIGAMI=0 or "
         'config.patch({"rocm.origami": False}).'
@@ -3311,7 +3313,8 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             # Notice that origami is idle under the EXHAUSTIVE search space
             # (info level, once per process; see _log_origami_exhaustive_notice).
             if (
-                _origami_enabled()
+                IS_ROCM
+                and _origami_enabled()
                 and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
             ):
                 _log_origami_exhaustive_notice()
