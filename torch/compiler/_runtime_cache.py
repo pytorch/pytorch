@@ -392,6 +392,22 @@ def _incrementally_tuning(kernel: CachingAutotuner) -> bool:
     )
 
 
+def _left_untuned(kernel: CachingAutotuner) -> bool:
+    """Whether no captured call launched this kernel and its plugin declines it.
+
+    A capture that leaves tuning to a plugin does not tune while it compiles,
+    so a kernel the plugin does not cover is tuned by its first captured
+    launch. One no captured call launched still has a launcher per candidate
+    and freezes the first: no launch says which is fastest.
+    """
+    return (
+        kernel.is_statically_launchable()
+        and len(kernel.launchers) > 1
+        and bool(kernel._plugins)
+        and not _incrementally_tuning(kernel)
+    )
+
+
 def _triton_export_rejection(kernel: CachingAutotuner) -> str | None:
     from torch._inductor.runtime.triton_heuristics import StaticTritonCompileResult
 
@@ -485,7 +501,8 @@ def _freeze_triton_kernel(
     ):
         with kernel.lock:
             tuning = _incrementally_tuning(kernel)
-            reason = None if tuning else _triton_export_rejection(kernel)
+            untuned = _left_untuned(kernel)
+            reason = None if tuning or untuned else _triton_export_rejection(kernel)
             if reason is not None:
                 rejected.append(_triton_export_diagnostic(kernel, reason))
                 continue
@@ -509,7 +526,14 @@ def _freeze_triton_kernel(
         saved.prepare_for_pickle()
         saved.compile_results = saved_results
         saved._reload_kernel = None
-        if tuning:
+        if untuned:
+            log.warning(
+                "precompile froze %s with the first of its %d candidate configs: no "
+                "captured call launched it and no autotuner plugin tunes it in serving",
+                saved.inductor_meta.get("kernel_name", "unknown_kernel"),
+                len(kernel.launchers),
+            )
+        if tuning or untuned:
             # Serving must not tune (and so compile) new configs.
             saved.inductor_meta = {
                 **saved.inductor_meta,

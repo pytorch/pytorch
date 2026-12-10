@@ -6162,7 +6162,13 @@ class MixOrderReductionGrid(GridExpr):
                 raise AssertionError("Missing XBLOCK")
             if split_size % xblock != 0:
                 raise AssertionError(f"{split_size=}, {xblock=}")
-        self.x_grid = self.ceildiv("xnumel", split_size)
+        if row_groups := self.inductor_meta.get("mix_order_row_groups"):
+            # Launch one program per row group and split. See
+            # Note [Mix-order reductions over row groups] in scheduler.py.
+            num_splits = self.ceildiv("xnumel", f"{row_groups} * {split_size}")
+            self.x_grid = f"{row_groups} * ({num_splits})"
+        else:
+            self.x_grid = self.ceildiv("xnumel", split_size)
 
 
 class CooperativeReductionGrid(GridExpr):

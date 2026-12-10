@@ -44,19 +44,19 @@ _ALLOW_EMPTY_GRAPHS = torch._dynamo.config._make_closure_patcher(
 FROZEN_KERNEL_PINS = {"triton.autotune_at_compile_time": True, "triton.multi_kernel": 0}
 
 
-def _tunes_at_replay() -> bool:
-    """Whether a DynamoTracer capture leaves kernel tuning to the replay.
+def _tunes_at_replay(options: Mapping[str, object]) -> bool:
+    """Whether a DynamoTracer capture compiling with ``options`` leaves kernel
+    tuning to the replay.
 
     Under incremental autotuning the artifact ships every candidate config of
     a kernel that is not tuned down to one, and the replay times them on its
-    own launches.
+    own launches. ``incremental_autotune`` is read as the capture's compiles
+    see it (see _inductor_setting): that is what gives a kernel the plugin.
     """
-    import torch._inductor.config as inductor_config
     from torch._inductor.runtime.triton_heuristics import incremental_autotune_plugin
 
-    return bool(inductor_config.incremental_autotune) and (
-        incremental_autotune_plugin() is not None
-    )
+    incremental = _inductor_setting(options, "incremental_autotune")
+    return bool(incremental) and incremental_autotune_plugin() is not None
 
 
 def _frozen_kernel_config(*, tunes_at_replay: bool = False) -> dict[str, object]:
@@ -118,7 +118,7 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
             "eager backward lowering fails on a remote autotune cache miss."
         )
     pins = dict(FROZEN_KERNEL_PINS)
-    if _tunes_at_replay():
+    if _tunes_at_replay(options):
         del pins["triton.autotune_at_compile_time"]
     frozen = {k: v for k, v in pins.items() if options.get(k, v) != v}
     if frozen:
@@ -128,8 +128,30 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
         )
 
 
+def _inductor_setting(options: Mapping[str, object], key: str) -> object:
+    # An Inductor setting as a capture's compiles see it: the capture's options
+    # over the ambient config.
+    import torch._inductor.config as inductor_config
+
+    return options.get(key, getattr(inductor_config, key))
+
+
+def _graph_capture_available() -> bool:
+    # Whether this process has an accelerator Inductor can capture graphs on
+    # (CUDA, or one with a registered Graph Trees backend): without one, no
+    # graph compiled here runs as a CUDA graph.
+    from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+    return torch.accelerator.is_available() and is_graph_tree_backend_available()
+
+
 @contextlib.contextmanager
-def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
+def _capture_config(
+    *,
+    lowers_kernels: bool,
+    inductor_pins: Mapping[str, bool] | None = None,
+    tunes_at_replay: bool = False,
+) -> Iterator[None]:
     """The compiler configuration a multi-graph capture's calls run under.
 
     Backends serialize into the artifact (``bundled_autograd_cache``) rather
@@ -149,10 +171,10 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     frozen configs, so every kernel's config must be chosen before replay
     anyway. Each kernel's synthetic arguments are allocated while the captured
     forward's tensors are still live, so peak device memory during capture
-    grows by roughly the backward's working set. Under incremental autotuning
+    grows by roughly the backward's working set. With ``tunes_at_replay``
     kernels tune on their launches instead (see _tunes_at_replay), and a
-    kernel incremental autotuning does not cover must launch during the
-    capture, or the artifact refuses it.
+    kernel incremental autotuning does not cover that no captured call
+    launches keeps its first candidate config.
     ``triton.multi_kernel`` is off (see _frozen_kernel_config). These Triton
     overrides, and their warnings, apply only when ``lowers_kernels``: an
     eager-backend capture lowers no kernels.
@@ -171,6 +193,9 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     holds -- with it on, a weakref callback on a value the frame captured does
     not fire when the caller drops its reference (test/dynamo/test_repros.py
     ReproTests.test_weakref_callback).
+    ``inductor_pins`` are the Inductor settings a session reads once, when it
+    is created, and holds every captured call to; ``tunes_at_replay`` is
+    decided then too.
 
     Every scope patches and restores for itself: ``config.patch`` is re-entrant
     and per-thread, so nested scopes unwind in order and a worker thread sees
@@ -212,10 +237,11 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
             {
                 **CAPTURE_INDUCTOR_PATCH,
                 **(
-                    _frozen_kernel_config(tunes_at_replay=_tunes_at_replay())
+                    _frozen_kernel_config(tunes_at_replay=tunes_at_replay)
                     if lowers_kernels
                     else {}
                 ),
+                **(inductor_pins or {}),
             }
         ),
         torch._dynamo.config.patch(allow_empty_graphs=True),
