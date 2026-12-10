@@ -58,20 +58,6 @@ class _BlockscaledTmaSpec(NamedTuple):
     s_num_col_blk_m: int | None
 
 
-def normalize_quantize_dim(dim: object, ndim: int) -> _SingleQuantDim:
-    if (
-        ndim < 2
-        or not isinstance(dim, (tuple, list))
-        or len(dim) != 2
-        or any(type(axis) is not int or axis < -ndim or axis >= ndim for axis in dim)
-    ):
-        raise ValueError(f"unsupported quantization dim: {dim} for {ndim}D input")
-    first, second = (axis % ndim for axis in dim)
-    if first == second:
-        raise ValueError(f"expected two distinct quantization axes, got {dim}")
-    return first, second
-
-
 class _MatrixInputLayout(NamedTuple):
     r"""Planned canonical shape, axis order, and output restoration metadata.
 

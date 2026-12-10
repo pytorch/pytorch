@@ -7379,9 +7379,9 @@ def quantize_tensor(
     Automatic autograd is not supported for this op, users are encouraged to define
     their own derivative.
 
-    This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
-    expand in the future.
+    On CUDA, this implementation requires an NVIDIA SM100 or newer GPU and the optional
+    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. On XPU, it requires
+    Triton with XPU support and only supports ``NO_SWIZZLE`` without square scaling.
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
@@ -7477,9 +7477,9 @@ def quantize_tensor_dual(
     Automatic autograd is not supported for this op, users are encouraged to define
     their own derivative.
 
-    This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
-    expand in the future.
+    On CUDA, this implementation requires an NVIDIA SM100 or newer GPU and the optional
+    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. On XPU, it requires
+    Triton with XPU support and quantizes both directions in one kernel launch for nonempty inputs.
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
@@ -7498,7 +7498,7 @@ def quantize_tensor_dual(
           to the inner scale and inverse inner scale corresponding to that region.
           Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
-          Currently supported values: ``SwizzleType.SWIZZLE_32_4_4``.
+          Use ``SwizzleType.SWIZZLE_32_4_4`` on CUDA or ``SwizzleType.NO_SWIZZLE`` on XPU.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
@@ -7511,9 +7511,9 @@ def quantize_tensor_dual(
           For example, for input of shape ``(M, K)`` and the
           ``mxfp8`` format, both quantized tensors have shape ``(M, K)``.
           When ``dim=(0, 1)``, the dim-K result is contiguous; the dim-M result has strides
-          ``(1, M)``. Their E8M0 scales have shapes ``(1, L)`` and
-          ``(L, 1)``, respectively, where
-          ``L = 512 * ceil(M / 128) * ceil(K / 128)``.
+          ``(1, M)``. With swizzled scales, their E8M0 scale shapes are ``(1, L)``
+          and ``(L, 1)``, respectively, where ``L = 512 * ceil(M / 128) * ceil(K / 128)``.
+          With ``NO_SWIZZLE``, the scale shapes are ``(M, K // 32)`` and ``(M // 32, K)``.
 
     Examples::
 

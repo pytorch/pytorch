@@ -9,6 +9,20 @@ class _TensorQuantFormat(Enum):
     MXFP8 = "mxfp8"
 
 
+def normalize_quantize_dim(dim: object, ndim: int) -> tuple[int, int]:
+    if (
+        ndim < 2
+        or not isinstance(dim, (tuple, list))
+        or len(dim) != 2
+        or any(type(axis) is not int or axis < -ndim or axis >= ndim for axis in dim)
+    ):
+        raise ValueError(f"unsupported quantization dim: {dim} for {ndim}D input")
+    first, second = (axis % ndim for axis in dim)
+    if first == second:
+        raise ValueError(f"expected two distinct quantization axes, got {dim}")
+    return first, second
+
+
 def _get_quant_format(
     qdata_dtype: torch.dtype, scaling_algorithm: int, scaling_type: int
 ) -> _TensorQuantFormat:
@@ -35,9 +49,6 @@ def _validate_mxfp8_inputs(
     square: bool,
     dual: bool,
 ) -> tuple[int, int]:
-    from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
-        normalize_quantize_dim,
-    )
     from torch.nn.functional import SwizzleType
 
     if quant_format != _TensorQuantFormat.MXFP8:
