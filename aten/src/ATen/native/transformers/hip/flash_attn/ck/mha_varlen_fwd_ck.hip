@@ -193,7 +193,10 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
 // if given, else the cu_seqlens_k difference); the rest of each row is not
 // written. Return it the way the dense CK path and the other varlen backends do,
 // {batch_size, num_heads, max_seqlen_q, max_seqlen_k}, zero outside each
-// sequence. Device-side gather, debug path only.
+// sequence. The gather is indexed by output position, so the result only takes
+// rows inside a sequence; rows of q past cu_seqlens_q[-1] belong to none and are
+// never indexed (padding positions read row 0 and are zeroed). Device-side with
+// no host sync, so it also works under CUDA graph capture; debug path only.
 static at::Tensor unpack_varlen_dropout_randval(const at::Tensor& packed,
                                                 const at::Tensor& cu_seqlens_q,
                                                 const at::Tensor& cu_seqlens_k,
@@ -201,26 +204,28 @@ static at::Tensor unpack_varlen_dropout_randval(const at::Tensor& packed,
                                                 int64_t batch_size,
                                                 int64_t max_seqlen_q) {
     const int64_t num_heads = packed.size(0);
-    const int64_t total_q = packed.size(1);
     const int64_t max_seqlen_k = packed.size(2);
-    auto out = at::zeros({batch_size, num_heads, max_seqlen_q, max_seqlen_k}, packed.options());
-    if (batch_size == 0 || total_q == 0 || max_seqlen_k == 0) {
-        return out;
+    if (batch_size == 0 || max_seqlen_q == 0 || packed.size(1) == 0 || max_seqlen_k == 0) {
+        return at::zeros({batch_size, num_heads, max_seqlen_q, max_seqlen_k}, packed.options());
     }
     const auto cu_q = cu_seqlens_q.to(at::kLong);
     const auto cu_k = cu_seqlens_k.to(at::kLong);
-    const auto token = at::arange(total_q, cu_q.options());
-    // Sequence of each packed row: the number of sequence ends at or before it.
-    const auto seq = at::searchsorted(cu_q.slice(0, 1), token, /*out_int32=*/false, /*right=*/true);
-    const auto row = token.sub(cu_q.index_select(0, seq));
-    const auto seq_len_k = seqused_k.has_value() ? seqused_k->to(at::kLong)
-                                                 : cu_k.slice(0, 1).sub(cu_k.slice(0, 0, -1));
-    const auto len_k = seq_len_k.index_select(0, seq);
-    const auto col_unwritten =
-        at::arange(max_seqlen_k, cu_q.options()).unsqueeze(0).ge(len_k.unsqueeze(1));
-    const auto rows = packed.transpose(0, 1).masked_fill(col_unwritten.unsqueeze(1), 0);
-    out.index_put_({seq, at::indexing::Slice(), row}, rows);
-    return out;
+    const auto start_q = cu_q.slice(0, 0, -1);
+    const auto len_q = cu_q.slice(0, 1).sub(start_q);
+    const auto len_k = seqused_k.has_value() ? seqused_k->to(at::kLong)
+                                             : cu_k.slice(0, 1).sub(cu_k.slice(0, 0, -1));
+    const auto i = at::arange(max_seqlen_q, cu_q.options());
+    const auto j = at::arange(max_seqlen_k, cu_q.options());
+    const auto row_valid = i.unsqueeze(0).lt(len_q.unsqueeze(1));  // {batch_size, max_seqlen_q}
+    const auto col_valid = j.unsqueeze(0).lt(len_k.unsqueeze(1));  // {batch_size, max_seqlen_k}
+    // Packed row of (sequence b, query i); padding positions use row 0 and are zeroed below.
+    const auto src_row = start_q.unsqueeze(1).add(i.unsqueeze(0)).masked_fill(row_valid.logical_not(), 0);
+    const auto valid = row_valid.unsqueeze(2).logical_and(col_valid.unsqueeze(1)).unsqueeze(1);
+    return packed.index_select(1, src_row.flatten())
+        .view({num_heads, batch_size, max_seqlen_q, max_seqlen_k})
+        .permute({1, 0, 2, 3})
+        .masked_fill(valid.logical_not(), 0)
+        .contiguous();
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
