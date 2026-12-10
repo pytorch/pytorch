@@ -12,14 +12,16 @@ log = logging.getLogger(__name__)
 @clear_on_fresh_cache
 @functools.lru_cache(1)
 def get_xpu_arch_for_sycl_tla() -> str | None:
+    if not torch.xpu.is_available():
+        return None
     name2arch = {
         XPUCodename.PVC: "Xe12",
         XPUCodename.BMG: "Xe20",
     }
 
     codename = get_xpu_codename()
-    if not codename or codename not in name2arch:
-        log.warning("Unknown XPU codename, cannot determine architecture")
+    if codename not in name2arch:
+        log.debug("SYCL-TLA has no arch for XPU codename %s", codename)
         return None
 
     return name2arch[codename]
