@@ -702,17 +702,10 @@ class ComboKernel(Kernel):
         triton_kernel_cls: type[TritonKernel],
         tiling_scores: dict[str, sympy.Expr] | None = None,
         per_subkernel_blocks: bool = False,
-        override_index_dtype: torch.dtype | None = None,
-        optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> TritonKernel:
         """
         Only allow optimize_mask=True when 1) sequential dispatch is used,
         2) numels except x dimension are the same for each sub kernel.
-
-        override_index_dtype, if set, is the sub-kernel's index dtype, instead of one
-        chosen from its sizes. optimization_hint_overrides are size hints to generate it
-        with, instead of the example's. SIMDScheduling._create_combo_kernel sets both to
-        build the int32 and int64 versions of a combo kernel.
         """
         # Flattened dispatch: all dimensions derived from single pid
         if per_subkernel_blocks:
@@ -731,8 +724,6 @@ class ComboKernel(Kernel):
             # foreach kernels don't work with cooperative reductions
             override_cooperative_reduction=False,
             tiling_scores=tiling_scores,
-            override_index_dtype=override_index_dtype,
-            optimization_hint_overrides=optimization_hint_overrides,
         )
         triton_kernel_cls.apply_feature_required_overrides(features, kwargs)
 
@@ -1602,20 +1593,15 @@ class ComboKernel(Kernel):
             sub_kernel_setup = self.codegen_static_numels_sub_kernel(
                 setup, sub_kernel, num
             )
-            with V.set_kernel_handler(sub_kernel):
-                sub_kernel.codegen_prologue(sub_kernel.body)
-                sub_kernel.codegen_body()
-                sub_kernel._filter_pdl(sub_kernel.body)
-                # Resolve the stores now, while sub_kernel is the active kernel, so
-                # that its own removed buffers drop them, as for a single kernel.
-                resolved = IndentedBuffer()
-                resolved.splice(sub_kernel.body.getvalue())
+            sub_kernel.codegen_prologue(sub_kernel.body)
+            sub_kernel.codegen_body()
+            sub_kernel._filter_pdl(sub_kernel.body)
             uniquify = (
                 []
                 if self.per_subkernel_blocks
                 else sub_kernel_setup.uniquify_block_sizes
             )
-            body = self.uniquify_block_sizes(resolved, num, uniquify)
+            body = self.uniquify_block_sizes(sub_kernel.body, num, uniquify)
             sub_kernel_codes.append(
                 SubKernelCode(
                     setup=setup,

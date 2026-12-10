@@ -400,6 +400,9 @@ class InductorMeta(typing.TypedDict, total=False):
     kernel_name: str
     mutated_arg_names: typing.Any
     optimize_mem: bool
+    # Compile the kernel on its first launch, not with the graph's other kernels
+    # (Kernel.compile_on_first_launch).
+    compile_on_first_launch: bool
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None
