@@ -8,6 +8,7 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/detail/ROCmArch.h>
 #include <ATen/cuda/cub.h>
 #include <ATen/cuda/detail/IndexUtils.cuh>
 #include <ATen/cuda/detail/OffsetCalculator.cuh>
@@ -86,6 +87,25 @@ void gpu_index_kernel(TensorIteratorBase& iter, const IntArrayRef index_size, co
         slice_size, ind_dim_size, inp_stride_bytes, out_stride_bytes, /*allow_neg_indices*/true);
         return;
     }
+#ifdef USE_ROCM
+      // gfx1250: an index strided along the indexed dim (e.g. x[idx[::2]]) takes
+      // the strided-index row gather; other single-dim gathers that the row
+      // gathers decline take the batched element gather.
+      if (at::cuda::detail::is_gfx1250(iter.device(0).index())) {
+        if (iter.ndim() == 2 && iter.strides(2)[1] != static_cast<int64_t>(sizeof(int64_t)) &&
+            at::native::fast_gather_kernel_eligible<alignment>(iter, out_ptr, in_ptr, index_stride[0], element_size, /*allow_strided_index=*/true) &&
+            at::native::can_use_vectorized_gather_strided_index<alignment>(iter.device(0).index(), iter.shape()[0] * element_size, iter.shape()[1])) {
+          at::native::launch_vectorized_gather_strided_index_kernel<alignment, int64_t>(out_ptr, in_ptr, (int64_t*)iter.data_ptr(2),
+              iter.strides(2)[1] / static_cast<int64_t>(sizeof(int64_t)), iter.shape()[1], iter.shape()[0] * element_size, index_size[0],
+              index_stride[0], iter.strides(0)[1], /*allow_neg_indices=*/true);
+          return;
+        }
+        if (at::native::can_use_batched_element_gather(iter, index_size[0], index_stride[0])) {
+          at::native::launch_batched_element_gather_kernel(iter, index_size[0], index_stride[0], /*allow_neg_indices=*/true);
+          return;
+        }
+      }
+#endif
   }
 
   auto sizes = std::array<int64_t, MAX_DIMS>{};
