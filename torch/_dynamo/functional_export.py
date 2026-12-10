@@ -14,9 +14,9 @@ import sympy
 import torch
 import torch.fx
 import torch.utils._pytree as pytree
+from torch._dynamo._export_signature import argument_names, check_user_input_output
 from torch._dynamo.convert_frame import CaptureOutput, fullgraph_capture, get_traced_fn
 from torch._dynamo.decorators import disable as dynamo_disable
-from torch._dynamo.eval_frame import argument_names, check_user_input_output
 from torch._dynamo.exc import UserErrorType
 from torch._dynamo.source import GetItemSource
 from torch._dynamo.utils import dynamo_timed, get_metrics_context
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from torch._dynamo.output_graph import OutputReturnInfo
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
     from torch.export._trace import _DynamicShapesInput
     from torch.fx import Node
     from torch.fx.node import Argument, Target
@@ -259,7 +259,7 @@ class DynamoGraphTransformer(torch.fx.Transformer):
         flat_args_dynamic_dims: list[set[int]],
         graph_input_order: dict[int, int],
         graph_output_map: dict[int, OutputReturnInfo],
-        fake_mode: FakeTensorMode | None = None,
+        fake_mode: FakeTensorMode | CppFakeTensorMode | None = None,
         graph_inputs: dict[int, Source | None] | None = None,
     ) -> None:
         super().__init__(module)
@@ -447,7 +447,7 @@ class DynamoGraphTransformer(torch.fx.Transformer):
 def _suggest_or_raise_constraint_violation(
     module_to_trace: torch.nn.Module,
     orig_callable: Callable[..., Any],
-    fake_mode: FakeTensorMode | None,
+    fake_mode: FakeTensorMode | CppFakeTensorMode | None,
     graph_capture_output: CaptureOutput,
     args: Any,
     kwargs: Any,
@@ -639,9 +639,7 @@ def create_fx_graph_from_captured_output(
     _, root = torch._dynamo.convert_frame.get_traced_fn(mod)
 
     flat_real_args = pytree.tree_leaves((args, kwargs))
-    torch._dynamo.eval_frame.check_user_input_output(
-        flat_real_args, UserErrorType.INVALID_INPUT
-    )
+    check_user_input_output(flat_real_args, UserErrorType.INVALID_INPUT)
     f_globals = out.graph_capture_output.f_globals
 
     graph_module = backend_input.graph_module

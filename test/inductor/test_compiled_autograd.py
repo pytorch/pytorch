@@ -28,7 +28,6 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.testing import normalize_gm
 from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
-from torch._inductor.cpp_builder import is_msvc_cl
 from torch._inductor.test_case import run_tests, TestCase
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -46,7 +45,7 @@ from torch.testing._internal.common_utils import (
     noncontiguous_like,
     parametrize,
     scoped_load_inline,
-    skipIfWindows,
+    skipIfCppFakeTensor,
     skipIfXpu,
     TEST_WITH_ROCM,
 )
@@ -266,15 +265,8 @@ main()
 
     def gen_cache_miss_log_prefix(self):
         if IS_WINDOWS:
-            if is_msvc_cl():
-                return "Cache miss due to new autograd node: struct "
-            else:
-                self.fail(
-                    "Compilers other than msvc have not yet been verified on Windows."
-                )
-                return ""
-        else:
-            return "Cache miss due to new autograd node: "
+            return "Cache miss due to new autograd node: struct "
+        return "Cache miss due to new autograd node: "
 
     def test_reset(self):
         compiled_autograd.compiled_autograd_enabled = True
@@ -3158,6 +3150,7 @@ main()
         """
         self.run_as_subprocess(script)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not HAS_GPU, "requires gpu")
     def test_free_activation_memory_subclass(self):
         # cover the case when aot inputs have subclasses, resulting in a different runtime wrapper
@@ -3720,7 +3713,6 @@ TORCH_LIBRARY(test_cudagraphs_cpu_scalar_used_in_cpp_custom_op, m) {
             raise AssertionError
         self.assertEqual(len(matches1), len(patterns1))
 
-    @skipIfWindows(msg="node name demangling inconsistent on windows")
     def test_verbose_logs_dynamic_shapes(self):
         logs, ctx = logs_to_string(
             torch._dynamo.compiled_autograd.__name__, "compiled_autograd_verbose"
@@ -4168,12 +4160,12 @@ class CompiledAutograd0(torch.nn.Module):
         getitem_27 = cos_backward0[0];  cos_backward0 = None
         validate_outputs_3 = torch__dynamo_compiled_autograd_ops_validate_outputs([getitem_27], [((None, None, device(type='cpu'), 6, 0, None), [unwrap_maybe_dynamic_int_8, unwrap_maybe_dynamic_int_9], False, 6)]);  getitem_27 = unwrap_maybe_dynamic_int_8 = unwrap_maybe_dynamic_int_9 = None
         getitem_28 = validate_outputs_3[0];  validate_outputs_3 = None
-        add = torch.add(getitem_23, getitem_28);  getitem_23 = getitem_28 = None
+        _accumulate_gradients = torch__dynamo_compiled_autograd__accumulate_gradients(getitem_23, getitem_28);  getitem_23 = getitem_28 = None
 
         getitem_29 = hooks[3];  hooks = None
         getitem_30 = packed_data[3];  packed_data = None
         call_hook_3 = torch__dynamo_external_utils_call_hook(getitem_29, getitem_30, hook_type = 'unpack_hook');  getitem_29 = getitem_30 = None
-        sin_backward0 = torch__dynamo_compiled_autograd_ops_SinBackward0([add], [True], call_hook_3);  add = call_hook_3 = None
+        sin_backward0 = torch__dynamo_compiled_autograd_ops_SinBackward0([_accumulate_gradients], [True], call_hook_3);  _accumulate_gradients = call_hook_3 = None
         getitem_31 = sin_backward0[0];  sin_backward0 = None
         validate_outputs_4 = torch__dynamo_compiled_autograd_ops_validate_outputs([getitem_31], [((None, None, device(type='cpu'), 6, 0, None), [unwrap_maybe_dynamic_int_10, unwrap_maybe_dynamic_int_11], False, 6)]);  getitem_31 = unwrap_maybe_dynamic_int_10 = unwrap_maybe_dynamic_int_11 = None
         getitem_32 = validate_outputs_4[0];  validate_outputs_4 = None
@@ -4268,7 +4260,6 @@ class CompiledAutograd1(torch.nn.Module):
             fn, compiler_fn=make_compiler_fn(gm_hook=check)
         )
 
-    @skipIfWindows(msg="temp dir not compatible")
     def test_disk_offloading(self):
         with tempfile.TemporaryDirectory() as d:
 
@@ -4351,7 +4342,6 @@ class CompiledAutograd1(torch.nn.Module):
                 compiler_fn=make_compiler_fn(fullgraph=False, gm_hook=check),
             )
 
-    @skipIfWindows(msg="node name demangling inconsistent on windows")
     def test_backward_hook_relative_ordering_partial(self):
         # test backward hooks for cases that CA matches eager
 
@@ -4695,6 +4685,23 @@ class CompiledAutograd1(torch.nn.Module):
 
         first, second, third, fourth = fn(eager(), aot_eager())
         self.assertIsNone(third)
+
+    def test_undefined_grad_accumulation(self):
+        class TestFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return None
+
+        def fn():
+            x = torch.arange(0.0, 10, requires_grad=True)
+            (TestFn.apply(x) + x * 2).sum().backward()
+            return (x.grad,)
+
+        self.check_output_and_recompiles(fn)
 
     @unittest.skipIf(
         not torch.distributed.is_available(),
