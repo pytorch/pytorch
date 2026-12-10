@@ -899,6 +899,36 @@ class FSDPModule:
         """
         self._get_fsdp_state()._state_ctx.post_optim_event = event
 
+    def wait_for_gradient_reads(self, event: torch.Event | None = None) -> None:
+        """
+        Makes the streams that allocated the sharded gradients wait for the
+        reads of the gradients queued so far.
+
+        FSDP allocates the sharded gradients on its reduce-scatter and
+        all-reduce streams. Releasing freed memory to the device (e.g.
+        :func:`torch.cuda.empty_cache` or the out-of-memory retry with
+        ``expandable_segments:True``) syncs only the stream that allocated it,
+        so freed gradients can be unmapped while a read on another stream is
+        still running. Call this after the last read of the gradients and
+        before freeing them when memory may be released before the next
+        forward:
+
+        .. code-block:: python
+
+            optim.step()
+            model.wait_for_gradient_reads()
+            optim.zero_grad()
+
+        This is a no-op before the first forward and during CUDA graph capture,
+        where it should be called after replaying the graph instead.
+
+        Args:
+            event (Optional[torch.Event]): Event recorded after the last read
+                of the gradients. If ``None``, waits for the work queued on
+                the current stream so far. Default: ``None``.
+        """
+        self._get_fsdp_state()._wait_for_gradient_reads(event)
+
     @deprecated("Use `set_gradient_divide_factor` instead")
     def set_reduce_scatter_divide_factor(self, factor: float) -> None:
         """Use :py:meth:`set_gradient_divide_factor` instead"""
