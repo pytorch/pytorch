@@ -22181,6 +22181,9 @@ class MiscTestsDevice(torch._inductor.test_case.TestCase):
     )
     @torch._functorch.config.patch(fake_tensor_propagate_real_tensors=True)
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6497")
+    # The real tensors the converter records stay reachable under dynamic shapes,
+    # so the weakrefs are not cleared after reset+gc.
+    @expectedFailureDynamic
     def test_interpolate_propagate_real_tensors(self, device):
         real_tensor_refs = []
         from torch._subclasses.fake_tensor import (

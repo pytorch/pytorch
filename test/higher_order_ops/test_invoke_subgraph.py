@@ -56,9 +56,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.inductor_utils import HAS_GPU
-from torch.testing._internal.triton_utils import (
-    requires_gpu_and_triton,
-)
+from torch.testing._internal.triton_utils import requires_gpu_and_triton
 
 
 nested_compile_region = torch.compiler.nested_compile_region
@@ -3791,7 +3789,6 @@ class GraphModule(torch.nn.Module):
         torch.compile(fn, fullgraph=True)(*compiled_inputs).backward()
 
         self.assertEqual(inputs[0].grad, compiled_inputs[0].grad)
-
 
     @requires_gpu_and_triton
     @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")

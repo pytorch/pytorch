@@ -667,12 +667,17 @@ instantiate_device_type_tests(
 if __name__ == '__main__':
     run_tests()
 """
-        test_bases_count = len(get_desired_device_type_test_bases(allow_xpu=True))
         # Test without setting env var should run everything.
         env = dict(os.environ)
         for k in ['CI', PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY]:
             if k in env:
                 del env[k]
+        # get_desired_device_type_test_bases() also honours the ONLY_FOR/EXCEPT_FOR
+        # env vars, so count the bases under the same environment the subprocess
+        # gets -- otherwise a job that exports e.g. ONLY_FOR=cuda counts 1 base
+        # while the subprocess runs them all.
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            test_bases_count = len(get_desired_device_type_test_bases(allow_xpu=True))
         _, stderr = TestCase.run_process_no_exception(test_filter_file_template, env=env)
         self.assertIn(f'Ran {test_bases_count} test', stderr.decode('ascii'))
 
@@ -3424,7 +3429,7 @@ class TestSkipReasonAtCollection(TestCase):
         base = DeviceTypeTestBase if device_base else TestCase
 
         class Dynamic(base):
-            device_type = property(lambda self: "cuda") if descriptor else "cpu"
+            device_type = property(lambda self: GPU_TYPE) if descriptor else "cpu"
 
             def setUp(self):
                 super().setUp()

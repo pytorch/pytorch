@@ -2864,7 +2864,12 @@ class DeviceCtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(cnts.frame_count, 1)
         self.assertEqual(cnts.op_count, 18)
 
-    @unittest.skipUnless(torch.accelerator.is_available(), "requires accelerator")
+    # MPS has no stream synchronize: "Backend doesn't support synchronizing streams."
+    @unittest.skipUnless(
+        torch.accelerator.is_available()
+        and torch.accelerator.current_accelerator().type != "mps",
+        "requires an accelerator with stream synchronization",
+    )
     def test_device_stream_method(self):
         def fn(x):
             x = torch.mul(x, 1)

@@ -2044,7 +2044,6 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             torch.tensor([3.0], device=device, dtype=torch.float16),
         )
 
-
     def test_embedding_bag_dimension_errors(self, device):
         funcs = (
             lambda x, y, z: torch.nn.functional.embedding_bag(y, x, z),

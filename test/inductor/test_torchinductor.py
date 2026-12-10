@@ -4653,6 +4653,11 @@ for dtype in (torch.int32, torch.int64):
                 b = torch.full((8,), b_val, dtype=dtype, device=self.device)
                 self.common(fn, (a, b))
 
+    # float64 is in the dtype list and MPS cannot represent it.
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda", "xpu"),
+        "Only validated on CPU/CUDA/XPU",
+    )
     @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_div_floor_float_nonfinite(self, dtype):
         def fn(a, b):
@@ -22109,7 +22114,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         for eg, cg in zip(eager_grads, compiled_grads, strict=True):
             self.assertEqual(eg, cg)
 
-    @skip_if_cpu
+    @skip_if_device(
+        lambda device: device not in ("cuda", "xpu"), "accelerator OOM regression test"
+    )
     def test_efficient_zero_tensor_avoids_oom(self):
         element_size = torch.empty((), dtype=torch.float32).element_size()
         device_module = torch.get_device_module(self.device)
