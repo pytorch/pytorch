@@ -150,6 +150,17 @@ def _is_device_error(error_msg: str) -> bool:
     return any(marker in error_msg for marker in _DEVICE_ERROR_MARKERS)
 
 
+_NONFINITE_CHECK_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _nonfinite_checkable(out: object) -> bool:
+    return (
+        isinstance(out, torch.Tensor)
+        and out.dtype in _NONFINITE_CHECK_DTYPES
+        and out.numel() > 0
+    )
+
+
 def _cache_env_for_subprocess() -> dict[str, str | None]:
     env_vars = [
         "TORCHINDUCTOR_CACHE_DIR",
@@ -777,6 +788,7 @@ class BenchmarkRequest:
 
         self.extra_args = extra_args
         self.benchmark_with_cudagraphs = False
+        self.reject_nonfinite_outputs = config.autotune_reject_nonfinite_outputs
         # Benchmark requests may execute in a long-lived subprocess whose
         # process-global Inductor config does not match the graph compiler.
         # Snapshot the effective policy so every candidate uses the same mode.
@@ -873,6 +885,13 @@ class BenchmarkRequest:
             input_tensors = tuple(x.to_tensor() for x in self.input_tensor_meta)
             out = self.output_tensor_meta.to_tensor()
 
+        check_output = getattr(
+            self, "reject_nonfinite_outputs", False
+        ) and _nonfinite_checkable(out)
+        if check_output:
+            # Poison the output so that a region the candidate never writes
+            # shows up as non-finite too.
+            out.fill_(float("nan"))
         if debug:
             create_tensor_elapse = time.time() - start_ts  # type: ignore[possibly-undefined]
             start_ts = time.time()
@@ -889,6 +908,11 @@ class BenchmarkRequest:
                 start_ts = time.time()
 
             res = self.benchmark_run_fn(fn, *input_tensors, out=out)
+            if check_output and not bool(torch.isfinite(out).all()):
+                autotuning_log.warning(
+                    "Rejecting %s: its output has NaN or Inf values", self.kernel_name
+                )
+                return float("inf")
 
             if debug:
                 bench_elapse = time.time() - start_ts  # type: ignore[possibly-undefined]

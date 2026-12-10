@@ -370,6 +370,42 @@ class TestCutlassSubprocessRouting(TestCase):
         self.assertEqual(result, float("inf"))
         mock_process.restart.assert_not_called()
 
+    def _benchmark_request_writing(self, value, reject):
+        from torch._inductor.autotune_process import BenchmarkRequest
+
+        class _FillRequest(BenchmarkRequest):
+            def make_run_fn(self, *input_tensors, out):
+                if value is None:  # a candidate that never writes its output
+                    return lambda: None
+                return lambda: out.fill_(value)
+
+            def do_bench(self, fn, *input_tensors, out=None):
+                fn()
+                return 1.0
+
+        with config.patch({"autotune_reject_nonfinite_outputs": reject}):
+            req = _FillRequest.__new__(_FillRequest)
+            req.kernel_name = "fill"
+            req.input_tensor_meta = None
+            req.output_tensor_meta = None
+            req.benchmark_with_cudagraphs = False
+            req.config_max_autotune = config.max_autotune
+            req.config_cudagraph_benchmarking = False
+            req.reject_nonfinite_outputs = config.autotune_reject_nonfinite_outputs
+        return req.benchmark(out=torch.empty(8))
+
+    def test_reject_nonfinite_output(self):
+        """A choice that writes NaN/Inf, or leaves its output unwritten, benchmarks as inf."""
+        self.assertEqual(self._benchmark_request_writing(1.0, True), 1.0)
+        self.assertEqual(
+            self._benchmark_request_writing(float("nan"), True), float("inf")
+        )
+        self.assertEqual(
+            self._benchmark_request_writing(float("inf"), True), float("inf")
+        )
+        self.assertEqual(self._benchmark_request_writing(None, True), float("inf"))
+        self.assertEqual(self._benchmark_request_writing(float("nan"), False), 1.0)
+
     def test_cutlass_ordered_after_triton_in_subprocess(self):
         """benchmark_in_sub_process orders Triton before CUTLASS."""
         from torch._inductor.codegen.cutlass.kernel import CUTLASSTemplateCaller
