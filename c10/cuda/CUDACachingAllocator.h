@@ -151,6 +151,20 @@ class CUDAAllocator : public DeviceAllocator {
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) = 0;
+  // beginAllocateToPool with no_grow: an allocation that finds no free block
+  // in the pool falls back to the enclosing scope's pool, or to the default
+  // pool. A separate method, not a new argument of the one above, so that
+  // existing allocator subclasses keep compiling.
+  virtual void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*mempool_id*/,
+      std::function<bool(cudaStream_t)> /*filter*/) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support beginAllocateToPool with no_grow. "
+        "If you need it, please file an issue describing your use case.");
+  }
   virtual void endAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id) = 0;
@@ -477,8 +491,13 @@ inline void restoreExpandableSegment(
 inline void beginAllocateToPool(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    std::function<bool(cudaStream_t)> filter) {
-  get()->beginAllocateToPool(device, mempool_id, std::move(filter));
+    std::function<bool(cudaStream_t)> filter,
+    bool no_grow = false) {
+  if (no_grow) {
+    get()->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
+  } else {
+    get()->beginAllocateToPool(device, mempool_id, std::move(filter));
+  }
 }
 
 inline void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {

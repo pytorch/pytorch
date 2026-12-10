@@ -1692,15 +1692,23 @@ static void registerCudaPluggableAllocator(PyObject* module) {
 
   m.def(
       "_cuda_beginAllocateCurrentThreadToPool",
-      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t mempool_id,
+         bool no_grow) {
         auto tid = std::this_thread::get_id();
 
         c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-            device, mempool_id, [=](cudaStream_t) {
+            device,
+            mempool_id,
+            [=](cudaStream_t) {
               auto current_tid = std::this_thread::get_id();
               return current_tid == tid;
-            });
-      });
+            },
+            no_grow);
+      },
+      py::arg("device"),
+      py::arg("mempool_id"),
+      py::arg("no_grow") = false);
 
   m.def(
       "_cuda_endAllocateToPool",
