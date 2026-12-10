@@ -11633,11 +11633,11 @@ class TestFlexGemmPublicAPI(TestCase):
         a = torch.randn(4, 4)
         b = torch.randn(4, 4)
         offs = torch.tensor([4], dtype=torch.int32)
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "positional argument"):
             F.flex_mm(a, b, torch.relu)
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "positional argument"):
             F.flex_bmm(a.unsqueeze(0), b.unsqueeze(0), torch.relu)
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "positional argument"):
             F.flex_grouped_mm(a, b.unsqueeze(0), torch.relu, offs=offs)
 
         with self.assertRaisesRegex(RuntimeError, "kernel_options must be a dict"):
@@ -11649,7 +11649,7 @@ class TestFlexGemmPublicAPI(TestCase):
 
         # output_dtype is keyword-only so positional arg #9 cannot silently
         # collide with F.scaled_mm's bias slot.
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "positional argument"):
             F.flex_scaled_mm(
                 sa,
                 sb,
@@ -11808,7 +11808,7 @@ class TestFlexGemmPublicAPI(TestCase):
         # Windows rejects QUACK without suggesting install; scaled_mm omits TRITON.
         torch._dynamo.reset()
         with (
-            mock.patch.object(lowering, "sys", SimpleNamespace(platform="win32")),
+            mock.patch.object(lowering, "is_windows", return_value=True),
             torch._inductor.config.patch("fx_graph_cache", False),
         ):
             with self.assertRaisesRegex(
@@ -11836,14 +11836,16 @@ class TestFlexGemmPublicAPI(TestCase):
         # and gemm_config absent, while epilogue-scope errors fire first.
         torch._dynamo.reset()
         with (
-            mock.patch.object(lowering, "sys", SimpleNamespace(platform="linux")),
-            mock.patch.object(lowering.importlib.util, "find_spec", return_value=None),
-            mock.patch.dict(sys.modules, {"torch._vendor.quack.gemm_config": None}),
+            mock.patch.object(lowering, "is_windows", return_value=False),
+            mock.patch.object(lowering, "has_flex_gemm_quack", return_value=False),
             torch._inductor.config.patch("fx_graph_cache", False),
         ):
-            with self.assertRaisesRegex(
-                InductorError,
-                r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+            with (
+                mock.patch.dict(sys.modules, {"torch._vendor.quack.gemm_config": None}),
+                self.assertRaisesRegex(
+                    InductorError,
+                    r"nvidia-cutlass-dsl.*apache-tvm-ffi.*backend.*TRITON",
+                ),
             ):
                 torch.compile(
                     lambda x, y: F.flex_mm(
@@ -11881,21 +11883,23 @@ class TestFlexGemmPublicAPI(TestCase):
                     fullgraph=True,
                 )(ba, bb)
 
+
+class TestFlexGemmPublicAPIDevice(TestCase):
     @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
     @recover_orig_fp32_precision
-    def test_flex_mm_cuda_default_quack_and_triton_override(self):
+    def test_flex_mm_default_quack_and_triton_override(self, device):
         dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
-        a = torch.randn(128, 64, device="cuda", dtype=dtype)
-        b = torch.randn(64, 128, device="cuda", dtype=dtype)
-        bias = torch.randn(1, 128, device="cuda", dtype=dtype)
+        a = torch.randn(128, 64, device=device, dtype=dtype)
+        b = torch.randn(64, 128, device=device, dtype=dtype)
+        bias = torch.randn(1, 128, device=device, dtype=dtype)
 
         def epilogue_fn(acc):
             return (acc + bias).relu()
 
         expects_quack = (
-            sys.platform != "win32"
+            not lowering.is_windows()
             and torch.version.hip is None
-            and torch.cuda.get_device_capability("cuda") >= (9, 0)
+            and torch.cuda.get_device_capability(device) >= (9, 0)
         )
         compiled = torch.compile(
             lambda x, y: F.flex_mm(x, y, epilogue_fn=epilogue_fn),
@@ -11953,6 +11957,9 @@ class TestFlexGemmPublicAPI(TestCase):
                         backend="inductor",
                         fullgraph=True,
                     )(a.float(), b.float())
+
+
+instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":

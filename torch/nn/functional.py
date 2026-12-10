@@ -7908,10 +7908,10 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     """
 
     autotune: bool
-    r"""Enable backend kernel autotuning when supported."""
+    r"""Enable backend kernel autotuning when supported (used by ``"QUACK"``; ignored by ``"TRITON"``)."""
 
     fast_math: bool
-    r"""Enable fast-math approximations for supported epilogue operations."""
+    r"""Enable fast-math approximations for supported epilogue operations (used by ``"QUACK"``; ignored by ``"TRITON"``)."""
 
     config: dict[str, _Any]
     r"""Explicit backend kernel configuration overrides forwarded directly to
@@ -8108,9 +8108,9 @@ def flex_scaled_mm(
     (``ScalingType.BlockWise1x32``) and NVFP4 (``ScalingType.BlockWise1x16``,
     with optional ``ScalingType.TensorWise`` scales using
     ``SwizzleType.NO_SWIZZLE``), with ``SwizzleType.SWIZZLE_32_4_4`` on both
-    block scales. Compiled execution requires ``backend="QUACK"`` (the default
-    for this function) on non-Windows SM100--SM11x NVIDIA GPUs with CuTeDSL
-    installed.
+    block scales. Execution requires ``backend="QUACK"`` (the default for this
+    function); compiled execution requires a non-Windows SM100--SM11x NVIDIA
+    GPU with CuTeDSL installed.
 
     See :func:`flex_mm` for ``epilogue_fn`` capture/multi-output rules and
     autograd behavior.

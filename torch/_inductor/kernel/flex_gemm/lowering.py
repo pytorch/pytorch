@@ -12,7 +12,6 @@ import dataclasses
 import functools
 import importlib.util
 import logging
-import sys
 from typing import Any, cast, Literal, TYPE_CHECKING
 
 import sympy
@@ -46,7 +45,7 @@ from ...lowering import (
     register_lowering,
     view,
 )
-from ...utils import _IntLike, ceildiv, is_bf16x9_matmul
+from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_windows
 from ..gemm_epilogue_utils import statically_known_equal, statically_known_shape_equal
 from .constraints import (
     aux_output_shape_error,
@@ -934,7 +933,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         if scaled_mm
         else ", or pass kernel_options={'backend': 'TRITON'} to use the Triton backend"
     )
-    if sys.platform == "win32":
+    if is_windows():
         raise NotImplementedError(
             f"FlexGEMM QUACK backend is not supported on Windows{triton_hint}."
         )
