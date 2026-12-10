@@ -1567,14 +1567,13 @@ def proxy_call(
         name=proxy_mode.tracer.graph._target_to_str(func.overloadpacket.__name__),
     )
 
-    tracing_cuda_graph = proxy_mode.tracing_mode == "cuda_graph"
-    kernel_scope = (
-        mark_kernels({"make_fx_op": proxy_out.node.name})
-        if tracing_cuda_graph
-        else nullcontext()
-    )
-    with _enable_thunkify(proxy_mode.tracer), kernel_scope:
-        out = func(*args, **kwargs)
+    if proxy_mode.cuda_graph_tracing_mode:
+        kernel_scope = mark_kernels({"make_fx_op": proxy_out.node.name})
+        with _enable_thunkify(proxy_mode.tracer), kernel_scope:
+            out = func(*args, **kwargs)
+    else:
+        with _enable_thunkify(proxy_mode.tracer):
+            out = func(*args, **kwargs)
 
     # In some circumstances, we will be tracing in a situation where a tensor
     # is *statically* known to be a constant (currently, this only happens if
@@ -1607,7 +1606,7 @@ def proxy_call(
 
     def is_tensor_value_cacheable(t: Tensor) -> bool:
         # CUDA graph capture defers computation until replay, so no value is ready to cache.
-        deferred = tracing_cuda_graph and t.is_cuda
+        deferred = proxy_mode.cuda_graph_tracing_mode and t.is_cuda
         return not deferred and t.numel() <= CONSTANT_NUMEL_LIMIT
 
     # If this is a lift, the input tensor is guaranteed to be a
@@ -2258,6 +2257,7 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         super().__init__(dk)
         self.tracer = tracer
         self.tracing_mode = tracing_mode
+        self.cuda_graph_tracing_mode = tracing_mode == "cuda_graph"
         self.pre_dispatch = pre_dispatch
         self._allow_fake_constant = _allow_fake_constant
         self._error_on_data_dependent_ops = _error_on_data_dependent_ops

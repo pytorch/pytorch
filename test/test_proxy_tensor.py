@@ -2646,6 +2646,7 @@ class TestCudaGraphTracing(TestCase):
         self.assertEqual(x, torch.ones_like(x))
 
         custom_launch = torch.library.custom_op("test_cuda_graph_trace::add_", launch, mutates_args={"x"})
+        self.addCleanup(custom_launch._lib._destroy)
 
         def wrapped(x):
             custom_launch(x)
