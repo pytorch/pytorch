@@ -39,7 +39,12 @@ from typing import Generic, ParamSpec, TYPE_CHECKING, TypeVar
 
 import torch
 
-from ._capture_patches import _capture_config, _check_capture_options
+from ._capture_patches import (
+    _capture_config,
+    _check_capture_options,
+    _graph_capture_available,
+    _inductor_setting,
+)
 from ._capture_summary import (
     _check_complete,
     _check_no_risky_drops,
@@ -59,7 +64,7 @@ from .package import CompilePackage
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from typing import Any
 
     from torch.compiler._precompile_types import PrecompileSummary
@@ -273,16 +278,21 @@ class _CapturePackage(CompilePackage):
             yield
 
     def add_guarded_code(
-        self, guards_state: bytes, dynamo_code: types.CodeType
+        self,
+        guards_state: bytes,
+        dynamo_code: types.CodeType,
+        compile_on_one_rank: bool = False,
     ) -> None:
-        super().add_guarded_code(guards_state, dynamo_code)
+        super().add_guarded_code(guards_state, dynamo_code, compile_on_one_rank)
         self._keep_compile_ops()
 
-    def record_eager_fallback(self, code: types.CodeType) -> None:
-        super().record_eager_fallback(code)
+    def record_eager_fallback(
+        self, code: types.CodeType, *, per_input: bool = False
+    ) -> None:
+        super().record_eager_fallback(code, per_input=per_input)
         # Only the ops of the compile that gave up on this frame, not those a
         # bypassed compile of another frame left behind.
-        if code is self._compile_ops.code:
+        if not per_input and code is self._compile_ops.code:
             self._keep_compile_ops()
         self._compile_ops = _CompileGraphBreakOps()
 
@@ -441,6 +451,30 @@ class PrecompileSession(Generic[_P, _R]):
         )
         if not isinstance(backend, str):
             _check_capture_options(backend.config)
+        # What every captured call holds torch._inductor.config to, read here (the
+        # options over the ambient config). cudagraph_trees decides whether a graph
+        # can compile for CUDA graphs and, at load, how it is wrapped, so one value
+        # holds for the whole capture and is recorded.
+        self._inductor_pins: dict[str, bool] = {}
+        if self._backend_name == "inductor":
+            options: Mapping[str, object] = (
+                {} if isinstance(backend, str) else backend.config
+            )
+            trees = _inductor_setting(options, "triton.cudagraph_trees")
+            self._inductor_pins["triton.cudagraph_trees"] = bool(trees)
+            # Dynamo reads triton.cudagraphs too: under it a Python float argument
+            # is specialized rather than passed as a CPU scalar tensor. A
+            # partitioned graph copies that scalar to the device outside its CUDA
+            # graph, but it keeps an unpartitioned graph out of CUDA graphs, so
+            # only an unpartitioned CUDA graph capture is traced under the flag
+            # (mode and options reach Inductor alone, as under torch.compile),
+            # and stays unpartitioned. A process that can run no CUDA graph has
+            # nothing to specialize the floats for.
+            cudagraphs = _inductor_setting(options, "triton.cudagraphs")
+            unpartitioned = not _inductor_setting(options, "graph_partition")
+            if cudagraphs and unpartitioned and _graph_capture_available():
+                self._inductor_pins["triton.cudagraphs"] = True
+                self._inductor_pins["graph_partition"] = False
         self._recompile_limit = recompile_limit
         self._dynamic = dynamic
         self._custom_guard_filter = guard_filter_fn is not None
@@ -515,9 +549,12 @@ class PrecompileSession(Generic[_P, _R]):
         limit = max(
             self._recompile_limit, torch._dynamo.config.accumulated_recompile_limit
         )
+        lowers_kernels = self._backend_name == "inductor"
         try:
             with (
-                _capture_config(lowers_kernels=self._backend_name == "inductor"),
+                _capture_config(
+                    lowers_kernels=lowers_kernels, inductor_pins=self._inductor_pins
+                ),
                 torch._dynamo.config.patch(accumulated_recompile_limit=limit),
             ):
                 return self._compiled(*args, **kwargs)
@@ -640,8 +677,41 @@ class PrecompileSession(Generic[_P, _R]):
             custom_op_modules=sections.modules,
             custom_ops=sections.ops,
             custom_op_keys=sections.keys,
+            cudagraph_config=self._cudagraph_config(backends),
             inductor_options=options,
         )
+
+    def _cudagraph_config(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[str, dict[str, bool]]:
+        """Per Inductor backend, the config load post-compiles it under.
+
+        CUDA graphs are on if one of the backend's graphs compiled with them asked
+        for. Such a graph then runs as one, or is reported as skipped again if it
+        cannot, and a graph that did not ask is not counted as skipped. Each
+        record also holds the cudagraph_trees the capture's compiles were held to.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+
+        config: dict[str, dict[str, bool]] = {}
+        for backend_id, artifact in backends.items():
+            if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                continue
+            compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+            graphs = [c.result for c in compiled if c is not None]
+            flags = [
+                g.cudagraphs_requested for g in graphs if isinstance(g, CompiledFxGraph)
+            ]
+            if flags:
+                trees = self._inductor_pins["triton.cudagraph_trees"]
+                config[backend_id] = {
+                    "triton.cudagraphs": any(flags),
+                    "triton.cudagraph_trees": trees,
+                }
+        return config
 
     def _custom_op_sections(
         self,

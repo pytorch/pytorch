@@ -964,6 +964,7 @@ class ConstDictValueSource(ChainedSource):
 @dataclass_with_cached_hash(frozen=True)
 class NonSerializableSetGetItemSource(ChainedSource):
     index: int
+    from_set_storage: bool = True
 
     def __post_init__(self) -> None:
         from .variables import ConstantVariable

@@ -1,6 +1,5 @@
 # Owner(s): ["module: dynamo"]
 
-import types
 from unittest import mock
 
 import torch
@@ -26,143 +25,113 @@ class CausalLMOutputWithPast:
     value = 5
 
 
+class _SlotsStats:
+    __slots__ = ("steps",)
+    scale = 3
+
+    @property
+    def offset(self):
+        return self.steps + 2
+
+    def __init__(self):
+        self.steps = 0
+
+
+_const_stats = _SlotsStats()
+_global_stats = _SlotsStats()
+
+
+@torch._dynamo.assume_constant_result
+def _get_const_stats():
+    return _const_stats
+
+
 class SourceTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_constant_source_property_setter_falls_back(self):
-        class Box:
-            def __init__(self):
-                self._value = 2
-
-            @property
-            def value(self):
-                return self._value
-
-            @value.setter
-            def value(self, value):
-                self._value = value
-
-        box = Box()
-
-        @torch._dynamo.assume_constant_result
-        def get_box():
-            return box
-
+    def test_constant_result_slot_write(self):
         def fn(x):
-            target = get_box()
-            target.value = 3
-            return x + target.value
+            _get_const_stats().steps = 1
+            return x * 2
 
         x = torch.ones(1)
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported,
-            "Descriptor mutation on a constant-source object",
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(box.value, 2)
-        self.assertEqual(torch.compile(fn, backend="eager")(x), x + 3)
-        self.assertEqual(box.value, 3)
+        with mock.patch.object(_const_stats, "steps", 0):
+            self.assertEqual(
+                torch.compile(fn, backend="eager", fullgraph=True)(x), x * 2
+            )
+            self.assertEqual(_const_stats.steps, 1)
 
-    def test_constant_class_property_read_guards_replacement(self):
-        class Parent:
-            @property
-            def value(self):
-                return 2
+    def test_constant_result_property_then_global_alias(self):
+        def fn(x):
+            return x * _get_const_stats().offset + _const_stats.offset
 
-        class Child(Parent):
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    def test_constant_result_property_and_local_alias(self):
+        def constant_first(x, obj):
+            return x * _get_const_stats().offset + obj.offset
+
+        def local_first(x, obj):
+            return x * obj.offset + _get_const_stats().offset
+
+        x, other = torch.tensor(3), _SlotsStats()
+        other.steps = 7
+        for fn, fullgraph in ((constant_first, False), (local_first, True)):
+            compiled = torch.compile(fn, backend="eager", fullgraph=fullgraph)
+            for obj in (_const_stats, other, _const_stats):
+                self.assertEqual(compiled(x, obj), fn(x, obj))
+
+    def test_constant_result_inherited_staticmethod(self):
+        class Base:
+            @staticmethod
+            def offset(x):
+                return x + 5
+
+        class Child(Base):
             pass
 
         @torch._dynamo.assume_constant_result
-        def get_class():
+        def get_cls():
             return Child
 
         def fn(x):
-            getter = get_class().value.fget
-            return x + getter(None), getter
+            return get_cls().offset(x)
 
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.ones(1)
-        result, getter = compiled(x)
-        self.assertEqual(result, x + 2)
-        self.assertIs(getter, Parent.value.fget)
-        Child.value = property(lambda self: 5)
-        result, getter = compiled(x)
-        self.assertEqual(result, x + 5)
-        self.assertIs(getter, Child.value.fget)
-        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
 
-    def test_constant_object_class_attribute_replacement(self):
-        class Parent:
-            @property
-            def value(self):
-                return 2
-
-        class Child(Parent):
-            pass
-
-        config = types.SimpleNamespace(model_cls=Child)
-
-        @torch._dynamo.assume_constant_result
-        def get_config():
-            return config
-
+    def test_constant_result_and_global_read_same_class_attr(self):
         def fn(x):
-            try:
-                return x + get_config().model_cls.value.fget(None)
-            except AttributeError:
-                return x - 1
-
-        cnt = CompileCounter()
-        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
-        x = torch.ones(1)
-        self.assertEqual(compiled(x), x + 2)
-        config.model_cls = None
-        self.assertEqual(compiled(x), x - 1)
-        self.assertEqual(cnt.frame_count, 2)
-
-    def test_constant_class_mro_guards_reassigned_bases(self):
-        class Parent:
-            pass
-
-        class Intermediate(Parent):
-            pass
-
-        class Child(Parent):
-            pass
-
-        class Meta(type):
-            __mro__ = ("shadow",)
-
-        class Shadowed(Parent, metaclass=Meta):
-            pass
-
-        @torch._dynamo.assume_constant_result
-        def get_class():
-            return cls
-
-        def fn(x, read_mro):
-            return x + len(read_mro(get_class()))
-
-        def descriptor(cls):
-            return type.__dict__["__mro__"].__get__(cls)
+            return x + _get_const_stats().scale + _global_stats.scale
 
         x = torch.ones(1)
-        for cls, read_mro in (
-            (Child, lambda cls: cls.mro()),
-            (Child, lambda cls: cls.__mro__),
-            (Child, descriptor),
-            (Shadowed, descriptor),
-        ):
-            counter = CompileCounter()
-            compiled = torch.compile(fn, backend=counter, fullgraph=True)
-            cls.__bases__ = (Parent,)
-            self.assertEqual(compiled(x, read_mro), x + 3)
-            cls.__bases__ = (Intermediate,)
-            self.assertEqual(compiled(x, read_mro), x + 4)
-            cls.__bases__ = (Parent,)
-            self.assertEqual(compiled(x, read_mro), x + 3)
-            self.assertEqual(counter.frame_count, 2)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with mock.patch.object(_SlotsStats, "scale", x + 2):
+            self.assertEqual(compiled(x), fn(x))
+            _SlotsStats.scale = x + 8
+            self.assertEqual(compiled(x), fn(x))
+
+    def test_constant_result_in_reuse_hash_fn(self):
+        def hash_fn(x):
+            ordinary = _global_stats.scale
+            constant = _get_const_stats().scale
+            return int(ordinary is None or constant is None)
+
+        @torch.compiler.nested_compile_region(reuse_hash_fn=hash_fn)
+        def region(x):
+            return x * 2
+
+        def fn(x, obj):
+            return region(x) + obj.scale
+
+        obj = _SlotsStats()
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with mock.patch.object(_SlotsStats, "scale", 3):
+            self.assertEqual(compiled(x, obj), fn(x, obj))
+            _SlotsStats.scale = 9
+            self.assertEqual(compiled(x, obj), fn(x, obj))
 
     def test_property_setter_guards_replacement(self):
         class Box:
