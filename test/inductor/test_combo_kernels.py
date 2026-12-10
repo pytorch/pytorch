@@ -2027,6 +2027,9 @@ class ComboKernelDynamicShapesTests(TestCase):
                     "combo_kernel_max_distance": -1,
                     "combo_kernel_peak_memory_increase_gb": None,
                     "combo_kernel_peak_memory_pct_threshold": None,
+                    # These tests count kernels, and dual_index_dtype_kernels adds an
+                    # int64 version of each kernel with dynamic sizes.
+                    "dual_index_dtype_kernels": False,
                 }
             )
         )

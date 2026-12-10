@@ -1032,6 +1032,8 @@ class ComboKernel(Kernel):
             "optimize_mem": V.graph.is_inference or V.graph.is_backward,
             **self.triton_kernel_cls.inductor_meta_common(),
         }
+        if self.compile_on_first_launch:
+            inductor_meta["compile_on_first_launch"] = True
         if max_persistent_rblock > 0:
             inductor_meta["max_persistent_rblock"] = max_persistent_rblock
         if any(sub.asserts_need_real_inputs for sub in self.sub_kernels):

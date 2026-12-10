@@ -1138,7 +1138,9 @@ class TestInductorDynamic(DynamicShapesTestCase):
             return x * 2 + 1
 
         x = torch.randn(8, 1152, device=device)
-        with config.patch(avoid_32bit_indexing_guards=avoid_guards):
+        with config.patch(
+            avoid_32bit_indexing_guards=avoid_guards, dual_index_dtype_kernels=False
+        ):
             actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
         self.assertEqual(actual, fn(x))
         guards = str(_debug_get_cache_entry_list(fn.__code__)[0].guard_manager)
@@ -1391,11 +1393,11 @@ buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
     del buf0
 """,
             )
@@ -1408,10 +1410,10 @@ buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 """,
             )
 
@@ -1477,10 +1479,10 @@ buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 """,
         )
 
@@ -1571,10 +1573,10 @@ buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 """,
             )
         else:
@@ -1586,10 +1588,10 @@ buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 """,
             )
 
@@ -1661,10 +1663,10 @@ semaphores_cuda_0.zero_()
 workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
+    triton_unk_fused_sum_i32_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_sum_1.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
+    triton_red_fused_sum_i64_1.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 """,
             )
         else:
@@ -1674,16 +1676,117 @@ else:
 buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_sum_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
+    triton_red_fused_sum_i32_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 else:
     semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
     semaphores_cuda_0.zero_()
     workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
+    triton_unk_fused_sum_i64_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
     del semaphores_cuda_0, workspace_0
 """,
             )
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):
+        """The int64 version of a dual kernel is not compiled with the graph's other
+        kernels but by its first launch, so a graph whose sizes stay within int32
+        never compiles it."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        compiled_kernels = []
+        precompile = CachingAutotuner.precompile
+
+        def recording_precompile(self, warm_cache_only=False, *args, **kwargs):
+            if not warm_cache_only:
+                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
+            return precompile(self, warm_cache_only, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        compiled = torch.compile(fn, dynamic=True)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                CachingAutotuner, "precompile", recording_precompile
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
+            self.assertIn("'compile_on_first_launch': True", code)
+            self.assertTrue(any("_i32_" in name for name in compiled_kernels))
+            self.assertFalse(any("_i64_" in name for name in compiled_kernels))
+            # Past the lowered int32 limit: the int64 version is compiled and runs.
+            y = torch.randn(256, 512, device=device)
+            self._assert_dual_launch(compiled, fn, (y,), y.numel())
+            self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+
+    @onlyAccelerator
+    @config.patch(benchmark_fusion=True)
+    def test_dual_index_dtype_benchmark_fusion(self, device):
+        """benchmark_fusion generates the fused kernels to time them; that codegen
+        does not install the int32 guard either."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        def fn(x):
+            y = x.sin() + 1
+            return y.sum(-1), (y * 3).amax(-1)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        generate = SIMDScheduling.generate_kernel_code_from_nodes
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                SIMDScheduling,
+                "generate_kernel_code_from_nodes",
+                autospec=True,
+                side_effect=generate,
+            ) as benchmark_codegen,
+        ):
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            self.assertTrue(benchmark_codegen.called)
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
+    @config.patch(combo_kernels=True, benchmark_combo_kernel=True)
+    def test_dual_index_dtype_benchmark_combo_kernel(self, device):
+        """benchmark_combo_kernel generates combo kernels to time them; that codegen
+        does not install the int32 guard either."""
+        from torch._inductor.codegen.triton import TritonScheduling
+
+        def fn(a, b, c):
+            return a * 2, b + 1, c.sin()
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        benchmark = TritonScheduling.benchmark_combo_kernel
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            unittest.mock.patch.object(
+                TritonScheduling,
+                "benchmark_combo_kernel",
+                autospec=True,
+                side_effect=benchmark,
+            ) as benchmark_combo,
+        ):
+            shapes = [(100, 64), (70, 48), (30, 80)]
+            args = [torch.randn(shape, device=device) for shape in shapes]
+            self.assertEqual(compiled(*args), fn(*args))
+            self.assertTrue(benchmark_combo.called)
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
 
     @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
@@ -1882,29 +1985,29 @@ buf6 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 6*s31*s46)  # alias
 buf7 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 7*s31*s46)  # alias
 buf8 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 8*s31*s46)  # alias
 if s31*s46 <= 65536:
-    triton_for_fused_0_xnumel_0 = s31*s46
-    triton_for_fused_0_xnumel_1 = s31*s46
-    triton_for_fused_0_xnumel_2 = s31*s46
-    triton_for_fused_0_xnumel_3 = s31*s46
-    triton_for_fused_0_xnumel_4 = s31*s46
-    triton_for_fused_0_xnumel_5 = s31*s46
-    triton_for_fused_0_xnumel_6 = s31*s46
-    triton_for_fused_0_xnumel_7 = s31*s46
-    triton_for_fused_0_xnumel_8 = s31*s46
+    triton_for_fused_i32_0_xnumel_0 = s31*s46
+    triton_for_fused_i32_0_xnumel_1 = s31*s46
+    triton_for_fused_i32_0_xnumel_2 = s31*s46
+    triton_for_fused_i32_0_xnumel_3 = s31*s46
+    triton_for_fused_i32_0_xnumel_4 = s31*s46
+    triton_for_fused_i32_0_xnumel_5 = s31*s46
+    triton_for_fused_i32_0_xnumel_6 = s31*s46
+    triton_for_fused_i32_0_xnumel_7 = s31*s46
+    triton_for_fused_i32_0_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_0_xnumel_0, triton_for_fused_0_xnumel_1, triton_for_fused_0_xnumel_2, triton_for_fused_0_xnumel_3, triton_for_fused_0_xnumel_4, triton_for_fused_0_xnumel_5, triton_for_fused_0_xnumel_6, triton_for_fused_0_xnumel_7, triton_for_fused_0_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i32_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i32_0_xnumel_0, triton_for_fused_i32_0_xnumel_1, triton_for_fused_i32_0_xnumel_2, triton_for_fused_i32_0_xnumel_3, triton_for_fused_i32_0_xnumel_4, triton_for_fused_i32_0_xnumel_5, triton_for_fused_i32_0_xnumel_6, triton_for_fused_i32_0_xnumel_7, triton_for_fused_i32_0_xnumel_8, stream=raw_stream0)
 else:
-    triton_for_fused_1_xnumel_0 = s31*s46
-    triton_for_fused_1_xnumel_1 = s31*s46
-    triton_for_fused_1_xnumel_2 = s31*s46
-    triton_for_fused_1_xnumel_3 = s31*s46
-    triton_for_fused_1_xnumel_4 = s31*s46
-    triton_for_fused_1_xnumel_5 = s31*s46
-    triton_for_fused_1_xnumel_6 = s31*s46
-    triton_for_fused_1_xnumel_7 = s31*s46
-    triton_for_fused_1_xnumel_8 = s31*s46
+    triton_for_fused_i64_1_xnumel_0 = s31*s46
+    triton_for_fused_i64_1_xnumel_1 = s31*s46
+    triton_for_fused_i64_1_xnumel_2 = s31*s46
+    triton_for_fused_i64_1_xnumel_3 = s31*s46
+    triton_for_fused_i64_1_xnumel_4 = s31*s46
+    triton_for_fused_i64_1_xnumel_5 = s31*s46
+    triton_for_fused_i64_1_xnumel_6 = s31*s46
+    triton_for_fused_i64_1_xnumel_7 = s31*s46
+    triton_for_fused_i64_1_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_1_xnumel_0, triton_for_fused_1_xnumel_1, triton_for_fused_1_xnumel_2, triton_for_fused_1_xnumel_3, triton_for_fused_1_xnumel_4, triton_for_fused_1_xnumel_5, triton_for_fused_1_xnumel_6, triton_for_fused_1_xnumel_7, triton_for_fused_1_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i64_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i64_1_xnumel_0, triton_for_fused_i64_1_xnumel_1, triton_for_fused_i64_1_xnumel_2, triton_for_fused_i64_1_xnumel_3, triton_for_fused_i64_1_xnumel_4, triton_for_fused_i64_1_xnumel_5, triton_for_fused_i64_1_xnumel_6, triton_for_fused_i64_1_xnumel_7, triton_for_fused_i64_1_xnumel_8, stream=raw_stream0)
 """,
             )
         elif not split:
@@ -1921,29 +2024,29 @@ buf6 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
 buf7 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
 buf8 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
 if s31*s46 <= 65536:
-    triton_for_fused_0_xnumel_0 = s31*s46
-    triton_for_fused_0_xnumel_1 = s31*s46
-    triton_for_fused_0_xnumel_2 = s31*s46
-    triton_for_fused_0_xnumel_3 = s31*s46
-    triton_for_fused_0_xnumel_4 = s31*s46
-    triton_for_fused_0_xnumel_5 = s31*s46
-    triton_for_fused_0_xnumel_6 = s31*s46
-    triton_for_fused_0_xnumel_7 = s31*s46
-    triton_for_fused_0_xnumel_8 = s31*s46
+    triton_for_fused_i32_0_xnumel_0 = s31*s46
+    triton_for_fused_i32_0_xnumel_1 = s31*s46
+    triton_for_fused_i32_0_xnumel_2 = s31*s46
+    triton_for_fused_i32_0_xnumel_3 = s31*s46
+    triton_for_fused_i32_0_xnumel_4 = s31*s46
+    triton_for_fused_i32_0_xnumel_5 = s31*s46
+    triton_for_fused_i32_0_xnumel_6 = s31*s46
+    triton_for_fused_i32_0_xnumel_7 = s31*s46
+    triton_for_fused_i32_0_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_0_xnumel_0, triton_for_fused_0_xnumel_1, triton_for_fused_0_xnumel_2, triton_for_fused_0_xnumel_3, triton_for_fused_0_xnumel_4, triton_for_fused_0_xnumel_5, triton_for_fused_0_xnumel_6, triton_for_fused_0_xnumel_7, triton_for_fused_0_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i32_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i32_0_xnumel_0, triton_for_fused_i32_0_xnumel_1, triton_for_fused_i32_0_xnumel_2, triton_for_fused_i32_0_xnumel_3, triton_for_fused_i32_0_xnumel_4, triton_for_fused_i32_0_xnumel_5, triton_for_fused_i32_0_xnumel_6, triton_for_fused_i32_0_xnumel_7, triton_for_fused_i32_0_xnumel_8, stream=raw_stream0)
 else:
-    triton_for_fused_1_xnumel_0 = s31*s46
-    triton_for_fused_1_xnumel_1 = s31*s46
-    triton_for_fused_1_xnumel_2 = s31*s46
-    triton_for_fused_1_xnumel_3 = s31*s46
-    triton_for_fused_1_xnumel_4 = s31*s46
-    triton_for_fused_1_xnumel_5 = s31*s46
-    triton_for_fused_1_xnumel_6 = s31*s46
-    triton_for_fused_1_xnumel_7 = s31*s46
-    triton_for_fused_1_xnumel_8 = s31*s46
+    triton_for_fused_i64_1_xnumel_0 = s31*s46
+    triton_for_fused_i64_1_xnumel_1 = s31*s46
+    triton_for_fused_i64_1_xnumel_2 = s31*s46
+    triton_for_fused_i64_1_xnumel_3 = s31*s46
+    triton_for_fused_i64_1_xnumel_4 = s31*s46
+    triton_for_fused_i64_1_xnumel_5 = s31*s46
+    triton_for_fused_i64_1_xnumel_6 = s31*s46
+    triton_for_fused_i64_1_xnumel_7 = s31*s46
+    triton_for_fused_i64_1_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_1_xnumel_0, triton_for_fused_1_xnumel_1, triton_for_fused_1_xnumel_2, triton_for_fused_1_xnumel_3, triton_for_fused_1_xnumel_4, triton_for_fused_1_xnumel_5, triton_for_fused_1_xnumel_6, triton_for_fused_1_xnumel_7, triton_for_fused_1_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i64_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i64_1_xnumel_0, triton_for_fused_i64_1_xnumel_1, triton_for_fused_i64_1_xnumel_2, triton_for_fused_i64_1_xnumel_3, triton_for_fused_i64_1_xnumel_4, triton_for_fused_i64_1_xnumel_5, triton_for_fused_i64_1_xnumel_6, triton_for_fused_i64_1_xnumel_7, triton_for_fused_i64_1_xnumel_8, stream=raw_stream0)
 """,
             )
 
@@ -1971,6 +2074,8 @@ else:
                 self._assert_dual_launch(compiled, fn, inputs(scale), 640 * scale)
         self.assertEqual(counter.frame_count, 1)
         self.assertIn("ComboKernelGrid", code)
+        # The int64 version is compiled on its first launch, as for other kernels.
+        self.assertEqual(code.count("'compile_on_first_launch': True"), 1)
         (entry,) = _debug_get_cache_entry_list(fn.__code__)
         self.assertNotIn("2147483647", str(entry.guard_manager))
         # The size check covers every sub-kernel's sizes.
@@ -1981,17 +2086,17 @@ buf0 = empty_strided_cuda((s97, s98), (s98, 1), torch.float32)
 buf1 = empty_strided_cuda((s52, s20), (s20, 1), torch.float32)
 buf2 = empty_strided_cuda((s21, s79), (s79, 1), torch.float32)
 if s20*s52 <= 65536 and s21*s79 <= 65536 and s97*s98 <= 65536:
-    triton_poi_fused_0_xnumel_0 = s97*s98
-    triton_poi_fused_0_xnumel_1 = s20*s52
-    triton_poi_fused_0_xnumel_2 = s21*s79
+    triton_poi_fused_i32_0_xnumel_0 = s97*s98
+    triton_poi_fused_i32_0_xnumel_1 = s20*s52
+    triton_poi_fused_i32_0_xnumel_2 = s21*s79
     raw_stream0 = get_raw_stream(0)
-    triton_poi_fused_0.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_0_xnumel_0, triton_poi_fused_0_xnumel_1, triton_poi_fused_0_xnumel_2, stream=raw_stream0)
+    triton_poi_fused_i32_0.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_i32_0_xnumel_0, triton_poi_fused_i32_0_xnumel_1, triton_poi_fused_i32_0_xnumel_2, stream=raw_stream0)
 else:
-    triton_poi_fused_1_xnumel_0 = s97*s98
-    triton_poi_fused_1_xnumel_1 = s20*s52
-    triton_poi_fused_1_xnumel_2 = s21*s79
+    triton_poi_fused_i64_1_xnumel_0 = s97*s98
+    triton_poi_fused_i64_1_xnumel_1 = s20*s52
+    triton_poi_fused_i64_1_xnumel_2 = s21*s79
     raw_stream0 = get_raw_stream(0)
-    triton_poi_fused_1.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_1_xnumel_0, triton_poi_fused_1_xnumel_1, triton_poi_fused_1_xnumel_2, stream=raw_stream0)
+    triton_poi_fused_i64_1.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_i64_1_xnumel_0, triton_poi_fused_i64_1_xnumel_1, triton_poi_fused_i64_1_xnumel_2, stream=raw_stream0)
 """,
         )
 
@@ -2093,12 +2198,12 @@ buf7 = empty_strided_cuda((s52, ), (1, ), torch.float32)
 buf6 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
 if 16*s52 <= 65536 and 16*s97 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_0.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_per_fused_i32_0.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
 else:
     buf0 = empty_strided_cuda((s97, 16), (16, 1), torch.float32)
     buf4 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_1.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_red_fused_i64_1.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
     del buf0, buf4
 """,
             )
@@ -2114,10 +2219,10 @@ buf7 = empty_strided_cuda((s52, ), (1, ), torch.float32)
 buf6 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
 if 16*s52 <= 65536 and 16*s97 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_0.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_red_fused_i32_0.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_1.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_per_fused_i64_1.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
 """,
             )
 
@@ -2207,10 +2312,10 @@ semaphores_cuda_0.zero_()
 workspace_0 = empty_strided_cuda((256*s97, ), (1, ), torch.uint8)
 if s97*s98 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_1.run(arg0_1, buf0, s98, semaphores_cuda_0, workspace_0, s97, s98, stream=raw_stream0)
+    triton_unk_fused_i32_1.run(arg0_1, buf0, s98, semaphores_cuda_0, workspace_0, s97, s98, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_2.run(arg0_1, buf0, s98, s97, s98, stream=raw_stream0)
+    triton_red_fused_i64_2.run(arg0_1, buf0, s98, s97, s98, stream=raw_stream0)
 """,
         )
 
