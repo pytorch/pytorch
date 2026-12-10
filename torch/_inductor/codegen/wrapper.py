@@ -3656,6 +3656,11 @@ class PythonWrapperCodegen(CodeGen):
     def generate_fallback_kernel(self, node: ir.FallbackKernel) -> None:
         # Check if this op has a custom codegen implementation
         op_name = node.python_kernel_name
+        if op_name == "torch.ops.inductor._sorted_segment_sum.default":
+            # Cached wrappers must register the op even in a fresh process.
+            self.add_import_once(
+                "import torch._inductor.runtime.sorted_segmented_scatter"
+            )
         if op_name is not None and op_name in CUSTOM_EXTERN_KERNEL_CODEGEN:
             custom_codegen = CUSTOM_EXTERN_KERNEL_CODEGEN[op_name].python
             if custom_codegen is not None:

@@ -1051,4 +1051,119 @@ def _get_tensor_meta(node: fx.Node) -> dict[str, Any] | None:
     }
 
 
-__all__ = ["partitioned_scatter_optimization_pass"]
+def _sorted_row_candidate(node: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
+    if node.target is _INDEX_ADD_TARGET:
+        if (
+            len(node.args) != 4
+            or node.args[1] != 0
+            or node.kwargs.get("alpha", 1) != 1
+        ):
+            return None
+        base, _, index, rows = node.args
+    elif node.target is aten.index_put.default:
+        if node.meta.get("original_aten") is not _INDEX_ADD_TARGET:
+            return None
+        if len(node.args) not in (3, 4):
+            return None
+        accumulate = node.args[3] if len(node.args) == 4 else node.kwargs.get("accumulate")
+        if accumulate is not True:
+            return None
+        base, indices, rows = node.args[:3]
+        if not isinstance(indices, (list, tuple)) or len(indices) != 1:
+            return None
+        (index,) = indices
+    else:
+        return None
+
+    if not isinstance(base, fx.Node) or not isinstance(index, fx.Node):
+        return None
+    if not isinstance(rows, fx.Node):
+        return None
+    base_val, idx_val, row_val = (n.meta.get("val") for n in (base, index, rows))
+    if not all(isinstance(t, torch.Tensor) for t in (base_val, idx_val, row_val)):
+        return None
+    if (
+        base_val.device.type != "cuda"
+        or idx_val.device != base_val.device
+        or row_val.device != base_val.device
+        or base_val.dtype not in (torch.bfloat16, torch.float32)
+        or row_val.dtype != base_val.dtype
+        or idx_val.dtype not in (torch.int32, torch.int64)
+        or base_val.ndim != 2
+        or idx_val.ndim != 1
+        or row_val.ndim != 2
+        or not base_val.is_contiguous()
+    ):
+        return None
+    width = base_val.shape[1]
+    if not any(statically_known_true(sym_eq(width, d)) for d in (128, 256)):
+        return None
+    if not statically_known_true(sym_eq(width, row_val.shape[1])):
+        return None
+    if not statically_known_true(sym_eq(idx_val.shape[0], row_val.shape[0])):
+        return None
+
+    # The hint selects a candidate, but never specializes runtime shapes.
+    updates = optimization_hint(idx_val.shape[0], fallback=0)
+    destinations = optimization_hint(base_val.shape[0], fallback=0)
+    if (
+        destinations <= 0
+        or updates < config.sorted_segmented_scatter_min_index_size
+        or updates / destinations < config.sorted_segmented_scatter_min_contention_ratio
+    ):
+        return None
+    return base, index, rows
+
+
+def sorted_segmented_scatter_optimization_pass(graph: fx.Graph) -> fx.Graph:
+    if (
+        not config.sorted_segmented_scatter_enabled
+        or config.cpp_wrapper
+        or config.fx_wrapper
+        or torch.version.hip is not None
+        or torch.are_deterministic_algorithms_enabled()
+    ):
+        return graph
+    from torch.utils._triton import has_triton_package
+
+    if not has_triton_package():
+        return graph
+    patterns = PatternMatcherPass(pass_name="sorted_segmented_scatter_optimization")
+
+    def eligible(match: Match) -> bool:
+        return _sorted_row_candidate(match.output_node()) is not None
+
+    def replace(match: Match, *_args) -> None:
+        candidate = _sorted_row_candidate(match.output_node())
+        if candidate is None:
+            raise AssertionError("expected a sorted row-scatter candidate")
+        from torch._inductor.runtime.sorted_segmented_scatter import sorted_segment_sum
+
+        # The decomposed index_put accepts negative indices; index_add does not.
+        wrap_negative = match.output_node().target is aten.index_put.default
+
+        def repl(base, index, rows):
+            partial = sorted_segment_sum(rows, index, base.shape[0], wrap_negative)
+            return (base.float() + partial).to(base.dtype)
+
+        match.replace_by_example(repl, list(candidate))
+        counters["inductor"]["sorted_segmented_scatter_applied"] += 1
+
+    for pattern in (
+        CallFunction(_INDEX_ADD_TARGET, Arg(), Ignored(), Arg(), Arg()),
+        CallFunction(aten.index_put.default, Arg(), Arg(), Arg(), True),
+        CallFunction(aten.index_put.default, Arg(), Arg(), Arg(), accumulate=True),
+    ):
+        register_graph_pattern(pattern, extra_check=eligible, pass_dict=patterns)(
+            replace
+        )
+    if patterns.apply(graph):
+        stable_topological_sort(graph)
+        graph.lint()
+    return graph
+
+
+__all__ = [
+    "partitioned_scatter_optimization_pass",
+    "sorted_segmented_scatter_optimization_pass",
+]

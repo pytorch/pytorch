@@ -1570,6 +1570,15 @@ partitioned_scatter_enabled = (
     == "1"
 )
 
+# Diagnostic CUDA row-scatter rewrite. Keep off until representative A/B
+# results justify changing FP32/BF16 summation order and losing scatter fusion.
+sorted_segmented_scatter_enabled = (
+    os.environ.get("TORCHINDUCTOR_SORTED_SEGMENTED_SCATTER", "0") == "1"
+)
+sorted_segmented_scatter_min_index_size: int = 1_000_000
+# Shape-based proxy for contention, not a bound on duplicates in any one row.
+sorted_segmented_scatter_min_contention_ratio: float = 1.5
+
 # Power-of-2 bounds for num_partitions (bitwise AND partition assignment requires pow2).
 # Capped at 64: contention relief saturates before that while the expanded buffer keeps
 # growing, and P=128 measured slower than P=64 at every contention level on MI308X.

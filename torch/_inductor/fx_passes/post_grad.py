@@ -100,7 +100,10 @@ from .ddp_fusion import fuse_ddp_communication
 from .group_batch_fusion import group_batch_fusion_passes, POST_GRAD_FUSIONS
 from .micro_pipeline_tp import micro_pipeline_tp_pass
 from .pre_grad import is_same_dict, save_inductor_dict
-from .reduced_atomic_contention import partitioned_scatter_optimization_pass
+from .reduced_atomic_contention import (
+    partitioned_scatter_optimization_pass,
+    sorted_segmented_scatter_optimization_pass,
+)
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
@@ -464,6 +467,10 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             GraphTransformObserver(gm, f"pass_pattern_{i}").apply_graph_pass(
                 patterns.apply
             )
+        if config.sorted_segmented_scatter_enabled:
+            GraphTransformObserver(
+                gm, "sorted_segmented_scatter_optimization"
+            ).apply_graph_pass(sorted_segmented_scatter_optimization_pass)
         if config.partitioned_scatter_enabled:
             GraphTransformObserver(
                 gm, "partitioned_scatter_optimization"

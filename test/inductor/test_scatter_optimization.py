@@ -1507,6 +1507,87 @@ class TestPartitionedScatterOpt(TestCase):
         config.partitioned_scatter_enabled = True
 
 
+@unittest.skipUnless(
+    HAS_GPU and GPU_TYPE == "cuda" and not torch.version.hip, "requires NVIDIA CUDA"
+)
+class TestSortedSegmentedRowScatter(TestCase):
+    @config.patch(
+        sorted_segmented_scatter_enabled=True,
+        sorted_segmented_scatter_min_index_size=1,
+        partitioned_scatter_enabled=False,
+    )
+    def test_compiled_index_add_uses_sorted_kernel(self):
+        def fn(base, index, grads):
+            return torch.index_add(base, 0, index, grads)
+
+        base = torch.ones(64, 128, device="cuda", dtype=torch.bfloat16)
+        grads = torch.ones(513, 256, device="cuda", dtype=base.dtype)[:, ::2]
+        index = torch.zeros(513, device="cuda", dtype=torch.int64)
+        index[-33:] = torch.arange(33, device="cuda") + 1
+        expected = torch.index_add(base.double(), 0, index, grads.double()).to(base.dtype)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), base, index, grads
+        )
+        self.assertEqual(actual, expected)
+        self.assertIn("torch.ops.inductor._sorted_segment_sum", "\n".join(code))
+        self.assertIn(
+            "import torch._inductor.runtime.sorted_segmented_scatter", "\n".join(code)
+        )
+
+    @config.patch(
+        sorted_segmented_scatter_enabled=True,
+        sorted_segmented_scatter_min_index_size=1,
+        partitioned_scatter_enabled=False,
+    )
+    def test_compiled_gather_backward_uses_sorted_kernel(self):
+        def gather(table, index):
+            return torch.index_select(table, 0, index)
+
+        table = torch.ones(37, 256, device="cuda", requires_grad=True)
+        index = torch.arange(513, device="cuda") % 19
+        tangent = torch.ones(513, 256, device="cuda")
+        compiled = torch.compile(gather, fullgraph=True)
+
+        def backward():
+            return torch.autograd.grad(compiled(table, index), table, tangent)[0]
+
+        expected = torch.zeros_like(table).index_add_(0, index, tangent)
+        actual, code = run_and_get_code(backward)
+        self.assertEqual(actual, expected)
+        self.assertIn("torch.ops.inductor._sorted_segment_sum", "\n".join(code))
+
+    def test_declines_ineligible_scatter(self):
+        def index_add(base, index, grads):
+            return torch.index_add(base, 0, index, grads)
+
+        def index_put(base, index, grads):
+            return torch.index_put(base, (index,), grads, accumulate=True)
+
+        for fn, width, flag, ratio in (
+            (index_add, 128, False, 1.5),
+            (index_add, 64, True, 1.5),
+            (index_add, 128, True, 32.0),
+            (index_put, 128, True, 1.5),
+        ):
+            with (
+                self.subTest(fn=fn.__name__, width=width, flag=flag, ratio=ratio),
+                config.patch(
+                    sorted_segmented_scatter_enabled=flag,
+                    sorted_segmented_scatter_min_index_size=1,
+                    sorted_segmented_scatter_min_contention_ratio=ratio,
+                    partitioned_scatter_enabled=False,
+                ),
+            ):
+                base = torch.zeros(64, width, device="cuda")
+                index = torch.arange(256, device="cuda") % 17
+                grads = torch.ones(256, width, device="cuda")
+                actual, code = run_and_get_code(
+                    torch.compile(fn, fullgraph=True), base, index, grads
+                )
+                self.assertEqual(actual, fn(base, index, grads))
+                self.assertNotIn("torch.ops.inductor._sorted_segment_sum", "\n".join(code))
+
+
 if HAS_GPU:
     torch.set_default_device(GPU_TYPE)
 
