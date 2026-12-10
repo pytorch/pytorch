@@ -161,6 +161,8 @@ class WorkXCCL : public c10d::Work {
   void waitFor(const std::vector<c10::intrusive_ptr<WorkXCCL>>& works);
 
  protected:
+  // Records the start event and opens an "xccl:<coll_name>" profiler event.
+  // `inputs` supply its shapes; empty falls back to the retained inputs.
   void recordStart(
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});

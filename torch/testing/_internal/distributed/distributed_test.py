@@ -239,30 +239,38 @@ def get_profiling_event(event_name, profiler, dedup_gpu_user_annotation=False):
 def _unwrapped_backend(pg, device):
     # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps the real backend.
     backend = pg._get_backend(device)
-    wrapper = getattr(dist.distributed_c10d, "_ProcessGroupWrapper", None)
-    while wrapper is not None and isinstance(backend, wrapper):
+    while dist.is_gloo_available() and isinstance(
+        backend, dist.distributed_c10d._ProcessGroupWrapper
+    ):
         backend = backend.wrapped_pg
     return backend
 
 
-def _default_pg_is_nccl_legacy():
-    if not dist.distributed_c10d._NCCL_LEGACY_AVAILABLE:
+def _default_pg_backend_isinstance(device, backend_class):
+    if backend_class is None:
         return False
     pg = dist.distributed_c10d._get_default_group()
-    return isinstance(
-        _unwrapped_backend(pg, torch.device("cuda")),
-        dist.distributed_c10d.ProcessGroupNCCL,
-    )
+    try:
+        backend = _unwrapped_backend(pg, torch.device(device))
+    except RuntimeError:
+        # The default group has no backend for this device.
+        return False
+    return isinstance(backend, backend_class)
+
+
+def _default_pg_is_nccl_legacy():
+    c10d = dist.distributed_c10d
+    if not c10d._NCCL_LEGACY_AVAILABLE:
+        return False
+    return _default_pg_backend_isinstance("cuda", c10d.ProcessGroupNCCL)
 
 
 def _default_pg_is_xccl_legacy():
-    if dist.get_backend() != "xccl":
+    c10d = dist.distributed_c10d
+    pg_xccl = getattr(c10d, "ProcessGroupXCCL", None)
+    if pg_xccl is None or pg_xccl is getattr(c10d, "ProcessGroupXCCL2", None):
         return False
-    pg_xccl2 = getattr(dist.distributed_c10d, "ProcessGroupXCCL2", None)
-    if pg_xccl2 is None:
-        return True
-    pg = dist.distributed_c10d._get_default_group()
-    return not isinstance(_unwrapped_backend(pg, torch.device("xpu")), pg_xccl2)
+    return _default_pg_backend_isinstance("xpu", pg_xccl)
 
 
 def _profiler_uses_legacy_comm_meta():
@@ -762,7 +770,7 @@ class DistributedTest:
                 self.assertGreaterEqual(args.get("In msg nelems", -1), 0)
                 self.assertGreaterEqual(args.get("Out msg nelems", -1), 0)
                 self.assertGreaterEqual(args.get("Group size", -1), 0)
-                # nccl2 does not report the PG description or global ranks.
+                # nccl2 and xccl2 do not report the PG description or global ranks.
                 if not is_legacy:
                     continue
                 self.assertEqual(args["Process Group Description"], "default_pg")
@@ -7326,10 +7334,13 @@ class DistributedTest:
             # additionally check the specific collectives in this test case
             allreduce = nccl_meta["allreduce" if is_legacy else "all_reduce"]
             self.assertEqual(len(allreduce), 2)
-            # nccl2 and xccl2 skip the wait record if the work already completed,
-            # so anything from none to one per collective is valid.
+            # nccl2 and xccl2 skip the wait record if the work already completed.
+            # On CUDA both allreduces have, so at most one record appears; a
+            # slower device can leave each pending and record one per collective.
             if is_legacy:
                 self.assertEqual(len(nccl_meta["wait"]), 1)
+            elif device_type == "cuda":
+                self.assertLessEqual(len(nccl_meta["wait"]), 1)
             else:
                 self.assertLessEqual(len(nccl_meta["wait"]), len(allreduce))
 
