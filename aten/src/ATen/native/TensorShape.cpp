@@ -1584,7 +1584,14 @@ Tensor& narrow_copy_dense_cpu_out(
   // resize output
   auto output_sizes = self_sizes.vec();
   output_sizes[dim] = length;
+  // The copy below is a series of raw memcpys, so the output must not alias
+  // the input or itself; otherwise later blocks read already-overwritten data.
+  // Check before resizing so that a rejected output is left untouched, and
+  // again afterwards since resizing an empty output can make it alias self.
+  at::assert_no_internal_overlap(output);
+  at::assert_no_overlap(output, self);
   at::native::resize_(output, output_sizes);
+  at::assert_no_overlap(output, self);
 
   // NOLINTNEXTLINE(bugprone-narrowing-conversions,cppcoreguidelines-narrowing-conversions)
   const int64_t unit = c10::size_from_dim_(dim + 1, self_sizes);
