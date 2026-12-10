@@ -1407,12 +1407,16 @@ class FakeTensorConverter:
                         )
                     source = symbolic_context.tensor_source
 
-        # Converting a tensor to meta must not run a subclass's
-        # __torch_function__: the converter reads attributes and property
-        # getters such as `_base`, `is_quantized`, `is_mkldnn`, `requires_grad`
-        # and `is_leaf`, and an override that runs ops would otherwise run them
-        # on real tensors while a FakeTensorMode is active (gh-205666).
-        # TorchFunctionModes are still dispatched; only subclass dispatch is off.
+        # Converting a real tensor to a fake must not run a subclass's
+        # __torch_function__ (gh-205666): the conversion reads metadata such as
+        # `_base` and property getters (`is_quantized`, `is_mkldnn`,
+        # `requires_grad`, `is_leaf`), and an override that runs ops would
+        # otherwise run them on real tensors while a FakeTensorMode is active.
+        # The guard also covers the meta conversion and metadata propagation,
+        # so user hooks invoked there (__tensor_flatten__ and
+        # __tensor_unflatten__ of traceable wrapper subclasses) see
+        # torch._C._is_torch_function_enabled() return False. TorchFunctionModes
+        # are still dispatched; only subclass dispatch is off.
         with torch._C.DisableTorchFunctionSubclass():
             # A memo hit preserves the existing fake, including its constant status.
             maybe_memo = self._get_memo(t)
