@@ -949,6 +949,10 @@ class TestMaxAutotuneBlackwell(TestCase):
         kernel = SimpleNamespace(
             _host_tma_non_materializable=OrderedSet(),
             _is_host_tma_materializable=TritonKernel._is_host_tma_materializable,
+            host_side_tma_enabled=True,
+            # A non-template kernel can't read dims at launch.
+            _host_tma_dynamic_dims_need_launch_args=False,
+            _host_tma_launch_dims=lambda indexing: None,
         )
 
         def materializable(shape, can_lift):
