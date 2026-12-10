@@ -579,6 +579,7 @@ def _wrap_sync_node(
                 user.op == "call_function"
                 and user.target is torch.ops.aten.copy_.default
                 and user.args[0] is dep
+                and dep.op == "placeholder"
                 and dep in partition_scoped_deps
             ):
                 # AOT functionalization leaves keep_input_mutations epilogue
@@ -774,6 +775,52 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     stream_sync_deps: dict[int | None, list[Node]] = {}
     visited: set[Node] = set()
     found_sync = False
+    # Maps a value to later versions of it: the passthroughs that replaced it
+    # at later syncs, or after a lookup, its versions that still had consumers.
+    # The forward deps were collected before any wrapping, but an earlier sync
+    # rewires their consumers to its passthrough, so a later sync has to thread
+    # that passthrough to stay ordered before the consumers. A value can have
+    # several: a partition-scoped wait_event rewrite leaves some consumers on
+    # the original, and a later sync then threads both versions.
+    successors: dict[Node, list[Node]] = {}
+
+    def _record_replacements(replacements: dict[Node, Node]) -> None:
+        _update_event_passthroughs(event_to_passthrough, replacements)
+        for dep, passthrough in replacements.items():
+            successors.setdefault(dep, []).append(passthrough)
+
+    def _live_versions(dep: Node) -> list[Node]:
+        """Later versions of dep that still have consumers after this point.
+
+        Also replaces dep's entry with them.
+        """
+        live: list[Node] = []
+        seen: set[Node] = set()
+        pending = list(successors.get(dep, ()))
+        while pending:
+            version = pending.pop()
+            if version in seen:
+                continue
+            seen.add(version)
+            pending.extend(successors.get(version, ()))
+            if any(user not in visited for user in version.users):
+                live.append(version)
+        # A version without consumers is never threaded again, so later
+        # lookups can start from the live ones.
+        if dep in successors:
+            successors[dep] = live
+        return live
+
+    def _forward_deps(
+        deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
+    ) -> list[Node]:
+        # Keep the original too: consumers the earlier sync didn't rewire
+        # still use it.
+        deps: list[Node] = []
+        for dep in deps_by_sync.get(sync_node, ()):
+            deps.append(dep)
+            deps.extend(_live_versions(dep))
+        return deps
 
     # Walk the node linked-list manually so we can mutate the graph
     # (wrapping sync nodes inserts/erases nodes) without losing our place.
@@ -795,7 +842,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         stream_to_nodes, stream_sync_deps, bwd=is_bwd_node(node)
                     )
                     existing_deps = set(all_stream_deps)
-                    for dep in full_barrier_forward_deps.get(node, ()):
+                    for dep in _forward_deps(full_barrier_forward_deps, node):
                         if dep not in existing_deps:
                             all_stream_deps.append(dep)
                             existing_deps.add(dep)
@@ -804,7 +851,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         ctrl_node_sync, replacements = _wrap_sync_node(
                             gm, node, all_stream_deps, visited
                         )
-                        _update_event_passthroughs(event_to_passthrough, replacements)
+                        _record_replacements(replacements)
                         passthrough_sync = list(replacements.values())
                     else:
                         ctrl_node_sync = None
@@ -849,7 +896,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     # forward ordering constraint (waiting-stream work must
                     # come after wait_stream).
                     existing_deps = set(deps_before_sync)
-                    for dep in stream_sync_forward_deps.get(node, ()):
+                    for dep in _forward_deps(stream_sync_forward_deps, node):
                         if dep not in existing_deps:
                             deps_before_sync.append(dep)
                             existing_deps.add(dep)
@@ -858,7 +905,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         ctrl_node_ws, replacements = _wrap_sync_node(
                             gm, node, deps_before_sync, visited
                         )
-                        _update_event_passthroughs(event_to_passthrough, replacements)
+                        _record_replacements(replacements)
                         passthrough_ws = list(replacements.values())
                     else:
                         ctrl_node_ws = None
@@ -902,13 +949,13 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     )
                     deps_before_sync = [
                         *all_stream_deps,
-                        *full_barrier_forward_deps.get(node, ()),
+                        *_forward_deps(full_barrier_forward_deps, node),
                     ]
                 else:
                     sync_stream = node.args[1]  # type: ignore[assignment]
                     deps_before_sync = list(stream_to_nodes.get(sync_stream, ()))
                     partition_scoped_deps = (
-                        list(stream_sync_forward_deps.get(node, ()))
+                        _forward_deps(stream_sync_forward_deps, node)
                         if node.target is torch.ops.streams.wait_event.default
                         and event_index not in event_to_anchor
                         else []
@@ -982,7 +1029,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         else None,
                     )
                     # Keep recorded event data on its latest SSA version.
-                    _update_event_passthroughs(event_to_passthrough, replacements)
+                    _record_replacements(replacements)
                     passthrough = list(replacements.values())
                 else:
                     ctrl_node = None
