@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
 #include <c10/util/flat_hash_map.h>
 #include <c10/util/hash.h>
 #include <nccl.h>
@@ -374,6 +375,11 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
         break;
       }
       if (comm_state_ != CommState::NORMAL) {
+        // For a registration that failed under the caching allocator's lock.
+        runPendingAbortHooks();
+        if (shutdown_ || registration_abort_requested_) {
+          continue;
+        }
         handleWatchdogFailure(
             comm_state_ == CommState::TIMEOUT
                 ? "timeout - timeout watchdog detected operation timeout"
@@ -384,12 +390,22 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
       // healthy.
       if (comm_state_ == CommState::NORMAL) {
         ncclResult_t asyncErr{};
-        NCCL_CHECK(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->commGetAsyncError(nccl_comm_, &asyncErr),
-            "failed to get async error");
+        {
+          // Registration polls its own deadline and may abort the communicator.
+          std::unique_lock lock(memory_registration_mutex_, std::try_to_lock);
+          if (!lock.owns_lock() || nccl_comm_ == nullptr) {
+            continue;
+          }
+          NCCL_CHECK(
+              nccl_api_,
+              nccl_comm_,
+              nccl_api_->commGetAsyncError(nccl_comm_, &asyncErr),
+              "failed to get async error");
+        }
         if (asyncErr != ncclSuccess && asyncErr != ncclInProgress) {
+          if (shutdown_ || registration_abort_requested_) {
+            continue;
+          }
           comm_state_ = CommState::ERROR;
           // Detected here rather than through the work queue, so this needs its
           // own notification; see checkWorkQueue() for why detection and not
@@ -451,6 +467,8 @@ void ProcessGroupNCCL::checkAndAbortIfTimedOutOrError() {
       TORCH_CHECK(false, "NCCL operation timed out");
     }
   } else if (comm_state_ == CommState::ERROR) {
+    // Without a watchdog, the hooks of a failed registration run here.
+    runPendingAbortHooks();
     // CleanUpOnly may have already removed the communicator on the watchdog
     // thread, so a later collective cannot query the original NCCL error.
     TORCH_CHECK(
@@ -693,6 +711,7 @@ void ProcessGroupNCCL::abortCommAndDetachMemory(
     std::chrono::milliseconds timeout,
     std::string_view operation,
     bool ignoreErrors) {
+  registration_abort_requested_ = true;
   try {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
     abortCommLocked(timeout);
@@ -713,12 +732,24 @@ void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
   }
   retireComm();
   auto comm = std::exchange(nccl_comm_, nullptr);
-  waitForNcclCompletion(
-      *nccl_api_,
-      comm,
-      nccl_api_->commAbort(comm),
-      timeout,
-      "NCCL Abort failed");
+  reconfigure_uuid_ = -1;
+  try {
+    waitForNcclCompletion(
+        *nccl_api_,
+        comm,
+        nccl_api_->commAbort(comm),
+        timeout,
+        "NCCL Abort failed");
+  } catch (...) {
+    registration_abort_failed_ = true;
+    throw;
+  }
+}
+
+void ProcessGroupNCCL::runPendingAbortHooks() {
+  if (registration_abort_hooks_pending_.exchange(false)) {
+    runAbortHooks();
+  }
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -847,6 +878,8 @@ std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
 }
 
 ncclResult_t ProcessGroupNCCL::ensureSegmentWindow(const void* ptr) {
+  // Destroyed last, so the hooks of a failed registration run unlocked.
+  auto runHooks = c10::make_scope_exit([this] { runPendingAbortHooks(); });
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return ncclInvalidUsage;
@@ -873,31 +906,63 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
   if (it->second.winHandle != nullptr) {
     return ncclSuccess;
   }
-  ncclWindow_t win = nullptr;
-  auto rc = nccl_api_->commWindowRegister(
-      nccl_comm_, it->first, it->second.len, &win, NCCL_WIN_COLL_SYMMETRIC);
-  if (rc == ncclInProgress) {
-    // NCCL retains &win in its async registration task, so keep this stack
-    // frame alive until the task has populated the handle.
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      !registration_abort_requested_,
+      "NCCL symmetric window registration not started: process group ",
+      name_,
+      " is being torn down");
+  // NCCL's async job writes the handle, so it must outlive this frame if the
+  // job cannot be stopped.
+  auto win = std::make_unique<ncclWindow_t>(nullptr);
+  const auto rc = nccl_api_->commWindowRegister(
+      nccl_comm_,
+      it->first,
+      it->second.len,
+      win.get(),
+      NCCL_WIN_COLL_SYMMETRIC);
+  if (rc != ncclSuccess && rc != ncclInProgress) {
+    return rc;
+  }
+  // A nonblocking registration can return ncclSuccess while its job runs, so
+  // always poll; on a blocking communicator the first poll returns at once.
+  try {
     waitForNcclCompletion(
         *nccl_api_,
         nccl_comm_,
-        rc,
+        ncclInProgress,
         options_c10d_->timeout,
-        "NCCL symmetric window registration failed");
-    rc = ncclSuccess;
+        "NCCL symmetric window registration",
+        &registration_abort_requested_);
+  } catch (...) {
+    // A requested cancellation comes from abort, revoke or shutdown, which
+    // handle their own teardown. After a timeout or error, later operations
+    // raise, and the abort hooks run once memory_registration_mutex_ is
+    // released, so after the abort below.
+    if (!registration_abort_requested_.exchange(true)) {
+      comm_state_ = CommState::ERROR;
+      registration_abort_hooks_pending_ = true;
+    }
+    // Abort even in reconfigurable mode: the pending job must stop before
+    // this frame unwinds, and revokeNcclComm needs this thread's lock.
+    try {
+      abortCommLocked(options_c10d_->timeout);
+    } catch (const std::exception& e) {
+      // NCCL may still write the handle.
+      (void)win.release();
+      TC_LOG(ERROR, this) << "Failed to abort symmetric window registration: "
+                          << e.what();
+    }
+    throw;
   }
-  if (rc != ncclSuccess) {
-    return rc;
-  }
-  if (win == nullptr) {
+  if (*win == nullptr) {
     // NCCL returned success but left the window handle unset. Observed on
     // configurations without a transport capable of symmetric memory (no
     // NVLink and no InfiniBand). Treat as unsupported so callers can surface
     // a meaningful error or skip.
     return ncclInvalidUsage;
   }
-  it->second.winHandle = win;
+  it->second.winHandle = *win;
   return ncclSuccess;
 }
 
