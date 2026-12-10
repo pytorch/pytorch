@@ -202,7 +202,7 @@ def _prepare_convolution_fusion_create(
 
     # We won't do weight prepack for Conv if dynamic_shapes or if is xpu.
     # In static shape cases, since weight is prepacked, we'll always force output to be channels last in the Conv kernel.
-    # In dynamic shape cases, for input with channels = 1, like tensor of size (s0, 1, 28, 28) and stride (784, 784, 28, 1),
+    # In CPU dynamic shape cases, for input with channels = 1, like tensor of size (s0, 1, 28, 28) and stride (784, 784, 28, 1),
     # x = cls.require_stride_order(x, req_stride_order) where req_stride_order is in the channels last order
     # won't change the stride of this tensor since stride for dimensions of size 1 is ignored. While in Conv kernel,
     # this tensor is considered as channels first and the output will be in contiguous format.
@@ -211,19 +211,18 @@ def _prepare_convolution_fusion_create(
     output_stride: StrideType
     if get_device_type(x) == "xpu":
         # Without weight prepack the XPU kernel picks the layout itself, with
-        # xpu_conv_use_channels_last: channels last if the input or the weight is.
-        # The input check matters for strides that require_stride_order cannot
-        # change (size-1 dims, e.g. a 1-channel input or a zero batch stride).
+        # xpu_conv_use_channels_last: channels last if x or the weight is.
+        # require_stride_order leaves the strides of size-1 dims alone, so x can
+        # still be channels first. Size hints keep an unbacked batch size from
+        # classifying a channels-last x as contiguous.
         with V.graph.fake_mode:
-            x_format = suggest_memory_format(ir_node_to_tensor(x))
-        channels_last_formats = (torch.channels_last, torch.channels_last_3d)
-        if (
-            x_format in channels_last_formats
-            or suggest_memory_format(weight_fake) in channels_last_formats
-        ):
-            output_stride = make_channels_last_strides_for(output_size)
-        else:
+            x_fake = ir_node_to_tensor(x, replace_symbols_with_hints=True)
+        x_format = suggest_memory_format(x_fake)
+        w_format = suggest_memory_format(weight_fake)
+        if x_format == w_format == torch.contiguous_format:
             output_stride = FlexibleLayout.contiguous_strides(output_size)
+        else:
+            output_stride = make_channels_last_strides_for(output_size)
     elif dynamic_shapes and is_contiguous_storage_and_layout(x):
         output_stride = FlexibleLayout.contiguous_strides(output_size)
     else:
