@@ -665,7 +665,10 @@ instantiate_device_type_tests(
     allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestDistributedReshardOnLoad, globals(), except_for=["cpu"], allow_xpu=True
+    TestDistributedReshardOnLoad,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestDistributedStateDictSaveLoadWithCaching,
