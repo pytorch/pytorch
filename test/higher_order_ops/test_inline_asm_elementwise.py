@@ -42,7 +42,8 @@ from torch.testing._internal.common_utils import (
 from torch.utils._triton import has_triton
 
 
-# Upstream Triton enables LLVM real-true16 for Navi3, Navi3.5, Navi4 and gfx1250.
+# Upstream Triton enables LLVM real-true16 for Navi3, Navi3.5, Navi4 and
+# gfx1250/gfx1250-strict.
 TRUE16_ARCH = (*NAVI3_ARCH, *NAVI3_5_ARCH, *NAVI4_ARCH, *MI450_ARCH)
 
 
@@ -95,6 +96,20 @@ TEST_CASES = [
         ),
         "v_add_f32 $0, $1, $2" if torch.version.hip else "add.f32 $0, $1, $2;",
         "=v, v, v" if torch.version.hip else "=f,f,f",
+        torch.float32,
+        lambda x, y: x + y,
+    ),
+    # AMDGCN routes the sum through physical v0, declared as a clobber.
+    AsmTestCase(
+        "add_f32_clobber",
+        lambda: (
+            torch.randn(100, device="cuda", dtype=torch.float32),
+            torch.randn(100, device="cuda", dtype=torch.float32),
+        ),
+        "v_add_f32 v0, $1, $2\nv_mov_b32 $0, v0"
+        if torch.version.hip
+        else "add.f32 $0, $1, $2;",
+        "=v,v,v,~{v0}" if torch.version.hip else "=f,f,f",
         torch.float32,
         lambda x, y: x + y,
     ),

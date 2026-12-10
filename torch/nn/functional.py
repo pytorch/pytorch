@@ -914,7 +914,11 @@ def max_pool3d_with_indices(
     if stride is None:
         stride = torch.jit.annotate(list[int], [])
     if not torch.jit.is_scripting():
-        if input.is_cuda and torch.are_deterministic_algorithms_enabled():
+        # Check the device first; FX functional-tracing tests expect bool() on a
+        # Proxy here to raise a control-flow error.
+        if (input.is_cuda or input.is_xpu) and (
+            torch.are_deterministic_algorithms_enabled()
+        ):
             return importlib.import_module(
                 "torch._decomp.decompositions"
             ).max_pool3d_with_indices(
@@ -4299,7 +4303,7 @@ def l1_loss(
     Returns:
         Tensor: L1 loss (optionally weighted).
     """
-    if has_torch_function_variadic(input, target):
+    if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
             l1_loss,
             (input, target, weight),
@@ -4308,6 +4312,7 @@ def l1_loss(
             size_average=size_average,
             reduce=reduce,
             reduction=reduction,
+            weight=weight,
         )
     if target.size() != input.size():
         warnings.warn(
@@ -6223,7 +6228,7 @@ def normalize(
     input: Tensor,
     p: float = 2.0,
     dim: int = 1,
-    eps: float | None = None,
+    eps: float = 1e-12,
     out: Tensor | None = None,
 ) -> Tensor:
     r"""Perform :math:`L_p` normalization of inputs over specified dimension.
@@ -6240,10 +6245,7 @@ def normalize(
         input: input tensor of any shape
         p (float): the exponent value in the norm formulation. Default: 2
         dim (int or tuple of ints): the dimension to reduce. Default: 1
-        eps (float, optional): small value to avoid division by zero. If not specified,
-            uses the machine epsilon of the norm's dtype, ``torch.finfo(dtype).eps``.
-            The norm's dtype can differ from the input's, e.g. it is real for complex
-            inputs and float32 under CUDA or XPU autocast. Default: ``None``
+        eps (float): small value to avoid division by zero. Default: 1e-12
         out (Tensor, optional): the output tensor. If :attr:`out` is used, this
                                 operation won't be differentiable.
     """
@@ -6251,14 +6253,11 @@ def normalize(
         return handle_torch_function(
             normalize, (input, out), input, p=p, dim=dim, eps=eps, out=out
         )
-    norm = input.norm(p, dim, keepdim=True)
-    if eps is None:
-        eps = torch.finfo(norm.dtype).eps
     if out is None:
-        denom = norm.clamp_min(eps).expand_as(input)
+        denom = input.norm(p, dim, keepdim=True).clamp_min(eps).expand_as(input)
         return input / denom
     else:
-        denom = norm.clamp_min_(eps).expand_as(input)
+        denom = input.norm(p, dim, keepdim=True).clamp_min_(eps).expand_as(input)
         return torch.div(input, denom, out=out)
 
 
@@ -7659,7 +7658,8 @@ def scaled_addmm(
     matrix with shape ``(mat1.size(0), mat2.size(1))`` and dtype ``float16``, ``bfloat16``, or
     ``float32``. The result has the dtype of ``input``; there is no separate
     output dtype. CUDA recipes are supported when their selected implementation
-    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported.
+    uses cuBLASLt; non-cuBLAS fallbacks and ROCm are not supported. XPU is also
+    supported, with MX and NVFP4 scales in ``SwizzleType.NO_SWIZZLE`` layout.
 
     Args:
         input: Matrix accumulated into the scaled matrix product.

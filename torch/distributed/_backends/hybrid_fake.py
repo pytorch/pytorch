@@ -2,6 +2,7 @@
 
 import copy
 import itertools
+import math
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -48,6 +49,12 @@ __all__ = ["HybridFakeProcessGroup", "init_hybrid_fake_process_group"]
 
 _BACKEND_NAME = "hybrid_fake"
 _DONOR_POLICIES = ("round_robin", "first")
+# Rows of at least this many bytes are moved with one copy each, which runs at
+# memcpy bandwidth; index_select copies few large rows slowly.
+_COPY_ROW_BYTES = 1 << 20
+# Above this many rows CUDA index_select leaves its slow small-index kernel for
+# a vectorized gather that beats one copy per row.
+_COPY_MAX_ROWS = 16
 
 
 def _retarget(opts, cls, **fields):
@@ -611,8 +618,19 @@ class HybridFakeProcessGroup(dist.BackendBase):
         size = self.size()
         n = src.size(1)
         if output.is_contiguous():
-            donor = self._cached_index("donor", self._donor_inner, src.device)
-            torch.index_select(src, 0, donor, out=output.view(size, n))
+            slots = output.view(size, n)
+            # Unlike copy_, index_select rejects a src of another dtype or device.
+            same = src.dtype == output.dtype and src.device == output.device
+            if (
+                same
+                and size <= _COPY_MAX_ROWS
+                and n * src.element_size() >= _COPY_ROW_BYTES
+            ):
+                for v, k in enumerate(self._donor_inner):
+                    slots[v].copy_(src[k])
+            else:
+                donor = self._cached_index("donor", self._donor_inner, src.device)
+                torch.index_select(src, 0, donor, out=slots)
             return
         for v, chunk in enumerate(output.chunk(size)):
             chunk.copy_(src[self._donor_inner[v]].view_as(chunk))
@@ -790,8 +808,17 @@ class HybridFakeProcessGroup(dist.BackendBase):
     def _pack_real_chunks(self, input, n):
         # The chunks of `input` addressed to the group's real ranks, one row each.
         if input.is_contiguous():
+            rows = input.view(self.size(), n)
+            if (
+                len(self._real) <= _COPY_MAX_ROWS
+                and n * input.element_size() >= _COPY_ROW_BYTES
+            ):
+                packed = input.new_empty((len(self._real), n))
+                for k, i in enumerate(self._real):
+                    packed[k].copy_(rows[i])
+                return packed
             index = self._cached_index("real", self._real, input.device)
-            return input.view(self.size(), n).index_select(0, index)
+            return rows.index_select(0, index)
         chunks = input.chunk(self.size())
         return torch.stack([chunks[i].reshape(n) for i in self._real])
 
@@ -905,9 +932,56 @@ class HybridFakeProcessGroup(dist.BackendBase):
             out2d = flat_out.view(self.size(), -1)
             torch.index_select(flat_src.view(len(src_sizes), -1), 0, donor, out=out2d)
             return
-        segs = flat_src.split(src_sizes)
+        if flat_src.numel() == 0:
+            flat_out.zero_()
+            return
+        seg_sizes = [src_sizes[k] for k in self._donor_inner]
         dsts = flat_out.split(out_sizes)
-        _copy_or_tile((dst, segs[k]) for dst, k in zip(dsts, self._donor_inner))
+        segs = flat_src.split(src_sizes)
+        same = [v for v, n in enumerate(out_sizes) if n and n == seg_sizes[v]]
+        if same:
+            torch._foreach_copy_(
+                [dsts[v] for v in same], [segs[self._donor_inner[v]] for v in same]
+            )
+        odd = [v for v, n in enumerate(out_sizes) if n and n != seg_sizes[v]]
+        if not odd:
+            return
+        # One gather over the other slots in units of g elements, which divides
+        # every size and offset, so tiling units tiles elements.
+        g = math.gcd(*out_sizes, *src_sizes)
+        out_off = _offsets([n // g for n in out_sizes])
+        seg_off = _offsets([n // g for n in src_sizes])
+        lens = [out_sizes[v] // g for v in odd]
+        meta = torch.tensor(
+            [
+                list(itertools.accumulate(lens)),
+                _offsets(lens),
+                [out_off[v] for v in odd],
+                # Empty segments index unit 0; their slots are zeroed below.
+                [seg_off[self._donor_inner[v]] if seg_sizes[v] else 0 for v in odd],
+                [max(seg_sizes[v] // g, 1) for v in odd],
+            ],
+            dtype=torch.long,
+            pin_memory=output.is_cuda,
+        ).to(output.device, non_blocking=True)
+        ends, start, dst_start, src_start, src_len = meta
+        idx = torch.arange(sum(lens), device=output.device)
+        slot = torch.searchsorted(ends, idx, right=True)
+        idx.sub_(start.index_select(0, slot))
+        out_units = flat_out.view(-1, g)
+        dst = None
+        if len(idx) < len(out_units):
+            dst = idx + dst_start.index_select(0, slot)
+        idx.remainder_(src_len.index_select(0, slot))
+        idx.add_(src_start.index_select(0, slot))
+        src_units = flat_src.view(-1, g)
+        if dst is None:
+            torch.index_select(src_units, 0, idx, out=out_units)
+        else:
+            out_units.index_copy_(0, dst, src_units.index_select(0, idx))
+        empty = [dsts[v] for v in odd if not seg_sizes[v]]
+        if empty:
+            torch._foreach_zero_(empty)
 
     def all_to_all_single(
         self,

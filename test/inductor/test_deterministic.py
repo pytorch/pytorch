@@ -37,10 +37,7 @@ class DeterministicTest(TestCase):
         super().setUp()
         self._exit_stack = contextlib.ExitStack()
         self._exit_stack.enter_context(fresh_cache())
-        # Start each test with deterministic mode off and restore the state
-        # afterwards, so tests that turn it on do not leak into later ones.
-        # The guard's exit sets Inductor's flag to the deterministic-algorithms
-        # state; the config patch, exited after it, then restores the flag.
+        # Start both independent settings disabled and restore them after each test.
         self._exit_stack.enter_context(inductor_config.patch(deterministic=False))
         self._exit_stack.enter_context(DeterministicGuard(False))
 
@@ -53,7 +50,7 @@ class DeterministicTest(TestCase):
         try:
             for new_val in [True, False, True]:
                 torch.use_deterministic_algorithms(new_val, warn_only=True)
-                self.assertEqual(inductor_config.deterministic, new_val)
+                self.assertEqual(inductor_config.deterministic_mode_enabled(), new_val)
         finally:
             torch.use_deterministic_algorithms(old_val, warn_only=True)
 
@@ -71,10 +68,9 @@ class DeterministicTest(TestCase):
         self.assertTrue(inductor_config.deterministic)
 
     def test_compile_does_not_leak_deterministic_mode(self):
-        # Something may turn on deterministic algorithms while compiling a
-        # frame (e.g. numeric_utils); Dynamo undoes it, Inductor's flag too.
         def backend(gm, example_inputs):
             torch.use_deterministic_algorithms(True)
+            inductor_config.deterministic = True
             return gm.forward
 
         torch.compile(lambda x: x + 1, backend=backend)(torch.randn(4))
@@ -157,16 +153,11 @@ class DeterministicTest(TestCase):
         ):
             x = torch.randn(16, device=GPU_TYPE)
             _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
-        # Deterministic mode also turns off Triton's contraction.
-        triton_fusion = fp_fusion and not deterministic
-        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
+        # Deterministic mode alone keeps FMA contraction.
+        self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
 
-    @parametrize(
-        "deterministic,fp_fusion",
-        [(True, True), (False, False)],
-        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
-    )
-    def test_pointwise_config_numerics(self, deterministic, fp_fusion):
+    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
+    def test_pointwise_config_numerics(self):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
         def fn(x, buf):
             return x / x.shape[0] * 0.01 + buf * 0.99
@@ -185,12 +176,6 @@ class DeterministicTest(TestCase):
 
             torch._dynamo.reset()
             with (
-                inductor_config.patch(
-                    {
-                        "deterministic": deterministic,
-                        "triton.enable_fp_fusion": fp_fusion,
-                    }
-                ),
                 fresh_cache(),
                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
             ):
@@ -243,6 +228,34 @@ class DeterministicTest(TestCase):
         result, (_,) = run_and_get_code(compiled, x)
         for _ in range(5):
             self.assertEqual(result.view(torch.int32), compiled(x).view(torch.int32))
+        self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    def test_embedding_dense_backward_deterministic_matches_eager(self):
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(grad, indices):
+            return torch.ops.aten.embedding_dense_backward(grad, indices, 8, -1, False)
+
+        # Many indices into few rows: outside deterministic mode, both eager and
+        # the decomposition accumulate with atomics here.
+        grad = torch.randn(65536, 64, device=GPU_TYPE)
+        indices = torch.randint(0, 8, (65536,), device=GPU_TYPE)
+
+        _, (code,) = run_and_get_code(torch.compile(fn), grad, indices)
+        if GPU_TYPE == "cuda":
+            self.assertNotIn("embedding_dense_backward.default(", code)
+
+        torch._dynamo.reset()
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        eager = fn(grad, indices)
+        compiled = torch.compile(fn)
+        result, (code,) = run_and_get_code(compiled, grad, indices)
+        self.assertIn("embedding_dense_backward.default(", code)
+        for _ in range(5):
+            self.assertEqual(
+                result.view(torch.int32), compiled(grad, indices).view(torch.int32)
+            )
         self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
 
     def test_reorder_for_locality_preserves_randint_order(self):
