@@ -704,8 +704,8 @@ def foreach_reduce(
     current stream, and the held gradients instead. The all-reduce input, if
     any, is the reduce output, ``[reduce_output, *sharded_grads]``, or
     ``[reduce_output, *held_grads]``. The last value, used only with an
-    all-reduce input, is the current stream when that input holds buffers
-    allocated on it, else None.
+    all-reduce input, is the current stream with the option or with held
+    gradients, else None.
     See Note [Reduce buffers on the current stream].
     """
 
@@ -735,10 +735,10 @@ def foreach_reduce(
         getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", None)
         for fsdp_param in fsdp_params
     )
-    # A hook of this or a later group can free a sharded gradient on the
-    # current stream while the post-reduce stream still adds into it, so a
-    # returned state holds those gradients, whatever the option's current
-    # value. See Note [Reduce buffers on the current stream].
+    # A hook of this or a later group can free a sharded gradient that the
+    # option put on the current stream while the post-reduce stream still adds
+    # into it, so a returned state holds those gradients, whatever the
+    # option's current value. See Note [Reduce buffers on the current stream].
     held_grads = (
         []
         if any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
@@ -818,14 +818,18 @@ def foreach_reduce(
     #   post-accumulate-grad hooks), since holding a temporary until the
     #   group's next post_backward costs memory.
     # - A post-accumulate-grad hook of this or a later group can free an
-    #   existing sharded gradient that an earlier backward allocated on the
-    #   current stream while the post-reduce stream still adds into it. An
-    #   AllReduceState, if any, holds these gradients. Otherwise the
-    #   ReduceScatterState holds them and its event becomes the post-reduce
+    #   existing sharded gradient that the option allocated on the current
+    #   stream in an earlier backward while the post-reduce stream still adds
+    #   into it. An AllReduceState, if any, holds these gradients. Otherwise
+    #   the ReduceScatterState holds them and its event becomes the post-reduce
     #   event.
-    # An AllReduceState that holds current-stream buffers, including a reduce
-    # output that is the single-rank packed input, is released only after
-    # the current stream waits on the post-reduce event.
+    # An AllReduceState with the option or with these gradients is released
+    # only after the current stream waits on the post-reduce event.
+    # FSDPParam.sharded_grad_on_current_stream marks only the gradients that
+    # the option allocated, not those that view the single-rank packed input
+    # or reduce-dtype copies. So with the option off and no such gradients,
+    # no state holds the existing gradients and no AllReduceState release
+    # waits.
     # CPU offload keeps all of them on the comm streams.
     on_current_stream = reduce_buffers_in_current_stream and not any(
         fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
@@ -866,8 +870,10 @@ def foreach_reduce(
         # Allocate before the wait below, so the comm streams write the block
         # only after its last use on the current stream
         reduce_output = allocate_reduce_output()
-    # Any reduce output that exists here is on the current stream
-    reduce_output_on_current_stream = reduce_output is not None
+    # Whether the option allocated the reduce output; the packed input is not
+    option_allocated_reduce_output = (
+        reduce_output is not None and reduce_output is not reduce_scatter_input
+    )
     reduce_scatter_stream.wait_stream(current_stream)
     all_reduce_input = None
     all_reduce_event = None
@@ -1027,7 +1033,7 @@ def foreach_reduce(
                 fsdp_param.sharded_grad_on_current_stream = (
                     not fsdp_param.offload_to_cpu
                     and (
-                        reduce_output_on_current_stream
+                        option_allocated_reduce_output
                         if views_reduce_output
                         else copies_on_current_stream
                     )
@@ -1067,7 +1073,7 @@ def foreach_reduce(
         all_reduce_input,
         all_reduce_event,
         None,
-        current_stream if reduce_output_on_current_stream or held_grads else None,
+        current_stream if held_by_all_reduce_state or held_grads else None,
     )
 
 
@@ -1134,9 +1140,10 @@ def _reduce_single_rank(
                     # Allocated in the reduce-scatter stream and used in the current one
                     record_grad_output_stream(new_sharded_grad, current_stream)
             if fsdp_param.sharded_param.grad is None:
-                # The reduce-dtype copies are allocated on the current stream
+                # The reduce-dtype copies are on the current stream without the
+                # option, so only the casts count
                 fsdp_param.sharded_grad_on_current_stream = (
-                    casts_on_current_stream or new_sharded_grad is reduce_grad
+                    casts_on_current_stream and new_sharded_grad is not reduce_grad
                 )
             _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         # The copies can be the sharded gradients, which the hooks may read on

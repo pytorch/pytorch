@@ -390,10 +390,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
             },
             functools.partial(self._test_sharded_grads_on_current_stream, meshes),
         )
-        # A single-rank FSDP group with an all-reduce hook reduces into the
-        # packed input on the current stream, so its gradients are there even
-        # with the option off. An accumulating backward holds them with the
-        # all-reduce buffer and keeps the reduce-scatter event.
+        # With the option off, a single-rank FSDP group with an all-reduce hook
+        # reduces into the packed input on the current stream. FSDP flags none
+        # of its gradients, so an accumulating backward holds only the packed
+        # input and the AllReduceState release does not wait.
         model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16)).to(device_type)
         for module in (*model, model):
             fully_shard(module, mesh=meshes["hsdp_2x1"]["shard"])
@@ -405,15 +405,11 @@ class TestFullyShardMemory(FSDPTestContinuous):
         model(torch.randn(4, 16, device=device_type)).sum().backward()
         # Manual finalization defers the first layer's reduction
         group = model[1]._get_fsdp_state()._fsdp_param_groups[0]
-        state = group._all_reduce_state
-        self.assertEqual(state.allocation_stream, torch.cuda.current_stream())
-        held_ptrs = {b.untyped_storage().data_ptr() for b in state.all_reduce_input}
-        for fsdp_param in group.fsdp_params:
-            grad = fsdp_param.sharded_param.grad.to_local()
-            self.assertIn(grad.untyped_storage().data_ptr(), held_ptrs)
-        (rs_state,) = model._get_fsdp_state()._comm_ctx.reduce_scatter_states
-        self.assertIs(rs_state.param_group, group)
-        self.assertIsNot(rs_state.event, group._post_reduce_event)
+        self.assertFalse(
+            any(p.sharded_grad_on_current_stream for p in group.fsdp_params)
+        )
+        self.assertIsInstance(group._all_reduce_state.all_reduce_input, torch.Tensor)
+        self.assertIsNone(group._all_reduce_state.allocation_stream)
         model.finalize_backward()
 
     def _test_sharded_grads_on_current_stream(
