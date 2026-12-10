@@ -303,7 +303,7 @@ inline void tinygemm_kernel(
     int K) {
   tinygemm_kernel_<BLOCK_M, BLOCK_N>(A, B, scales, C, lda, ldb, ldc, K);
 }
-#endif
+#else
 
 // non-vectorized version
 template <int BLOCK_M, int BLOCK_N, typename T>
@@ -330,6 +330,7 @@ inline void tinygemm_kernel(
     }
   }
 }
+#endif // !defined(C10_MOBILE) && defined(__aarch64__)
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \
   tinygemm_kernel<MB_SIZE, NB_SIZE>(                             \
