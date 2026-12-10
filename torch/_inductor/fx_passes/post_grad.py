@@ -1432,7 +1432,10 @@ def cat_slice_cat(match, cat_input, size, dim=1):
     # Optimization is optional, because we can just not fold the cat
     # size should be within first.get_size()[dim] such that the optimization is valid.
     # For negative `end`, we currently fallback to not optimizing.
-    if size >= 0 and V.graph.sizevars.statically_known_leq(size, first.get_size()[dim]):
+    # `size >= 0` is not a Python bool when the slice end is symbolic.
+    if V.graph.sizevars.statically_known_geq(
+        size, 0
+    ) and V.graph.sizevars.statically_known_leq(size, first.get_size()[dim]):
         # fold 2 cats into 1 cat
         return L[aten.cat](
             [
