@@ -90,6 +90,23 @@ def _tensormap_offset(cls: type) -> int | None:
     return cls.__basicsize__ - 128
 
 
+def _native_tma_cache():
+    """(new, lookup, insert) of the C++ static launcher's host-side TMA
+    descriptor cache, or None if this build doesn't have it."""
+    try:
+        from torch._C import _StaticCudaLauncher
+    except ImportError:
+        return None
+    lookup = getattr(_StaticCudaLauncher, "_tma_cache_lookup", None)
+    if lookup is None:
+        return None
+    return (
+        _StaticCudaLauncher._tma_cache_new,
+        lookup,
+        _StaticCudaLauncher._tma_cache_insert,
+    )
+
+
 def make_host_tma_expander():
     """Bind the TMA arg helpers once, so the launcher does not resolve them per call.
 
@@ -121,6 +138,30 @@ def make_host_tma_expander():
     call cloned, because the clone is transient.
     """
     make_tensordesc_arg, TensorDescriptor = _tma_arg_helpers()
+    native = _native_tma_cache()
+    if native is not None:
+        new_cache, lookup, insert = native
+
+        def expand_native(cache, pos, tensor, cacheable, shape, strides, block, meta):
+            if cacheable:
+                thread_cache = cache.get(get_ident())
+                if thread_cache is None:
+                    thread_cache = cache[get_ident()] = {}
+                entries = thread_cache.get(pos)
+                if entries is None:
+                    entries = thread_cache[pos] = new_cache(_HOST_TMA_CACHE_ENTRIES)
+                address = tensor.data_ptr()
+                expanded = lookup(entries, address, shape, strides)
+                if expanded is not None:
+                    return expanded
+            desc = TensorDescriptor(tensor, shape, strides, block)
+            expanded = tuple(make_tensordesc_arg(desc, meta))
+            if cacheable:
+                insert(entries, address, shape, strides, expanded)
+            return expanded
+
+        return expand_native
+
     replace_address = _tensormap_replace_address_fn()
     offsets: dict[type, int | None] = {}
 
